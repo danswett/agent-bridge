@@ -1,7 +1,9 @@
 # Reply receipt lookup after exit 2
 
 B1 [assignment](https://github.com/danswett/agent-bridge/issues/3098), under [agent messaging](https://github.com/danswett/agent-bridge/issues/728). Documentation only.
-Evidence below is pinned to main `e776d16933d653443ed7a4f83fac6e0357ad77a6`.
+**Historical B1 snapshot:** sections 1-4 and their source references describe main
+`e776d16933d653443ed7a4f83fac6e0357ad77a6`, with the explicitly dated update below.
+They are not a current runtime inventory. Section 5 adds a proposed beta contract.
 **No new receipt query is built or authorized here.** Exit 2 remains unconfirmed,
 not success or non-delivery. B2 must not automatically resend or fall back.
 
@@ -99,6 +101,114 @@ D3 retention shorter than any retry window means no fallback; unknown retention
 also fails closed. These defaults grant no retry or implementation authority.
 Acceptance checklist: `ReceiptLookup_DesignNote_AnswersAllFourQuestions` was recorded RED before this note. Sensitive: Quality obtains two independent reader families
 on the exact head; this note is not a review receipt or rollout of B2.
+
+## 5. PROPOSED beta sender resolution -- NOT BUILT
+
+This docs-only delta for [beta exit](https://github.com/danswett/agent-bridge/issues/4859)
+extends the canonical B1 note, not the existing implementation authors' scope.
+Baseline main for this delta is `696013cc8dec39cc59d78cab09768145e78d03b1`.
+It ships no endpoint, durable store, queue behavior, delivery guarantee or live
+admission/enrollment. Same-person live admission remains separately gated.
+
+### Preserve the approved strict-probe chain
+
+The [strict-probe contract](../protocol/agent-lite.md#receipt-lookup-for-an-unconfirmed-send-design-slices-1-to-3)
+and [approved design PR](https://github.com/danswett/agent-bridge/pull/3875)
+remain authoritative for the existing work:
+
+| Existing implementation work (not replaced here) | Boundary |
+|---|---|
+| [Receiver S1](https://github.com/danswett/agent-bridge/pull/3889) | Authenticated read-only probe; original outcomes in memory for 150 seconds, at most 4,096 ids. |
+| [Sender S2](https://github.com/danswett/agent-bridge/pull/3891) | Sender-scoped request record and `agent.receipt`; memory only, at most 64 entries per credential, bounded by the original envelope's at-most-120-second lifetime. |
+| [S2 operation docs](https://github.com/danswett/agent-bridge/pull/3892) | Caller rules and the distinction between an original refusal and lookup failure. |
+| [Fleet S3](https://github.com/danswett/slipgates-fleet/pull/1167) | Bounded lookup after unconfirmed; never resend text or feed lookup results into busy retry or HA fallback. |
+
+These are implementation-chain pointers, not claims that the chain is merged or
+enabled. Their bounded **in-memory** records are not pre-effect durable sender
+correlation. Owner-approved receiver retention stays memory-only, 150 seconds;
+this proposal neither extends it nor makes the receiver journal durable.
+
+### Durable correlation before effects; one immutable deadline
+
+PROPOSED: the installed sender host must commit a protected sender-operation
+record **before dispatch or any delivery effect**, not merely after a send returns
+unconfirmed. Bind the authenticated account, originating sender principal and
+credential scope, transport, target device/session incarnation, rid/request,
+original attempt marker and payload hash (not message text). Reusing an operation
+identity with different bindings is rejected, never treated as another send.
+Receipt access remains sender-scoped; display names and `sender` text confer no
+authority, and another credential cannot adopt the operation by knowing its rid.
+
+Persist `firstAttemptAt` and `deadline = firstAttemptAt + 120 seconds` with that
+record before dispatch. The first attempt starts this budget; completion of the
+send, a probe, reconnect, process restart or display reopening never starts a new
+one. During one process, use elapsed time against that same deadline. On recovery,
+load the original times and operation; finalize immediately if overdue. An
+unverifiable time basis or clock rollback must not extend waiting: fail closed to
+terminal-unconfirmed. There is no fresh 120-second timer on lookup or restart.
+
+If the initial durable commit fails, fail before dispatch and report the local
+not-sent error explicitly; it is not an authenticated receiver refusal. Once
+dispatch may have begun, lost state or an interrupted write cannot prove that
+nothing was typed. Never resume dispatch from a recovered correlation record:
+it records uncertainty, not an outbox or permission to replay.
+
+Placement is the existing proposed account-scoped, protected receipt/correlation
+state in the relay service, read through any authorized installed host, not a
+named VM or a fleet repository. Payload hashes and metadata remain protected
+against disclosure/tampering; the relay alone cannot authenticate a receiver
+outcome. If a node leaves, another authorized host may recover the same record,
+subject to the original sender scope, never inherit permission to send again.
+If the service or record is unavailable, no alternate store or transport is
+assumed. This durable sender metadata does not make queued message contents or
+receiver outcomes durable; its schema, protection and recovery require future
+implementation review.
+
+### Display states for that same operation
+
+These are PROPOSED display states, not new wire statuses or process exit codes.
+Terminal means no more waiting or sending is required, not that delivery was
+positively established. A caller may return uncertain earlier; it need not block
+until the deadline.
+
+| Display state | Terminal? | Required evidence / transition |
+|---|---|---|
+| Pending | No, only before the fixed deadline | Original attempt is outstanding; `queued`, `pending` and `in-flight` are not delivery proof. |
+| Pending (unconfirmed) | No, only before the fixed deadline | No authenticated terminal outcome, including unknown or failed lookup. Show the uncertainty and original deadline. |
+| Delivered | Yes | Authenticated, request-bound original receiver outcome establishing delivery; never infer it from presence, queue acceptance or a lookup-level success. It does not prove the agent acted or began a turn. Typed-only/unconfirmed evidence is not stronger session-receipt proof. |
+| Refused | Yes | Authenticated evidence that the original request was refused before effects, with its original reason; a refused probe is not this evidence. |
+| Dropped | Yes | Authenticated, original-request-bound evidence of a final drop without delivery effects. No such new wire outcome is introduced here; without that proof use unconfirmed. |
+| Unconfirmed | Yes | At 120 seconds, absent an authenticated terminal outcome, close the wait as terminal-unconfirmed. Also use it on unrecoverable correlation/time evidence loss; never imply success or non-delivery. |
+
+Late authenticated evidence may refine terminal-unconfirmed to the proven outcome
+on the **same operation**, preserving its rid, first-attempt time, deadline and
+history. It cannot reset a timer, create a new send, replay, retype, fall back or
+promise eventual positive delivery. Evidence must bind the original peer,
+principal, request, target incarnation, attempt and payload; stale evidence from
+another operation or receiver epoch is not proof of this attempt.
+
+### Retention and failure boundaries
+
+| Failure / observation | Fail-closed resolution |
+|---|---|
+| No ack, unknown id, unreadable/malformed answer, denied probe, offline host or channel timeout | Original outcome remains unknown; pending-unconfirmed before the deadline, terminal-unconfirmed at it. A lookup refusal never becomes an original refusal. |
+| Sender's 120-second memory record expires or is evicted at its per-credential cap | No probe authority or outcome is reconstructed from a rid alone. Durable metadata preserves the original deadline, not lookup availability; absent proof, terminal-unconfirmed at that deadline. |
+| Receiver's 150-second / 4,096-id journal expires, fills or is lost on restart | Missing outcome is unknown, not delivered/refused/dropped. A lookup-level capacity refusal is not an original refusal. Do not extend retention or send again. |
+| Sender restarts or its node leaves | Recover correlation only, with unchanged deadline and scope. No automatic dispatch; if already overdue, terminal-unconfirmed immediately. |
+| Durable correlation is lost, evicted, corrupt or unreadable after possible dispatch | Report evidence loss, preserve any known operation identity/deadline and show terminal-unconfirmed; do not manufacture a fresh operation or classify it as refused. |
+| Old ack, changed payload/target, wrong principal or mismatched attempt/epoch | Reject as proof of this operation; uncertainty cannot be repaired by borrowing another attempt's success or refusal. |
+
+Future bounded implementation children must separately provide (1) pre-effect
+durable sender metadata and authenticated recovery, including explicit retention,
+capacity and evidence-loss behavior; (2) installed-host deadline/recovery and
+same-operation late-evidence transitions; and (3) installed-product display and
+failure-path tests for restart, eviction, clock uncertainty, scope and no second
+delivery effect. These supplement, not replace or silently widen, S1/S2/S3.
+No retention duration for the new durable record is approved by this note;
+implementation must define it, preserve the fixed deadline and fail closed on
+loss. A durable positive receiver receipt, broader visibility or retention change
+needs separate Engineering/security approval. None is a prerequisite to accepting
+this proposed documentation delta, and none is claimed shipped here.
 
 [ha-ack]: https://github.com/danswett/agent-bridge/blob/e776d16933d653443ed7a4f83fac6e0357ad77a6/src/AgentBridge.HomeAssistant/HaConnector.Replies.cs#L129-L139
 [ha-publish]: https://github.com/danswett/agent-bridge/blob/e776d16933d653443ed7a4f83fac6e0357ad77a6/src/AgentBridge.HomeAssistant/HaConnector.cs#L873-L874

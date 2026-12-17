@@ -53,6 +53,10 @@ public sealed record TrustQuestion
     [Strict(Strictness.Security)]
     public required bool Answerable { get; init; }
     public string? AtMachine { get; init; }
+    // Set once the host has stopped reading the window of a launch left at a question (folder trust, Bypass
+    // Permissions or hooks review) whose process still runs with no session: when it last read the question there.
+    // Such a question is never answerable; a person answers it at the machine.
+    public DateTimeOffset? WasAskingAt { get; init; }
 }
 
 // launch.trust.answer: the question, the choice, and a command a person's device signed for

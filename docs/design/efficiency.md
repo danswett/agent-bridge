@@ -344,7 +344,7 @@ Failure handling: a ring 1 failure, the real-clock idle gate and its memory verd
 the pull request's checks and so blocks the merge like any test. A confirmed ring 3 failure opens
 (or updates) one issue with the JSON artifact, the commit range since the last pass, and the top
 threads; it blocks promotion to `beta` but never blocks unrelated merges. A gate that flakes goes
-on the flake list like any test (`quality/publish-flakes.ps1`).
+on the flake list like any test (`agent-bridge-quality publish-flakes`).
 
 ## 6. Idle-timer audit
 

@@ -450,6 +450,8 @@ async function startDemo() {
     signingIn: params.get('signin') === '1',
     // ?progress=0: a host from before sessions.progress, which says nothing until the outcome.
     progress: params.get('progress') !== '0',
+    // ?inbox=1: a host that offers each session's inbox to this device (#5891).
+    inbox: params.get('inbox') === '1',
   });
   if (params.get('signin') === '1') { demoSignIn(host); }
   host.updateStepMs = Number(params.get('updateStep')) || host.updateStepMs;

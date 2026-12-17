@@ -1,10 +1,7 @@
-using System.Diagnostics;
+using System.Text.Json;
 
 namespace AgentBridge.Quality.Tests;
 
-// quality/resolve-bot-threads.ps1's reading of merge-rule.yml (-ParseRuleOnly stops before any
-// GitHub call). It starts pwsh, so ring 0 leaves it to ring 1.
-[Trait("Category", "Process")]
 public class ResolveBotThreadsTests
 {
     const string Good = "independent_review:\n  context: independent-review\n  posters: [danswett]\n\ncopilot_waiver:\n  second_review: independent-review-2\n";
@@ -19,6 +16,9 @@ public class ResolveBotThreadsTests
     }
 
     [Theory]
+    [InlineData("")]
+    [InlineData("independent_review:\n  posters: []\n")]
+    [InlineData("independent_review:\n  context: independent-review\n  posters: [danswett]\n")]
     [InlineData("independent_review:\n  context: independent-review-2\n  posters: [danswett]\n\ncopilot_waiver:\n  second_review: independent-review-2\n")]
     [InlineData("independent_review:\n  context: independent-review\n  posters: [danswett]\n\ncopilot_waiver:\n  second_review: independent-review-22\n")]
     [InlineData("independent_review:\n  context: independent-review\n  posters: [danswett]\n\ncopilot_waiver:\n  second_review: independent-review\n")]
@@ -42,26 +42,164 @@ public class ResolveBotThreadsTests
         Assert.Contains("\"posters\":\"danswett\"", output);
     }
 
-    static (int Exit, string Output) Run(string rule)
+    [Theory]
+    [InlineData("", "null")]
+    [InlineData("'a', \"b\"", "[\"a\",\"b\"]")]
+    [InlineData("\"a&b\"", "\"a&b\"")]
+    public void Parse_only_preserves_poster_json_shape_and_never_calls_GitHub(string posters, string json)
+    {
+        var (code, text) = Run(Good.Replace("[danswett]", $"[{posters}]").Replace("\n", "\r\n", StringComparison.Ordinal));
+        Assert.Equal(0, code);
+        Assert.Equal($"{{\"posters\":{json},\"second\":\"independent-review-2\"}}{Environment.NewLine}", text);
+    }
+
+    [Fact]
+    public void PowerShell_parameter_spellings_still_parse_without_GitHub()
+    {
+        Assert.Equal(0, Run(Good, legacy: true).Exit);
+    }
+
+    static (int Exit, string Output) Run(string rule, bool legacy = false)
     {
         var folder = Directory.CreateTempSubdirectory().FullName;
         try
         {
             var file = Path.Combine(folder, "rule.yml");
             File.WriteAllText(file, rule);
-            var script = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "resolve-bot-threads.ps1");
-            var start = new ProcessStartInfo("pwsh") { RedirectStandardOutput = true, RedirectStandardError = true };
-            foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-File", script, "-Pr", "1", "-RuleFile", file, "-ParseRuleOnly" })
-                start.ArgumentList.Add(arg);
-            using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
-            var error = process.StandardError.ReadToEndAsync();
-            var output = process.StandardOutput.ReadToEnd();
-            process.WaitForExit();
-            return (process.ExitCode, output + error.Result);
+            using var output = new StringWriter();
+            string[] args = legacy ? ["-Pr", "1", "-RuleFile", file, "-ParseRuleOnly"] : ["--pr", "1", "--rule-file", file, "--parse-rule-only"];
+            try { return (ResolveBotThreadsCommand.Run(args, output, _ => throw new Exception("No GitHub")), output.ToString()); }
+            catch (ArgumentException e) { return (2, e.Message); }
         }
         finally
         {
             Directory.Delete(folder, true);
         }
+    }
+
+    static object Status(string context, string state, string description, string login = "danswett") =>
+        new { context, state, description, creator = new { login } };
+    static object Comment(string? login, string kind = "Bot") =>
+        new { author = login is null ? null : new { login, __typename = kind } };
+    static object Thread(string id, object[] comments, bool resolved = false, bool more = false) =>
+        new { id, path = "file.cs", isResolved = resolved, comments = new { nodes = comments, pageInfo = new { hasNextPage = more } } };
+
+    static (int Code, string Text, List<string[]> Calls) Execute(object[] threads, object[]? statuses = null, bool apply = false, bool paginate = false,
+        Func<string[], string?>? answer = null, List<string[]>? requests = null)
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var rule = Path.Combine(folder, "rule.yml"); File.WriteAllText(rule, Good);
+            using var output = new StringWriter { NewLine = "\n" }; var calls = requests ?? [];
+            string Gh(string[] args)
+            {
+                calls.Add(args);
+                if (answer?.Invoke(args) is { } replaced) return replaced;
+                if (args.Contains("--slurp")) return JsonSerializer.Serialize((statuses ?? [
+                        Status("independent-review", "success", "gpt-6.1-sol"), Status("independent-review-2", "success", "claude-sonnet-5.5")]).Chunk(1));
+                if (args.Any(a => a.StartsWith("query=mutation", StringComparison.Ordinal)))
+                    return """{"data":{"resolveReviewThread":{"thread":{"id":"a","isResolved":true}}}}""";
+                return JsonSerializer.Serialize(new
+                {
+                    data = new
+                    {
+                        repository = new
+                        {
+                            pullRequest = new
+                            {
+                                headRefOid = "head",
+                                reviewThreads = new
+                                {
+                                    nodes = threads,
+                                    pageInfo = new
+                                    {
+                                        hasNextPage = paginate && !args.Contains("after=next"),
+                                        endCursor = "next"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            var code = ResolveBotThreadsCommand.Run(["--pr", "1", "--rule-file", rule, .. apply ? new[] { "--apply" } : []], output, Gh);
+            return (code, output.ToString(), calls);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    [Theory]
+    [InlineData("copilot-pull-request-reviewer")]
+    [InlineData("COPILOT[bot]")]
+    [InlineData("chatgpt-codex-connector[bot]")]
+    [InlineData("codex")]
+    public void Only_complete_unresolved_bot_only_threads_are_selected(string bot)
+    {
+        var result = Execute([
+            Thread("yes", [Comment(bot), Comment("codex")]), Thread("resolved", [Comment(bot)], resolved: true),
+                Thread("truncated", [Comment(bot)], more: true), Thread("empty", []),
+                Thread("human", [Comment(bot), Comment("person", "User")]), Thread("deleted", [Comment(null)]),
+                Thread("spoof", [Comment("copilot", "User")]), Thread("other", [Comment("other-bot")])]);
+        Assert.Equal(0, result.Code);
+        Assert.Equal("Would resolve yes (file.cs)\nDry run: 1 thread(s). Re-run with -Apply to resolve.\n", result.Text);
+        Assert.Equal(2, result.Calls.Count);
+    }
+
+    [Theory]
+    [InlineData("missing", "success", "gpt-6", "claude-sonnet")]
+    [InlineData("outsider", "success", "gpt-6", "claude-sonnet")]
+    [InlineData("secondmissing", "success", "gpt-6", "claude-sonnet")]
+    [InlineData("first", "failure", "gpt-6", "claude-sonnet")]
+    [InlineData("second", "pending", "gpt-6", "claude-sonnet")]
+    [InlineData("models", "success", "gpt-6", "gpt-5")]
+    [InlineData("models", "success", "unknown", "claude-sonnet")]
+    [InlineData("models", "success", "gpt-6", "unknown")]
+    [InlineData("models", "success", "gpt-6 and claude-sonnet", "claude-sonnet")]
+    public void Missing_failed_untrusted_or_overlapping_receipts_refuse_all_writes(string mode, string state, string a, string b)
+    {
+        object[] statuses = mode == "missing" ? [] : [
+            Status("independent-review", mode == "first" ? state : "success", a, mode == "outsider" ? "other" : "danswett"),
+                Status(mode == "secondmissing" ? "irrelevant" : "independent-review-2", mode == "second" ? state : "success", b)];
+        var result = Execute([Thread("a", [Comment("copilot")])], statuses, apply: true);
+        Assert.Equal(1, result.Code); Assert.StartsWith("Refusing to resolve threads on #1 (head): ", result.Text);
+        Assert.Equal(2, result.Calls.Count);
+    }
+
+    [Fact]
+    public void Latest_authorized_status_wins_and_status_pages_are_read()
+    {
+        var result = Execute([], [Status("independent-review", "failure", "gpt-6"),
+                Status("independent-review", "success", "gpt-6"), Status("independent-review-2", "success", "claude-sonnet")]);
+        Assert.Equal(1, result.Code);
+        Assert.Contains("--paginate", result.Calls[1]);
+        Assert.Equal("#1 (head): no unresolved bot-only threads.\n", Execute([]).Text);
+        Assert.Equal(0, Execute([], [Status("independent-review", "failure", "gpt-6", "other"),
+            new { context = "independent-review", creator = (object?)null }, Status("independent-review", "success", "GPT-6"),
+            Status("independent-review-2", "success", "CLAUDE-sonnet")]).Code);
+    }
+
+    [Fact]
+    public void Apply_paginates_threads_and_never_retries_a_failed_mutation()
+    {
+        var result = Execute([Thread("a", [Comment("copilot")])], apply: true, paginate: true);
+        Assert.Equal("Resolved a (file.cs)\nResolved a (file.cs)\n", result.Text);
+        Assert.Equal(5, result.Calls.Count);
+        Assert.Contains("after=next", result.Calls[1]);
+        var requests = new List<string[]>();
+        Assert.Throws<InvalidOperationException>(() => Execute([Thread("a", [Comment("copilot")])], apply: true, requests: requests,
+            answer: a => a.Contains("id=a") ? """{"errors":[{"message":"refused"}]}""" : null));
+        Assert.Equal(3, requests.Count);
+    }
+
+    [Theory]
+    [InlineData("""{"errors":[{"message":"refused"}],"data":{"repository":{"pullRequest":null}}}""", typeof(InvalidOperationException))]
+    [InlineData("""{"data":{"repository":{"pullRequest":null}}}""", typeof(ArgumentException))]
+    [InlineData("not json", typeof(JsonException))]
+    public void Unreadable_or_missing_PR_refuses_before_reading_statuses_or_writing(string response, Type error)
+    {
+        var requests = new List<string[]>();
+        Assert.IsAssignableFrom(error, Record.Exception(() => Execute([], apply: true, answer: _ => response, requests: requests)));
+        Assert.Single(requests);
     }
 }

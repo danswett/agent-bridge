@@ -244,6 +244,7 @@ public sealed class LifecycleCoordinator
                 if (!Current(lease)) { failure = QuietBlockedReason.LeaseExpired; }
                 else if (cancellationToken.IsCancellationRequested) { failure = QuietBlockedReason.Cancelled; }
                 else if (timeout.IsCancellationRequested || time.GetElapsedTime(started) >= AnnounceTimeout) { failure = QuietBlockedReason.AnnounceUnacked; }
+                else if (!accepted) { failure = QuietBlockedReason.AnnounceUnavailable; }
                 else if (accepted && ReceiptCurrent(new PlannedStateReceipt(lease.Transition, false, lease.Generation, lease.ConnectionRevision)))
                 {
                     lease.Receipt = new PlannedStateReceipt(lease.Transition, false, lease.Generation, lease.ConnectionRevision);

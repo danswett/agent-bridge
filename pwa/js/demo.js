@@ -52,6 +52,7 @@ import { fromUtf8 } from './bytes.js';
 import { blobIdOf, fromBase64url, openBlob, storedSize, toBase64url } from './blobs.js';
 import { SIGN_IN } from './auth-state.js';
 import { HISTORY, checkHistoryRequest } from './history.js';
+import { INBOX } from './inbox.js';
 
 const BLOB_FILE_MAX = 100 * 1024 * 1024;
 
@@ -218,7 +219,10 @@ export class DemoHost {
   historyStale = 0;
   historyUnavailable = null;
   historyDelayMs = 0;
-
+  // inbox.person (#5891): each session's queued messages (made up when a test names none) and
+  // every request as received.
+  inboxes = new Map();
+  inboxLog = [];
   // answering: false plays a host that can't answer (agent-ha-bridge still running, say);
   // replying: false, one that can't reply; attaching: false, one that takes no files; large:
   // false, one that takes no files through the blob store;
@@ -236,12 +240,13 @@ export class DemoHost {
   // diagnosing: true, one that offers its diagnostics to this device (#802);
   // diagnosticsReason: why this channel does not offer it, absent when it does (#1947).
   // history: false plays a host from before session.history (#292), which does not offer it.
-  constructor(fixture, { readOnly = null, machineId = 'demo', machineName = 'Demo machine', answerDelayMs = 700, answering = true, replying = answering, attaching = replying, large = attaching, stopping = answering, approving = answering, confirming = approving, stopWindowMs = 10000, usage = true, launching = answering, transferring = launching, trusting = launching, updating = false, updatingNow = false, signingIn = false, progress = true, diagnosing = false, diagnosticsReason = null, history = true } = {}) {
+  // inbox: true, one that offers #5868's person inbox verbs to this device (#5891).
+  constructor(fixture, { readOnly = null, machineId = 'demo', machineName = 'Demo machine', answerDelayMs = 700, answering = true, replying = answering, attaching = replying, large = attaching, stopping = answering, approving = answering, confirming = approving, stopWindowMs = 10000, usage = true, launching = answering, transferring = launching, trusting = launching, updating = false, updatingNow = false, signingIn = false, progress = true, diagnosing = false, diagnosticsReason = null, history = true, inbox = false } = {}) {
     this.machine = { id: machineId, name: machineName, os: 'windows', hostVersion: '0.1.0', dev: true, ...(readOnly ? { readOnly } : {}), ...(!diagnosing && diagnosticsReason ? { diagnosticsReason } : {}) };
     this.usage = demoUsage();
     this.answerDelayMs = answerDelayMs;
     this.stopWindowMs = stopWindowMs;
-    this.capabilities = ['sessions.read', ...(answering ? ['sessions.answer'] : []), ...(answering && approving ? ['sessions.approve'] : []), ...(answering && confirming ? [ESCAPED_CAPABILITY] : []), ...(replying ? ['sessions.reply'] : []), ...(replying && attaching ? ['sessions.attach'] : []), ...(replying && attaching && large ? ['sessions.attach.blob'] : []), ...(stopping ? ['sessions.stop'] : []), ...((answering || replying) && progress ? ['sessions.progress'] : []), ...(usage ? [USAGE.capability] : []), ...(launching ? [LAUNCH.capability] : []), ...(launching && transferring ? [TRANSFER.capability] : []), ...(launching && trusting ? [TRUST.capability] : []), ...(updating ? [UPDATE.capability] : []), ...(signingIn && answering ? [SIGN_IN.capability] : []), ...(diagnosing ? [DIAGNOSTICS.capability] : []), ...(history ? [HISTORY.capability] : [])];
+    this.capabilities = ['sessions.read', ...(answering ? ['sessions.answer'] : []), ...(answering && approving ? ['sessions.approve'] : []), ...(answering && confirming ? [ESCAPED_CAPABILITY] : []), ...(replying ? ['sessions.reply'] : []), ...(replying && attaching ? ['sessions.attach'] : []), ...(replying && attaching && large ? ['sessions.attach.blob'] : []), ...(stopping ? ['sessions.stop'] : []), ...((answering || replying) && progress ? ['sessions.progress'] : []), ...(usage ? [USAGE.capability] : []), ...(launching ? [LAUNCH.capability] : []), ...(launching && transferring ? [TRANSFER.capability] : []), ...(launching && trusting ? [TRUST.capability] : []), ...(updating ? [UPDATE.capability] : []), ...(signingIn && answering ? [SIGN_IN.capability] : []), ...(diagnosing ? [DIAGNOSTICS.capability] : []), ...(history ? [HISTORY.capability] : []), ...(inbox ? [INBOX.capability] : [])];
     if (diagnosing) { this.diagnostics = demoDiagnostics(); }
     if (updating) {
       this.update = { current: '0.1.0', installer: true, available: '0.2.0', notes: 'Updates from your phone', checkedAt: now(), phase: 'idle', automatic: false };
@@ -362,10 +367,36 @@ export class DemoHost {
         this.diagnosticsLog.push(clone(data ?? {}));
         if (this.diagnosticsRefusal) { return t.deliver({ re: id, ok: false, error: this.diagnosticsRefusal }); }
         return reply(clone(this.diagnostics));
+      case INBOX.op:
+        if (!this.capabilities.includes(INBOX.capability)) { break; }
+        this.inboxLog.push(clone(data ?? {}));
+        return reply(this.#inbox(data ?? {}));
       default:
         return t.deliver({ re: id, ok: false, error: `unknown op ${op}` });
     }
     return t.deliver({ re: id, ok: false, error: `unknown op ${op}` });
+  }
+
+  // #5868's MailboxPersonCommands, simplified: show lists metadata, never a body; purge drops the
+  // still-queued; spill names a file it never writes.
+  #inbox({ verb, session }) {
+    if (!this.sessions.has(session)) { return { refused: 'session-id' }; }
+    const at = (min) => new Date(Date.now() - min * 60000).toISOString().replace(/\.\d+Z$/, 'Z');
+    if (!this.inboxes.has(session)) {
+      this.inboxes.set(session, [['SG Lead <b>R3</b>', 'unread', 4], ['SG Quality', 'unread', 12], ['SG Quality', 'expired', 90]]
+        .map(([sender, state, min], i) => ({ m: i + 1, sender, state, at: at(min) })));
+    }
+    const box = this.inboxes.get(session);
+    const queued = box.filter((e) => e.state === 'unread');
+    if (verb === 'show') {
+      return { text: box.length ? box.map((e) => `m${e.m} class=message sender=${encodeURIComponent(e.sender)} pri=normal state=${e.state} size=120 at=${e.at}\n`).join('') : 'no messages\n' };
+    }
+    if (verb === 'spill') { return { text: queued.length || box.some((e) => e.state === 'expired') ? `C:\\Users\\demo\\AppData\\Local\\AgentBridge\\inbox-spill\\${session}-1.txt\n` : 'no messages\n' }; }
+    if (verb === 'purge') {
+      for (const e of queued) { e.state = 'purged'; }
+      return { text: `purged=${queued.length} skipped=0${queued.length ? ` seq=m${queued[0].m}-m${queued.at(-1).m}` : ''}\n` };
+    }
+    return { refused: 'verb' };
   }
 
   // The host's AttachmentStore, simplified: one file per id, chunks in order, checked

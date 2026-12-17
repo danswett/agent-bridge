@@ -1,0 +1,167 @@
+using System.Globalization;
+using System.Text.Json;
+
+namespace AgentBridge.Quality.Tests;
+
+public sealed class PublishPendingCommandTests
+{
+    const string Sha = "abcdef0123456789abcdef0123456789abcdef01";
+    static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-01T12:00:00-08:00", CultureInfo.InvariantCulture);
+    static string Run(long number = 20, string status = "completed", int attempt = 1, double hours = 1) =>
+        JsonSerializer.Serialize(new { id = number, run_number = number, run_attempt = attempt, head_sha = Sha, status,
+            conclusion = "failure", created_at = Now.AddHours(-hours) });
+    static string Jobs(string gate = "quality-gate", string conclusion = "success", string publish = "success") =>
+        $$"""{"id":1,"name":"{{gate}}","conclusion":"{{conclusion}}"}""" + "\n" + $$"""{"id":2,"name":"publish","conclusion":"{{publish}}"}""";
+    static string Release(string tag = "v0.1.19", double minutes = 15, bool draft = false, string? at = null) =>
+        JsonSerializer.Serialize(new { tag_name = tag, draft, prerelease = true, published_at = at ?? Now.AddMinutes(-minutes).ToString("o") });
+    sealed class Fixture
+    {
+        public string Runs = Run(), JobList = Jobs(), Releases = "", Tags = "", Reference = "commit\n" + Sha, Ancestry = "ahead";
+        public string? Fail;
+        public Func<string, string>? JobsFor;
+        public List<string[]> Calls = [];
+        public string Check(params string[] args)
+        {
+            using var output = new StringWriter(CultureInfo.InvariantCulture);
+            Assert.Equal(0, PublishPendingCommand.Run(args.Length == 0 ? ["--repository", "o/r"] : args, output, Exec, Now));
+            return output.ToString().TrimEnd('\r', '\n');
+        }
+        (int, string) Exec(IReadOnlyList<string> args)
+        {
+            Calls.Add(args.ToArray());
+            var path = args[1] == "-X" ? args[3] : args[1];
+            if (Fail is not null && path.Contains(Fail, StringComparison.Ordinal)) return (1, "");
+            return (0, path.Contains("/workflows/", StringComparison.Ordinal) ? Runs :
+                path.Contains("/jobs?", StringComparison.Ordinal) ? JobsFor?.Invoke(path) ?? JobList :
+                path.Contains("/matching-refs/", StringComparison.Ordinal) ? Tags :
+                path.Contains("/releases?", StringComparison.Ordinal) ? Releases :
+                path.Contains("/git/ref/", StringComparison.Ordinal) ? Reference :
+                path.Contains("/compare/", StringComparison.Ordinal) ? Ancestry : "");
+        }
+        public void NoPost() => Assert.DoesNotContain(Calls, c => c.Contains("POST"));
+        public void Refuses(string expected) { Assert.Equal(expected, Check()); NoPost(); }
+    }
+    [Fact]
+    public void Waived_red_run_reruns_only_its_publish_job_with_the_original_api_arguments()
+    {
+        var f = new Fixture { Releases = Release() };
+        Assert.Equal("re-ran run 20's publish job for v0.1.20", f.Check());
+        Assert.Equal(["api", "repos/o/r/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=30", "--jq",
+            ".workflow_runs[] | {id, run_number, run_attempt, head_sha, status, conclusion, created_at}"], f.Calls[0]);
+        Assert.Contains(f.Calls, c => c.SequenceEqual(new[] { "api", "repos/o/r/releases?per_page=100", "--paginate", "--jq", ".[] | {id, tag_name, draft, prerelease, published_at}" }));
+        Assert.Equal(["api", "-X", "POST", "repos/o/r/actions/jobs/2/rerun"], f.Calls[^1]);
+        Assert.Single(f.Calls, c => c.Contains("POST"));
+    }
+    [Theory]
+    [InlineData("", "success")]
+    [InlineData("Quality-gate", "success")]
+    [InlineData("quality-gate", "failure")]
+    [InlineData("publish", "success")]
+    public void Missing_case_mismatched_failed_or_duplicate_jobs_refuse(string gate, string conclusion) =>
+        new Fixture { JobList = Jobs(gate, conclusion) }.Refuses("no finished run of main's newest 5 built, checked and handed its app to publish");
+    [Fact]
+    public void Only_the_five_newest_completed_runs_are_considered_in_descending_number_order()
+    {
+        var f = new Fixture { Runs = string.Join("\n", Enumerable.Range(1, 7).Select(n => Run(n))), JobList = "" };
+        f.Check(); f.NoPost();
+        Assert.Equal(new[] { 7, 6, 5, 4, 3 }.Select(n => $"repos/o/r/actions/runs/{n}/jobs?filter=latest&per_page=100"),
+            f.Calls.Skip(1).Select(c => c[1]));
+    }
+    [Fact]
+    public void Selection_skips_bad_newer_completed_runs_and_ignores_older_running_runs() =>
+        Assert.Equal("re-ran run 20's publish job for v0.1.20", new Fixture { Runs = Run(19, "in_progress") + "\n" + Run() + "\n" + Run(21),
+            JobsFor = path => path.Contains("/21/", StringComparison.Ordinal) ? Jobs() + "\n" + Jobs() : Jobs() }.Check());
+    [Theory]
+    [InlineData(2.999, true)]
+    [InlineData(3, false)]
+    public void Newer_incomplete_runs_hold_only_under_three_hours(double hours, bool hold)
+    {
+        var f = new Fixture { Runs = Run(21, "in_progress", hours: hours) + "\n" + Run() };
+        Assert.Equal(hold ? "run 21 is still going and may publish first" : "re-ran run 20's publish job for v0.1.20", f.Check());
+        if (hold) f.NoPost();
+    }
+    [Theory]
+    [InlineData("refs/tags/v0.1.20", 1, "v0.1.20 is tagged already; nothing to re-run")]
+    [InlineData("", 5, "::warning::run 20 was run 5 times; not re-running its publish again (v0.1.20 stays unpublished until a later run, or Quality, publishes)")]
+    public void Existing_exact_tag_and_fifth_attempt_stop_before_reading_releases(string tags, int attempt, string expected)
+    {
+        var f = new Fixture { Tags = tags, Runs = Run(attempt: attempt) };
+        Assert.Equal(expected, f.Check()); f.NoPost(); Assert.Equal(3, f.Calls.Count);
+    }
+    [Theory]
+    [InlineData("v0.1.20")]
+    [InlineData("v0.2.1")]
+    [InlineData("V0.1.20")]
+    public void Equal_or_higher_numeric_release_blocks(string tag) =>
+        new Fixture { Releases = Release(tag) }.Refuses($"v0.1.20, main's newest green run's, is released or behind v{tag[1..]}");
+    [Theory]
+    [InlineData("behind")]
+    [InlineData("identical")]
+    [InlineData("diverged")]
+    [InlineData("Ahead")]
+    public void Only_exact_ahead_ancestry_is_accepted(string status) =>
+        new Fixture { Releases = Release(), Ancestry = status }.Refuses($"{Sha} doesn't follow v0.1.19's commit ({status})");
+    [Theory]
+    [InlineData("tag\n" + Sha)]
+    [InlineData("commit\nABCDEF0123456789abcdef0123456789abcdef01")]
+    [InlineData("commit")]
+    public void Unreadable_or_annotated_release_refs_warn_without_rerunning(string reference) =>
+        new Fixture { Releases = Release(), Reference = reference }.Refuses("::warning::nothing re-run this time: couldn't read v0.1.19's commit; the next check tries again");
+    [Theory]
+    [InlineData(14.9, true)]
+    [InlineData(15, false)]
+    public void Newest_publication_of_any_kind_controls_spacing_and_drafts_do_not(double minutes, bool hold)
+    {
+        var f = new Fixture { Releases = Release() + "\n" + Release("other", minutes) + "\n" + Release("v999.0.0", draft: true, at: "bad") };
+        Assert.Equal(hold ? "v0.1.20 waits: other was published 14.9 minutes ago" : "re-ran run 20's publish job for v0.1.20", f.Check());
+        if (hold) f.NoPost();
+    }
+    [Theory]
+    [InlineData("bad", "couldn't read other's publication time ('bad')")]
+    [InlineData("2026-12-01T20:01:00Z", "other's publication time 2026-12-01T20:01:00.0000000+00:00 is in the future")]
+    public void Invalid_or_future_publication_times_warn(string at, string message) =>
+        new Fixture { Releases = Release("other", at: at) }.Refuses($"::warning::nothing re-run this time: {message}; the next check tries again");
+    [Theory]
+    [InlineData("/workflows/")]
+    [InlineData("/jobs?")]
+    [InlineData("/matching-refs/")]
+    [InlineData("/releases?")]
+    [InlineData("/git/ref/")]
+    [InlineData("/compare/")]
+    [InlineData("/rerun")]
+    public void Every_failed_api_call_warns_once_and_is_never_retried(string fail)
+    {
+        var f = new Fixture { Releases = Release(), Fail = fail };
+        var message = fail switch {
+            "/matching-refs/" => "couldn't read v0.1.20's tag", "/git/ref/" => "couldn't read v0.1.19's commit",
+            "/compare/" => $"couldn't compare {Sha} with v0.1.19's commit", "/rerun" => "re-running run 20's publish job failed",
+            _ => $"gh api {fPath(fail)} failed (1)" };
+        Assert.Equal($"::warning::nothing re-run this time: {message}; the next check tries again", f.Check());
+        Assert.Single(f.Calls, c => c.Any(a => a.Contains(fail, StringComparison.Ordinal)));
+        if (fail != "/rerun") f.NoPost();
+        static string fPath(string fail) => fail == "/workflows/" ? "repos/o/r/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=30" :
+            fail == "/jobs?" ? "repos/o/r/actions/runs/20/jobs?filter=latest&per_page=100" : "repos/o/r/releases?per_page=100";
+    }
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("{}")]
+    [InlineData("not json")]
+    public void Unreadable_run_metadata_warns_without_rerunning(string runs)
+    {
+        var f = new Fixture { Runs = runs };
+        Assert.StartsWith("::warning::nothing re-run this time:", f.Check()); f.NoPost();
+    }
+    [Fact]
+    public void Defaults_options_help_empty_runs_and_fourth_attempt_are_offline()
+    {
+        Assert.Contains("no finished run", new Fixture { Runs = "" }.Check());
+        Assert.Contains("no finished run", new Fixture { JobList = Jobs(publish: "failure") }.Check());
+        Assert.Contains("no finished run", new Fixture { JobList = Jobs().Split('\n')[0] }.Check());
+        var f = new Fixture { Runs = Run(attempt: 4), Tags = "refs/tags/v1.2.200", Releases = Release("ignored", draft: true, at: "bad") };
+        Assert.Equal("re-ran run 20's publish job for v1.2.20", f.Check("--repository", "x/y", "--workflow", "other.yml", "--version-prefix", "1.2."));
+        Assert.Contains("/other.yml/", f.Calls[0][1]); Assert.Contains("repos/x/y/", f.Calls[^1][3]);
+        using var output = new StringWriter();
+        Assert.Equal(0, Program.Run(["publish-pending", "--help"], output)); Assert.Contains("--repository", output.ToString());
+        Assert.Contains("::warning::", new Fixture().Check("--repository")); Assert.Contains("::warning::", new Fixture().Check("--unknown", "x"));
+    }
+}

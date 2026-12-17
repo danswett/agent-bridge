@@ -35,6 +35,22 @@ export function hasHidden(text) {
   }
   return false;
 }
+
+export function stripHidden(text) {
+  let clean = '';
+  let blankBase = true;
+  let cleanBlankBase = true;
+  for (const c of String(text ?? '')) {
+    // Removing a hidden base must not leave a newly hidden combining mark in the result.
+    const hidden = HIDDEN.test(c) || ((blankBase || cleanBlankBase) && MARK.test(c));
+    blankBase = nextBase(c, blankBase);
+    if (hidden) { continue; }
+    clean += c;
+    cleanBlankBase = nextBase(c, cleanBlankBase);
+  }
+  return clean;
+}
+
 export const hasRightToLeft = (text) => RTL.test(String(text ?? ''));
 
 const escape = (c) => {

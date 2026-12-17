@@ -1,10 +1,11 @@
 using System.Diagnostics;
 using System.Text.Json;
+using AgentBridge.Quality;
 using Xunit;
 
 namespace AgentBridge.Quality.Tests;
 
-// build/test-app-self-test-cause.ps1 judges the evidence build/app-self-test.ps1 wrote for a FAILED installed
+// The native judge reads the evidence build/app-self-test.ps1 wrote for a FAILED installed
 // self-test. main's win-arm64 run of 62c35b0a failed ONE check and the app exited normally with code 1: no crash,
 // so no Windows event and no stderr exist, and the step failed on that missing crash evidence instead of
 // leaving the failed check as the cause (job 137418151743).
@@ -23,12 +24,9 @@ public sealed class AppSelfTestCauseTests
         File.WriteAllText(file, JsonSerializer.Serialize(evidence));
         try
         {
-            var start = new ProcessStartInfo("pwsh", ["-NoProfile", "-File", Path.Combine(Root(), "build", "test-app-self-test-cause.ps1"), "-Evidence", file])
-            { RedirectStandardOutput = true, RedirectStandardError = true };
-            using var p = Process.Start(start)!;
-            var output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
-            p.WaitForExit();
-            return (p.ExitCode, output);
+            using var output = new StringWriter();
+            var code = Program.Run(["app-self-test-cause", "--evidence", file], output);
+            return (code, output.ToString());
         }
         finally { File.Delete(file); }
     }
@@ -44,7 +42,7 @@ public sealed class AppSelfTestCauseTests
         var (code, output) = Judge(Evidence(1, ["holds nothing as the clear button in a text box of the question appears (held: True)"]));
 
         Assert.Equal(0, code);
-        Assert.Contains("failed check", output);
+        Assert.Equal("The installed self-test exited normally with 1 failed check(s): holds nothing as the clear button in a text box of the question appears (held: True); cause still requires review." + Environment.NewLine, output);
     }
 
     // The wrapper's own line that reads result.json's failed checks, run as the wrapper runs it, under strict mode, for the
@@ -94,8 +92,92 @@ public sealed class AppSelfTestCauseTests
     [Fact]
     public void A_crash_with_stderr_and_its_event_is_diagnosed_as_before()
     {
-        var (code, _) = Judge(Evidence(-1073741819, [], "boom", [new { processId = 9152, message = "Faulting application AgentBridge.exe" }]));
+        var (code, output) = Judge(Evidence(-1073741819, [], "boom", [new { processId = 9152, message = "Faulting application AgentBridge.exe" }]));
 
         Assert.Equal(0, code);
+        Assert.Equal("The failed installed self-test has stderr, exit code and app-process event evidence; cause still requires review." + Environment.NewLine, output);
+    }
+
+    [Fact]
+    public void A_pass_does_not_claim_a_failing_app_red_or_require_failure_fields()
+    {
+        var (code, output) = Judge(new { failed = false });
+        Assert.Equal(0, code);
+        Assert.Equal("The installed self-test passed; no failing-app RED was observed." + Environment.NewLine, output);
+    }
+
+    [Fact]
+    public void Multiple_failed_checks_keep_their_order_and_separator()
+    {
+        var (code, output) = Judge(Evidence(1, ["first", "second"]));
+        Assert.Equal(0, code);
+        Assert.Equal("The installed self-test exited normally with 2 failed check(s): first | second; cause still requires review." + Environment.NewLine, output);
+    }
+
+    [Fact]
+    public void Crash_evidence_takes_precedence_when_both_causes_are_present()
+    {
+        var (code, output) = Judge(Evidence(1, ["a check"], "boom", [new { processId = 9152, message = "crash" }]));
+        Assert.Equal(0, code);
+        Assert.Equal("The failed installed self-test has stderr, exit code and app-process event evidence; cause still requires review." + Environment.NewLine, output);
+    }
+
+    [Theory]
+    [InlineData(null, 9152, "boom", "crash")]
+    [InlineData(-1073741819, 9153, "boom", "crash")]
+    [InlineData(-1073741819, 9152, " ", "crash")]
+    [InlineData(-1073741819, 9152, "boom", " ")]
+    [InlineData(1, 9152, "", "")]
+    public void Incomplete_or_foreign_process_evidence_is_not_a_cause(int? exitCode, int eventPid, string stderr, string message)
+    {
+        var (code, output) = Judge(Evidence(exitCode, [], stderr, [new { processId = eventPid, message }]));
+        Assert.Equal(1, code);
+        Assert.Equal("ASSERTION FAILED: the failed installed self-test lacks app stderr, actual exit code, or app-process event-log cause; inspect app-exit-cause.json and app.stderr.log. Capture failures are evidence gaps, not a diagnosed cause." + Environment.NewLine, output);
+    }
+
+    [Fact]
+    public void Capture_errors_block_even_a_complete_crash()
+    {
+        var (code, _) = Judge(Evidence(-1073741819, [], "boom", [new { processId = 9152, message = "crash" }], ["event capture failed"]));
+        Assert.Equal(1, code);
+    }
+
+    [Fact]
+    public void Legacy_crash_evidence_without_optional_failed_checks_is_still_supported()
+    {
+        var (code, _) = Judge(new { failed = true, exitCode = -1073741819, processId = 9152, stderr = "boom",
+            events = new[] { new { processId = 9152, message = "crash" } }, captureErrors = Array.Empty<string>() });
+        Assert.Equal(0, code);
+    }
+
+    [Theory]
+    [InlineData("not-json")]
+    [InlineData("null")]
+    [InlineData("{}")]
+    [InlineData("""{"failed":"false"}""")]
+    [InlineData("""{"failed":true,"exitCode":1,"failedChecks":["a check"]}""")]
+    public void Malformed_or_incomplete_capture_is_an_explicit_input_failure(string json)
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"cause-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(file, json);
+            using var output = new StringWriter();
+            Assert.Equal(2, Program.Run(["app-self-test-cause", "--evidence", file], output));
+            Assert.Equal("app-self-test-cause: invalid or unreadable evidence; this is not behavioral RED." + Environment.NewLine, output.ToString());
+        }
+        finally { File.Delete(file); }
+    }
+
+    [Fact]
+    public void Missing_evidence_and_bad_arguments_fail_without_running_any_process()
+    {
+        using var output = new StringWriter();
+        Assert.Equal(2, Program.Run(["app-self-test-cause", "--evidence", Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))], output));
+        Assert.Equal("Diagnostic capture did not produce evidence; this is not behavioral RED." + Environment.NewLine, output.ToString());
+        Assert.Equal(2, Program.Run(["app-self-test-cause"], output));
+        Assert.Equal(2, Program.Run(["app-self-test-cause", "--other", "file"], output));
+        Assert.Equal(2, Program.Run(["app-self-test-cause", "--evidence", "file", "--evidence", "file"], output));
+        Assert.Equal(0, Program.Run(["app-self-test-cause", "--help"], output));
     }
 }

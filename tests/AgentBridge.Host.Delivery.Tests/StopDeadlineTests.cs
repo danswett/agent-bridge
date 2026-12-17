@@ -1,6 +1,7 @@
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -80,6 +81,7 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
             Assert.True(exclusion!.TryBeginCommit(out _));
             Assert.True(exclusion.TryCommit(new DepartureConnection(), 0, false, 0, out _));
         }
+        var clock = new DeadlineClock();
         var stopper = new StopService(gate, source, f.Processes, new NoBridge(), injector, control,
             new StopOptions
             {
@@ -87,12 +89,18 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
                 PlatformSupported = true,
                 Grace = TimeSpan.FromMilliseconds(20),
                 TerminateWait = TimeSpan.FromMilliseconds(20),
+                Time = clock,
             });
         var stopping = stopper.StopAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D") });
         try
         {
             if (!typingBusy && !departureBlocked) { await injector.Entered.Task.WaitAsync(Bound); }
-            var result = await stopping.WaitAsync(TimeSpan.FromSeconds(2));
+            if (!committed)
+            {
+                await clock.Armed.Task.WaitAsync(Bound);
+                clock.Advance(TimeSpan.FromMilliseconds(20));
+            }
+            var result = await stopping.WaitAsync(Bound);
             if (committed)
             {
                 Assert.Equal(StopOutcome.Busy, result.Outcome);
@@ -159,6 +167,18 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
             other.TrySetResult();
             if (typingBusy) { gate.DoneTyping(); }
             await stopping.WaitAsync(Bound);
+        }
+    }
+
+    sealed class DeadlineClock() : FakeTimeProvider(Fixture.T0)
+    {
+        public TaskCompletionSource Armed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            Armed.TrySetResult();
+            return timer;
         }
     }
 

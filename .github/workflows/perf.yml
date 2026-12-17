@@ -53,15 +53,24 @@ jobs:
           "## perf-hook, $rid (ms)`n" >> $env:GITHUB_STEP_SUMMARY
           $table >> $env:GITHUB_STEP_SUMMARY
       - name: bench-micro, BenchmarkDotNet over the hot paths
-        shell: pwsh
+        shell: bash
         run: |
-          $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'x64' }
-          $rid = if ($IsWindows) { "win-$arch" } else { "linux-$arch" }
-          $out = Join-Path $env:RUNNER_TEMP perf
-          dotnet run -c Release --project tests/AgentBridge.Benchmarks -- --filter '*' --artifacts (Join-Path $out bench-micro) --summary (Join-Path $out "bench-micro-$rid.json")
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          "## bench-micro, $rid`n" >> $env:GITHUB_STEP_SUMMARY
-          Get-ChildItem (Join-Path $out bench-micro results) -Filter '*-report-github.md' | Sort-Object Name | ForEach-Object { Get-Content $_.FullName >> $env:GITHUB_STEP_SUMMARY; '' >> $env:GITHUB_STEP_SUMMARY }
+          arch=x64
+          if [[ "${RUNNER_ARCH^^}" == ARM64 ]]; then arch=arm64; fi
+          if [[ "$RUNNER_OS" == Windows ]]; then rid="win-$arch"; else rid="linux-$arch"; fi
+          out="${RUNNER_TEMP//\\//}/perf"
+          summary="${GITHUB_STEP_SUMMARY//\\//}"
+          dotnet run -c Release --project tests/AgentBridge.Benchmarks -- --filter '*' --artifacts "$out/bench-micro" --summary "$out/bench-micro-$rid.json"
+          printf '## bench-micro, %s\n\n' "$rid" >> "$summary"
+          if [[ ! -d "$out/bench-micro/results" ]]; then
+            echo "Benchmark results directory is missing." >&2
+            exit 1
+          fi
+          shopt -s nullglob
+          for report in "$out"/bench-micro/results/*-report-github.md; do
+            cat "$report" >> "$summary"
+            printf '\n' >> "$summary"
+          done
       - name: Keep the numbers
         if: success() || failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -9,12 +9,12 @@ function Require([bool]$ok, [string]$what) { if (-not $ok) { $failures.Add($what
 $on = [regex]::Match($text, '(?ms)^on:\r?\n(.*?)^\S').Groups[1].Value
 Require ($on -notmatch '(?m)^  push:') 'pages.yml still triggers on push; it must deploy only from workflow_run'
 Require ($on -match '(?m)^  workflow_run:') 'pages.yml has no workflow_run trigger'
-Require ($on -match '(?m)^\s+workflows: \[CI\]') 'workflow_run must watch the CI workflow'
+Require ($on -match '(?m)^\s+workflows: \[CI, Full\]') 'workflow_run must watch the CI and Full workflows (the PWA jobs are in full.yml, and Pages waits for them)'
 Require ($on -match '(?m)^\s+types: \[completed\]') 'workflow_run must fire on completed'
 Require ($on -match '(?m)^\s+branches: \[main\]') 'workflow_run must be limited to main'
 Require ($on -match '(?ms)^  workflow_dispatch:.*?^\s+ref:') 'workflow_dispatch needs a ref input, for rollback'
 Require ($on -match "cron: '\*/5 \* \* \* \*'") 'Pages needs a five-minute named-job check'
-Require ($text -match '(?m)^run-name: .*Pages rollback.*Pages resume' -and $text -match 'event=workflow_dispatch&per_page=100' -and $text -match 'quality/pages-rollback\.ps1' -and $text -match '-RollbackStatus \$rollbackStatus') 'manual rollback must fence automatic deployment until a newer head or successful explicit resume'
+Require ($text -match '(?m)^run-name: .*Pages rollback.*Pages resume' -and $text -match 'event=workflow_dispatch&per_page=100' -and $text -match 'dotnet \$quality pages-rollback --history \$historyFile\.FullName' -and $text -match '-RollbackStatus \$rollbackStatus') 'manual rollback must fence automatic deployment until a newer head or successful explicit resume'
 
 $gate = [regex]::Match($text, '(?ms)^  gate:\r?\n(.*?)^  build:').Groups[1].Value
 $gateOutputs = [regex]::Match($gate, '(?ms)^    outputs:\r?\n(.*?)(?=^    \S)').Groups[1].Value
@@ -23,6 +23,8 @@ $permissions = [regex]::Match($gate, '(?ms)^    permissions:\r?\n(.*?)(?=^    \S
 $scopes = @($permissions -split '\r?\n' | ForEach-Object { ($_ -replace '\s+#.*$', '').Trim() } | Where-Object { $_ -and $_ -notmatch '^#' } | Sort-Object)
 Require ($text -match '(?m)^permissions: \{\}\r?$' -and $scopes.Count -eq 3 -and ($scopes -join ',') -ceq 'actions: read,contents: read,pages: read') 'the gate must have exactly actions:read, contents:read and pages:read with no inherited or added writes'
 $build = [regex]::Match($text, '(?ms)^  build:\r?\n(.*?)^  deploy:').Groups[1].Value
+Require ($gate -match 'release-full-run --repository \$env:GITHUB_REPOSITORY --sha \$sha' -and $gate -match 'release-full-run --sha \$sha --rows' -and $gate -match '-GetFull') 'Pages must use the native release FULL lookup and selection boundary for the exact commit'
+Require ($gate -match 'dotnet build tools/AgentBridge.Quality -c Release' -and $gate -match 'actions/cache@' -and $gate -notmatch '\. ./build/select-release-commit\.ps1') 'Pages must build the native boundary with a restore cache, not load its retired PowerShell helpers'
 Require ($build -cmatch "(?m)^    if: needs\.gate\.outputs\.deploy == 'true'\r?$") 'the build must wait for the gate deploy output'
 $deploy = [regex]::Match($text, '(?ms)^  deploy:\r?\n(.*)').Groups[1].Value
 $guard = [regex]::Match($deploy, '(?m)^\s+run: (if \(\$env:GITHUB_EVENT_NAME[^\r\n]+)').Groups[1].Value

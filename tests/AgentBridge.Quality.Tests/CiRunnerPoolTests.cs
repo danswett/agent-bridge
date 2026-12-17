@@ -1,0 +1,179 @@
+using System.Diagnostics;
+using System.Text.Json;
+using YamlDotNet.RepresentationModel;
+
+namespace AgentBridge.Quality.Tests;
+
+[Trait("Category", "Process")]
+public class CiRunnerPoolTests
+{
+    static YamlMappingNode Jobs()
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(
+            ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
+        return (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
+    }
+
+    static YamlMappingNode Pool() => (YamlMappingNode)Jobs()["runner-pool"];
+    static List<YamlMappingNode> Steps() => ((YamlSequenceNode)Pool()["steps"]).Children.Cast<YamlMappingNode>().ToList();
+    static string Text(YamlMappingNode node, string key) => node.Children.TryGetValue(new YamlScalarNode(key), out var value) ? value.ToString() : "";
+    static YamlMappingNode Step(string id) => Steps().Single(s => Text(s, "id") == id);
+    static object Runner(string pool, string status = "online", bool busy = false, bool rotated = false)
+        => new { status, busy, labels = new[] { "self-hosted", "Windows", "X64", rotated ? "removed" : "ab-ci", pool }.Select(name => new { name }) };
+
+    [Fact]
+    public void Missing_credentials_and_failed_or_skipped_pool_steps_keep_every_shard_hosted()
+    {
+        var outputs = (YamlMappingNode)Pool()["outputs"];
+        Assert.Equal("${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}", Text(outputs, "shards"));
+        var credentials = Step("pool-credentials");
+        Assert.StartsWith("vars.AB_CI_RUNNER_POOLS == 'true' && vars.AB_CI_SELF_HOSTED == 'true' && ", Text(credentials, "if"), StringComparison.Ordinal);
+        Assert.Equal("${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY != '' }}", Text((YamlMappingNode)credentials["env"], "HAS_POOL_KEY"));
+        Assert.Equal("steps.pool-credentials.outputs.available == 'true'", Text(Step("pool-token"), "if"));
+        Assert.Equal("read", Text((YamlMappingNode)Step("pool-token")["with"], "permission-administration"));
+        Assert.Equal("steps.pool-token.outcome == 'success'", Text(Step("runner-pool"), "if"));
+        foreach (var id in new[] { "pool-token", "runner-pool" })
+        {
+            Assert.Equal("true", Text(Step(id), "continue-on-error"));
+            Assert.Equal("1", Text(Step(id), "timeout-minutes"));
+        }
+        Assert.Contains("runner-pool", ((YamlSequenceNode)((YamlMappingNode)Jobs()["product"])["needs"]).Children.Select(n => n.ToString()));
+    }
+
+    // #5038 review: the token action keeps the App token in its job for the post-job revoke, so the key and token stay
+    // in a job that runs no repository code, holds no GITHUB_TOKEN permissions and hands on only the shard list.
+    [Fact]
+    public void The_pool_token_never_shares_a_job_with_repository_code()
+    {
+        Assert.Empty((YamlMappingNode)Pool()["permissions"]);
+        Assert.Equal(["shards"], ((YamlMappingNode)Pool()["outputs"]).Children.Keys.Select(k => k.ToString()));
+        Assert.All(Steps(), s => Assert.Matches(@"^(actions/create-github-app-token@[0-9a-f]{40})?$", Text(s, "uses")));
+        Assert.All(Steps(), s => Assert.DoesNotMatch(@"\./|tools[/\\]|\.ps1|dotnet", Text(s, "run")));
+        foreach (var job in Jobs().Children.Where(p => p.Key.ToString() != "runner-pool"))
+        {
+            var yaml = new StringWriter();
+            new YamlStream(new YamlDocument(job.Value)).Save(yaml, assignAnchors: false);
+            Assert.DoesNotContain("AB_CI_AUTOMATION_APP_PRIVATE_KEY", yaml.ToString(), StringComparison.Ordinal);
+            Assert.DoesNotContain("create-github-app-token", yaml.ToString(), StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [InlineData("push", 0, "[]")]
+    [InlineData("push", 1, "[1]")]
+    [InlineData("push", 3, "[1,2,3]")]
+    [InlineData("push", 5, "[1,2,3,4]")]
+    [InlineData("pull_request", 0, "[]")]
+    [InlineData("pull_request", 1, "[3]")]
+    [InlineData("pull_request", 3, "[3,4]")]
+    public void Only_idle_capacity_in_the_correct_pool_is_assigned_and_the_rest_overflows(string eventName, int count, string expected)
+    {
+        var pool = eventName == "push" ? "ab-ci-main" : "ab-ci-pr";
+        var pages = new[] {
+            new { runners = new[] { Runner(pool, busy: true), Runner(pool, status: "offline"), Runner(pool, rotated: true), Runner(pool == "ab-ci-main" ? "ab-ci-pr" : "ab-ci-main") } },
+            new { runners = Enumerable.Range(0, count).Select(_ => Runner(pool)).ToArray() },
+        };
+        Assert.Equal(expected, RunPool(eventName, JsonSerializer.Serialize(pages)).Shards);
+    }
+
+    [Theory]
+    [InlineData("not json", false)]
+    [InlineData("[{}]", false)]
+    [InlineData("[]", true)]
+    public void Api_errors_and_unreadable_inventory_fail_open_to_hosted(string pages, bool fail)
+        => Assert.Equal("[]", RunPool("push", pages, fail).Shards);
+
+    [Fact]
+    public void A_runner_labelled_for_both_pools_disables_self_hosting_even_with_other_idle_capacity()
+    {
+        var labels = new[] { "self-hosted", "windows", "x64", "ab-ci", "ab-ci-main", "ab-ci-pr" }.Select(name => new { name });
+        var pages = JsonSerializer.Serialize(new[] { new { runners = new object[] { new { status = "online", busy = false, labels }, Runner("ab-ci-pr") } } });
+        var result = RunPool("pull_request", pages);
+        Assert.Equal("[]", result.Shards);
+        Assert.Equal("Runner pool: ab-ci-main=0; ab-ci-pr=1; hosted fallback reason: overlapping runner pools", result.Summary);
+    }
+
+    [Theory]
+    [InlineData("push", 0, "no eligible runners")]
+    [InlineData("push", 2, "insufficient eligible runners")]
+    [InlineData("push", 4, "none")]
+    [InlineData("pull_request", 0, "no eligible runners")]
+    [InlineData("pull_request", 1, "insufficient eligible runners")]
+    [InlineData("pull_request", 2, "none")]
+    public void The_summary_counts_both_disjoint_idle_pools_and_explains_overflow(string eventName, int count, string reason)
+    {
+        var pool = eventName == "push" ? "ab-ci-main" : "ab-ci-pr";
+        var pages = JsonSerializer.Serialize(new[] { new { runners = new[] {
+            Runner(pool, busy: true), Runner(pool, status: "offline"), Runner(pool, rotated: true),
+            Runner(pool == "ab-ci-main" ? "ab-ci-pr" : "ab-ci-main"),
+        }.Concat(Enumerable.Range(0, count).Select(_ => Runner(pool))).ToArray() } });
+        var main = eventName == "push" ? count : 1;
+        var pr = eventName == "push" ? 1 : count;
+        Assert.Equal($"Runner pool: ab-ci-main={main}; ab-ci-pr={pr}; hosted fallback reason: {reason}",
+            RunPool(eventName, pages).Summary);
+    }
+
+    [Theory]
+    [InlineData("POOLS_ENABLED", "false", "runner pools disabled (legacy routing)")]
+    [InlineData("SELF_HOSTED", "false", "self-hosted disabled")]
+    [InlineData("CREDENTIALS", "skipped", "event not eligible for reserved pools")]
+    [InlineData("KEY_AVAILABLE", "false", "pool key absent")]
+    [InlineData("TOKEN", "failure", "token unavailable")]
+    [InlineData("INVENTORY", "failure", "runner inventory unavailable")]
+    public void Skipped_failed_and_timed_out_steps_report_unknown_counts_not_zero(string key, string value, string reason)
+    {
+        var result = RunPool("push", "[{\"runners\":[]}]", scenario: new Dictionary<string, string> { [key] = value });
+        Assert.Equal($"Runner pool: ab-ci-main=unknown; ab-ci-pr=unknown; hosted fallback reason: {reason}", result.Summary);
+    }
+
+    [Theory]
+    [InlineData("not json", false)]
+    [InlineData("[{}]", false)]
+    [InlineData("[]", true)]
+    public void Unreadable_inventory_has_a_fixed_reason_without_claiming_known_counts(string pages, bool fail)
+        => Assert.Equal("Runner pool: ab-ci-main=unknown; ab-ci-pr=unknown; hosted fallback reason: runner inventory unavailable",
+            RunPool("push", pages, fail).Summary);
+
+    static (string Shards, string Summary) RunPool(string eventName, string pages, bool fail = false,
+        IReadOnlyDictionary<string, string>? scenario = null)
+    {
+        var folder = Fixture.ScratchFolder();
+        try
+        {
+            var start = new ProcessStartInfo("pwsh") { RedirectStandardOutput = true, RedirectStandardError = true };
+            start.Environment.Remove("GH_TOKEN");
+            start.Environment.Remove("GITHUB_TOKEN");
+            start.Environment["EVENT"] = eventName;
+            start.Environment["POOL_PAGES"] = pages;
+            start.Environment["POOL_SCRIPT"] = Text(Step("runner-pool"), "run");
+            start.Environment["POOL_FAIL"] = fail ? "1" : "0";
+            start.Environment["GITHUB_OUTPUT"] = Path.Combine(folder, "output");
+            start.Environment["GITHUB_STEP_SUMMARY"] = Path.Combine(folder, "summary");
+            start.Environment["SUMMARY_SCRIPT"] = Text(Step("pool-summary"), "run");
+            foreach (var key in new[] { "POOLS_ENABLED", "SELF_HOSTED", "KEY_AVAILABLE" }) start.Environment[key] = "true";
+            foreach (var key in new[] { "CREDENTIALS", "TOKEN", "INVENTORY" }) start.Environment[key] = "success";
+            if (scenario is not null)
+                foreach (var pair in scenario) start.Environment[pair.Key] = pair.Value;
+            foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command",
+                """
+                $ErrorActionPreference = 'Stop'
+                function gh { $global:LASTEXITCODE = [int]$env:POOL_FAIL; $env:POOL_PAGES }
+                & ([scriptblock]::Create($env:POOL_SCRIPT))
+                $values = ConvertFrom-StringData (Get-Content $env:GITHUB_OUTPUT -Raw)
+                $env:MAIN_COUNT = $values.main; $env:PR_COUNT = $values.pr; $env:REASON = $values.reason
+                & ([scriptblock]::Create($env:SUMMARY_SCRIPT))
+                """ })
+                start.ArgumentList.Add(arg);
+            using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
+            var output = process.StandardOutput.ReadToEndAsync();
+            var error = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(30000)) { process.Kill(entireProcessTree: true); throw new TimeoutException("Runner pool test timed out."); }
+            Assert.True(process.ExitCode == 0, output.Result + error.Result);
+            var values = File.ReadAllLines(Path.Combine(folder, "output"))
+                .Select(line => line.Split('=', 2)).ToDictionary(pair => pair[0], pair => pair[1]);
+            return (values["shards"], File.ReadAllText(Path.Combine(folder, "summary")).Trim());
+        }
+        finally { Fixture.Delete(folder); }
+    }
+}

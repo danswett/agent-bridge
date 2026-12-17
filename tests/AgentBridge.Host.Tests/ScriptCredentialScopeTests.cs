@@ -90,7 +90,7 @@ public sealed class ScriptCredentialScopeTests : IDisposable
         if (state == "expired") { clock.Advance(TimeSpan.FromMinutes(1)); }
         if (state == "revoked") { credentials.RevokeScript("collector"); }
         var started = clock.GetUtcNow();
-        var token = credentials.Mint("session1", "launch1", 100, started, AgentProtocol.ScopeReadReplyLaunch);
+        var token = credentials.Mint("session1", "launch1", 100, started, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
         var replacement = Assert.IsType<AgentCredential>(credentials.Check(token,
             new ProcessAncestry([new PeerProcess(100, started, "agent.exe")], true)).Accepted);
 

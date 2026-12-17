@@ -14,14 +14,15 @@ public sealed class LiteLaunchLog : ILiteLaunches
     readonly Lock gate = new();
     readonly Dictionary<string, Entry> entries = new(StringComparer.Ordinal);
     readonly Func<string, SessionProcess?> process;
+    readonly Func<SessionProcess, bool>? ended;
     readonly string? path;
     readonly P256KeyPair? key;
     readonly Action<string> log;
     internal sealed record Entry(string Permissions, SessionProcess Process);
 
-    public LiteLaunchLog(Func<string, SessionProcess?> process, string? folder = null, P256KeyPair? key = null, Action<string>? log = null)
+    public LiteLaunchLog(Func<string, SessionProcess?> process, string? folder = null, P256KeyPair? key = null, Action<string>? log = null, Func<SessionProcess, bool>? ended = null)
     {
-        this.process = process; this.key = key; this.log = log ?? (_ => { });
+        this.process = process; this.ended = ended; this.key = key; this.log = log ?? (_ => { });
         path = folder is null ? null : Path.Combine(folder, FileName);
         if (path is null) { return; }
         try
@@ -62,14 +63,16 @@ public sealed class LiteLaunchLog : ILiteLaunches
 
     internal Entry? Capture(string session)
     {
-        lock (gate) { Prune(); return entries.GetValueOrDefault(session); }
+        lock (gate) { Prune(); return entries.TryGetValue(session, out var entry) && process(session) == entry.Process ? entry : null; }
     }
 
     public void Prune()
     {
         lock (gate)
         {
-            var dead = entries.Where(e => process(e.Key) != e.Value.Process).Select(e => e.Key).ToArray();
+            // Unknown discovery retains authenticated evidence, but Capture never grants it authority.
+            var dead = entries.Where(e => process(e.Key) is { Id: > 0, StartedAt: not null } current && current != e.Value.Process
+                || ended?.Invoke(e.Value.Process) == true).Select(e => e.Key).ToArray();
             foreach (var id in dead) { entries.Remove(id); }
             if (dead.Length > 0) { Save(); }
         }

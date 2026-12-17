@@ -11,7 +11,7 @@ internal sealed class FleetNameEnrollment(ISessionSource source, FleetNames name
     {
         var (id, name) = FleetNames.Validate(source, data);
         if (closed.IsCompleted) { throw new OperationCanceledException("session.rename: caller disconnected"); }
-        bool LocalDuplicate() => name.Length > 0 && source.Snapshot().Any(s => s.Id != id && names.Get(s.Id) == name);
+        bool LocalDuplicate() => name.Length > 0 && names.Find(source, name).Any(candidate => candidate != id);
         var duplicateStatus = LocalDuplicate() ? "present" : await CheckAccountAsync(id, name, closed);
         if (LocalDuplicate()) { duplicateStatus = "present"; }
         else if (duplicateStatus == "absent" && source.Held is not null) { duplicateStatus = "unknown"; }
@@ -34,7 +34,7 @@ internal sealed class FleetNameEnrollment(ISessionSource source, FleetNames name
         Task<FleetRosterSnapshot>? reading = null;
         try
         {
-            // A name-uniqueness decision never uses the shared registry read (fleet-session-registry.md, #1396).
+            // Require a fully published local view; this is not a new relay read or a uniqueness reservation.
             using (RegistryReads.Scope(true)) { reading = roster.ReadScopedAsync(cancel.Token); }
             var completed = await Task.WhenAny(reading, deadline, closed);
             if (closed.IsCompleted) { throw new OperationCanceledException("session.rename: caller disconnected"); }
@@ -52,8 +52,8 @@ internal sealed class FleetNameEnrollment(ISessionSource source, FleetNames name
             // Registry ids are the host-derived 16-hex form, not the full native session id.
             var self = HaContract.NodeId(id)["agent_bridge_".Length..];
             var live = snapshot.Machines.Where(m => m.Online).ToArray();
-            if (name.Length > 0 && live.Any(m => m.Sessions.Any(s => s.Name?.Trim() == name
-                && !(m.Id == machine && (s.Id == id || s.Id == self))))) { return "present"; }
+            if (name.Length > 0 && live.Any(m => FleetSessionIndex.FindName(m.Sessions, name).Any(s =>
+                !(m.Id == machine && (s.Id == id || s.Id == self))))) { return "present"; }
             return live.Any(m => m.Truncated) ? "unknown" : "absent";
         }
         catch (Exception e) when (e is IOException or InvalidOperationException or TimeoutException

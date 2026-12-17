@@ -1,7 +1,7 @@
 namespace AgentBridge.Host.Fleet;
 
-// Whether the caller of the current fleet read needs one that starts after its request (the send-time name fence
-// asks with `fresh: true`; docs/design/fleet-session-registry.md "One registry read for every local caller").
+// Whether the captured local view must match the latest stream and presence snapshots.
+// `fresh: true` refuses publication lag; it requests no new relay observation (docs/design/local-fleet-registry.md).
 // Flows with the async call, and is restored when the op returns.
 static class RegistryReads
 {

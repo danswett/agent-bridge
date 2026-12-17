@@ -264,10 +264,31 @@ public sealed class WorkerInjector : IConsoleInjector
             try
             {
                 await process.StandardInput.WriteAsync(plan.ToWorkerScript().AsMemory(), patience.Token);
-                process.StandardInput.Close();
+                // A plan with a final check keeps stdin open: the worker asks before each send, once attached.
+                if (plan.Final is null) { process.StandardInput.Close(); }
+                else { await process.StandardInput.FlushAsync(patience.Token); }
             }
             // A worker that has already gone is reported by its output below.
             catch (IOException) { }
+
+            string? stopped = null;
+            async Task AnswerAsync()
+            {
+                if (stopped is not null) { return; }
+                try { stopped = plan.Final!(); }
+                catch (Exception e)
+                {
+                    log($"injector final check failed: {e.GetType().Name}");
+                    stopped = "the final check failed";
+                }
+                try
+                {
+                    await process.StandardInput.WriteAsync((stopped is null ? "go\n" : "stop\n").AsMemory(), patience.Token);
+                    if (stopped is null) { await process.StandardInput.FlushAsync(patience.Token); }
+                    else { process.StandardInput.Close(); }
+                }
+                catch (IOException) { }
+            }
 
             void Read(string line)
             {
@@ -278,7 +299,11 @@ public sealed class WorkerInjector : IConsoleInjector
 
             try
             {
-                while (await process.StandardOutput.ReadLineAsync(patience.Token) is { } line) { Read(line); }
+                while (await process.StandardOutput.ReadLineAsync(patience.Token) is { } line)
+                {
+                    if (plan.Final is not null && line.StartsWith("ready ", StringComparison.Ordinal)) { await AnswerAsync(); }
+                    else { Read(line); }
+                }
                 await process.WaitForExitAsync(patience.Token);
             }
             catch (OperationCanceledException e)
@@ -295,6 +320,11 @@ public sealed class WorkerInjector : IConsoleInjector
                 var parts = final.Split(' ');
                 var stage = parts.Length > 1 ? parts[1] : "?";
                 var code = parts.Length > 2 && int.TryParse(parts[2], CultureInfo.InvariantCulture, out var c) ? c : 0;
+                // The host's final check refused, inside the worker's attach: nothing of that send went.
+                if (stage == "final" && stopped is not null)
+                {
+                    return evidence.Apply(wrote ? Interrupted($"stopped part way: {stopped}") : Nothing($"stopped before typing: {stopped}"));
+                }
                 // A later send held to the screen, refused after an earlier one went: what went
                 // stays, and nothing after it does.
                 if (wrote && (stage, code) == ("screen", 0)) { return evidence.Apply(Interrupted(ScreenChangedPartway)); }
@@ -325,7 +355,11 @@ public sealed class WorkerInjector : IConsoleInjector
 
     internal sealed class ReplyWriteEvidence(KeyPlan plan)
     {
-        readonly bool supported = plan.Sends is [{ Submit: SubmitKey.None }, { Text.Length: 0, Submit: SubmitKey.Enter or SubmitKey.Queue }];
+        readonly bool pasteOnly = plan.Sends is [{ Submit: SubmitKey.None }];
+        readonly bool supported = plan.Sends is [{ Submit: SubmitKey.None }] or
+            [{ Text.Length: 0, Submit: SubmitKey.Enter or SubmitKey.Queue or SubmitKey.Tab }] or
+            [{ Submit: SubmitKey.None }, { Text.Length: 0, Submit: SubmitKey.Enter or SubmitKey.Queue or SubmitKey.Tab }];
+        readonly int submitIndex = plan.Sends.Count - 1;
         int? text;
         bool? enter = false;
         bool writingText, writingEnter;
@@ -334,9 +368,9 @@ public sealed class WorkerInjector : IConsoleInjector
         {
             if (!supported) return;
             if (line == "writing 0") { writingText = true; text = null; }
-            else if (line == "wrote 0") { writingText = false; text = plan.Sends[0].Text.Length; }
-            else if (line == $"writing 1 {plan.Sends[1].Submit.ToString().ToLowerInvariant()}") { writingEnter = true; enter = null; }
-            else if (line == "wrote 1" && writingEnter) { writingEnter = false; enter = true; }
+            else if (line == "wrote 0" && !writingEnter) { writingText = false; text = plan.Sends[0].Text.Length; }
+            else if (!pasteOnly && line == $"writing {submitIndex} {plan.Sends[submitIndex].Submit.ToString().ToLowerInvariant()}") { writingEnter = true; enter = null; }
+            else if (line == $"wrote {submitIndex}" && writingEnter) { writingEnter = false; enter = true; }
             else if (line.StartsWith("fail partial ", StringComparison.Ordinal)
                 && int.TryParse(line.AsSpan(13), CultureInfo.InvariantCulture, out var records) && records >= 0)
             {
@@ -349,7 +383,7 @@ public sealed class WorkerInjector : IConsoleInjector
         public InjectionResult Apply(InjectionResult result) => !supported ? result : result with
         {
             TextWritten = text,
-            EnterWritten = plan.Sends[1].Submit == SubmitKey.Enter ? enter : null,
+            EnterWritten = pasteOnly || plan.Sends[submitIndex].Submit == SubmitKey.Enter ? enter : null,
             SubmitWritten = enter,
             TextFingerprint = text is { } count ? InjectionResult.Fingerprint(plan.Sends[0].Text[..count]) : null,
         };

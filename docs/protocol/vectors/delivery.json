@@ -1,5 +1,5 @@
 {
-  "about": "Local delivery envelope helpers, not channel requests or sender authority.",
+  "about": "Local delivery envelope and typed relay result helpers, not channel requests or sender authority.",
   "spec": "../message-delivery.md",
   "generatedBy": "tests/AgentBridge.Protocol.Tests/ProtocolVectors.cs",
   "contexts": {},
@@ -115,6 +115,289 @@
               "n": 5
             },
             "lengthMismatch": false
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "RelayMessageCorrelation": {
+      "direction": "local",
+      "valid": [
+        {
+          "name": "bound-operation",
+          "json": {
+            "account": "12345",
+            "host": "53d1997f0a1b2c3d4e5f60718293a4b5",
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-account",
+          "json": {
+            "account": 42,
+            "host": "53d1997f0a1b2c3d4e5f60718293a4b5",
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "RelayMessageReceipt": {
+      "direction": "local",
+      "valid": [
+        {
+          "name": "bound-operation",
+          "json": {
+            "correlation": {
+              "account": "12345",
+              "host": "53d1997f0a1b2c3d4e5f60718293a4b5",
+              "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+              "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+            }
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-correlation",
+          "json": {
+            "correlation": "wrong"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "RelayMessageQueued": {
+      "direction": "local",
+      "valid": [
+        {
+          "name": "queued",
+          "json": {
+            "correlation": {
+              "account": "12345",
+              "host": "53d1997f0a1b2c3d4e5f60718293a4b5",
+              "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+              "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+            }
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-correlation",
+          "json": {
+            "correlation": "wrong"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "RelayMessageAtHost": {
+      "direction": "local",
+      "valid": [
+        {
+          "name": "delivered-to-host",
+          "json": {
+            "correlation": {
+              "account": "12345",
+              "host": "53d1997f0a1b2c3d4e5f60718293a4b5",
+              "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+              "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+            }
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-correlation",
+          "json": {
+            "correlation": "wrong"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "RelayMessageAtSession": {
+      "direction": "local",
+      "valid": [
+        {
+          "name": "delivered-to-session",
+          "json": {
+            "correlation": {
+              "account": "12345",
+              "host": "53d1997f0a1b2c3d4e5f60718293a4b5",
+              "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+              "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+            }
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-correlation",
+          "json": {
+            "correlation": "wrong"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "RelayMessageFailed": {
+      "direction": "local",
+      "valid": [
+        {
+          "name": "failed",
+          "json": {
+            "reason": "target-ended",
+            "correlation": {
+              "account": "12345",
+              "host": "53d1997f0a1b2c3d4e5f60718293a4b5",
+              "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+              "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+            }
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-reason",
+          "json": {
+            "reason": 42,
+            "correlation": {
+              "account": "12345",
+              "host": "53d1997f0a1b2c3d4e5f60718293a4b5",
+              "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+              "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+            }
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "RelayMessageUnknown": {
+      "direction": "local",
+      "valid": [
+        {
+          "name": "unknown",
+          "json": {
+            "correlation": {
+              "account": "12345",
+              "host": "53d1997f0a1b2c3d4e5f60718293a4b5",
+              "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+              "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+            }
+          }
+        },
+        {
+          "name": "future-state",
+          "json": {
+            "state": "future-state",
+            "correlation": {
+              "account": "12345",
+              "host": "53d1997f0a1b2c3d4e5f60718293a4b5",
+              "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+              "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+            }
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-state",
+          "json": {
+            "correlation": {
+              "account": "12345",
+              "host": "53d1997f0a1b2c3d4e5f60718293a4b5",
+              "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+              "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+            },
+            "state": 42
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "RelayMessageExpiredRetention": {
+      "direction": "local",
+      "valid": [
+        {
+          "name": "expired-retention",
+          "json": {
+            "correlation": {
+              "account": "12345",
+              "host": "53d1997f0a1b2c3d4e5f60718293a4b5",
+              "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+              "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+            }
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-correlation",
+          "json": {
+            "correlation": "wrong"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "RelayMessageUnavailable": {
+      "direction": "local",
+      "valid": [
+        {
+          "name": "unavailable",
+          "json": {
+            "correlation": {
+              "account": "12345",
+              "host": "53d1997f0a1b2c3d4e5f60718293a4b5",
+              "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+              "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+            }
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-correlation",
+          "json": {
+            "correlation": "wrong"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "RelayMessageRefused": {
+      "direction": "local",
+      "valid": [
+        {
+          "name": "refused",
+          "json": {
+            "error": "unsupported",
+            "correlation": {
+              "account": "12345",
+              "host": "53d1997f0a1b2c3d4e5f60718293a4b5",
+              "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+              "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+            }
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-error",
+          "json": {
+            "error": 42,
+            "correlation": {
+              "account": "12345",
+              "host": "53d1997f0a1b2c3d4e5f60718293a4b5",
+              "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+              "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+            }
           },
           "refusedBy": "parse"
         }
