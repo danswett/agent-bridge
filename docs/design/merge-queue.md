@@ -82,9 +82,12 @@ to meet the target:
   `merge_group` run already falls to `ubuntu-latest`. Hosted runners also skip the main pool's queue (§8). A test
   pins this.
 - `quality-gate` judges ring 0's selected set exactly as it does for a draft PR.
-- No release, publish, sign, packaging or coalesce job runs for `merge_group`. Slice 1 checks every such job's
-  `if:` (26 test `github.event_name == 'push'` today) and adds a fixture asserting that none is selected for
-  `merge_group`.
+- No release, publish, sign, packaging or coalesce job runs for `merge_group`. Most such gates test
+  `github.event_name == 'push'`, but several are negative: `APP_RELEASE`, `APP_SIGNING` (`ci.yml:70,75`), the
+  Arm64 installer leg (`:1325`), `app-installer` (`:1673`) and the publish job and its environment (`:1799,1837`)
+  test `event_name != 'pull_request' && != 'schedule'`, so a `merge_group` run would count as a release. Slice 1
+  adds `merge_group` to each negative gate (or treats it as `pull_request` there), and a test asserts that no
+  release, signing or publish job, step or environment is selected for `merge_group`.
 - `full.yml` keeps no `merge_group` trigger. R1 stays post-merge (`full.yml:5`; ruling A, Dec 13).
 
 Main CI then runs **once per batch**, on the push GitHub makes, as today. R1 follows that push. A batch is
