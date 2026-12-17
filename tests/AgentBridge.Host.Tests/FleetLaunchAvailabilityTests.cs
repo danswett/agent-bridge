@@ -7,6 +7,7 @@ using AgentBridge.Host.Lite;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 public sealed class FleetLaunchAvailabilityTests : IDisposable
@@ -52,18 +53,30 @@ public sealed class FleetLaunchAvailabilityTests : IDisposable
         Assert.Equal(0, link.Launches);
     }
 
+    // Owner (Dec 14): never refused for the host's own bookkeeping. A roster that can't be read twice skips only the availability precheck;
+    // it never falls back to presence, which still has to name the target.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task An_unavailable_or_invalidated_native_roster_never_falls_back_to_presence(bool invalidated)
+    public async Task An_unavailable_or_invalidated_native_roster_skips_only_the_availability_precheck(bool invalidated)
     {
         var (sender, caller, link, roster, _) = Open(true);
         roster.Unavailable = !invalidated;
         roster.Invalidated = invalidated;
         var result = await sender.SendAsync(caller, Input(), CancellationToken.None);
 
-        Assert.Equal((LaunchOutcome.Refused, "roster-unavailable"), (result.Result.Outcome, result.Reason));
-        Assert.Equal(2, roster.Reads);
+        Assert.Equal((LaunchOutcome.Started, 2, 1), (result.Result.Outcome, roster.Reads, link.Launches));
+    }
+
+    [Fact]
+    public async Task An_unread_roster_still_sends_nothing_to_a_host_presence_does_not_name()
+    {
+        var (sender, caller, link, roster, _) = Open(true);
+        roster.Unavailable = true;
+        link.Presence = [];
+        var result = await sender.SendAsync(caller, Input(), CancellationToken.None);
+
+        Assert.Equal((LaunchOutcome.Refused, "target-offline"), (result.Result.Outcome, result.Reason));
         Assert.Equal(0, link.Launches);
     }
 
@@ -76,6 +89,36 @@ public sealed class FleetLaunchAvailabilityTests : IDisposable
         var result = await sender.SendAsync(caller, Input(), CancellationToken.None);
 
         Assert.Equal((LaunchOutcome.Started, 5, 1), (result.Result.Outcome, roster.Reads, link.Launches));
+    }
+
+    // #7659 follow-up: a registry that is not ready yet is waited out too; one the relay cannot serve (unsupported) is not.
+    [Theory]
+    [InlineData("refused: local fleet registry unavailable: not-ready", 5, null)]
+    [InlineData("refused: local fleet registry unavailable: unsupported: relay does not advertise registryStreamV1", 2, "roster-registryUnavailable")]
+    public async Task Only_a_transient_registry_reason_is_waited_out(string message, int reads, string? unread)
+    {
+        string? refused = null;
+        var (sender, caller, link, roster, _) = Open(true, refused: why => refused = why);
+        (roster.PendingReads, roster.PendingMessage) = (4, message);
+        var result = await sender.SendAsync(caller, Input(), CancellationToken.None);
+
+        Assert.Equal((LaunchOutcome.Started, reads, 1, unread), (result.Result.Outcome, roster.Reads, link.Launches, refused));
+    }
+
+    // #7659 follow-up: a read that stays pending is waited out only until the same 30 s deadline, then the launch is sent unchecked.
+    [Fact]
+    public async Task A_roster_read_pending_past_the_deadline_stops_waiting()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        string? refused = null;
+        var (sender, caller, link, roster, _) = Open(true, clock, why => refused = why);
+        roster.PendingReads = int.MaxValue;
+        var send = sender.SendAsync(caller, Input(), CancellationToken.None);
+        for (var i = 0; i < 400 && !send.IsCompleted; i++) { clock.Advance(FleetRemoteLaunchSender.PendingRetry); await Task.Delay(1); }
+        var result = await send;
+
+        Assert.Equal((LaunchOutcome.Started, 1, "roster-publicationPending"), (result.Result.Outcome, link.Launches, refused));
+        Assert.InRange(roster.Reads, 100, 125);
     }
 
     // Dec 15: a refused roster read says which refusal it was, in a fixed word, never the message.
@@ -117,7 +160,7 @@ public sealed class FleetLaunchAvailabilityTests : IDisposable
         Assert.Equal(0, link.Launches);
     }
 
-    (FleetRemoteLaunchSender, AgentCredential, Link, Roster, Mode) Open(bool online)
+    (FleetRemoteLaunchSender, AgentCredential, Link, Roster, Mode) Open(bool online, TimeProvider? clock = null, Action<string>? refused = null)
     {
         var credentials = new AgentCredentials(folder, "machine");
         var started = DateTimeOffset.UtcNow;
@@ -129,7 +172,7 @@ public sealed class FleetLaunchAvailabilityTests : IDisposable
         var mode = new Mode();
         var point = key.ExportParameters(false).Q;
         var sender = new FleetRemoteLaunchSender(link, credentials, mode,
-            () => (new EcdsaEnvelopeSigner(key), [4, .. point.X!, .. point.Y!])) { AvailabilityRoster = roster };
+            () => (new EcdsaEnvelopeSigner(key), [4, .. point.X!, .. point.Y!]), clock) { AvailabilityRoster = roster, RosterRefused = refused };
         return (sender, caller, link, roster, mode);
     }
 
@@ -143,6 +186,7 @@ public sealed class FleetLaunchAvailabilityTests : IDisposable
         public Action? DuringRead;
         public bool Unavailable, Invalidated;
         public int FailReads, PendingReads;
+        public string PendingMessage = "refused: local fleet registry update is still being published";
         public AgentCredentials? Credentials;
         public async Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => (await ReadScopedAsync(ct)).Machines;
         public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct)
@@ -150,7 +194,7 @@ public sealed class FleetLaunchAvailabilityTests : IDisposable
             Reads++;
             Assert.True(RegistryReads.FreshRequested);
             DuringRead?.Invoke();
-            if (Reads <= PendingReads) { throw new InvalidOperationException("refused: local fleet registry update is still being published"); }
+            if (Reads <= PendingReads) { throw new InvalidOperationException(PendingMessage); }
             if (Unavailable || Reads <= FailReads) { throw new InvalidOperationException("fixture registry unavailable"); }
             return Task.FromResult(new FleetRosterSnapshot(Account,
                 [new(Target, online, [], LastSeen: DateTimeOffset.UtcNow)])

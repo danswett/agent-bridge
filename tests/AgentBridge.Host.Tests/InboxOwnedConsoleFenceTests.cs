@@ -1,6 +1,7 @@
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Inbox.Store;
+using AgentBridge.Protocol;
 using AgentBridge.Transport.Tests;
 using Xunit;
 
@@ -46,17 +47,51 @@ public sealed class InboxOwnedConsoleFenceTests : IDisposable
         var unbound = new InboxOwnedConsoleFence(inner, _ => throw new InvalidOperationException("discovery"), Owners(inbox), logged.Add);
         Assert.Equal(InjectionStatus.NothingTyped, (await unbound.InjectAsync(20, Keys())).Status);
 
-        var fence = Fence(inbox, new() { [10] = ["owned"], [20] = ["legacy"] });
+        var fence = Fence(inbox, new() { [10] = ["owned"], [20] = ["legacy"], [30] = ["theirs"] });
         Assert.Equal(InjectionStatus.Typed, (await fence.InjectAsync(20, Keys())).Status);
-        // Signed out, the store on disk cannot be read, and its keepers may still hold sessions: nothing is typed, legacy or not.
+        // #7788: signed out, the store on disk is read read-only for its rows, and its keepers may still hold sessions: only those are fenced.
         account = null;
         Assert.Equal(InjectionStatus.NothingTyped, (await fence.InjectAsync(10, Keys())).Status);
-        Assert.Equal(InjectionStatus.NothingTyped, (await fence.InjectAsync(20, Keys())).Status);
-        // Likewise another account's store beside the signed-in one's.
+        Assert.Equal(InjectionStatus.Typed, (await fence.InjectAsync(20, Keys())).Status);
+        // Likewise another account's store beside the signed-in one's: its row fences, its absence does not.
         account = "acct";
-        Directory.CreateDirectory(Path.GetDirectoryName(InboxStore.FileOf(root, "other"))!);
+        using (var other = InboxStore.Open(root, "other", () => DateTimeOffset.UtcNow))
+        { Assert.Null(other.SetOwner("theirs", InputOwner.Legacy, InputOwner.Inbox)); }
+        Assert.Equal(InjectionStatus.NothingTyped, (await fence.InjectAsync(30, Keys())).Status);
+        Assert.Equal(InjectionStatus.Typed, (await fence.InjectAsync(20, Keys())).Status);
+        Assert.Null(inbox.Attention);
+        // A store that cannot be read even read-only still refuses every session, and is host attention.
+        Directory.CreateDirectory(Path.Combine(root, new string('b', 32)));
         Assert.Equal(InjectionStatus.NothingTyped, (await fence.InjectAsync(20, Keys())).Status);
-        Assert.Equal(["inject 20"], inner.Calls);
+        Assert.StartsWith("Inbox store unreadable", inbox.Attention);
+        Assert.Equal(["inject 20", "inject 20", "inject 20"], inner.Calls);
+    }
+
+    // #7788: the signed-in account's store that cannot open (here a schema it refuses) still answers ownership read-only, while inbox
+    // delivery to its sessions stays unavailable and the fault is host attention.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task The_signed_in_store_that_cannot_open_still_fences_its_sessions_and_delivery_stays_unavailable()
+    {
+        using (var first = new HostInbox(root, () => account, () => DateTimeOffset.UtcNow))
+        { Assert.Null(first.OrCreate()!.SetOwner("owned", InputOwner.Legacy, InputOwner.Inbox)); }
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={InboxStore.FileOf(root, "acct")};Pooling=False"))
+        {
+            db.Open();
+            using var command = db.CreateCommand();
+            command.CommandText = "PRAGMA user_version=99";
+            command.ExecuteNonQuery();
+        }
+        List<string> raised = [];
+        using var inbox = new HostInbox(root, () => account, () => DateTimeOffset.UtcNow, raised.Add);
+        var fence = Fence(inbox, new() { [10] = ["owned"], [20] = ["legacy"] });
+
+        Assert.Equal(InjectionStatus.NothingTyped, (await fence.InjectAsync(10, Keys())).Status);
+        Assert.Equal(InjectionStatus.Typed, (await fence.InjectAsync(20, Keys())).Status);
+        Assert.StartsWith("Inbox store for the signed-in account cannot open", inbox.Attention);
+        Assert.Single(raised); // raised once, not per read
+        var delivery = new HostInboxDelivery(inbox, () => account, () => null, (_, _) => Task.FromResult(true), () => DateTimeOffset.UtcNow, logged.Add);
+        var reply = await delivery.ReplyAsync(new() { Id = "owned", Request = Guid.NewGuid().ToString(), Text = "next" }, "phone", default);
+        Assert.Equal((AnswerOutcome.Busy, "inbox:unavailable"), (reply.Outcome, reply.Reason));
     }
 
     // The production layout once a keeper has drained: KeeperCommand's drain-locks folder sits beside the stores. It is not another

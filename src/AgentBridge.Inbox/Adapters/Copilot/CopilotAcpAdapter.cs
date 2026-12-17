@@ -52,6 +52,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     readonly Dictionary<Guid, Asked> questions = [];
     // Reserved before the response is written, so a retry shares the one attempt and a conflicting fingerprint never claims a question.
     readonly Dictionary<Guid, (string Fingerprint, Task<AdapterResult> Result)> answers = [];
+    // Answer operations whose question-resolved evidence was seen, so the keeper's query can settle them answer-resolved (headless ask_user Q2).
+    readonly HashSet<Guid> answerResolved = [];
     // Answered questions awaiting the agent's tool_call_update for their tool call: the correlated evidence that it took the answer. Only an
     // update that shows the call progressing counts (the call is blocked on the request until the response reaches the agent; a pending one
     // proves nothing). One seen while the response is still being written is kept, and counts once that write succeeds.
@@ -71,6 +73,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     Turn? current, writing; // writing: its prompt write has started; current: written, awaiting its stopReason
     bool early, quiesced, lost; // early: turn content arrived for `writing` before its write completed
     long cursor, turns;
+    DateTimeOffset since; // when `current`'s prompt was written
+    public Func<DateTimeOffset> Clock { get; init; } = () => DateTimeOffset.UtcNow;
+    // The turn every next prompt waits on (one prompt per turn): its id, when its prompt was written, and how many prompts are held behind
+    // it. Null between turns. A turn that never ends (an agent looping, a lost response) holds them all, so the keeper watches this (KeeperWatch).
+    public (string Turn, DateTimeOffset Since, int Held)? Running { get { lock (gate) { return current is { } t ? (t.Id, since, held.Count) : null; } } }
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public bool CanLoadSession { get; private set; }
     // promptCapabilities.image from initialize: whether an attached image may go inline rather than as a link to its staged copy.
@@ -82,14 +89,28 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // still completes, with no session, so the keeper sends nothing and ends.
     public string? ResumeFailure { get { lock (gate) { return resumeFailure; } } }
     string? resumeFailure;
+    // F25 #7807: initialize and session/new (or session/load) must be answered within this, or negotiation fails with a TimeoutException
+    // (its owner then ends the runtime, which fails the requests still waiting). Null: no bound, as long as the runtime runs.
+    public TimeSpan? NegotiateWithin { get; init; }
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
     {
-        lock (gate) { negotiation ??= NegotiateOnceAsync(); }
+        lock (gate) { negotiation ??= Bounded(NegotiateOnceAsync()); }
         var n = await negotiation.WaitAsync(ct);
         lock (gate) { return n with { Snapshot = new(current?.Id, new HashSet<Guid>(questions.Keys)) }; }
     }
     // What an open question shows a person: the tool call's title and kind, and the options the agent offered. Null once resolved.
     public AcpQuestion? Question(Guid questionId) { lock (gate) { return questions.GetValueOrDefault(questionId)?.Question; } }
+    async Task<Negotiation> Bounded(Task<Negotiation> work)
+    {
+        if (NegotiateWithin is not { } within) { return await work; }
+        try { return await work.WaitAsync(within); }
+        catch (TimeoutException)
+        {
+            // The abandoned negotiation fails once the transport closes; observed here, never left unobserved.
+            _ = work.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            throw new TimeoutException($"acp:negotiation-timeout: the agent did not answer within {within.TotalSeconds:0} s");
+        }
+    }
     // https://agentclientprotocol.com/protocol/v1/initialization (version 1) then /session-setup (session/new; cwd is required).
     async Task<Negotiation> NegotiateOnceAsync()
     {
@@ -210,7 +231,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                         : null);
                     if (early is null)
                     {
-                        if (answers.Count >= capacity) { answers.Remove(answers.First(a => a.Value.Result.IsCompleted).Key); }
+                        if (answers.Count >= capacity) { var evicted = answers.First(a => a.Value.Result.IsCompleted).Key; answers.Remove(evicted); answerResolved.Remove(evicted); }
                         questions.Remove(questionId); // claimed: no second answer or cancel can respond to the same request
                         holdPrompts++; // and no next prompt (which may reuse its native id) is written before its response
                         Retire(questionId, asked.Turn);
@@ -274,7 +295,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         // Turn content counts only from the start of this prompt's write, and only once the write succeeded.
         lock (gate)
         {
-            (current, writing, turn.Op.Now.State) = (turn, null, early ? RuntimeIngested : ProviderAdmitted);
+            (current, writing, turn.Op.Now.State, since) = (turn, null, early ? RuntimeIngested : ProviderAdmitted, Clock());
             Emit("turn-start", turn, ProviderAdmitted); if (early) { Emit("ingested", turn, RuntimeIngested); }
         }
         turn.Op.Admission.TrySetResult(new(Outcome.Admitted, turn.Id, State: ProviderAdmitted));
@@ -380,8 +401,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             foreach (var e in batch) { yield return e; afterCursor = e.Cursor; }
         }
     }
-    public Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct) { lock (gate) { return Task.FromResult(!ops.TryGetValue(operationId, out var op)
-        ? new AdapterResult(Outcome.Unknown, Reason: "unknown-operation") : new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Now.Turn, op.Now.Reconciling ? "reconciling" : null, State: op.Now.State)); } }
+    // An answer operation is known by its one written attempt: admitted, then answer-resolved once its correlated evidence is seen; its NativeId is
+    // the answered one, so the keeper journal matches it to the admission it recorded.
+    public Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct) { lock (gate) { return Task.FromResult(ops.TryGetValue(operationId, out var op)
+        ? new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Now.Turn, op.Now.Reconciling ? "reconciling" : null, State: op.Now.State)
+        : answers.TryGetValue(operationId, out var a) && a.Result is { IsCompletedSuccessfully: true, Result: { Outcome: Outcome.Answered } answered }
+            ? new AdapterResult(Outcome.Evidence, answered.NativeId, State: answerResolved.Contains(operationId) ? AnswerResolved : ProviderAdmitted)
+        : new AdapterResult(Outcome.Unknown, Reason: "unknown-operation")); } }
     // Quiesce stops new prompts; held work keeps custody. Resume only for this runtime incarnation.
     public Task QuiesceAsync(CancellationToken ct) { lock (gate) { quiesced = true; } return Task.CompletedTask; }
     public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => runtimeEpoch != RuntimeEpoch ? throw new InvalidOperationException("stale:runtime-epoch") : Resume();
@@ -532,7 +558,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         Interlocked.Exchange(ref changed, new(TaskCreationOptions.RunContinuationsAsynchronously)).SetResult();
     }
     // Under gate: the agent took the answer (its tool call moved on after the response was written).
-    void Resolved(string call, Resolving r) { resolving.Remove(call); Emit("question-resolved", null, AnswerResolved, r.Question, r.Op); }
+    void Resolved(string call, Resolving r) { resolving.Remove(call); if (answers.ContainsKey(r.Op)) { answerResolved.Add(r.Op); } Emit("question-resolved", null, AnswerResolved, r.Question, r.Op); }
     static Task<AdapterResult> Done(Outcome outcome, string reason, ReceiptState? state = null) => Task.FromResult(new AdapterResult(outcome, Reason: reason, ProvenNoEffect: true, State: state));
 }
 

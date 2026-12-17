@@ -104,7 +104,7 @@ public sealed class StopOptions
 //     arrives, before typing and before terminating; never an elevated or another user's
 //     process. One delivery per session at a time: ending holds the session's DeliveryGate
 //     claim throughout, so no answer or reply is typed into a session being ended.
-public sealed class StopService : ISessionStopper
+public sealed partial class StopService : ISessionStopper
 {
     static readonly KeyPlan ExitKeys = new([new KeySend("/exit", true, CopilotPlanner.ReplyEnterDelayMs, 0)]);
     // The longest an end waits on its one extra screen read to keep a draft.

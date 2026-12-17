@@ -34,10 +34,11 @@ public static class SlotLayout
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException) { return false; }
     }
 
-    // A native (Update.exe) install replaces root\current, which slots and the stable entry no longer run from: refused
-    // once the setting is on or a slot layout exists, never on the [slot-apply-v1] marker alone, which every hostw carries.
-    public static bool RefusesNativeApply(string root) => ActivationOn(root)
-        || File.Exists(Path.Combine(root, "active-slot.json")) || File.Exists(Path.Combine(root, "stable-entry.json"));
+    // A native (Update.exe) install replaces root\current, which slots no longer run from: refused once the setting is on
+    // or a slot is active (its pointer), never on the [slot-apply-v1] marker alone, which every hostw carries. Not for the
+    // bootstrap ledger (stable-entry.json) alone (#7820): without a pointer the root aliases resolve current, which is
+    // then what runs, after slots were turned off or a first attempt that failed past the ledger.
+    public static bool RefusesNativeApply(string root) => ActivationOn(root) || File.Exists(Path.Combine(root, "active-slot.json"));
 
     static void NoLinks(string path)
     {

@@ -23,16 +23,108 @@ public sealed class KeeperDrainTests : IDisposable
     KeeperDrain? Drain(InboxStore store, string session = "ls", IInboxAdapter? runtime = null) =>
         KeeperDrain.TryOpen(Path.Combine(root, "locks"), store, "acct", session, runtime ?? this.runtime, () => now);
 
-    Envelope E(string session = "ls")
+    Envelope E(string session = "ls", Schedule schedule = Schedule.NextEligibleBoundary)
     {
         var bytes = Encoding.UTF8.GetBytes("hi " + ++seq);
         return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, E1), stream, 1, seq, Verb.Append, MessageClass.Normal,
-            Schedule.NextEligibleBoundary, null, null, null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
+            schedule, null, null, null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
             new(OriginKind.Agent, "pc", "s1"));
     }
 
     // Host-side admission: an append to the account store, nothing else.
     static Guid Admit(InboxStore store, Envelope e) { Assert.Equal(S.Queued, store.Admit(e).Receipt!.State); return e.Fields.OperationId; }
+
+    readonly Guid answers = Guid.NewGuid();
+    long answerSeq;
+
+    // A person's answer to question q in turn t1, on the person's own stream.
+    Envelope Answer(Guid q, string session = "ls")
+    {
+        var bytes = Encoding.UTF8.GetBytes("""{"choice":"yes"}""");
+        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, E1), answers, 1, ++answerSeq, Verb.Answer, MessageClass.Normal,
+            Schedule.NextEligibleBoundary, "t1", 0, q, "application/json", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
+            new(OriginKind.Person, "pc", null));
+    }
+
+    // FABLE step 7: a lead's cancel of turn `turn`, on its own stream.
+    Envelope Cancel(string turn = "t1")
+    {
+        var bytes = Array.Empty<byte>();
+        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new("ls", AddressMode.Exact, E1), answers, 1, ++answerSeq, Verb.CancelTurn, MessageClass.Normal,
+            Schedule.NextTurn, turn, 0, null, "text/plain", 0, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
+            new(OriginKind.Agent, "pc", "lead"));
+    }
+
+    // FABLE step 7: a turn cancel cannot wait behind the prompt the open turn holds, so the controls sweep takes it while the pass waits;
+    // a cancel naming a turn no longer running is stale with no effect and never reaches the runtime.
+    [Fact]
+    public async Task A_cancel_is_dispatched_while_the_pass_waits_and_a_stale_one_never_reaches_the_runtime()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        runtime.Boundary = false;
+        var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var a = Admit(host, E(schedule: Schedule.NextTurn));
+        var pass = drain.DrainAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var ops = new[] { Cancel(), Cancel("t0") }.Select(c => { Assert.Equal(S.CancelRequested, host.Admit(c).Receipt!.State); return c.Fields.OperationId; }).ToArray();
+        await drain.DrainAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(pass.IsCompleted);
+        Assert.Equal([ops[0]], runtime.Cancels);
+        Assert.Equal(new Receipt(S.Cancelled, false, "cancelled"), host.Outcome(ops[0])!.Value.Receipt);
+        Assert.Equal(new Receipt(S.RejectedStale, false, "stale:turn"), host.Outcome(ops[1])!.Value.Receipt);
+        held.SetResult(new(Outcome.Admitted, "native"));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(a)!.Value.Receipt.State);
+        Assert.Equal([ops[0]], runtime.Cancels); // never sent twice
+    }
+
+    // ACP proves no ownership through the effect, so its cancel stays unknown and reconciling; a turn already over is already-completed.
+    [Theory]
+    [InlineData(Outcome.CancelUnknown, S.CancelUnknown, true)]
+    [InlineData(Outcome.AlreadyCompleted, S.AlreadyCompleted, false)]
+    [InlineData(Outcome.Unknown, S.CancelUnknown, true)]
+    public async Task A_cancels_runtime_result_settles_its_receipt(Outcome outcome, S state, bool reconciling)
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        runtime.CancelResult = new(outcome, "t1", "r");
+        var c = Cancel();
+        host.Admit(c);
+        await drain.DrainAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        await drain.DrainAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal((state, reconciling), (host.Outcome(c.Fields.OperationId)!.Value.Receipt.State, host.Outcome(c.Fields.OperationId)!.Value.Receipt.Reconciling));
+        Assert.Single(runtime.Cancels);
+    }
+
+    // Headless ask_user Q2 (contract §2): the turn holding the next prompt may be waiting on its ask_user form, so a queued answer is dispatched
+    // while the pass waits on that prompt's admission, and an answer to a question no longer open is stale with no effect.
+    [Fact]
+    public async Task An_answer_is_dispatched_while_the_pass_waits_on_a_held_append_and_a_closed_question_is_stale()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var q = Guid.NewGuid();
+        (runtime.Boundary, runtime.Query) = (false, true); // as ACP: prompts are next-turn only; an answer has no schedule capability to need
+        runtime.Open.Add(q);
+        var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var a = Admit(host, E(schedule: Schedule.NextTurn));
+        var pass = drain.DrainAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var (answer, closed) = (Admit(host, Answer(q)), Admit(host, Answer(Guid.NewGuid())));
+        await drain.DrainAsync().WaitAsync(TimeSpan.FromSeconds(5)); // the wake while a waits: the answer goes now, not behind a
+        Assert.False(pass.IsCompleted);
+        Assert.Equal([answer], runtime.Answered);
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(answer)!.Value.Receipt.State);
+        Assert.Equal((S.RejectedStale, "stale:question"), (host.Outcome(closed)!.Value.Receipt.State, host.Outcome(closed)!.Value.Receipt.Reason));
+        held.SetResult(new(Outcome.Admitted, "native"));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(a)!.Value.Receipt.State);
+        Assert.Equal([answer], runtime.Answered); // never sent twice
+    }
 
     [Fact]
     public async Task A_keeper_drains_only_its_own_session_and_never_marks_another_keepers_live_claim()
@@ -50,6 +142,39 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal(S.ProviderAdmitted, host.Outcome(mine)!.Value.Receipt.State);
         Assert.Equal((S.Queued, false), (host.Outcome(other)!.Value.Receipt.State, host.Outcome(other)!.Value.Receipt.Reconciling));
         Assert.Equal(InboxHost.Dispatching, host.Outcome(claimed)!.Value.Receipt.Reason);
+    }
+
+    // An app update suspends the connected keepers all or none: not while any of their sessions is in a turn (a live claim), and once
+    // suspended no claim is made for the session, so its queued operation waits for the resumed keeper.
+    [Fact]
+    public void An_update_suspends_keepers_only_between_turns_all_or_none_and_holds_their_claims()
+    {
+        using var store = Store();
+        (Guid Request, string Keeper, string Session) Named(string keeper)
+        {
+            var (request, nonce, session) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+            Assert.Null(store.BeginLaunch(request, nonce));
+            Assert.Null(store.Register(request, nonce, keeper));
+            Assert.Null(store.NameSession(request, keeper, session));
+            return (request, keeper, session);
+        }
+        var (a, b) = (Named("keeper-a"), Named("keeper-b"));
+        var waiting = Admit(store, E(a.Session));
+        var turn = Admit(store, E(b.Session));
+        Assert.Null(store.Transition(turn, store.Outcome(turn)!.Value.Revision, store.Outcome(turn)!.Value.Receipt.Uncertain(InboxHost.Dispatching)));
+
+        var (busy, none) = store.SuspendAll([(a.Request, a.Keeper), (b.Request, b.Keeper)]);
+        Assert.Equal(b.Session, busy);
+        Assert.Empty(none);
+        Assert.True(store.Launch(a.Request)!.Registered);
+
+        var (idle, suspended) = store.SuspendAll([(a.Request, a.Keeper), (b.Request, "keeper-x")]); // b: not that keeper's row
+        Assert.Null(idle);
+        Assert.Equal(a.Request, Assert.Single(suspended));
+        Assert.Equal((true, true), (store.Launch(a.Request)!.Suspended, store.Launch(b.Request)!.Registered));
+        var o = store.Outcome(waiting)!.Value;
+        Assert.Equal(LaunchRow.SuspendedCode, store.Transition(waiting, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
+        Assert.Equal((S.Queued, false), (store.Outcome(waiting)!.Value.Receipt.State, store.Outcome(waiting)!.Value.Receipt.Reconciling));
     }
 
     [Fact]
@@ -435,12 +560,15 @@ public sealed class KeeperDrainTests : IDisposable
         public TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int FailNegotiations;
         public bool Query;
+        public bool Boundary = true; // off: next-eligible-boundary unsupported, as ACP declares it
         public int FailQueries;
         public int Sends(Guid id) { lock (sends) { return sends.GetValueOrDefault(id); } }
+        public readonly HashSet<Guid> Open = [];
+        public readonly List<Guid> Answered = [];
         public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Interlocked.Decrement(ref FailNegotiations) >= 0
             ? Task.FromException<Negotiation>(new IOException("runtime not ready"))
             : Task.FromResult(new Negotiation(new(Enum.GetValues<Cap>()
-            .Where(c => Query || c != Cap.DurableIngestionQuery).ToDictionary(c => c, _ => Capability.Supported), 256 * 1024), E1, new("t1", new HashSet<Guid>())));
+            .Where(c => (Query || c != Cap.DurableIngestionQuery) && (Boundary || c != Cap.NextEligibleBoundary)).ToDictionary(c => c, _ => Capability.Supported), 256 * 1024), E1, new("t1", new HashSet<Guid>(Open))));
         public Task<AdapterResult> SendAsync(Envelope e, CancellationToken ct)
         {
             lock (sends) { sends[e.Fields.OperationId] = sends.GetValueOrDefault(e.Fields.OperationId) + 1; Order.Add(e.Fields.OperationId); }
@@ -455,8 +583,18 @@ public sealed class KeeperDrainTests : IDisposable
             : Interlocked.Decrement(ref FailQueries) >= 0 ? Task.FromException<AdapterResult>(new IOException("runtime query failed"))
             : Task.FromResult(Sends(id) == 0 ? new AdapterResult(Outcome.Evidence, ProvenNoEffect: true) : new AdapterResult(Outcome.Unknown));
         public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => throw new NotSupportedException();
-        public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct) => throw new NotSupportedException();
-        public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct) => throw new NotSupportedException();
+        public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct)
+        {
+            lock (sends) { Cancels.Add(id); }
+            return Task.FromResult(CancelResult);
+        }
+        public readonly List<Guid> Cancels = [];
+        public AdapterResult CancelResult = new(Outcome.Cancelled, "t1", "cancelled");
+        public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct)
+        {
+            lock (sends) { Answered.Add(e.Fields.OperationId); }
+            return Task.FromResult(new AdapterResult(Outcome.Answered, "accept", State: S.ProviderAdmitted));
+        }
         public IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, CancellationToken ct) => throw new NotSupportedException();
         public Task QuiesceAsync(CancellationToken ct) => Task.CompletedTask;
         public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => Task.CompletedTask;
