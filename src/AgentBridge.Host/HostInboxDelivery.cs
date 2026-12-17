@@ -89,6 +89,18 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         }
     }
 
+    // The turn cancel first admitted under this request key: the session, turn and epoch it was fenced on and who sent it, so a retry
+    // reports that first receipt even after the turn ended (TurnCancelOp). Null when there is none or the store cannot be read.
+    public (string Session, string Turn, Guid Epoch, Origin Origin)? FirstCancel(Guid key)
+    {
+        try
+        {
+            return inbox.OrCreate()?.Sent(key) is ({ Verb: Verb.CancelTurn, ExpectedTurnId: { } turn, Destination: { RuntimeEpoch: { } epoch } to }, var origin)
+                ? (to.LogicalSessionId, turn, epoch, origin) : null;
+        }
+        catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException)) { return null; }
+    }
+
     // A reply with attachments: its files staged and named in the append, or why not. One at a time, so a retry racing its first try never
     // claims the same attachments twice.
     async Task<ReplyResult> AttachedAsync(InboxReplies replies, ReplyRequest request, string? peer, CancellationToken ct)

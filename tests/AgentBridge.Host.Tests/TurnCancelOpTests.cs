@@ -44,6 +44,21 @@ public sealed class TurnCancelOpTests
             (Session, key, "acp-turn-1", epoch, new Origin(OriginKind.Agent, "local", "chief-session"))], cancels);
     }
 
+    // A retry of a request key goes to the first cancel's own turn and epoch, so it reports that first receipt even once the turn ended or a
+    // newer one opened; a key first used for another session or by another caller is not a retry and is fenced on the current turn as usual.
+    [Fact]
+    public void A_retry_goes_to_the_first_cancels_turn_after_that_turn_ended()
+    {
+        var (key, other, old) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var person = new Origin(OriginKind.Person, "local", null);
+        var turns = new KeeperChannels(s => s == Session ? launch : null);
+        var op = new TurnCancelOp(turns, (s, k, t, e, o) => { cancels.Add((s, k, t, e, o)); return new(AnswerOutcome.Delivered); },
+            k => k == key ? (Session.ToUpperInvariant(), "acp-turn-1", old, person) : k == other ? (Session, "acp-turn-1", old, new(OriginKind.Agent, "local", "lead")) : null);
+        Assert.Equal(AnswerOutcome.Delivered, op.Handle(null, Data(key.ToString("D"), Session), now).Outcome);
+        Assert.Equal(new ReplyResult(AnswerOutcome.Stale, "no-open-turn"), op.Handle(null, Data(other.ToString("D"), Session), now));
+        Assert.Equal([(Session.ToUpperInvariant(), key, "acp-turn-1", old, person)], cancels);
+    }
+
     // Through the local API: the person's app reaches it; an agent without a lead session's credential, the CLI or a script never does.
     [Theory]
     [InlineData(CallerKind.Agent)]

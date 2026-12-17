@@ -68,9 +68,10 @@ internal sealed class StuckTurnCancelService(Func<IReadOnlyList<Session>> sessio
         foreach (var gone in watched.Keys.Where(id => !seen.Contains(id)).ToList()) { watched.Remove(gone); }
     }
 
-    // Nothing running: the agent is idle at its prompt with no background agent or shell and no question waiting on the person.
+    // Nothing running: the agent is idle at its prompt with no background agent or shell and no question waiting on the person. A shell
+    // aged out of Activity.Background (past Limits.BackgroundShellStale) may still run, so the unaged view counts (as DeafSessionWatch).
     // An agent error's attention does not hold it (the turn ended on the error and nothing is left to finish it).
-    static bool Quiet(Session s) => s.Status == SessionStatus.Idle && s.Activity.Background is null && s.Question is null
+    static bool Quiet(Session s) => s.Status == SessionStatus.Idle && (s.BackgroundUnaged ?? s.Activity.Background) is null && s.Question is null
         && (s.Attention is null || s.Attention.Kind == AttentionKind.Error);
 
     internal static Guid Key(string session, string turn, Guid epoch)
