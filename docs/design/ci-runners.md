@@ -53,7 +53,7 @@ or set it to `false`; already queued jobs retain their selected runner.
 
 ### Light jobs on ab-ci-linux
 
-On a push to main, with `AB_CI_SELF_HOSTED` and `AB_CI_LINUX_PRODUCT` both `true`, `light-node`, `light-dotnet` and
+On a push to main, with `AB_CI_SELF_HOSTED` `true` and `AB_CI_LINUX_PRODUCT` or `AB_CI_MAIN_LINUX` (below) `true`, `light-node`, `light-dotnet` and
 `light-pwa` run on `[self-hosted, linux, x64, ab-ci-linux]` (Engineering ruling, Dec 14). They sat up to 26 minutes in
 the hosted queue during a merge burst, on R0's path. Every pull request, fork and dispatched run keeps them on
 `ubuntu-latest` (a release dispatch with `use_ab_ci` takes the release pool, below), and `ha-integration` always stays hosted: it runs Docker, which these runners don't offer.
@@ -68,9 +68,35 @@ waited in the same queue (27.5 minutes, Dec 14). So there is no automatic hosted
 Linux pool stalls every main push's gate. **Noticing:** nobody is paged. A light job that sits queued for more than
 15 minutes is visible in the run's job list, and `runner pool`'s summary line reads `ab-ci-linux=0` (or `unknown`);
 main_green stays pending, which the CI lane's merge-to-validated measurements show. **Kill switch:** the CI lane
-(CI-1 or CI-2) or the Chief sets `AB_CI_LINUX_PRODUCT` to `false` when main pushes' light jobs wait on ab-ci-linux longer
+(CI-1 or CI-2) or the Chief sets `AB_CI_MAIN_LINUX` to `false` (and `AB_CI_LINUX_PRODUCT`, if that is `true`) when main pushes' light jobs wait on ab-ci-linux longer
 than 15 minutes, or its runners are offline. That also returns the Ubuntu product shards to hosted. Queued jobs keep their
 runner, and so does a rerun: cancel the stuck run, and the next main push validates main on hosted.
+
+### Main's Linux jobs on ab-ci-linux (AB_CI_MAIN_LINUX)
+
+`AB_CI_LINUX_PRODUCT` was one switch for two things: pull requests' Ubuntu shards on this pool, and a main push's use of
+it. It went to `false` for the first (#7594: the pool failed 35% of pull requests' Ubuntu product shards on Host.Tests
+timer timeouts), which also sent main's light jobs and listed Ubuntu shards back to hosted. On Dec 17 those
+queued 10-25 minutes each there behind pull-request jobs while `ab-ci-linux` sat idle; the release was 5 hours old.
+
+The repository variable `AB_CI_MAIN_LINUX` is a main push's own switch for the pool. Exactly `true`, with
+`AB_CI_SELF_HOSTED` `true`, on a push to `refs/heads/main` and nothing else:
+
+- the three light jobs run there, as above;
+- the Ubuntu shards listed in `AB_CI_MAIN_PUSH_LINUX_SHARDS` run there; the list still needs
+  `AB_CI_MAIN_PUSH_SHARDS` set and never takes shard 1 (static main-push admission, below). #7594's timeouts were on these runners, so an
+  empty list moves only the light jobs;
+- nothing else: `coalesce` stays hosted (below).
+
+Unset or any other value is the routing before it. It admits nothing for a pull request, same-repository or fork:
+`runner-pool`'s `ubuntu-product` admission, a pull request's only way onto the pool, still needs `AB_CI_LINUX_PRODUCT`
+alone. A release dispatch reads neither. The Chief or the owner sets it to `true`; the kill switch above (the same people,
+the same 15 minutes) sets it to `false`.
+
+**`coalesce` stays hosted.** Its token is `actions: write`: it can cancel, re-run and delete workflow runs and dispatch a
+workflow, a release dispatch of main included. A write token never runs on a reused machine that has run pull-request code,
+and `ab-ci-linux` has (pull requests' Ubuntu shards, until #7594); turning `AB_CI_LINUX_PRODUCT` off cleans no history and
+pool labels are selectors, not access restrictions (above). So `AB_CI_MAIN_LINUX` moves only jobs whose token is read-only.
 
 `RunnerPoolPolicyTests` lints this boundary offline through `RunnerPoolPolicy`: the entire
 four-step hosted job and its inherited workflow environment are pinned, including
@@ -130,12 +156,18 @@ holds the App key, so a main push's product waited for a hosted runner before an
 minutes queued for a 20-second job). With the repository variable `AB_CI_MAIN_PUSH_SHARDS` set to a comma-separated
 Windows shard list without spaces (for example `7,5,6,8`), a push to main skips `runner-pool` and sends exactly those
 shards to `ab-ci-main`; the rest run hosted. `AB_CI_MAIN_PUSH_LINUX_SHARDS` (for example `2,3`) does the same for
-Ubuntu shards 2-4 on `ab-ci-linux` (shard 1 stays hosted); unset, a static main push runs every Ubuntu shard hosted.
+Ubuntu shards 2-4 on `ab-ci-linux` (shard 1 stays hosted) while `AB_CI_LINUX_PRODUCT` or `AB_CI_MAIN_LINUX` is `true`; unset, a static main push runs every Ubuntu shard hosted.
 There is no idle snapshot and no per-VM cap: a listed shard queues for its pool rather than going hosted, so size the
 Windows list to fewer than the `ab-ci-main` runners online (leave one for the next push's `plan`) and lead with shard 7,
 the self-hosted NuGet cache writer. The list bounds Windows admission only while `AB_CI_RUNNER_POOLS` is `true`;
 without it every main-push Windows shard goes to `ab-ci-main` as before, and the variable only drops the hosted check.
-Pull requests and other events are unchanged. `AB_CI_MAIN_PUSH_SHARDS` unset or empty is the one kill switch: `runner-pool`
+Pull requests and other events are unchanged. With the repository variable `AB_CI_MAIN_SHARD_LABEL` also `true`, those
+Windows shards need one more label, `ab-ci-main-shard`, which SRE adds to all but at least one `ab-ci-main` runner (the
+same labels API as below). A runner without it is left to `plan`, `product-complete` and `quality-gate`, so a burst's shards
+can't hold every runner while plans queue behind them (Dec 16: six of six ran shards while seven plans queued 8-33 minutes,
+and `main-spill` decides only once a plan runs). Size the list to fewer than the labelled runners online. With no runner
+labelled, the listed shards wait: clear the variable. It has no effect without the Windows list, because `runner-pool`'s
+admission counts every `ab-ci-main` runner. `AB_CI_MAIN_PUSH_SHARDS` unset or empty is the one kill switch: `runner-pool`
 runs and admits from inventory as above, and the Linux list is ignored. A value that names no shard admits no Windows
 shard, so they run hosted; `quality-gate` accepts the skipped `runner-pool`, whole ring or not.
 
@@ -171,7 +203,7 @@ queue, on a commit after this run's base (`git rev-list --parents base..HEAD`). 
 parent's run, so a run stays off the list while any run on its child commit, finished or not, relied on it, even one
 that is listed too (it may start, or its cancel fail, first). A `plan-base` record that is missing, malformed or not yet
 written counts as relying on it, as does a child commit with no run on the page. Any failed read lists
-nothing. The separate `coalesce` job (`needs: plan`, hosted, `actions: write` only, so `plan`'s token stays read-only)
+nothing. The separate `coalesce` job (`needs: plan`, always hosted; `actions: write` only, so `plan`'s token stays read-only)
 reads each listed run again and cancels it only if it is still a first-attempt main push with no product shard
 started. It is outside `quality-gate`'s needs and only warns on failure. A cancelled run is ignored by the merge rule,
 and `main-red`, `full-red` and `revert-culprit` act only on failures. Unset is the kill switch. Pull requests,
