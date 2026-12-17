@@ -234,6 +234,8 @@ Replay returns only uninterrupted marked reservations/demotions with rising sequ
 every chain MAC must verify before Unconfirmed clears. UUID, original FIFO/enqueue time
 survive; sequences stay spent. Possible-send history disqualifies its UUID regardless of order.
 Domain-separated `ReplayHmac` independently authenticates new handoff/typed/unconfirmed metadata.
+The first record of a lite offer also keeps `receiptDigest`, a keyed digest (never a plain hash) of the digest its sender signed,
+so a late receipt can be shown to be about that text ([agent-lite.md](protocol/agent-lite.md), #8018); it is outside the record MACs.
 Legacy markers reconcile with retained bodies before marked recovery; unmatched identities
 (including changed UUID/session) hold all marked candidates Unconfirmed, possibly indefinitely
 when legacy bodies are missing. Every dispatcher calls `KeysGoing` before its first key.

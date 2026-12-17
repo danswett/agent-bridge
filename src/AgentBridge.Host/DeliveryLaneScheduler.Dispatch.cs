@@ -59,7 +59,7 @@ internal sealed partial class DeliveryLaneScheduler
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
         DeliveryQueueItem? durable = null, Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null,
         AgentPrincipal? verifiedPrincipal = null, Func<bool>? admitting = null, Func<string, bool>? composerFit = null, bool recoverTyped = true, Action? mailing = null,
-        Func<bool>? admissionCurrent = null)
+        Func<bool>? admissionCurrent = null, string? dataSha256 = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || body is null)
@@ -84,6 +84,9 @@ internal sealed partial class DeliveryLaneScheduler
                     journal.SameOffer(durable, MailboxSenderClass.Name(MailboxSenderClass.Of(sender)), evenHeld: true) == true) ? Query(request, target, sender)
                     : new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body.", "requestReused");
             }
+            // #8018: a lite offer's signed digest, kept keyed on the first record this admission writes. Only here, past every answer
+            // from history: an existing record's body is not this offer's to describe.
+            journal.OfferingReceipt(target, id, dataSha256);
             // #5979 F5 and #5895: damage quarantine (a held UUID, or an agent or system offer to an unrepaired session) refuses here by
             // name, before any typed admission or refusal record: its own Refused record would be refused too. Owner words pass.
             var header = new DeliveryHeader(sender.From, id, null, time.GetUtcNow(), "normal", 0);
@@ -175,8 +178,11 @@ internal sealed partial class DeliveryLaneScheduler
             if (granted is null && !sender.Owner && priority?.Topic is { } topic) { Supersede(target, id, topic, sender, verifiedPrincipal, notices); }
             return Query(request, target, sender);
         } }
-        finally { foreach (var n in notices) { notice(n); } }
+        finally { journal.OfferedReceipt(target, id); foreach (var n in notices) { notice(n); } }
     }
+
+    // #8018: whether the journal's record of this request was made for the body with this signed digest (DeliveryJournal.Receipts.cs).
+    internal bool ReceiptProves(Guid request, string target, string dataSha256) => journal.ReceiptProves(request, target, dataSha256);
 
     // #6215: about how much of the body the composer can show now, so a refusal names the real limit, not the documented one.
     // Cut only between Unicode scalars: half a surrogate pair cannot be normalized.

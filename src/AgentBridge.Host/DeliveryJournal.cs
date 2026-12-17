@@ -16,6 +16,8 @@ public sealed record DeliveryJournalRecord(string Session, DeliveryHeader Header
     public string? TerminalHmac { get; init; }
     public string? ScratchHmac { get; init; }
     public string? ReplayHmac { get; init; }
+    // #8018: on the first record of a lite offer only (DeliveryJournal.Receipts.cs). Absent on every other record and on all history.
+    public string? ReceiptDigest { get; init; }
     public MailboxFields? Mailbox { get; init; }
 }
 
@@ -88,6 +90,7 @@ public sealed partial class DeliveryJournal : IDisposable
         var facts = records.Where(r => r.State == "priority" && Matches(r, "")).ToArray();
         foreach (var r in records)
         {
+            RememberReceipt(r);
             var epoch = r.Session is "" && r.Reason?.StartsWith(ScratchEpoch, StringComparison.Ordinal) == true;
             var boundary = epoch && !scratchEpoch && !scratchDamaged && r.State == "dropped" && r.Header.N == 0 &&
                 r.Header.From == "system" && r.Reason == ScratchEpoch + Convert.ToHexString(scratchStamp) && Matches(r, "");
@@ -416,6 +419,7 @@ public sealed partial class DeliveryJournal : IDisposable
             }
             var record = new DeliveryJournalRecord(session, header, state.ToString().ToLowerInvariant(),
                 DateTimeOffset.FromUnixTimeMilliseconds(time.GetUtcNow().ToUnixTimeMilliseconds()), "", injectorResult, boxClear, reason);
+            if (state == DeliveryState.Enqueued) { record = WithReceipt(record); }
             record = record with { Hmac = Convert.ToBase64String(Mac(record, body)) };
             if (PossibleSend(record))
             { record = record with { ReplayHmac = Convert.ToBase64String(Mac(record, "typed-replay-identity-v1")) }; }
@@ -438,6 +442,7 @@ public sealed partial class DeliveryJournal : IDisposable
                 return DeliveryState.Unconfirmed;
             }
             RememberTerminal(record);
+            RememberReceipt(record);
             SetLatest(record);
             if (state == DeliveryState.Dropped) { droppedHistory.Add(id); }
             replayed.Remove(id);
@@ -486,9 +491,12 @@ public sealed partial class DeliveryJournal : IDisposable
         { log("delivery journal verification refused (invalid MAC); no success acknowledgement"); return false; }
     }
 
+    // The keyed receipt digest is left out of every record MAC (#8018). It is a MAC itself, over its own request and session, so nothing
+    // is lost; and a build from before it existed, which drops the unknown field on read, still authenticates the record it sits on.
+    // Inside the MACs, one rollback would read every such record as damage: a refused journal, or a mailbox held for repair.
     byte[] Mac(DeliveryJournalRecord record, string body, bool scratch = false) =>
         hmac.ComputeHash(StrictUtf8.GetBytes((scratch ? ScratchDomain + "\0" : "") +
-            JsonSerializer.Serialize(record, ProtocolJson.Options) + "\n" + body));
+            JsonSerializer.Serialize(record with { ReceiptDigest = null }, ProtocolJson.Options) + "\n" + body));
 
     static void Append(string file, byte[] bytes)
     {

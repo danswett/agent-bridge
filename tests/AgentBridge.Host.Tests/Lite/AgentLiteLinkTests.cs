@@ -86,6 +86,8 @@ public partial class AgentLiteSenderTests
         var result = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "edited", Request: request), default).WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(expected, result.Kind);
         Assert.Equal(2, calls);
+        // #8018: the lookup names the digest it asks about, so a durable record that kept its keyed digest can answer for it.
+        Assert.Equal(EnvelopeBody.HashOf("edited"u8), System.Text.Json.JsonSerializer.SerializeToElement(r.Link.Request).GetProperty("dataSha256").GetString());
     }
 
     // agent.receipt asks later under the same rule (#7468 on #7458's P1): delivered or queued is told only with the digest of the text

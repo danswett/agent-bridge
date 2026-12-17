@@ -82,15 +82,21 @@ public sealed class LiteDeliver(
 
     // A receipt probe: the lane's durable history (journal or mailbox row) for this sender's request to this target. Never initializes a
     // lane, never offers; a request the lane does not hold for this sender is null (unknown), and a refusal or drop is not said here.
-    LiteDelivery? ILiteReceiptRecord.Recorded(VerifiedEnvelope envelope)
+    LiteDelivery? ILiteReceiptRecord.Recorded(VerifiedEnvelope envelope) => Held(envelope) is { } held ? FromLane(held.Status) : null;
+
+    // #8018: asked of the same record, for the same sender and target, that Recorded answers from.
+    bool ILiteReceiptRecord.Proves(VerifiedEnvelope envelope, string dataSha256) =>
+        Held(envelope) is { } held && held.Lane.ReceiptProves(held.Request, held.Target, dataSha256);
+
+    (DeliveryLaneScheduler Lane, Guid Request, string Target, DeliveryOfferStatus Status)? Held(VerifiedEnvelope envelope)
     {
         var body = envelope.Body;
         if ((Lane ?? Composition?.Built) is not { } lane || !Guid.TryParseExact(body.Request, "D", out var request)) { return null; }
         var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId : $"{body.Principal.Machine}/{body.Principal.SenderId}");
         var target = body.Target.Session ?? "";
-        var bound = lane.BoundTarget(request, sender);
-        var status = lane.Query(request, bound is not null && (bound == target || NamesNode(bound, target)) ? bound : target, sender);
-        return status.State is DeliveryOfferState.Refused or DeliveryOfferState.Dropped ? null : FromLane(status);
+        if (lane.BoundTarget(request, sender) is { } bound && (bound == target || NamesNode(bound, target))) { target = bound; }
+        var status = lane.Query(request, target, sender);
+        return status.State is DeliveryOfferState.Refused or DeliveryOfferState.Dropped ? null : (lane, request, target, status);
     }
 
     // A lane binding is history: it still answers for the node id it was addressed by.
@@ -144,8 +150,8 @@ public sealed class LiteDeliver(
         var priority = new DeliveryPriorityRequest(envelope.RequestedPriority, envelope.PriorityReason, envelope.Topic);
         var receiver = Receiver;
         DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null, Func<string, bool>? fit = null) =>
-            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit) :
-                lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit);
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit, dataSha256: body.DataSha256) :
+                lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit, dataSha256: body.DataSha256);
         Task<ReplyResult> Dispatch(ReplyRequest request, CancellationToken cancellation) => ReplyAsAgentAsync(request, envelope, cancellation);
         try
         {

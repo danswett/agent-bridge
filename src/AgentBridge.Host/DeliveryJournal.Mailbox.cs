@@ -89,7 +89,8 @@ public sealed partial class DeliveryJournal
                 item.Account, item.Process.Id, item.Process.StartedAt?.UtcTicks, size, Damage: mailboxDamaged ? damage : null));
             if (!Applies(record)) { throw new InvalidOperationException("Mailbox acceptance lacks durable evidence."); }
             if (current?.Invoke() == false) { return false; }
-            Apply(record = AppendMailbox(record));
+            Apply(record = AppendMailbox(WithReceipt(record)));
+            RememberReceipt(record);
             Diagnose(record);
             return true;
         }
