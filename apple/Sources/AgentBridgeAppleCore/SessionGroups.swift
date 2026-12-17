@@ -28,10 +28,13 @@ struct GroupRegister: Equatable {
     var tombstone = false
     /// The UTC day a tombstone was written (docs/protocol/order-records.md), to age it.
     var day: Int64?
+    /// A row register's pin (OrderMerge.cs), which travels with its fractional key.
+    var pinned = false
 
-    init(value: String?, counter: Int64, deviceTag: String, tombstone: Bool = false, day: Int64? = nil) {
+    init(value: String?, counter: Int64, deviceTag: String, tombstone: Bool = false, day: Int64? = nil,
+         pinned: Bool = false) {
         (self.value, self.counter, self.deviceTag) = (value, counter, deviceTag)
-        (self.tombstone, self.day) = (tombstone, day)
+        (self.tombstone, self.day, self.pinned) = (tombstone, day, pinned)
     }
 
     /// A register read back, or nil when it isn't one: a whole counter from 0 to 2^53-1 and a
