@@ -29,13 +29,17 @@ export class OrderRoaming {
   #push = null;
   #starting = false;
   #last = null;
+  #serve = null;
+  #pref;
 
   // order: SessionOrder. quiet(): whether rows may move. redraw(): draw the list.
   // onStatus(line): the switch's second line, '' when there is nothing to say.
   constructor({ order, kv, storage = globalThis.localStorage, quiet = () => true, redraw = () => {}, onStatus = () => {},
     clock = { now: () => globalThis.performance.now() }, timers = globalThis, start = startOrderRoam, stop = stopOrderRoam }) {
     Object.assign(this, { order, kv, storage, quiet, redraw, onStatus, clock, timers, start, stop });
-    try { this.#on = storage?.getItem('agent-bridge.order-roam') === 'on'; } catch { this.#on = false; }
+    // Per account, as the order is: an order kept under no account (from before) never roams.
+    this.#pref = order.account ? `agent-bridge.order-roam:${JSON.stringify(order.account)}` : null;
+    try { this.#on = !!this.#pref && storage?.getItem(this.#pref) === 'on'; } catch { this.#on = false; }
     order.onChange(() => this.#edited());
   }
 
@@ -48,9 +52,9 @@ export class OrderRoaming {
   // Turning it on starts at once when connected; turning it off forgets this device's key and
   // floors for the account. The record stays for the other devices.
   async setEnabled(on) {
-    if (on === this.#on) { return; }
+    if (on === this.#on || !this.#pref) { return; }
     this.#on = on;
-    try { this.storage?.setItem('agent-bridge.order-roam', on ? 'on' : 'off'); } catch { /* kept for this page only */ }
+    try { this.storage?.setItem(this.#pref, on ? 'on' : 'off'); } catch { /* kept for this page only */ }
     if (on) { if (this.#where) { await this.#begin(); } return; }
     const account = this.#where?.account ?? this.#last;
     this.#end();
@@ -80,7 +84,8 @@ export class OrderRoaming {
 
   // While visible, now and then: another device's change arrives without a push from the relay.
   async tick() {
-    if (this.#sync) { await this.#settle(this.#sync.pull()); } else if (this.#on && this.#where && !this.#starting) { await this.#begin(); }
+    // A holder's pass also wraps the key to devices that asked since (account-key.md §6 Flow 3).
+    if (this.#sync) { await Promise.all([this.#settle(this.#sync.pull()), this.#serve?.().catch(() => null)]); } else if (this.#on && this.#where && !this.#starting) { await this.#begin(); }
   }
 
   // The list went quiet: a staged roamed record is drawn as one batch, focus left where it was.
@@ -94,16 +99,21 @@ export class OrderRoaming {
 
   async #begin() {
     const run = ++this.#run;
-    const { records, identity, account } = this.#where;
+    const { identity, account } = this.#where;
+    // Every relay and storage step checks it is still this start's: one turned off or signed out
+    // meanwhile publishes nothing and keeps no key or floors.
+    const guard = (o) => Object.fromEntries(Object.entries(o).map(([k, f]) => [k, (...a) => { if (run !== this.#run) { throw new Error('stale'); } return f(...a); }]));
+    const records = guard(this.#where.records);
     const { kept, floors } = roamStores(this.kv, account);
     let got;
     this.#starting = true;
     try {
-      got = await this.start({ records, identity, account, kept, floors, order: this.order.syncStore(), clock: this.clock });
+      got = await this.start({ records, identity, account, kept: guard(kept), floors: guard(floors), order: this.order.syncStore(), clock: this.clock });
     } catch { got = { state: 'unavailable', sync: null }; } finally { if (run === this.#run) { this.#starting = false; } }
     if (run !== this.#run) { return; }
     if (got.state !== 'ready') { this.#report(got.state === 'waiting' ? 'waiting' : 'unavailable'); return; }
     this.#sync = got.sync;
+    this.#serve = got.serve ?? null;
     await this.#settle(this.#sync.pull());
   }
 
@@ -125,6 +135,7 @@ export class OrderRoaming {
     this.#run += 1;
     this.#starting = false;
     this.#sync = null;
+    this.#serve = null;
     this.timers.clearTimeout(this.#push);
     this.#push = null;
   }

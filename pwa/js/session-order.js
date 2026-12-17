@@ -82,13 +82,18 @@ export class SessionOrder {
   // rows remembered for sessions that aren't shown.
   #shown = { pinned: [], sessions: [], pending: new Set() };
 
-  constructor({ storage = globalThis.localStorage, now = () => Date.now() } = {}) {
+  // account: whose order this is. Each account keeps its own (session-order-roaming.md §7), so
+  // another account signed in here never draws or roams it. The order kept before that, under
+  // the bare key, is never read by an account.
+  constructor({ storage = globalThis.localStorage, now = () => Date.now(), account = null } = {}) {
     this.storage = storage;
     this.now = now;
+    this.account = account || null;
+    this.key = this.account ? `account:${JSON.stringify(this.account)}:${KEY}` : KEY;
     let raw = null;
     try {
       if (!storage) { throw new Error('no storage'); }
-      raw = storage.getItem(KEY);
+      raw = storage.getItem(this.key);
     } catch { this.#usable = false; }
     this.#state = read(raw);
     this.#told = JSON.stringify(this.#state.pinned);
@@ -490,7 +495,7 @@ export class SessionOrder {
     }
     if (!this.#usable) { return; }
     try {
-      this.storage.setItem(KEY, JSON.stringify(this.#state));
+      this.storage.setItem(this.key, JSON.stringify(this.#state));
     } catch {
       // Full or blocked: an order that can't be kept would be lost at the next reload, so the
       // list says Most recent rather than pretend.
