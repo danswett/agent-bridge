@@ -65,12 +65,13 @@ public sealed partial class DeliveryLaneSchedulerTests
         var result = await scheduler.DeliverNextAsync(id);
         if (wait is not null)
         {
-            Assert.Equal(LaneResult.Unconfirmed, result);
+            // #7798: no key went, so the send is offered again under a fresh id and waits for the background work to end.
+            Assert.Equal(LaneResult.HandedOff, result);
             Assert.Contains((await console.ReadScreenAsync(100)).Rows!, row => row.Contains(wait, StringComparison.Ordinal));
             Assert.Empty(console.Text);
             Assert.Equal(0, console.Submits);
             Assert.Equal(DeliveryOfferState.Unconfirmed, scheduler.Query(request, id, sender).State);
-            Assert.False(scheduler.HasPending(id));
+            Assert.True(scheduler.HasPending(id));
         }
         else
         {

@@ -43,6 +43,17 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
     public static FeedbackEnvironment Describe(string appVersion, string channel, IReadOnlyList<string> hostVersions) =>
         new(appVersion, channel, RuntimeInformation.OSDescription, RuntimeInformation.ProcessArchitecture.ToString(), ProtocolJson.Version, hostVersions);
 
+    // The app's diagnostics journal (#737), the one its crashes and update steps go to; null leaves the item unavailable.
+    // Opened on first use (its file is loaded then), so it is resolved off the caller's thread, within the gather's bound.
+    public Func<AgentBridge.Host.Core.Diagnostics.IDiagnosticsJournalReader?>? Diagnostics { get; init; }
+
+    public async Task<FeedbackDiagnostics?> DiagnosticsAsync(int max, CancellationToken cancellationToken)
+    {
+        if (Diagnostics is not { } open || await Task.Run(open, cancellationToken).WaitAsync(cancellationToken) is not { } journal) { return null; }
+        var read = await journal.ReadAsync(max, FeedbackLimits.MaxDiagnosticsBytes * 4, cancellationToken);
+        return new(read.Entries, read.OmittedByLimit);
+    }
+
     public FeedbackEnvironment Environment() => environment();
 
     public async Task<IReadOnlyList<FeedbackAgent>> DetectAgentsAsync(CancellationToken cancellationToken)
@@ -106,11 +117,68 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
         return Task.FromResult<IReadOnlyList<string>>(lines.Count > maxLines ? [FeedbackBundleSource.JournalOmitted] : lines);
     }
 
+    // The default report's log (Eng ruling m266): the entries written from LogBefore ahead of `at` (wide: from the start) to LogAfter past it,
+    // the newest whole entries within MaxJournalLines lines, and the newest last-state line in the log. An entry is a timed
+    // line and the untimed lines AppLog continued it on; a line still being written (no newline yet) is left out. The
+    // gather does not wait: `at` is when the person asked to report. An entry that names a credential is masked in
+    // place as one LineMasked line, its continuations with it, and so is the entry after it, since a bare value can be
+    // logged as its own entry; this is decided over the whole log before the window and line cap are cut (Eng ruling m266).
+    // Raw: the gatherer masks every line before it is shown or sent.
+    public Task<FeedbackLogWindow?> LogWindowAsync(DateTimeOffset at, bool wide, CancellationToken cancellationToken)
+    {
+        var from = wide ? DateTimeOffset.MinValue : at - FeedbackLimits.LogBefore;
+        var cap = wide ? FeedbackLimits.MaxAdditionalLogLines : FeedbackLimits.MaxJournalLines;
+        var to = at + FeedbackLimits.LogAfter;
+        var entries = new List<(DateTimeOffset? At, List<string> Lines)>();
+        foreach (var name in new[] { "app.log.1", "app.log" })
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var (text, tooLarge) = ReadBoundedLog(Path.Combine(appFolder, name));
+            if (tooLarge) { return Task.FromResult<FeedbackLogWindow?>(new([FeedbackBundleSource.JournalOmitted], null)); }
+            if (text is null) { continue; }
+            var lines = text.Split('\n');
+            // The last piece is "" after a final newline, or a line still being written.
+            foreach (var raw in lines[..^1])
+            {
+                var line = raw.TrimEnd('\r');
+                if (line.Length == 0) { continue; }
+                var stamp = Stamp(line);
+                if (stamp is not null || entries.Count == 0) { entries.Add((stamp, [line])); }
+                else { entries[^1].Lines.Add(line); }
+            }
+        }
+        var kept = new List<IReadOnlyList<string>>();
+        string? lastState = null;
+        var afterName = false;
+        foreach (var (when, lines) in entries)
+        {
+            var names = FeedbackBundleSource.NamesCredential(lines);
+            var omitted = names || afterName;
+            afterName = names;
+            var body = lines[0][(lines[0].IndexOf(' ') + 1)..];
+            if (when is not null && body.StartsWith(UiHangWatchdog.LastStateLine, StringComparison.Ordinal)) { lastState = omitted ? FeedbackBundleSource.LineMasked : body; }
+            if (when is { } t && t >= from && t <= to) { kept.Add(omitted ? [FeedbackBundleSource.LineMasked] : lines); }
+        }
+        var count = 0;
+        var newest = kept.AsEnumerable().Reverse().TakeWhile(e => (count += e.Count) <= cap).Reverse().SelectMany(e => e).ToList();
+        return Task.FromResult<FeedbackLogWindow?>(new(newest, lastState));
+    }
+
+    // AppLog begins an entry with the local time and its offset ("O"), then a space.
+    static DateTimeOffset? Stamp(string line)
+    {
+        if (!RecordStart().IsMatch(line)) { return null; }
+        var space = line.IndexOf(' ');
+        var head = space < 0 ? line : line[..space];
+        return DateTimeOffset.TryParse(head, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var parsed) ? parsed : null;
+    }
+
     public Task<IReadOnlyList<string>> CrashRecordsAsync(int max, CancellationToken cancellationToken)
     {
         if (max <= 0) { return Task.FromResult<IReadOnlyList<string>>([]); }
         var (text, tooLarge) = ReadBoundedLog(Path.Combine(appFolder, "crash.log"));
-        if (tooLarge || (text is not null && (IncompleteLine(text) || FeedbackRedactor.MentionsSensitiveField(text))))
+        // The gatherer keeps only closed fields of each record, so a sensitive word in the text no longer withholds them all.
+        if (tooLarge || (text is not null && IncompleteLine(text)))
         {
             return Task.FromResult<IReadOnlyList<string>>([FeedbackBundleSource.CrashOmitted]);
         }
@@ -125,9 +193,7 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
             else if (records.Count > 0) { records[^1].Append('\n').Append(l); }
             else if (!string.IsNullOrWhiteSpace(l)) { return Task.FromResult<IReadOnlyList<string>>([FeedbackBundleSource.CrashOmitted]); }
         }
-        return Task.FromResult<IReadOnlyList<string>>(records.Count > max
-            ? [FeedbackBundleSource.CrashOmitted]
-            : [.. records.Select(r => r.ToString().TrimEnd()).Reverse()]);
+        return Task.FromResult<IReadOnlyList<string>>([.. records.Select(r => r.ToString().TrimEnd()).Reverse().Take(max)]);
     }
 
     public async Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string sessionId, int max, CancellationToken cancellationToken)

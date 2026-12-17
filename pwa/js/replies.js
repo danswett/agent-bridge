@@ -5,7 +5,7 @@
 // with the same wording, so the app never sends a reply the host would refuse for its shape.
 // Its last check is the app's own: a request over the message limit would never arrive.
 import { INVISIBLE, utf8Bytes, wellFormed } from './answers.js';
-import { AttachmentLimits } from './attachments.js';
+import { AttachmentLimits, describeSize, prepareAttachment } from './attachments.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -36,6 +36,25 @@ export function checkReply(data) {
   if (first === '!') { return 'a reply cannot start with !, which the agent would run as a shell command; type commands at the machine'; }
   if (utf8Bytes(JSON.stringify({ id: 1, op: 'session.reply', data })) > ReplyLimits.message) { return 'the reply is too large to send'; }
   return null;
+}
+
+// Owner u69: no reply is too long. Text over ReplyLimits.text, to a session that takes files, goes
+// whole as reply.md with a short note naming it as the reply's text; the session reads it as any
+// attachment. The C# LongReply (ReplyViewModel.cs), word for word.
+export const LongReply = Object.freeze({ name: 'reply.md', type: 'text/markdown' });
+export const longReplyNote = (bytes) => `My reply is ${describeSize(bytes)}, too long to send as text, so it is attached whole as ${LongReply.name}. Read it in full.`;
+
+// What goes for the box's text: { text, file: null } within the limit, else the note and the
+// text as a prepared reply.md (prepareAttachment). Throws why it cannot go: `files` already
+// attached, largeMax as for prepareAttachment.
+export async function longReply(text, { files = 0, uuid, largeMax = 0 } = {}) {
+  const bytes = new TextEncoder().encode(text);
+  if (bytes.length <= ReplyLimits.text) { return { text, file: null }; }
+  if (files >= AttachmentLimits.perReply) { throw new Error(`This reply is over ${ReplyLimits.text / 1024} KiB, so it goes as a file, and a reply carries at most ${AttachmentLimits.perReply} attachments. Remove one first.`); }
+  const limit = Math.max(Math.min(largeMax, AttachmentLimits.blobBytes), AttachmentLimits.bytes);
+  if (bytes.length > limit) { throw new Error(`This reply is ${describeSize(bytes.length)}, over the ${describeSize(limit)} limit for an attachment.`); }
+  const file = await prepareAttachment({ name: LongReply.name, type: LongReply.type, size: bytes.length, arrayBuffer: async () => bytes.buffer }, { ...(uuid ? { uuid } : {}), largeMax });
+  return { text: longReplyNote(bytes.length), file };
 }
 
 // The session.reply request data. Text is sent well-formed: a lone surrogate, which the C#
