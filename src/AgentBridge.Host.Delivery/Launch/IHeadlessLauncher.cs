@@ -51,6 +51,8 @@ public sealed record HeadlessStart(LaunchRequest Request, Guid Key, string Peer,
     public Action<int, DateTimeOffset>? Spawned { get; init; }
     // A remote launch's slot proof (#7338 follow-up), asked again just before the keeper is spawned: a refusal there starts no keeper.
     public Func<string?>? StillFresh { get; init; }
+    // A headless resume's: why another runtime may hold its session now, asked last thing before the adopt commits; a refusal adopts nothing.
+    public Func<string?>? Holder { get; init; }
     // The session's agent depth (an agent's launch 1, a person's 0), kept with the spawn so a resume issues its credential at the same depth.
     public int Depth { get; init; }
 }

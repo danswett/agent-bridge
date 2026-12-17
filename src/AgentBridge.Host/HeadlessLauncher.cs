@@ -216,6 +216,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         {
             var (why, from) = ResumeSource(reopened);
             if (why is not null) { return new(LaunchOutcome.Refused, ResumeRefusal(why) ?? why); }
+            // Its holders read last (nothing awaits from here to the adopt): a session another runtime holds now stays under its old launch.
+            if (start.Holder?.Invoke() is { } holder) { return new(LaunchOutcome.Refused, holder); }
             source = from;
         }
         // A new launch's first prompt would be dropped while the inbox side is unbound: refused before anything is held or started.

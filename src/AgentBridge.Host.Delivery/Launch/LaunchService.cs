@@ -1218,6 +1218,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         environment[Launchers.TokenVariable] = null;
         if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
         if (dispatch is not null && (Unsettled(plan) ?? (agentPrincipal is not null ? AgentResumeUnsettled(plan) : null)) is { } unsettled) { return Refused(unsettled); }
+        // A resume's session read again after every wait above (the account check, the slot proof), as StartAsync reads it: one resumed since,
+        // at a console or by another launch, or whose discovery became held, is refused before anything is prepared, so it stays ended and
+        // resumable under its old launch. HeadlessStart.Holder asks once more just before the adopt commits (ACP's session/load takes no lock).
+        string? Holder() => plan.Resume is not { } target ? null
+            : HeldFor(plan) is { } held ? HeldReason(held)
+            : source.Get(target.Id) is not null || Starting(target.Id) ? "that session is already running; two agents on one session would corrupt it"
+            : source.OtherHolder(target.Id, new HashSet<SessionProcess>()) is { } other ? $"another process may hold that session ({other}); two agents on one session would corrupt it"
+            : null;
+        if (plan.Resume is not null && HeldFor(plan) is { } heldNow) { return new LaunchResult(LaunchOutcome.Busy, HeldReason(heldNow)); }
+        if (Holder() is { } holding) { return Refused(holding); }
         if (ct.IsCancellationRequested) { return Refused(Withdrawn); }
         Action<string>? auditRegistered = null;
         if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
@@ -1263,7 +1273,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             result = await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
                 plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = proofFresh,
-                Depth = agentPrincipal is not null ? 1 : 0 }, ct);
+                Holder = plan.Resume is null ? null : Holder, Depth = agentPrincipal is not null ? 1 : 0 }, ct);
         }
         catch { GiveUp(failed: false); throw; }
         if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed) { GiveUp(failed: false); return result; }
