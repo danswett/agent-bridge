@@ -21,12 +21,12 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
     public FleetPublicationCadenceTests() => publication = new(source, "machine", share: true, time: clock, launchOffers: () => new(1, true, [], []));
     public Task InitializeAsync() => Task.CompletedTask;
     void Start(Func<JsonElement, CancellationToken, Task>? put = null, bool roles = false, bool observations = false, bool screenProof = false, bool modelContext = false,
-        bool health = false, bool devBoxKeepAwake = false, bool hostBuild = false, bool hostState = false, bool loadBand = false)
+        bool health = false, bool devBoxKeepAwake = false, bool hostBuild = false, bool hostState = false, bool loadBand = false, bool turnHold = false)
     {
         disconnected = new(TaskCreationOptions.RunContinuationsAsynchronously);
         running = publication.RunAsync(put ?? Put, disconnected.Task, stop.Token, relaySupportsSessionRole: roles, relaySupportsLaunchOffers: true,
             relaySupportsFieldObservedAt: observations, relaySupportsModelContext: modelContext, relaySupportsScreenProof: screenProof,
-            relaySupportsHealth: health, relaySupportsDevBoxKeepAwake: devBoxKeepAwake, relaySupportsHostBuild: hostBuild, relaySupportsHostState: hostState, relaySupportsLoadBand: loadBand);
+            relaySupportsHealth: health, relaySupportsDevBoxKeepAwake: devBoxKeepAwake, relaySupportsHostBuild: hostBuild, relaySupportsHostState: hostState, relaySupportsLoadBand: loadBand, relaySupportsTurnHold: turnHold);
     }
     Task Put(JsonElement record, CancellationToken token)
     {
@@ -163,6 +163,21 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         var health = MachineHealth.Read((await Read()).GetProperty("health"))!;
         Assert.Equal("0.1.123", health.HostVersion!.Value);
         Assert.Equal(loadBand ? (HealthBand.Tight, "fresh", measured) : null, health.Load is { } b ? (b.Value, b.State, b.MeasuredAt!.Value) : ((string, string, DateTimeOffset)?)null);
+    }
+
+    // RunAsync hands each relay flag to its own parameter: a relay offering only turnHold gets turnHold, and the dark load band (an older
+    // reader drops the whole health block on it) stays out.
+    [Fact]
+    public async Task A_turn_hold_relay_gets_turn_hold_and_never_the_load_band()
+    {
+        source.Sessions = [FleetPublisherTests.NewSession(1)];
+        var since = clock.GetUtcNow().AddMinutes(-3);
+        publication = new(source, "machine", share: true, time: clock, turnHold: _ => (since, 2, 1),
+            health: now => new(new("0.1.123", now), null, Load: new(HealthBand.Tight, "fresh", now, now)));
+        Start(health: true, turnHold: true);
+        var record = await Read();
+        Assert.Null(MachineHealth.Read(record.GetProperty("health"))!.Load);
+        Assert.Equal((since, 2, 1), RosterTurnHold.Read(Assert.Single(record.GetProperty("sessions").EnumerateArray())));
     }
 
     // An older relay refuses unknown health members: channel and architecture go only to one offering rosterHostBuildV1.
