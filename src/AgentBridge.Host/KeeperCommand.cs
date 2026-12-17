@@ -71,13 +71,22 @@ public static class KeeperCommand
                     runtime = AcpRuntime.Start(info);
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
                     var acp = new AcpClient(runtime);
-                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume) { NegotiateWithin = NegotiateWithin };
+                    // Headless ask_user Q3: forms are offered, and each one opened is reported to the host (keeper.question) to be answered through the inbox.
+                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
+                    var forms = new KeeperQuestionReports(launch.RequestId, () => adapter.SessionId, adapter.RuntimeEpoch, () => link.Current, error.WriteLine);
                     linking = link.RunAsync(linked.Token);
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
+                    _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token);
                     var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
-                        (session, c) => link.NameAsync(async (over, c2) => Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed"), c),
+                        // Each connection the session is named on (reconnects too) is told the forms still open.
+                        (session, c) => link.NameAsync(async (over, c2) =>
+                        {
+                            if (Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed") is { } refused) { return refused; }
+                            await forms.ReportAllAsync(over, c2);
+                            return null;
+                        }, c),
                         session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
                     if (code != KeeperServe.NoSession || adapter.ResumeFailure is not { } why) { return code; }

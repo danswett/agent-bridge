@@ -121,6 +121,14 @@ public sealed class AnswerOptions
 
     // As ReplyOptions.Writes: confirmation looks again as soon as the transcript is written to.
     public TranscriptWrites? Writes { get; init; }
+
+    // As ReplyOptions.InputOwnership and InboxReply (headless ask_user Q3): an inbox-owned session's form is answered as an inbox Answer to
+    // its keeper (InboxAnswer, given the request and its sender), never typed; without InboxAnswer it is refused.
+    public IInputOwnership? InputOwnership { get; init; }
+    public Func<AnswerRequest, string?, CancellationToken, Task<AnswerResult>>? InboxAnswer { get; init; }
+    // An answer the inbox already admitted under that request, read before the form's checks: its retained outcome, so a retry after its form
+    // closed is told what happened rather than stale; null for one not admitted.
+    public Func<AnswerRequest, string?, AnswerResult?>? InboxAnswered { get; init; }
 }
 
 // Answers a pending question by typing into the session's own prompt, once, and says what
@@ -224,6 +232,12 @@ public sealed class AnswerService : ISessionAnswerer
         {
             return Task.FromResult(Refused("request must be a UUID"));
         }
+        // Headless ask_user Q3: an inbox-owned session's form is answered through its keeper's inbox, never typed (as ReplyService's replies).
+        // Nothing here types or claims a typing slot, so the ledger and first-answer memory are not used: the store keys it by its request.
+        if (options.InputOwnership?.InboxOwns(request.Id) == true)
+        {
+            return options.InboxAnswer is { } inbox ? InboxAsync(request, key, sender, prepare, inbox, cancellationToken) : Task.FromResult(Refused(IInputOwnership.ConsoleRetired));
+        }
         // The same answer to the same prompt under another request UUID (the phone reloaded, the
         // first one's record gone), from the same sender, is that first request sent again: it is
         // given the first outcome and nothing is typed (#1093). Its own UUID stays unknown. From
@@ -261,6 +275,33 @@ public sealed class AnswerService : ISessionAnswerer
             // Refused to start (the host is departing): nothing ran, so nothing is the first.
             if (first is null && !requests.Knows(key) && firstAnswers.TryGetValue(prompt, out var mine) && mine.Request == key && !mine.Restored) { firstAnswers.Remove(prompt); }
             return outcome;
+        }
+    }
+
+    // The question it answers is checked as a typed answer's is (the session's own, the fields its form has); a Copilot form only, since a
+    // headless session's permission requests are not routed. Queued and unconfirmed leave an audit prepared for them open, as typing does.
+    async Task<AnswerResult> InboxAsync(AnswerRequest request, Guid key, string? sender, Func<Guid, Session, Question, Action<AnswerOutcome>?>? prepare,
+        Func<AnswerRequest, string?, CancellationToken, Task<AnswerResult>> inbox, CancellationToken cancellationToken)
+    {
+        var result = await InboxCoreAsync();
+        log($"answer {key.ToString()[..8]} to {Short(request.Id)} through its inbox: {result.Outcome.ToString().ToLowerInvariant()}{(result.Reason is null ? "" : $" ({result.Reason})")}");
+        return result;
+
+        async Task<AnswerResult> InboxCoreAsync()
+        {
+            if (options.InboxAnswered?.Invoke(request, sender) is { } known) { return known; }
+            if (source.GetForDelivery(request.Id) is not { } session) { return Stale("the session has ended"); }
+            if (session.Question is not { } question || question.Id != request.Question) { return Stale("the session is no longer asking that question"); }
+            if (session.Agent != AgentKind.Copilot || question.Kind != QuestionKind.Form) { return Refused("inbox:answer-unsupported: only a form is answered for a headless session"); }
+            if (Answers.Check(question, request) is { } invalid) { return Refused(invalid); }
+            Action<AnswerOutcome>? terminal = null;
+            if (prepare is not null && (terminal = prepare(key, session, question)) is null) { return Refused("auditUnwritable: the approval audit could not be written; nothing was sent"); }
+            AnswerResult result;
+            try { result = await inbox(request, sender, cancellationToken); }
+            catch (Exception) when (terminal is not null) { terminal(AnswerOutcome.Refused); throw; }
+            if (result.Outcome == AnswerOutcome.Delivered) { terminal?.Invoke(AnswerOutcome.Delivered); }
+            else if (result.Outcome is AnswerOutcome.Refused or AnswerOutcome.Stale or AnswerOutcome.Busy) { terminal?.Invoke(AnswerOutcome.Refused); }
+            return result;
         }
     }
 

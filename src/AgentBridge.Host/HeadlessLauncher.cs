@@ -67,6 +67,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // A session's keeper channel (L4): StopOptions.InboxEnd and the inbox's wake reach the keeper through it.
     public KeeperChannels Channels { get; }
 
+    // The forms its keepers reported open (keeper.question, headless ask_user Q3): a person's answer is fenced on them.
+    public KeeperQuestions Questions { get; } = new();
+
     // The first prompt goes through the inbox, never typed (MESSAGING's HostInboxDelivery): held before the keeper is started, then delivered,
     // keyed by the launch request so a repeat is the same operation, on every keeper.session ack (retries included). Unset: nothing is held.
     public Action<Guid, string, string>? HoldFirstPrompt { get; set; }

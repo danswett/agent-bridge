@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using AgentBridge.Host.Delivery.Staging;
+using AgentBridge.Inbox.Adapters.Copilot;
 using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Host;
 using AgentBridge.Inbox.Store;
@@ -43,6 +44,50 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     readonly SemaphoreSlim staging = new(1, 1);
 
     public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct) => AppendAsync(account(), request, peer, ct, first: false);
+
+    // Headless ask_user Q3: the open form a session's keeper reported (keeper.question), by session and bridge question id; null: not reported.
+    internal Func<string, Guid, KeeperQuestions.Asked?>? OpenQuestion { get; set; }
+
+    // A person's answer to an inbox-owned session's form (AnswerOptions.InboxAnswer): one Answer append to the signed-in account's store, fenced
+    // on the epoch and turn its keeper reported, then the keeper woken. A form its keeper has not reported (yet, or since a host restart) is
+    // busy, retried by the sender, never typed.
+    public Task<AnswerResult> AnswerAsync(AnswerRequest request, string? peer, CancellationToken ct)
+    {
+        if (readOnly() is { } off) { return Task.FromResult(new AnswerResult(AnswerOutcome.Refused, off)); }
+        if (account() is not { Length: > 0 } owner) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, Unavailable)); }
+        try
+        {
+            if (inbox.OrCreate() is not { } store) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, Unavailable)); }
+            var question = CopilotAcpAdapter.FormQuestionId(request.Id, request.Question);
+            var replies = new InboxReplies(owner, () => store, session => _ = WakeAsync(session), clock);
+            if (replies.Answered(request, peer, question) is { } known) { return Task.FromResult(known); }
+            if (store.OwnerOf(request.Id) != InputOwner.Inbox) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, "inbox:not-owned")); }
+            if (OpenQuestion?.Invoke(request.Id, question) is not { } open) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, "inbox:question-not-open")); }
+            return Task.FromResult(replies.Answer(request, peer, question, open.Epoch, open.Turn));
+        }
+        catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
+        {
+            log($"inbox: an answer for {request.Id} did not complete ({e.GetType().Name})");
+            return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, Unavailable));
+        }
+    }
+
+    // An answer this host already admitted under that request (AnswerOptions.InboxAnswered): its retained outcome, read before the form's
+    // own checks, so a retry after its form closed (or a host restart) is told what happened, never stale; null for one not admitted here.
+    public AnswerResult? Answered(AnswerRequest request, string? peer)
+    {
+        if (account() is not { Length: > 0 } owner) { return null; }
+        try
+        {
+            return inbox.OrCreate() is not { } store ? null
+                : new InboxReplies(owner, () => store, _ => { }, clock).Answered(request, peer, CopilotAcpAdapter.FormQuestionId(request.Id, request.Question));
+        }
+        catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
+        {
+            log($"inbox: an answer's outcome for {request.Id} could not be read ({e.GetType().Name})");
+            return null;
+        }
+    }
 
     // The envelope names the account, and the store refuses another account's (busy), so a sign-in change never moves input across accounts.
     async Task<ReplyResult> AppendAsync(string? owner, ReplyRequest request, string? peer, CancellationToken ct, bool first)
