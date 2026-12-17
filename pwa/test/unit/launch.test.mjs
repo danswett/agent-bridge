@@ -495,3 +495,19 @@ test('a suggested fleet name keeps only the host\'s characters, leaves room for 
   assert.equal(suggestFleetName(undefined, 'app', () => false), '');
   assert.equal(suggestFleetName('Copilot', 'app', () => true), '');
 });
+
+// Every control the form builds is placed in it: a field left out of More options (Plan mode, #8145) never renders, whatever the host offers.
+test('every launch field is in the form, Plan mode in More options', (t) => {
+  const { view } = timerPanel(t);
+  const placed = new Set();
+  const walk = (node) => {
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (!node || typeof node !== 'object' || placed.has(node)) { return; }
+    placed.add(node);
+    walk(node.children);
+  };
+  walk(view.els.form);
+  for (const [name, f] of Object.entries(view.els.fields)) { assert.ok(placed.has(f), `${name} is not in the form`); }
+  const more = view.els.more.children.find((c) => c?.class === 'launch-more-body');
+  assert.ok(more.children.flat().includes(view.els.fields.plan));
+});
