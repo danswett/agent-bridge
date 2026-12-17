@@ -89,9 +89,11 @@ exact tested base (the merge commit's first parent) is stronger evidence; slice 
 the run's API exposes it before choosing, and falls back to `created_at`.
 
 C3. Proposed rule (strict, per the Chief's 09:24 ruling that D3 closes the #6141/#6602 hole):
-- `freshness.max_behind: 3`: the head's CI ran on a main at most 3 commits behind main's tip;
-  and
-- `freshness.max_age_hours: 24`: that run is at most 24 hours old.
+- `freshness.max_behind: 3`: the head's CI ran on a main at most 3 commits behind main's head
+  as read when merge-rule or arm-check judges (not when CI ran); and
+- `freshness.max_age_hours: 24`: that run is at most 24 hours old at the moment of judgement.
+- This is the general floor. Any carry-forward of a result (Eng Lead's 08:32 ruling for
+  Fable's S-A) stays stricter: the exact base (0 behind) and an equal tree.
 - Both must hold. There is no file- or project-overlap exemption: #6141 and #6602 broke main through
   tests written against behaviour main no longer had (#8291); a file-overlap check need not
   catch that. This replaces the Nov 15 policy's "more than 3 behind only with no overlap"
@@ -119,14 +121,13 @@ cached per run for the evaluator's pass. No new workflow, no new token, no new r
 
 ## 7. Decisions needed (Fable and Eng Lead, per the Chief; the owner only if they escalate)
 
-- D1 (cost): ready stacked layers run R0 only (proposed), or the full PR ring, or nothing
-  (status quo). The full ring on every layer roughly doubles hosted use during stack clusters
-  (audit 8.3, decision D3 there).
-- D2: run the full ring on the lowest open layer even before its base is main? Proposed: no; it
-  already runs once it is retargeted.
-- D3 (freshness, strict): at most 3 commits behind AND at most 24 hours old, no overlap
-  exemption. Open: are the numbers 3 and 24 right?
-- D4: `fixes-main` gets no exemption from freshness. Proposed: yes.
+- D1: ready stacked layers run R0 only. Eng Lead: agreed, provided the full ring runs on the
+  layer's exact head once it is retargeted to main, before any read or arm counts. Fable: pending.
+- D2: no full ring on the lowest layer before it is retargeted. Eng Lead: agreed. Fable: pending.
+- D3 (strict): at most 3 behind and at most 24 hours old, measured at judgement, no overlap
+  exemption, fail closed, a day in shadow mode. Eng Lead: agreed; replaces the Nov 15 clause,
+  so it goes to the owner once Fable also agrees. Fable: pending.
+- D4: no freshness exemption for `fixes-main`. Eng Lead: agreed. Fable: pending.
 
 ## 8. Metrics, reported each Chief tick in Fable's one line
 
