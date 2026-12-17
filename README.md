@@ -80,7 +80,9 @@ first connection came with a renewed or nearly ended token is marked there in wo
 Approved enforcement stops it**: a new device waits for approval and is never renewed while it waits.
 The one gap is a relay that has never read the account's device list and cannot read it now (a store
 outage as it starts): until it can, it admits devices as for an account without enforcement.
-`Relay:TokenRenewal:Enabled=false` turns renewal off.
+`Relay:TokenRenewal:Enabled=false` turns renewal off. A host that has updated binds its token to its
+own device key at sign-in or renewal and gives its app a token of the app's own, which closes the gap
+for it ([docs/design.md](docs/design.md), "Device-bound tokens").
 
 ## Ground rules while this is being built
 
