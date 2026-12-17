@@ -276,8 +276,11 @@ public sealed class MergeRuleSweepTests
         Assert.DoesNotContain("run_id", yaml, StringComparison.Ordinal);
 
         // The judge pattern matches every name merge-rule.yml's evaluate job renders, and not the backstop.
-        var mergeRule = File.ReadAllText(Path.Combine(root, ".github", "workflows", "merge-rule.yml"));
-        var names = Regex.Matches(mergeRule, @"'(merge-rule-[a-z]+-v\d+)'").Select(m => m.Groups[1].Value).Distinct().ToList();
+        // Only the job's name: a whole-file scan took the writer lock's group for a job name once the lock was
+        // renamed 'merge-rule-writer-v2' (Dec 17, a run stuck holding the old one), and main went red on it.
+        var mergeRule = File.ReadAllText(Path.Combine(root, ".github", "workflows", "merge-rule.yml")).ReplaceLineEndings("\n");
+        var jobName = Regex.Match(Regex.Match(mergeRule, @"(?ms)^  evaluate:\n(.*?)(?=^  \S|\z)").Groups[1].Value, @"(?ms)^    name: >-\n(.*?)(?=^    \S)").Groups[1].Value;
+        var names = Regex.Matches(jobName, @"'(merge-rule-[a-z]+-v\d+)'").Select(m => m.Groups[1].Value).Distinct().ToList();
         Assert.True(names.Count >= 2);
         Assert.All(names, n => Assert.Matches(MergeRuleSweepCommand.Judge, n));
         Assert.DoesNotMatch(MergeRuleSweepCommand.Judge, "backstop");

@@ -714,18 +714,44 @@ test.describe('one truthful update line', () => {
     await page.clock.runFor(1);
     return read();
   });
+  // The page's clock is pinned (#7217): Date always reads `now`, and once the page is up its
+  // timers run only as the test advances them, so no wall-clock timer (a probe, a refresh, a
+  // demo step) can land between a seeded state and the check age it shows.
+  const shown = new WeakMap();
+  // Delivers what the demo transport has queued (its setTimeout(0) hops), and redraws.
+  const flush = (page) => page.clock.runFor(100);
+  // A page call that waits on the demo transport, its timers advanced until it settles.
+  async function settle(page, call) {
+    let done = false;
+    const result = call.finally(() => { done = true; });
+    while (!done) { await page.clock.runFor(1); }
+    return result;
+  }
+  const press = async (page, target) => {
+    await target.click();
+    await flush(page);
+  };
+  const set = async (page, change) => {
+    await page.evaluate((c) => window.agentBridgeDemo.setUpdate({ ...window.agentBridgeDemo.host.update, ...c }), change);
+    await flush(page);
+  };
   async function show(page, change) {
+    const n = (shown.get(page) ?? 0) + 1;
+    shown.set(page, n);
+    if (n === 1) { await page.clock.install({ time: now }); } else { await page.clock.resume(); }
     await page.clock.setFixedTime(now);
     await page.goto('?demo=1&static=1&updates=1&updateNow=1#/machines');
     await page.waitForSelector('html[data-demo-ready]');
     await expect.poll(() => page.evaluate(() => [...window.agentBridgeDemo.host.transports]
       .some((t) => t.updateSubscribed))).toBe(true);
+    // The subscription's reply must land while the timers still run: pausing first jumps the
+    // clock past its request timeout on a loaded runner, and the block is never drawn.
+    await expect(update(page).getByRole('button').first()).toBeVisible({ timeout: 15_000 });
+    // Each page's timers stop short of its first fleet look (REFRESH_EVERY_MS after it opened).
+    await page.clock.pauseAt(new Date(now.getTime() + 30_000));
     // Drain the subscription's initial reply before seeding a newer event on the same channel.
-    await page.evaluate(() => window.agentBridgeDemo.client.request('update.get'));
-    await page.evaluate((c) => window.agentBridgeDemo.setUpdate({
-      ...window.agentBridgeDemo.host.update, current: '0.1.4415', available: null,
-      checkedAt: '2026-11-10T17:12:00Z', last: null, ...c,
-    }), change);
+    await settle(page, page.evaluate(() => window.agentBridgeDemo.client.request('update.get')));
+    await set(page, { current: '0.1.4415', available: null, checkedAt: '2026-11-10T17:12:00Z', last: null, ...change });
   }
 
   for (const [kind, waiting] of [
@@ -740,7 +766,7 @@ test.describe('one truthful update line', () => {
 
   test('a failed-check event delivered with the subscription snapshot keeps the truthful update line', async ({ page }) => {
     await show(page, {});
-    await page.evaluate(async ({ reason, at }) => {
+    await settle(page, page.evaluate(async ({ reason, at }) => {
       const { host, hosts } = window.agentBridgeDemo;
       host.capabilities = host.capabilities.filter((c) => c !== 'update');
       await hosts.refresh('demo');
@@ -759,8 +785,10 @@ test.describe('one truthful update line', () => {
       };
       host.capabilities.push('update');
       await hosts.refresh('demo');
-    }, { reason: refused, at: now.toISOString() });
+    }, { reason: refused, at: now.toISOString() }));
     const block = update(page);
+    // The resubscribe redraws over several hops; advance the clock until the primary action lands.
+    await clockPoll(page, () => block.locator('.machine-update-now.primary').count()).toBe(1);
     await expect(block.locator('.machine-update-line')).toHaveText('Update available \u00b7 0.1.4448 (running 0.1.4415)');
     await expect(block.locator('.machine-update-detail')).toHaveText([heldDetail]);
     await expect(block.locator('p')).toHaveCount(2);
@@ -775,11 +803,9 @@ test.describe('one truthful update line', () => {
     const check = update(page).locator('.machine-update-check');
     const note = 'This check was refused.';
     await page.evaluate((note) => window.agentBridgeDemo.host.scriptUpdates([note]), note);
-    await check.click();
+    await press(page, check);
     await expect(machine.locator('.machine-error')).toHaveText(note);
-    await page.evaluate((reason) => window.agentBridgeDemo.setUpdate({
-      ...window.agentBridgeDemo.host.update, last: { outcome: 'failed', reason, at: '2026-11-10T17:40:00Z' },
-    }), refused);
+    await set(page, { last: { outcome: 'failed', reason: refused, at: '2026-11-10T17:40:00Z' } });
     await expect(check).toBeEnabled();
     await expect(check).toHaveAccessibleDescription(`${heldDetail} ${note}`);
   });
@@ -791,17 +817,17 @@ test.describe('one truthful update line', () => {
       const check = update(page).locator('.machine-update-check');
       await expect(update(page).locator('.machine-update-detail')).toHaveText([heldDetail]);
       await page.clock.setFixedTime(new Date('2026-11-10T17:47:00Z'));
-      await page.evaluate(() => window.agentBridgeDemo.setUpdate({ ...window.agentBridgeDemo.host.update }));
+      await set(page, {});
       await expect(check).toBeEnabled();
       if (refusal) { await page.evaluate((note) => window.agentBridgeDemo.host.scriptUpdates([note]), refusal); }
-      await check.click();
+      await press(page, check);
       const requests = () => page.evaluate(() => window.agentBridgeDemo.updateLog.map(({ op }) => op));
-      await expect.poll(requests).toEqual(['update.check']);
+      await clockPoll(page, requests).toEqual(['update.check']);
       if (refusal) {
         await expect(page.locator('#machine-list > [data-device-id="demo"] .machine-error')).toHaveText(refusal);
         await expect(check).toBeEnabled();
-        await check.click();
-        await expect.poll(requests).toEqual(['update.check', 'update.check']);
+        await press(page, check);
+        await clockPoll(page, requests).toEqual(['update.check', 'update.check']);
       }
     });
   }
@@ -880,7 +906,7 @@ test.describe('one truthful update line', () => {
       await expect(list.locator('[data-device-id="Workshop"] .machine-update-all-outcome')).toHaveText('In Update all machines: Under way.');
     }
     await page.evaluate(() => window.releaseFirst());
-    await expect.poll(() => page.evaluate(() => window.sentTo)).toEqual(interrupted ? ['Workshop'] : ['Workshop', 'Laptop']);
+    await clockPoll(page, () => page.evaluate(() => window.sentTo)).toEqual(interrupted ? ['Workshop'] : ['Workshop', 'Laptop']);
     const summary = interrupted ? 'Update all machines: 1 not sent, 1 no answer.' : 'Update all machines: 2 under way.';
     await expect(list.locator('.machine-update-all-summary')).toHaveText(summary);
     await expect(announcement).toHaveText(summary);
@@ -922,8 +948,8 @@ test.describe('one truthful update line', () => {
         await expect(block.locator('.machine-update-check')).toBeEnabled();
         await expect(block).not.toContainText(/9:46|limited|refused|failed|quota/i);
       }
-      await action.click();
-      await expect.poll(() => page.evaluate(() => window.agentBridgeDemo.updateLog.map((e) => e.op))).toEqual(['update.install']);
+      await press(page, action);
+      await clockPoll(page, () => page.evaluate(() => window.agentBridgeDemo.updateLog.map((e) => e.op))).toEqual(['update.install']);
     });
   }
 
@@ -939,11 +965,10 @@ test.describe('one truthful update line', () => {
     const block = update(page), check = block.locator('.machine-update-check');
     await expect(block.locator('.machine-update-line')).toHaveText('Up to date · 0.1.4415');
     await check.focus();
-    const set = (change) => page.evaluate((c) => window.agentBridgeDemo.setUpdate({ ...window.agentBridgeDemo.host.update, ...c }), change);
-    await set({ phase: 'checking' });
+    await set(page, { phase: 'checking' });
     await expect(block.locator('.machine-update-line')).toHaveText('Checking…');
     await expect(check).toBeFocused();
-    await set({ phase: 'idle', checkedAt: now.toISOString(), last: { outcome: 'current', at: now.toISOString() } });
+    await set(page, { phase: 'idle', checkedAt: now.toISOString(), last: { outcome: 'current', at: now.toISOString() } });
     await expect(block.locator('p')).toHaveText(['Up to date · 0.1.4415', 'Checked under a minute ago']);
     await expect(block.getByRole('button', { name: 'Check now on Demo machine', exact: true })).toBeFocused();
     await expect(check).toBeEnabled();
@@ -951,7 +976,6 @@ test.describe('one truthful update line', () => {
   });
 
   test('a successful Check now moves keyboard focus to Update now', async ({ page }) => {
-    await page.clock.install({ time: now });
     await show(page, { busy: { working: 0, waiting: 0 } });
     const block = update(page), check = block.locator('.machine-update-check');
     await expect(block.locator('.machine-update-line')).toHaveText('Up to date · 0.1.4415');
@@ -996,8 +1020,8 @@ test.describe('one truthful update line', () => {
     await expect(block.getByRole('link')).toHaveCount(0);
     await expect(block.locator('.machine-update-check')).toHaveCount(0);
     await expect(page.locator('#machine-list [data-device-id="demo"] .tile-health-word')).toHaveText('Not measured yet');
-    await block.locator('.machine-update-now').click();
-    await expect.poll(() => page.evaluate(() => window.agentBridgeDemo.updateLog.map(({ op, now }) => ({ op, now }))))
+    await press(page, block.locator('.machine-update-now'));
+    await clockPoll(page, () => page.evaluate(() => window.agentBridgeDemo.updateLog.map(({ op, now }) => ({ op, now }))))
       .toEqual([{ op: 'update.install', now: true }]);
   });
 
@@ -1031,20 +1055,19 @@ test.describe('one truthful update line', () => {
     });
     const block = update(page);
     const details = block.locator('.machine-update-detail');
-    const set = (change) => page.evaluate((c) => window.agentBridgeDemo.setUpdate({ ...window.agentBridgeDemo.host.update, ...c }), change);
     await expect(details).toHaveText(['Checked 12 min ago']);
     await expect(block.getByRole('button', { name: 'Check now' })).toBeEnabled();
-    await set({ gitHubRemaining: 0 });
+    await set(page, { gitHubRemaining: 0 });
     await expect(block.getByRole('button', { name: 'Check now' })).toBeEnabled();
-    await set({ checkSource: 'github', checkedAt: '2026-11-10T17:41:00Z' });
+    await set(page, { checkSource: 'github', checkedAt: '2026-11-10T17:41:00Z' });
     await expect(details).toHaveText(['Checked under a minute ago']);
-    await set({ checkSource: 'unknown', gitHubQuotaAt: now.toISOString() });
+    await set(page, { checkSource: 'unknown', gitHubQuotaAt: now.toISOString() });
     await expect(details).toHaveText(['Checked under a minute ago']);
-    await set({ checkSource: 'cdn', checkedAt: 'not a time' });
+    await set(page, { checkSource: 'cdn', checkedAt: 'not a time' });
     await expect(details).toHaveCount(0);
-    await set({ checkedAt: '2026-11-10T17:28:00Z', gitHubQuotaAt: 'not a time' });
+    await set(page, { checkedAt: '2026-11-10T17:28:00Z', gitHubQuotaAt: 'not a time' });
     await expect(details).toHaveText(['Checked 12 min ago']);
-    await set({ checkSource: null, gitHubRemaining: null, gitHubQuotaAt: null });
+    await set(page, { checkSource: null, gitHubRemaining: null, gitHubQuotaAt: null });
     await expect(details).toHaveText(['Checked 12 min ago']);
     await expect(block).not.toContainText(/release feed|GitHub|more checks/);
     await show(page, {});
@@ -1054,7 +1077,6 @@ test.describe('one truthful update line', () => {
   for (const width of [390, 820, 1180]) {
     test(`the update block has a 44px secondary Check now and wraps within its card at ${width}px`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 });
-      await page.clock.install({ time: now });
       await show(page, {});
       const block = update(page), check = block.getByRole('button', { name: 'Check now on Demo machine', exact: true });
       await expect(check).toHaveClass(/\bsecondary\b/);
