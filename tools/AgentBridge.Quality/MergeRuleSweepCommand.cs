@@ -21,7 +21,8 @@ static class MergeRuleSweepCommand
         """;
     internal const string Workflow = ".github/workflows/merge-rule.yml";
     internal static readonly Regex Judge = new(@"^merge-rule-(scoped|sweep)-v\d+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-    internal const string MergeJob = "merge-step-v1";
+    // The carry job after it waits in the global writer's own group, so one queued for a runner holds every sweep up.
+    internal const string MergeJob = "merge-step-v1", CarryJob = "merge-carry-v1";
     const RegexOptions Ci = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
     const int NewestWaitingMax = 120, NewestRunningMax = 45, MaxReads = 20, IgnoreOlderThanDays = 7, MinRate = 150;
     static readonly string[] Unfinished = ["queued", "in_progress", "waiting", "pending", "requested"];
@@ -294,7 +295,7 @@ static class MergeRuleSweepCommand
             // group, and its 5-minute timeout starts only on a runner: seen so on sweeps holderMax apart, its run is
             // force-cancelled, as a judge's is. Safe: GitHub's merge is atomic and the next merge job reads everything again.
             // One waiting in the group, or merging, is left alone.
-            if (locks && state == "completed" && jobs?.FirstOrDefault(x => Text(Field(x, "name")) == MergeJob) is { ValueKind: JsonValueKind.Object } merger)
+            if (locks && state is "completed" or "" && jobs?.FirstOrDefault(x => Text(Field(x, "name")) is MergeJob or CarryJob && Text(Field(x, "status")) != "completed") is { ValueKind: JsonValueKind.Object } merger)
             {
                 if (status == "queued" && Text(Field(merger, "status")) == "queued" && Field(merger, "id") is { } mergerId)
                 {
@@ -302,7 +303,7 @@ static class MergeRuleSweepCommand
                     seenJudges.Add(job);
                     var first = holders.TryGetValue(job, out var seenAt) ? seenAt.Seen : now;
                     stillHeld[job] = (first, entry.Id);
-                    var holdWhat = $"run {entry.Id} ({status}, merge job {job} holding the merge-step group queued for a runner since at least {first:yyyy-MM-dd'T'HH:mm'Z'})";
+                    var holdWhat = $"run {entry.Id} ({status}, {(Text(Field(merger, "name")) == CarryJob ? "carry job" : "merge job")} {job} holding the {(Text(Field(merger, "name")) == CarryJob ? "merge-rule" : "merge-step")} group queued for a runner since at least {first:yyyy-MM-dd'T'HH:mm'Z'})";
                     if ((now - first).TotalMinutes >= holderMax && dryRun) lines.Add($"would force-cancel {holdWhat}");
                     else if ((now - first).TotalMinutes >= holderMax) Post(entry.Id, "force-cancel", holdWhat);
                 }

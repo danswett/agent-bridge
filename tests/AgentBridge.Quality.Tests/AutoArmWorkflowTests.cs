@@ -353,8 +353,8 @@ public class AutoArmWorkflowTests
     public void Every_spelling_of_MERGE_STEP_turns_the_merge_step_and_the_head_lock_on_together_or_neither(string? spelling, bool on)
     {
         var mergeRule = (YamlMappingNode)Load("merge-rule.yml")["jobs"]["evaluate"];
-        // Read twice here (this job's own switch, and what its script is handed) and three times there (the head lock's two, the merge job).
-        foreach (var (text, reads) in new[] { (Raw, 2), (File.ReadAllText(Path.Combine(Root, ".github", "workflows", "merge-rule.yml")), 3) })
+        // Read twice here (this job's own switch, and what its script is handed) and four times there (the head lock's two, the merge job, the carry job).
+        foreach (var (text, reads) in new[] { (Raw, 2), (File.ReadAllText(Path.Combine(Root, ".github", "workflows", "merge-rule.yml")), 4) })
             Assert.Equal((reads, reads), (Regex.Matches(text, @"vars\.MERGE_STEP == 'on'").Count, Regex.Matches(text, @"vars\.MERGE_STEP\b").Count));
         var github = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { ["vars.MERGE_STEP"] = spelling, ["vars.AUTO_ARM_ENABLED"] = "true",
             ["github.event_name"] = "status", ["github.event.sha"] = "head-a", ["github.event.pull_request.number"] = "7" };
