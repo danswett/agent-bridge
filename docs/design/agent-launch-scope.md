@@ -98,7 +98,8 @@ with stricter checks for the agent principal. That follows the one-client-protoc
 | `read+reply` | the above, `session.reply`, `agent.send` | a session a person grants it to |
 | `read+reply+launch` | the above, `session.launch` under §3's rules | a session a person grants it to, on a machine with agent launch on |
 
-**Built (#4460):** the app's per-launch "May start agents" tick sends `agentScope: read+reply+launch`.
+**Built (#4460):** the app's per-launch "May start agents" tick sends `agentScope: read+reply+launch`. It is ticked by default on every new launch
+(owner ruling, Dec 14: a coordinator launched without it had only read tools); the person may untick it for that launch.
 `LaunchService.StartAsync` checks the combined machine switches immediately before `AgentCredentials.PrepareScoped`
 mints that scope at depth 0 for a person's new supported session. Without the tick it uses `Prepare` (`read`).
 This grants no lane isolation: `agents.resume.roles` stays unset/empty until trusted own-lane enforcement exists.

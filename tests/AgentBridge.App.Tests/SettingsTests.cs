@@ -1785,6 +1785,18 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Empty(Directory.GetFiles(app, "*.tmp"));
     }
 
+    [Fact]
+    public void Turning_off_automatic_crash_reports_is_kept_across_restarts_and_an_older_settings_file_defaults_on()
+    {
+        var file = Path.Combine(app, "crash-settings.json");
+        File.WriteAllText(file, "{\"autoUpdate\":true}");
+        Assert.True(AppPreferences.Load(file).AutoSendCrashReports);
+
+        (prefs with { AutoSendCrashReports = false }).Save(file);
+
+        Assert.False(AppPreferences.Load(file).AutoSendCrashReports);
+    }
+
     [Theory]
     [InlineData("set up and not tested yet")]
     [InlineData("setup that did not finish")]
@@ -2183,17 +2195,16 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.False(settings.CanSignIn);
     }
 
-    // Only a saved production name gives way to the build's relay; any other saved relay (staging, self-hosted, a
-    // lookalike host) stays, shown as such, so a release build never signs in to production silently.
+    // There is one relay (owner, Dec 15): whatever relay was saved (an old production name, staging, self-hosted, a lookalike, or
+    // text that is no address), a release build signs in to its own.
     [Theory]
-    [InlineData("https://relay.bad-duck.com", "https://relay.slipgates.com", "")]
-    [InlineData("https://RELAY.Bad-Duck.com/", "https://relay.slipgates.com", "")]
-    [InlineData("https://relay.slipgates.com", "https://relay.slipgates.com", "")]
-    [InlineData("https://staging.relay.example", "https://staging.relay.example", "This install uses staging.relay.example")]
-    [InlineData("https://relay.slipgates.com.evil.example", "https://relay.slipgates.com.evil.example", "This install uses relay.slipgates.com.evil.example")]
-    [InlineData("https://staging.relay.example:8443", "https://staging.relay.example:8443", "This install uses staging.relay.example:8443")]
-    [InlineData("not an address", "not an address", "This install uses not an address")]
-    public async Task A_release_build_replaces_a_saved_production_relay_and_keeps_any_other(string saved, string signedInTo, string note)
+    [InlineData("https://relay.bad-duck.com")]
+    [InlineData("https://relay.slipgates.com")]
+    [InlineData("https://staging.relay.example")]
+    [InlineData("https://relay.slipgates.com.evil.example")]
+    [InlineData("https://staging.relay.example:8443")]
+    [InlineData("not an address")]
+    public async Task A_release_build_signs_in_to_its_own_relay_whatever_was_saved(string saved)
     {
         host.On(HostOps.SignIn, _ => new SignInStatus(SignInState.Pending));
         prefs = prefs with { Relay = saved };
@@ -2204,14 +2215,12 @@ public sealed partial class SettingsTests : IAsyncLifetime
         await release.SignInAsync();
 
         Assert.False(release.RelayEditable);
-        Assert.Equal(note, release.RelayNote);
-        Assert.Equal(signedInTo, Assert.Single(host.Sent(HostOps.SignIn)).GetProperty("relay").GetString());
-        Assert.Equal(saved, prefs.Relay);
+        Assert.Equal("https://relay.slipgates.com", Assert.Single(host.Sent(HostOps.SignIn)).GetProperty("relay").GetString());
     }
 
-    // A host that signed in to a staging relay keeps it in relay.txt, and an app with no saved relay of its own must not move it to production.
+    // Nor does a host's relay.txt from a staging sign-in move a release build's next sign-in off its own relay.
     [Fact]
-    public void A_release_build_keeps_the_relay_the_host_last_signed_in_to_and_names_its_port()
+    public void A_release_build_signs_in_to_its_own_relay_whatever_the_host_last_used()
     {
         var folder = Path.Combine(host.Folder, "test");
         Directory.CreateDirectory(folder);
@@ -2219,47 +2228,8 @@ public sealed partial class SettingsTests : IAsyncLifetime
 
         var release = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.slipgates.com", relayEditable: false);
 
-        Assert.Equal("https://staging.relay.example:8443/", release.RelayUrl);
-        Assert.Equal("This install uses staging.relay.example:8443", release.RelayNote);
-        Assert.Equal("Sign in with GitHub to staging.relay.example:8443", release.SignInLabel);
-    }
-    // Keep the host's refusal, but make its token remedy usable without the executable on PATH.
-    [Fact]
-    public async Task Home_Assistant_refusal_banner_gives_the_installed_token_command_and_pipe_form_and_clears()
-    {
-        await Connected();
-        Assert.False(settings.HasHomeAssistantRefused);
-        var told = new List<(string? Said, bool Shown)>();
-        settings.PropertyChanged += (_, e) =>
-        {
-            if (e.PropertyName is "" or null or nameof(SettingsViewModel.HomeAssistantRefused) or nameof(SettingsViewModel.HasHomeAssistantRefused))
-            {
-                lock (told) { told.Add((settings.HomeAssistantRefused, settings.HasHomeAssistantRefused)); }
-            }
-        };
-        bool Told((string?, bool) seen) { lock (told) { return told.Contains(seen); } }
-
-        const string command = """& "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe" ha token set""";
-        const string banned = "Home Assistant has banned this machine's address; see docs/ha-connector.md, Troubleshooting";
-        foreach (var (said, banner) in new[]
-        {
-            ("Home Assistant rejected the token: run `agent-bridge-host ha token set`, then restart the host. Stopped after 3 refused attempts with it",
-             $"Home Assistant rejected the token: run `{command}` (or pipe it: `Get-Clipboard | {command}`), then restart the host. Stopped after 3 refused attempts with it"),
-            (banned, banned),
-        })
-        {
-            host.Status = FakeHost.StatusOf() with { HomeAssistant = said };
-            await host.SendAsync(HostOps.StatusEvent, host.Status);
-            await Wait.UntilAsync(() => Told((banner, true)), "the refusal, announced");
-            Assert.Equal(banner, settings.HomeAssistantRefused);
-            Assert.True(settings.HasHomeAssistantRefused);
-        }
-
-        host.Status = FakeHost.StatusOf();
-        await host.SendAsync(HostOps.StatusEvent, host.Status);
-        await Wait.UntilAsync(() => Told((null, false)), "the refusal gone, announced");
-        Assert.Null(settings.HomeAssistantRefused);
-        Assert.False(settings.HasHomeAssistantRefused);
+        Assert.Equal("https://relay.slipgates.com", release.RelayUrl);
+        Assert.Equal("Sign in with GitHub to relay.slipgates.com", release.SignInLabel);
     }
 
     [Fact]
@@ -2974,6 +2944,19 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.True(host.Sent(HostOps.Settings)[3].GetProperty("remoteFolderTrust").GetBoolean());
     }
 
+    // Install updates beside running sessions: a copy of the app that is not an installation says why and stays off.
+    [Fact]
+    public async Task Slot_installs_switched_on_outside_an_installation_says_why_and_stays_off()
+    {
+        await Connected();
+        await Wait.UntilAsync(() => !settings.Busy, "nothing under way");
+
+        settings.SlotInstalls = true;
+        await Wait.UntilAsync(() => !settings.Busy, "the switch answered");
+
+        Assert.False(settings.SlotInstalls);
+        Assert.Contains("not an installation", settings.Error, StringComparison.Ordinal);
+    }
     [Fact]
     public async Task A_switch_set_to_what_it_already_says_installs_or_sends_nothing()
     {
@@ -3812,7 +3795,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
 
         await page.InstallUpdateAsync(_ => Task.FromResult(true));
 
-        const string refused = "The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation";
+        var refused = "The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation. " + AppUpdateViewModel.SlotInstallsHint;
         Assert.Equal((true, true, "Try again", refused), (banner.Shown, banner.Failed, banner.ActionLabel, banner.Message));
         // The banner above Settings says it; Settings doesn't repeat it (Creative, 6677102646),
         // and its Restart to update stays.

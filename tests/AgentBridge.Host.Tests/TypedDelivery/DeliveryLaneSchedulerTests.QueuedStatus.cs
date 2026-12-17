@@ -66,6 +66,26 @@ public sealed partial class DeliveryLaneSchedulerTests
             Assert.Equal(new DeliveryDeferral("lane-parked", parkedAt), f.Scheduler.Query(saved.Request, saved.Target, saved.Sender).Deferral);
         });
 
+    // R7: a draft holding the lane two minutes reads held, for the waiting send and a new one, not "accepted"; an empty box clears it.
+    [Fact]
+    public Task A_lane_held_two_minutes_by_a_draft_reads_held_input_box_not_empty_to_its_senders() =>
+        !OperatingSystem.IsWindows() ? Task.CompletedTask : InQueueFolder("queued-held", async store =>
+        {
+            using var f = new Fake(dispatch: true, store: store) { Screen = (true, false) };
+            var first = Saved(Guid.NewGuid(), "hello", new("agent"));
+            f.Scheduler.Offer(first.Request, first.Target, first.Sender, first.Body, () => true, durable: first);
+            Assert.Equal(LaneResult.Waiting, await f.Next());
+            await f.ObservingFor(TimeSpan.FromSeconds(110));
+            Assert.Equal("accepted; typing at next safe point", f.Scheduler.Query(first.Request, first.Target, first.Sender).Reason);
+            await f.ObservingFor(TimeSpan.FromSeconds(15));
+            Assert.Equal((DeliveryOfferState.Queued, "held: input box not empty"), (f.Scheduler.Query(first.Request, first.Target, first.Sender) is var held ? (held.State, held.Reason) : default));
+            var next = Saved(Guid.NewGuid(), "again", new("agent"));
+            Assert.Equal("held: input box not empty", f.Scheduler.Offer(next.Request, next.Target, next.Sender, next.Body, () => true, durable: next).Reason);
+            f.Screen = (true, true);
+            Assert.Equal(LaneResult.HandedOff, await f.Next());
+            Assert.NotEqual("held: input box not empty", f.Scheduler.Query(next.Request, next.Target, next.Sender).Reason);
+        });
+
     [Fact]
     public void An_overdue_memory_only_item_with_no_observed_cause_carries_no_deferral()
     {

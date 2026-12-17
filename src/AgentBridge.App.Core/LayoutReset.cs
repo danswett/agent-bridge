@@ -6,17 +6,25 @@ namespace AgentBridge.App.Core;
 public static class LayoutReset
 {
     const int LayoutCycle = unchecked((int)0x802B0014);
+    // The same cycle as XAML's older code, raised as a COMException from a queued callback's layout pass.
+    const int LayoutCycleDetected = unchecked((int)0x88000FA8);
     static readonly string[] Files = ["window", "reading", "panes"];
 
     public static bool IsLayoutCycle(Exception? error)
     {
-        for (var e = error; e is not null; e = e.InnerException) { if (e.HResult == LayoutCycle) { return true; } }
+        for (var e = error; e is not null; e = e.InnerException) { if (IsCycle(e.HResult)) { return true; } }
         return false;
     }
 
+    static bool IsCycle(int? hresult) => hresult is LayoutCycle or LayoutCycleDetected;
+
+    // A run that died after a layout cycle is reset whatever error ended it: a later crash replaces the recorded one, and
+    // the cycle usually ends in a queued callback's 0x88000FA8 or a CoreMessaging fail-fast (HOME P0, Dec 14).
     // The marker keeps every nested exception's HResult in its description, not only the outer one's.
     static bool EndedByLayoutCycle(PreviousRun previous) => previous.Unclean && !previous.ShutdownCompleted
-        && (previous.CrashHResult == LayoutCycle || previous.Crash?.Contains($" 0x{LayoutCycle:X8}", StringComparison.Ordinal) == true);
+        && (previous.LayoutCycle || IsCycle(previous.CrashHResult)
+            || previous.Crash?.Contains($" 0x{LayoutCycle:X8}", StringComparison.Ordinal) == true
+            || previous.Crash?.Contains($" 0x{LayoutCycleDetected:X8}", StringComparison.Ordinal) == true);
 
     public static IReadOnlyList<string> Apply(PreviousRun previous, string folder, string profile, Action<string> log)
     {

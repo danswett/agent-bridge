@@ -28,6 +28,9 @@ static class FullLane
     ];
     const string CommitRef = "${{ needs.trigger.outputs.tested }}";
     const string OnlyWhenOk = "needs.trigger.outputs.ok == 'true'";
+    // The one exception to the gate's always(): a push's run that cancelled itself after its trigger named the newer tip whose run validates it
+    // (#7477). The run reads cancelled, which every reader passes over; a trigger that failed, or was cancelled before naming a tip, still fails the gate.
+    const string AlwaysButSuperseded = "always() && !(needs.trigger.result == 'cancelled' && needs.trigger.outputs.superseded != '')";
 
     public static IReadOnlyList<Problem> Check(Catalog catalog, string yaml)
     {
@@ -71,7 +74,7 @@ static class FullLane
         var condition = ((Child(gate, "if") as YamlScalarNode)?.Value ?? "").Trim();
         if (condition.StartsWith("${{", StringComparison.Ordinal) && condition.EndsWith("}}", StringComparison.Ordinal))
             condition = condition[3..^2].Trim();
-        if (condition != "always()")
+        if (Collapse(condition) is not ("always()" or AlwaysButSuperseded))
             Add($"{File} {Gate}'s if: isn't always(), so a failed or skipped job would skip the gate instead of failing it");
         if (!Mentions(gate, "toJSON(needs)"))
             Add($"{File} {Gate} reads no toJSON(needs), so it cannot tell a skipped job from a passed one");
