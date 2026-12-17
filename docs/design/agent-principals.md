@@ -71,6 +71,8 @@ the third-party connector API that Home Assistant is the first client of.
 >    at first, but a **design investigation** is required: how it would work, and what changes
 >    about trust.
 
+Phase 1 is grantless: a manually started Copilot session is attributed by ancestry instead of getting no credential (§3.5.1, #7427).
+
 ### 1.2 Goals
 
 * **G1. Native.** An agent in one session can list, read, reply to and launch sessions on any of
@@ -172,7 +174,7 @@ person reads ("from copilot on *DSWETT-HOME*") is built from verified structured
 |---|---|---|
 | **Launched by the host**: `session.launch` from any device, a launch by an agent, a resume, a transfer, or `agent-bridge-host launch` | **Yes**, at launch | The host mints it before it starts the process, and puts it in the child's environment (§3.3). A Codex launch, whose id isn't known in advance, is bound when the launch binds its session (v1-launch.md:153-156) |
 | **Adopted** | **Yes**, at adoption | A person at the machine adopts a live session the host discovered (§3.5) |
-| **Manually started** (typed in a terminal, never adopted) | **No** | Its processes are unattributed pipe callers: **typed status only, and no acting ops** (§3.4), superseding local-pipe.md:95. It has no remote reach, and no attribution, because there is nothing to attribute |
+| **Manually started** (typed in a terminal, never adopted) | **No**, but a Copilot one is attributed by ancestry (§3.5.1, #7427) | Otherwise its processes are unattributed pipe callers: **typed status only, and no acting ops** (§3.4), superseding local-pipe.md:95. It has no remote reach, and no attribution, because there is nothing to attribute |
 | **Sub-agents** of a credentialed session | Use the parent's credential | They run in the same process tree, and attribution is per session (subagents.md). The audit records `source` when a sub-agent's tool call made the request, where the host can tell. Whether sub-agents should share it is Q42 |
 | **A session migrated from agent-ha-bridge** (launched by the old daemon) | **No**, until adopted | The host did not launch it, and the old `AGENT_HA_AGENT_TOKEN` in its environment is not honoured (G1) |
 
@@ -384,6 +386,26 @@ out of the session is useless once the process ends, and unusable from another s
   adoption dialog.
 * **Why not adopt automatically.** A manually started session may be one the person is using for
   something private. Decision 3 is explicit that those get nothing.
+* **App retries.** The host keeps an existing pending window or live adopted credential when
+  the app repeats the same process and scope; a retry never renews it or invalidates its open
+  connections. Explicit CLI re-adoption still replaces it. Credentialed pipe connections cannot
+  authorize adoption or revocation as a person, even after their credential ends. The session-card
+  confirmation UI remains the next [AP3c slice](https://github.com/danswett/agent-bridge/issues/1299).
+
+#### 3.5.1 Attribution by ancestry (#7427)
+
+Phase 1 is grantless, so a Copilot session the host did not launch (started at a terminal, resumed, or running from before
+an update) needs no adoption to message. A tokenless `agent.hello` is attributed by the same proof adoption's delivery
+uses: the caller's ancestry, read in full by the host, holds exactly one live Copilot session the host discovered, by that
+session's process id and start time. Nothing the caller claims is read. The host records an ordinary session credential
+bound to that process (no token matches it), so expiry, one credential per session (a resume replaces it), process end and
+revocation work as for any other. A person's `agent.revoke` also stops that process from being attributed again until it
+ends, the session resumes, or the person adopts it; that list is fail-closed. A Copilot CLI in the chain whose session is
+not discovered yet gets `pending`, and the MCP server asks again and tells its client the tools changed. A launched or
+adopted session's own credential (bound to its launcher, keeper or process) is never replaced or widened this way, and a
+waiting adoption's scope is honoured. The same safety rail as step 2 applies: a same-user process that spoofs its parent
+gets through. Claude and Codex sessions are not
+attributed this way. Wire details: [local-pipe.md](../protocol/local-pipe.md#without-a-token-attribution-by-ancestry-7427).
 
 ### 3.6 How #45's MCP server fits
 
@@ -980,7 +1002,9 @@ connector `act` profile, Q26):
 supersedes the idle-only/`notIdle`/no-queue rule below, §5.3's working-only exclusion,
 and AP1's idle-only exit criterion for authorized agent senders on that path (Q35).
 The other guards still apply to the chosen submit key, Enter or Ctrl+Q.
-Hosts without the capability, and the separate AP5-lite profile, retain the old rule.
+Hosts without the capability retain the old rule. The separate AP5-lite profile
+retains it; the Copilot background-only wait is not idle (#6307,
+[agent-lite.md](../protocol/agent-lite.md#copilot-background-only-wait)).
 
 1. **Base v1: idle only.** It is delivered only while the target is `idle` with no turn running
    (`status: idle`, no `activity.background`, no question). That is re-checked immediately before
@@ -1092,6 +1116,14 @@ listing them (Q47):
   see) receives an agent's message **only** if the target's owner approves that exact message
   with presence (§5.7 G), or enabled own-account allow-all targets (§5.7 O). Otherwise it is
   refused. Forced-ask becomes an optimisation (no prompt needed), not the only safety boundary.
+
+**Current AP1 refusal slice:** an `ask` launch flag, even in an authenticated live-process
+record, does not prove (A). The lite target gate and its dispatch/recovery fence default to
+no forced-ask proof and refuse that route as `notReplyTarget` (gate reason
+`forcedAskUnproven`). No production isolation provider is implemented yet. Existing
+person-enabled allow-all target grants are unchanged; no grant is inferred or enabled.
+The narrower v1 [launch contract](agent-launch-scope.md#3-what-an-agent-launch-may-contain)
+still permits personal settings and is not an unattended-reply isolation attestation.
 
 **What isolation has to neutralise.** The table is the inventory that (A) is checked against, not
 a list the host reads one by one:
@@ -2282,8 +2314,10 @@ unchanged. Only the principal and its source change.
 * **Relay delivery arms the prompt (AP6, #3732, #3740).** `LiteDeliver` arms the session's driver
   with the exact framed words it types and a `userMessageLabel` of `"<session> on <machine>"` (or
   `"script <id>"`), built only from the verified envelope principal (the machine as its envelope
-  names it, until a roster name is wired in), cleaned of brackets, `·` and hidden characters and cut
-  to 64 bytes. The arm is made only once the typing slot is held and the keys are about to go
+  names it: its relay device id), cleaned of brackets, `·` and hidden characters and cut
+  to 64 bytes. The Windows app draws that machine by the name it shows for it, matching the id or a
+  start of it at least 8 characters long that only one listed machine's id has (the cut often leaves
+  only the start); an id it does not list is drawn as it is. The arm is made only once the typing slot is held and the keys are about to go
   (`ReplyRequest.KeysGoing`), so a delivery that is refused, busy, stale or answered without typing
   (a signed resend of a request already delivered) never arms, and owner text typed while the slot
   is awaited is not marked. The prompt is marked `userMessageFrom=agent` (live `activity` and
@@ -3828,7 +3862,7 @@ In addition to design.md §5.1 (:348-361) and #391 §2.
 | **Another session's agent, or a detached helper**, on the same machine, holding a stolen token (from a readable environment, or a transcript that printed it) | Same OS user | Use it casually: on Windows the token is accepted only from a process inside the bound session's ancestry or Job object, read in full and failing closed, and `AGENT_BRIDGE_SESSION` proves nothing (§3.4). Outlive the session: the token dies with its process | On macOS and Linux nothing, because there are no agent credentials until peer identification exists (§3.4). On Windows, a helper that deliberately spoofs its parent (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`) or joins the session's Job passes the rail: that is a **safety rail, not a boundary**, and such code is same-user malware (below) |
 | **A stolen person's device** (unlocked, with its presence check passable) | Holds `sign`, maybe a `linkKey` | Beyond #391 §2's bounds: add or re-key hosts on a federation link, or rotate its key, without the peer person's confirmation (§7.3). Renew a link after its removal, holding only that device: the attesters stop co-signing (§7.3) | Until removed: what #391 allows a person's device, including drive sessions (#391 §7.3), and re-sign statements for links it holds the key for. Removal revokes those links, and each host sends a tombstone under its own `hostSign` (§7.3, §7.7). If the device is also a listed host or attester (the single-laptop setup), it renews its links until a tombstone from the required separate revoker arrives, or they expire |
 | **A stolen host** (the machine, or its keys) | Holds `dh`, `hostSign` and the account token | Act as another machine. Pass person-only checks. Reach targets whose policy excludes it | Until removed and the removal is fresh at targets (1 h, V5): send agent commands as its own sessions, within targets' policy. Partition residual as for a removed host |
-| **A manually started or adopted session** | A manual one has no credential | A manual one: act as an agent anywhere (decision 3). Either: be a reply target, since its mode is unknown (§5.3) | A manual one: read typed status locally, and nothing else (§3.4) |
+| **A manually started or adopted session** | A manual one has no credential (a Copilot one is attributed by ancestry, §3.5.1) | A manual one: act as an agent anywhere (decision 3). Either: be a reply target, since its mode is unknown (§5.3) | A manual one: read typed status locally, and nothing else (§3.4) |
 | **A configuration change in a target** (a hook, skill, settings file, `.claude/` directory or plugin added mid-session, or `/skills reload`) | Same-user code, or the target's own agent where its mode lets it write | Keep the session an unattended reply target: the directory watches make it `unknown` before the next delivery (§5.3) | Add authority to a turn an agent's message already started: the host marks it `unknown`, audits it and offers the person **Stop** (§5.3 residuals). Win the race between the host's launch check and the CLI's load (same-user) |
 | **An unattributed same-user process** (HTTP MCP, a script, a detached helper) | The user's rights on the pipe | Act as the person: reply, launch, answer, stop or attach. Unattributed callers get typed status and no acting ops (§3.4). Read content and stay untainted | Read typed status. Imitate the app: the §1.3 same-user residual |
 | **Taint across machines** (a clean coordinator on M1 reads a tainted session on M2, or a coordinator is tainted after its window opened) | Its host's signed channel | Stay clean: content results carry signed origins that the issuing host merges into the reader before handing them over. Keep using a window or O: commands carry signed provenance, and missing or legacy provenance fails closed for O and windows (§4.3, §4.6) | Use per-message G, with "origins unknown" shown, against a peer without `agent.provenance` |
@@ -4149,7 +4183,8 @@ Decisions the reviews of `f3559996` asked to make explicit:
     "nothing queued; working-session reply refused `notIdle`" no longer governs that
     path. The [mode-specific contract](../protocol/v1-sessions.md#sessionreply) applies,
     with every other §5.2 guard retained. Gate holds keep their §5.7 G approval,
-    next-idle delivery and expiry rules. Older hosts and AP5-lite remain idle-only;
+    next-idle delivery and expiry rules.     Older hosts remain idle-only. AP5-lite remains idle-only
+        and the Copilot [background-only wait](../protocol/agent-lite.md#copilot-background-only-wait) is not idle (#6307);
     this is not a grant to bypass authorization or to answer an approval.
 36. **Q36. Agent launches with `permissions` or `profile` absent.** **Recommended:** refuse.
     `permissions` must be explicit, never filled from the machine's defaults: `ask` for an

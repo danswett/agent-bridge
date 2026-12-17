@@ -7,6 +7,8 @@ import { RecentOrder } from '../../js/recent-order.js';
 import { ReadDwell, DWELL_MS } from '../../js/read-dwell.js';
 import { SessionsStore } from '../../js/sessions-store.js';
 import { matchesSessionId } from '../../js/session-id-search.js';
+import { displayName } from '../../js/protocol.js';
+import { sessionStatus } from '../../js/status.js';
 
 const document = { activeElement: null, addEventListener() {} };
 
@@ -50,9 +52,9 @@ class Card {
 const source = readFileSync(new URL('../../js/ui/views.js', import.meta.url), 'utf8')
   .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
 const SessionListView = vm.runInNewContext(`${source}\nSessionListView`, {
-  h: () => new Element(), SessionCard: Card, RowMenu: class {}, SessionOrder, RecentOrder, ReadDwell, matchesSessionId,
+  h: () => new Element(), SessionCard: Card, RowMenu: class {}, SessionOrder, RecentOrder, ReadDwell, matchesSessionId, displayName,
   whileVisible() {}, document, queueMicrotask, AbortController,
-  flip: (_container, mutate) => mutate(),
+  flip: (_container, mutate) => mutate(), ease() {}, isPageHidden: () => false,
   setTimeout: (...args) => globalThis.setTimeout(...args),
   clearTimeout: (handle) => globalThis.clearTimeout(handle),
 }, { filename: 'views.js' });
@@ -60,15 +62,59 @@ const SessionListView = vm.runInNewContext(`${source}\nSessionListView`, {
 const tile = vm.runInNewContext(`${source}\nmachineTile`, {
   h: (tag, props, ...children) => ({ tag, props, children: children.flat(Infinity).filter((c) => c != null), style: {} }),
   icon: () => null,
+  displayName, sessionStatus,
 }, { filename: 'views.js' });
 const elements = (node, tag) => typeof node !== 'object' || node === null ? []
   : [...(node.tag === tag ? [node] : []), ...(node.children ?? []).flatMap((child) => elements(child, tag))];
-const runningTile = (sessions) => tile({ name: 'Test machine', raw: { sessions: '3 sessions' }, sessions, more: [], expanded: true });
+const byClass = (node, cls) => typeof node !== 'object' || node === null ? []
+  : [...(node.props?.class?.split(' ').includes(cls) ? [node] : []), ...(node.children ?? []).flatMap((child) => byClass(child, cls))];
+const text = (node) => typeof node === 'object' && node !== null ? (node.children ?? []).map(text).join('') : String(node);
+const runningTile = (sessions, more = {}) => tile({ name: 'Test machine', raw: { sessions: '3 sessions' }, sessions, more: [], expanded: true, ...more });
+const held = (status, more = {}) => ({ id: `${status}-${Math.random()}`, title: status, agent: 'copilot', status, activity: {}, ...more });
 
 test('the Fleet Running disclosure lists the existing session titles without interpreting them', () => {
   const titles = ['Build service', '<ready> & tests', ''];
-  const rows = elements(runningTile(titles.map((title, i) => ({ id: `running-${i}`, title }))), 'li');
-  assert.deepEqual(rows.map((row) => row.children.join('')), ['Build service', '<ready> & tests', 'Untitled session']);
+  const rows = byClass(runningTile(titles.map((title, i) => ({ id: `running-${i}`, title, displayTitle: i === 0 ? 'Shared build' : null }))), 'tile-running-title');
+  assert.deepEqual(rows.map(text), ['Shared build', '<ready> & tests', 'Untitled session']);
+});
+
+test('the Fleet tile holds its Header first, inside the region named by the machine', () => {
+  const header = { tag: 'div', props: { class: 'machine-block' }, children: [] };
+  const drawn = runningTile([], { header });
+  assert.equal(drawn.tag, 'section');
+  assert.equal(drawn.props['aria-label'], 'Test machine');
+  assert.equal(drawn.children[0], header);
+});
+
+test('the Fleet Running line counts held sessions by state, leaving zero counts out', () => {
+  const drawn = runningTile([held('working'), held('idle'), held('idle'), held('waiting'), held('working')]);
+  const [toggle] = byClass(drawn, 'tile-running-toggle');
+  assert.equal(text(toggle), 'Running, 2 working \u00b7 2 idle \u00b7 1 needs you');
+  assert.equal(toggle.props['aria-label'], 'Running, 2 working \u00b7 2 idle \u00b7 1 needs you on Test machine');
+  assert.equal(text(byClass(runningTile([held('idle')]), 'tile-running-toggle')[0]), 'Running, 1 idle');
+});
+
+test('a Fleet Running row says its state and model · effort · context, and no empty line', () => {
+  const rows = byClass(runningTile([
+    held('working', { model: 'model-a', effort: 'high', context: 'long' }),
+    held('waiting', { model: 'model-b' }),
+    held('idle'),
+  ]), 'tile-running-row');
+  assert.deepEqual(rows.map((row) => text(byClass(row, 'tile-running-state')[0])), ['Working', 'Needs you', 'Idle']);
+  assert.deepEqual(rows.map((row) => byClass(row, 'tile-running-detail').map(text)), [['model-a \u00b7 high \u00b7 long'], ['model-b'], []]);
+});
+
+test('a Fleet Running list shows the first five, then Show all N, and all once asked', () => {
+  const sessions = Array.from({ length: 7 }, (_, i) => held('idle', { id: `s${i}` }));
+  const folded = runningTile(sessions);
+  assert.deepEqual(byClass(folded, 'tile-running-row').map((row) => !!row.props.hidden), [false, false, false, false, false, true, true]);
+  const [all] = byClass(folded, 'tile-running-all');
+  assert.equal(text(all), 'Show all 7');
+  assert.equal(all.props['aria-label'], 'Show all 7 running sessions on Test machine');
+  const shown = runningTile(sessions, { showAll: true });
+  assert.ok(byClass(shown, 'tile-running-row').every((row) => !row.props.hidden));
+  assert.equal(byClass(shown, 'tile-running-all').length, 0);
+  assert.equal(byClass(runningTile(sessions.slice(0, 5)), 'tile-running-all').length, 0);
 });
 
 for (const [name, sessions] of [['missing', undefined], ['empty', []]]) {
@@ -113,7 +159,7 @@ test('Fleet keeps its controls when activity reorders otherwise unchanged sessio
     h: (tag, props, ...children) => ({
       tag, props, children: children.flat(Infinity).filter((c) => c != null), style: {}, querySelectorAll: () => [],
     }),
-    icon: () => null, signInDevicesLines: () => null, ALL: 'all',
+    icon: () => null, signInDevicesLines: () => null, ALL: 'all', displayName, sessionStatus,
   }, { filename: 'views.js' });
   const store = new SessionsStore();
   for (const [id, updatedAt] of [['a', '2026-11-12T20:00:00Z'], ['b', '2026-11-12T20:00:01Z']]) {

@@ -88,6 +88,8 @@ internal static partial class SilentRevert
 
     public static Report Check(string repo, string baseRef, string head, int? ownPr, Limits? limits = null)
     {
+        // Zero names unattributed commits, not a pull request that can be excluded.
+        if (ownPr is <= 0) { throw new ArgumentOutOfRangeException(nameof(ownPr), "The pull request number must be positive."); }
         limits ??= new Limits();
         var clock = Stopwatch.StartNew();
         var mergeBase = ChangedFiles.Git(repo, "merge-base", baseRef, head).Trim();

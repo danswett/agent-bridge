@@ -17,6 +17,13 @@ No paths, executable names, extra arguments, profiles, resumables, trust questio
 prompts or credentials are published. Profile-requiring launchers are omitted.
 `launchRequest` reports native launcher availability, never permission to launch.
 
+An optional `"seatRoles":true` (present only as `true`) says the host opens the
+catalog role seat a fleet launch names in `seatRole`. Relays that accept it
+advertise `rosterLaunchSeatRolesV1`; an older relay refuses the whole record, and
+an older reader drops the machine's offers, so publishers add it only when the
+relay advertises it. Publishing stays dark until an SRE-confirmed reader floor.
+A caller sends `seatRole` only to a target whose offer carries it.
+
 The native producer reuses launcher tuning without session-history or Agency-profile
 scans; workspace probes apply the native existence/system-folder checks. Discovery
 and availability probes run single-flight off the publication path. Metadata is
@@ -25,7 +32,8 @@ failed discovery reports unavailable with no choices. Failure diagnostics contai
 only the exception type, with retries no sooner than 20 seconds after failure.
 Cached availability is not a live readiness promise; native admission still applies.
 Oversized/invalid offers are omitted with a deduplicated fixed diagnostic,
-never partially advertised. The signed record remains capped at 16 KiB; offers
+never partially advertised. The signed record uses the relay's negotiated 96 KiB
+budget, or exactly 16 KiB without advertising ([negotiation](roster.md#negotiated-registry-caps)); offers
 are removed with a diagnostic before any session rows would be evicted for them.
 
 Offers travel inside the existing account-scoped registry records, so bootstrap,
@@ -40,3 +48,32 @@ but never projects its choices or availability into session rows or launch autho
 The typed machine view also suppresses offers whenever an offline, stale or
 expired-history copy clears `Online` or `HasRegistryRecord`; copied metadata
 cannot bypass those availability flags.
+
+## Native read
+
+`agent-bridge-host fleet options --target <host-device-ID> --json` uses the existing
+`AGENT_BRIDGE_TOKEN`, `hello`, `agent.hello`, then `fleet.list` with
+`{"launchOptions":"<exact-device-ID>","fresh":true}`. No new script operation,
+credential fallback, HA read or launch call is involved. Optional `--profile`
+selects the local host profile, not a launch profile; names never route.
+
+The host uses the same account-scoped local snapshot and completion fence as
+lookup, plus credential revalidation. Unknown, duplicate, offline, stale,
+unavailable or missing offers refuse; unrelated list responses are unchanged.
+For a local target, native availability and the existing busy hold are rechecked
+after the registry read. Unknown readiness refuses; no busy/trust text is published.
+Success is `{"result":"found","machine":"<id>","launch":{...}}`.
+Usage errors exit 2, refusals 5, transport/invalid-response errors 6. JSON failures
+carry closed `result`, `stage`, `reason` fields and never error text or paths.
+## Can run (the Fleet page)
+
+`fleet.list` with exactly `{"canRun":true}` (optionally with `fresh`) answers what each online machine's host
+lists it can run, for the Fleet card's Can run section ([ui.md](../design/ui.md) §6.6.1 rule 4, #7654), from
+the signed offers in the roster only:
+`{"machines":[{"machine":"<id>","agents":[{"id","models","efforts","contexts"}],"observedAt":"<record at>","stale"?:true}]}`.
+Paged so every answer fits one transport message (offers are up to 4 KiB each): a cut page carries `"next":"<last machine id>"`, and `{"canRun":true,"cursor":"<that id>"}` reads the machines after it; no `next` means the last page. Each page is read afresh, so a machine may come or go between pages. Agents and their lists are exactly the offer's, in its order; workspaces are never included. A host whose launch
+requests are off is still listed (this is what it can run, not a launch). `stale` is present when the record is
+older than the roster's 60-second live window. A machine that is offline, has no record of its own, or has no or
+an invalid offer is absent: its Can run is not reported. Nothing here grants a launch; a launch still reads
+`launchOptions` for its host. Any other member, or `canRun` not `true`, is refused before the registry is read
+(`refused: fleet.list canRun takes only canRun: true, and the cursor its last page gave`).

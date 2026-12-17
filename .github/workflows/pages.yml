@@ -51,7 +51,7 @@ concurrency:
 jobs:
   # CI runs can finish out of push order, and main moves faster than CI finishes. So the newest
   # green commit deploys, and a run is skipped only when its commit is already live or older than
-  # the live one (quality/pages-gate.ps1). The live commit is the APP_VERSION its config.js serves.
+  # the live one (native pages-gate). The live commit is the APP_VERSION its config.js serves.
   gate:
     runs-on: ubuntu-latest
     permissions:
@@ -62,10 +62,19 @@ jobs:
       deploy: ${{ steps.decide.outputs.deploy }}
       sha: ${{ steps.decide.outputs.sha }}
     steps:
-      # The default branch's copy of the gate script, never the commit being judged.
+      # The default branch's gate, never the commit being judged.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: nuget-pages-quality-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/AgentBridge.Quality/*.csproj', '**/Directory.*', '**/nuget.config', '**/global.json') }}
+      - name: Build the native FULL-run boundary
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - id: decide
         shell: pwsh
         env:
@@ -81,16 +90,33 @@ jobs:
             $runs = @((Read-Api "repos/$env:GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=20").workflow_runs)
             foreach ($r in $runs) { $r | Add-Member -NotePropertyName jobs -NotePropertyValue @((Read-Api "repos/$env:GITHUB_REPOSITORY/actions/runs/$($r.id)/jobs?filter=latest&per_page=100").jobs) }
             # The PWA jobs are in full.yml (S2, #4104) and a Pages deploy is a release, so it waits for FULL: a commit's FULL run is
-            # found by its head_sha with the release train's own helpers, and read only when the push run lacks some of the jobs.
-            . ./build/select-release-commit.ps1
+            # found by the commit its title names (a workflow_run's head_sha is main's tip when it started) with the release train's own helpers,
+            # and read only when the push run lacks some of the jobs.
+            $quality = 'tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll'
             $getFull = {
               param($sha)
-              $found = @(@((Read-Api (Get-FullRunsPath $env:GITHUB_REPOSITORY $sha)).workflow_runs) | Where-Object { $_ } | ForEach-Object { "$($_.id)`t$($_.conclusion)`t$($_.head_sha)`t$($_.event)`t$($_.head_branch)" })
-              $row = Select-FullRunRow $found $sha
+              $path = & dotnet $quality release-full-run --repository $env:GITHUB_REPOSITORY --sha $sha
+              if ($LASTEXITCODE) { throw 'pages-full-lookup-unavailable' }
+              $found = @(@((Read-Api $path).workflow_runs) | Where-Object { $_ } | ForEach-Object { "$($_.id)`t$($_.conclusion)`t$($_.head_sha)`t$($_.event)`t$($_.head_branch)`t`t$($_.display_title)" })
+              $json = & dotnet $quality release-full-run --sha $sha --rows (ConvertTo-Json -InputObject $found -Compress)
+              if ($LASTEXITCODE) { throw 'pages-full-selection-unavailable' }
+              $row = $json | ConvertFrom-Json
               if (-not $row) { return $null }
               [pscustomobject]@{ Id = $row.Id; Conclusion = $row.Conclusion; jobs = @((Read-Api "repos/$env:GITHUB_REPOSITORY/actions/runs/$($row.Id)/jobs?filter=latest&per_page=100").jobs) }
             }
-            $candidate = & quality/pages-candidate.ps1 -Runs $runs -GetFull $getFull
+            $candidateFile = New-TemporaryFile
+            $fullRuns = @{}
+            try {
+              do {
+                @{ runs = $runs; full = $fullRuns } | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $candidateFile.FullName
+                $candidateJson = & dotnet $quality pages-candidate --input $candidateFile.FullName --manifest quality/pages-jobs.json
+                if ($LASTEXITCODE) { throw 'pages-candidate-evaluation-failed' }
+                $candidate = $candidateJson | ConvertFrom-Json
+                if ($candidate.lookup) { $fullRuns[$candidate.lookup] = & $getFull $candidate.lookup }
+              } while ($candidate.lookup)
+            } finally {
+              Remove-Item -LiteralPath $candidateFile.FullName
+            }
             if (-not $candidate.sha) {
               Write-Host $candidate.reason; 'deploy=false' >> $env:GITHUB_OUTPUT; exit 0
             }
@@ -99,10 +125,19 @@ jobs:
             try {
               $history = Read-Api "repos/$env:GITHUB_REPOSITORY/actions/workflows/pages.yml/runs?branch=main&event=workflow_dispatch&per_page=100"
               if ($null -eq $history.workflow_runs -or $null -eq $history.total_count) { throw 'rollback-history-unavailable' }
-              $rollback = & quality/pages-rollback.ps1 -Runs @($history.workflow_runs) -TotalCount $history.total_count
             } catch {
               Write-Warning 'rollback-history-unavailable'
-              $rollback = & quality/pages-rollback.ps1 -Unreadable
+              $history = @{ unreadable = $true }
+            }
+            $historyFile = New-TemporaryFile
+            try {
+              $history | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $historyFile.FullName
+              $rollbackJson = & dotnet $quality pages-rollback --history $historyFile.FullName
+              # Exit 2 supplies a loud held decision, not permission to clear the fence.
+              if ($LASTEXITCODE -notin @(0, 2)) { throw 'pages-rollback-evaluation-failed' }
+              $rollback = $rollbackJson | ConvertFrom-Json
+            } finally {
+              Remove-Item -LiteralPath $historyFile.FullName
             }
             Write-Host $rollback.reason
             $rollbackStatus = if ($rollback.held) { '' } else { 'ahead' }
@@ -120,7 +155,10 @@ jobs:
                 $status = $compare.status; $files = @($compare.files.filename)
               }
             } catch { Write-Warning 'live-version-unreadable' }
-            $verdict = & quality/pages-gate.ps1 -Head $head -Live $live -Status "$status" -MainStatus $mainStatus -Files $files -RollbackStatus $rollbackStatus
+            # Option-like root paths cannot affect Pages and must not enter CLI option parsing.
+            $files = @($files | Where-Object { $_ -notlike '--*' })
+            $verdict = @(& dotnet $quality pages-gate --head $head --live $live --status "$status" --main-status "$mainStatus" --rollback-status "$rollbackStatus" --files @files)
+            if ($LASTEXITCODE -ne 0) { throw 'pages-gate-evaluation-failed' }
             Write-Host $verdict[1]
             "sha=$head" >> $env:GITHUB_OUTPUT
             "### Pages candidate $head ($($verdict[1]))" >> $env:GITHUB_STEP_SUMMARY
@@ -155,12 +193,12 @@ jobs:
           git rev-parse --verify --quiet "$TARGET_SHA^{commit}" > /dev/null
           git merge-base --is-ancestor "$TARGET_SHA" origin/main || { echo "::error::$TARGET_SHA is not on main"; exit 1; }
           git checkout --detach "$TARGET_SHA"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       # The PWA's build bundles its scripts with esbuild (pwa/tools/build-site.mjs), as locked.
       # No install scripts: esbuild runs from its platform package without its own, and nothing
-      # else here needs one (ci.yml's light job builds the same way).
+      # else here needs one (ci.yml's light-pwa job builds the same way).
       - name: The PWA's packages
         run: npm ci --prefix pwa --ignore-scripts --no-audit --no-fund
       - name: Assemble site

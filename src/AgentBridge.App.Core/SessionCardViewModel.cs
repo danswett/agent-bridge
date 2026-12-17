@@ -13,10 +13,14 @@ public sealed class CardContext
     public Func<string?> MachineName { get; init; } = () => null;
     // Whether a card names its machine: once the app shows more than one.
     public Func<bool> ShowMachine { get; init; } = () => false;
+    // The name the app shows for a machine, by its relay device id or a unique start of it (an agent's message names
+    // its sender's machine by id); null for one it does not know.
+    public Func<string, string?> MachineNameOf { get; init; } = _ => null;
     public Func<string?> ReadOnlyWhy { get; init; } = () => null;
     public Func<bool> ShowDetail { get; init; } = () => true;
     public Func<bool> ReturnSends { get; init; } = () => false;
     public HostConnection? Host { get; init; }
+    internal EnrollmentOrigin EnrollmentOrigin { get; set; }
     public IImageShrinker? Shrinker { get; init; }
     // Another machine's: the relay's blob store, and that machine's relay device id, for files over
     // 256 KiB (sessions.attach.blob). Null for this machine, whose pipe takes them.
@@ -58,11 +62,13 @@ public sealed partial class SessionCardViewModel : Observable
 
     readonly CardContext ctx;
     Session session;
+    long displayTitleRevision;
     bool folded;
     QuestionViewModel? question;
     ReplyViewModel? reply;
     EndSessionViewModel? end;
     SessionWindowViewModel? window;
+    FleetNameViewModel? fleetName;
     string? orphanText;
     string? orphanNote;
     string? receiptKey;
@@ -83,6 +89,9 @@ public sealed partial class SessionCardViewModel : Observable
     {
         this.session = session;
         this.ctx = ctx;
+        Queue = new SessionQueueViewModel(FetchQueueAsync, () => ctx.Current() && ctx.Host?.State == LinkState.Connected,
+            () => ctx.Host?.ConnectionNumber ?? 0, ctx.Ui ?? ctx.Deliveries.Ui);
+        Queue.PropertyChanged += OnQueueChanged;
         folded = ctx.Folds.IsFolded(session.Id);
         Delegates = new DelegatesViewModel(session, ctx, () => reply);
         ctx.Deliveries.Changed += OnDelivery;
@@ -90,6 +99,17 @@ public sealed partial class SessionCardViewModel : Observable
     }
 
     public Session Session => session;
+    public SessionQueueViewModel Queue { get; }
+    async Task<SessionQueue?> FetchQueueAsync()
+    {
+        if (ctx.Host is not { } host) { throw new IOException("the machine is not connected"); }
+        var result = await host.CallAsync(Ops.SessionGet, new { id = session.Id, include = "queue" }, TimeSpan.FromSeconds(15));
+        if (result.ValueKind != System.Text.Json.JsonValueKind.Object) { throw new System.Text.Json.JsonException("the machine returned a malformed session"); }
+        if (result.TryGetProperty("missing", out var missing) && missing.ValueKind == System.Text.Json.JsonValueKind.True)
+        { throw new IOException("the session ended"); }
+        return Received.Read<Session>(result).Queue;
+    }
+    void OnQueueChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e) => Raise(nameof(RowLabel));
     public bool ReplyReturnSends(bool ctrl, bool shift, bool composing) => !composing && (ctrl || (ctx.ReturnSends() && !shift));
     public string ReplySendTooltip => ctx.ReturnSends() ? "Send (Enter)" : "Send (Ctrl+Enter)";
     SessionHistory? stored;
@@ -109,13 +129,55 @@ public sealed partial class SessionCardViewModel : Observable
     public string Id => session.Id;
     public AgentKind Agent => session.Agent;
     public string AgentName => AgentNames.GetValueOrDefault(session.Agent, "Agent");
-    public string Title => string.IsNullOrEmpty(session.Title) ? "Untitled session" : session.Title;
+    public bool HasDisplayTitle => !string.IsNullOrWhiteSpace(session.DisplayTitle);
+    public string Title => HasDisplayTitle ? session.DisplayTitle! : string.IsNullOrWhiteSpace(session.Title) ? "Untitled session" : session.Title;
+    public string? MachineNameOf(string id) => ctx.MachineNameOf(id);
+
     public string Meta => string.Join(" · ", new[] { ctx.ShowMachine() ? ctx.MachineName() : null, AgentName, session.Repository ?? Words.LastSegment(session.Cwd), session.Branch, session.Model }.Where(s => !string.IsNullOrEmpty(s)));
+
+    public async Task<string> RenameAsync(string? title, string? initialTitle = null)
+    {
+        var text = title?.Trim() ?? "";
+        if (initialTitle is not null && text == initialTitle.Trim()) { return ""; }
+        if (text == (session.DisplayTitle ?? "") || text == Title) { return ""; }
+        if (text.Length > 120) { return "Use 120 characters or fewer for the session title."; }
+        if (!ctx.Current() || ctx.Host is not { State: LinkState.Connected } host)
+        { return "The machine is not connected. Nothing was sent."; }
+        try
+        {
+            var revision = displayTitleRevision;
+            var saved = await host.SetSessionTitleAsync(session.Id, text);
+            if (displayTitleRevision == revision)
+            {
+                session = session with { DisplayTitle = saved };
+                displayTitleRevision++;
+                RaiseAll();
+            }
+            return "";
+        }
+        catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or OperationCanceledException
+            or ObjectDisposedException or System.Text.Json.JsonException)
+        { return $"Title not changed: {e.Message}"; }
+    }
 
     // What the card says about the session: ui.md §2.2's glyph and words (StatusRules); while its
     // machine is away, that it is offline (or reconnecting) instead, since what it last said may
     // no longer be so (#269).
-    public StatusLine Line => ctx.Away(ctx.Time.GetUtcNow()) ?? MovingLine ?? StatusRules.For(session);
+    public StatusLine Line => ctx.Away(ctx.Time.GetUtcNow()) ?? MovingLine ?? Rules;
+
+    // An upsert raises every property and a row binds a dozen that read Line, so the rules ran a
+    // dozen times or more per card per update on the UI thread (#6831). They depend only on the
+    // record (and its AuthState, attached before the upsert), so they run once for each record.
+    StatusLine Rules
+    {
+        get
+        {
+            if (!ReferenceEquals(rulesFor, session)) { rules = StatusRules.For(session); rulesFor = session; }
+            return rules!;
+        }
+    }
+    Session? rulesFor;
+    StatusLine? rules;
 
     StatusLine? MovingLine => move is { IsMoving: true } m ? new StatusLine(StatusRules.Moving, StatusGlyph.Working, "working", [m.RowText], StatusTone.Plain, false) : null;
     MoveProgressViewModel? move;
@@ -185,7 +247,17 @@ public sealed partial class SessionCardViewModel : Observable
     // carries the main agent's, and own's stands in when the top-level text is absent
     // (docs/design/subagents.md, "New clients"; Attribution.MainVoiceOf, the PWA's rule). A
     // delegate's words are only ever on its own row, strip item or inspector (Delegates).
-    MainVoice Voice => Attribution.MainVoiceOf(session);
+    // Read by most of the pane's properties, so once for each record, as Rules (#7703 P8).
+    MainVoice Voice
+    {
+        get
+        {
+            if (!ReferenceEquals(voiceFor, session)) { voice = Attribution.MainVoiceOf(session); voiceFor = session; }
+            return voice!;
+        }
+    }
+    Session? voiceFor;
+    MainVoice? voice;
     bool ResponseByDelegate => !string.IsNullOrEmpty(session.Activity.Source?.Response) || string.IsNullOrEmpty(session.Activity.Response);
     // Whether the host says whose the words are (pwa/js/attribution.js): source, own or a delegate
     // list. A host that doesn't (Claude and Codex until #84's later slices, an older host on another
@@ -220,7 +292,7 @@ public sealed partial class SessionCardViewModel : Observable
     public string Reasoning => Voice.Reasoning ?? "";
     public bool HasReasoning => ctx.ShowDetail() && Reasoning.Length > 0;
     public string? LiveTurn => Archived ? null : session.Activity.Turn;
-    public string UserMessage => Archived ? "" : !string.IsNullOrEmpty(session.Activity.UserMessage) ? session.Activity.UserMessage : stored?.PromptFor(session.Activity.Turn)?.Text ?? "";
+    public string UserMessage => Archived ? "" : DeliveryEnvelope.ForDisplay(!string.IsNullOrEmpty(session.Activity.UserMessage) ? session.Activity.UserMessage : stored?.PromptFor(session.Activity.Turn)?.Text ?? "");
     // The person's own last message, as a bubble; a prompt they didn't type is the Prompt line
     // instead (#489).
     bool Archived => stored?.HasAfter(session.Activity.Turn) == true;
@@ -239,6 +311,7 @@ public sealed partial class SessionCardViewModel : Observable
     readonly PromptMemory prompts = new();
     PromptMemory.Seen promptSeen;
     bool promptOpen;
+    string? promptTurn;
     // Worked out once an update, not on every binding: it reveals and trims the whole prompt.
     PromptOrigin? prompt;
     public PromptOrigin? Prompt => prompt;
@@ -251,7 +324,8 @@ public sealed partial class SessionCardViewModel : Observable
     public bool HasPromptBy => Prompt?.By is not null;
     // A repeat says so instead of a preview: its words are the last's, which the person has seen.
     public string PromptPreview => Prompt is { Repeat: false } p ? p.Preview : "";
-    public bool HasPromptPreview => Prompt is { Repeat: false } && !promptOpen;
+    public bool HasPromptPreview => Prompt is { Repeat: false, HasText: true } && !promptOpen;
+    public bool HasPromptText => Prompt?.HasText == true;
     public string PromptText => Prompt?.Text ?? "";
     public string PromptAgeText => promptSeen.At is { } at ? Words.Age(at, ctx.Time.GetUtcNow()) : "";
     public bool HasPromptAge => promptSeen.At is not null;
@@ -301,11 +375,16 @@ public sealed partial class SessionCardViewModel : Observable
     public ReplyViewModel? Reply { get => reply; private set => Set(ref reply, value); }
     public EndSessionViewModel? End { get => end; private set => Set(ref end, value); }
     public SessionWindowViewModel? Window { get => window; private set => Set(ref window, value); }
+    public FleetNameViewModel? FleetName { get => fleetName; private set => Set(ref fleetName, value); }
 
     // An answer typed for a question that changed or went before it was sent: kept, not lost.
     public string? OrphanText { get => orphanText; private set { if (Set(ref orphanText, value)) { Raise(nameof(HasOrphan)); } } }
     public string? OrphanNote { get => orphanNote; private set => Set(ref orphanNote, value); }
     public bool HasOrphan => orphanText is not null;
+    // Whether a quit would lose anything typed on this card (#7004): its reply or answer, a reply
+    // parked while the host took none, words kept from a question that went, or an unsaved fleet label.
+    public bool HasDraft => orphanText is not null || parkedReply?.HasDraft == true || reply?.HasDraft == true || question?.HasDraft == true
+        || fleetName?.HasDraft == true;
     public void DismissOrphan() { OrphanText = null; OrphanNote = null; }
 
     // What became of an answer whose question has gone from the card.
@@ -374,7 +453,9 @@ public sealed partial class SessionCardViewModel : Observable
     {
         var first = !synced;
         synced = true;
+        if (next.DisplayTitle != session.DisplayTitle) { displayTitleRevision++; }
         session = next;
+        Queue.RefreshAvailability();
         Stored?.Observe(next);
         RefreshPrompt();
         Sync();
@@ -388,14 +469,34 @@ public sealed partial class SessionCardViewModel : Observable
 
     void RefreshPrompt()
     {
+        var shown = Shown();
+        promptSeen = prompts.Observe(shown);
+        prompt = PromptOrigin.Of(shown, promptSeen.Repeat, ctx.MachineNameOf);
+        if (promptSeen.Fresh || promptTurn != shown.Activity.Turn) { promptOpen = false; }
+        promptTurn = shown.Activity.Turn;
+    }
+
+    Session Shown()
+    {
         var shown = session;
         if (string.IsNullOrEmpty(shown.Activity.UserMessage) && stored?.PromptFor(shown.Activity.Turn) is { } held)
         {
             shown = shown with { Activity = shown.Activity with { UserMessage = held.Text, UserMessageFrom = held.From, UserMessageLabel = held.Label } };
         }
-        promptSeen = prompts.Observe(shown);
-        prompt = PromptOrigin.Of(shown, promptSeen.Repeat);
-        if (promptSeen.Fresh) { promptOpen = false; }
+        return shown;
+    }
+
+    // Bumped when the machines' names change, so history drawn with the old names is drawn again.
+    public int MachineNames { get; private set; }
+
+    // A machine arrived or was named since this card's prompt was read: an agent's message from it names it now. The prompt is not
+    // observed again, which would count it as a repeat.
+    public void MachineNamesChanged()
+    {
+        prompt = PromptOrigin.Of(Shown(), promptSeen.Repeat, ctx.MachineNameOf);
+        MachineNames++;
+        Raise(nameof(MachineNames));
+        foreach (var name in ConversationProperties) { Raise(name); }
     }
 
     void OnStoredChanged() => (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>
@@ -409,7 +510,7 @@ public sealed partial class SessionCardViewModel : Observable
         nameof(Response), nameof(HasResponse), nameof(ResponseTruncated), nameof(ResponseDropped), nameof(HasVoice),
         nameof(UserMessage), nameof(HasUserMessage), nameof(UserMessageAbove), nameof(UserMessageBelow),
         nameof(Prompt), nameof(HasPrompt), nameof(PromptIsSchedule), nameof(PromptIsDriven), nameof(PromptIsUnverified), nameof(PromptLabel),
-        nameof(PromptBy), nameof(HasPromptBy), nameof(PromptPreview), nameof(HasPromptPreview), nameof(PromptText),
+        nameof(PromptBy), nameof(HasPromptBy), nameof(PromptPreview), nameof(HasPromptPreview), nameof(HasPromptText), nameof(PromptText),
         nameof(PromptAgeText), nameof(HasPromptAge), nameof(PromptToggleName), nameof(PromptToggleText), nameof(PromptOpen),
     ];
 
@@ -425,10 +526,12 @@ public sealed partial class SessionCardViewModel : Observable
     // row says, and whether its question, reply and End session can be used.
     internal void CurrentChanged()
     {
+        Queue.RefreshAvailability();
         question?.Refresh();
         reply?.Refresh();
         end?.Refresh();
         window?.Refresh();
+        fleetName?.Refresh();
         RaiseAll();
     }
 
@@ -524,6 +627,17 @@ public sealed partial class SessionCardViewModel : Observable
         }
         else if (!windows && window is not null) { window.Dispose(); Window = null; }
         window?.Refresh();
+        var enrollment = LocalPersonEligibility.CanEnroll(ctx.EnrollmentOrigin, session.Agent, EnrollmentCaller.App, readOnly: false);
+        if (enrollment && fleetName is null && ctx.Host is { } localHost)
+        {
+            FleetName = new(name => localHost.RenameSessionAsync(session.Id, name), () =>
+                ctx.Current() && ctx.SnapshotCurrent() && localHost.State == LinkState.Connected
+                && LocalPersonEligibility.CanEnroll(ctx.EnrollmentOrigin, session.Agent, EnrollmentCaller.App,
+                    ReadOnlyWhy is { Length: > 0 } || localHost.Hello?.Machine.ReadOnly is { Length: > 0 }
+                    || localHost.Status?.ReadOnly is { Length: > 0 } || localHost.Status?.AgentHaBridge is { Length: > 0 }));
+        }
+        else if (!enrollment && fleetName is not null) { fleetName.Dispose(); FleetName = null; }
+        fleetName?.Refresh();
     }
 
     void UpdateReceipt()
@@ -607,6 +721,7 @@ public sealed partial class SessionCardViewModel : Observable
 
     public void RefreshTimes()
     {
+        Queue.RefreshAvailability();
         var now = ctx.Time.GetUtcNow();
         // Idle needs no clock; delegating does, since it is waiting on something.
         SinceText = View == "idle" ? "" : $"for {Words.Duration(session.StatusSince, now)}";
@@ -661,12 +776,15 @@ public sealed partial class SessionCardViewModel : Observable
 
     public void Detach()
     {
+        Queue.PropertyChanged -= OnQueueChanged;
+        Queue.Dispose();
         if (stored is not null) { stored.Changed -= OnStoredChanged; }
         ctx.Deliveries.Changed -= OnDelivery;
         question?.Detach();
         reply?.Detach();
         end?.Dispose();
         window?.Dispose();
+        fleetName?.Dispose();
         receipt?.Dispose();
         EndClosed();
     }

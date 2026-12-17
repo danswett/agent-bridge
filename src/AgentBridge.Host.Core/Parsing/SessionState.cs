@@ -21,6 +21,8 @@ internal sealed class SessionState
     public string? UserMessageKey;
     // The id of the latest turn (activity.turn): of the record that started it, as history gives it.
     public string? TurnId;
+    // When that record was written: the turn's start (roster turn.startedAt, #5728). Null with the id, or when the record has no time.
+    public DateTimeOffset? TurnStartedAt;
     // The latest text, from whichever agent wrote it last, as older clients have it.
     public string? Response;
     // The turn the main agent's own latest reply was written in (activity.responseTurn): a new
@@ -28,6 +30,9 @@ internal sealed class SessionState
     // drawing the latest turn must not put that reply under the new prompt.
     public string? ResponseTurn;
     public string? ResponseId;
+    // activity.responseRef (#4245): which reply the latest one is, kept when ResponseId is lost.
+    public string? ResponseRef;
+    public Transcripts.MainTextPublication? MainText;
     public HistoryTurn? Notice;
     public string? Reasoning;
     // The sub-agent that wrote Response or Reasoning, null for the main agent's own.
@@ -54,6 +59,12 @@ internal sealed class SessionState
     // The newest event of any kind, however little it changes (a model call, a hook, a delegate's
     // tool): a session still writing these is busy, not stalled (the Not responding watchdog).
     public DateTimeOffset? LastEventAt;
+    // When the model was last seen answering: its own text or a tool it asked for, never the CLI's turn-error notice
+    // (the #800 rule). Durable-error recovery for the same activation (#6398); null where a parser does not say.
+    public DateTimeOffset? AnsweredAt;
+    // The latest error or sign-in failure, so the skim keeps reading the main agent's replies until one answers past it.
+    // Both are this execution's only: a resume clears them, so an earlier process's answer never recovers a later error.
+    public DateTimeOffset? FailedAt;
     // Prompts the user sent; turnCount is these less the one still in progress.
     public int Prompts;
     // When the newest of them was sent, by its own record: a restore tells a prompt after it by this.
@@ -136,10 +147,11 @@ internal sealed class SessionState
     public void Reset()
     {
         FirstUserMessage = null;
-        CustomTitle = null; AgentTitle = null; UserMessage = null; UserMessageFrom = null; UserMessageLabel = null; UserMessageKey = null; TurnId = null; ResponseTurn = null; Response = null; Reasoning = null; Model = null; Effort = null; Context = null;
+        CustomTitle = null; AgentTitle = null; UserMessage = null; UserMessageFrom = null; UserMessageLabel = null; UserMessageKey = null; TurnId = null; TurnStartedAt = null; ResponseTurn = null; Response = null; Reasoning = null; Model = null; Effort = null; Context = null;
         ResponseBy = null; ReasoningBy = null; OwnResponse = null; OwnResponseCut = false; OwnReasoning = null; OwnAt = null;
-        Notice = null; ResponseId = null;
-        Cwd = null; Branch = null; Repository = null; StartedAt = null; UpdatedAt = null; LastActivityAt = null; LastEventAt = null;
+        Notice = null; ResponseId = null; ResponseRef = null;
+        MainText = null;
+        Cwd = null; Branch = null; Repository = null; StartedAt = null; UpdatedAt = null; LastActivityAt = null; LastEventAt = null; AnsweredAt = null; FailedAt = null;
         Prompts = 0; LastPromptAt = null; Compactions = 0; Seen = false; UncountedTurn = false;
         Status = SessionStatus.Idle; StatusSince = null; EffectiveSince = null;
         Tools.Clear();

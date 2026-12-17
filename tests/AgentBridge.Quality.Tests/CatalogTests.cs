@@ -48,15 +48,25 @@ public class CatalogTests
     [InlineData("docs/protocol/vectors/signed-command.json", "host")]
     [InlineData(".github/actions/install-trivy/action.yml", "container-scan")]
     [InlineData(".github/actions/playwright-system-packages/download.sh", "playwright-apt")]
+    [InlineData("tools/AgentBridge.Quality/ReleaseManifestCommand.cs", "beta-release-manifest")]
+    [InlineData("tests/AgentBridge.Quality.Tests/ReleaseManifestCommandTests.cs", "beta-release-manifest")]
+    [InlineData("build/app-channels.ps1", "beta-release-manifest")]
+    [InlineData("tools/AgentBridge.Quality/StalePwaCommand.cs", "stale-pwa")]
+    [InlineData("tests/AgentBridge.Quality.Tests/StalePwaCommandTests.cs", "stale-pwa")]
+    [InlineData("tests/AgentBridge.Quality.Tests/StalePwaWorkflowTests.cs", "stale-pwa")]
+    [InlineData(".github/workflows/stale-pwa.yml", "stale-pwa")]
+    [InlineData("tools/AgentBridge.Quality/RedMinutesCommand.cs", "red-minutes")]
+    [InlineData("tests/fixtures/red-minutes/runs.json", "red-minutes")]
     [InlineData("spikes/s2-noise-interop/dotnet/Noise.cs", "pwa-e2e")]
     [InlineData("spikes/s2-noise-interop/web/noise-p256.js", "pwa-e2e")]
     [InlineData("spikes/s6-tpm-keys/src/DeviceKeys.cs", "pwa-e2e")]
     // Embedded in App.Core for the demo the app job's self-test runs (#487).
     [InlineData("docs/protocol/examples/sessions-list.json", "app-package")]
-    // The Pages rollback fence and its test file (#4425, #4437): quality/** is a global trigger, so a change to either runs the whole ring, quality-tool (these tests' own suite) included;
-    // they need no triggers line of their own (#4451), and these rows are what would notice if that stopped being true.
-    [InlineData("quality/pages-rollback.ps1", "quality-tool")]
-    [InlineData("quality/test-pages-gate.ps1", "quality-tool")]
+    // The native rollback fence belongs to quality-tool; the shared Pages script tests select it through quality/**'s global trigger.
+    [InlineData("tools/AgentBridge.Quality/PagesRollbackCommand.cs", "quality-tool")]
+    [InlineData("quality/test-pages-workflow.ps1", "quality-tool")]
+    [InlineData("tools/AgentBridge.Quality/LabNightlyGateCommand.cs", "lab-nightly")]
+    [InlineData("tools/AgentBridge.Quality/LabNightlyVerdict.cs", "lab-nightly")]
     public void A_file_a_job_checks_from_outside_its_folders_selects_that_suite_in_the_repository_catalog(string file, string suite)
     {
         var root = AppContext.BaseDirectory;
@@ -74,6 +84,7 @@ public class CatalogTests
     // catalog runs the whole ring (#487). CI's plan job also forces ring 2 for these, apart from it.
     [Theory]
     [InlineData("tools/AgentBridge.Quality/ChangedFiles.cs")]
+    [InlineData("tools/AgentBridge.QualityBootstrap/Bootstrap.cs")]
     [InlineData("tests/AgentBridge.Quality.Tests/SelectorTests.cs")]
     [InlineData("quality/catalog.yml")]
     [InlineData(".github/workflows/ci.yml")]
@@ -90,6 +101,21 @@ public class CatalogTests
         Assert.Equal(catalog.Suites.Where(s => s.Ring <= 1).Select(s => s.Id), Fixture.Ids(selection));
     }
 
+    [Theory]
+    [InlineData("tools/lab/forms-soak/README.md")]
+    [InlineData("tools/lab/forms-soak/results-first-run.md")]
+    public void Archived_forms_soak_evidence_selects_link_checks_without_running_the_retired_rig(string file)
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var selector = new Selector(Catalog.Load(Path.Combine(root, "quality", "catalog.yml")), ProjectGraph.Load(root));
+
+        var selection = selector.Select([file], ring: 1);
+
+        Assert.Equal("docs-only", selection.Mode);
+        Assert.Equal(["ha-callsite-guard", "docs-links"], Fixture.Ids(selection));
+        Assert.Empty(selection.Unclaimed);
+    }
+
     [Fact]
     public void Every_linked_selector_source_is_inside_the_independent_selection_boundary()
     {
@@ -99,13 +125,19 @@ public class CatalogTests
             line => line.TrimStart().StartsWith("$roots = '", StringComparison.Ordinal)).Split('\'')[1];
         var catalog = Catalog.Load(Path.Combine(root, "quality", "catalog.yml"));
         var owners = File.ReadAllLines(Path.Combine(root, ".github", "CODEOWNERS"));
+        var sensitive = MergeRuleConfig.Load(Path.Combine(root, "quality", "merge-rule.yml")).SensitivePaths.Select(path => new Glob(path, ignoreCase: true)).ToArray();
+        var evaluatorKey = Assert.Single(File.ReadLines(Path.Combine(root, ".github", "workflows", "merge-rule.yml")),
+            line => line.TrimStart().StartsWith("key: merge-rule-evaluator-", StringComparison.Ordinal));
         foreach (var include in XDocument.Load(Path.Combine(project, "AgentBridge.Quality.csproj")).Descendants("Compile").Attributes("Include"))
         {
             var file = Path.GetRelativePath(root, Path.GetFullPath(include.Value.Replace('\\', '/'), project)).Replace('\\', '/');
+            Assert.Contains(sensitive, glob => glob.IsMatch(file));
             if (file.StartsWith("tools/AgentBridge.Quality/", StringComparison.Ordinal)) continue;
             Assert.Matches(new Regex(roots, RegexOptions.IgnoreCase), file);
             Assert.Contains(file, catalog.GlobalTriggers);
             Assert.Contains(owners, line => Regex.IsMatch(line, $"^/{Regex.Escape(file)}\\s+@danswett\\s*$"));
+            // The evaluator is cached per main's exact commit, which pins every source it links (#7462).
+            Assert.Contains("${{ steps.main.outputs.sha }}", evaluatorKey, StringComparison.Ordinal);
         }
     }
 
@@ -147,6 +179,19 @@ public class CatalogTests
             "tier: suite typo names tier_jobs but isn't tier post-merge",
             "tier: suite bare is tier post-merge but names no tier_jobs",
         ], catalog.Validate(_ => 1).Select(p => $"{p.Kind}: {p.Message}"));
+    }
+
+    [Theory]
+    [InlineData("unrelated")]
+    [InlineData("null")]
+    [InlineData("''")]
+    public void Scheduling_only_names_must_belong_to_the_suites_ci_jobs_and_never_grant_exemptions(string invalid)
+    {
+        var catalog = Catalog.Parse(Fixture.CatalogYaml.Replace("where: ci.yml ha-integration",
+            $"where: ci.yml ha-integration\n    schedule_after_merge: [ha-integration, {invalid}]", StringComparison.Ordinal));
+        Assert.Empty(catalog.PostMergeJobs());
+        Assert.Contains(catalog.Validate(_ => 1), p => p.Kind == "schema"
+            && p.Message.Contains("schedule_after_merge job '", StringComparison.Ordinal));
     }
 
     [Fact]

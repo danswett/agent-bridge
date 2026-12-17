@@ -85,6 +85,7 @@ internal static class WorkspaceApproval
         var path = System.IO.Path.Combine(configFolder, HostSettings.FileName);
         try
         {
+            using var configHeld = HostConfigFile.Lock(configFolder);
             var root = ConfigCommands.Read(path);
             var listing = Read(root);
             if (!string.Equals(listing.Baseline, baseline, StringComparison.Ordinal)) { return new(Stale, expanded); }
@@ -129,6 +130,7 @@ internal static class WorkspaceApproval
         var path = System.IO.Path.Combine(configFolder, HostSettings.FileName);
         try
         {
+            using var configHeld = HostConfigFile.Lock(configFolder);
             var root = ConfigCommands.Read(path);
             var launch = ConfigCommands.Object(root, "launch");
             var workspaces = launch["workspaces"] as JsonArray ?? [];

@@ -1,0 +1,84 @@
+namespace AgentBridge.Host;
+
+internal sealed partial class DeliveryLaneScheduler
+{
+    // As MailboxStore.Retention: how long a routed body the journal no longer needs is kept for review.
+    static readonly TimeSpan SpentAfter = TimeSpan.FromDays(7);
+
+    // #6401: a clear-only recovery restored after a host restart (ReplyService.ResumeResidue) parks the session's lane as its interrupted
+    // paste did, with nothing of its own to deliver: later sends wait behind it until it takes the host's words back out or the box reads
+    // empty, never typed beside them. A lane already parked keeps its own recovery.
+    internal bool ParkResidue(string session, Func<Task<string?>> resume)
+    {
+        lock (sync)
+        {
+            if (parked.ContainsKey(session)) { return false; }
+            if (!sessions.ContainsKey(session)) { sessions[session] = new(); }
+            var since = time.GetUtcNow();
+            parked[session] = new(resume, [], new("composer-unverified", since, since, 0, false) { LaneError = "composer-unverified" });
+            return true;
+        }
+    }
+    internal string[] PendingTargets()
+    {
+        lock (sync)
+        {
+            return sessions.Keys.Where(id => Head(id) is not null || parked.ContainsKey(id) || Watching(id)).Union(Mailbox?.Owing() ?? [])
+                .Union((Mailbox?.RingingSessions() ?? []).Where(id => RingParked(id) is not null)).Union(Mailbox?.Waking() ?? [])
+                .Union((Mailbox?.Endable() ?? []).Where(id => TargetFailure?.Invoke(id) is not null)).ToArray();
+        }
+    }
+
+    internal void Restore(IEnumerable<DeliveryQueueItem> payloads,
+        Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> authority)
+    {
+        lock (sync)
+        {
+            var items = payloads.ToDictionary(item => item.Request);
+            journal.ReconcileHandoffs(items);
+            // Lane-entry order includes demotions, even when receipt timestamps tie.
+            foreach (var record in journal.PendingRecords())
+            {
+                if (!Guid.TryParseExact(record.Header.Id, "D", out var id) || !items.TryGetValue(id, out var saved) ||
+                    saved.Target != record.Session || saved.Sender.From != record.Header.From ||
+                    !journal.RecoverPending(saved.Target, id, saved.Body, out var header) || header is null)
+                { continue; }
+                if (AgentBridge.Protocol.Invisible.First(AgentBridge.Protocol.DeliveryEnvelope.NormalizeBody(saved.Body)) is null or '/' or '!')
+                {
+                    Record(saved.Target, header, saved.Body, DeliveryState.Dropped, "invalid restored reply body");
+                    continue;
+                }
+                var fence = authority(saved);
+                var revoked = new RevocationLatch(fence.Revoked);
+                fences[(saved.Target, header.Id)] = new(saved.Sender, fence.Current, revoked.Probe, null, null);
+                if (!sessions.TryGetValue(saved.Target, out var lanes)) { sessions[saved.Target] = lanes = new(); }
+                var sender = MailboxSenderClass.Of(saved.Sender);
+                (header.Priority == "urgent" ? lanes.Urgent : lanes.Queueable).Add(new(header, saved.Body, sender,
+                    Preview: AgentBridge.Protocol.Limits.KeepStart(saved.Body, 160)!));
+                recoverable.Add(id);
+            }
+            // #6428: a payload the journal never routed (a crash before its append) or is done with is collected.
+            // Uncertain or damaged history keeps every blob, and the mailbox's own blobs share this store.
+            // A failed delete is not deferred: a retry may readmit that UUID, so the next restart tries again instead.
+            if (journal.Uncertain || journal.MailboxDamaged) { return; }
+            // A routed body goes once the journal is done with it (DeliveryJournal.Spent): at once for an authenticated terminal of any
+            // outcome, and after the mailbox's 7-day retention for unsigned or possible-send history no reconciliation needs.
+            var unrecovered = items.Where(item => !recoverable.Contains(item.Key) && !journal.MailboxOwns(item.Key)).ToArray();
+            var routed = journal.Routed(unrecovered.Select(item => item.Key), items.Values);
+            var before = time.GetUtcNow() - SpentAfter;
+            foreach (var (id, saved) in unrecovered)
+            {
+                if (routed.Contains(id) && !journal.Spent(id, saved.Target, saved.Sender, saved.Body, before)) { continue; }
+                // Missing history is never proof of an orphan, even without a mailbox marker.
+                if (!journal.ScratchHistoryAvailable)
+                {
+                    journal.ProtectScratch(() => QueueStore?.Hold(id));
+                    continue;
+                }
+                if (QueueStore?.Held(id) == true) { continue; }
+                try { QueueStore?.Remove(id); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { journal.PayloadRemovalFailed(e); }
+            }
+        }
+    }
+}

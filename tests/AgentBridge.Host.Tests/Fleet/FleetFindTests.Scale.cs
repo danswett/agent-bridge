@@ -8,6 +8,12 @@ using Xunit;
 
 public sealed partial class FleetFindTests
 {
+    internal static FleetMachine[] LargeRoster(int total, DateTimeOffset since, bool truncated = false) =>
+        Enumerable.Range(0, 10).Select(m => new FleetMachine($"{m:x32}", true,
+            Enumerable.Range(0, total / 10).Select(s => new FleetSession($"agent_bridge_{m:x8}{s:x8}",
+                $"fixture {m} {s}".PadRight(64, 'x'), "idle", since)).ToImmutableList(),
+            Truncated: truncated && m == 0, Verified: true, HasRegistryRecord: true)).ToArray();
+
     [Theory]
     [InlineData(false, false, "found")]
     [InlineData(true, false, "found")]
@@ -49,10 +55,7 @@ public sealed partial class FleetFindTests
     [Fact]
     public void Offline_1500_session_ten_machine_list_and_find_are_bounded_despite_one_truncated_machine()
     {
-        var machines = Enumerable.Range(0, 10).Select(m => new FleetMachine($"{m:x32}", true,
-            Enumerable.Range(0, 150).Select(s => new FleetSession($"agent_bridge_{m:x8}{s:x8}",
-                $"fixture {m} {s}".PadRight(64, 'x'), "idle", Started)).ToImmutableList(),
-            Truncated: m == 0, Verified: true, HasRegistryRecord: true)).ToArray();
+        var machines = LargeRoster(1500, Started, truncated: true);
         var snapshot = new FleetRosterSnapshot("offline", machines);
         void Lookup()
         {

@@ -65,6 +65,150 @@ public sealed class AgentCredentialJobTests : IDisposable
         return (token, key);
     }
 
+    // H2 (Eng ruling, Dec 14): a headless launch's token is issued under its launch's provisional session, bound to the keeper at spawn, and
+    // answers nothing until the keeper names its session; naming takes the session (another credential of it is revoked) once, in one save.
+    [Fact]
+    public void A_headless_token_answers_nothing_until_named_then_takes_the_session_once()
+    {
+        var jobs = new FakeJobs();
+        var store = Store(jobs);
+        var provisional = "h" + Guid.NewGuid().ToString("N");
+        var token = store.PrepareHeadless(provisional, provisional, 1)!;
+        store.Bind(provisional, 100, Started);
+        Assert.Null(store.Check(token, Inside()).Accepted);
+        var (older, _) = Launched(store, jobs, session: "sess-h", launch: "launch-old", rootPid: 150);
+
+        Assert.True(store.NameLaunched(provisional, "sess-h"));
+        Assert.Equal("sess-h", store.Check(token, Inside()).Accepted?.Session);
+        Assert.Equal("sess-h", Store(new FakeJobs()).Check(token, Inside()).Accepted?.Session);
+        Assert.Null(store.Check(older, new([new PeerProcess(300, CallerStarted, "pwsh.exe"), new PeerProcess(150, Started, "agent.exe")], true)).Accepted);
+        Assert.False(store.NameLaunched(provisional, "sess-other"));
+        Assert.Equal("sess-h", store.Check(token, Inside()).Accepted?.Session);
+        Assert.Throws<ArgumentException>(() => store.PrepareHeadless(Guid.NewGuid().ToString("D"), "x", 1));
+    }
+
+    // #7424 (#7337 P3): a token never bound to a keeper (a replayed launch prepares one, then answers with the session its first keeper named)
+    // is never named: naming it would revoke the live, keeper-bound credential of that session for one bound to nothing.
+    [Fact]
+    public void An_unbound_headless_token_is_never_named_and_the_sessions_live_credential_stands()
+    {
+        var jobs = new FakeJobs();
+        var store = Store(jobs);
+        var (live, liveKey) = Launched(store, jobs, session: "sess-live", launch: "launch-live", rootPid: 150);
+        var liveTree = new ProcessAncestry([new PeerProcess(300, CallerStarted, "pwsh.exe"), new PeerProcess(150, Started, "agent.exe")], true);
+        var provisional = "h" + Guid.NewGuid().ToString("N");
+        store.PrepareHeadless(provisional, provisional, 1);
+
+        Assert.False(store.NameLaunched(provisional, "sess-live"));
+        Assert.Equal("sess-live", store.Check(live, liveTree).Accepted?.Session);
+        Assert.DoesNotContain(liveKey, jobs.Released);
+    }
+
+    // Eng's (2), (4), (6): named and bound to the keeper, the token answers only inside the keeper's tree, only with the launch's read scope,
+    // and is revoked once the keeper has exited.
+    [Fact]
+    public void A_named_headless_token_answers_only_inside_the_keepers_tree_with_read_scope_and_dies_with_the_keeper()
+    {
+        var alive = true;
+        var store = new AgentCredentials(root, "machine1", jobs: new FakeJobs(), rootAlive: (_, _) => alive, rootGone: (_, _) => !alive);
+        var provisional = "h" + Guid.NewGuid().ToString("N");
+        var token = store.PrepareHeadless(provisional, provisional, 1)!;
+        store.Bind(provisional, 100, Started);
+        Assert.True(store.NameLaunched(provisional, "sess-k"));
+
+        Assert.Equal((AgentProtocol.ScopeRead, 1), (store.Check(token, Inside()).Accepted?.Scope, store.Check(token, Inside()).Accepted?.Depth));
+        // Eng's #7509 (2): exactly a console launch's credential, scope and depth, nothing wider.
+        var console = store.Prepare("sess-console", "launch-console", 1)!;
+        store.Bind("launch-console", 100, Started);
+        var consoleAccepted = store.Check(console, Inside()).Accepted!;
+        Assert.Equal((consoleAccepted.Scope, consoleAccepted.Depth), (store.Check(token, Inside()).Accepted?.Scope, store.Check(token, Inside()).Accepted?.Depth));
+        var stranger = new ProcessAncestry([new PeerProcess(300, CallerStarted, "pwsh.exe"), new PeerProcess(999, Started, "other.exe")], true);
+        Assert.Null(store.Check(token, stranger).Accepted);
+
+        alive = false;
+        Assert.Null(store.Check(token, Inside()).Accepted);
+        alive = true;
+        Assert.Null(store.Check(token, Inside()).Accepted);
+    }
+
+    // Unnamed after its commit window (120 s), the token is gone and can no longer be named; a token given up or revoked answers nothing.
+    [Fact]
+    public void An_unnamed_headless_token_expires_and_a_given_up_or_revoked_one_answers_nothing()
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);
+        var store = new AgentCredentials(root, "machine1", time: time, jobs: new FakeJobs());
+        var late = "h" + Guid.NewGuid().ToString("N");
+        store.PrepareHeadless(late, late, 1);
+        store.Bind(late, 100, Started);
+        time.Advance(AgentCredentials.HeadlessCommit + TimeSpan.FromSeconds(1));
+        Assert.False(store.NameLaunched(late, "sess-late"));
+
+        var dropped = "h" + Guid.NewGuid().ToString("N");
+        var droppedToken = store.PrepareHeadless(dropped, dropped, 1)!;
+        store.Bind(dropped, 100, Started);
+        store.AbandonUnnamed(dropped);
+        Assert.False(store.NameLaunched(dropped, "sess-d"));
+        Assert.Null(store.Check(droppedToken, Inside()).Accepted);
+
+        var revoked = "h" + Guid.NewGuid().ToString("N");
+        var revokedToken = store.PrepareHeadless(revoked, revoked, 1)!;
+        store.Bind(revoked, 100, Started);
+        Assert.True(store.NameLaunched(revoked, "sess-r"));
+        store.RevokeLaunch(revoked);
+        Assert.Null(store.Check(revokedToken, Inside()).Accepted);
+    }
+
+    // Eng's H2 hold condition (2), Dec 14: naming is atomic. A save that fails mid-naming leaves the session's old credential intact (still
+    // answering, its job still held) and the headless token unnamed, in memory and on disk; the next naming then binds the new one fully.
+    [AgentBridge.Transport.Tests.WindowsFact("a held file fails the save only on Windows")]
+    public void A_naming_whose_save_fails_leaves_the_old_credential_intact_and_the_next_binds_the_new_one_fully()
+    {
+        var jobs = new FakeJobs();
+        var store = Store(jobs);
+        var (older, olderKey) = Launched(store, jobs, session: "sess-a", launch: "launch-old", rootPid: 150);
+        var olderTree = new ProcessAncestry([new PeerProcess(300, CallerStarted, "pwsh.exe"), new PeerProcess(150, Started, "agent.exe")], true);
+        var provisional = "h" + Guid.NewGuid().ToString("N");
+        var token = store.PrepareHeadless(provisional, provisional, 1)!;
+        store.Bind(provisional, 100, Started);
+
+        using (new FileStream(Path.Combine(root, AgentCredentials.FileName), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.ThrowsAny<Exception>(() => store.NameLaunched(provisional, "sess-a"));
+        }
+        Assert.Equal("sess-a", store.Check(older, olderTree).Accepted?.Session);
+        Assert.DoesNotContain(olderKey, jobs.Released);
+        Assert.Null(store.Check(token, Inside()).Accepted);
+        Assert.Equal("sess-a", Store(new FakeJobs()).Check(older, olderTree).Accepted?.Session);
+
+        Assert.True(store.NameLaunched(provisional, "sess-a"));
+        Assert.Equal("sess-a", store.Check(token, Inside()).Accepted?.Session);
+        Assert.Null(store.Check(older, olderTree).Accepted);
+        Assert.Contains(olderKey, jobs.Released);
+    }
+
+    // Eng's H2 hold condition (2): an unnamed headless token does not survive a host restart. Its launch's pending start is gone with the old
+    // host, so nothing can name it: the restarted store drops it at load rather than holding it for its commit window.
+    [Fact]
+    public void A_host_restart_drops_an_unnamed_headless_token()
+    {
+        var store = Store(new FakeJobs());
+        var provisional = "h" + Guid.NewGuid().ToString("N");
+        var token = store.PrepareHeadless(provisional, provisional, 1)!;
+        store.Bind(provisional, 100, Started);
+        var named = "h" + Guid.NewGuid().ToString("N");
+        var namedToken = store.PrepareHeadless(named, named, 1)!;
+        store.Bind(named, 100, Started);
+        Assert.True(store.NameLaunched(named, "sess-n"));
+
+        var lines = new List<string>();
+        var restarted = Store(new FakeJobs(), lines);
+        Assert.False(restarted.NameLaunched(provisional, "sess-late"));
+        Assert.Null(restarted.Check(token, Inside()).Accepted);
+        Assert.Equal("sess-n", restarted.Check(namedToken, Inside()).Accepted?.Session);
+        Assert.Contains(lines, l => l.Contains("did not survive a host restart", StringComparison.Ordinal));
+        Assert.DoesNotContain(provisional, File.ReadAllText(Path.Combine(root, AgentCredentials.FileName)));
+    }
+
     [Fact]
     public void A_caller_whose_chain_does_not_reach_the_root_but_who_is_in_the_sessions_job_is_accepted()
     {
@@ -86,8 +230,11 @@ public sealed class AgentCredentialJobTests : IDisposable
         var lines = new List<string>();
         var store = Store(jobs, lines);
         var (token, _) = Launched(store, jobs);
-        Assert.Null(store.Check(token, Orphan(pid: 999)).Accepted);
-        Assert.Contains(lines, l => l.Contains("credential presented from outside its session"));
+        var decision = store.Check(token, Orphan(pid: 999));
+        Assert.Null(decision.Accepted);
+        Assert.Equal("callerOutsideSession: the session's process is absent from the caller's ancestry and membership in its session Job could not be verified; a matching token alone does not identify the caller", decision.Refusal);
+        Assert.Contains(lines, l => l.Contains(decision.Refusal!, StringComparison.Ordinal));
+        Assert.All(lines, l => Assert.DoesNotContain(token, l));
     }
 
     [Fact]
@@ -112,8 +259,31 @@ public sealed class AgentCredentialJobTests : IDisposable
         var keyOfSecond = jobs.Enrolled.Single(e => e.Pid == 200).Key;
         jobs.Members.Remove((jobs.Enrolled.Single(e => e.Pid == 100).Key, 300));
         jobs.Members.Add((keyOfSecond, 300));
-        Assert.Null(store.Check(first, Orphan()).Accepted);
+        var decision = store.Check(first, Orphan());
+        Assert.Null(decision.Accepted);
+        Assert.StartsWith("callerOutsideSession:", decision.Refusal);
         Assert.Equal("sess-2", store.Check(second, Orphan()).Accepted!.Session);
+    }
+
+    [Theory]
+    [InlineData("unavailable")]
+    [InlineData("enrollment failed")]
+    [InlineData("membership unreadable")]
+    public void An_unverified_job_reports_the_missing_proof_without_claiming_known_nonmembership(string what)
+    {
+        var jobs = new FakeJobs();
+        if (what == "enrollment failed") { jobs.EnrollFails = new InvalidOperationException("fixture"); }
+        var store = Store(what == "unavailable" ? null : jobs);
+        var token = store.Prepare("sess-1", "launch-1")!;
+        store.Bind("launch-1", 100, Started);
+        if (what == "membership unreadable") { jobs.ContainsFails = new InvalidOperationException("fixture"); }
+
+        var decision = store.Check(token, Orphan());
+
+        Assert.Null(decision.Accepted);
+        Assert.StartsWith("callerOutsideSession:", decision.Refusal);
+        Assert.Contains("membership in its session Job could not be verified", decision.Refusal);
+        Assert.NotNull(store.Check(token, Inside()).Accepted);
     }
 
     [Fact]
@@ -123,7 +293,9 @@ public sealed class AgentCredentialJobTests : IDisposable
         var alive = true;
         var store = Store(jobs, alive: (_, _) => alive);
         var (token, _) = Launched(store, jobs);
-        Assert.Null(store.Check(token, Orphan(complete: false)).Accepted);
+        var partial = store.Check(token, Orphan(complete: false));
+        Assert.Null(partial.Accepted);
+        Assert.Equal("credential presented from outside its session: the caller's ancestry could only be read in part", partial.Refusal);
         Assert.Empty(jobs.Asked);
         alive = false;
         Assert.Null(store.Check(token, Orphan()).Accepted);

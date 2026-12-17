@@ -1,5 +1,40 @@
 # Person-issued fleet launch and stop grants
 
+**Superseded fleet design direction, December 1, 2026, 21:35 PT:**
+[5054](https://github.com/danswett/agent-bridge/issues/5054) replaces per-process
+fleet grants with default-off standing lead-role permission. The 21:40 amendment
+adds fenced lead successors; see [the replacement plan](fleet-launch-by-role.md).
+The contract below is historical design and a reference for existing enforcement,
+not the new issuance workflow. Until replacement admission is wired and tested,
+old host/wire checks remain binding; this notice authorizes no bypass or rollout.
+
+## Retirement when role permission is live
+
+Per-process fleet grants are retired once role permission is live for the
+affected native lead launch/end path, not when a policy foundation or this
+documentation merges. The [dated decision](../owner-decisions.md#dec-1-2026)
+records the December 1 21:35 PT change and its 21:40/21:45 successor-seat
+amendments; the [role plan](fleet-launch-by-role.md) owns the replacement.
+This is the documentation slice of
+[5589](https://github.com/danswett/agent-bridge/issues/5589), not runtime cutover.
+
+Before retiring an affected grant gate, verify every local/CLI/remote ingress
+and its callers reaches authenticated role admission with durable caps,
+replay fencing, attributed effect audit and dispatch-time policy checks.
+End retains exact process identity and the existing stop safety gates.
+An unavailable replacement refuses before dispatch; never fall back to an
+unchecked no-grant path. After dispatch, an uncertain launch/end outcome
+remains unconfirmed, retaining the durable intent/reservation and forbidding
+automatic retry: the action may already have happened. Tested admission and
+separately authorized deployment are prerequisites, not outcomes claimed here.
+
+Do not delete shared grant storage, issuance/revocation, wire contracts or
+adapters still used by non-native or other grant callers. Preserve their
+audited state, revocations, reservations and existing enforcement until
+their own caller migration is verified. Role-accounting compatibility with
+first-grant audit rotation remains required while those paths coexist.
+This document changes no caller, enabled policy, host setup or grant state.
+
 **Status: design contract; implementation in progress, brief 246, updated November 21, 2026 (Pacific Time).**
 No code, grant issuance, policy change, rollout or tool retirement is authorized
 by this document. Implementation needs separately assigned briefs and review.
@@ -37,8 +72,10 @@ superseding the person-signed command first proposed for #3566); no cutoff is in
   The record holds a UUID request, reason `automatic-first-grant`, the grant id, time, each stream's length,
   SHA-256 and `TailHash` tail, and an HMAC under this host's device key. The issue result prints one notice line.
 - Verify: a genesis is only ever a stream's first, newline-terminated record and its MAC and reason verify; a
-  retired file still present must match its length and SHA-256. A missing one is accepted: grants never read
-  retired history. Grants need both streams bound to one genesis, plus the existing adopted, retained, chain and
+  retired file still present must match its length and SHA-256. After rotation completion, a missing one is accepted:
+  grants never read retired history. Pending completion requires the sealed launch history, including when its
+  genesis is already written, to preserve the latest [role-accounting digest](fleet-launch-by-role.md#first-grant-accounting-rebind-prerequisite).
+  Grants need both streams bound to one genesis, plus the existing adopted, retained, chain and
   sequence checks; otherwise a profile with no grant history is `RotationRequired` ("rotation-required") and any
   other is AuditIncomplete. A second rotation is refused.
 - Crash safety: `audit/rotation.pending` journals the MACed record first; the next issue, or any audit write,
@@ -73,7 +110,8 @@ Reuse these mechanisms, not parallel launchers or stopping code:
   Lite presence alone does **not** authorize remote launch or stop.
 - `src/AgentBridge.Host/GateLaunchAudit.cs`: durable request binding, intent
   before launch, terminal outcome and incomplete-audit refusal.
-- `src/AgentBridge.Host/Fleet/FleetLaunchNames.cs`: fixed SG name validation
+- `src/AgentBridge.Host/Fleet/FleetLaunchNames.cs`: generic name validation
+  (1-64 ASCII `A-Za-z0-9 _.+()-`, no surrounding whitespace, using `FleetNames.IsValidName`)
   and pending/live collision checks. Display names are not caller credentials.
 - https://github.com/danswett/agent-bridge/pull/3526 at
   `8f986677448e58f14816974699db5bf26e2e7e58`: proposed `LiteLaunchLog`,
@@ -82,7 +120,13 @@ Reuse these mechanisms, not parallel launchers or stopping code:
 
 This contract supersedes the older AP1 design's unconditional prohibition on
 agent stop only for the explicit granted path. It does not silently expand AP1
-launch permissions or implement the paused role-identity design.
+launch permissions or implement the role-identity design. The
+[Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026) unpaused display-role metadata,
+canonical successor-stable role-ID/presentation binding and role-addressed routing,
+while holder authority, grants and autonomous succession were then paused.
+The later 21:35/21:40/21:45 decisions supersede that pause only for the scoped
+standing lead-role permission and fenced seat succession in the role plan.
+They do not enable runtime admission or authorize new generic grants.
 
 ## Grant shape
 
@@ -528,7 +572,12 @@ messaging trust applies now; a signed roster is built and turned on later, and t
 Restart replay (owner-approved warm-up). The envelope replay cache is in memory. Every envelope expires within 120 s, so
 after a host start the receiver refuses all `fleet.launch` envelopes until 120 s plus the 30 s clock skew has passed
 (about 2.5 minutes); any envelope sealed before the restart has expired by then, so it cannot replay. Expect remote
-launches to be refused with `policy` for about 2.5 minutes after a host restart; senders get a refusal, not a queue, and
+launches to be refused with `warming-up` (before #6839, `policy`) for about 2.5 minutes after a host restart; a
+malformed, mismatched or replayed envelope is still `policy`. The sending host retries `warming-up` automatically (every 60 s for up to 180 s, at most one refusal per launch per minute so concurrent launches stay under the receiver's rate cap,
+each time with every pre-send check made again and a fresh envelope with a new nonce and the SAME request id), so the caller normally sees the launch
+about 2.5 minutes later; a plain `fleet launch` (any target, this host included) waits up to 12 minutes for its answer (each attempt's relay request waits up to 90 s for the
+target's start and ready wait; Chief P0, Dec 13: at 30 s a 20 s ready wait lost the answer). The sending host logs each attempt with fixed codes
+(request, short target, attempt, outcome, reason code or failure type). Only if the budget runs out does the caller get `warming-up`, and
 after a REFUSAL the caller may retry with a fresh envelope and the SAME request id (never a new request id: that would be a new operation and could double-launch); an UNCONFIRMED result is never retried or resent, it is resolved with `launches status`. No store or new file is added. Noted alternative, not chosen: a durable (sourceDevice, nonce)
 file that survives restart and removes the pause, at the cost of a private atomic store and its recovery rules.
 The sender's envelope `generation` is diagnostic only: the receiver fences on its own grant generation (as local launches do).
@@ -541,14 +590,18 @@ documented reasons and has no side effect. The lite kill (`ILiteMode.On`, the sw
 Wire operation, end case (G10). `fleet.end` follows the same rules. Its receiver (`FleetRemoteEnd`) takes a required `ILiteMode` (no default) and refuses
 `kill-switch` before any parse or side effect. Nothing is written for a peer whose envelope did not verify; from verification on, every refusal (replay,
 a subject the grant does not name, a revoked or expired grant, a refusal of the shared stop gate) writes one refused audit row for the peer device, through
-the same function and hourly limiter as every other refused stop, and is `audit-unavailable` if that row cannot be written. A remote end always names a grant:
-ending on the host's own launch record alone is local-only. The receiver is dormant until the sender slice wires it; that wiring adds exactly one shared
-instance, reachable from the relay channel only.
+the same function and hourly limiter as every other refused stop, and is `audit-unavailable` if that row cannot be written. Phase 1 is grantless
+(owner, Dec 13): `fleet end --target <another host>` with no grant is sent by the source host (`FleetRemoteLaunchSender.SendEndAsync`) with the caller's
+subject stated beside the envelope, as for an ungranted launch, and the receiver believes it only when it hashes to the signed subject digest for this
+account and the authenticated peer. The target then ends by its own record under the same rule as a local agent's end (owner, Dec 15): any session
+whose process it knows, only a working one needing `force`; its kill switches, read-only and audit still apply. No Chief attestation is sent (`chiefOverride` is dropped by the sender), there being no standing to override. The source keeps its own `agents.restrictions`, as a local end does: while they are on (or unreadable) only a depth-0, non-adopted `read+reply+launch` caller may send one, checked before and after signing. An `ended` receipt counts only when it names the session asked for; otherwise the end is `unconfirmed`. Only rejects are rate-capped, the stop path's grantless refusals included (a peer past the cap is refused `policy`); an end that goes ahead spends nothing. Exactly one shared receiver instance is
+wired, reachable from the relay channel only.
 
 Sender gates (G9c2), copied from `AgentLiteSender`, not a new check. The sending host checks `ILiteMode.On` (it reads the `agentMessaging.remote` setting and any
 recorded lite kill, the same switch lite messaging uses) before AND after signing, and rechecks the agent credential after the signer returns, so a kill, the setting
 turned off or a lapsed caller signs and sends nothing. A kill while waiting for the reply, or a cancel, after the send is `unconfirmed` (exit 7), never a refusal and
-never a resend. The source host audits its own refusals before anything is sent, with the same row and hourly limiter as every other refused launch (the caller is the local agent principal; the receiver's own refusal row belongs to #4170, not this slice), and the refusal is
+never a resend. A remote end does the same (it carries no Chief attestation). An end
+cancelled, killed or no longer held by the time its answer is back is `unconfirmed` even if the link completed it. The source host audits its own refusals before anything is sent, with the same row and hourly limiter as every other refused launch or stop (the caller is the local agent principal; the receiver's own refusal row belongs to #4170, not this slice), and the refusal is
 `audit-unavailable` if it cannot be written. The peer's receipt is rebuilt from fixed fields only: a reason outside the CLI refusal table becomes the one generic code `policy`, and no free-text reason, peer cwd or trust question is shown.
 
 Receiver order:

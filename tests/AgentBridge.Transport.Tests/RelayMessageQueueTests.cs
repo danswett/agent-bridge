@@ -77,6 +77,21 @@ public class RelayMessageQueueTests
     }
 
     [Fact]
+    public async Task Earlier_mailbox_custody_is_a_migration_refusal_never_unknown_or_reaccepted()
+    {
+        var store = new Store(); var offer = Offer();
+        var legacy = "messages/v1/" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes("7\n" + Host)));
+        await store.Inner.WriteAsync(legacy, [1], null, default);
+        var queue = Queue(store);
+        await Code("migration-required", () => queue.LookupAsync("7", Host, Sender, "principal", offer.Request));
+        await Code("migration-required", () => queue.PendingAsync("7", Host));
+        await Code("migration-required", () => queue.AcceptAsync("7", Host, offer));
+        await Code("migration-required", () => queue.AcknowledgeAsync("7", Host, offer.Request));
+        Assert.Equal(1, store.Inner.Writes);
+    }
+
+    [Fact]
     public async Task Failed_accept_and_corrupt_storage_never_return_acceptance_or_overwrite_custody()
     {
         var store = new Store { FailWrite = true }; var offer = Offer();
@@ -91,17 +106,20 @@ public class RelayMessageQueueTests
         Assert.Equal(2, store.Inner.Writes);
     }
 
-    [Fact]
-    public async Task Conditional_writes_retain_both_racing_accepts_and_one_copy_of_a_racing_duplicate()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Conditional_writes_retain_racing_accepts_and_reject_a_conflicting_write(bool duplicate)
     {
-        var store = new RaceStore(); var first = Offer(); var second = Offer();
+        var store = new RaceStore(); var first = Offer(); var second = duplicate ? first : Offer();
         await Task.WhenAll(Queue(store).AcceptAsync("7", Host, first), Queue(store).AcceptAsync("7", Host, second));
-        Assert.Equal(2, store.Inner.Writes);
-        await Queue(store).AcknowledgeAsync("7", Host, (await Queue(store).PendingAsync("7", Host))[0].Message.Request);
-        Assert.Single(await Queue(store).PendingAsync("7", Host));
-        var duplicates = new RaceStore();
-        await Task.WhenAll(Queue(duplicates).AcceptAsync("7", Host, first), Queue(duplicates).AcceptAsync("7", Host, first));
-        Assert.Equal(1, duplicates.Inner.Writes);
+        Assert.Equal(duplicate ? 1 : 2, store.Inner.Writes);
+        Assert.Equal(1, store.RejectedWrites);
+        if (!duplicate)
+        {
+            await Queue(store).AcknowledgeAsync("7", Host, (await Queue(store).PendingAsync("7", Host))[0].Message.Request);
+            Assert.Single(await Queue(store).PendingAsync("7", Host));
+        }
     }
 
     [Fact]
@@ -120,7 +138,8 @@ public class RelayMessageQueueTests
         Assert.Equal(code, (await Assert.ThrowsAsync<RelayQueueException>(operation)).Code);
 
     [Theory]
-    [InlineData("\"Version\":1", "\"Version\":2")]
+    [InlineData("\"Version\":4", "\"Version\":5")]
+    [InlineData("\"TargetHost\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", "\"TargetHost\":\"invalid\"")]
     [InlineData("\"State\":\"queued\"", "\"State\":\"unknown\"")]
     [InlineData("\"Capsule\":\"AQID\"", "\"Capsule\":\"AQQD\"")]
     [InlineData("\"Entries\":[", "\"Entries\":[null,")]
@@ -167,6 +186,47 @@ public class RelayMessageQueueTests
         }));
         Assert.Equal(new[] { first.Request, second.Request }, order);
         Assert.Empty(await Queue(store).PendingAsync("7", Host));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_host_restart_before_or_after_its_lane_commit_reoffers_the_same_bytes_without_duplicating_or_dropping(bool committed)
+    {
+        var store = new Store(); var first = Offer(); var second = Offer(); var other = Offer("session-b");
+        foreach (var offer in new[] { first, second, other }) { await Queue(store).AcceptAsync("7", Host, offer); }
+        // The fake host lane dedupes by request id, as the durable host journal does; a reoffer must carry identical bytes.
+        var lane = new Dictionary<Guid, byte[]>(); var order = new List<Guid>(); var offered = new List<Guid>();
+        Task<bool> Commit(RelayMessageQueue.Delivery delivery)
+        {
+            offered.Add(delivery.Message.Request);
+            if (lane.TryGetValue(delivery.Message.Request, out var saved)) { Assert.Equal(saved, delivery.Message.Capsule); }
+            else { lane.Add(delivery.Message.Request, delivery.Message.Capsule.ToArray()); order.Add(delivery.Message.Request); }
+            return Task.FromResult(true);
+        }
+        using (var crash = new CancellationTokenSource())
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Queue(store).ForwardAsync("7", Host, async (delivery, ct) =>
+            {
+                if (committed) { await Commit(delivery); }
+                crash.Cancel(); // The host process dies inside its first lane write, before any relay ACK.
+                ct.ThrowIfCancellationRequested();
+                return true;
+            }, crash.Token));
+        }
+        foreach (var offer in new[] { first, second, other })
+        { Assert.Equal("queued", (await Queue(store).LookupAsync("7", Host, Sender, "principal", offer.Request))!.State); }
+        var late = Offer(); await Queue(store).AcceptAsync("7", Host, late);
+        Assert.Equal(4, await Queue(store).ForwardAsync("7", Host, (delivery, _) => Commit(delivery)));
+        Assert.Equal(new[] { first.Request, other.Request, second.Request, late.Request }, order);
+        Assert.Equal(committed ? 2 : 1, offered.Count(r => r == first.Request));
+        Assert.All(new[] { second, other, late }, o => Assert.Single(offered, o.Request));
+        Assert.All(lane.Values, capsule => Assert.Equal(new byte[] { 1, 2, 3 }, capsule));
+        foreach (var offer in new[] { first, second, other, late })
+        { Assert.Equal("delivered-to-host", (await Queue(store).LookupAsync("7", Host, Sender, "principal", offer.Request))!.State); }
+        var before = offered.Count;
+        Assert.Equal(0, await Queue(store).ForwardAsync("7", Host, (delivery, _) => Commit(delivery)));
+        Assert.Equal(before, offered.Count);
     }
 
     [Fact]
@@ -216,7 +276,8 @@ public class RelayMessageQueueTests
     [InlineData(3)]
     public async Task Near_limit_admission_reserves_small_capsule_retirement_growth(int capsuleBytes)
     {
-        var store = new Store(); var queue = new RelayMessageQueue(store, NullLogger<RelayMessageQueue>.Instance, new FakeTimeProvider());
+        var store = new Store(); var clock = new FakeTimeProvider();
+        var queue = new RelayMessageQueue(store, NullLogger<RelayMessageQueue>.Instance, clock);
         var small = Offer() with { Capsule = new byte[capsuleBytes] };
         await queue.AcceptAsync("7", Host, small);
         var name = Assert.Single(store.Inner.Names); var initial = (await store.ReadAsync(name, default))!.Body.Length;
@@ -224,10 +285,13 @@ public class RelayMessageQueueTests
         for (var i = 0; i < 8; i++) { await queue.AcceptAsync("7", Host, filler with { Request = Guid.NewGuid() }); }
         var length = (await store.ReadAsync(name, default))!.Body.Length;
         var entryBytes = (length - initial) / 8;
-        filler = filler with { Capsule = new byte[3 * ((RelayMessageQueue.MaxDocumentBytes - length - entryBytes + Convert.ToBase64String(filler.Capsule).Length) / 4)] };
+        filler = filler with { Capsule = new byte[3 * ((RelayMessageQueue.MaxDocumentBytes - length - entryBytes - 10 * RelayMessageQueue.OutcomeReserve + Convert.ToBase64String(filler.Capsule).Length) / 4)] };
         await Code("queue-bound", () => queue.AcceptAsync("7", Host, filler));
-        filler = filler with { Capsule = new byte[filler.Capsule.Length - 9] };
+        var noTimestampRoom = filler with { Capsule = new byte[filler.Capsule.Length - 9] };
+        await Code("queue-bound", () => queue.AcceptAsync("7", Host, noTimestampRoom));
+        filler = filler with { Capsule = new byte[filler.Capsule.Length - 33] };
         await queue.AcceptAsync("7", Host, filler);
+        clock.Advance(TimeSpan.FromTicks(1));
         Assert.Equal("delivered-to-host", (await queue.AcknowledgeAsync("7", Host, small.Request)).State);
         Assert.True((await store.ReadAsync(name, default))!.Body.Length <= RelayMessageQueue.MaxDocumentBytes);
     }
@@ -236,9 +300,15 @@ public class RelayMessageQueueTests
     {
         public readonly MemoryRosterStore Inner = new();
         public bool FailWrite;
+        public int RejectedWrites;
         public virtual Task<StoredRoster?> ReadAsync(string name, CancellationToken ct) { ct.ThrowIfCancellationRequested(); return Inner.ReadAsync(name, ct); }
-        public Task<string?> WriteAsync(string name, byte[] body, string? etag, CancellationToken ct)
-        { ct.ThrowIfCancellationRequested(); return FailWrite ? throw new IOException("private storage path") : Inner.WriteAsync(name, body, etag, ct); }
+        public async Task<string?> WriteAsync(string name, byte[] body, string? etag, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            var result = FailWrite ? throw new IOException("private storage path") : await Inner.WriteAsync(name, body, etag, ct);
+            if (result is null) { Interlocked.Increment(ref RejectedWrites); }
+            return result;
+        }
         public Task<bool> DeleteAsync(string name, string etag, CancellationToken ct) => throw new NotSupportedException();
     }
     sealed class RaceStore : Store
@@ -248,6 +318,7 @@ public class RelayMessageQueueTests
         public override async Task<StoredRoster?> ReadAsync(string name, CancellationToken ct)
         {
             var snapshot = await base.ReadAsync(name, ct);
+            if (!name.StartsWith("messages/v2/", StringComparison.Ordinal)) { return snapshot; }
             if (Interlocked.Increment(ref reads) == 2) { release.SetResult(); }
             await release.Task.WaitAsync(ct);
             return snapshot;

@@ -10,8 +10,8 @@
 Every merge to `main` whose CI builds the app publishes a GitHub **pre-release** (`v0.1.<run>`), with x64 (`win`) and
 Arm64 (`win-arm64`) channels. Installed apps check every 30 minutes and download a release they
 find in the background, then wait: nothing installs until a person presses **Restart to update**
-at the machine, or **Install** on another device (which then waits until no session there has been
-busy for two minutes, however long that takes; #516, AutoUpdater.cs), unless **When an update is
+at the machine, or **Install** on another device (which then installs at once, over turns and questions;
+#6496, AutoUpdater.cs), unless **When an update is
 ready** is **Install between turns**, which installs at the first gap between turns or at the
 six-hour backstop. A package is installed only if its bytes match its release's checksum, checked again in a copy
 in the profile's own folder that is what `Update.exe` installs (#984). The app downloads full packages only, so a

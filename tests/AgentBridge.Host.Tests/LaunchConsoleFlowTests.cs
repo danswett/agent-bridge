@@ -1,4 +1,8 @@
+using AgentBridge.Host;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Core.Restore;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 using Xunit;
 
@@ -6,8 +10,103 @@ public sealed class LaunchConsoleFlowTests : LaunchFlowFixture
 {
     private protected override bool UsesRelay => false;
 
+    [Theory]
+    [InlineData("launch")]
+    [InlineData("fleet.resume")]
+    [InlineData("reboot")]
+    public async Task Launch_fleet_resume_and_reboot_restore_pin_the_pre_start_console_command(string route)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        const string id = "79797979-7979-4979-8979-797979797979";
+        var config = Config(c => c with { ResumeCount = 0 });
+        var commands = new ConsoleCommands(starter, new WindowsAgentStarter(config.HiddenConsole));
+        var profile = Directory.CreateDirectory(Path.Combine(f.Root, "profile")).FullName;
+        if (route != "launch") { Resumable(id, app, "An earlier session"); }
+        if (route == "fleet.resume")
+        {
+            File.WriteAllText(Path.Combine(profile, "launch-provenance.json"), System.Text.Json.JsonSerializer.Serialize(
+                new Dictionary<Guid, object> { [Guid.NewGuid()] = new { session = id, process = new { id = 4242, startedAt = DateTimeOffset.UtcNow.AddHours(-1) }, grant = "fleet" } },
+                ProtocolJson.Options));
+        }
+        var launcher = Launcher(config, credentials: new AgentCredentials(profile, "machine"), starterOverride: commands);
+        var settings = new RestoreLaunch("copilot", "App", null, null, null, null, null, LaunchProtocol.Ask);
+        if (route == "reboot")
+        {
+            var record = Path.Combine(profile, RestoreFiles.FileName);
+            RestoreFiles.Write(record, new RestoreFile
+            {
+                Boot = DateTimeOffset.UnixEpoch, Instance = "previous-run", Written = DateTimeOffset.UtcNow.AddMinutes(-5),
+                Sessions = [new RestoreEntry { Id = id, Agent = AgentKind.Copilot, Cwd = app, Seen = DateTimeOffset.UtcNow.AddMinutes(-5), Launch = settings }],
+            });
+            await using var restore = new RestoreRecorder(source, new RestoreOptions
+            {
+                Path = record, Instance = "after-reboot", Ends = new NoSessionEnds(), Boot = new NewBoot(), Marks = source,
+            });
+            var notice = new TaskCompletionSource<RestoreNotice>(TaskCreationOptions.RunContinuationsAsynchronously);
+            restore.NoticeReady += value => notice.TrySetResult(value);
+            restore.Restore(launcher);
+            restore.Start();
+            Assert.Equal(1, (await notice.Task.WaitAsync(Patience)).Restored);
+        }
+        else
+        {
+            var result = route == "fleet.resume"
+                ? await launcher.ResumeFleetAsync(new ResumeAsk(id, AgentKind.Copilot, settings, "agent:machine/99999999-9999-4999-8999-999999999999"))
+                : await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture");
+            Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        }
+
+        var spec = Assert.Single(starter.Specs);
+        var expected = WindowsCommandLine.For(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe"),
+            ["-ForceNoHandoff", "--", Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe"), "--session-console",
+                "AgentBridge.SessionConsole.00000000000000000000000000000000"], out _)!.Value.CommandLine;
+        Assert.Equal(expected, Assert.Single(commands.Checked));
+        Assert.Equal(app, spec.WorkingDirectory);
+        if (route != "launch") { Assert.Equal(["--session-id", id, "--banner"], spec.Arguments); }
+        Assert.Empty(screens.Typed);
+    }
+
+    // Keep the production command planner; only process creation/liveness is faked.
+    sealed class ConsoleCommands(IAgentStarter processes, IAgentStarter planner) : IAgentStarter
+    {
+        public readonly List<string> Checked = [];
+        public string? Unavailable() => processes.Unavailable();
+        public string? CommandLine(StartSpec spec, out string? problem)
+        {
+            var command = planner.CommandLine(spec, out problem);
+            if (command is not null) { Checked.Add(command); }
+            return command;
+        }
+        public Started Start(StartSpec spec) => processes.Start(spec);
+        public Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null) =>
+            processes.StartAsync(spec, register, creation);
+        public bool Running(Started started) => processes.Running(started);
+        public bool? Owns(Started started, int processId) => processes.Owns(started, processId);
+    }
+
+    sealed class NoSessionEnds : ISessionEnds
+    {
+        public bool? Ended(AgentKind agent, string id) => false;
+    }
+
+    sealed class NewBoot : IBootClock
+    {
+        public DateTimeOffset Boot() => DateTimeOffset.UtcNow;
+    }
+
     [Fact]
-    public async Task Discovery_during_process_creation_waits_for_the_record_even_while_console_sizing_is_blocked()
+    public async Task An_unreadable_console_observed_after_start_is_not_reported_as_ready()
+    {
+        starter.AfterStart = started => screens.Unreadable = pid => pid == started.ProcessId;
+        var launcher = Launcher(Config(), wait: TimeSpan.FromMilliseconds(100), follow: TimeSpan.FromMilliseconds(200));
+        var result = await launcher.LaunchAsync(
+            new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture").WaitAsync(Patience);
+        Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
+        Assert.Empty(screens.Typed);
+    }
+
+    [Fact]
+    public async Task Discovery_during_console_connection_completes_before_startup_even_while_console_sizing_is_blocked()
     {
         using var requested = new ManualResetEventSlim();
         using var releaseStart = new ManualResetEventSlim();
@@ -17,11 +116,13 @@ public sealed class LaunchConsoleFlowTests : LaunchFlowFixture
         var launcher = Launcher(Config());
         source.PendingCopilotLaunches = () => { requested.Set(); return launcher.PendingCopilotLaunches(); };
         starter.Registers = false;
-        starter.AfterStart = started =>
+        starter.Connecting = spec =>
         {
-            f.Processes.Run(AgentKind.Copilot, started.ProcessId, "copilot", started.StartedAt);
+            var args = spec.Arguments.ToList();
+            f.Processes.Run(AgentKind.Copilot, 4242, $"copilot --session-id {args[args.IndexOf("--session-id") + 1]}", DateTimeOffset.UtcNow);
             scanning.SetResult(Task.Run(() => source.RefreshAsync()));
             Assert.True(releaseStart.Wait(Patience));
+            f.Processes.Exit(AgentKind.Copilot, 4242);
         };
         screens.Size = () => { sizing.TrySetResult(); return sized.Task; };
         var launch = Task.Run(() => launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture"));
@@ -29,10 +130,11 @@ public sealed class LaunchConsoleFlowTests : LaunchFlowFixture
         {
             var scan = await scanning.Task.WaitAsync(Patience);
             Assert.True(requested.Wait(Patience));
-            Assert.NotSame(scan, await Task.WhenAny(scan, Task.Delay(100)));
+            await scan.WaitAsync(Patience);
+            Assert.Null(source.Held);
+            Assert.Empty(source.Snapshot());
             releaseStart.Set();
             await sizing.Task.WaitAsync(Patience);
-            await scan.WaitAsync(Patience);
             Assert.Null(source.Held);
             Assert.Empty(source.Snapshot());
             starter.Exit(starter.Pids[0]);

@@ -1,3 +1,5 @@
+> Priority order source: https://github.com/danswett/agent-bridge/issues/696; this file is history (last edited 2026-11-23).
+
 # Product backlog (epic order)
 
 Issue numbers marked fleet are in danswett/slipgates-fleet; all others are in danswett/agent-bridge.

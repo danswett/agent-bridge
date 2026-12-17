@@ -57,9 +57,8 @@ public class LaneTests
     const string GoodRaw = """
         name: Full
         on:
-          workflow_run:
-            workflows: [CI]
-            types: [completed]
+          push:
+            branches: [main]
           schedule:
             - cron: '17 * * * *'
           workflow_dispatch:
@@ -67,7 +66,7 @@ public class LaneTests
           trigger:
             runs-on: ubuntu-latest
             outputs:
-              ok: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository) }}
+              ok: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.commit.outputs.tested != '') }}
             steps: [{ run: echo }]
           spikes:
             needs: trigger
@@ -111,14 +110,25 @@ public class LaneTests
 
     [Theory]
     [InlineData("  workflow_dispatch:\n", "  workflow_dispatch:\n  pull_request:\n", "pull_request")]
-    [InlineData("  workflow_dispatch:\n", "  workflow_dispatch:\n  push:\n    branches: [main]\n", "push")]
+    [InlineData("  workflow_dispatch:\n", "  workflow_dispatch:\n  workflow_run:\n    workflows: [CI]\n", "workflow_run")]
     [InlineData("  workflow_dispatch:\n", "  workflow_dispatch:\n  merge_group:\n", "merge_group")]
     [InlineData("  workflow_dispatch:\n", "  workflow_dispatch:\n  pull_request_target:\n", "pull_request_target")]
-    public void A_full_workflow_that_can_run_for_a_pull_request_or_a_push_is_refused_since_it_never_gates_a_merge(string from, string to, string trigger)
+    public void A_full_workflow_that_can_run_for_a_pull_request_or_after_ci_is_refused_since_it_runs_beside_main_pushes_and_never_gates_a_merge(string from, string to, string trigger)
     {
         var problems = FullLane(Good.Replace(from, to));
 
-        Assert.Equal([$"full-lane: full.yml triggers on {trigger}, but the FULL lane runs only on workflow_run, schedule and workflow_dispatch"], problems);
+        Assert.Equal([$"full-lane: full.yml triggers on {trigger}, but the FULL lane runs only on push, schedule and workflow_dispatch"], problems);
+    }
+
+    // A push runs it beside main's FAST run (owner ruling A, Dec 13), so only main's.
+    [Theory]
+    [InlineData("    branches: [main]\n", "    branches: [main, release]\n")]
+    [InlineData("    branches: [main]\n", "    branches: ['**']\n")]
+    [InlineData("    branches: [main]\n", "    branches: [main]\n    paths: [pwa/**]\n")]
+    [InlineData("  push:\n    branches: [main]\n", "  push:\n")]
+    public void A_full_workflow_pushed_from_anything_but_main_is_refused(string from, string to)
+    {
+        Assert.Equal(["full-lane: full.yml's push trigger must be exactly branches: [main]"], FullLane(Good.Replace(from, to)));
     }
 
     [Fact]
@@ -134,12 +144,36 @@ public class LaneTests
             FullLane(Good.Replace("${{ toJSON(needs) }}", "x")));
     }
 
-    // The commit under test (S2, #4104): the jobs run only for a run by hand or a green push run on main, and check out the commit the trigger verified.
+    // The trigger always runs, so full-gate always has its answer to read and says why there was nothing to test.
+    [Fact]
+    public void The_trigger_always_runs()
+    {
+        Assert.Equal(["full-lane: full.yml's trigger has if: github.event_name == 'push'; it must always run, so full-gate can say why there was nothing to test"],
+            FullLane(Good.Replace("  trigger:\n", "  trigger:\n    if: github.event_name == 'push'\n")));
+        Assert.Equal(["full-lane: full.yml full-gate's if: isn't always(), so a failed or skipped job would skip the gate instead of failing it"],
+            FullLane(Good.Replace("if: always()", "if: always() && needs.trigger.result != 'skipped'")));
+    }
+
+    // The one exception (#7477): the gate stands aside only for a trigger cancelled after it named the newer tip, never for a looser form.
     [Theory]
-    [InlineData("github.event.workflow_run.conclusion == 'success' && ", "conclusion == 'success'")]
-    [InlineData(" && github.event.workflow_run.event == 'push'", "event == 'push'")]
-    [InlineData(" && github.event.workflow_run.head_branch == 'main'", "head_branch == 'main'")]
-    public void The_trigger_job_must_test_the_conclusion_the_event_and_the_branch_of_the_run_it_follows(string drop, string named)
+    [InlineData("always() && !(needs.trigger.result == 'cancelled' && needs.trigger.outputs.superseded != '')", true)]
+    [InlineData("${{ always() && !(needs.trigger.result == 'cancelled' &&  needs.trigger.outputs.superseded != '') }}", true)]
+    [InlineData("always() && needs.trigger.outputs.superseded == ''", false)]
+    [InlineData("always() && needs.trigger.result != 'cancelled'", false)]
+    [InlineData("always() && !(needs.trigger.result == 'cancelled' || needs.trigger.outputs.superseded != '')", false)]
+    public void The_gate_stands_aside_only_for_a_trigger_cancelled_after_naming_the_newer_tip(string condition, bool accepted)
+    {
+        var problems = FullLane(Good.Replace("if: always()", $"if: \"{condition}\""));
+        if (accepted) Assert.Empty(problems);
+        else Assert.Equal(["full-lane: full.yml full-gate's if: isn't always(), so a failed or skipped job would skip the gate instead of failing it"], problems);
+    }
+
+    // The commit under test: the jobs run only for a run by hand or a push to main whose FAST run the trigger found, and check out the commit it verified.
+    [Theory]
+    [InlineData("github.event_name == 'push' && ", "event_name == 'push'")]
+    [InlineData(" && github.ref == 'refs/heads/main'", "ref == 'refs/heads/main'")]
+    [InlineData(" && steps.commit.outputs.tested != ''", "tested != ''")]
+    public void The_trigger_job_must_test_the_event_the_branch_and_the_commit_it_found(string drop, string named)
     {
         var problems = FullLane(Good.Replace(drop, ""));
 
@@ -151,7 +185,7 @@ public class LaneTests
     [Fact]
     public void A_full_workflow_without_a_trigger_job_or_whose_ok_has_no_run_by_hand_branch_is_refused()
     {
-        Assert.Equal(["full-lane: full.yml has no trigger job, the one that says whether there is a green push run of this repository on main to test"],
+        Assert.Equal(["full-lane: full.yml has no trigger job, the one that says whether there is a push to main or a run by hand to test"],
             FullLane(Good.Replace("  trigger:", "  other:")).Where(p => p.Contains("no trigger job", StringComparison.Ordinal)));
         Assert.Single(FullLane(Good.Replace("github.event_name == 'workflow_dispatch' || ", "")));
     }

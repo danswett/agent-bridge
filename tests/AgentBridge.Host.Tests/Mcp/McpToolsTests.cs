@@ -1,6 +1,8 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBridge.Host;
 using AgentBridge.Host.Mcp;
+using AgentBridge.Protocol;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -12,11 +14,13 @@ public sealed class McpToolsTests
     sealed class FakeHost : IMcpCalls
     {
         public readonly List<(string Op, JsonNode? Data)> Calls = [];
+        public readonly List<TimeSpan?> Timeouts = [];
         public Func<string, JsonNode?, JsonNode?> Answer = (op, data) => new JsonObject();
         public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default)
         {
-            var node = data is null ? null : JsonSerializer.SerializeToNode(data);
+            var node = data is null ? null : JsonSerializer.SerializeToNode(data, ProtocolJson.Options);
             Calls.Add((op, node));
+            Timeouts.Add(timeout);
             return Task.FromResult(JsonSerializer.SerializeToElement(Answer(op, node)));
         }
     }
@@ -46,13 +50,87 @@ public sealed class McpToolsTests
         var host = new FakeHost
         {
             Answer = (op, d) => d?["cursor"] is null
-                ? new JsonObject { ["sessions"] = new JsonArray(Session("a")), ["next"] = "c2", ["discoveryHeld"] = true }
+                ? new JsonObject { ["sessions"] = new JsonArray(Session("a")), ["next"] = "c2", ["discoveryHeld"] = new JsonObject { ["reason"] = "capacity", ["agents"] = new JsonArray("copilot") } }
                 : new JsonObject { ["sessions"] = new JsonArray(Session("b")) },
         };
         var result = await McpTools.ListSessionsAsync(host, false);
         Assert.Equal(["a", "b"], result["sessions"]!.AsArray().Select(s => (string?)s!["id"]));
-        Assert.True((bool?)result["discoveryHeld"]);
+        Assert.Equal("capacity", (string?)result["discoveryHeld"]?["reason"]);
+        Assert.Equal("copilot", (string?)result["discoveryHeld"]?["agents"]?[0]);
         Assert.Equal("c2", (string?)host.Calls[1].Data!["cursor"]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_list_over_five_hundred_sessions_reads_every_remaining_page(bool content)
+    {
+        var host = new FakeHost
+        {
+            Answer = (_, data) => data?["cursor"] is null
+                ? new JsonObject { ["sessions"] = new JsonArray(Enumerable.Range(0, 500).Select(i => (JsonNode)Session($"s{i}")).ToArray()), ["next"] = "remaining" }
+                : new JsonObject { ["sessions"] = new JsonArray(Session("s500")) },
+        };
+        var result = await McpTools.ListSessionsAsync(host, content);
+        Assert.Equal(501, result["sessions"]!.AsArray().Count);
+        Assert.Equal("s500", (string?)result["sessions"]![500]!["id"]);
+        Assert.Equal("remaining", (string?)host.Calls[1].Data!["cursor"]);
+        Assert.All(host.Calls, call => Assert.Equal("sessions.list", call.Op));
+        Assert.Equal(content, result["sessions"]![500]!["cwd"] is not null);
+    }
+
+    [Theory]
+    [InlineData("""{"sessions":[],"next":"again"}""")]
+    [InlineData("""{"sessions":[],"next":42}""")]
+    [InlineData("""{"sessions":[],"next":""}""")]
+    [InlineData("{}")]
+    [InlineData("null")]
+    [InlineData("""{"sessions":[null]}""")]
+    [InlineData("""{"sessions":[],"discoveryHeld":true}""")]
+    public async Task A_bad_continuation_never_becomes_a_successful_partial_list(string continuation)
+    {
+        var hostCalls = 0;
+        var host = new FakeHost
+        {
+            Answer = (_, data) => data?["cursor"] is null
+                ? new JsonObject { ["sessions"] = new JsonArray(Session()), ["next"] = "again" }
+                : hostCalls++ == 0 ? JsonNode.Parse(continuation) : throw new McpToolException("cursor replay"),
+        };
+        await Assert.ThrowsAsync<McpToolException>(() => McpTools.ListSessionsAsync(host, false));
+        Assert.Equal(2, host.Calls.Count);
+    }
+
+    [Theory]
+    [InlineData(McpFailure.Refused)]
+    [InlineData(McpFailure.Unavailable)]
+    public async Task A_failed_later_page_does_not_return_the_sessions_already_read(McpFailure failure)
+    {
+        var host = new FakeHost
+        {
+            Answer = (_, data) => data?["cursor"] is null
+                ? new JsonObject { ["sessions"] = new JsonArray(Session()), ["next"] = "expired" }
+                : throw new McpToolException("page unavailable", failure),
+        };
+        var error = await Assert.ThrowsAsync<McpToolException>(() => McpTools.ListSessionsAsync(host, false));
+        Assert.Equal(failure, error.Kind);
+        Assert.Equal(2, host.Calls.Count);
+    }
+
+    [Theory]
+    [InlineData("revision")]
+    [InlineData("hold")]
+    public async Task Pages_with_changed_snapshot_evidence_are_not_reported_as_one_complete_list(string changed)
+    {
+        var host = new FakeHost
+        {
+            Answer = (_, data) => data?["cursor"] is null
+                ? new JsonObject { ["sessions"] = new JsonArray(Session("a")), ["revision"] = 1, ["next"] = "changed", ["discoveryHeld"] = JsonNode.Parse("""{"reason":"capacity","agents":["copilot"]}""") }
+                : new JsonObject { ["sessions"] = new JsonArray(Session("b")), ["revision"] = changed == "revision" ? 2 : 1,
+                    ["discoveryHeld"] = JsonNode.Parse(changed == "hold" ? """{"reason":"changed","agents":["codex"]}""" : """{"reason":"capacity","agents":["copilot"]}""") },
+        };
+        var error = await Assert.ThrowsAsync<McpToolException>(() => McpTools.ListSessionsAsync(host, false));
+        Assert.Contains("incomplete", error.Message);
+        Assert.Equal(2, host.Calls.Count);
     }
 
     [Fact]
@@ -101,57 +179,19 @@ public sealed class McpToolsTests
     }
 
     [Fact]
-    public async Task A_reply_returns_the_outcome_the_size_sent_and_the_since_to_read_against()
+    public async Task A_native_launch_maps_permissions_and_remembers_its_result()
     {
-        var host = new FakeHost { Answer = (op, d) => op == "session.get" ? Session() : new JsonObject { ["outcome"] = "delivered" } };
-        var reply = await McpTools.ReplyAsync(host, "s1", "héllo");
-        Assert.Equal("delivered", (string?)reply["outcome"]);
-        Assert.Equal(6, (int?)reply["sent"]);
-        Assert.Equal(McpTools.TurnMarker(Session()), (string?)reply["since"]);
-        var sent = host.Calls.Single(c => c.Op == "session.reply").Data!;
-        Assert.Equal("s1", (string?)sent["id"]);
-        Assert.True(Guid.TryParse((string?)sent["request"], out _));
-    }
-
-    [Fact]
-    public async Task A_reply_to_a_missing_session_and_one_the_host_refuses_are_refused_and_carry_no_since()
-    {
-        var missing = new FakeHost { Answer = (op, d) => new JsonObject { ["missing"] = true } };
-        Assert.Equal("refused", (string?)(await McpTools.ReplyAsync(missing, "s1", "x"))["outcome"]);
-        var refused = new FakeHost { Answer = (op, d) => op == "session.get" ? Session() : new JsonObject { ["outcome"] = "refused", ["reason"] = "busy" } };
-        var reply = await McpTools.ReplyAsync(refused, "s1", "x");
-        Assert.Equal("busy", (string?)reply["reason"]);
-        Assert.Null(reply["since"]);
-    }
-
-    [Fact]
-    public async Task A_reply_that_times_out_is_unknown_with_a_since_so_it_is_not_thrown()
-    {
-        var calls = 0;
-        var host = new TimingOutHost(() => ++calls > 1);
-        var reply = await McpTools.ReplyAsync(host, "s1", "x");
-        Assert.Equal("unknown", (string?)reply["outcome"]);
-        Assert.NotNull(reply["since"]);
-    }
-
-    sealed class TimingOutHost(Func<bool> failNow) : IMcpCalls
-    {
-        public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default) =>
-            failNow() ? throw new McpToolException("did not answer", McpFailure.Unavailable) : Task.FromResult(JsonSerializer.SerializeToElement(Session()));
-    }
-
-    [Fact]
-    public async Task A_launch_names_a_default_worker_role_maps_permissions_and_remembers_its_result()
-    {
-        var host = new FakeHost { Answer = (op, d) => new JsonObject { ["outcome"] = "launched", ["session"] = "s9" } };
+        var host = new FakeHost { Answer = (op, d) => JsonSerializer.SerializeToNode(new FleetLaunchReceipt(
+            Guid.Parse((string)d!["request"]!), Guid.Empty, 0, new(LaunchOutcome.Started) { Session = "s9" },
+            "allowAll", true, null, null), ProtocolJson.Options) };
         var ledger = new McpTools.LaunchLedger();
-        var answer = await McpTools.LaunchAsync(host, ledger, new JsonObject { ["prompt"] = "go", ["permissions"] = "Allow all", ["agent"] = "claude" });
+        var answer = await McpTools.LaunchAsync(host, ledger, new JsonObject { ["prompt"] = "go", ["permissions"] = "Allow all", ["agent"] = "claude", ["workspace"] = "App" });
         var data = host.Calls.Single().Data!;
-        Assert.Equal("default", (string?)data["role"]);
+        Assert.Equal(Guid.Empty.ToString("D"), (string?)data["grant"]);
         Assert.Equal("allowAll", (string?)data["permissions"]);
         Assert.Equal("go", (string?)data["prompt"]);
         Assert.Equal("s9", (string?)answer["session"]);
-        Assert.Equal("launched", (string?)ledger.Read((string)answer["request"]!)["outcome"]);
+        Assert.Equal("started", (string?)ledger.Read((string)answer["request"]!)["outcome"]);
         Assert.Equal("unknown", (string?)ledger.Read("never-made")["status"]);
     }
 
@@ -159,10 +199,96 @@ public sealed class McpToolsTests
     public async Task A_launch_the_host_refuses_is_a_refused_outcome_and_an_explicit_request_key_is_kept()
     {
         var host = new FakeHost { Answer = (op, d) => throw new McpToolException("not allowed", McpFailure.Refused) };
-        var answer = await McpTools.LaunchAsync(host, new McpTools.LaunchLedger(), new JsonObject { ["request"] = "my-key", ["role"] = "builder" });
+        var options = new JsonObject { ["request"] = "my-key", ["agent"] = "claude", ["workspace"] = "App" };
+        var answer = await McpTools.LaunchAsync(host, new McpTools.LaunchLedger(), options);
         Assert.Equal("refused", (string?)answer["outcome"]);
         Assert.Equal("my-key", (string?)answer["request"]);
-        Assert.Equal("builder", (string?)host.Calls.Single().Data!["role"]);
+        var repeated = await McpTools.LaunchAsync(host, new McpTools.LaunchLedger(), options);
+        Assert.Equal((string?)answer["launch_request"], (string?)repeated["launch_request"]);
+        Assert.All(host.Calls, call => Assert.Equal("session.launch", call.Op));
+    }
+
+    [Theory]
+    [InlineData("lost")]
+    [InlineData("empty")]
+    [InlineData("missing-outcome")]
+    public async Task A_lost_or_malformed_native_launch_receipt_is_unconfirmed_and_never_retried(string fault)
+    {
+        var host = new FakeHost { Answer = (_, data) => fault switch
+        {
+            "lost" => throw new McpToolException("lost", McpFailure.Unavailable),
+            "missing-outcome" => new JsonObject { ["request"] = data!["request"]!.DeepClone(),
+                ["grant"] = Guid.Empty.ToString("D"), ["result"] = new JsonObject(), ["registered"] = true },
+            _ => new JsonObject()
+        } };
+        var answer = await McpTools.LaunchAsync(host, new McpTools.LaunchLedger(),
+            new JsonObject { ["agent"] = "claude", ["workspace"] = "App" });
+        Assert.Equal("unconfirmed", (string?)answer["outcome"]);
+        Assert.False((bool?)answer["registered"]);
+        // Never launched again: one launch, then one watch by its request id (a watch never launches) that settled nothing.
+        Assert.Equal(["session.launch", "fleet.launch.watch"], host.Calls.Select(c => c.Op));
+        Assert.Equal((string?)host.Calls[0].Data!["request"], (string?)host.Calls[1].Data!["request"]);
+        Assert.NotNull(host.Calls[1].Data!["watchUntil"]);
+    }
+
+    // Chief (Dec 15): a launch held past the pipe default, or answered unconfirmed, is followed by its request id; a late registration
+    // reports started. The watch's own refusal (a reason code) leaves it unconfirmed; the launch's recorded refusal (none) is refused.
+    [Theory]
+    [InlineData("started")]
+    [InlineData("watch-refused")]
+    [InlineData("recorded-refusal")]
+    public async Task An_unconfirmed_launch_is_followed_by_its_request_id_and_a_late_start_is_reported_started(string watched)
+    {
+        var host = new FakeHost();
+        host.Answer = (op, d) =>
+        {
+            if (op == "session.launch") { throw new McpToolException("The host did not answer session.launch in time.", McpFailure.Unavailable); }
+            var request = Guid.Parse((string)d!["request"]!);
+            return JsonSerializer.SerializeToNode(watched switch
+            {
+                "started" => new FleetLaunchReceipt(request, Guid.Empty, 0, new(LaunchOutcome.Started) { Session = "35ad5a6b" }, "ask", true, null, null),
+                "watch-refused" => new FleetLaunchReceipt(request, Guid.Empty, 0, new(LaunchOutcome.Refused), null, false, null, null, "scope"),
+                _ => new FleetLaunchReceipt(request, Guid.Empty, 0, new(LaunchOutcome.Refused, "this request was refused already"), null, false, null, null),
+            }, ProtocolJson.Options);
+        };
+        var answer = await McpTools.LaunchAsync(host, new McpTools.LaunchLedger(),
+            new JsonObject { ["request"] = "shimcheck", ["agent"] = "copilot", ["workspace"] = "App", ["headless"] = true });
+        Assert.Equal(["session.launch", "fleet.launch.watch"], host.Calls.Select(c => c.Op));
+        Assert.Equal(AgentBridge.Host.Lite.FleetRemoteLaunchSender.CallerWait, host.Timeouts[0]);
+        Assert.Equal(watched switch { "started" => "started", "watch-refused" => "unconfirmed", _ => "refused" }, (string?)answer["outcome"]);
+        Assert.Equal(watched == "started", (bool?)answer["registered"]);
+        Assert.Equal(watched == "started" ? "35ad5a6b" : null, (string?)answer["session"]);
+        if (watched == "watch-refused") { Assert.Contains("did not answer", (string?)answer["reason"]); }
+    }
+
+    // Owner (Dec 15): end_agent_session ends any session, here or on another of the account's machines (the host's remote route), and a
+    // working one only with force; the host decides, the tool passes the pin and the flag through.
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("0123456789abcdef0123456789abcdef", true)]
+    public async Task An_end_passes_the_machine_pin_and_force_through_to_the_hosts_fleet_end(string? machine, bool force)
+    {
+        var host = new FakeHost { Answer = (_, d) => new JsonObject { ["request"] = d!["request"]!.DeepClone(), ["grant"] = Guid.Empty.ToString("D"),
+            ["generation"] = 0, ["outcome"] = "refused", ["reason"] = "working" } };
+        var answer = await McpTools.EndAsync(host, "11111111-1111-4111-8111-111111111111", null, default, machine, force);
+        var (op, data) = host.Calls.Single();
+        Assert.Equal(("fleet.end", machine, force ? true : null), (op, (string?)data!["target"], (bool?)data["force"]));
+        Assert.Equal(("refused", "working", machine), ((string?)answer["outcome"], (string?)answer["reason"], (string?)answer["machine"]));
+        Assert.Equal(machine is null ? null : TimeSpan.FromSeconds(45), host.Timeouts[0]);
+        // A remote end that timed out is unconfirmed at the host: the tool says unknown, to resend the same request.
+        host.Answer = (_, d) => new JsonObject { ["request"] = d!["request"]!.DeepClone(), ["grant"] = Guid.Empty.ToString("D"), ["generation"] = 0, ["outcome"] = "unconfirmed", ["reason"] = "unavailable" };
+        Assert.Equal("unknown", (string?)(await McpTools.EndAsync(host, "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", default, machine, force))["outcome"]);
+    }
+
+    // Owner (Dec 15): launch_agent_session resumes a stored session by its id, with no workspace, as fleet launch --resume.
+    [Fact]
+    public async Task A_launch_resumes_a_stored_session_with_no_workspace()
+    {
+        var host = new FakeHost { Answer = (op, d) => JsonSerializer.SerializeToNode(new FleetLaunchReceipt(
+            Guid.Parse((string)d!["request"]!), Guid.Empty, 0, new(LaunchOutcome.Started) { Session = "s9" }, "ask", true, null, null), ProtocolJson.Options) };
+        var answer = await McpTools.LaunchAsync(host, new McpTools.LaunchLedger(), new JsonObject { ["agent"] = "copilot", ["resume"] = "s9" });
+        var data = host.Calls.Single().Data!;
+        Assert.Equal(("s9", "", "started"), ((string?)data["resume"], (string?)data["workspace"], (string?)answer["outcome"]));
     }
 
     [Fact]
@@ -181,6 +307,113 @@ public sealed class McpToolsTests
         var host = new FakeHost { Answer = (op, d) => new JsonObject { ["op"] = op } };
         Assert.Equal("launch.options", (string?)(await McpTools.LaunchOptionsAsync(host))["op"]);
         Assert.Equal("usage.get", (string?)(await McpTools.UsageAsync(host))["op"]);
+    }
+
+    const string Machine = "0123456789abcdef0123456789abcdef", Node = "agent_bridge_0123456789abcdef";
+
+    // R2 (#6866): send_to_agent_session by role resolves the seat holder through fleet.find { role }, as CLI send --role.
+    [Fact]
+    public async Task A_send_by_role_finds_the_holder_by_role_and_sends_to_its_node()
+    {
+        var finds = new List<JsonNode?>();
+        var host = new FakeHost
+        {
+            Answer = (op, d) =>
+            {
+                if (op == "fleet.find")
+                {
+                    finds.Add(d);
+                    return JsonNode.Parse($$$"""{"result":"found","fleetScope":"account","session":{"node":"{{{Node}}}","sessionId":"01234567-89ab-cdef-0123-456789abcdef","machine":"{{{Machine}}}","state":"idle","online":true,"trust":"own-account"}}""")!.AsObject();
+                }
+                return new JsonObject { ["outcome"] = "delivered", ["code"] = null, ["request"] = Guid.NewGuid().ToString("D") };
+            },
+        };
+        var sent = await McpTools.SendAsync(host, null, null, "hello", role: "chief");
+        Assert.Equal(2, finds.Count);
+        Assert.All(finds, f => Assert.Equal("chief", (string?)f!["role"]));
+        Assert.Equal(Node, (string?)host.Calls.Single(c => c.Op == "agent.send").Data!["session"]);
+        Assert.Equal("chief", (string?)sent["role"]);
+        Assert.Equal(0, (int?)sent["exit_code"]);
+    }
+    [Fact]
+    public async Task A_send_asks_the_local_host_for_agent_send_once_and_returns_its_outcome_and_request()
+    {
+        var request = Guid.NewGuid().ToString("D");
+        var host = new FakeHost { Answer = (op, d) => new JsonObject { ["outcome"] = "delivered", ["code"] = null, ["request"] = request } };
+        var sent = await McpTools.SendAsync(host, Machine, Node, "hello");
+        var call = host.Calls.Single();
+        Assert.Equal("agent.send", call.Op);
+        Assert.Equal(Machine, (string?)call.Data!["machine"]);
+        Assert.Equal(Node, (string?)call.Data!["session"]);
+        Assert.Equal("hello", (string?)call.Data!["text"]);
+        Assert.Equal("delivered", (string?)sent["outcome"]);
+        Assert.Equal(request, (string?)sent["request"]);
+        Assert.Null(sent["code"]);
+    }
+
+    [Theory]
+    [InlineData("refused", "tooLargeToVerify")]
+    [InlineData("refused", "notSameAccount")]
+    [InlineData("refused", "notPeer")]
+    [InlineData("undeliverable", "that machine is offline; nothing was queued")]
+    [InlineData("off", null)]
+    [InlineData("queued", null)]
+    [InlineData("pending", null)]
+    public async Task A_send_hands_the_caller_the_outcome_and_code_the_host_verb_returned(string outcome, string? code)
+    {
+        var host = new FakeHost { Answer = (op, d) => new JsonObject { ["outcome"] = outcome, ["code"] = code, ["request"] = outcome == "off" ? "" : Guid.NewGuid().ToString("D") } };
+        var sent = await McpTools.SendAsync(host, Machine, Node, "x");
+        Assert.Equal(outcome, (string?)sent["outcome"]);
+        Assert.Equal(code, (string?)sent["code"]);
+        Assert.Single(host.Calls);
+    }
+
+    [Theory]
+    [InlineData(true, "refused", 1)]
+    [InlineData(false, "unconfirmed", 2)]
+    public async Task A_busy_MCP_send_returns_after_one_attempt_and_requires_evidence_to_claim_refused(bool nothingSent, string outcome, int exit)
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+        var host = new FakeHost { Answer = (op, d) => new JsonObject { ["outcome"] = "refused", ["code"] = "busy",
+            ["request"] = Guid.NewGuid().ToString("D"), ["nothingSent"] = nothingSent ? true : null } };
+        var sent = await McpTools.SendAsync(host, Machine, Node, "hello", cancel.Token);
+        Assert.Equal(outcome, (string?)sent["outcome"]);
+        Assert.Equal("busy", (string?)sent["code"]);
+        Assert.Equal(exit, (int?)sent["exit_code"]);
+        Assert.Single(host.Calls);
+    }
+
+    [Fact]
+    public async Task A_send_the_host_refuses_carries_its_code_and_a_lost_answer_is_unconfirmed_and_never_resent()
+    {
+        var refusing = new FakeHost { Answer = (op, d) => throw new McpToolException("refused: textTooLong: text is over 4096 characters", McpFailure.Refused) };
+        var refused = await McpTools.SendAsync(refusing, Machine, Node, "x");
+        Assert.Equal("unconfirmed", (string?)refused["outcome"]);
+        Assert.Equal("textTooLong", (string?)refused["code"]);
+        Assert.Equal(2, (int?)refused["exit_code"]);
+        var unavailable = new FakeHost { Answer = (op, d) => throw new McpToolException("refused: agent.send isn't available on this host", McpFailure.Refused) };
+        Assert.Equal("unconfirmed", (string?)(await McpTools.SendAsync(unavailable, Machine, Node, "x"))["code"]);
+        var lost = new FakeHost { Answer = (op, d) => throw new McpToolException("did not answer", McpFailure.Unavailable) };
+        var unconfirmed = await McpTools.SendAsync(lost, Machine, Node, "x");
+        Assert.Equal("unconfirmed", (string?)unconfirmed["outcome"]);
+        Assert.Single(lost.Calls);
+        var unaudited = new FakeHost { Answer = (op, d) => throw new McpToolException("refused: auditUnwritable: the terminal agent audit outcome could not be written; the message may have been sent", McpFailure.Refused) };
+        var maybeSent = await McpTools.SendAsync(unaudited, Machine, Node, "x");
+        Assert.Equal("unconfirmed", (string?)maybeSent["outcome"]);
+        Assert.Equal("auditUnwritable", (string?)maybeSent["code"]);
+    }
+
+    [Fact]
+    public async Task A_bad_machine_is_refused_before_any_host_call_even_if_it_contains_uncertainty_words()
+    {
+        // The refusal quotes the caller's machine value, so those words alone cannot mean the message left.
+        var echo = AgentBridge.Host.Lite.AgentLiteSender.MachineRefusal("may have been sent", "badMachine", "must be an exact device ID; names never route");
+        var host = new FakeHost { Answer = (op, d) => throw new McpToolException(echo, McpFailure.Refused) };
+        var sent = await McpTools.SendAsync(host, "may have been sent", Node, "x");
+        Assert.Equal("refused", (string?)sent["outcome"]);
+        Assert.Equal("invalidArgument", (string?)sent["code"]);
+        Assert.Equal(2, (int?)sent["exit_code"]);
+        Assert.Empty(host.Calls);
     }
 
     const string Session1 = "11111111-1111-4111-8111-111111111111";

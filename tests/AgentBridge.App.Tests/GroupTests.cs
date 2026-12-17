@@ -235,6 +235,31 @@ public sealed class GroupTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void Incomplete_snapshots_do_not_expire_members_that_have_not_arrived_yet(bool reload)
+    {
+        var clock = new FakeTimeProvider(Make.T0);
+        var order = new SessionOrder(FilePath, clock);
+        var id = order.Groups.Create("Work");
+        var remote = SessionOrder.KeyOf("remote", "a");
+        order.Groups.SetGroup(K("a"), id);
+        order.Groups.SetGroup(remote, id);
+        clock.Advance(TimeSpan.FromDays(31));
+        if (reload) { order = new SessionOrder(FilePath, clock); }
+
+        order.Arrange([E("b")], settled: machine => machine == "remote");
+        Assert.Equal(id, order.Groups.GroupOf(K("a")));
+        Assert.Equal(id, new SessionOrder(FilePath, clock).Groups.GroupOf(K("a")));
+        Assert.Null(order.Groups.GroupOf(remote));
+
+        order.Arrange([E("b")], settled: _ => true);
+        Assert.Null(order.Groups.GroupOf(K("a")));
+        Assert.Null(new SessionOrder(FilePath, clock).Groups.GroupOf(K("a")));
+        Assert.Single(order.Groups.Items);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void Listing_stamps_throttle_saves_but_keep_exact_retention_in_memory_and_after_flush(bool reload)
     {
         var clock = new FakeTimeProvider(Make.T0);

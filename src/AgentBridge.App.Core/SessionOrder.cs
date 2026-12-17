@@ -195,7 +195,7 @@ public sealed class SessionOrder
     public Arrangement Arrange(IReadOnlyList<OrderEntry> entries, Func<string, string?>? nameOf = null, Func<string, bool>? shows = null, Func<string, bool>? settled = null, IReadOnlyList<OrderEntry>? knownLive = null)
     {
         foreach (var e in entries) { Observe(e.Machine, e.Session, snapshot: settled?.Invoke(e.Machine) == false); }
-        PlaceNew(entries.Where(e => settled?.Invoke(e.Machine) ?? true).ToList(), entries, knownLive ?? entries);
+        PlaceNew(entries.Where(e => settled?.Invoke(e.Machine) ?? true).ToList(), entries, knownLive ?? entries, settled);
         var placed = state.Pinned.Concat(state.Order).ToHashSet(StringComparer.Ordinal);
         var unplaced = entries.Where(e => !placed.Contains(e.Key)).ToList();
         unplaced.Sort(Newer);
@@ -234,12 +234,12 @@ public sealed class SessionOrder
 
     // Sessions never placed go to the top of the unpinned rows, once; a session seen for the
     // first time starts read. all: every session shown, which the trim never forgets.
-    void PlaceNew(IReadOnlyList<OrderEntry> entries, IReadOnlyList<OrderEntry> all, IReadOnlyList<OrderEntry> liveEntries)
+    void PlaceNew(IReadOnlyList<OrderEntry> entries, IReadOnlyList<OrderEntry> all, IReadOnlyList<OrderEntry> liveEntries, Func<string, bool>? settled)
     {
         var placed = state.Pinned.Concat(state.Order).ToHashSet(StringComparer.Ordinal);
         var fresh = entries.Where(e => !placed.Contains(e.Key)).ToList();
         fresh.Sort(Newer);
-        var changed = Groups.Remember(liveEntries) || fresh.Count > 0;
+        var changed = Groups.Remember(liveEntries, settled) || fresh.Count > 0;
         state.Order.InsertRange(0, fresh.Select(e => e.Key).Distinct(StringComparer.Ordinal));
         foreach (var e in all)
         {

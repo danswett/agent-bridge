@@ -1,6 +1,5 @@
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
-using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace AgentBridge.Host.Delivery.Tests;
@@ -20,7 +19,18 @@ public sealed class AgentLocatorTests : IDisposable
     readonly string root = Directory.CreateTempSubdirectory("agent-locator-").FullName;
     readonly string? savedPath = Environment.GetEnvironmentVariable("PATH");
     readonly string savedDirectory = Directory.GetCurrentDirectory();
-    readonly FakeTimeProvider time = new();
+    readonly LocatorClock time = new();
+
+    sealed class LocatorClock : TimeProvider
+    {
+        long elapsed;
+        DateTimeOffset utc = DateTimeOffset.UnixEpoch;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => elapsed;
+        public override DateTimeOffset GetUtcNow() => utc;
+        public void Advance(TimeSpan duration) { elapsed += duration.Ticks; utc += duration; }
+        public void AdjustTime(DateTimeOffset value) => utc = value;
+    }
 
     public void Dispose()
     {
@@ -76,6 +86,84 @@ public sealed class AgentLocatorTests : IDisposable
         var second = Dir("second");
         var expected = Touch(first, Agent.Command + Exe);
         Touch(second, Agent.Command + Exe);
+        SetPath(first, second);
+
+        Assert.Equal(expected, Find(new AgentLocator(time)));
+    }
+
+    [Theory]
+    [InlineData(".cmd")]
+    [InlineData(".bat")]
+    public void Copilot_prefers_the_first_native_executable_over_an_earlier_batch_shim(string extension)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var first = Dir("npm");
+        var second = Dir("native");
+        var third = Dir("other-native");
+        Touch(first, Agent.Command + extension);
+        var expected = Touch(second, Agent.Command + ".exe");
+        Touch(third, Agent.Command + ".exe");
+        SetPath(first, second, third);
+
+        Assert.Equal(expected, new AgentLocator(time).Find(Agent with { Id = "copilot" }, AgentConfig.Default));
+    }
+
+    [Theory]
+    [InlineData(".cmd")]
+    [InlineData(".bat")]
+    public void Copilot_prefers_the_WinGet_executable_over_PATH_batch_shims(string extension)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var first = Dir("first-npm");
+        var second = Dir("second-npm");
+        Touch(first, Agent.Command + extension);
+        Touch(second, Agent.Command + ".cmd");
+        var expected = Touch(Dir("winget"), "copilot.exe");
+        SetPath(first, second);
+
+        var locator = new AgentLocator(time, copilotFallbackPath: expected);
+
+        Assert.Equal(expected, locator.Find(Agent with { Id = "copilot" }, AgentConfig.Default));
+    }
+
+    [Theory]
+    [InlineData(".cmd")]
+    [InlineData(".bat")]
+    public void Copilot_uses_the_first_PATH_batch_shim_when_no_native_executable_exists(string extension)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var first = Dir("first-npm");
+        var second = Dir("second-npm");
+        var expected = Touch(first, Agent.Command + extension);
+        Touch(second, Agent.Command + ".cmd");
+        var missingFallback = Path.Combine(Dir("winget"), "copilot.exe");
+        SetPath(first, second);
+
+        var locator = new AgentLocator(time, copilotFallbackPath: missingFallback);
+
+        Assert.Equal(expected, locator.Find(Agent with { Id = "copilot" }, AgentConfig.Default));
+    }
+
+    [Fact]
+    public void An_explicit_Copilot_batch_path_is_not_replaced_by_an_executable_on_PATH()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var configured = Touch(Dir("own"), Agent.Command + ".cmd");
+        var onPath = Dir("native");
+        Touch(onPath, Agent.Command + ".exe");
+        SetPath(onPath);
+
+        Assert.Equal(configured, new AgentLocator(time).Find(Agent with { Id = "copilot" }, new AgentConfig { Path = configured }));
+    }
+
+    [Fact]
+    public void Other_agents_keep_their_first_PATH_batch_shim_even_when_a_later_executable_exists()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var first = Dir("first");
+        var second = Dir("second");
+        var expected = Touch(first, Agent.Command + ".cmd");
+        Touch(second, Agent.Command + ".exe");
         SetPath(first, second);
 
         Assert.Equal(expected, Find(new AgentLocator(time)));
@@ -163,6 +251,33 @@ public sealed class AgentLocatorTests : IDisposable
 
         time.Advance(TimeSpan.FromSeconds(1));
         Assert.Equal(inTwo, Find(locator));
+    }
+
+    [Theory]
+    [InlineData(-60)]
+    [InlineData(60)]
+    public void PATH_cache_expires_after_one_elapsed_minute_despite_a_wall_clock_change(int minutes)
+    {
+        var one = Dir("one");
+        var two = Dir("two");
+        var inTwo = Touch(two, Agent.Command + Exe);
+        SetPath(one);
+        var locator = new AgentLocator(time);
+        Assert.Null(Find(locator));
+
+        SetPath(two);
+        time.Advance(TimeSpan.FromSeconds(59));
+        time.AdjustTime(time.GetUtcNow().AddMinutes(minutes));
+
+        Assert.Null(Find(locator));
+        Assert.Contains(one, locator.ChildPath().Split(Path.PathSeparator));
+        Assert.DoesNotContain(two, locator.ChildPath().Split(Path.PathSeparator));
+
+        time.Advance(TimeSpan.FromSeconds(1));
+
+        Assert.Equal(inTwo, Find(locator));
+        Assert.Contains(two, locator.ChildPath().Split(Path.PathSeparator));
+        Assert.DoesNotContain(one, locator.ChildPath().Split(Path.PathSeparator));
     }
 
     [Fact]

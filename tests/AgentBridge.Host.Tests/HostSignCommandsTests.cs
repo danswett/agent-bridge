@@ -15,7 +15,8 @@ public sealed class HostSignCommandsTests : IDisposable
     string Profile => Path.Combine(root, "default");
     public void Dispose() => Directory.Delete(root, true);
     int Run(TextWriter output, TextWriter error, CallerKind kind = CallerKind.HostCli, bool credential = false) =>
-        HostSignCommands.Run(["host-sign", "init"], root, () => new(kind, "fixture"), credential, output, error);
+        HostSignCommands.Run(["host-sign", "init"], root, () => new(kind, "fixture"), credential, output, error,
+            folder => HostSignKey.LoadOrCreate(folder, KeyStorage.Dpapi));
 
     [WindowsFact("hostSign initialization uses protected Windows custody")]
     public void Explicit_creation_is_idempotent_without_rewriting_existing_custody()

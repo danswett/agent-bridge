@@ -19,6 +19,10 @@ public static class DeliveryEnvelope
     static readonly TimeZoneInfo Pacific = TimeZoneInfo.FindSystemTimeZoneById("America/Los_Angeles");
     static readonly Regex Header = new(@"\[ab:from=(system|(?:owner|agent):[A-Za-z0-9%._~-]+(?: \([A-Za-z0-9 ._-]{1,48}\))?)\|id=([A-Za-z0-9_.-]+)\|seq=([uq][1-9][0-9]*)\|at=([^|\]\r\n]+)\|pri=(urgent|normal|fyi)\|n=([0-9]+)\] ",
         RegexOptions.CultureInvariant);
+    // A header as a conversation view meets it: the host's own ("[ab:from=") or one carried defused inside words ("(ab:from=", as
+    // NormalizeBody writes a second header), with what surrounds it.
+    static readonly Regex Shown = new(@"\s*[\[(]ab:from=(?:system|(?:owner|agent):[A-Za-z0-9%._~-]+(?: \([A-Za-z0-9 ._-]{1,48}\))?)\|id=[A-Za-z0-9_.-]+\|seq=[uq][1-9][0-9]*\|at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}\|pri=(?:urgent|normal|fyi)\|n=[0-9]+\] ?",
+        RegexOptions.CultureInvariant);
     static readonly Regex Boundary = new(@"(?:\A|(?<=\n\n))(?=\[ab:)", RegexOptions.CultureInvariant);
     static readonly Regex Marker = new(@"\[ab:", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
@@ -56,6 +60,25 @@ public static class DeliveryEnvelope
         return prefix + body;
     }
 
+    // For a conversation view only (owner P1, Dec 12): the words a person reads, without the delivery headers the host typed before each
+    // message. Headers that start the text, or follow another, are dropped; one later in the text starts a new paragraph, as a batch's
+    // messages are. Display, never verification: nothing here attributes or authorizes, and text with no header is returned as it is.
+    public static string ForDisplay(string text)
+    {
+        if (string.IsNullOrEmpty(text) || text.IndexOf("ab:from=", StringComparison.Ordinal) < 0) { return text; }
+        var shown = new StringBuilder(text.Length);
+        var position = 0;
+        foreach (Match m in Shown.Matches(text))
+        {
+            shown.Append(text, position, m.Index - position);
+            if (shown.Length > 0 && !(shown.Length >= 2 && shown[^1] == '\n' && shown[^2] == '\n')) { shown.Append("\n\n"); }
+            position = m.Index + m.Length;
+        }
+        if (position == 0) { return text; }
+        shown.Append(text, position, text.Length - position);
+        return shown.ToString().Trim();
+    }
+
     // Only the host's session-bound journal verifier may supply a positive verdict.
     public static IReadOnlyList<DeliveryEntry> Parse(string session, string turn,
         Func<string, DeliveryHeader, string, bool>? verifyHandoff = null)
@@ -63,11 +86,13 @@ public static class DeliveryEnvelope
         var entries = new List<DeliveryEntry>();
         var console = new StringBuilder();
         var position = 0;
-        foreach (Match boundary in Boundary.Matches(turn))
+        var boundaries = new SortedSet<int>(Boundary.Matches(turn).Select(match => match.Index));
+        while (boundaries.Count > 0)
         {
-            if (boundary.Index < position) { continue; }
-            console.Append(turn.AsSpan(position, boundary.Index - position));
-            position = boundary.Index;
+            var boundary = boundaries.Min; boundaries.Remove(boundary);
+            if (boundary < position) { continue; }
+            console.Append(turn.AsSpan(position, boundary - position));
+            position = boundary;
             if (!TryHeader(turn, position, out var h, out var bodyStart)) { continue; }
             var nextBlank = turn.IndexOf("\n\n", bodyStart, StringComparison.Ordinal);
             var available = (nextBlank < 0 ? turn.Length : nextBlank) - bodyStart;
@@ -78,6 +103,11 @@ public static class DeliveryEnvelope
             {
                 if (console.Length > 0) { entries.Add(new(console.ToString())); console.Clear(); }
                 entries.Add(new(body, h));
+                // Terminal-safe batches replace line breaks with spaces. Only a verified
+                // exact-length predecessor may introduce another inline header.
+                var next = end;
+                while (next < turn.Length && turn[next] == ' ') { next++; }
+                if (next > end && turn.AsSpan(next).StartsWith("[ab:", StringComparison.Ordinal)) { boundaries.Add(next); }
             }
             else if (mismatch)
             {

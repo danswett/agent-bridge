@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Security;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Text;
@@ -29,8 +30,8 @@ internal static class ScriptTaskXml
     static XElement? Part(XElement task, string name) => task.Elements().FirstOrDefault(e => e.Name.LocalName == name);
 
     static string Canon(XElement e) => "<" + e.Name.LocalName
-        + string.Concat(e.Attributes().Where(a => !a.IsNamespaceDeclaration).OrderBy(a => a.Name.LocalName, StringComparer.Ordinal).Select(a => $" {a.Name.LocalName}=\"{a.Value}\""))
-        + ">" + (e.HasElements ? string.Concat(e.Elements().Select(Canon)) : e.Value.Trim()) + "</" + e.Name.LocalName + ">";
+        + string.Concat(e.Attributes().Where(a => !a.IsNamespaceDeclaration).OrderBy(a => a.Name.LocalName, StringComparer.Ordinal).Select(a => $" {a.Name.LocalName}=\"{SecurityElement.Escape(a.Value)}\""))
+        + ">" + (e.HasElements ? string.Concat(e.Elements().Select(Canon)) : SecurityElement.Escape(e.Value.Trim())) + "</" + e.Name.LocalName + ">";
 
     // Whether the task runs only while its user is logged on: ONE principal with ONE LogonType, InteractiveToken. Anything else (a stored password, S4U, which also runs
     // logged off, a service account, a group, none) is false, as is anything that is not a task (the owner's Q-run-2 answer, 2026-11-24).
@@ -44,7 +45,8 @@ internal static class ScriptTaskXml
     {
         if (Root(xml) is not { } task) { return null; }
         var parts = new[] { "Triggers", "Principals", "Actions" }.Select(n => Part(task, n) is { } part ? Canon(part) : $"<{n}/>");
-        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', parts))));
+        // Old unescaped definitions must never match this escaped format, even after a task edit.
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("script-task-definition-v2\n" + string.Join('\n', parts))));
     }
 
     // The files the task's one program action runs, the program first. An allow-list: only a locked, fully qualified program on its own, or
@@ -126,6 +128,9 @@ internal static class ScriptTaskXml
         && path[2] is '\\' or '/' && path.IndexOfAny(['%', '$', '*', '?', '<', '>', '|', '"'], 2) < 0 && !path.Any(char.IsControl) && path.IndexOf(':', 2) < 0
         && !path[3..].Split('\\', '/').Any(s => s is "." or "..");
 
+    internal static bool ValidTaskName(string? task) => task is { Length: > 1 and <= 260 } && task[0] == '\\' && !task.EndsWith('\\')
+        && task.IndexOfAny(['*', '?', '<', '>', '|', '"', '/']) < 0 && !task.Any(char.IsControl) && !task.Split('\\').Skip(1).Any(s => s is "" or "." or "..");
+
     // The argv Windows' CommandLineToArgvW (which pwsh uses) would hand the program, or null when this reading could differ from it. A backslash-quote is a literal
     // quote there but a toggle here, so it is refused; a quote may only wrap a WHOLE token (opening at its start, closing at its end), and anything else is refused, so
     // what the reader pinned is exactly what the program runs (#4524).
@@ -175,21 +180,33 @@ public sealed class WindowsScriptTaskReader : IScriptTaskReader
     // Each running instance's engine and when that process started (UTC); an engine whose start cannot be read is left out.
     public IReadOnlyList<ScriptTaskEngine> RunningEngines(string task)
     {
-        var engines = new List<ScriptTaskEngine>();
-        Scheduler<object>(service =>
+        if (!ScriptTaskXml.ValidTaskName(task)) { return []; }
+        return Scheduler(service => ReadRunningEngines(Call(service, "GetRunningTasks", 1), task, pid =>
         {
-            foreach (var running in (IEnumerable?)Call(service, "GetRunningTasks", 1) ?? Array.Empty<object>())
+            using var engine = Process.GetProcessById(pid);
+            return new(engine.Id, new DateTimeOffset(engine.StartTime.ToUniversalTime()));
+        }, Release)) ?? [];
+    }
+
+    internal static IReadOnlyList<ScriptTaskEngine> ReadRunningEngines(object? running, string task,
+        Func<int, ScriptTaskEngine> readEngine, Action<object?> release)
+    {
+        var engines = new List<ScriptTaskEngine>();
+        try
+        {
+            foreach (var one in (IEnumerable?)running ?? Array.Empty<object>())
             {
                 try
                 {
-                    if (!string.Equals(Get(running, "Path") as string, task, StringComparison.OrdinalIgnoreCase)) { continue; }
-                    using var engine = Process.GetProcessById(Convert.ToInt32(Get(running, "EnginePID")));
-                    engines.Add(new(engine.Id, new DateTimeOffset(engine.StartTime.ToUniversalTime())));
+                    if (!string.Equals(Get(one, "Path") as string, task, StringComparison.OrdinalIgnoreCase)) { continue; }
+                    engines.Add(readEngine(Convert.ToInt32(Get(one, "EnginePID"))));
                 }
-                catch (Exception e) when (e is InvalidOperationException or ArgumentException or COMException or TargetInvocationException or System.ComponentModel.Win32Exception) { }
+                catch (Exception e) when (e is InvalidOperationException or ArgumentException or COMException or TargetInvocationException or InvalidCastException
+                    or FormatException or OverflowException or System.ComponentModel.Win32Exception) { }
+                finally { release(one); }
             }
-            return null;
-        });
+        }
+        finally { release(running); }
         return engines;
     }
 
@@ -223,7 +240,7 @@ public sealed class WindowsScriptTaskReader : IScriptTaskReader
     }
 
     static T? Task<T>(string name, Func<object, T?> use) where T : class =>
-        Scheduler(service =>
+        !ScriptTaskXml.ValidTaskName(name) ? null : Scheduler(service =>
         {
             object? folder = null, task = null;
             try

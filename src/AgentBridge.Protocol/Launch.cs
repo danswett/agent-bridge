@@ -39,16 +39,21 @@ public static partial class LaunchProtocol
 
     // Null when the request can be acted on; otherwise why not, for a refused outcome. Whether
     // the values name something this machine offers is the host's (launch.options).
-    public static string? Check(LaunchRequest launch)
+    public static string? Check(LaunchRequest launch, bool requireClaimDisplayRole = true)
     {
+        if (CheckMcpProfiles(launch.McpProfiles) is { } profiles) { return profiles; }
         if (launch.FleetName is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "fleetName is only for a new session"; }
         if (launch.Agent is { } agent && !Agents.Contains(agent, StringComparer.Ordinal)) { return $"unknown agent '{Cut(agent)}'; this protocol launches {string.Join(", ", Agents)}"; }
+        if (launch.Headless == true && (launch.Agent != "copilot" || launch.Resume is not null || launch.Transfer is not null || launch.OneShot == true
+            || launch.Attachments is { Count: > 0 }))
+        { return "headless is only for an explicit new copilot session, without oneShot or attachments"; }
         foreach (var (name, value) in new[] { ("workspace", launch.Workspace), ("resume", launch.Resume), ("profile", launch.Profile), ("model", launch.Model), ("effort", launch.Effort), ("context", launch.Context) })
         {
             if (value is null) { continue; }
             if (Encoding.UTF8.GetByteCount(value) > MaxName) { return $"the {name} is longer than {MaxName} bytes"; }
             if (value.Any(char.IsControl)) { return $"the {name} holds control characters"; }
         }
+
         // Model, effort and context reach a command line, so they are refused outright unless
         // they look like what an agent names its own: never a space, a quote or a leading dash.
         foreach (var (name, value) in new[] { ("model", launch.Model), ("effort", launch.Effort), ("context", launch.Context) })
@@ -60,6 +65,9 @@ public static partial class LaunchProtocol
         if (launch.Role is not null && !RoleName().IsMatch(launch.Role)) { return $"'{Cut(launch.Role)}' is not a role name; use letters, digits and hyphens, at most {MaxRole}"; }
         if (launch.CoordinatorRole is not null && !RoleName().IsMatch(launch.CoordinatorRole)) { return $"'{Cut(launch.CoordinatorRole)}' is not a coordinator role name; use letters, digits and hyphens, at most {MaxRole}"; }
         if (launch.CoordinatorRole is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "a coordinator role is for a new session"; }
+        if (launch.AgentScope is not null && launch.AgentScope != AgentProtocol.ScopeReadReplyLaunch)
+        { return $"'{Cut(launch.AgentScope)}' is not an agent scope a launch can ask for; the only one is \"{AgentProtocol.ScopeReadReplyLaunch}\""; }
+        if (launch.AgentScope is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "an agent scope is for a new session"; }
         if (launch.SessionRole is not null)
         {
             if (launch.SessionRole != SessionRoles.OneShot) { return "unknown sessionRole; a launch may say only one-shot (a coordinator is given coordinatorRole)"; }
@@ -70,6 +78,9 @@ public static partial class LaunchProtocol
             if (DisplayRoles.Known(launch.DisplayRole) is null) { return "unknown displayRole"; }
             if (launch.Resume is not null || launch.Transfer is not null) { return "displayRole is only for a new session"; }
         }
+        if (launch.Claim is { } claim && (claim.Length is 0 or > 200 || claim.Any(char.IsControl)))
+        { return "claim must be 1 to 200 characters without control characters"; }
+        if (requireClaimDisplayRole && launch.Claim is not null && launch.DisplayRole is null) { return "claim requires displayRole"; }
         if (launch.Resume is not null && launch.Workspace is not null)
         {
             return "a resumed session reopens in its own folder; name a workspace or a session to resume, not both";
@@ -93,6 +104,7 @@ public static partial class LaunchProtocol
 
         var prompt = launch.Prompt ?? "";
         if (Encoding.UTF8.GetByteCount(prompt) > MaxPrompt) { return $"the prompt is longer than {MaxPrompt / 1024} KiB; send the rest as an attachment or a reply once it has started"; }
+
         if (launch.OneShot == true && launch.FleetName is not null) { return "oneShot does not support fleetName"; }
         if (launch.OneShot == true && (launch.Agent != "copilot" || launch.Resume is not null || launch.Transfer is not null || Flatten(prompt).Length == 0))
         { return "oneShot requires an explicit new copilot session with a prompt"; }
@@ -106,6 +118,27 @@ public static partial class LaunchProtocol
             _ => null,
         };
     }
+
+    // endWhenIdle: the host's EndWhenIdleService acts on it unless agents.endWhenIdle.enabled is stated false (#5650 parity slice; the full policy is S13,
+    // docs/design/native-launcher.md 4.6). It never ends a lead or a resumed session. Kept out of Check so request records stored before this rule still load.
+    public static string? CheckEndWhenIdle(LaunchRequest launch)
+    {
+        if (launch.EndWhenIdle != true) { return null; }
+        if (launch.Resume is not null || launch.Transfer is not null) { return "endWhenIdle is only for a new session"; }
+        return launch.CoordinatorRole is not null || launch.DisplayRole == "lead" ? "endWhenIdle is refused for a lead" : null;
+    }
+
+    public static string? CheckMcpProfiles(IReadOnlyList<string>? profiles)
+    {
+        if (profiles is null) { return null; }
+        if (profiles.Count > MaxChoices) { return $"mcpProfiles carries at most {MaxChoices} task profiles"; }
+        if (profiles.Any(p => p is null || Encoding.UTF8.GetByteCount(p) > MaxName || p == "fleet-base" || !FleetProfileName().IsMatch(p)))
+        { return "mcpProfiles must contain fleet task-profile names, not fleet-base"; }
+        return profiles.Distinct(StringComparer.Ordinal).Count() == profiles.Count ? null : "mcpProfiles contains duplicate task profiles";
+    }
+
+    [GeneratedRegex(@"\Afleet-[a-z][a-z0-9-]*\z")]
+    private static partial Regex FleetProfileName();
 
     // The prompt as it reaches the agent: every control character, line breaks included, and
     // the Unicode line and paragraph separators become spaces, and the ends are trimmed. A
@@ -145,18 +178,23 @@ public sealed record LaunchRequest
     public string? Resume { get; init; }
     public string? FleetName { get; init; }
     public string? Profile { get; init; }
+    [Strict(Strictness.Security)]
+    public IReadOnlyList<string>? McpProfiles { get; init; }
     public string? Model { get; init; }
     public string? Effort { get; init; }
     public string? Context { get; init; }
     public string? Permissions { get; init; }
     // The job a coordinator starts this worker for (letters, digits and hyphens). Only a launch
     // with a role has its MCP servers narrowed, to those launch.workerMcp lists for that role
-    // (none when it lists none); a launch without one is a person's and keeps their own.
+    // (none when it lists none, except the slipgates messaging server, always kept); a launch without one is a person's and keeps their own.
     public string? Role { get; init; }
     // The role a PERSON gives a coordinator session they launch (the app's Role box; leads, Quality, SRE, the Chief). Not the worker role above:
     // it narrows no MCP servers. The host records it in the launch record, and only a person's launch can (an agent's or a script's is refused);
     // a later fleet.resume judges the caller by it (docs/design/agent-resume.md).
     public string? CoordinatorRole { get; init; }
+    // The app's "May start agents" tick (#2777), a PERSON's launch only: the launched session gets the agent launch scope, read+reply+launch (the
+    // only value), instead of read. The host refuses it unless its agent launch switch is on, and refuses an agent's or a script's launch carrying it.
+    public string? AgentScope { get; init; }
     // What a new session is for, for the fleet roster (SessionRoles). Separate from Role: it narrows nothing and grants nothing.
     public string? SessionRole { get; init; }
     public string? DisplayRole { get; init; }
@@ -165,12 +203,30 @@ public sealed record LaunchRequest
     // With sessions.transfer: a session from another machine, resumed here as one of its own
     // (docs/protocol/v1-transfer.md). Not with resume; needs workspace.
     public LaunchTransfer? Transfer { get; init; }
+    public string? Claim { get; init; }
+    public bool? EndWhenIdle { get; init; }
+    // Headless (inbox-contract §6, docs/design/session-adoption.md section 4): the session runs under a keeper over ACP, its input inbox-owned
+    // from the start and its first prompt sent through the inbox, never typed. Only an explicit new Copilot session; the host admits it only
+    // while its person-set agents.headless.copilot is on.
+    public bool? Headless { get; init; }
+    [JsonConverter(typeof(LaunchDeadlineConverter))]
+    public DateTimeOffset? QueueDeadline { get; init; }
+    [JsonConverter(typeof(LaunchDeadlineConverter))]
+    public DateTimeOffset? FollowingDeadline { get; init; }
+    // The catalog role whose seat this launch opens once its session registers (a fleet launch's seatRole), and its catalog kind.
+    // In process only: never read from or written to any wire, so no client can name a seat through session.launch.
+    [JsonIgnore]
+    public string? SeatRole { get; init; }
+    [JsonIgnore]
+    public string? SeatClass { get; init; }
 }
 
 // Session: the session's id, once known (always with started). Launched: what it was started
 // with, after the machine's defaults filled what the request left out.
 public sealed record LaunchResult(LaunchOutcome Outcome, string? Reason = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Code { get; init; }
     public string? Session { get; init; }
     public LaunchedWith? Launched { get; init; }
     // With unconfirmed or busy because a launched agent is asking whether to trust its folder:
@@ -191,6 +247,8 @@ public sealed record LaunchedWith
     public string? Cwd { get; init; }
     public bool? Worktree { get; init; }
     public string? Profile { get; init; }
+    [Strict(Strictness.Security)]
+    public IReadOnlyList<string>? McpProfiles { get; init; }
     public string? Model { get; init; }
     public string? Effort { get; init; }
     public string? Context { get; init; }
@@ -225,6 +283,11 @@ public sealed record LaunchOptions
     // Set only when resumable sessions were left out of this answer (#1292), so a client can tell a
     // partial list from a full one. A count and a reason, never a title, folder or path.
     public ResumableIncomplete? ResumableIncomplete { get; init; }
+    // Set when the host's agent launch switch is on (agents.enabled and agents.launch.enabled): a client may then offer the "May start agents" tick.
+    public bool? AgentLaunch { get; init; }
+    // Set when the host admits a headless Copilot launch now (its headless path is composed and agents.headless.copilot is on): a client may
+    // then offer the Headless tick (headless on the launch).
+    public bool? Headless { get; init; }
 }
 
 // Resumable sessions the host did not check in time. Reason is "deadline", the only value v1

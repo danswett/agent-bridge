@@ -2,6 +2,7 @@ using AgentBridge.App.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
+using System.Threading.Channels;
 using Xunit;
 
 public sealed class InstallReleaseWaitTests : IAsyncLifetime
@@ -26,12 +27,12 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
         Directory.Delete(app, recursive: true);
     }
 
-    HostManager Manager(FakeTimeProvider clock) =>
+    HostManager Manager(FakeTimeProvider clock, Action<string>? log = null) =>
         new(new InstallLayout(app, host.Folder, "test"), tasks, processes,
             ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct),
             userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
         {
-            Time = clock, PackageHosts = () => [],
+            Time = clock, PackageHosts = () => [], Log = log ?? (_ => { }),
             StartTimeout = TimeSpan.FromSeconds(5), StopTimeout = TimeSpan.FromSeconds(2),
             Poll = TimeSpan.FromMilliseconds(50), Elevated = () => false,
         };
@@ -72,32 +73,180 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task An_unreadable_holder_probe_is_never_treated_as_clear_or_as_permission_to_stop_the_host()
+    public async Task An_unreadable_holder_probe_is_retried_then_allows_the_install_without_claiming_clear()
     {
         var clock = new InstallationReleaseClock(Make.T0);
         var begun = false;
-        var update = Manager(clock).StopAndApplyAsync(() => begun = true, () => begun = true,
-            _ => throw new UnauthorizedAccessException("private-path must stay out of recovery text"));
+        var applied = false;
+        var log = new List<string>();
+        var manager = Manager(clock, log.Add);
+        host.StopsWhenAsked();
+        host.Start();
+        var update = manager.StopAndApplyAsync(() => begun = true, () => applied = true,
+            _ => throw new UnauthorizedAccessException("fixture"));
+        await clock.FinishAsync(update);
 
-        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => clock.FinishAsync(update));
-
-        Assert.True(clock.GetUtcNow() - Make.T0 >= TimeSpan.FromMinutes(2));
-        Assert.DoesNotContain("private-path", failed.Message, StringComparison.Ordinal);
-        Assert.Contains("could not be checked", failed.Message, StringComparison.Ordinal);
-        Assert.False(begun);
-        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.True(begun);
+        Assert.True(applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Contains(log, line => line.Contains("no file holder was confirmed; proceeding", StringComparison.Ordinal));
     }
 
     [Fact]
-    public async Task A_failed_locked_image_listing_at_the_last_check_blocks_as_unchecked_not_as_a_raw_error()
+    public async Task A_failed_locked_image_listing_at_the_last_check_is_bounded_and_not_a_raw_error()
     {
-        var clock = new FakeTimeProvider(Make.T0);
+        var clock = new InstallationReleaseClock(Make.T0);
         var budget = new InstallationFiles.Budget(clock) { LockedFiles = () => throw new IOException("private-path") };
+        var check = Manager(clock).CheckInstallationFilesAsync(_ => null, budget);
 
-        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => Manager(clock).CheckInstallationFilesAsync(_ => null, budget));
+        await clock.FinishAsync(check);
+        Assert.InRange(budget.Elapsed, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3));
+    }
 
-        Assert.Contains("could not be checked", failed.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain("private-path", failed.Message, StringComparison.Ordinal);
+    [Theory]
+    [InlineData("deadline")]
+    [InlineData("timeout")]
+    [InlineData("io")]
+    [InlineData("access")]
+    [InlineData("native")]
+    [InlineData("invalid")]
+    [InlineData("footprint")]
+    public async Task Inconclusive_fresh_scans_invalidate_an_earlier_clear_before_the_host_stops(string failure)
+    {
+        var clock = new InstallationReleaseClock(Make.T0);
+        var phase = 0;
+        var scans = 0;
+        var pending = Channel.CreateUnbounded<(CancellationToken Token, TaskCompletionSource Exited)>();
+        using var release = new CancellationTokenSource();
+        var budget = new InstallationFiles.Budget(clock)
+        {
+            LockedFiles = () => phase == 1 && failure == "footprint" ? throw new IOException("fixture") : [],
+        };
+        string? Probe(CancellationToken token)
+        {
+            Interlocked.Increment(ref scans);
+            if (phase == 0) { return null; }
+            if (phase == 2) { return "fixture (pid 42) holding runtime.dll"; }
+            if (failure == "deadline")
+            {
+                var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var stop = CancellationTokenSource.CreateLinkedTokenSource(token, release.Token);
+                try
+                {
+                    Assert.True(pending.Writer.TryWrite((token, exited)));
+                    Assert.True(stop.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(30)), "fixture scan was not canceled");
+                    token.ThrowIfCancellationRequested();
+                    return null;
+                }
+                finally { exited.TrySetResult(); }
+            }
+            throw failure switch
+            {
+                "timeout" => new TimeoutException("fixture"),
+                "io" => new IOException("fixture"),
+                "access" => new UnauthorizedAccessException("fixture"),
+                "native" => new System.ComponentModel.Win32Exception("fixture"),
+                _ => new InvalidOperationException("fixture"),
+            };
+        }
+        var manager = Manager(clock);
+        Assert.Null(await budget.ProbeForInstallAsync(Probe, default));
+        phase = 1;
+        var check = manager.CheckInstallationFilesAsync(Probe, budget, fresh: true);
+        var finish = clock.FinishAsync(check);
+        try
+        {
+            if (failure == "deadline")
+            {
+                // Expire only an entered scan; no abandoned worker may advance time during the next check.
+                for (var attempt = 0; attempt < 3; attempt++)
+                {
+                    var scan = await pending.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+                    clock.Advance(attempt == 0 ? InstallationFiles.ReleaseWait : InstallationFiles.RetryScanWait);
+                    Assert.True(scan.Token.IsCancellationRequested);
+                    await scan.Exited.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                }
+            }
+            await finish;
+            Assert.Equal(failure == "footprint" ? 1 : 4, scans);
+            Assert.Equal(failure == "deadline" ? TimeSpan.FromSeconds(132) : TimeSpan.FromSeconds(2), budget.Elapsed);
+        }
+        finally { await release.CancelAsync(); }
+        phase = 2;
+        var begun = false;
+        var applied = false;
+        host.StopsWhenAsked();
+        host.Start();
+        processes.OnStart = () => host.Start();
+
+        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => manager.StopAndApplyAsync(
+            () => begun = true, () => applied = true, Probe, waitForFiles: false, fileBudget: budget));
+
+        Assert.Contains("pid 42", failed.Message, StringComparison.Ordinal);
+        Assert.False(begun);
+        Assert.False(applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Empty(processes.Started);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Inconclusive_scans_are_retried_at_most_three_times_before_a_normal_stop_and_apply(bool alwaysUnknown)
+    {
+        var clock = new InstallationReleaseClock(Make.T0);
+        var scans = 0;
+        var applied = false;
+        host.StopsWhenAsked();
+        host.Start();
+        var update = Manager(clock).StopAndApplyAsync(() => { }, () =>
+        {
+            Assert.Single(host.Sent(HostOps.Stop));
+            applied = true;
+        }, _ => Interlocked.Increment(ref scans) == 1 || alwaysUnknown ? InstallationFiles.Unknown : null);
+
+        await clock.FinishAsync(update);
+
+        Assert.True(applied);
+        Assert.Equal(alwaysUnknown ? 9 : 3, scans);
+        Assert.InRange(clock.GetUtcNow() - Make.T0, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(8));
+    }
+
+    [Fact]
+    public async Task A_confirmed_holder_is_not_forgotten_when_later_scans_are_inconclusive()
+    {
+        var clock = new InstallationReleaseClock(Make.T0);
+        var scans = 0;
+        var update = Manager(clock).StopAndApplyAsync(
+            () => Assert.Fail("blocked install began"), () => Assert.Fail("blocked install applied"),
+            _ => Interlocked.Increment(ref scans) == 1 ? "fixture (pid 42) holding runtime.dll" : InstallationFiles.Unknown);
+
+        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => clock.FinishAsync(update));
+
+        Assert.Contains("pid 42", failed.Message, StringComparison.Ordinal);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_confirmed_holder_found_after_inconclusive_retries_still_refuses_including_after_stop(bool afterStop)
+    {
+        var clock = new InstallationReleaseClock(Make.T0);
+        var scans = 0;
+        var stopped = false;
+        host.StopsWhenAsked(_ => stopped = true);
+        host.Start();
+        processes.OnStart = () => host.Start();
+        var update = Manager(clock).StopAndApplyAsync(() => { }, () => Assert.Fail("blocked install applied"),
+            _ => (afterStop ? stopped : Interlocked.Increment(ref scans) >= 3)
+                ? $"fixture (pid 42) holding runtime.dll; {InstallationFiles.Unknown} for 1 other" : InstallationFiles.Unknown);
+
+        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => clock.FinishAsync(update));
+
+        Assert.Contains("pid 42", failed.Message, StringComparison.Ordinal);
+        Assert.Equal(afterStop ? 1 : 0, host.Sent(HostOps.Stop).Count());
+        Assert.Equal(afterStop ? 1 : 0, processes.Started.Count);
     }
 
     [Fact]
@@ -151,19 +300,34 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
         var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var begun = false;
+        var scans = 0;
+        if (!quitting) { host.StopsWhenAsked(); host.Start(); }
         var update = manager.StopAndApplyAsync(() => begun = true, () => begun = true,
-            token => { entered.TrySetResult(token); release.Task.GetAwaiter().GetResult(); return null; }, waitForFiles: false, fileBudget: budget);
+            token =>
+            {
+                if (Interlocked.Increment(ref scans) == 1) { entered.TrySetResult(token); release.Task.GetAwaiter().GetResult(); }
+                return null;
+            }, waitForFiles: false, fileBudget: budget);
         try
         {
             var scan = await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
             if (quitting) { manager.Quit(TimeSpan.FromSeconds(1), _ => { }); }
             else { clock.Advance(InstallationFiles.ReleaseWait); }
             if (quitting) { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => update.WaitAsync(TimeSpan.FromSeconds(5))); }
-            else { await Assert.ThrowsAsync<UpdateBlockedException>(() => update.WaitAsync(TimeSpan.FromSeconds(5))); }
+            else
+            {
+                // Only fast-forward the file scan, not the fake host's asynchronous pipe stop.
+                await FinishAsync(update, () => !begun, clock);
+                Assert.True(begun);
+                Assert.Single(host.Sent(HostOps.Stop));
+            }
             // The stuck scan itself is told to stop, so it makes no further Restart Manager query.
             Assert.True(scan.IsCancellationRequested);
-            Assert.False(begun);
-            Assert.Empty(host.Sent(HostOps.Stop));
+            if (quitting)
+            {
+                Assert.False(begun);
+                Assert.Empty(host.Sent(HostOps.Stop));
+            }
         }
         finally { release.TrySetResult(); }
     }

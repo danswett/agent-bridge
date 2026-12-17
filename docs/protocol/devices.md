@@ -34,7 +34,7 @@ bytes.
 |---|---|
 | `agent-bridge roster entry v1` | `sig`: `by`'s signature over `F(label, bodyBytes)` |
 | `agent-bridge roster cosign v1` | `cosig`: the cosigner's signature over `F(label, bodyBytes)` |
-| `agent-bridge presence v1` | A presence assertion's challenge: `SHA-256(F(label, role, bodyBytes))`, `role` being `by` or `cosigner` for an entry, `veto` for a veto and `command` for a person command |
+| `agent-bridge presence v1` | A presence assertion's challenge: `SHA-256(F(label, role, bodyBytes))`, `role` being `by` or `cosigner` for an entry, `veto` for a veto, `command` for a person command, and `account-key` for an [account epoch manifest](account-key.md) |
 | `agent-bridge enroll commit v1` | `C = SHA-256(F(label, h, nN))` |
 | `agent-bridge enroll v1` | `T = SHA-256(F(label, account, h, nA, nN))` |
 | `agent-bridge enroll code1 v1`, `… code2 v1` | `codeN = U32(SHA-256(F(label, T))) mod 10⁶`, six digits, zero-padded |
@@ -226,7 +226,7 @@ When an enrollment is refused, the refusing side answers with a `refusal` member
 |---|---|
 | `wrong-code` | The code typed does not match (§4.2); three in a row end the attempt (§4.4) |
 | `expired` | The attempt is over its 5 minutes |
-| `already-approved` | The joining key is already active in the roster |
+| `already-approved` | The joining key is already active in the roster; a missing account-key pin uses the [post-enrollment first-pin exchange](account-key.md#21-post-enrollment-first-pin), not re-enrollment |
 | `removed` | A signed removal of this key is in the roster: "this device was removed; sign out and in again to make a new key" |
 | `unknown-kind` | The kind is not one of `host`, `app`, `pwa`, `phone` |
 | `roster-limit` | The roster already holds the most active devices it can (64) |
@@ -542,8 +542,10 @@ descriptor's fields and the unsigned publication contract remain unchanged.
 ### Fleet registry signatures (#2370)
 
 `FleetRecordSigning` signs compact UTF-8 JSON with object members recursively in ordinal
-key order and arrays in their original order. Integers are plain signed 64-bit decimal;
-strings retain their values (no time or Unicode normalization), using JSON escapes for
+key order and arrays in their original order. Integers are plain signed 64-bit decimal.
+The only noninteger number is session `contextUse.percent` (finite 0..100); its JSON
+number spelling is retained verbatim, including decimal and exponent forms.
+Strings retain their values (no time or Unicode normalization), using JSON escapes for
 quotes, backslashes and controls, not HTML escaping. Only the record's top-level `sig`
 is excluded; duplicate members are refused. Signatures are canonical base64url, minimal
 low-S P-256/SHA-256 DER over `F("agent-bridge fleet registry v1", canonicalRecordBytes)`.
@@ -574,6 +576,39 @@ Both messages are text frames from an admitted device of any kind, counted again
 * `roster-get` is `{"error":"unavailable"}` too when the store cannot be reached. A stored log that does not decode or rebuild is never added to: an append says `unavailable`. So does an append that finds more than four others waiting on the account, and a request while the connection already has two roster requests running. Offering only entries already kept answers `duplicate` without replaying the log.
 * The log is bounded at 224 KiB stored; an append that would pass it is refused `cap`.
 * The relay judges time by its own clock. That is defence in depth: a host applies the same rules on its own clock.
+
+## Sealed record client operations
+
+These are relay text frames, outside Noise, on the signed-in device's existing socket.
+The account comes only from its validated token, and the device id only from the DH
+key proved during admission; body-supplied identity fields confer no authority.
+Both operations require `enforce` and an active, served person device in the relay's
+verified signed roster, checked anew per request. `off`, `observe`, missing or invalid
+rosters, held devices, hosts (even claiming a person kind), and agent/script keys
+cannot read or write. Nothing here changes the account's mode or enables client sync.
+The relay retains authenticated acceptance history per account and generation on a
+monotonic running clock; requests do not restart probation, but a relay restart does.
+
+```json
+{"t":"records.get","request":1,"kind":"order","id":"default"}
+{"t":"records.get-result","request":1,"error":null,"version":3,"size":4,"time":"2026-12-02T17:00:00+00:00","body":"AAECAw=="}
+{"t":"records.put","request":2,"kind":"order","id":"default","expectedVersion":3,"body":"AAECAw=="}
+{"t":"records.put-result","request":2,"error":null,"version":4,"size":null,"time":null,"body":null}
+```
+
+`request` is an optional int64 correlation number (default 0); `id` names the record,
+not the request. `body` is standard base64 of opaque sealed bytes, at most 65536 decoded
+bytes. `expectedVersion` is a nonnegative int64; 0 creates an absent record.
+Refusals use the same result type with `error`: `bad-request`, `not-found`, `too-large`,
+`needs-device-approval`, `unavailable`, or `conflict` with the current `version`.
+Refusals and successful puts have null body/size/time; only gets return stored bytes.
+Storage failures are `unavailable`, never exception text. Requests run serially per
+socket under its existing frame rate. Large puts/gets must start with the exact compact
+`{"t":"records.put"` / `{"t":"records.get-result"` prefix and fit 525328 UTF-8 bytes
+(including worst-case JSON escaping of base64); the decoded body is still limited to 65536 bytes;
+other text/binary frame bounds are unchanged. Logs contain only sizes and closed codes.
+Clients reject duplicate `t` members and recheck the bound against the parsed type.
+The per-account 1 MiB total and 30-writes/minute limit are the next slice, not implemented here.
 
 ## Pinned person devices
 
@@ -614,7 +649,7 @@ Not in this slice: the handshake's empty introduction and the `transport` member
 The file is at most 4,096 bytes, owner-only, not a link, and has exactly
 `account`, `generation`, `genesis` and `heads`: the account id, a lowercase-hex generation,
 the full base64url genesis hash and one to four distinct hashes in head order.
-The reader has no write or creation API. `HostRosterPinWriter` (#3450) alone creates the
+The reader never writes or creates this pin. `HostRosterPinWriter` (#3450) alone creates the
 record, from a person's genesis (an 8-byte fingerprint compared out of band, or a 32-byte hash
 from a later app or enrollment caller): one v3 (capSign) genesis, for this account and the relay's generation,
 matching in fixed time, a chain with no refused entry, written atomically and never over a pin,
@@ -623,29 +658,25 @@ enrollment exchange, `HostEnrollment.Finish` (`host.enroll.finish`, below).
 
 A matching snapshot retains one verifier, including its probation clock. A different
 account, generation or genesis is `pin-mismatch`; heads not including or descending from
-all pinned and in-process accepted heads are `head-regress`. Neither replaces retained state.
+all pinned, in-process and durably accepted heads are `head-regress`. Neither replaces retained state.
 A missing pin reports `unpinned` and gives no trusted reader; a damaged, inaccessible,
 oversize or public pin reports the fixed `pin-unreadable` code. A failed sync reports
 `no-roster` without discarding the retained reader.
 
 This reader enables no mode by itself and refuses no operation. The OFF verifier never feeds it
-and explicitly reports `unpinned`; only observe mode (next section) does. Durable advancement of
-accepted heads remains follow-up work; this reader never advances a disk pin or claims rollback
-protection beyond it after restart.
+and explicitly reports `unpinned`; observe and enforce feed it. The [frontier contract](../design/roster-v2-transition.md#accepted-observe-frontier) commits accepted heads/order separately before any retained admission. Pin-writer read-back records this owner-only `roster-frontier.json` even in off mode, without feeding that host's retained reader or changing the original pin.
 
 ### Observe mode
 
 `security.roster` = `observe` (#3450, default `off`) feeds the relay's roster to `HostRosterReader`
 on each connection and again about every five minutes while connected (plus or minus 20 percent;
 doubling after each failed pass, up to 40 minutes), because the relay sends hosts no notice when
-the device roster changes. It is read-only: it never creates, writes, expands or re-pins
-`roster-pin.json`, and the only decision it moves is the pinned, verified roster that fleet
+the device roster changes. It never creates, writes, expands or re-pins `roster-pin.json`; it persists accepted heads separately, and the only decision it moves is the pinned, verified roster that fleet
 membership and the fleet-target gate read. A failed fetch, signature, account, generation or
 genesis leaves an unverified reader unverified, so those refuse; with no pin they behave as today.
 The host logs one line per change of state with a closed code (`verified`, `unpinned`, `no-roster`,
-`pin-mismatch`, `head-regress`, `pin-unreadable`, `not-verified` or `unavailable`), never the
-roster's contents. A restart re-verifies from the pin, so a relay serving an older valid roster
-after a restart is not detected across restarts; this matters for removals only (follow-up #3460).
+`pin-mismatch`, `head-regress`, `pin-unreadable`, `frontier-store`, `not-verified` or `unavailable`), never the roster's contents.
+A restart also requires the stored frontier, so an older valid roster cannot restore removed devices. Failed persistence leaves prior membership unchanged; local whole-store restoration or deletion across restarts is not prevented.
 Pin creation and enforce mode are separate slices.
 
 ### Fail-closed transition persistence foundation (#2288, slice 2b-1)

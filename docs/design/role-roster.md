@@ -25,8 +25,10 @@ This does not make the name an identity or relax verification.
 
 **Binding decision.** Use the existing host-owned fleet name as the role label.
 The person assigns/clears it using the existing App/HostCli `session.rename` path,
-with its disclosure and caller refusals; the existing fixed new-session launch
-rule remains its narrow exception, not a new role-holder setter. An agent, script
+with its disclosure and caller refusals; the new-session launch rule accepts
+generic 1-64 ASCII `A-Za-z0-9 _.+()-` without surrounding whitespace, not a fixed SG list
+(`FleetNames.IsValidName` plus the launch trim check). This remains initial display naming,
+not a new role-holder setter. An agent, script
 or role holder acting as an agent cannot rename itself or claim a role.
 Workspace `name`, `user_named`, transcript titles, prompts and folder names
 are never role-binding sources. Same-user file tampering remains inside the
@@ -152,9 +154,13 @@ its normal independently trusted roster pin and reader state are prerequisites,
 not state recovered from a role map.
 
 Existing host-owned names remain in their current protected per-host setting;
-signed registry records remain relay-memory data and C1/C2 reader-memory/cache data
-under the owning retention/removal rules. Relay restart rebuilds publication from
-host heartbeats; reader restart cannot manufacture freshness or verified holders.
+signed registry records remain in relay memory and C1/C2 reader memory/cache
+under the owning retention/removal rules. The
+[registry recovery design](../protocol/roster.md#session-registry-each-machines-sessions)
+also checkpoints records with the Azure backend; recovered rows are stale and
+cannot establish live holders before host confirmation. Memory/off backends
+rebuild from host heartbeats;
+reader restart cannot manufacture freshness or verified holders.
 `Remove` purges immediately and clears ordering history; reconciliation purges
 unlisted machines, and known-only entries carry no sessions. The role view never
 keeps a longer-lived result to undo a removal or 24-hour purge.

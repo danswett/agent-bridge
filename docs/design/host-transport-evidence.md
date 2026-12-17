@@ -46,7 +46,7 @@ Only REAL assigned fleet work via `-Transport Host`, on SRE R6's recorded pair/p
 | Granted launch | One session starts on the target and registers; the receipt's `outcome` is `started` and `registered` is true; reconcile grant usage as below, not a raw +1 delta |
 | Same request id again | The recorded outcome comes back; no second session starts |
 | Replay of the sealed envelope | Refused (`policy`); nothing starts |
-| First 2.5 minutes after the target restarts | Refused (`policy`, the warm-up); nothing starts; a fresh request after the window starts one session |
+| First 2.5 minutes after the target restarts | Refused (`warming-up`, the warm-up); nothing starts; a fresh request after the window starts one session |
 | Target offline | `target-offline` (exit 5, only when delivery provably did not happen); nothing is queued and nothing is sent to HA |
 | Source credential revoked or process gone | Sender refuses before any send (`person-required`, exit 4); nothing is sent |
 | Grant missing or expired | Refused `grant-missing` or `grant-expired` (exit 5); no session starts for this request |
@@ -54,7 +54,7 @@ Only REAL assigned fleet work via `-Transport Host`, on SRE R6's recorded pair/p
 | Kill switch on (`launch.enabled` off or equivalent) | Refused `kill-switch` (exit 5); never another route |
 | Scope outside the grant or host policy | Refused `scope` (exit 5) |
 | Cap would be exceeded | Refused `grant-exhausted` (exit 5); no session starts for this request |
-| Another receiving-host safety gate (including replay and the warm-up) | Refused `policy` (exit 5) |
+| Another receiving-host safety gate (including replay) | Refused `policy` (exit 5); the restart warm-up is `warming-up` (exit 5) |
 | Response lost after the send | `unconfirmed` (exit 7); resolved with `launches status --request <uuid> --json` on the target; never resent with a fresh id |
 | Peer not a trusted own-account host | Contract: `peer-not-trusted` before the launch send. Live fixture NOT COVERED; fake/test-suite only, never change trust. An absent/sender-only target id yields `target-offline`, not this refusal |
 
@@ -160,8 +160,10 @@ Authority/controls remain person-only; no agent substitutes. The retired relay-d
 A canary needs 20 consecutive clean real Host launches and no HA-twin sessions, so names and the
 live count are planned, not left to chance.
 
-- **Names.** Each request's unique launch name is taken from the fixed `SG Builder <n>` / `SG Worker <n>` list that the
-  existing name gate (`FleetLaunchNames`, a format and collision rule) accepts; the run plan assigns every name before
+- **Names.** The historical canary plan used unique `SG Builder <n>` / `SG Worker <n>` labels.
+  The current name gate (`FleetLaunchNames`) accepts generic 1-64 ASCII `A-Za-z0-9 _.+()-`
+  with no surrounding whitespace (`FleetNames.IsValidName` plus the launch trim check), not a fixed SG list.
+  Format and collision checks still apply; the run plan assigns every name before
   the first request. A name is **held while its session is live** and is reused only after that session has ended,
   because a live name collides (`name-gate`). Replays and same-id readbacks retain their original logical request's name.
 - **Cap: 3 simultaneously live canary-launched sessions per target.** Wait for actual work to finish; never end working sessions for capacity.

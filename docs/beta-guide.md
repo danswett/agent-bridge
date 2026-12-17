@@ -6,10 +6,10 @@ Thank you for trying Slipgates early. This page is the whole guide: what it is, 
 it, what is rough, what we collect, and how to reach us.
 
 **Invitations remain on hold.** The setup steps below describe existing Windows capabilities
-on [main at 30cfbfd64](https://github.com/danswett/agent-bridge/commit/30cfbfd64c9fdd0673c7ba78ba43a04fffc6237c),
+on [main at 35718467d](https://github.com/danswett/agent-bridge/commit/35718467de461114a7bc702c40cc6f15e9f9d6da),
 not a cleared invitation build or a completed first-run wizard. Use them only for an explicitly
-approved test. Final invitation instructions await setup and release clearance; the real-report
-and optional-diagnostics holds below are unchanged. No fleet checkout or Home Assistant setup is
+approved test. Final invitation instructions await setup and release clearance; the
+optional-diagnostics hold below is unchanged. No fleet checkout or Home Assistant setup is
 part of this tester path.
 
 ## What Slipgates is
@@ -64,15 +64,17 @@ These are your actions at the PC, not commands for an agent to execute.
    keep their old hooks. Resolve hook trust yourself, including Codex's hook-trust prompt.
    Unreadable/foreign hooks, custom homes or a read-only legacy installation may block setup;
    do not overwrite unrelated configuration or bypass the refusal.
-4. Approve a folder for bridge launches separately from CLI folder trust and permission mode.
-   This snapshot still requires a terminal command, not an in-app folder picker. In a terminal
-   you opened yourself, replace the example with your intended project folder:
+4. In **Settings > Project folders**, choose **Add folder...**, select your project, then
+   confirm **Approve folder**. Only that exact folder is approved, not its subfolders. If the
+   control is unavailable, follow its status guidance; the existing command-line alternative,
+   in a terminal you opened yourself, is:
 
    ```powershell
    & "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe" workspace add 'C:\path\to\project' --label Project
    ```
 
-   Restart the host from Settings as requested. Folder approval does not grant CLI folder/hook
+   Then reload launch choices; no host restart is needed.
+   Existing sessions are not restarted. Folder approval does not grant CLI folder/hook
    trust or bypass permissions. Answer those prompts yourself; remote folder-trust answering is
    off by default and needs a separate person/device opt-in.
 5. In Settings' verification section, choose **Load launch choices**, select **Agent to test**
@@ -115,6 +117,259 @@ Installed the app earlier from `danswett.github.io/agent-bridge/app/`? Open the 
 install it again and sign in again: the old copy's sign-in and settings do not move across.
 What you lose and what to do is in [the address move notes](app-domain.md#if-you-installed-the-app-from-the-old-address).
 
+## Messaging, roster, launching and ending
+
+These steps distinguish current host capabilities from pending setup work; they do not prove your
+installed build has them. Use the verification steps above; report a missing control or refusal.
+**You do not need anything from `slipgates-fleet`, a source checkout or Node.** The installed
+host contains `send`, `sessions find`, `fleet list` and the built-in .NET MCP server.
+**Set up / Repair** registers the packaged MCP server with your consent; manual MCP
+registration commands are not needed. The checklist below verifies the defaults rather than
+treating setup alone as proof that every session is ready.
+Configuration changes, grants, permission and trust decisions are **your actions at the PC**,
+never tasks for an agent. Examples use the default host profile:
+
+```powershell
+$bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
+```
+
+1. **See your sessions.** Sign the PC and phone into the same GitHub account. The phone's
+   **Sessions** and **Machines**, and the Windows app's session cards, show connected hosts.
+   The separate fleet registry shares session metadata by default (`fleet.share: true`).
+   To stop that host publishing its registry, run `& $bridge config set fleet.share false`
+   and restart the host; use `true` to restore it. This does **not** hide its person-facing
+   session cards or turn off messaging.
+
+   An authenticated agent can query `fleet.list` / `fleet.find` on the local pipe
+   (`fleet list --json` / `sessions find --session-id <ID> --machine <device-ID> --json`
+   in the host CLI). Own-account agent discovery follows messaging's off/kill switch.
+   Route by the exact `agent_bridge_` node ID, its 16 lowercase hexadecimal characters,
+   or the full UUID actually published and bound to that node; optionally pin the exact
+   32-hex device ID. Names are for discovery, never authority. Offline, stale, unknown or
+   ambiguous results are not permission to guess. The shipped MCP `list_agent_sessions`
+   and `read_agent_session` read only the local host, not a fleet-wide roster.
+
+2. **Choose whether agents may message each other.** `agentMessaging.scope` defaults to
+   `same-person` (`remote: own-account`): only the same relay-signed-in account, on this PC
+   or its other PCs. In **Settings**, use **Let my agents message each other across my machines**,
+   or run `& $bridge config set agentMessaging.scope off` / `same-person`.
+   Changes apply to the next message, without a restart. An explicit `remote: off` also wins.
+   **Until the signed roster lands, "same person" means the same relay sign-in: a stolen
+   login counts.** This is not signed-device-roster verification; see
+   [the beta messaging risk](design/beta-messaging.md#2-what-same-person-means-here).
+
+   `agentMessaging.laneDelivery` defaults to `true` when absent, including on upgrades.
+   Fresh installs seed `scope: same-person` and `laneDelivery: true`.
+   Existing off/kill choices are preserved; an explicit `laneDelivery: false` still opts out
+   of lane delivery. These defaults do not widen receiving eligibility or CLI permissions.
+
+   **On does not mean every session can receive.** Supported Windows app/host launches
+   normally inherit `AGENT_BRIDGE_TOKEN`, a process-bound `read` credential sufficient for
+   `agent.send`. A failed credential issue can still leave an ordinary launch without one;
+   successful authenticated list/send proves it, not the launch or relay sign-in alone.
+   Hand-started terminal sessions get no token automatically; Codex gets none at launch.
+   To adopt an eligible hand-started discovered session that this host did not launch,
+   in your own PC terminal run
+   `& $bridge agents adopt '<full session UUID>' --scope read`.
+   Host-launched sessions cannot be adopted, even after a failed credential issue or
+   revocation; host-launched Codex cannot gain a token this way.
+   Within ten minutes, have **that session** capture its one-time claim without printing it:
+
+   ```powershell
+   $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
+   $env:AGENT_BRIDGE_TOKEN = (& $bridge agents credential)
+   if ($LASTEXITCODE -ne 0) { throw 'Credential claim refused' }
+   & $bridge fleet list --json
+   ```
+
+   Keep the claim and subsequent send in the same shell invocation; a child shell cannot
+   update its parent CLI or existing MCP server. Never echo, save or copy the token.
+   Prefer a fresh app launch for MCP verification. Adoption grants no receiving/launch authority.
+
+   Default **Ask permission** and **Allow all** host launches both receive lite text by default
+   once messaging is explicitly on (a fresh install seeds `"scope": "same-person"`), because
+   `allowAllLaunchedTargets` is on when absent (#5884, #6159). To admit only exact sessions instead,
+   merge this into the receiving PC's `%LOCALAPPDATA%\AgentBridge\default\config.json`:
+
+   ```json
+   {
+     "agentMessaging": {
+       "scope": "same-person",
+       "allowAllLaunchedTargets": false,
+       "allowAllTargets": true,
+       "allowAllTargetSessions": ["<exact receiving session UUID>"]
+     }
+   }
+   ```
+
+   Replace the placeholder with the actual session ID; do not replace unrelated settings.
+   `allowAllTargets` is false and the list empty by default. Without the explicit `false`,
+   every live Ask or Allow-all session this host launched receives without a list. Neither path admits hand-started
+   or adopted sessions, changes CLI trust, or overrides off/kill. Remove the ID or turn its switch off to withdraw it.
+
+   In its original credential-bearing session, an agent can run the installed host's
+   `agent-bridge-host send --session-id <ID> --machine <device-ID> --text-file -`, supplying text on
+   standard input. It uses the inherited session credential, never a token argument,
+   resolves the exact ID with `fleet.find`, then calls `agent.send`; exit 6 (`queued`)
+   or 2 (`unconfirmed`) must not be resent. See [native send outcomes](host-replies.md#native-send-outcomes).
+   Direct pipe sends use `agent.hello`, then `agent.send` with `{machine, session, text}`
+   (optional `priority`/`reason`): exact device ID, exact `agent_bridge_` node ID and at most
+   4096 characters. Do not work around a refusal or resend queued/unconfirmed text.
+
+   With a connected, credential-bearing MCP server, agents use `send_to_agent_session`
+   with `machine` (exact device ID), `session_id` (exact `agent_bridge_` node ID) and `text`.
+   This is the same host-authorized, same-person send and the only agent messaging tool;
+   the .NET server no longer offers `reply_to_agent_session`.
+
+   **Copilot CLI / Agency setup:** with messaging on, confirm **Set up / Repair** (or **Set up MCP**
+   on a healthy row) in Settings to register the packaged .NET server as `slipgates`.
+   Existing config is backed up before changing it; migration and backup paths appear in the result.
+   Turning messaging on also asks for registration consent; turning it off removes only the owned entry.
+   Updates refresh prior consent, never silently register a new profile. No repo or Node install is needed.
+   **Claude Code / Codex:** confirm **Set up / Repair** (or **Set up MCP** on a healthy standalone
+   row, also migrated Codex) to register the packaged server idempotently. Foreign/edited entries, including extra Codex settings, are refused.
+   Codex's raw user entry must match its CLI inventory; even dry-run setup queries that CLI. Project overrides cannot authorize user-config edits.
+   Hooks alone are not MCP proof. Never save a token in the entry's `env`.
+   Registration is **user-wide**: any session of that CLI can read local titles/latest answers
+   without a token; content reads can include folders/questions. Register only if you accept
+   that scope. At your PC, withdraw with `copilot mcp remove slipgates` or
+   `claude mcp remove --scope user slipgates` or `codex mcp remove slipgates`. A read does not prove MCP received a credential.
+   Removing the hook connection also removes owned Copilot MCP registration; Claude and Codex MCP entries remain.
+   Start fresh app-launched sessions. In Copilot use `/mcp list` then `/mcp get slipgates`;
+   in Claude use `/mcp`. Confirm a connected server and an actual `list_agent_sessions` /
+   `read_agent_session` result, not just a saved entry. Missing command/server: report the
+   CLI/app version; never install fleet tools or bypass trust to compensate.
+   MCP reads are local-only. `reply_to_agent_session` is not offered (#6401);
+   `launch_agent_session` uses the native Phase 1 grantless path in step 4 below; an
+   optional `machine` (an exact 32-hex device id, never a name) sends it to another of
+   your machines through the same route as `fleet launch --target`. An optional `headless: true`
+   starts a headless Copilot session, as `fleet launch --headless` (only Copilot, a workspace that
+   is not a new worktree, no effort or context, and only while that host's `agents.headless.copilot`
+   is on, the default; another machine refuses it until it can honor the source's start-slot proof).
+   `end_agent_session` ends any session (optional `machine` and `force`), as `fleet end` below.
+   Registration does not restore legacy reply or widen the end route.
+
+   **See or clear messages:** inspect received text in the target CLI and its app/phone
+   conversation. Windows session rows can show a queued-count badge, but there is
+   no queue-clear control yet ([queue work](https://github.com/danswett/agent-bridge/issues/4891)).
+   MCP `read_inbox` is not exposed yet; a direct call reports
+   `read_inbox is not available on this connection.` before reaching the mailbox.
+   After [mailbox activation](https://github.com/danswett/agent-bridge/issues/5865), reading will mark messages read.
+   Marking read is not deletion; do not delete queue files.
+
+   To stop own-agent messaging immediately, at your PC run `& $bridge agents lite kill`.
+   It turns off this host and tells present same-account hosts to turn off. To re-enable,
+   **personally at each affected PC**, run `& $bridge config set agentMessaging.remote own-account`
+   and ensure scope is not off. A scope toggle or removing the remote key cannot clear a kill.
+
+3. **Launch a session yourself.** New launches are enabled (`launch.enabled: true`) but
+   no project folders are approved by default (`launch.workspaces: []`).
+   Approve a folder as above. In the Windows **New session** form or phone **Launch** page,
+   choose **Machine**, **Agent**, **Workspace**, **Permissions** and **First message**
+   (required for a new Codex session, otherwise optional), optionally a **Fleet name** (the name
+   agents find a new session by; 1-64 letters, digits, spaces or `_.+()-`),
+   then **Launch**. **Ask permission** is the default; **Allow all** is an explicit wider choice,
+   not permission to answer trust questions. The phone submits on Launch; it has no extra
+   generic launch-confirmation dialog. CLI sign-in and relay sign-in are separate. Copilot
+   and Agency also need the launch-account check's user-level `COPILOT_GITHUB_TOKEN` and
+   provider access/quota; a stored CLI login is not a fallback. Report that gate if blocked.
+
+   Folder/hook trust remains yours to answer. Remote folder-trust answering defaults off.
+   If you deliberately want it, locally enable **Settings > Answer folder-trust questions
+   from my devices** and tick each approved device; that setting applies immediately.
+   Workspace approval and Allow all do not imply this opt-in. To stop new person launches,
+   run `& $bridge config set launch.enabled false` and restart the host; use `true` to restore.
+
+4. **Agent launches use the native Phase 1 path.** With `agents.restrictions` off
+   (the Phase 1 default), a live agent can start a session without a receiver grant or
+   grant pin, including from an agent-started session. The .NET MCP `launch_agent_session`
+   uses that same path, not Home Assistant. The signed-in own-account boundary,
+   workspace/provider/trust checks, exclusions and launch kill switches still apply.
+   A beta tester's agent can launch a session with only the installed product after the owner's
+   local opt-in below; Phase 1 is grantless, and grants belong to Phase 2.
+   `agents.enabled` and `agents.launch.enabled` default off. Before using agent launches,
+   the owner must personally set both to `true` in the existing `agents` object of
+   `config.json` on that machine; `config set` cannot change these keys. Agents must not
+   make this opt-in themselves. `launch.enabled` defaults on but must stay enabled;
+   read-only mode also refuses launches. Never widen policy or retry around a refusal.
+   Once both are on, the Windows **New session** form ticks **May start agents** by default
+   for a new Copilot or Claude session, so a coordinator you launch gets the launch tools;
+   untick it for a session that should only read and reply.
+
+   Select `agent` and `workspace` from `get_launch_options`; both are required by the
+   .NET tool. An optional `name` labels the new session. Legacy `role` and `resume`
+   arguments are rejected, not silently dropped. The result preserves the native
+   `started`, `refused` or `unconfirmed` outcome, registration and refusal reason.
+   `request` is the MCP lookup key; `launch_request` is the native UUID accepted by
+   `wait_for_launch` when that tool is available (`read+reply+launch` scope).
+   Other accepted scopes can use `read_launch_result` for this server's remembered result;
+   with `machine` it answers only for a launch made to that machine.
+   An unconfirmed launch may have started: do not retry with a new key.
+   The older Node MCP server still uses its legacy launch request, not this native path.
+
+   Grants and hourly/live grant caps belong to the restrictions-on path (Phase 2,
+   #6381); this tool never mints a grant or falls back to another launch route.
+   Allow all still needs the owner's explicit `allowAllLaunch` opt-in.
+   The [host policy reference](host-config.md) describes the policy settings.
+
+5. **End a session, not the host.** Choose **End session** on its Windows or phone card.
+   If it is not idle, read the warning and press again in the confirmation window.
+   **Settings > Stop** stops the host, not one session; at the PC the person command is
+   `& $bridge stop <session-ID>` (with the returned `--confirm <token>` when required).
+
+   An agent cannot use the person `session.stop` path. `fleet.end` requires an authorized,
+   live depth-zero `read+reply+launch` caller, `agents.enabled`, the host's `launch.enabled`,
+   and `launch.enabled` (`agents.launch.enabled` is not an end gate). Without a grant (owner,
+   Dec 15) it ends any session on the host by its full UUID, whoever started it; a working
+   (mid-turn) one is refused `working` unless `--force` is given, and nothing is typed into a
+   session that is not idle. `fleet end --target <another host>` is sent there by the source host
+   and the target applies the same rule; MCP `end_agent_session` does the same, with `machine` and
+   `force`. Unconfirmed is not ended.
+   **Resume remains on HOLD:** leave `agents.resume.roles` absent/empty; no enabling steps
+   are authorized. None of this lifts the invitation or diagnostics holds.
+
+### Turn everything on and confirm it
+
+Start here with the app installed and signed in. This is a deliberate, harmless test, not
+permission to enable every wide switch; normal CLI trust and paid-usage warnings still apply.
+
+1. **PC setup:** in **Settings**, finish the CLI/hook/approved-folder verification above,
+   verify the MCP connection as above. Messaging defaults to same-person; use **Let my agents
+   message each other across my machines** to opt out. If previously killed, re-enable locally as above.
+   A blocked provider credential or missing server/control is **blocked**, not complete.
+2. **Two sessions:** from Windows **New session**, launch fresh Copilot
+   or Claude Code sessions A and B, not Codex.
+   Keep **Ask permission** unless you explicitly choose the wider receive test below.
+   First message: "Reply READY and wait; do not use tools until I request a specific check."
+   Verify both replies and both phone cards. In A, ask it to run the installed host's
+   `fleet list --json`; verify both exact session nodes and the correct device ID.
+   Obtain each session's full UUID from `id` in the receiving PC's local MCP
+   `list_agent_sessions`, then check `read_agent_session`. `fleet list` supplies node/device
+   metadata, not full UUIDs; never reconstruct a UUID from a node. These MCP checks prove
+   only local reads.
+3. **One test message, only with deliberate receiver opt-in:** an Ask-launched B receives lite
+   text like an Allow-all one (#6159), so use the existing B; no new launch is needed.
+   Obtain B's full UUID from `id` in the receiving PC's local MCP `list_agent_sessions`;
+   use A's `fleet list --json` only to verify B's node and device ID. At the receiving PC,
+   add only B's actual full UUID to the narrow receiving allowlist above. This does not
+   change B's permissions.
+   In A's credential-bearing shell, set `$bridge` as above, then run:
+
+   ```powershell
+   & $bridge send --session-id '<B UUID>' --machine '<device ID>' --text 'SG beta check 7421: reply RECEIVED-7421; do not use tools.'
+   ```
+
+   Confirm that exact line and fresh `RECEIVED-7421` reply in B's PC session; delivery status
+   alone is not the whole check. If queued/unconfirmed, inspect B, never resend.
+4. **Phone ending:** choose B's **End session**, confirm if
+   asked, and verify that exact session exits while A and the host remain online.
+   Remove B's allowlist entry.
+   Do not use MCP end on these person-started sessions; that route must refuse them.
+5. **Record the limits:** this does not confirm grant-based agent launch/end or remote MCP
+   messaging. **Owner/setup follow-up needed:** beta acceptance of relay-sign-in/local-read
+   risks and safe default-Ask receiving. Missing code cannot be
+   enabled by consent. Keep agent grants deliberate and resume/other holds unchanged.
+
 ## Known issues
 
 - Signing is documented as off; unsigned builds are not invitation-ready. Signing alone does
@@ -134,9 +389,9 @@ What you lose and what to do is in [the address move notes](app-domain.md#if-you
   and its limits are under "Support email and privacy requests" below.
 - Privacy notice: <https://slipgates.com/privacy>.
 
-Invitations are currently on hold. Real reports must not be sent through the in-app or staging
-feedback service while real-report collection and processing remain uncleared. You can still send
-privacy questions to support@slipgates.com.
+Invitations are currently on hold. Real feedback and crash reports are open: send them from the
+app (see "Getting help and sending feedback" below). You can still send privacy questions to
+support@slipgates.com.
 
 The operating details below are based on the November 7 deployed-build and settings reviews, plus
 the confirmed support contact and report-preview behavior. Those reviews are not an independent
@@ -293,12 +548,9 @@ law imposes.
 
 ### In-app feedback, the preview and the redactor
 
-The reviewed production relay has feedback uploads disabled: the reviewed deployed build has no
-feedback upload route and no feedback settings. The staging service can accept uploads from
-signed-in accounts and does not itself enforce the synthetic-only rule. Staging is for instructed
-synthetic testing, not real reports; do not submit real reports there. Client endpoint selection
-and enforcement of the current hold still need confirmation. A report-builder or preview screen is
-not permission to send real data while that hold applies.
+In-app feedback is open for real reports. The app encrypts a report on your PC before it uploads it,
+and it is decrypted only into the operator's private feedback store; it is never posted publicly.
+The staging service is for instructed synthetic testing only; do not submit real reports there.
 
 The client includes a report preview before you choose Send. The redactor removes values from
 recognized password, token and similar named fields. It does not catch secrets without a
@@ -321,15 +573,14 @@ and versioning off. The configured feedback read-audit period is 30 days; the cr
 90-day secret soft delete and purge protection. Credential and audit schedules are not
 report-content deadlines.
 
-Planned automated feedback handling would decrypt reports for authorized feedback staff and store
-plaintext in private GitHub issues. The approved design gives the supervising AI service status
-only, not report plaintext or keys; this isolation is not yet proven in a ready production worker.
-Real-report processing is not cleared. The adopted policy is to remove active plaintext within 30
-days of the original server-recorded upload time, earlier for actionable requests; implementation
-and complete deletion and replay suppression are not yet proven. Actual worker, App and
-key-custody readiness, GitHub readers, integrations, copies and locations, receipt, failure and
-private-copy schedules, and the complete deletion procedure and provider residuals remain
-unconfirmed. No configured backup is not a guarantee of no copies.
+Automated feedback handling decrypts reports for authorized feedback staff and stores plaintext in
+private GitHub issues. The approved design gives the supervising AI service status only, not report
+plaintext or keys; this isolation is not yet independently proven. The adopted policy is to remove
+active plaintext within 30 days of the original server-recorded upload time, earlier for
+actionable requests; implementation and complete deletion and replay suppression are not yet
+proven. Actual worker, App and key-custody readiness, GitHub readers, integrations, copies and
+locations, receipt, failure and private-copy schedules, and the complete deletion procedure and
+provider residuals remain unconfirmed. No configured backup is not a guarantee of no copies.
 
 ### Optional automatic diagnostics
 
@@ -369,8 +620,7 @@ See the beta guide for supported configurations, known issues and update instruc
 support or privacy questions, contact support@slipgates.com. Read the privacy notice at
 https://slipgates.com/privacy for the current data-handling facts, unresolved details and choices.
 Optional diagnostics are not a condition of participation and require separate opt-in if made
-available. Do not send real reports through an in-app or staging feedback path while that service
-remains held.
+available.
 
 You can stop participating, disconnect devices or uninstall. Uninstalling or revoking GitHub
 authorization does not itself erase server or support records. Use the privacy contact for separate
@@ -401,11 +651,23 @@ check the preview yourself. The app shows this warning:
 > preview shows the report content you would send. Do not choose Send if it includes anything you
 > do not want to share.
 
-While the real-report hold remains, it also shows:
+To send feedback, open **Settings > Send feedback**, write what happened and choose **Send**. A
+report holds the app and host versions, the agents found and their versions, a short list of safe
+settings, the app's activity log from a minute before the report (paths, names, emails, addresses,
+ids and secrets masked; a log entry that names a password or token is masked whole), the last UI state
+the app recorded before a freeze, recent crashes (when, the error type and code, and where in the
+app's own code; no messages or paths),
+and your note. A screenshot, the last turns of one session and **Include additional diagnostic
+data** (up to 2000 earlier lines of the activity log, masked the same way) are added only if you
+choose them. "What's included" lists each part, and the preview shows exactly what is sent.
 
-> Real reports are not open for submission. Do not send real session content or personal
-> information through this feedback path. Only explicitly instructed synthetic testing is
-> permitted.
+When the app did not close cleanly, the next launch opens a crash report and sends it once without a
+click. An update closing the app, or Windows shutting down, restarting or signing you out, is a clean close and
+is not reported. A crash report holds only the app version, when and at which stage it stopped, how long it
+was stalled, how many unclean exits there were, and the exception's type and error code: no stack,
+log text, paths or session content. To review each one first, turn off Settings > This app >
+**Send crash reports automatically**: the report then waits for **Send**, and closing it unsent
+discards it.
 
 ## Uninstall
 

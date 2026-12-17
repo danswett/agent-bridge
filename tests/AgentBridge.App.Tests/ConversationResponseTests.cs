@@ -21,6 +21,9 @@ public sealed class ConversationResponseTests
     [Fact]
     public void A_plain_append_preserves_the_numeric_restore_queued_by_a_wholesale_replacement() => RunProbe("QueuedUpdate", "append");
 
+    [Fact]
+    public void A_width_pass_blocked_by_an_earlier_scroll_remains_pending_until_it_can_run() => RunProbe("WidthPending");
+
     static void RunProbe(string run, string? anchor = null)
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);
@@ -28,6 +31,8 @@ public sealed class ConversationResponseTests
         Assert.NotNull(root);
         var method = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionView.Conversation.cs")))
             .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "ShowResponse");
+        var correction = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionView.Recovery.cs")))
+            .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "CorrectAfterLayout");
         var preserve = run == "QueuedUpdate"
             ? CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionView.History.cs")))
                 .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "KeepPlace").ToString()
@@ -41,19 +46,22 @@ public sealed class ConversationResponseTests
             using Microsoft.UI.Xaml;
             namespace Microsoft.UI.Xaml { public class FrameworkElement { public void UpdateLayout() { } } }
             namespace Microsoft.UI.Dispatching { public enum DispatcherQueuePriority { Low } }
-            public sealed class Node { public object? ItemsSource; public double Height; }
+            public sealed class Node { public object? ItemsSource; public double Height; public bool IsLoaded = true; }
             public sealed class CardData { public bool HasVoice => true; public string Response = "First response."; }
             public sealed class Queue {
                 readonly Queue<Action> pending = new();
                 public bool TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority priority, Action action) { pending.Enqueue(action); return true; }
+                public bool TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority priority, Action action) => TryEnqueue(priority, action);
                 public void Drain() { while (pending.TryDequeue(out var action)) action(); }
             }
-            public sealed class Follow { public bool AtEnd; public bool Held; }
+            public sealed class Follow { public bool AtEnd; public bool Held; public bool Gripped; }
+            public sealed class DrawTimer { public void Stop() { } }
             public sealed class Scroll { public double VerticalOffset; public double ScrollableHeight = 200; public List<double> Targets = []; }
             public sealed record Row(string Id);
             public sealed class Rows { public object GetOrCreateElement(int index) => new FrameworkElement(); }
             public sealed class Probe {
                 ConversationItems blocks = [];
+                readonly MarkdownModel.Growing reply = new();
                 CardData? blocksOf;
                 string? blocksFrom;
                 readonly CardData Card = new();
@@ -62,6 +70,9 @@ public sealed class ConversationResponseTests
                 readonly Follow follow = new();
                 Scroll? ConversationScroll = null;
                 bool pinEnd;
+                bool attached = true, conversationWidthChanged, widthBlocked;
+                readonly List<bool> widthPasses = [];
+                Action? duringWidth;
                 ScrollAnchor? anchor = null;
                 bool atEnd, panning, scrolling;
                 bool ReaderScrolling => scrolling;
@@ -69,21 +80,44 @@ public sealed class ConversationResponseTests
                 string shownHistory = "probe";
                 int pinReleases, responseAnchors;
                 object? restoreReading, navigationPending;
+                DrawTimer? historyDraw = null;
                 readonly HashSet<uint> scrollbarPointers = [];
                 readonly FrameworkElement HistoryColumn = new();
                 readonly List<Row> historyShown = [];
                 readonly Rows HistoryRows = new();
                 (string Id, double Top)? reading;
                 void SetEndPin(bool value) => pinEnd = value;
-                void UpdateConversationLayout(FrameworkElement content) => content.UpdateLayout();
+                bool UpdateConversationLayout(FrameworkElement content) { content.UpdateLayout(); return true; }
                 bool HistoryAtEnd() => atEnd;
                 (string Id, double Top)? ReadingHistory() => reading;
                 double Top(FrameworkElement row, Scroll scroll) => 0;
                 void Anchoring(Scroll scroll, double target) { anchoring = target; scroll.Targets.Add(target); }
                 void TakeAnchor() { }
+                bool RestoreReading() => false;
+                void FollowPinnedEnd() { }
+                bool KeepAnchoredBlock(bool widthChanged = false) {
+                    widthPasses.Add(widthChanged);
+                    duringWidth?.Invoke();
+                    return !widthBlocked;
+                }
                 int kept;
                 {{preserve}}
                 {{method}}
+                {{correction}}
+                public static void WidthPending() {
+                    var pane = new Probe { conversationWidthChanged = true, widthBlocked = true };
+                    pane.CorrectAfterLayout();
+                    if (!pane.conversationWidthChanged || !pane.widthPasses.SequenceEqual(new[] { true }))
+                        throw new InvalidOperationException("The in-flight scroll consumed an unevaluated width change.");
+                    pane.widthBlocked = false;
+                    pane.CorrectAfterLayout();
+                    if (pane.conversationWidthChanged || !pane.widthPasses.SequenceEqual(new[] { true, true }))
+                        throw new InvalidOperationException("The deferred width change did not run once the scroll settled.");
+                    pane.duringWidth = () => pane.conversationWidthChanged = true;
+                    pane.CorrectAfterLayout();
+                    if (!pane.conversationWidthChanged)
+                        throw new InvalidOperationException("The correction lost a new reentrant width change.");
+                }
                 public static void Run() {
                     var pane = new Probe();
                     pane.ShowResponse(reset: false);

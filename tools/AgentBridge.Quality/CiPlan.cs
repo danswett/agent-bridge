@@ -14,12 +14,17 @@ static partial class CiPlan
     public const string Kind = "ci-plan";
     const string Plan = "plan";
     const string Gate = "quality-gate";
+    const string AppGate = "app-gate";
+    static readonly string[] ShadowJobs = ["app-shards", "app-shards-join"];
+    // The merge-burst canceller (MainCoalesce): it reads the plan's list of earlier runs, not a selection, and checks nothing.
+    const string Coalesce = "coalesce";
+    const string CoalesceIf = "github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.coalesce != ''";
     const string PublishGate = "publish-gate";
     // The output the plan job sets, outside the selector, when the whole ring must run: it gates
     // nothing by its own name.
     const string WholeRing = "whole-ring";
-    // Jobs that deliver rather than check, so quality-gate doesn't wait on them, each with the jobs
-    // it follows.
+    // Jobs that deliver or report rather than check, so quality-gate doesn't wait on them, each with
+    // the jobs it follows.
     static readonly Dictionary<string, string[]> DeliveryNeeds = new(StringComparer.Ordinal)
     {
         [PublishGate] = [Gate],
@@ -27,15 +32,18 @@ static partial class CiPlan
         ["publish"] = [PublishGate, "sign"],
         ["attest"] = ["publish"],
         ["relay-image-sarif"] = ["product"],
+        ["ring-drift"] = [Gate, AppGate],
     };
     static readonly HashSet<string> Delivery = new(DeliveryNeeds.Keys, StringComparer.Ordinal);
     static readonly string[] ProductRunners = ["ubuntu-latest", "windows-latest", "windows-11-arm"];
-    // A pull request's whole ring leaves windows-11-arm to main (#1249).
+    // A pull request's or main push's whole ring leaves windows-11-arm to the schedule (#1249, #6331 R2).
     static string RunnerList(IEnumerable<string> runners) => $"'[{string.Join(",", runners.Select(r => $"\"{r}\""))}]'";
     static readonly string ProductOsBinding =
-        $"${{{{ steps.{WholeRing}.outputs.{WholeRing} == 'true' && (github.event_name == 'pull_request' && {RunnerList(ProductRunners.Where(r => r != "windows-11-arm"))} || {RunnerList(ProductRunners)}) || steps.select.outputs.product-os }}}}";
+        $"${{{{ steps.{WholeRing}.outputs.{WholeRing} == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push') && {RunnerList(ProductRunners.Where(r => r != "windows-11-arm"))} || {RunnerList(ProductRunners)}) || steps.select.outputs.product-os }}}}";
     const string ProductMatrix = "${{ fromJSON(needs.plan.outputs.product-os) }}";
-    internal const string ProductShardName = "product (${{ matrix.os == 'windows-11-arm' && 'windows-11-arm' || format('{0}, {1}/4', matrix.os, matrix.shard) }})";
+    // Windows x64 runs quality/test-shards-windows.json's nine shards; Linux runs quality/test-shards.json's four.
+    internal static int ProductShards(string os) => os == "windows-latest" ? 9 : 4;
+    internal const string ProductShardName = "product (${{ matrix.os == 'windows-11-arm' && 'windows-11-arm' || format('{0}, {1}/{2}', matrix.os, matrix.shard, matrix.os == 'windows-latest' && 9 || 4) }})";
 
     // Any read of the plan in a job's if:, in either property syntax and with or without a
     // comparison: a bare needs.plan.outputs.x once escaped a match that wanted "== 'true'" (#523).
@@ -50,17 +58,15 @@ static partial class CiPlan
     private static partial Regex ReadsSuites();
     [GeneratedRegex(@"^needs\.quality-gate\.result == 'success'$")]
     private static partial Regex GatePassed();
-    [GeneratedRegex(@"^needs\.quality-gate\.outputs\.app == 'success'$")]
-    private static partial Regex AppBuilt();
     const string AppResult = "${{ needs.app.result }}";
     // The waiver-adjusted form (#2454): the same result, read after the gate's waiver step, so a red Arm64 leg does not read as an unbuilt app.
     const string AppStepResult = "${{ steps.app.outputs.result }}";
     const string AppStepNeeds = "${{ steps.waiver.outputs.needs || toJSON(needs) }}";
     // The step's whole command, compared exactly: a shell comment or another command in the script that
     // merely mentions the expression is not it (YAML comments never reach the parsed scalar).
-    const string AppStepRun = "echo \"result=$(echo \"$NEEDS\" | jq -r '.app.result')\" >> \"$GITHUB_OUTPUT\"";
+    const string AppStepRun = "\"result=$((ConvertFrom-Json $env:NEEDS -AsHashtable).app.result ?? 'null')\" | Add-Content $env:GITHUB_OUTPUT";
     const string ConcurrencyGroup =
-        "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && 'ci-main' || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}";
+        "${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}";
     const string CancelInProgress = "${{ github.event_name == 'pull_request' }}";
     // publish's own group, keeping every waiting publish (queue: max) where the default lets the
     // next to arrive replace the one waiting: a re-run of an old run could otherwise replace a
@@ -90,20 +96,23 @@ static partial class CiPlan
     // App and installer use their own plan outputs, on main too (#1910); manual whole-ring
     // plans still select both. Other jobs keep the selector-independent whole-ring bypass.
     // A job whose every leg the catalog makes post-merge skips pull requests (#3209).
-    static string GatedJobIf(string id, bool postMerge)
+    static string GatedJobIf(string id, bool postMerge, bool usesPack, bool usesPool = false)
     {
-        var selected = id is "app" or "app-installer"
+        var selected = id is "app-pack" or "app" or "app-installer"
             ? $"needs.plan.outputs.{id} == 'true'"
             : $"needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.{id} == 'true'";
-        // A selected installer must fail on unavailable input, not inherit app's implicit skip.
-        var guards = (id == "app-installer" ? "!cancelled() && " : "") + (postMerge ? NotPullRequest + " && " : "");
+        // Consumers fail on unavailable input rather than inheriting the producer's implicit skip.
+        var guards = (id == "app-installer" || id == "app" && usesPack ? "!cancelled() && " : "") + (postMerge ? NotPullRequest + " && " : "")
+            // A main push with AB_CI_MAIN_PUSH_SHARDS skips runner-pool on purpose (docs/design/ci-runners.md); a failed one still stops product.
+            + (usesPool ? "!cancelled() && needs.plan.result == 'success' && (needs.runner-pool.result == 'success' || needs.runner-pool.result == 'skipped') && " : "");
         return guards.Length == 0 ? selected : $"{guards}({selected})";
     }
 
     // Tiers (quality/README.md §4.9, #3209): a pull request runs only blocking legs, main both. A
     // job with some post-merge legs lists them in its matrix include only off pull requests.
     const string NotPullRequest = "github.event_name != 'pull_request'";
-    [GeneratedRegex(@"^\$\{\{ fromJSON\(format\('\[\{0\}\{1\}\]', '(?<blocking>[^']*)', github\.event_name != 'pull_request' && ',(?<post>[^']*)' \|\| ''\)\) \}\}$")]
+    // A push on the release train may also leave the post-merge legs to the release dispatch (docs/design/validation-rings-and-release-train.md §3.10).
+    [GeneratedRegex(@"^\$\{\{ fromJSON\(format\('\[\{0\}\{1\}\]', '(?<blocking>[^']*)', github\.event_name != 'pull_request'(?: && !\(github\.event_name == 'push' && vars\.AB_CI_RELEASE_TRAIN == 'true' && needs\.plan\.outputs\.app-installer != 'true'\))? && ',(?<post>[^']*)' \|\| ''\)\) \}\}$")]
     private static partial Regex TierInclude();
     [GeneratedRegex(@"\$\{\{ matrix\.([A-Za-z0-9_-]+) \}\}")]
     private static partial Regex MatrixName();
@@ -131,6 +140,24 @@ static partial class CiPlan
             Add("ci.yml has no plan job");
             return problems;
         }
+        // A split packaging gate keeps PR checks and releases intact without putting packaging
+        // on main's required quality path. Consolidated workflows use the same checks below.
+        var appGateId = jobs.ContainsKey(AppGate) ? AppGate : Gate;
+        foreach (var id in ShadowJobs.Where(jobs.ContainsKey))
+        {
+            if (id == "app-shards" && (!Needs(jobs[id]).ToHashSet().SetEquals(["plan", "app-pack"]) ||
+                Expression(Scalar(jobs[id], "if") ?? "") != "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true' && vars.AB_CI_APP_SHARDS_SHADOW == 'true'"))
+                Add("ci.yml app-shards must follow app-pack and run only when the plan selects app");
+            if (Scalar(jobs[id], "continue-on-error") != "true")
+                Add($"ci.yml {id} must remain a nonblocking shadow until three main comparisons prove parity");
+            if (Steps(jobs[id]).Any(step => Scalar(step, "continue-on-error") != "true"))
+                Add($"ci.yml {id} must handle failures at step level so its check run remains nonblocking");
+            if (jobs.TryGetValue(appGateId, out var releaseGate) && Needs(releaseGate).Contains(id))
+                Add($"ci.yml {appGateId} must not wait on shadow job {id}");
+        }
+        if (jobs.TryGetValue(Coalesce, out var coalesce) && (!Needs(coalesce).SetEquals([Plan]) || Expression(Scalar(coalesce, "if") ?? "") != CoalesceIf
+            || Scalar(coalesce, "continue-on-error") != "true"))
+            Add($"ci.yml {Coalesce} must need exactly [plan], run only if: {CoalesceIf}, and continue on error");
 
         // Main replaces only the pending run; the running run and reruns finish (quality/README.md §4.7).
         if (Child(root, "concurrency") is not YamlMappingNode concurrency
@@ -143,9 +170,9 @@ static partial class CiPlan
             if (id != "publish" && Child(job, "concurrency") is YamlMappingNode jobConcurrency && Child(jobConcurrency, "queue") is not null)
                 Add($"ci.yml job {id}'s concurrency sets queue, but only publish's may");
 
-        // Post-merge legs, by the job that runs them: a pull request mustn't run one, and main
-        // must not be left a blocking one. A job of only post-merge legs skips pull requests whole.
-        var postMerge = catalog.PostMergeJobs();
+        // Scheduling-only names can stay main-only without granting a main-green exemption.
+        // A job of only post-merge legs skips pull requests whole.
+        var postMerge = catalog.ScheduledPostMergeJobs();
         var pullRequestOff = new SortedSet<string>(StringComparer.Ordinal);
         foreach (var group in postMerge.GroupBy(leg => leg.Split(" (")[0], StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal))
         {
@@ -165,7 +192,7 @@ static partial class CiPlan
             }
         }
         // product's Arm64 leg went to main before tiers did, pinned with its runners below (#1249).
-        foreach (var (id, job) in jobs.Where(j => j.Key != "product" && !pullRequestOff.Contains(j.Key)))
+        foreach (var (id, job) in jobs.Where(j => j.Key != "product" && !pullRequestOff.Contains(j.Key) && !ShadowJobs.Contains(j.Key)))
             if (Legs(id, job) is (var all, var onPullRequests))
                 foreach (var leg in all.Except(onPullRequests).Where(l => !postMerge.Contains(l)))
                     Add($"ci.yml job {id} leaves {leg} to main, but the catalog doesn't make it post-merge");
@@ -174,13 +201,13 @@ static partial class CiPlan
         // shape, so the whole ring runs it whatever the plan says, and quality-gate can tell from
         // the job's own output whether it had to run.
         var gated = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (var (id, job) in jobs)
+        foreach (var (id, job) in jobs.Where(j => !ShadowJobs.Contains(j.Key) && j.Key != Coalesce))
         {
             var condition = Expression(Scalar(job, "if") ?? "");
             if (!ReadsPlan().IsMatch(condition))
                 continue;
             gated.Add(id);
-            var expected = GatedJobIf(id, pullRequestOff.Contains(id));
+            var expected = GatedJobIf(id, pullRequestOff.Contains(id), Needs(job).Contains("app-pack"), Needs(job).Contains("runner-pool"));
             if (condition != expected)
                 Add($"ci.yml job {id} is gated on the plan, but its if: isn't exactly: {expected}");
         }
@@ -231,17 +258,24 @@ static partial class CiPlan
             {
                 var shards = matrix is null ? null : Child(matrix, "shard") as YamlSequenceNode;
                 var excluded = matrix is null ? null : Child(matrix, "exclude") as YamlSequenceNode;
-                if (matrix?.Children.Count != 3 || shards is null || !shards.Children.Select(n => n.ToString()).SequenceEqual(["1", "2", "3", "4"])
-                    || Normalize(Scalar(product, "name") ?? "") != ProductShardName || excluded?.Children.Count != 3
+                if (matrix?.Children.Count != 3 || shards is null || !shards.Children.Select(n => n.ToString()).SequenceEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"])
+                    || Normalize(Scalar(product, "name") ?? "") != ProductShardName || excluded?.Children.Count != 13
                     || !excluded.Children.OfType<YamlMappingNode>().All(e => e.Children.Count == 2)
-                    || !excluded.Children.OfType<YamlMappingNode>().Select(e => $"{Scalar(e, "os")}/{Scalar(e, "shard")}").SequenceEqual(["windows-11-arm/2", "windows-11-arm/3", "windows-11-arm/4"]))
-                    Add("ci.yml product must have exactly four named shards and one legacy Arm64 leg");
+                    || !excluded.Children.OfType<YamlMappingNode>().Select(e => $"{Scalar(e, "os")}/{Scalar(e, "shard")}").SequenceEqual(["windows-11-arm/2", "windows-11-arm/3", "windows-11-arm/4", "windows-11-arm/5", "windows-11-arm/6", "windows-11-arm/7", "windows-11-arm/8", "windows-11-arm/9", "ubuntu-latest/5", "ubuntu-latest/6", "ubuntu-latest/7", "ubuntu-latest/8", "ubuntu-latest/9"]))
+                    Add("ci.yml product must have exactly four named Linux shards, nine named Windows shards and one legacy Arm64 leg");
                 if (!jobs.TryGetValue("product-complete", out var complete) || !Needs(complete).SetEquals([Plan, "product"])
                     || Expression(Scalar(complete, "if") ?? "") != "always()")
                     Add("ci.yml product-complete must always check plan and product");
-                else if (!Steps(complete).Any(s => Scalar(s, "shell") == "pwsh" && Child(s, "if") is null && Child(s, "continue-on-error") is null
-                    && Normalize(Scalar(s, "run") ?? "") == "./quality/product-shard-gate.ps1 -Results \"$env:RUNNER_TEMP/product-results\""))
-                    Add("ci.yml product-complete must run the blocking planned shard evidence check");
+                else
+                {
+                    var proofSteps = Steps(complete).ToList();
+                    var build = proofSteps.FindIndex(s => Child(s, "if") is null && Child(s, "continue-on-error") is null &&
+                        Normalize(Scalar(s, "run") ?? "") == "dotnet build tools/AgentBridge.Quality -c Release");
+                    var check = proofSteps.FindIndex(s => Scalar(s, "shell") == "bash" && Child(s, "if") is null && Child(s, "continue-on-error") is null &&
+                        Normalize(Scalar(s, "run") ?? "") == "dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-shard-gate --results \"$RUNNER_TEMP/product-results\"");
+                    if (build < 0 || check <= build)
+                        Add("ci.yml product-complete must build and run the blocking planned shard evidence check");
+                }
                 if (complete is not null)
                     foreach (var (key, binding) in new[] {
                         ("PLAN_RESULT", "${{ needs.plan.result }}"), ("PRODUCT_RESULT", "${{ needs.product.result }}"),
@@ -254,9 +288,10 @@ static partial class CiPlan
 
         // A delivery job stays out of quality-gate's needs by name, so each is pinned to its place:
         // a check job renamed to one, needing the plan, would otherwise drop out of the gate.
-        foreach (var (id, expected) in DeliveryNeeds)
+        foreach (var (id, deliveryNeeds) in DeliveryNeeds)
             if (jobs.TryGetValue(id, out var delivery))
             {
+                var expected = id == PublishGate && appGateId == AppGate ? [Gate, AppGate] : deliveryNeeds;
                 if (!Needs(delivery).SetEquals(expected))
                     Add($"ci.yml delivery job {id} must need exactly [{string.Join(", ", expected)}]");
                 if (gated.Contains(id))
@@ -280,18 +315,36 @@ static partial class CiPlan
             // on main after the gate, stay out; a check placed
             // downstream of the gate (needs: quality-gate) could fail after it passed, so it's
             // reported too.
-            foreach (var (id, job) in jobs.Where(j => j.Key is not (Gate or Plan) && !Delivery.Contains(j.Key)))
+            foreach (var (id, job) in jobs.Where(j => j.Key is not (Gate or Plan or AppGate) && !Delivery.Contains(j.Key) && !ShadowJobs.Contains(j.Key) && j.Key != Coalesce
+                && !(appGateId == AppGate && j.Key is "app-pack" or "app" or "app-installer")))
                 if (!gateNeeds.Contains(id))
                     Add($"ci.yml job {id} isn't in {Gate}'s needs, so its result wouldn't count (only {string.Join(", ", Delivery.Order(StringComparer.Ordinal))} may stay out)");
+            var appResultGate = gate;
+            if (appGateId == AppGate)
+            {
+                appResultGate = jobs[AppGate];
+                var expected = new[] { Plan, "app-pack", "app", "app-installer" }.Where(jobs.ContainsKey).ToHashSet(StringComparer.Ordinal);
+                if (!Needs(appResultGate).SetEquals(expected))
+                    Add($"ci.yml {AppGate} must need exactly [{string.Join(", ", expected)}]");
+                if (Expression(Scalar(appResultGate, "if") ?? "") != "always()")
+                    Add($"ci.yml {AppGate}'s if: must be always(), so failed or skipped packaging cannot pass");
+                if (Child(appResultGate, "continue-on-error") is not null)
+                    Add($"ci.yml {AppGate} must not continue on error");
+                if (gateNeeds.Overlaps([AppGate, "app-pack", "app", "app-installer"]))
+                    Add($"ci.yml {Gate} must not wait on packaging; {AppGate} checks it separately");
+                if (Child(gate, "steps") is not YamlSequenceNode gateSteps ||
+                    Child(appResultGate, "steps") is not YamlSequenceNode appSteps || !gateSteps.Equals(appSteps))
+                    Add($"ci.yml {AppGate} must use the same fail-closed check steps as {Gate}");
+            }
             // What publish-gate reads to tell the app was built and checked in this run.
-            var gateOutputs = Child(gate, "outputs") as YamlMappingNode;
+            var gateOutputs = Child(appResultGate, "outputs") as YamlMappingNode;
             var appOutput = Normalize((gateOutputs is null ? null : Scalar(gateOutputs, "app")) ?? "");
             // The step form is accepted only when its step reads the app's own result from the waiver-adjusted needs.
-            var appStep = Steps(gate).FirstOrDefault(s => Scalar(s, "id") == "app");
+            var appStep = Steps(appResultGate).FirstOrDefault(s => Scalar(s, "id") == "app");
             var stepReadsApp = appStep is not null && Child(appStep, "env") is YamlMappingNode appEnv && Normalize(Scalar(appEnv, "NEEDS") ?? "") == AppStepNeeds
                 && Normalize(Scalar(appStep, "run") ?? "") == AppStepRun;
             if (appOutput != AppResult && !(appOutput == AppStepResult && stepReadsApp))
-                Add($"ci.yml {Gate}'s output app isn't exactly {AppResult} (or {AppStepResult} with a step id app), so {PublishGate} can't tell this run built the app");
+                Add($"ci.yml {appGateId}'s output app isn't exactly {AppResult} (or {AppStepResult} with a step id app), so {PublishGate} can't tell this run built the app");
             // The jobs a pull request skips aren't selected there, or the gate would wait on them.
             var offs = Steps(gate).Select(s => Child(s, "env") as YamlMappingNode).OfType<YamlMappingNode>()
                 .Select(e => Scalar(e, "PR_OFF")).OfType<string>().ToList();
@@ -315,8 +368,10 @@ static partial class CiPlan
                 Add($"ci.yml {PublishGate}'s if: doesn't require needs.{Gate}.result == 'success' (as one of its top-level && conditions, with no || and no ${{{{ }}}} inside)");
             // On main the app job runs only when the plan selected it, and a run that skipped it
             // has no packages: the gate passing isn't enough to publish.
-            else if (!TopLevelConjuncts(publishIf).Any(t => AppBuilt().IsMatch(t)))
-                Add($"ci.yml {PublishGate}'s if: doesn't require needs.{Gate}.outputs.app == 'success' (as one of its top-level && conditions), so a run that skipped the app would publish");
+            else if (appGateId == AppGate && !TopLevelConjuncts(publishIf).Contains($"needs.{AppGate}.result == 'success'"))
+                Add($"ci.yml {PublishGate}'s if: must require needs.{AppGate}.result == 'success' as a top-level && condition");
+            else if (!TopLevelConjuncts(publishIf).Contains($"needs.{appGateId}.outputs.app == 'success'"))
+                Add($"ci.yml {PublishGate}'s if: doesn't require needs.{appGateId}.outputs.app == 'success' (as one of its top-level && conditions), so a run that skipped the app would publish");
         }
         // sign, which holds the signing identity, and publish, which writes the release: exactly
         // these, not the implicit success(): that also needs every job further up to have
@@ -462,6 +517,9 @@ static partial class CiPlan
         if (runsOn is null)
             return null;
         var label = Normalize(runsOn);
+        // The pinned hybrid adds only Windows pools; its fallback retains the matrix's OSes.
+        if (label == Normalize(RunnerRouting.ProductHybrid))
+            label = "${{ matrix.os }}";
         var labels = new List<string>();
         var fromMatrix = MatrixValue().Match(label);
         if (!fromMatrix.Success)
@@ -515,7 +573,7 @@ static partial class CiPlan
         {
             var sharded = Child(job, "strategy") is YamlMappingNode productStrategy && Child(productStrategy, "matrix") is YamlMappingNode m && Child(m, "shard") is not null;
             var runners = ProductRunners.SelectMany(r => sharded && r != "windows-11-arm"
-                ? Enumerable.Range(1, 4).Select(n => $"product ({r}, {n}/4)") : [$"product ({r})"]).ToList();
+                ? Enumerable.Range(1, ProductShards(r)).Select(n => $"product ({r}, {n}/{ProductShards(r)})") : [$"product ({r})"]).ToList();
             return (runners, runners.Where(r => r != "product (windows-11-arm)").ToList());
         }
         var name = Scalar(job, "name") ?? id;

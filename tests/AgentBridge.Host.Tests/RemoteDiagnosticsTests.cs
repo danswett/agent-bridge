@@ -80,6 +80,45 @@ public sealed class RemoteDiagnosticsTests
         }
     }
 
+    [Theory]
+    [InlineData(DiagnosticsRestartCause.App)]
+    [InlineData(DiagnosticsRestartCause.Watchdog)]
+    [InlineData(null)]
+    public async Task The_last_restart_names_a_recorded_cause_and_says_not_recorded_otherwise(DiagnosticsRestartCause? cause)
+    {
+        var diagnostics = Diagnostics(bind: false);
+        var started = time.GetUtcNow().AddMinutes(-90);
+        diagnostics.Bind(() => new RelayStatus(RelayState.Off, null, null, null), () => null, started, cause);
+
+        var restart = (await diagnostics.SnapshotAsync(DiagnosticsProtocol.DefaultEntries, time.GetUtcNow())).LastRestart;
+
+        Assert.Equal((started, cause, cause is null ? DiagnosticsMissing.NotRecorded : (DiagnosticsMissing?)null), (restart.At, restart.Cause, restart.CauseMissing));
+    }
+
+    // The roster's figures go only here, end to end (owner, Dec 15): left out until bound, and when reading them throws.
+    [Fact]
+    public async Task Roster_figures_ride_the_snapshot_once_bound_and_a_failed_read_leaves_them_out()
+    {
+        var lines = new List<string>();
+        var diagnostics = Diagnostics(log: lines.Add);
+        var before = await diagnostics.SnapshotAsync(10, time.GetUtcNow());
+        Assert.Null(before.Roster);
+        Assert.DoesNotContain("\"roster\"", JsonSerializer.Serialize(before, ProtocolJson.Options), StringComparison.Ordinal);
+
+        var figures = new DiagnosticsRoster(time.GetUtcNow(), 5, 1, 90, 2, 0, 0, null, 0, null, 0, 1, 40, null, null, null);
+        diagnostics.BindRoster(() => figures);
+        var bound = await diagnostics.SnapshotAsync(10, time.GetUtcNow());
+        Assert.Equal(figures, bound.Roster);
+        Assert.Contains("\"listP95Ms\":null", JsonSerializer.Serialize(bound, ProtocolJson.Options), StringComparison.Ordinal);
+
+        diagnostics.BindRoster(() => throw new InvalidOperationException($"{Canary} {Token}"));
+        var failed = await diagnostics.ReadAsync("device-a", 10);
+        Assert.Null(failed.Snapshot.Roster);
+        Assert.Empty(lines);
+        Assert.Contains("; roster figures unavailable (InvalidOperationException)", failed.Note, StringComparison.Ordinal);
+        Assert.DoesNotContain(Canary, failed.Note, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task What_is_not_known_is_said_as_a_code_never_as_a_healthy_default()
     {

@@ -158,7 +158,7 @@ public sealed class SessionGroups
     internal void Saved() { ListingDirty = false; listingSavedAt = time.GetUtcNow(); }
 
     // Keep exact listing times in memory; batch automatic saves, never the retention clock.
-    internal bool Remember(IReadOnlyList<OrderEntry> entries)
+    internal bool Remember(IReadOnlyList<OrderEntry> entries, Func<string, bool>? settled)
     {
         var live = entries.Select(e => e.Key).ToHashSet(StringComparer.Ordinal);
         var now = time.GetUtcNow();
@@ -173,7 +173,7 @@ public sealed class SessionGroups
                 listed[key] = now;
                 changed |= !stamped;
             }
-            else if (now - last > TimeSpan.FromDays(30))
+            else if (now - last > TimeSpan.FromDays(30) && settled?.Invoke(key.Split('\n', 2)[0]) != false)
             {
                 Write(membership, key, null);
                 listed.Remove(key);

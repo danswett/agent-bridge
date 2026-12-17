@@ -49,6 +49,7 @@ public sealed partial class SessionsPage : UserControl
         List.Loaded += (_, _) => WatchListScroll();
         List.GettingFocus += (_, e) => (focusItem, focusRow) = e.NewFocusedElement is ListViewItem item && (item.Content ?? List.ItemFromContainer(item)) is SessionCardViewModel card ? (item, card) : (null, null);
         List.LayoutUpdated += KeepFocusWithSession;
+        List.LayoutUpdated += (_, _) => SyncQueueRows();
     }
 
     // The list item given keyboard focus last, and the session it drew then. Taken as focus moves
@@ -81,7 +82,7 @@ public sealed partial class SessionsPage : UserControl
     {
         if (ready || readying || viewModel is null) { return; }
         // Not queued (the dispatcher shutting down): the next layout asks again.
-        readying = DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        readying = DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
             readying = false;
             ready = IsLoaded && viewModel.Sessions.Count > 0 && ListPane.Visibility == Visibility.Visible && List.ActualHeight > 0;
@@ -102,7 +103,7 @@ public sealed partial class SessionsPage : UserControl
             Layout.Moved += OnMoved;
             Layout.PropertyChanged += OnLaneShown;
             value.PropertyChanged += OnMain;
-            value.AfterEvents = then => DispatcherQueue.TryEnqueue(() => then());
+            value.AfterEvents = then => DispatcherQueue.TryEnqueueGuarded(() => then());
             value.Machines.CollectionChanged += (_, _) => BuildMachineTabs();
             value.Sessions.CollectionChanged += OnSessionsChanged;
             value.NeedsYou.CollectionChanged += OnLaneChanged;
@@ -138,6 +139,20 @@ public sealed partial class SessionsPage : UserControl
     {
         if (e.PropertyName is nameof(MainViewModel.Selected) or "" or null) { SyncList(); }
         if (e.PropertyName is nameof(MainViewModel.SelectedMachine) or "" or null) { SyncMachineTab(); }
+        // A header to take focus sits on a row: one far off is drawn, and its header takes focus as it loads (G6).
+        if (e.PropertyName == nameof(MainViewModel.HeaderFocusRow) && viewModel?.HeaderFocusRow is { } row && List.ContainerFromItem(row) is null) { List.ScrollIntoView(row); }
+        if (e.PropertyName == nameof(MainViewModel.RowFocusRow) && viewModel?.RowFocusRow is { } target) { List.ScrollIntoView(target); }
+        if (e.PropertyName == nameof(MainViewModel.WantsNewFocus) && viewModel is { WantsNewFocus: true } main)
+        {
+            DispatcherQueue.TryEnqueueGuarded(() =>
+            {
+                if (ReferenceEquals(viewModel, main))
+                {
+                    main.FocusNewOrSort(NewSessionButton.Visibility == Visibility.Visible,
+                        () => NewSessionButton.Focus(FocusState.Keyboard), () => SortButton.Focus(FocusState.Keyboard));
+                }
+            });
+        }
     }
 
     // The list shows MainViewModel.Selected, whoever chose it: a row, search, a toast or Back.
@@ -203,7 +218,7 @@ public sealed partial class SessionsPage : UserControl
         // place. The lane takes no click for a moment (AnswerGuard).
         GuardLane();
         // A focused entry that goes may raise nothing here: focus is read again once the lane has changed.
-        DispatcherQueue.TryEnqueue(HoldListFocus);
+        DispatcherQueue.TryEnqueueGuarded(HoldListFocus);
         if (!ready || viewModel is null || Layout?.ShowList != true || e.Action != NotifyCollectionChangedAction.Add) { return; }
         foreach (NeedsYouEntry entry in e.NewItems ?? Array.Empty<object>())
         {
@@ -272,7 +287,7 @@ public sealed partial class SessionsPage : UserControl
         // The list lets go of its selection as rows move (a reorder is a remove and an insert), and
         // on Ctrl+click: the session stays open. Only Back, its end or its machine's tab closes it
         // (MainViewModel.Selected).
-        if (viewModel.Selected is not null) { DispatcherQueue.TryEnqueue(SyncList); }
+        if (viewModel.Selected is not null) { DispatcherQueue.TryEnqueueGuarded(SyncList); }
     }
 
     readonly SelectionTracker<SessionCardViewModel> pillSelection = new();
@@ -326,6 +341,7 @@ public sealed partial class SessionsPage : UserControl
     void OnRowRecycled(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
         if (args.ItemContainer?.ContentTemplateRoot is not SessionRow row) { return; }
+        row.ListVisible = !args.InRecycleQueue && Layout is { ShowList: true, OnScreen: true } && IsCurrentRow(row);
         // A row put aside or given to another session shows that one as it is.
         Motion.Settle(args.ItemContainer);
         if (SelectionBar(args.ItemContainer) is { } bar) { Motion.Settle(bar); }
@@ -349,7 +365,7 @@ public sealed partial class SessionsPage : UserControl
             }
         }
         if (e.Action is NotifyCollectionChangedAction.Add or NotifyCollectionChangedAction.Move) { return; }
-        DispatcherQueue.TryEnqueue(ReleaseUnlisted);
+        DispatcherQueue.TryEnqueueGuarded(ReleaseUnlisted);
     }
 
     void ReleaseUnlisted()
@@ -370,6 +386,15 @@ public sealed partial class SessionsPage : UserControl
             foreach (var inner in RowsUnder(child)) { yield return inner; }
         }
     }
+
+    bool IsCurrentRow(SessionRow row) => row.Card is { } card
+        && List.ContainerFromItem(card) is ListViewItem item && ReferenceEquals(item.ContentTemplateRoot, row);
+
+    void SyncQueueRows()
+    {
+        foreach (var row in RowsUnder(List)) { row.ListVisible = Layout is { ShowList: true, OnScreen: true } && IsCurrentRow(row); }
+    }
+
     // Alt+Up and Alt+Down on a row move it within its group (#164).
     void OnListKey(object sender, KeyRoutedEventArgs e)
     {
@@ -377,7 +402,7 @@ public sealed partial class SessionsPage : UserControl
         if (!alt && e.Key is VirtualKey.Up or VirtualKey.Down or VirtualKey.Home or VirtualKey.End or VirtualKey.PageUp or VirtualKey.PageDown)
         {
             // After the list has moved focus for the key, in its own handler.
-            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FollowFocus);
+            DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FollowFocus);
             return;
         }
         if (e.Key is not (VirtualKey.Up or VirtualKey.Down)) { return; }
@@ -547,7 +572,7 @@ public sealed partial class SessionsPage : UserControl
     {
         if (arrangeQueued) { return; }
         arrangeQueued = true;
-        if (!DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { arrangeQueued = false; ArrangeMachineTabs(); })) { arrangeQueued = false; }
+        if (!DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { arrangeQueued = false; ArrangeMachineTabs(); })) { arrangeQueued = false; }
     }
 
     // Which tabs the bar holds, from their names' widths and the bar's own, and which it selects.
@@ -769,6 +794,7 @@ public sealed partial class SessionsPage : UserControl
     void OnLaneShown(object? sender, PropertyChangedEventArgs e)
     {
         if (Layout is null || e.PropertyName is not (nameof(PaneLayoutViewModel.ShowList) or nameof(PaneLayoutViewModel.OnScreen) or "" or null)) { return; }
+        SyncQueueRows();
         if (laneGuard.Shown(Layout.ShowList && Layout.OnScreen, DateTimeOffset.UtcNow)) { GuardLane(); }
     }
 
@@ -780,12 +806,12 @@ public sealed partial class SessionsPage : UserControl
         {
             laneTimer = DispatcherQueue.CreateTimer();
             laneTimer.IsRepeating = false;
-            laneTimer.Tick += (t, _) =>
+            laneTimer.Tick += UiCallbacks.Ticks((t, _) =>
             {
                 var left = laneGuard.Remaining(DateTimeOffset.UtcNow);
                 if (left > TimeSpan.Zero) { t.Interval = left; t.Start(); return; }
                 LaneItems.IsHitTestVisible = true;
-            };
+            });
         }
         laneTimer.Interval = laneGuard.Remaining(DateTimeOffset.UtcNow);
         laneTimer.Start();

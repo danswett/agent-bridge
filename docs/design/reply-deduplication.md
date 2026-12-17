@@ -98,6 +98,36 @@ If a future delivery-store cut assumes this direct-reply responsibility, it must
 explicitly replace or atomically compose with this ledger; do not maintain two
 independent authorities for one handoff.
 
+## Person replies (#6411)
+
+The host also composes this ledger into `ReplyService` for authenticated person
+replies, including the phone's `session.reply` reconnect path. These claims use
+`person:<canonical UUID>` in the existing per-session ledger, separate from Lite/HA
+IDs. Their content hash binds the authenticated device, target, exact text,
+ordered attachment references, requested mode and signed clear command. Progress
+subscriptions do not change message identity. No payload or cleared composer is
+persisted. An in-memory repeat checks the same binding.
+
+History is checked before current delivery gates, including after restart or
+memory-cache expiry. A new claim is flushed before entering the delivery body.
+Delivered stays delivered; surviving claimed/unconfirmed records return uncertainty,
+never another typing attempt. Proven `NoKeysSent` results release only their own
+generation; unavailable evidence never falls back to memory. Existing 24-hour
+retention applies to direct claims, covering the clients' retry horizon. Queued
+reservations share the per-session capacity and stay live while pending or uncertain.
+Only authenticated, durable lane terminal evidence starts their 24-hour retention,
+at completion rather than queue admission; expiry and compaction then reclaim them.
+The same terminal lookup works after restart and with lane delivery switched off.
+The host-local state follows the placement and departure rules above. Answers keep
+their separate `AttemptLedger`; mailbox-filed replies retain their mailbox receipt
+authority and are looked up there first, not retyped through this claim.
+Original attempt results retain cleared-draft escrow even after a later refusal
+or failed completion write; that draft is never persisted. Internal lane requests
+skip person history, but the owner lane atomically reserves it before accepting an unknown UUID,
+so a directly delivered reply retried after a restart is answered from its claim.
+Other ingress refuses a known person claim but otherwise keeps its existing behavior
+when person history is unavailable.
+
 ## Durable claim contract
 
 Use a versioned framed journal in the private profile directory, not an indefinitely
@@ -148,7 +178,11 @@ Initialization or marker-write failure refuses before typing.
 2. The same live key and hashes return the stored state without delivery. The same
    key with different hashes returns `requestReused`; a released or expired key may
    be acquired again with a fresh generation. Full or unavailable storage refuses
-   before typing; it never falls back to memory.
+   before typing; it never falls back to memory. A file another process holds for a
+   moment is opened again for a bounded wait (the marker's atomic replace too), and a
+   profile lock that cannot be taken holds only that call: neither has read or written
+   anything, so neither latches the ledger (#7789). A failure inside a transaction
+   that outlasts the wait still holds every later transaction until the host restarts.
 3. `Complete(key, generation, outcome)` appends `delivered` or `unconfirmed` only if
    the active generation still matches. Repeating the same completion is
    idempotent and returns its persisted outcome. A later read-only confirmation may
@@ -172,6 +206,24 @@ Initialization or marker-write failure refuses before typing.
    the replacement. Retain the prior valid file as a recovery backup until then.
    Never compact by truncating the live journal in place. A failed completion after
    possible typing reports `unconfirmed`.
+   The snapshot opens with a frame naming the prior high-water sequence/hash and the
+   count of live claims that follow it; replay holds unless every promised claim is
+   present, so a cut or partial copy of a snapshot cannot silently drop a claim. A
+   torn final frame is repaired only on an active marker and only when the frames
+   before it still cover the marker.
+   The implementation considers compaction at 4 MiB and independently reclaims
+   superseded frames near the 8 MiB hard bound, reserving room for an expiry and
+   reacquisition pair even when dead history does not outnumber live claims.
+   Replay excludes a snapshot header from history counts only when one is present;
+   even one superseded row in a headerless journal can be reclaimed under pressure.
+   An already all-live snapshot is not rewritten just for size pressure; live
+   state is never evicted to make room. Renumbering retained rows can widen sequence
+   fields; discard a candidate no smaller than the verified journal before validation
+   or replacement, leaving duplicate lookups and appends that still fit available.
+   Compaction I/O failure holds all transactions,
+   including duplicate lookups. A backup left by an interrupted replacement is
+   removed at the next compaction only after replay validates the live journal;
+   operators must copy recovery evidence before resuming.
 
 Claims expire 24 hours from their first acquisition; duplicates do not extend expiry.
 Keep at most 4,096 live claims per target session and never evict a live entry. At
@@ -275,3 +327,44 @@ Focused tests belong with the store tests, `LiteReceiverTests`, `ReplyTests`,
 `AgentLiteSenderTests`, and the messenger's route tests. This remains a design-only
 issue: no implementation or runtime tests are run here. The store location, relay/HA
 delivery behavior, and protocol changes make the eventual implementation sensitive.
+
+## Proposed CHANGE (owner approval needed, not in force): fewer discovery holds
+
+**Status: a proposal. Nothing here is implemented, and no rule above changes until the owner picks an option.** It touches how a
+live target is found, so it is sensitive (it changes what a node-id send may resolve to while discovery is incomplete).
+
+**The problem.** A node id is refused `sessionResolutionIncomplete` while session discovery is held (`LiteDeliver.FromNodeId`: a held
+pass may not list a live second session with the same node id). A live target therefore gets a refusal for as long as any hold stands.
+Before #3802 that refusal was `noSuchSession`; since then the sender can tell it to retry, and #1117's busy loop retries it three
+times, 20 s apart.
+
+**Evidence** (one host's log, 8.2 h; a sample, not the fleet). 196 hold episodes: median 2 s, 90th percentile 11 s, longest 49 s,
+the host held 3.3% of the time. Reasons: 164 an unrecognised `claude` process, 38 `copilot`, 16 `codex`. In the same machine's send
+log, 44 `noSuchSession` refusals, 39 of them to targets that delivered within 5 minutes (live), and, after #3802 reached the hosts, 4
+`sessionResolutionIncomplete`, all four delivered on a later try. A hold ends when the process is recognised, or exits, or after
+`Unaccounted.Grace` (2 min): `Unaccounted.Holding` holds for *any* agent process that is not yet matched to a session, because a real
+session that is still starting up must not be mistaken for a stranger and have its sessions retired or resumed.
+
+**Option (c), recommended: do not hold for a process that cannot be an interactive session.** Most holds are short-lived `claude`
+helper processes (sub-agents and non-interactive print-mode runs) that start, never register as a session and exit. Holding for one
+protects nothing: it will never be a session to retire or resume. `AgentProcess` already carries the command line, so a process whose
+command line shows the agent's non-interactive print mode is not held for. It fails open: an unreadable or unrecognised command line,
+or any other agent version's flags, is still held for, exactly as today. What it needs before anyone builds it: a **sample of the
+command-line shapes** of the processes holds name (flags only, never arguments or prompts, written to the host log in a bounded form),
+to confirm the helpers are what the counts suggest; real command-line fixtures for each agent and version in tests; a test that an
+interactive session started with the same binary is still held for until it registers. Expected effect: most of the 164 `claude`
+holds go away, so most refusals do; not verified until the sample exists.
+
+**Option (b): resolve a node id during a hold when the held kind differs from the target's.** While discovery is held only for agent
+kinds K (`DiscoveryHeld.Agents`), resolve a node id when exactly one listed session matches it and that session's agent kind is not in
+K. The only live session a hold can hide is one of a held kind, and two sessions of different kinds cannot share a node id short of a
+64-bit prefix collision, so the match is still exactly one. This departs from the current rule (any hold refuses a node id) and needs
+the owner's approval. **Its limit:** it only helps when the held kind is not the target's kind. Here that is about a quarter of holds
+(the `copilot` and `codex` ones), and the refused targets are mostly `claude` sessions, so it would remove few of the refusals seen.
+
+**Option (a): keep the rule.** The sender's retry (#1117, three tries 20 s apart, about a minute) already covers a hold up to the
+longest seen here (49 s). The cost is the occasional uncertain-looking refusal and a slower first reply.
+
+**Owner decision requested:** (c), (b), both, or (a). Whichever is picked lands as its own sensitive PR, tests first (fixtures for
+(c); a held-kind matrix for (b), including the same-kind and different-kind cases), and this section is replaced by the rule it
+adopts.

@@ -157,7 +157,7 @@ public sealed class WorkspaceApprovalTests : IDisposable
         try
         {
             Assert.Equal(WorkspaceApproval.Unwritable, Add(Dir("a")).Code);
-            Assert.Equal([ConfigPath], Directory.GetFiles(folder, "*", SearchOption.AllDirectories));
+            Assert.Equal([ConfigPath, ConfigPath + ".lock"], Directory.GetFiles(folder, "*", SearchOption.AllDirectories).Order());
         }
         finally { File.SetAttributes(ConfigPath, FileAttributes.Normal); }
     }

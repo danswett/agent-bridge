@@ -31,6 +31,7 @@ export function refusalText(reason, name = 'this machine') {
 }
 
 const MISSING = ['notRecorded', 'notStarted', 'notConfigured', 'invalid', 'failed'];
+const RESTART_CAUSE = ['app', 'device', 'watchdog'];
 const READ_ONLY = ['none', 'configReadOnly', 'configProblem', 'agentHaBridge', 'other'];
 const RELAY = ['off', 'signedOut', 'connecting', 'connected', 'refused'];
 const CHECK = ['missing', 'needsAction', 'working', 'blocked', 'failed'];
@@ -102,6 +103,20 @@ const count = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0);
 const whole = (v) => (Number.isSafeInteger(v) ? v : null);
 const list = (v) => (Array.isArray(v) ? v : []);
 
+// The roster's figures (DiagnosticsRoster): absent or null from a host that keeps none; when sent,
+// every member, a count, or a figure null while nothing is measured, as the app's strict reader.
+const ROSTER = ['reads', 'readMisses', 'listCalls', 'listFailed', 'listSlow', 'findCalls', 'refused', 'published'];
+const ROSTER_OR_NULL = ['readP95Ms', 'listP95Ms', 'findP95Ms', 'publishP95Ms', 'machines', 'online', 'staleMaxS'];
+const intOrNull = (o, k) => { need(has(o, k)); return o[k] === null ? null : count(int(o[k])); };
+function readRoster(v) {
+  if (v == null) { return null; }
+  const r = section(v);
+  return {
+    since: at(r.since),
+    ...Object.fromEntries(ROSTER.map((k) => [k, count(int(r[k]))])),
+    ...Object.fromEntries(ROSTER_OR_NULL.map((k) => [k, intOrNull(r, k)])),
+  };
+}
 // One journal entry, or null for one this does not read (counted as unreadable).
 function readEntry(raw) {
   const e = isObj(raw) ? raw : null;
@@ -156,7 +171,8 @@ export function readDiagnostics(raw) {
         version: version(hostVersion), dev: bool(host.dev), startedAt: at(host.startedAt), uptimeSeconds: count(int(host.uptimeSeconds)),
         versionMissing: hostVersion !== null && version(hostVersion) === null ? 'invalid' : maybe(MISSING, host.versionMissing),
       },
-      lastRestart: { at: atOrNull(restart, 'at'), causeMissing: (need(has(restart, 'causeMissing')), maybe(MISSING, restart.causeMissing)) },
+      // cause is read when present: a host before #1964 leaves it out.
+      lastRestart: { at: atOrNull(restart, 'at'), causeMissing: (need(has(restart, 'causeMissing')), maybe(MISSING, restart.causeMissing)), cause: maybe(RESTART_CAUSE, restart.cause) },
       relay: { state: code(RELAY, relay.state), since: atOrNull(relay, 'since'), missing: maybe(MISSING, relay.missing) },
       holds: {
         // null, as discoveryHeld, when it is not known: never read as none, which only [] says.
@@ -182,6 +198,7 @@ export function readDiagnostics(raw) {
         droppedOnLoad: counter('droppedOnLoad'), loadFailed: bool(journal.loadFailed), persistFailures: counter('persistFailures'),
         missing: maybe(MISSING, journal.missing),
       },
+      roster: readRoster(s.roster),
     };
   } catch (e) {
     if (e instanceof Bad) { return null; }
@@ -207,19 +224,26 @@ const heldText = (h) => (h.discoveryHeld.length
   : h.discoveryUnknown ? or(null, null) : 'none');
 const when = (v, missing) => (v ? pacific(v) : or(v, missing));
 
+const ms = (v) => (v === null ? 'p95 -' : `p95 ${v}ms`);
+// One line, as the Windows app's (MachineDiagnosis.cs); counts are since the host started.
+const rosterText = (r) => `roster: since ${pacific(r.since)}; reads ${r.reads} (${r.readMisses} missed, ${ms(r.readP95Ms)}); `
+  + `fleet.list ${r.listCalls} (${r.listFailed} failed, ${r.listSlow} slow, ${ms(r.listP95Ms)}); fleet.find ${r.findCalls} (${ms(r.findP95Ms)}); `
+  + `refused ${r.refused}; published ${r.published} (${ms(r.publishP95Ms)}); `
+  + `machines ${r.machines ?? '-'} (${r.online ?? '-'} online); stale max ${r.staleMaxS === null ? '-' : `${r.staleMaxS}s`}`;
 // The plain text shown for review and copied after it: only what readDiagnostics kept. name: the
 // machine's name as this device lists it, which the person already sees.
 export function diagnosticsText(d, name = 'this machine') {
   const lines = [
     `${BRAND.name} diagnostics \u00B7 ${name} \u00B7 ${pacific(d.at)}`,
     `host: ${or(d.host.version, d.host.versionMissing)}${d.host.dev ? ' (dev)' : ''}, started ${pacific(d.host.startedAt)}, up ${d.host.uptimeSeconds}s`,
-    `last restart: ${when(d.lastRestart.at, 'notRecorded')}, cause ${d.lastRestart.causeMissing ? `unavailable (${d.lastRestart.causeMissing})` : 'unknown'}`,
+    `last restart: ${when(d.lastRestart.at, 'notRecorded')}, cause ${d.lastRestart.cause ?? (d.lastRestart.causeMissing ? `unavailable (${d.lastRestart.causeMissing})` : 'unknown')}`,
     `relay: ${d.relay.missing ? `unavailable (${d.relay.missing})` : d.relay.state}${d.relay.since ? ` since ${pacific(d.relay.since)}` : ''}`,
     `read-only: ${d.holds.readOnlyMissing ? `unavailable (${d.holds.readOnlyMissing})` : or(d.holds.readOnly, null)}`,
     `discovery held: ${d.holds.discoveryMissing ? `unavailable (${d.holds.discoveryMissing})` : d.holds.discoveryHeld === null ? or(null, null) : heldText(d.holds)}`,
     `readiness: ${d.readiness.missing ? `unavailable (${d.readiness.missing})` : `checked ${when(d.readiness.checkedAt)}`}${d.readiness.omitted ? `, ${d.readiness.omitted} more not shown` : ''}`,
     ...d.readiness.agents.map((a) => `  ${a.id} ${or(a.version, a.versionMissing)}: ${CHECKS.map((c) => `${c} ${a[c]}`).join(', ')}${a.lastHookHandledAt ? `, last hook ${pacific(a.lastHookHandledAt)}` : ''}`),
   ];
+  if (d.roster) { lines.push(rosterText(d.roster)); }
   const j = d.journal;
   if (j.missing) {
     lines.push(`journal: unavailable (${j.missing})`);

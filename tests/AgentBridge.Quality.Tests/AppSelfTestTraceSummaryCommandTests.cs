@@ -26,14 +26,14 @@ public sealed class AppSelfTestTraceSummaryCommandTests
         ["arrived"] = false
     };
 
-    static JsonNode Run(string? json)
+    static JsonNode Run(string? json, params string[] options)
     {
         var path = Path.Combine(Path.GetTempPath(), $"trace-summary-{Guid.NewGuid():N}.json");
         try
         {
             if (json is not null) File.WriteAllText(path, json);
             using var output = new StringWriter();
-            Assert.Equal(0, Program.Run(["app-self-test-trace-summary", "--path", path], output));
+            Assert.Equal(0, Program.Run(["app-self-test-trace-summary", "--path", path, .. options], output));
             return JsonNode.Parse(output.ToString())!;
         }
         finally { File.Delete(path); }
@@ -113,6 +113,21 @@ public sealed class AppSelfTestTraceSummaryCommandTests
     }
 
     [Theory]
+    [InlineData(0, 0)]
+    [InlineData(1, 2)]
+    [InlineData(5, 6)]
+    public void Custom_windows_keep_the_first_and_last_frames_independently(int head, int tail)
+    {
+        var frames = Enumerable.Range(1, 4).Select(Frame).ToArray();
+        var summary = Run(new JsonArray(frames.Select(f => (JsonNode?)f).ToArray()).ToJsonString(),
+            "--head", head.ToString(), "--tail", tail.ToString())["summary"]!;
+        Assert.Equal(Enumerable.Range(1, Math.Min(head, 4)),
+            summary["head"]!.AsArray().Select(f => (int)f!["ms"]!));
+        Assert.Equal(Enumerable.Range(5 - Math.Min(tail, 4), Math.Min(tail, 4)),
+            summary["tail"]!.AsArray().Select(f => (int)f!["ms"]!));
+    }
+
+    [Theory]
     [InlineData("""{"viewport":0,"width":0,"extent":0,"extentFloor":1,"growthFloor":0,"offset":-1,"drawnHistory":0,"visibleHistory":0,"visibleResponse":0}""",
         "viewport height 0 is not positive|viewport width 0 is not positive|extent 0 is not over twice the viewport 0|extent 0 is below its floor 1|extent 0 is not above the growth floor 0|offset -1 is negative|drawn history 0 (no history row drawn)|nothing in view (history 0, response 0)")]
     [InlineData("""{"offset":12,"extent":10,"requiredRows":3}""", "offset 12 is past the extent 10|rows  / stored  are not the 3 required")]
@@ -137,6 +152,11 @@ public sealed class AppSelfTestTraceSummaryCommandTests
     [InlineData("--path", "a", "--path", "b")]
     [InlineData("--repo", "secret")]
     [InlineData("--path", "--help")]
+    [InlineData("--path", "a", "--head", "-1")]
+    [InlineData("--path", "a", "--tail", "2147483648")]
+    [InlineData("--path", "a", "--head", "1", "--head", "2")]
+    [InlineData("--path", "a", "--tail")]
+    [InlineData("--head", "1")]
     public void The_dedicated_parser_refuses_bad_arguments_without_echoing_input(params string[] args)
     {
         var error = Assert.Throws<ArgumentException>(() =>

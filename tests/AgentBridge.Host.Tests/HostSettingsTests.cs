@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBridge.HomeAssistant;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.AgentMessaging;
@@ -38,7 +39,7 @@ public sealed class HostSettingsTests : IDisposable
         Assert.Equal((HostSettings.Default, (string?)null), With(null));
         Assert.True(With("{ \"permissions\": {} }").Settings.RemoteApproval);
         Assert.True(With("{ \"permissions\": { \"remoteApproval\": true } }").Settings.RemoteApproval);
-        Assert.Equal((new HostSettings(false), (string?)null), With("{ // mine\n \"permissions\": { \"remoteApproval\": false, } }"));
+        Assert.Equal((new HostSettings(false) { Agents = AgentPolicy.Default }, (string?)null), With("{ // mine\n \"permissions\": { \"remoteApproval\": false, } }"));
     }
 
     // Clear and send (#804): nothing clears a box from another device unless replies.clearAndSend is exactly "confirm".
@@ -137,6 +138,31 @@ public sealed class HostSettingsTests : IDisposable
 
         Assert.Equal(on, settings.Push);
         if (problem is null) { Assert.Null(said); } else { Assert.Contains(problem, said); }
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("{}", true)]
+    [InlineData("""{"sessionWatch":{}}""", true)]
+    [InlineData("""{"sessionWatch":{"enabled":true}}""", true)]
+    [InlineData("""{"sessionWatch":{"enabled":false}}""", false)]
+    public void Session_watch_defaults_on_and_reads_false(string? text, bool enabled)
+    {
+        var (settings, problem) = With(text);
+        Assert.Null(problem);
+        Assert.Equal(enabled, settings.SessionWatch);
+    }
+
+    [Theory]
+    [InlineData("""{"sessionWatch":{"enabled":"false"}}""", "sessionWatch.enabled is not true or false")]
+    [InlineData("""{"sessionWatch":false}""", "sessionWatch is not an object")]
+    public void Session_watch_enabled_that_is_not_a_boolean_fails_the_load(string text, string expected)
+    {
+        var (settings, problem) = With(text);
+        Assert.Contains(expected, problem);
+        Assert.False(settings.SessionWatch);
+        Assert.False(settings.Push);
+        Assert.True(settings.ReadOnly);
     }
 
     [Theory]
@@ -295,6 +321,21 @@ public sealed class HostSettingsTests : IDisposable
     }
 
     [Fact]
+    // Off unless exactly true (Eng's release gate for #7559: the shim ships off until it is proven on a fleet machine).
+    public void The_mcp_shim_is_off_by_default_set_by_config_and_refuses_anything_but_a_boolean()
+    {
+        Assert.False(With("{}").Settings.McpShim);
+        Assert.Contains("mcp.shim is not true or false", With("""{"mcp":{"shim":"off"}}""").Problem);
+        With("{}");
+        Assert.Equal(1, Run("config", "set", "mcp.shim", "yes"));
+        Assert.False(HostSettings.Load(folder).Settings.McpShim);
+        Assert.Equal(0, Run("config", "set", "mcp.shim", "true"));
+        Assert.True(HostSettings.Load(folder).Settings.McpShim);
+        Assert.Equal(0, Run("config", "set", "mcp.shim", "false"));
+        Assert.False(HostSettings.Load(folder).Settings.McpShim);
+    }
+
+    [Fact]
     public void A_person_can_turn_relay_load_off_and_unset_it_without_changing_other_settings()
     {
         With("""{"push":{"enabled":false}}""");
@@ -345,8 +386,11 @@ public sealed class HostSettingsTests : IDisposable
         Assert.Equal(1, Run("config", "set", "launch.permissions", "always"));
         Assert.Contains("Not written", Said);
         Assert.Equal(1, Run("config", "set", "launch.worktrees.limit", "-1"));
+        Assert.Equal(1, Run("config", "set", "launch.queue.maxQueued", "33"));
         Assert.Equal("{ \"permissions\": { \"remoteApproval\": false } }", File.ReadAllText(Path.Combine(folder, HostSettings.FileName)));
 
+        Assert.Equal(0, Run("config", "set", "launch.queue.waitSeconds", "120"));
+        Assert.Equal(TimeSpan.FromMinutes(2), HostSettings.Load(folder).Settings.Launch.QueueWait);
         Assert.Equal(0, Run("config", "set", "launch.permissions", "allowAll"));
         Assert.Equal(0, Run("config", "set", "launch.agents.copilot.models", "[\"gpt-6.1-sol\",\"claude-opus-5.5\"]"));
         Assert.Equal(0, Run("config", "set", "launch.worktrees.limit", "3"));
@@ -378,6 +422,43 @@ public sealed class HostSettingsTests : IDisposable
         Assert.True(HostSettings.Load(folder).Settings.RestoreOnStart);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_person_can_set_console_visibility_and_unset_it_without_changing_other_settings(bool hidden)
+    {
+        With("""{"push":{"enabled":false},"launch":{"defaultAgent":"claude"}}""");
+        var path = Path.Combine(folder, HostSettings.FileName);
+
+        Assert.Equal(0, Run("config", "set", "launch.hiddenConsole", hidden ? "true" : "false"));
+        using (var written = JsonDocument.Parse(File.ReadAllText(path)))
+        {
+            Assert.Equal(hidden, written.RootElement.GetProperty("launch").GetProperty("hiddenConsole").GetBoolean());
+        }
+        var settings = HostSettings.Load(folder).Settings;
+        Assert.Equal(hidden, settings.Launch.HiddenConsole);
+        Assert.Equal(("claude", false), (settings.Launch.DefaultAgent, settings.Push));
+
+        Assert.Equal(0, Run("config", "unset", "launch.hiddenConsole"));
+        using var unset = JsonDocument.Parse(File.ReadAllText(path));
+        Assert.False(unset.RootElement.GetProperty("launch").TryGetProperty("hiddenConsole", out _));
+        settings = HostSettings.Load(folder).Settings;
+        Assert.True(settings.Launch.HiddenConsole);
+        Assert.Equal(("claude", false), (settings.Launch.DefaultAgent, settings.Push));
+    }
+
+    [Fact]
+    public void A_non_boolean_console_visibility_is_refused_without_changing_the_file()
+    {
+        With("""{"push":{"enabled":false},"launch":{"hiddenConsole":false}}""");
+        var path = Path.Combine(folder, HostSettings.FileName);
+        var before = File.ReadAllBytes(path);
+
+        Assert.Equal(1, Run("config", "set", "launch.hiddenConsole", "yes"));
+        Assert.Contains("Not written: launch.hiddenConsole is not true or false", Said);
+        Assert.Equal(before, File.ReadAllBytes(path));
+    }
+
     [Fact]
     public void The_home_assistant_connector_is_off_by_default_and_a_wrong_section_turns_off_only_it()
     {
@@ -390,24 +471,22 @@ public sealed class HostSettingsTests : IDisposable
         Assert.False(settings.HomeAssistant.Enabled);
         Assert.Contains(settings.HomeAssistantProblems, p => p.Contains("baseUrl", StringComparison.Ordinal));
 
-        // The generic setter cannot bypass the audited connection control.
-        File.Delete(Path.Combine(folder, HostSettings.FileName));
-        Assert.Equal(2, Run("config", "set", "homeAssistant.enabled", "true"));
-        Assert.Contains("ha on", Said);
-        Assert.Equal(0, Run("config", "set", "homeAssistant.baseUrl", "http://ha.test:8123"));
-        Assert.Equal(0, Run("config", "set", "homeAssistant.disposable", "true"));
-        HaTokenStore.Save(folder, "fixture-ha-token");
-        Assert.Equal(0, HaCommands.Run(["ha", "on"], folder, () => null, new StringWriter(), new StringWriter(), true, () => null));
-        var ha = HostSettings.Load(folder).Settings.HomeAssistant;
-        Assert.True(ha is { Enabled: true, Disposable: true });
-        Assert.Equal(new Uri("http://ha.test:8123"), ha.BaseUrl);
+    }
 
-        // The accounts whose presses are agents': a list of ids, and nothing else.
-        Assert.Equal(0, Run("config", "set", "homeAssistant.agentUserIds", """["agent-user"]"""));
-        Assert.Equal(["agent-user"], HostSettings.Load(folder).Settings.HomeAssistant.AgentUserIds);
-        Assert.Equal(1, Run("config", "set", "homeAssistant.agentUserIds", "agent-user"));
-        Assert.Equal(0, Run("config", "unset", "homeAssistant.agentUserIds"));
-        Assert.Empty(HostSettings.Load(folder).Settings.HomeAssistant.AgentUserIds);
+    // Retired (#7685): no Home Assistant setting can be set or unset, and refusing one leaves the file as it was.
+    [Theory]
+    [InlineData("set", "enabled", "true"), InlineData("set", "baseUrl", "http://ha.test:8123"), InlineData("set", "disposable", "true")]
+    [InlineData("set", "agentUserIds", """["agent-user"]"""), InlineData("unset", "agentUserIds", null), InlineData("set", "machineName", "box")]
+    [InlineData("set", "dashboardUrlPath", "x"), InlineData("set", "detailedActivity", "true")]
+    public void No_home_assistant_setting_can_be_changed(string verb, string key, string? value)
+    {
+        var text = """{ "homeAssistant": { "enabled": false } }""";
+        File.WriteAllText(Path.Combine(folder, HostSettings.FileName), text);
+        Assert.Equal(2, value is null ? Run("config", verb, "homeAssistant." + key) : Run("config", verb, "homeAssistant." + key, value));
+        Assert.Contains("is not a setting", Said);
+        Assert.DoesNotContain("homeAssistant", Said[Said.IndexOf("Settings:", StringComparison.Ordinal)..], StringComparison.Ordinal);
+        Assert.DoesNotContain("ha token", Said, StringComparison.Ordinal);
+        Assert.Equal(text, File.ReadAllText(Path.Combine(folder, HostSettings.FileName)));
     }
 
     [Fact]

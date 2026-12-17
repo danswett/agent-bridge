@@ -2,9 +2,11 @@
 // the compact form's exact expansion to the merge form of order-merge.js and back, and what leaves a
 // record that is over its size. Pure: no storage, no network, no key, no clock. A record arrives from
 // another device, so anything out of shape is refused whole (never read in part) with a code.
+import { mergeMarkers } from './order-merge.js';
 const LF = String.fromCharCode(10);
 
 export const LIMITS = Object.freeze({ bytes: 65536, overhead: 106, rows: 500, memberships: 500, groups: 32, devices: 64, hosts: 64, tombstoneDays: 30, maxDay: 100000 });
+export const MARKER_LIMIT = 90;
 
 export class OrderRecordError extends Error {
   constructor(code) { super(code); this.name = 'OrderRecordError'; this.code = code; }
@@ -28,6 +30,7 @@ const isSpace = (c) => SPACE.has(c) || (c >= 0x2000 && c <= 0x200a);
 const untrimmed = (s) => isSpace(s.charCodeAt(0)) || isSpace(s.charCodeAt(s.length - 1));
 const HEX32 = /^[0-9a-f]{32}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const isGroupId = (value) => typeof value === 'string' && UUID.test(value);
 const FRACTION = /^[0-9a-z]{1,32}$/;
 const bytesOf = (text) => new TextEncoder().encode(text).length;
 
@@ -56,7 +59,7 @@ function rowHost(key, hosts) {
   return Number(host);
 }
 
-export function parseOrder(text) {
+function parsePlaintext(text, fields) {
   if (typeof text !== 'string') { refuse('bad-json'); }
   if (bytesOf(text) > LIMITS.bytes - LIMITS.overhead) { refuse('too-large'); }
   let v;
@@ -65,10 +68,14 @@ export function parseOrder(text) {
   try { again = canonical(v); } catch { refuse('not-canonical'); } // nested past what it can write
   if (again !== text) { refuse('not-canonical'); }
   if (!isObject(v)) { refuse('bad-shape'); }
-  const fields = ['d', 'g', 'h', 'm', 'r', 'v', 'x'];
   if (Object.keys(v).some((k) => !fields.includes(k))) { refuse('unknown-field'); }
   if (fields.some((k) => !Object.hasOwn(v, k))) { refuse('missing-field'); }
   if (v.v !== 1) { refuse('bad-version'); }
+  return v;
+}
+
+export function parseOrder(text) {
+  const v = parsePlaintext(text, ['d', 'g', 'h', 'm', 'r', 'v', 'x']);
   table(v.d, LIMITS.devices, (e) => HEX32.test(e));
   table(v.h, LIMITS.hosts, (e) => [...e].length <= 64 && !badText(e));
   if (![v.g, v.m, v.r, v.x].every(isObject)) { refuse('bad-shape'); }
@@ -80,14 +87,14 @@ export function parseOrder(text) {
   const usedHost = new Set();
   const each = (map, length, check, rowKeyed) => {
     for (const [key, reg] of Object.entries(map)) {
-      if (rowKeyed) { usedHost.add(rowHost(key, v.h.length)); } else if (!UUID.test(key)) { refuse('bad-key'); }
+      if (rowKeyed) { usedHost.add(rowHost(key, v.h.length)); } else if (!isGroupId(key)) { refuse('bad-key'); }
       register(reg, length, devices);
       usedDevice.add(reg[1]);
       check(reg);
     }
   };
   each(v.r, 4, (r) => { if (typeof r[2] !== 'string' || !FRACTION.test(r[2]) || (r[3] !== 0 && r[3] !== 1)) { refuse('range'); } }, true);
-  each(v.m, 3, (r) => { if (r[2] !== null && !(typeof r[2] === 'string' && UUID.test(r[2]))) { refuse('range'); } }, true);
+  each(v.m, 3, (r) => { if (r[2] !== null && !isGroupId(r[2])) { refuse('range'); } }, true);
   each(v.g, 3, (r) => { if (typeof r[2] !== 'string' || ![...r[2]].length || [...r[2]].length > 40 || untrimmed(r[2]) || badText(r[2])) { refuse('range'); } }, false);
   const day = (r) => { if (!int(r[2]) || r[2] > LIMITS.maxDay) { refuse('range'); } };
   each(v.x.r, 3, day, true);
@@ -138,4 +145,75 @@ export function fromMergeForm(merge, { nowDay }) {
     }
   }
   return rec;
+}
+
+export function parseMarker(text) {
+  const rec = parsePlaintext(text, ['h', 't', 'v']);
+  table(rec.h, LIMITS.hosts, (e) => [...e].length <= 64 && !badText(e));
+  if (!isObject(rec.t)) { refuse('bad-shape'); }
+  if (Object.keys(rec.t).length > MARKER_LIMIT) { refuse('limit'); }
+  const used = new Set();
+  for (const [key, turn] of Object.entries(rec.t)) {
+    used.add(rowHost(key, rec.h.length));
+    if (!int(turn)) { refuse('range'); }
+  }
+  if (used.size !== rec.h.length) { refuse('unused'); }
+  return rec;
+}
+
+// Local marker maps use real host ids, never the record's table indices.
+function markerRecord(markers) {
+  if (!isObject(markers)) { refuse('bad-shape'); }
+  const hosts = new Set();
+  for (const [key, turn] of Object.entries(markers)) {
+    const at = key.indexOf(LF);
+    if (at < 0) { refuse('bad-key'); }
+    const host = key.slice(0, at);
+    table([host], 1, (e) => [...e].length <= 64 && !badText(e));
+    rowHost(`0${LF}${key.slice(at + 1)}`, 1);
+    if (!int(turn)) { refuse('range'); }
+    hosts.add(host);
+  }
+  const h = [...hosts].sort();
+  const t = Object.fromEntries(Object.entries(markers).map(([key, turn]) => {
+    const at = key.indexOf(LF);
+    return [`${h.indexOf(key.slice(0, at))}${LF}${key.slice(at + 1)}`, turn];
+  }));
+  return { h, t, v: 1 };
+}
+
+export function encodeMarkers(markers) {
+  const text = canonical(markerRecord(markers));
+  parseMarker(text);
+  return text;
+}
+
+export function decodeMarkers(text) {
+  const rec = parseMarker(text);
+  return Object.fromEntries(Object.entries(rec.t).map(([key, turn]) => {
+    const at = key.indexOf(LF);
+    return [rec.h[Number(key.slice(0, at))] + key.slice(at), turn];
+  }));
+}
+
+// The union can exceed a wire limit: keep it locally and fit only when writing.
+export function mergeMarkerRecords(a, b) {
+  return mergeMarkers(decodeMarkers(a), decodeMarkers(b));
+}
+
+export function fitMarkers(markers, { ended = {}, rowOrder = [] } = {}) {
+  markerRecord(markers);
+  if (!isObject(ended) || !Array.isArray(rowOrder) || rowOrder.some((k) => typeof k !== 'string')) { refuse('bad-shape'); }
+  for (const day of Object.values(ended)) { if (!int(day) || day > LIMITS.maxDay) { refuse('range'); } }
+  const position = new Map(rowOrder.map((key, index) => [key, index]));
+  const cmp = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+  const keys = Object.keys(markers).sort((a, b) => {
+    const ae = Object.hasOwn(ended, a), be = Object.hasOwn(ended, b);
+    return Number(be) - Number(ae) || (ae && be ? ended[a] - ended[b] : 0)
+      || (position.get(b) ?? rowOrder.length) - (position.get(a) ?? rowOrder.length) || cmp(a, b);
+  });
+  const omitted = keys.slice(0, Math.max(0, keys.length - MARKER_LIMIT));
+  const keep = Object.fromEntries(Object.entries(markers).filter(([key]) => !omitted.includes(key)));
+  if (markerRecord(keep).h.length > LIMITS.hosts) { return { text: null, fullySynced: false, omitted: [], reason: 'limit' }; }
+  return { text: encodeMarkers(keep), fullySynced: omitted.length === 0, omitted };
 }

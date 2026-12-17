@@ -1,0 +1,6 @@
+{"Order":100,"Args":[],"Code":2,"Text":"app-package-machine: expected exactly one --pe FILE or --package FILE.","Usage":[
+  "  app-package-machine (--pe FILE | --package FILE)",
+  "      Reads only PE/COFF architecture metadata; packages use exactly",
+  "      lib/app/AgentBridge.exe. Does not load, execute, extract or verify signatures.",
+  "      Exit 0: machine queried; 1: missing entry/non-PE; 2: arguments/input error."
+]}

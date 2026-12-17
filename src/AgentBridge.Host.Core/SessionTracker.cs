@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using AgentBridge.Host.Core.Discovery;
 using AgentBridge.Host.Core.Parsing;
@@ -17,6 +18,13 @@ internal sealed class SessionTracker
     TranscriptObservation? _transcriptObservation;
     readonly SessionState _state = new();
     readonly TranscriptParser _parser;
+    readonly AssistantReceiptSink? _receiptSink;
+    readonly MainTextReadIssuer? _mainTextIssuer;
+    MainTextPublication? _observedMainText;
+    MainTextEnvelope? _candidateMainText;
+    Guid? _mainEpoch;
+    string? _mainLineage;
+    long _mainPosition;
     TranscriptTail? _tail;
     ClaudeSubagents? _subagents;
     Workspace? _workspace;
@@ -26,6 +34,7 @@ internal sealed class SessionTracker
     string? _lastShown;
     DateTimeOffset? _lastUpdatedAt;
     IReadOnlyList<Subagent>? _lastSubagents;
+    (long? Bytes, string? Unavailable, TranscriptObservation? Observation)? _lastTranscript;
     DateTimeOffset _firstSeen;
     // The last session built, and the nested agents' records it was built with.
     Session? _built;
@@ -42,11 +51,13 @@ internal sealed class SessionTracker
     // when it could not (not working, or already showing another attention).
     (SessionStatus Effective, DateTimeOffset? LastEvent, bool Background, IReadOnlyList<Subagent>? Subagents, int? More)? _stall;
 
-    public SessionTracker(DiscoveredSession discovered, SessionSourceOptions options, TimeProvider time, string? hostId = null)
+    public SessionTracker(DiscoveredSession discovered, SessionSourceOptions options, TimeProvider time, string? hostId = null,
+        MainTextReadIssuer? mainTextIssuer = null, AssistantMessageJournal? assistantJournal = null)
     {
         _options = options;
         _time = time;
         _hostId = hostId;
+        _mainTextIssuer = mainTextIssuer;
         Discovered = discovered;
         _firstSeen = time.GetUtcNow();
         _parser = discovered.Agent switch
@@ -55,6 +66,11 @@ internal sealed class SessionTracker
             AgentKind.Claude => new ClaudeParser(_state, time),
             _ => new CodexParser(_state, time),
         };
+        if (mainTextIssuer is not null) { _parser.MainTextPublished += ObserveMainText; }
+        if (assistantJournal is not null && discovered.Agent == AgentKind.Copilot)
+        {
+            _receiptSink = new(discovered.Id, assistantJournal, _parser, options.Log ?? (_ => { }));
+        }
     }
 
     public DiscoveredSession Discovered { get; private set; }
@@ -64,6 +80,60 @@ internal sealed class SessionTracker
     // Tests: the transcript being followed.
     internal TranscriptTail? Tail => _tail;
     internal SessionState State => _state;
+    internal MainTextEnvelope? MainTextEnvelope { get; private set; }
+
+    void InvalidateMainText()
+    {
+        _observedMainText = _state.MainText;
+        _candidateMainText = MainTextEnvelope = null;
+        _mainEpoch = null;
+        _mainLineage = null;
+        _mainPosition = 0;
+    }
+
+    void ObserveMainText(MainTextPublication publication)
+    {
+        if (publication.Record is not { CompletePrefix: true } record || record.Start < 0 || record.End <= record.Start)
+        {
+            InvalidateMainText();
+            return;
+        }
+        if (_mainEpoch != record.ReadEpoch)
+        {
+            _mainEpoch = record.ReadEpoch;
+            _mainLineage = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+            _mainPosition = 0;
+        }
+        if (record.Start < _mainPosition || record.End <= _mainPosition) { InvalidateMainText(); return; }
+        _mainPosition = record.End;
+        _candidateMainText = null;
+        // Live occurrences reserve separately; reconstruction reserves only its validated final snapshot.
+        if (record.Kind == TranscriptReadKind.Append)
+        {
+            _observedMainText = publication;
+            _candidateMainText = _mainTextIssuer!.Issue(Discovered.Id, publication.Text,
+                new(_mainLineage!, record.End), MainTextLineage.Append);
+        }
+    }
+
+    void FinishMainText()
+    {
+        if (_mainTextIssuer is null) { return; }
+        if (Discovered.TranscriptPath is null || !TranscriptRead || !TranscriptComplete
+            || _state.MainText is not { Record: { CompletePrefix: true } record } publication
+            || _mainLineage is null || record.ReadEpoch != _mainEpoch || record.End != _mainPosition)
+        {
+            InvalidateMainText();
+            return;
+        }
+        if (!ReferenceEquals(publication, _observedMainText))
+        {
+            _observedMainText = publication;
+            _candidateMainText = _mainTextIssuer.Issue(Discovered.Id, publication.Text,
+                new(_mainLineage, record.End), MainTextLineage.Unknown);
+        }
+        MainTextEnvelope = _candidateMainText;
+    }
 
     // The shells judged older than the stale limit, by id and the mark they were judged at, which the source keeps in its
     // state file so a host restart does not start their watch again (#4571).
@@ -71,6 +141,16 @@ internal sealed class SessionTracker
     internal void RestoreAgedShells(IEnumerable<KeyValuePair<string, DateTimeOffset>> aged) => _state.Background.RestoreAged(aged);
 
     public Session Update(DiscoveredSession discovered)
+    {
+        try { return UpdateCore(discovered); }
+        catch
+        {
+            InvalidateMainText();
+            throw;
+        }
+    }
+
+    Session UpdateCore(DiscoveredSession discovered)
     {
         TranscriptRead = false;
         TranscriptComplete = false;
@@ -88,13 +168,14 @@ internal sealed class SessionTracker
             {
                 _transcriptSize = size;
                 _transcriptObservation = new(_time.GetUtcNow(), "file-size", _hostId);
-                changed = true;
+                changed |= pathChanged || SizeShows(size.Bytes, size.Unavailable);
             }
         }
         if (discovered.TranscriptPath is { } path)
         {
             if (_tail is null || !string.Equals(_tail.Path, path, StringComparison.Ordinal))
             {
+                InvalidateMainText();
                 _tail = new TranscriptTail(path, _options);
                 _subagents = null;
                 _nested = [];
@@ -105,7 +186,8 @@ internal sealed class SessionTracker
             // the parser has moved though the read says it failed. A transcript that stays
             // unreadable is rebuilt each pass, which is rare and costs no revision (the JSON is
             // the same).
-            var outcome = _tail.Read(_parser);
+            var outcome = _tail.Read(_receiptSink is null ? _parser : _receiptSink);
+            _receiptSink?.Finish(outcome);
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);
             TranscriptComplete = _tail.Complete;
             changed |= outcome is TailOutcome.Appended or TailOutcome.Restarted or TailOutcome.Unreadable;
@@ -122,6 +204,7 @@ internal sealed class SessionTracker
                 if (!nested.SequenceEqual(_nested)) { (_nested, changed) = (nested, true); }
             }
         }
+        FinishMainText();
         if (discovered.StateDirectory is { } dir)
         {
             var workspace = _workspace;
@@ -198,17 +281,34 @@ internal sealed class SessionTracker
     // were, so no upsert goes out for it. A sub-agent's line changing alone is not such a
     // change either (subagents.md §5): busy delegates would flood upserts. The line shown
     // stays as it was until something else changes.
+    //
+    // The transcript's size alone is not such a change either (#7703 P14): every append moves it, mostly with nothing
+    // a client shows, and each one woke every session subscriber and the fleet roster. Any change shown carries the
+    // size as it is then; alone it is shown once it shrank, became readable or not, or grew TranscriptStep or more
+    // since the size last shown, so the size published is never more than that behind.
     Session Settle(Session built)
     {
-        var shown = JsonSerializer.Serialize(built with { UpdatedAt = default, Subagents = WithoutLines(built.Subagents) }, ProtocolJson.Options);
-        if (_lastShown == shown && _lastUpdatedAt is { } kept) { return built with { UpdatedAt = kept, Subagents = _lastSubagents }; }
+        var shown = JsonSerializer.Serialize(built with
+        {
+            UpdatedAt = default, Subagents = WithoutLines(built.Subagents), TranscriptBytes = null, TranscriptBytesUnavailable = null, TranscriptObservation = null,
+        }, ProtocolJson.Options);
+        if (_lastShown == shown && _lastUpdatedAt is { } kept && _lastTranscript is { } size && !SizeShows(built.TranscriptBytes, built.TranscriptBytesUnavailable))
+        {
+            return built with { UpdatedAt = kept, Subagents = _lastSubagents, TranscriptBytes = size.Bytes, TranscriptBytesUnavailable = size.Unavailable, TranscriptObservation = size.Observation };
+        }
         // A change the transcript did not date (a registration's status, say) is dated now.
         if (_lastUpdatedAt is { } previous && built.UpdatedAt <= previous) { built = built with { UpdatedAt = _time.GetUtcNow() }; }
         _lastShown = shown;
         _lastUpdatedAt = built.UpdatedAt;
         _lastSubagents = built.Subagents;
+        _lastTranscript = (built.TranscriptBytes, built.TranscriptBytesUnavailable, built.TranscriptObservation);
         return built;
     }
+
+    internal const long TranscriptStep = 1024 * 1024;
+
+    bool SizeShows(long? bytes, string? unavailable) => _lastTranscript is not { } last || unavailable != last.Unavailable
+        || (bytes, last.Bytes) switch { ({ } now, { } was) => now < was || now - was >= TranscriptStep, (null, null) => false, _ => true };
 
     static IReadOnlyList<Subagent>? WithoutLines(IReadOnlyList<Subagent>? list) =>
         list is null ? null : [.. list.Select(a => a with { Line = null })];
@@ -389,6 +489,7 @@ internal sealed class SessionTracker
         return new Session
         {
             BackgroundUnaged = rawShells != shells ? Protocol.Background.Of(agents, rawShells) : null,
+            TurnStartedAt = _state.TurnId is null ? null : _state.TurnStartedAt,
             Id = d.Id,
             Machine = _hostId,
             Owner = _hostId is null ? null : new(),
@@ -396,6 +497,12 @@ internal sealed class SessionTracker
             Finished = _hostId is null ? null : new(),
             Agent = d.Agent,
             Title = Text.Title(title),
+            NamedTitle = d.Agent switch
+            {
+                AgentKind.Copilot => ws is { UserNamed: true } ? ws.Name : null,
+                AgentKind.Claude => _state.CustomTitle,
+                _ => null,
+            },
             Cwd = ws?.Cwd ?? _state.Cwd ?? reg?.WorkingDirectory,
             Repository = ws?.Repository ?? _state.Repository,
             Branch = ws?.Branch ?? _state.Branch,
@@ -405,6 +512,7 @@ internal sealed class SessionTracker
             Status = effective,
             StatusSince = since,
             UpdatedAt = _state.UpdatedAt ?? reg?.Updated ?? ws?.UpdatedAt ?? _firstSeen,
+            AnsweredAt = _state.AnsweredAt,
             ProcessId = d.ProcessId,
             TranscriptBytes = _transcriptSize?.Bytes,
             TranscriptBytesUnavailable = _transcriptSize?.Unavailable,
@@ -430,6 +538,7 @@ internal sealed class SessionTracker
                 Turn = _state.TurnId,
                 ResponseTurn = (ownResponse ?? (source?.Response is null ? response : null)) is null ? null : _state.ResponseTurn,
                 ResponseId = (ownResponse ?? (source?.Response is null ? response : null)) is null ? null : _state.ResponseId,
+                ResponseRef = (ownResponse ?? (source?.Response is null ? response : null)) is null ? null : _state.ResponseRef,
                 TurnCount = _state.Seen ? Math.Max(0, _state.Prompts - (effective == SessionStatus.Idle || _state.UncountedTurn ? 0 : 1)) : null,
                 Compactions = _state.Seen ? _state.Compactions : null,
                 Background = Protocol.Background.Of(agents, shells),

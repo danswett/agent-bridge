@@ -18,15 +18,37 @@ public sealed class DeliveryQueueStoreTests : IDisposable
         if (!OperatingSystem.IsWindows()) { return; }
         var item = Item() with { At = DateTimeOffset.UnixEpoch.AddTicks(1), Process = new(42, DateTimeOffset.UnixEpoch.AddTicks(1234567)) };
         var store = new DeliveryQueueStore(folder);
-        store.Save(item); store.Save(item);
+        Assert.True(store.Save(item)); Assert.True(store.Save(item with { At = item.At.AddMinutes(1) }));
         var bytes = File.ReadAllBytes(Assert.Single(Directory.GetFiles(Path.Combine(folder, "delivery-queue"))));
         Assert.DoesNotContain(item.Body, Encoding.UTF8.GetString(bytes));
-        Assert.Equal(item, Assert.Single(new DeliveryQueueStore(folder).ReadAll()));
-        Assert.Throws<InvalidDataException>(() => store.Save(item with { Body = "different" }));
+        Assert.Equal(item, Assert.Single(new DeliveryQueueStore(folder).ReadAll(Assert.Fail)));
+        Assert.False(store.Save(item with { Body = "different" }));
         store.Remove(item.Request);
-        Assert.Empty(store.ReadAll());
+        Assert.Empty(store.ReadAll(Assert.Fail));
     }
 
+    // #6809 A2: queued is durable only after the write-through, no-replace rename. Save and the mailbox publish both use it,
+    // and a failed publish saves nothing and files no mail, so no durable queued can follow.
+    [Fact]
+    public void Save_and_the_mailbox_publish_through_the_durable_rename_and_fail_closed()
+    {
+        const string session = "0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b";
+        var item = Item() with { Target = session, Address = session };
+        List<string> published = [];
+        DeliveryQueueStore.PublishOverride.Value = (_, path) => { published.Add(Path.GetFileName(path)); return false; };
+        try
+        {
+            var store = new DeliveryQueueStore(folder);
+            if (!OperatingSystem.IsWindows()) { Assert.Throws<PlatformNotSupportedException>(() => store.Save(item)); Assert.Empty(published); return; }
+            Assert.Throws<IOException>(() => store.Save(item));
+            using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { });
+            Assert.Throws<IOException>(() => new MailboxStore(folder, journal, store, _ => { }).Accept(item, "agent", "normal"));
+            Assert.False(journal.MailboxOwns(item.Request));
+            Assert.Equal(Enumerable.Repeat(item.Request.ToString("N") + ".bin", 2), published);
+            Assert.Empty(Directory.GetFiles(Path.Combine(folder, "delivery-queue")));
+        }
+        finally { DeliveryQueueStore.PublishOverride.Value = null; }
+    }
     [Fact]
     public void A_damaged_payload_never_becomes_a_deliverable_record()
     {
@@ -34,7 +56,10 @@ public sealed class DeliveryQueueStoreTests : IDisposable
         var item = Item(); var store = new DeliveryQueueStore(folder); store.Save(item);
         var file = Assert.Single(Directory.GetFiles(Path.Combine(folder, "delivery-queue")));
         File.WriteAllBytes(file, [1, 2, 3]);
-        Assert.Throws<CryptographicException>(() => new DeliveryQueueStore(folder).ReadAll());
+        Assert.False(store.Save(item));
+        var good = Item(); store.Save(good); List<string> logs = []; List<Guid> unavailable = [];
+        Assert.Equal(good, Assert.Single(new DeliveryQueueStore(folder).ReadAll(logs.Add, unavailable.Add)));
+        Assert.Equal([item.Request], unavailable); Assert.Single(logs);
     }
 
     [Theory]

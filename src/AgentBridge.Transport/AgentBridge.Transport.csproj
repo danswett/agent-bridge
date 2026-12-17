@@ -9,6 +9,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\AgentBridge.Protocol\AgentBridge.Protocol.csproj" />
     <!-- DPAPI for device keys on Windows without a TPM. Every call is behind an OS check. -->
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.2" />
   </ItemGroup>
@@ -17,6 +18,9 @@
     <InternalsVisibleTo Include="AgentBridge.Transport.Tests" />
     <!-- The pipe serves requests as a channel does, progress included (ServedRequest). -->
     <InternalsVisibleTo Include="AgentBridge.Local" />
+    <!-- The host composes RelayMessageConnection on its relay socket behind relayMessages.enabled (#5671). -->
+    <InternalsVisibleTo Include="agent-bridge-host" />
+    <InternalsVisibleTo Include="AgentBridge.Host.Tests" />
   </ItemGroup>
 
 </Project>

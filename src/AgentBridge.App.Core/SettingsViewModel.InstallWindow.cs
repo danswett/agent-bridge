@@ -24,10 +24,11 @@ public sealed partial class SettingsViewModel
             Save(value switch
             {
                 2 => p with { InstallHold = true },
-                1 => p with { InstallHold = false, InstallWindowStart = "00:00", InstallWindowEnd = "00:00" },
-                // Back to the window: the hours a person set and kept through a hold stay; all day gives way to the default.
+                // Any time is the default: unset, so a later default reaches it too.
+                1 => p with { InstallHold = false, InstallWindowStart = null, InstallWindowEnd = null },
+                // The window: the hours a person set and kept through a hold stay; from all day, the offered default hours.
                 _ => InstallWindow.Of(p with { InstallHold = false }).AllDay
-                    ? p with { InstallHold = false, InstallWindowStart = null, InstallWindowEnd = null }
+                    ? p with { InstallHold = false, InstallWindowStart = InstallWindow.DefaultStart.ToString("HH:mm"), InstallWindowEnd = InstallWindow.DefaultEnd.ToString("HH:mm") }
                     : p with { InstallHold = false },
             });
         }
@@ -43,6 +44,8 @@ public sealed partial class SettingsViewModel
     void SetInstallTime(TimeSpan value, bool start)
     {
         var window = InstallWindow.Of(prefs());
+        // Loading or refreshing a picker is not an edit, including saved equal endpoints (#4867).
+        if (value == (start ? window.Start : window.End).ToTimeSpan() || window.Held || window.AllDay) { return; }
         var other = start ? window.End : window.Start;
         if (value >= TimeSpan.Zero && value < TimeSpan.FromDays(1) && new TimeOnly(value.Hours, value.Minutes) is var chosen && chosen != other)
         {

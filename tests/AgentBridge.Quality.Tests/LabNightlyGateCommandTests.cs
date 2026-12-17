@@ -1,3 +1,7 @@
+using System.Diagnostics;
+using System.Text.Json;
+using YamlDotNet.RepresentationModel;
+
 namespace AgentBridge.Quality.Tests;
 
 public sealed class LabNightlyGateCommandTests : IDisposable
@@ -31,6 +35,20 @@ public sealed class LabNightlyGateCommandTests : IDisposable
         Directory.CreateDirectory(lab);
         foreach (var name in new[] { "provision.ps1", "run.ps1" })
             File.WriteAllText(Path.Combine(lab, name), "throw 'synthetic dependency must never execute'");
+    }
+
+    [Fact]
+    public void The_light_job_builds_the_native_verdict_when_only_lab_nightly_is_selected()
+    {
+        var repo = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(repo, ".github", "workflows", "ci.yml"))));
+        var steps = ((YamlSequenceNode)yaml.Documents[0].RootNode["jobs"]["light-dotnet"]["steps"]).Children.Cast<YamlMappingNode>();
+        foreach (var name in new[] { ".NET for the native Quality command callers", "Restore native Quality dependencies from main's product cache", "dotnet build tools/AgentBridge.Quality -c Release" })
+        {
+            var step = Assert.Single(steps, s => s.Children.TryGetValue("name", out var label) && label.ToString() == name);
+            Assert.Contains("contains(fromJSON(env.SUITES), 'lab-nightly')", step["if"].ToString());
+        }
     }
 
     [Theory]
@@ -190,6 +208,177 @@ public sealed class LabNightlyGateCommandTests : IDisposable
             foreach (var hold in Holds.Append("ppe-relay")) Assert.Contains("- " + hold + " (", result.Text);
         }
         finally { Environment.SetEnvironmentVariable(name, previous); }
+    }
+
+    [Theory]
+    [InlineData("schedule", "staging", "")]
+    [InlineData("workflow_dispatch", "staging", "v0.1.600")]
+    [InlineData("workflow_dispatch", "ppe", "")]
+    [Trait("Category", "Process")]
+    public async Task The_workflow_propagates_native_refusal_without_publishing_clearance_or_a_run_id(string trigger, string relay, string cut)
+    {
+        var repo = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(repo, ".github", "workflows", "lab-nightly.yml"))));
+        var document = (YamlMappingNode)yaml.Documents[0].RootNode;
+        var jobs = (YamlMappingNode)document.Children[new YamlScalarNode("jobs")];
+        var gate = (YamlMappingNode)jobs.Children[new YamlScalarNode("gate")];
+        var steps = (YamlSequenceNode)gate.Children[new YamlScalarNode("steps")];
+        var step = Assert.Single(steps.Children.OfType<YamlMappingNode>(), s =>
+            s.Children.TryGetValue(new YamlScalarNode("id"), out var id) && ((YamlScalarNode)id).Value == "gate");
+        var body = ((YamlScalarNode)step.Children[new YamlScalarNode("run")]).Value!;
+        // Use this test build's binary; the workflow's Release build is a separate step.
+        body = body.Replace("tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll",
+            "'" + typeof(Program).Assembly.Location.Replace("'", "''") + "'", StringComparison.Ordinal);
+        var outputFile = Path.Combine(root, "github-output");
+        var start = new ProcessStartInfo("pwsh")
+        {
+            WorkingDirectory = repo,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        foreach (var argument in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", body })
+            start.ArgumentList.Add(argument);
+        foreach (var (name, value) in new Dictionary<string, string>
+        {
+            ["RELAY"] = relay,
+            ["CUT"] = cut,
+            ["EVENT"] = trigger,
+            ["REF"] = "refs/heads/main",
+            ["REPO"] = "danswett/agent-bridge",
+            ["GH_RUN_ID"] = "41973345451",
+            ["GH_RUN_ATTEMPT"] = "1",
+            ["GITHUB_OUTPUT"] = outputFile
+        })
+            start.Environment[name] = value;
+        using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        try { await process.WaitForExitAsync(timeout.Token); }
+        finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        Assert.Equal(1, process.ExitCode);
+        var text = await stdout;
+        Assert.Contains("The lab nightly is refused before any sign-in, cut or Azure call:", text);
+        foreach (var hold in Holds) Assert.Contains("- " + hold + " (", text);
+        Assert.Empty(await stderr);
+        Assert.False(File.Exists(outputFile), "The held gate must leave both workflow outputs unset.");
+    }
+
+    [Fact]
+    public void The_gate_restores_the_hosted_product_cache_into_the_builds_package_directory()
+    {
+        var repo = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        YamlMappingNode[] Steps(string workflow, string job)
+        {
+            var yaml = new YamlStream();
+            yaml.Load(new StringReader(File.ReadAllText(Path.Combine(repo, ".github", "workflows", workflow))));
+            return ((YamlSequenceNode)yaml.Documents[0].RootNode["jobs"][job]["steps"])
+                .Children.Cast<YamlMappingNode>().ToArray();
+        }
+        var product = Steps("ci.yml", "product");
+        var source = Assert.Single(product, s => s.Children.TryGetValue("id", out var id) && id.ToString() == "nuget");
+        var save = Assert.Single(product, s => s.Children.TryGetValue("uses", out var uses) &&
+            uses.ToString().StartsWith("actions/cache/save@", StringComparison.Ordinal));
+        var gate = Steps("lab-nightly.yml", "gate");
+        var restore = Assert.Single(gate, s => s.Children.TryGetValue("uses", out var uses) &&
+            uses.ToString().StartsWith("actions/cache/restore@", StringComparison.Ordinal));
+        var build = Assert.Single(gate, s => s.Children.TryGetValue("name", out var name) && name.ToString() == "Build the native gate");
+        var hostedKey = source["with"]["key"].ToString()
+            .Replace("${{ github.job }}", "product", StringComparison.Ordinal)
+            .Replace("${{ runner.environment == 'self-hosted' && 'ab-ci-' || '' }}", "", StringComparison.Ordinal);
+        Assert.Equal(hostedKey, restore["with"]["key"].ToString());
+        Assert.Equal("${{ steps.nuget.outputs.cache-primary-key }}", save["with"]["key"].ToString());
+        Assert.Equal(save["with"]["path"].ToString(), restore["with"]["path"].ToString());
+        Assert.Equal(restore["with"]["path"].ToString(), build["env"]["NUGET_PACKAGES"].ToString());
+        Assert.False(((YamlMappingNode)restore["with"]).Children.ContainsKey("restore-keys"));
+        Assert.DoesNotContain(gate, s => s.Children.TryGetValue("uses", out var uses) &&
+            uses.ToString().StartsWith("actions/cache/save@", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("41973345451", "sha256:", "n00000jaqd8b", 1)]
+    [InlineData("0", "sha256:", "n00000jaqd8b", 2)]
+    [InlineData("41973345451", "sha256:", "", 2)]
+    [InlineData("41973345451", "SHA256:", "n00000jaqd8b", 2)]
+    public void Verdict_mode_never_passes_missing_roles_or_unverified_cut_inputs(string ciRun, string prefix, string runId, int expected)
+    {
+        using var output = new StringWriter();
+        var code = Program.Run(["lab-nightly-gate", "--verdict", "--results-dir", root,
+            "--run-id", runId, "--cut-id", "v0.1.600",
+            "--sha", "0123456789abcdef0123456789abcdef01234567", "--relay", "staging",
+            "--ci-run", ciRun, "--x64-digest", prefix + new string('a', 64),
+            "--arm64-digest", "sha256:" + new string('b', 64)], output);
+        Assert.Equal(expected, code);
+        if (code == 2)
+            Assert.StartsWith("lab-nightly-gate:", output.ToString());
+        else
+        {
+            using var json = JsonDocument.Parse(output.ToString());
+            Assert.Equal("invalid", json.RootElement.GetProperty("outcome").GetString());
+            Assert.Equal(2, json.RootElement.GetProperty("reasons").GetArrayLength());
+            Assert.All(json.RootElement.GetProperty("roles").EnumerateObject(),
+                role => Assert.Equal("missing", role.Value.GetString()));
+        }
+    }
+
+    [Theory]
+    [InlineData("", "", "pass")]
+    [InlineData("outcome", "fail", "fail")]
+    [InlineData("outcome", "invalid", "invalid")]
+    [InlineData("source.run.id", "41973345452", "invalid")]
+    [InlineData("build.digests", "other", "invalid")]
+    [InlineData("relay.digestAtEnd", "other", "invalid")]
+    [InlineData("relay.digestAtStart", "other", "invalid")]
+    [InlineData("updatePair.to.version", "0.1.599", "invalid")]
+    [InlineData("steps", "missing", "invalid")]
+    [InlineData("steps", "skipped", "invalid")]
+    [InlineData("steps", "duplicate", "invalid")]
+    public void Verdict_requires_bound_results_complete_steps_and_a_real_update(string field, string value, string expected)
+    {
+        foreach (var role in new[] { "win-x64", "win-arm64" })
+        {
+            var result = System.Text.Json.Nodes.JsonNode.Parse("""
+                {"schemaVersion":1,"runId":"n00000jaqd8b","cutId":"v0.1.600",
+                 "source":{"run":{"id":41973345451}},"build":{"sha":"0123456789abcdef0123456789abcdef01234567"},
+                 "coverageVersion":"v1","agentMode":"simulated","outcome":"pass",
+                 "relay":{"target":"staging","digestAtStart":"one","digestAtEnd":"one"},
+                 "updatePair":{"from":{"version":"0.1.599"},"to":{"version":"0.1.600"}}}
+                """)!;
+            result["role"] = role;
+            result["architecture"] = role == "win-x64" ? "x64" : "arm64";
+            result["build"]!["digests"] = JsonSerializer.SerializeToNode(new[] { "sha256:" + new string(role == "win-x64" ? 'a' : 'b', 64) });
+            result["steps"] = JsonSerializer.SerializeToNode(new[] { "launch", "reply", "answer", "stop", "update" }
+                .Select(name => new { name, outcome = "pass" }));
+            if (role == "win-x64" && field == "outcome" && value == "invalid") result["outcome"] = "fail";
+            if (role == "win-arm64" && field == "steps")
+            {
+                var steps = result["steps"]!.AsArray();
+                if (value == "missing") steps.RemoveAt(4);
+                else if (value == "skipped") steps[4]!["outcome"] = "skipped";
+                else steps.Add(steps[4]!.DeepClone());
+            }
+            else if (role == "win-arm64" && field.Length > 0)
+            {
+                var parts = field.Split('.');
+                var target = result;
+                foreach (var part in parts.SkipLast(1)) target = target[part]!;
+                target[parts[^1]] = value;
+                if (field == "relay.digestAtStart") result["relay"]!["digestAtEnd"] = value;
+            }
+            var folder = Directory.CreateDirectory(Path.Combine(root, "lab-result-" + role)).FullName;
+            File.WriteAllText(Path.Combine(folder, "result.json"), result.ToJsonString());
+        }
+        using var output = new StringWriter();
+        var code = Program.Run(["lab-nightly-gate", "--verdict", "--results-dir", root,
+            "--run-id", "n00000jaqd8b", "--cut-id", "v0.1.600",
+            "--sha", "0123456789abcdef0123456789abcdef01234567", "--relay", "staging",
+            "--ci-run", "41973345451", "--x64-digest", "sha256:" + new string('a', 64),
+            "--arm64-digest", "sha256:" + new string('b', 64)], output);
+        Assert.Equal(expected == "pass" ? 0 : 1, code);
+        using var json = JsonDocument.Parse(output.ToString());
+        Assert.Equal(expected, json.RootElement.GetProperty("outcome").GetString());
     }
 
     public void Dispose() => Directory.Delete(root, recursive: true);

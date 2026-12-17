@@ -1,6 +1,6 @@
 # The authenticated channel for a Claude permission-prompt decision (#1003, #3847)
 
-Status: **design, and PR A of four (the host-side broker only); sensitive.** Builds on the hook-side contract in
+Status: **design; PR A (the broker) is merged and B is the host's pipe op, of four; sensitive.** Builds on the hook-side contract in
 [claude-remote-approval.md](claude-remote-approval.md) (agent-bridge #4277), which has no allow path because a decision file is unauthenticated: any
 process of the same user can forge it (#3847: an unauthenticated local file never drives an answer). This note is the channel that fixes that.
 
@@ -11,7 +11,7 @@ The host holds each pending Claude prompt **in memory**. It can be resolved only
 hook asks the host over the local pipe and gets the verdict in the pipe reply. There is no file for an agent to write or replay; the only input to the
 decision is an authenticated device's signed answer.
 
-## PR A (this change): `ClaudeApprovalBroker`, host side, in memory
+## PR A (#4356): `ClaudeApprovalBroker`, host side, in memory
 
 `Register(session, request, command)` returns an awaitable verdict (`allow`, `deny`, or none), or null when refused. `Resolve(principal, session, request, shown, verdict)`, where `shown` is the digest, trusts its caller for the principal and uses the wall clock for the deadline:
 - accepts only **`person:` plus a 32-hex device id**, the relay form; `person:local` (this machine's pipe), any agent, and anything malformed is
@@ -32,20 +32,22 @@ decision is an authenticated device's signed answer.
 - refuses a verdict other than exactly `allow` or `deny`; `Withdraw(session)` ends a session's waits with no verdict.
 
 **Not in this PR:** no pipe op, no hook change, no registration, no tracker listing, no app or push; **nothing constructs the broker** (a test pins
-that no other source mentions it), and the `permissions.claudeApproval` setting does not exist yet, so the feature is off.
+that only B's op mentions it besides), and the `permissions.claudeApproval` setting does not exist yet, so the feature is off.
 
 ## What the broker does not show (stated plainly)
 
 That `person:<id>` really is a person is the existing relay and device-grant authentication of `sessions.answer`, which this reuses and does not
 re-prove. The local pipe's `person:local` is refused here on purpose: a local caller is not shown to be a person, so a person answers through the
-relay or at the machine. That a hook asking over the pipe is the real hook of that session is PR B's job.
+relay or at the machine. That the asker over the pipe is that session's own hook is not shown: B checks only an agent-classified connection holding the session's credential.
 
-## Next PRs (not started)
+## The other PRs (C and D not started)
 
-- **B: the pipe op and the hook client.** The op `approval.wait` takes the event; **the host's caller check is the one `agent.hello` uses** (the
-  session's Windows job and the ancestor rule, #4287, extended in #4302 and #4303), reused and not a new pid walk, so orphaned shells and foreign
-  callers are treated the same in both places. The hook verifies the pipe server is the host before sending anything. Squatting the pipe name
-  or posing as the hook are the risks B must close.
+- **B (the pipe op, this change; the hook client is C): `approval.wait`.** Request `{ "event": "<the hook's raw PermissionRequest event, JSON text, at most 16384 characters>" }`;
+  reply `{ "verdict": "allow" | "deny" | "none", "reason"?: one word }`: **none means the hook shows Claude's own prompt at the machine, never an allow**. The host, not the
+  hook, derives the session, tool, input and request id (16 hex digits of SHA-256 over `session\ntool\ninput`, as `ClaudeApproval.RequestId`) and builds the text shown
+  (after `ShownText.Reveal`: `tool: command` only for `Bash` or `PowerShell` whose other fields are at most a `description` and a `timeout`, each once; otherwise `tool: <raw input>`, so no field is hidden); the broker digests it. The caller check is `agent.hello`'s (#4287, #4302, #4303), reused, and the event's
+  `session_id` must be that credential's session. `none` reasons: `bad-event`, `caller`, `busy`, `truncated` (at once), `timeout`. Off: the op is offered only if the host is
+  handed it; nothing hands it and the setting does not exist. Still to close in C: the hook verifying the pipe server is the host.
 - **C: the listing and the surfaces.** The tracker lists the prompt as answerable (not `atMachine`) when readable and not truncated; `host-answers.md`,
   the app and push follow; the setting `permissions.claudeApproval` (default off) appears here.
 - **D: the live check** from #4277's body, then turning it on.

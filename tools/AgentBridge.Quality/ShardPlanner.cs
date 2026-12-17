@@ -27,6 +27,9 @@ internal sealed record ShardPlan(IReadOnlyList<IReadOnlyList<string>> Shards)
 
 internal static class ShardPlanner
 {
+    // Both reading and generating a plan must reject excessive counts before allocating per-shard state.
+    public const int MostShards = 64;
+
     // What the filter language reads as syntax. A class name holding one is refused: a quietly misread term would drop its tests.
     static readonly char[] FilterSyntax = ['(', ')', '&', '|', '=', '!', '~', '\\'];
 
@@ -44,6 +47,7 @@ internal static class ShardPlanner
     public static ShardPlan Plan(IEnumerable<string> classes, IReadOnlyDictionary<string, double> seconds, int shards)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(shards, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(shards, MostShards);
         var names = classes.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
         foreach (var name in names) { RefuseUnfilterable(name); }
 

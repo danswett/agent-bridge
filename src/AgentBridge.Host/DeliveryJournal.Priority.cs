@@ -9,11 +9,35 @@ public sealed record PriorityCapability(Guid Id, string Principal, GrantIssuer I
     DateTimeOffset NotBefore, DateTimeOffset ExpiresAt, int Hourly = 3);
 public sealed record DeliveryPriorityRequest(
     [property: JsonPropertyName("priority")] string Priority = "normal",
-    [property: JsonPropertyName("reason")] string? Reason = null);
+    [property: JsonPropertyName("reason")] string? Reason = null,
+    [property: JsonPropertyName("topic")] string? Topic = null)
+{
+    internal static DeliveryPriorityRequest Read(JsonElement data)
+    {
+        var priority = data.TryGetProperty("priority", out var p) ? p.ValueKind == JsonValueKind.String ? p.GetString() : null : "normal";
+        var reason = data.TryGetProperty("reason", out var r) && r.ValueKind != JsonValueKind.Null
+            ? r.ValueKind == JsonValueKind.String ? r.GetString() : throw new ArgumentException("bad priority reason") : null;
+        var topic = data.TryGetProperty("topic", out var t) && t.ValueKind != JsonValueKind.Null
+            ? t.ValueKind == JsonValueKind.String ? t.GetString() : throw new ArgumentException("bad topic") : null;
+        Validate(priority, reason, topic);
+        return new(priority!, reason, topic);
+    }
+
+    // #6158: a topic (unsigned, like priority) only lets the same sender's newer offer replace its own unsent one.
+    internal static void Validate(string? priority, string? reason, string? topic = null)
+    {
+        if (priority is not ("normal" or "urgent") ||
+            (priority == "urgent" ? string.IsNullOrWhiteSpace(reason) || reason.Length > 256 || reason.Any(char.IsControl) : reason is not null))
+        { throw new ArgumentException("refused: badPriority: urgent needs a nonblank reason of at most 256 characters without controls"); }
+        if (topic is not null && !System.Text.RegularExpressions.Regex.IsMatch(topic, @"\A[A-Za-z0-9._:-]{1,64}\z"))
+        { throw new ArgumentException("refused: badTopic: topic is 1-64 letters, digits, '.', '_', ':' or '-'"); }
+    }
+}
 internal sealed record PriorityDecision(bool Accepted, string Priority, string? Reason = null);
 
 public sealed partial class DeliveryJournal
 {
+    internal Func<string?>? ReceivingAccount { get; set; }
     readonly List<DeliveryJournalRecord> priorityRecords = [];
     bool priorityQuarantined;
     readonly IPriorityAnchor? anchor;
@@ -80,7 +104,7 @@ public sealed partial class DeliveryJournal
             if (sender.Owner) { return Admit("urgent"); }
             // The smallest active limit governs, so a second, larger capability never widens the quota.
             var cap = priorityRecords.Where(r => r.Reason == "issued").Select(r => r.Capability!).ToArray()
-                .Where(c => c.Principal == sender.Id && c.Audience == receiver && ActivePriority(c, now))
+                .Where(c => c.Principal == sender.Id && c.Audience == receiver && c.Issuer.Account == ReceivingAccount?.Invoke() && ActivePriority(c, now))
                 .OrderBy(c => c.Hourly).FirstOrDefault();
             var spent = priorityRecords.Where(r => r.Reason == "granted" && r.Capability?.Principal == sender.Id &&
                 r.Capability.Audience == receiver && now - r.RecordedAt < TimeSpan.FromHours(1))
@@ -124,7 +148,7 @@ public sealed partial class DeliveryJournal
             NoReentry();
             var cap = priorityRecords.LastOrDefault(r => r.Reason == "consumed" && r.Header.Id == request.ToString("D") &&
                 r.Session == target && r.Capability?.Principal == sender.Id)?.Capability;
-            if (cap is null || sender.Owner || cap.Audience != receiver || !ActivePriority(cap, now)) { return false; }
+            if (cap is null || sender.Owner || cap.Audience != receiver || cap.Issuer.Account != ReceivingAccount?.Invoke() || !ActivePriority(cap, now)) { return false; }
             if (Uncertain || now < priorityRecords[^1].RecordedAt) { return false; }
             // Every successful check is observed time: persist it so a rolled-back clock is refused, even after replay.
             // At most one append per second per receiver bounds the fsync rate; a rollback inside that second is accepted.
@@ -204,8 +228,9 @@ public sealed partial class DeliveryJournal
 
     void UnconfirmedReplay(DeliveryJournalRecord record)
     {
+        Evidence(record);
         var id = (record.Session, record.Header.Id);
-        latest[id] = record;
+        SetLatest(record);
         replayed.Add(id);
         unverified.Add(id);
     }

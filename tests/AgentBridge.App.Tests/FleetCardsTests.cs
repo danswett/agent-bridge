@@ -1,0 +1,95 @@
+using System.Text.Json;
+using AgentBridge.App.Core;
+using AgentBridge.App.Core.FleetView;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+// Fleet F2a (#7651): the Fleet page's cards from this machine's host's fleet.list only, every page of one snapshot; a failed read keeps the
+// machines with nothing confirmed; a card keeps the person's disclosure state and takes its machine's actions from its row.
+[Trait("Category", "Network")]
+public sealed class FleetCardsTests : IAsyncLifetime
+{
+    const string Here = "host-id", There = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Away = "cccccccccccccccccccccccccccccccc";
+    readonly FakeHost localHost = new();
+    readonly FakeTimeProvider clock = new(new DateTimeOffset(2026, 12, 15, 22, 0, 0, TimeSpan.Zero));
+    readonly string cacheFile = Path.Combine(Path.GetTempPath(), "abuc-" + Guid.NewGuid().ToString("N")[..8] + ".json");
+    HostConnection local = null!;
+    MainViewModel main = null!;
+    Func<JsonElement, object?> roster = _ => throw new HostErrorException("refused: not yet");
+    readonly List<JsonElement> asked = [];
+
+    public async Task InitializeAsync()
+    {
+        localHost.On("fleet.list", d => { asked.Add(d.Clone()); return roster(d); });
+        localHost.Start();
+        local = localHost.Connect();
+        var cards = new CardContext { Deliveries = new Deliveries(local, InlineDispatcher.Instance, clock), Folds = new FoldStore(null), Capabilities = () => local.Capabilities, Host = local, Time = clock };
+        main = new MainViewModel(new Machine(Machine.LocalKey, local, cards, null), new UsageViewModel(clock, new UsageCache(cacheFile, clock))) { Time = clock };
+        await Wait.UntilAsync(() => main.LocalMachineId == Here, "hello");
+    }
+
+    public async Task DisposeAsync()
+    {
+        await local.DisposeAsync();
+        await localHost.DisposeAsync();
+        File.Delete(cacheFile);
+    }
+
+    static object Page(int index, int count, int rows, string? next, object[] sessions) => new
+    {
+        machines = new object[]
+        {
+            new { machine = Here, state = "online", machineName = "Studio", complete = true },
+            new { machine = There, state = "online", machineName = "Lab", complete = true },
+            new { machine = Away, state = "offline", machineName = "Laptop", complete = false, lastSeen = "2026-12-15T21:58:00Z" },
+        },
+        sessions,
+        page = new { snapshot = "s1", index, count, rows, next },
+    };
+
+    static object S(string machine, int i) => new { machine, node = $"agent_bridge_{i:x16}", state = "idle", name = $"Task {i}", since = "2026-12-15T21:00:00Z", secondsInState = 60, machineOnline = true };
+
+    [Fact]
+    public async Task Cards_come_from_every_page_of_the_roster_and_a_failed_read_confirms_nothing()
+    {
+        roster = d => d.GetProperty("page").TryGetProperty("cursor", out _)
+            ? Page(1, 2, 8, null, [.. Enumerable.Range(4, 5).Select(i => S(There, i))])
+            : Page(0, 2, 8, "c1", [S(Here, 1), S(There, 2), S(There, 3)]);
+        await main.ReadRosterAsync();
+        Assert.Equal("content", asked[0].GetProperty("include").GetString());
+        Assert.Equal("c1", asked[1].GetProperty("page").GetProperty("cursor").GetString());
+        Assert.Equal("3 machines · 2 online", main.FleetPageSummary);
+        Assert.Equal([("Lab", "Online", "7 sessions"), ("Studio", "Viewing", "1 session"), ("Laptop", "Offline", "Last seen 2m ago")],
+            main.FleetCards.Select(c => (c.Name, c.State, c.Line2)));
+        Assert.Equal("Offline · last seen 2m ago", main.FleetCards[2].HealthText);
+        Assert.Same(main.MachineRows.Single(r => r.Key == Machine.LocalKey), main.FleetCards[1].Actions);
+
+        // A read that fails keeps the same cards, with nothing confirmed and no rows.
+        var lab = main.FleetCards[0];
+        roster = _ => throw new HostErrorException("refused: fleet.list is for an agent connection that has passed agent.hello");
+        await main.ReadRosterAsync();
+        Assert.Same(lab, main.FleetCards[0]);
+        Assert.Equal((FleetViewModel.NotConfirmed, FleetViewModel.NotConfirmed), (lab.Line2, lab.RunningLine));
+        Assert.Empty(lab.RunningRows);
+        Assert.Equal("Last seen 2m ago", main.FleetCards[2].Line2);
+    }
+
+    [Fact]
+    public async Task Running_is_a_disclosure_closed_when_narrow_and_its_state_outlasts_a_refresh()
+    {
+        roster = _ => Page(0, 1, 7, null, [.. Enumerable.Range(1, 7).Select(i => S(There, i))]);
+        main.FleetNarrow = true;
+        await main.ReadRosterAsync();
+        var lab = main.FleetCards.Single(c => c.Name == "Lab");
+        Assert.Equal((false, 0, "Running, 7 sessions, collapsed"), (lab.RunningOpen, lab.RunningRows.Count, lab.RunningName));
+        lab.RunningOpen = true;
+        Assert.Equal((5, "Show all 7"), (lab.RunningRows.Count, lab.ShowAllText));
+        lab.ShowAll();
+        Assert.Equal((7, (string?)null), (lab.RunningRows.Count, lab.ShowAllText));
+        await main.ReadRosterAsync();
+        Assert.Same(lab, main.FleetCards.Single(c => c.Name == "Lab"));
+        Assert.Equal((true, 7), (lab.RunningOpen, lab.RunningRows.Count));
+    }
+}
