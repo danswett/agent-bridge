@@ -13,9 +13,11 @@ namespace AgentBridge.Host;
 // Kept until the form closes or resolves, and reported again over every connection the session is named on (ReportAllAsync, run by the
 // naming KeeperLink reapplies on reconnect), so a host restart forgets nothing still open. A report that fails (the connection going, a
 // form opened while a reconnect was naming) is tried again while the form is open; a refusal is logged and not retried. Nothing is reported
-// on close: the host keeps the entry, and an answer that comes late is settled stale by this keeper's fence, never left waiting.
+// on close to a host that did not say it takes closes (below): that host keeps the entry, and an answer that comes late is settled stale
+// by this keeper's fence, never left waiting.
 // What a form asks: a headless form is on no console, so a host can show it only if told what it asks (IQuestionSource). The host says when
-// it takes that, with "questionContent": true on its keeper.session ack, and only the connection whose ack said so is sent `asked`; every
+// it takes that, with "questionContent": true on its keeper.session ack, and only the connection whose ack said so is sent `asked`, or
+// a close ("closed": true, once the form is gone from the runtime); every
 // other host is sent exactly the five members it always was. Told, never guessed from a refusal: a keeper and its host can be different
 // versions during an update, and a retry without the content on bad-argument would hide a real validation fault on a new host behind a
 // question nobody can read. What a form asks is read once, as it opens, and that same content is replayed to a later host (the adapter may
@@ -27,7 +29,14 @@ internal sealed class KeeperQuestionReports(Guid request, Func<string?> session,
     // Escaping can make text within those caps several times larger as JSON, and a report over one message would never be sent at all.
     // Measured as the channel writes it (ProtocolJson): the channel escapes the text again its own way, whatever wrote it here.
     internal const int MaxAsked = ProtocolJson.MaxMessageBytes - 1024;
-    sealed record Form(string Turn, JsonElement? Asked);
+    // By: the connection whose host answered this form's open `recorded`. A host process is not known across connections, so nothing is
+    // taken as recorded on any other: a close goes only to the connection that recorded the open.
+    sealed class Form(string turn, JsonElement? asked)
+    {
+        public string Turn => turn;
+        public JsonElement? Asked => asked;
+        public IClientChannel? By;
+    }
 
     internal TimeSpan Retry { get; init; } = TimeSpan.FromSeconds(1);
     readonly TimeProvider clock = time ?? TimeProvider.System;
@@ -36,6 +45,7 @@ internal sealed class KeeperQuestionReports(Guid request, Func<string?> session,
     readonly Dictionary<Guid, Form> open = [];
     // The connection the session was last named on, when that naming's ack said the host takes content; otherwise null.
     IClientChannel? taking;
+    CancellationToken life;
 
     // The keeper.session ack of a host that takes `asked` and closes. Only JSON true: a host before this never says it.
     internal static bool TakesContent(JsonElement ack) =>
@@ -43,6 +53,7 @@ internal sealed class KeeperQuestionReports(Guid request, Func<string?> session,
 
     public async Task RunAsync(IAsyncEnumerable<RuntimeEvent> events, CancellationToken ct)
     {
+        life = ct;
         try
         {
             await foreach (var e in events.WithCancellation(ct))
@@ -54,9 +65,9 @@ internal sealed class KeeperQuestionReports(Guid request, Func<string?> session,
                     // An event said twice reports again, as ever, and does not ask the adapter again.
                     var form = said is { } same && same.Turn == turn ? same : new Form(turn, Content(q));
                     lock (gate) { open[q] = form; }
-                    _ = ReportUntilAsync(q, form, ct);
+                    _ = UntilAsync(() => Opened(q, form), () => ReportAsync(current(), q, form, ct), "", ct);
                 }
-                else if (e is { Kind: "question-closed" or "question-resolved", QuestionId: { } done }) { lock (gate) { open.Remove(done); } }
+                else if (e is { Kind: "question-closed" or "question-resolved", QuestionId: { } done }) { Closed(done); }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
@@ -64,7 +75,9 @@ internal sealed class KeeperQuestionReports(Guid request, Func<string?> session,
     }
 
     // Every form still open, over a connection the session was just named on. A connection lost here is the naming's to handle (thrown).
-    // content: that naming's ack (TakesContent), which says what this connection is sent until the session is named again.
+    // content: that naming's ack (TakesContent), which says what this connection is sent until the session is named again. A close owed
+    // to the connection before is dropped with it: this host may be another process that never had the open, and a form still open is
+    // recorded again here before anything is closed on it.
     public async Task ReportAllAsync(IClientChannel over, CancellationToken ct, bool content = false)
     {
         KeyValuePair<Guid, Form>[] all;
@@ -76,26 +89,48 @@ internal sealed class KeeperQuestionReports(Guid request, Func<string?> session,
         foreach (var (q, form) in all) { await ReportAsync(over, q, form, ct); }
     }
 
-    async Task ReportUntilAsync(Guid question, Form form, CancellationToken ct)
+    // A form gone from the runtime. Its close is owed only to the host that recorded its open; one whose open is still being tried is
+    // forgotten (the trying stops), and if that open is answered `recorded` after all, ReportAsync sends the close then.
+    void Closed(Guid question)
+    {
+        IClientChannel on;
+        string turn;
+        lock (gate)
+        {
+            if (!open.Remove(question, out var form) || taking is null || !ReferenceEquals(form.By, taking)) { return; }
+            (on, turn) = (taking, form.Turn);
+        }
+        _ = CloseUntilAsync(on, question, turn);
+    }
+
+    // Tried while `on` is still the connection the session is named on. Answered, recorded or refused, it is not said again.
+    Task CloseUntilAsync(IClientChannel on, Guid question, string turn) => UntilAsync(() => { lock (gate) { return ReferenceEquals(taking, on); } }, async () =>
+    {
+        if (session() is not { Length: > 0 } named) { return; }
+        var (id, runtime) = (question.ToString("D"), epoch.ToString("D"));
+        await SendAsync(on, new { request = request.ToString("D"), session = named, question = id, epoch = runtime, turn, closed = true }, "close", life);
+    }, "'s close", life);
+
+    async Task UntilAsync(Func<bool> wanted, Func<Task> send, string what, CancellationToken ct)
     {
         try
         {
-            while (!ct.IsCancellationRequested && Opened(question, form))
+            while (!ct.IsCancellationRequested && wanted())
             {
                 try
                 {
-                    await ReportAsync(current(), question, form, ct);
+                    await send();
                     return;
                 }
                 catch (Exception e) when (e is IOException or ObjectDisposedException or TimeoutException or InvalidOperationException && !ct.IsCancellationRequested)
                 {
-                    log($"keeper: a form could not be reported to the host yet ({e.GetType().Name}); retrying");
+                    log($"keeper: a form{what} could not be reported to the host yet ({e.GetType().Name}); retrying");
                     await Task.Delay(Retry, clock, ct);
                 }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-        catch (Exception e) { log($"keeper: a form was not reported to the host ({e.GetType().Name})"); }
+        catch (Exception e) { log($"keeper: a form{what} was not reported to the host ({e.GetType().Name})"); }
     }
 
     bool Opened(Guid question, Form form) { lock (gate) { return open.TryGetValue(question, out var f) && ReferenceEquals(f, form); } }
@@ -110,14 +145,30 @@ internal sealed class KeeperQuestionReports(Guid request, Func<string?> session,
         object report = asked is { } content
             ? new { request = request.ToString("D"), session = named, question = id, epoch = runtime, turn = form.Turn, asked = content }
             : new { request = request.ToString("D"), session = named, question = id, epoch = runtime, turn = form.Turn };
+        if (!await SendAsync(over, report, "report", ct)) { return; }
+        bool gone;
+        lock (gate)
+        {
+            form.By = over;
+            // It closed while this report was on its way: the host has it now, so the close it was owed is sent after all (if this
+            // connection is one that takes closes, which CloseUntilAsync asks before it sends).
+            gone = !open.ContainsKey(question);
+        }
+        if (gone) { _ = CloseUntilAsync(over, question, form.Turn); }
+    }
+
+    // True only when the host answered `recorded`. A refusal, bad-argument too, is logged and not sent again, with or without the content.
+    async Task<bool> SendAsync(IClientChannel over, object data, string what, CancellationToken ct)
+    {
         try
         {
-            // A refusal, bad-argument too, is logged and not sent again, with or without the content.
-            var reply = await over.CallAsync(KeeperQuestionOp.Op, report, ct: ct);
-            if (KeeperCommand.Refusal(reply, "recorded") is { } refused) { log($"keeper: the host refused a form's report ({refused})"); }
+            var reply = await over.CallAsync(KeeperQuestionOp.Op, data, ct: ct);
+            if (KeeperCommand.Refusal(reply, "recorded") is not { } refused) { return true; }
+            log($"keeper: the host refused a form's {what} ({refused})");
         }
         catch (Exception refused) when (refused is LocalRefusedException or HostErrorException)
-        { log($"keeper: the host refused a form's report ({refused.GetType().Name})"); }
+        { log($"keeper: the host refused a form's {what} ({refused.GetType().Name})"); }
+        return false;
     }
 
     // What the form asks, as it is sent, or null with one line saying why not. The line names the form and the reason only: a message or an
