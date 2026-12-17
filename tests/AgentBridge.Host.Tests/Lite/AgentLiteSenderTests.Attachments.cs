@@ -1,0 +1,194 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AgentBridge.AgentEnvelope;
+using AgentBridge.Host;
+using AgentBridge.Host.Delivery.Staging;
+using AgentBridge.Host.Lite;
+using AgentBridge.Protocol;
+using Xunit;
+
+// Agent attachments, slice S1 (Chief m59): files an agent sends go into this host's attachment store under the sender's principal, bound
+// into the signed data, and only to a session on this machine.
+public partial class AgentLiteSenderTests
+{
+    sealed class FileDeliver(LiteDelivery result) : ILiteDeliver
+    {
+        public IReadOnlyList<LiteFile>? Files;
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => DeliverAsync(envelope, text, [], ct);
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, CancellationToken ct) { Files = files; return Task.FromResult(result); }
+    }
+
+    sealed class Files : IDisposable
+    {
+        public readonly string Folder = Directory.CreateTempSubdirectory("ab-att-").FullName;
+        public readonly AttachmentStore Store;
+        public Files() => Store = new(new AttachmentOptions { StagingRoot = Path.Combine(Folder, "staging") }, sweep: false);
+        public string Put(string name, byte[] bytes) { var path = Path.Combine(Folder, name); File.WriteAllBytes(path, bytes); return path; }
+        public void Dispose() { Store.Dispose(); try { Directory.Delete(Folder, true); } catch (IOException) { } }
+    }
+
+    static AgentLiteSender WithFiles(Rig r, Files files) =>
+        new(r.Mode, r.Link, _ => r.Live, () => { r.Signed++; return r.Signer; }, OwnStatic, null, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20)) { Files = () => files.Store };
+
+    // The receiver on this host, judging a send to itself; `edit` changes the request on the wire first.
+    static void ReceivingSelf(Rig r, ILiteDeliver deliver, Func<JsonObject, JsonObject>? edit = null)
+    {
+        var receiver = new LiteReceiver(new Mode(), deliver);
+        var channel = new LiteChannel(Self, "host", OwnStatic, Self, Account, true);
+        r.Link.Reply = (req, ct) =>
+        {
+            var json = JsonSerializer.SerializeToNode(req)!.AsObject();
+            return receiver.ReceiveAsync(channel, JsonSerializer.SerializeToElement(edit?.Invoke(json) ?? json), ct);
+        };
+    }
+
+    static bool Held(Files files, IEnumerable<LiteFile> sent, string peer)
+    {
+        var (claim, _) = files.Store.Claim(peer, [.. sent.Select(f => new AttachmentRef { Id = f.Id })]);
+        if (claim is null) { return false; }
+        files.Store.Release(claim);
+        return true;
+    }
+
+    [Fact]
+    public async Task Files_sent_to_a_session_here_are_held_under_the_senders_principal_and_named_to_the_receiver()
+    {
+        using var r = new Rig();
+        using var files = new Files();
+        var deliver = new FileDeliver(new LiteDelivery(true, null));
+        ReceivingSelf(r, deliver);
+        var bytes = new byte[AttachmentLimits.Chunk * 2 + 5];
+        new Random(7).NextBytes(bytes);
+        var a = files.Put("notes.txt", bytes);
+        var b = files.Put("shot.png", [1, 2, 3]);
+
+        var result = await WithFiles(r, files).SendAsync(Caller, new LiteSendInput(Self, "agent-b2", "see these") { Files = [a, b] }, default);
+
+        Assert.Equal(LiteKind.Delivered, result.Kind);
+        Assert.Equal(["notes.txt", "shot.png"], deliver.Files!.Select(f => f.Name));
+        Assert.Equal([bytes.Length, 3L], deliver.Files!.Select(f => f.Size));
+        Assert.Equal(Attachments.Base64Url(System.Security.Cryptography.SHA256.HashData(bytes)), deliver.Files![0].Sha256);
+        Assert.True(Held(files, deliver.Files!, LiteAttachments.Peer(Self, Caller.Session)));
+        Assert.False(Held(files, deliver.Files!, LiteAttachments.Peer(Self, "another-session")));
+    }
+
+    [Fact]
+    public async Task Files_to_another_machine_or_from_a_script_are_refused_before_anything_is_read_or_sent()
+    {
+        using var r = new Rig();
+        using var files = new Files();
+        var path = files.Put("a.txt", [1]);
+        var script = AgentCredential.Script("fixture-credential", Self, "collector", DateTimeOffset.UtcNow);
+
+        var remote = await WithFiles(r, files).SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hi") { Files = [path] }, default);
+        var scripted = await WithFiles(r, files).SendAsync(script, new LiteSendInput(Self, "agent-b2", "hi") { Files = [path] }, default);
+        var unwired = await r.Sender().SendAsync(Caller, new LiteSendInput(Self, "agent-b2", "hi") { Files = [path] }, default);
+
+        foreach (var refused in new[] { remote, scripted, unwired })
+        {
+            Assert.Equal(LiteKind.Refused, refused.Kind);
+            Assert.StartsWith(LiteAttachments.Unsupported, refused.Code);
+            Assert.True(refused.NothingSent);
+        }
+        Assert.Equal(0, r.Link.Opened);
+        Assert.Equal(0, r.Signed);
+    }
+
+    // A receiver that takes no files (an older deliverer, or a typed session) refuses them, and the sender takes its copies back.
+    [Fact]
+    public async Task A_receiver_that_takes_no_files_refuses_them_and_the_sender_discards_its_copies()
+    {
+        using var r = new Rig();
+        using var files = new Files();
+        var plain = new Deliver(new LiteDelivery(true, null));
+        ReceivingSelf(r, plain);
+        IReadOnlyList<LiteFile> sent = [];
+        r.Link.Reply = WrapCapture(r.Link.Reply, json => sent = LiteAttachments.Read(JsonSerializer.SerializeToElement(json))!);
+
+        var result = await WithFiles(r, files).SendAsync(Caller, new LiteSendInput(Self, "agent-b2", "hi") { Files = [files.Put("a.txt", [1, 2])] }, default);
+
+        Assert.Equal((LiteKind.Refused, LiteAttachments.Unsupported), (result.Kind, result.Code));
+        Assert.Null(plain.Text);
+        Assert.Single(sent);
+        Assert.False(Held(files, sent, LiteAttachments.Peer(Self, Caller.Session)));
+    }
+
+    // gpt review: reading up to ten large files takes a while; a credential revoked meanwhile signs nothing and the copies go.
+    [Fact]
+    public async Task A_credential_revoked_while_the_files_are_read_sends_nothing_and_discards_them()
+    {
+        using var r = new Rig();
+        using var files = new Files();
+        var deliver = new FileDeliver(new LiteDelivery(true, null));
+        ReceivingSelf(r, deliver);
+        var checks = 0;
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => ++checks <= 2, () => r.Signer, OwnStatic, null, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20))
+        { Files = () => files.Store };
+
+        var result = await sender.SendAsync(Caller, new LiteSendInput(Self, "agent-b2", "hi") { Files = [files.Put("a.txt", [1, 2])] }, default);
+
+        Assert.Equal((LiteKind.Refused, AgentLiteSender.NoCredential), (result.Kind, result.Code));
+        Assert.Equal(3, checks);
+        Assert.Equal(0, r.Link.Opened);
+        Assert.Equal(0, files.Store.Count);
+    }
+
+    static Func<object, CancellationToken, Task<LiteAck>> WrapCapture(Func<object, CancellationToken, Task<LiteAck>> inner, Action<JsonObject> seen) =>
+        (req, ct) => { seen(JsonSerializer.SerializeToNode(req)!.AsObject()); return inner(req, ct); };
+
+    // The signed data binds each file's name, size and sha256: a request whose file list was changed on the way is not the one signed.
+    [Theory]
+    [InlineData("name")]
+    [InlineData("size")]
+    [InlineData("sha256")]
+    [InlineData("drop")]
+    public async Task A_changed_file_list_is_refused_as_data_the_envelope_did_not_sign(string change)
+    {
+        using var r = new Rig();
+        using var files = new Files();
+        var deliver = new FileDeliver(new LiteDelivery(true, null));
+        ReceivingSelf(r, deliver, json =>
+        {
+            var list = json["attachments"]!.AsArray();
+            var first = list[0]!.AsObject();
+            switch (change)
+            {
+                case "name": first["name"] = "other.txt"; break;
+                case "size": first["size"] = 3; break;
+                case "sha256": first["sha256"] = Attachments.Base64Url(new byte[32]); break;
+                default: json.Remove("attachments"); break;
+            }
+            return json;
+        });
+
+        var result = await WithFiles(r, files).SendAsync(Caller, new LiteSendInput(Self, "agent-b2", "hi") { Files = [files.Put("a.txt", [1, 2])] }, default);
+
+        // Refused before the request is verified, so the sender cannot tell it from a lost answer.
+        Assert.NotEqual(LiteKind.Delivered, result.Kind);
+        Assert.Null(deliver.Files);
+    }
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("""[{"id":"not-a-uuid","name":"a","size":1,"sha256":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]""")]
+    [InlineData("""[{"id":"0b8e5b52-4f1e-4c0e-9d0a-111111111111","name":"a\nb","size":1,"sha256":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]""")]
+    [InlineData("""[{"id":"0b8e5b52-4f1e-4c0e-9d0a-111111111111","name":"a","size":0,"sha256":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]""")]
+    [InlineData("""[{"id":"0b8e5b52-4f1e-4c0e-9d0a-111111111111","name":"a","size":1,"sha256":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},{"id":"0b8e5b52-4f1e-4c0e-9d0a-111111111111","name":"b","size":1,"sha256":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]""")]
+    [InlineData("""{"id":"0b8e5b52-4f1e-4c0e-9d0a-111111111111"}""")]
+    public void A_malformed_file_list_is_unreadable(string list) =>
+        Assert.Null(LiteAttachments.Read(JsonDocument.Parse($$"""{"attachments":{{list}}}""").RootElement));
+
+    [Fact]
+    public void Files_bind_unambiguously_and_none_bind_the_text_alone()
+    {
+        LiteFile F(string name) => new(Guid.NewGuid().ToString("D"), name, 1, Attachments.Base64Url(new byte[32]));
+        Assert.Equal("hi"u8.ToArray(), LiteAttachments.Bind("hi", []));
+        // A name that holds what looks like the next entry does not bind as two files.
+        var one = LiteAttachments.Bind("x", [F($"a 1 1 b\n{Attachments.Base64Url(new byte[32])} 1 1 c")]);
+        var two = LiteAttachments.Bind("x", [F("a 1 1 b"), F("c")]);
+        Assert.NotEqual(one, two);
+        Assert.Equal(0xFF, one[0]);
+        // Ids are not bound, so a retry that puts the same files again under new ids is the same signed data.
+        Assert.Equal(LiteAttachments.Bind("x", [F("a")]), LiteAttachments.Bind("x", [F("a")]));
+    }
+}

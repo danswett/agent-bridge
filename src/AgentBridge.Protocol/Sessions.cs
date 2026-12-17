@@ -940,6 +940,9 @@ public sealed record ReplyRequest
     // Host-only final-effect fence; never supplied by a protocol caller.
     [JsonIgnore]
     public Func<bool>? StillCurrent { get; init; }
+    // Host-only: renews the evidence StillCurrent reads, awaited once the typing turn has come and before StillCurrent is asked.
+    [JsonIgnore]
+    public Func<Task>? RefreshStillCurrent { get; init; }
     // Host-only: a current owner message may reclaim a proven-unsent bridge paste, never a person's draft.
     [JsonIgnore]
     public Func<bool>? OwnerWaiting { get; init; }
@@ -1028,6 +1031,9 @@ public sealed record ReplyResult(AnswerOutcome Outcome, string? Reason = null)
     // Owner (A), Dec 12: the host took its own never-submitted text back out of the box and nothing was recorded since, so the
     // parked sends may be offered again under fresh request ids; the originals stay unconfirmed.
     public const string ResumeCleared = "cleared";
+    // #7261: a whole paste's withheld Enter waits for the same box on a second look a settle window later; the lane stays parked (its wire
+    // error unchanged) and a laneless caller looks once more after the window.
+    public const string ResumeSettling = "composer-settling";
     // The reason prefix of a queued reply appended to an inbox-owned (headless) session's inbox: never typed, read on its next turn.
     public const string InboxQueued = "inbox:";
     // The mode actually used; absent from an older host means Steer.

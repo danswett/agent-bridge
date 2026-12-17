@@ -10,7 +10,7 @@ namespace AgentBridge.Host;
 // ends its runtime. agents.headless.copilot admits new launches only (session-adoption.md section 4): an admitted keeper names, and
 // re-names after a host restart, its session while it is off. Until the path is composed the op refuses, naming the setting while it is off.
 public sealed class KeeperSessionOp(Func<bool> enabled, Func<HeadlessLaunch?> launch, Func<IProtocolChannel, KeeperProcess?>? client = null,
-    Action<Guid, string>? committed = null, Action<Guid, string>? refusedNaming = null)
+    Action<Guid, string>? committed = null, Action<Guid, string>? refusedNaming = null, Func<Guid, Func<string?>, string?>? claim = null)
 {
     public const string Op = "keeper.session";
     // The store's refusal of a keeper naming another session than the one it named (InboxStore.NameSession).
@@ -32,7 +32,9 @@ public sealed class KeeperSessionOp(Func<bool> enabled, Func<HeadlessLaunch?> la
             return Refused("bad-argument", "keeper.session takes exactly a request and a session");
         }
         if (this.client(channel) is not { } keeper) { return Refused(KeeperRegistration.NotSpawned, "the keeper process could not be read"); }
-        var refused = headless.CommitSession(request, keeper.Identity, session);
+        // The commit runs under the launch's claim (HeadlessLauncher.CommitClaimed): a launch given up refuses its keeper's session (given-up).
+        var refused = claim is null ? headless.CommitSession(request, keeper.Identity, session)
+            : claim(request, () => headless.CommitSession(request, keeper.Identity, session));
         if (refused is not null)
         {
             // H2: a keeper naming a second, different session loses its launch's agent credential (Eng ruling, Dec 14).

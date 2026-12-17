@@ -62,6 +62,26 @@ internal static class SessionConsoleImage
     public static string Executable => Current.Executable;
     public static Prepared Prepare() => Current.Prepare();
 
+    // Null, said once, when the copy cannot be prepared: the caller then starts from the installation,
+    // whose running process makes app updates refuse until it ends.
+    internal static Prepared? TryPrepare(string what, Action<string> log, Func<Prepared>? prepare = null)
+    {
+        try { return ConsoleStartup.Runtime(prepare ?? Prepare); }
+        catch (SessionConsoleUnavailableException e)
+        {
+            log($"{what} runtime copy unavailable ({e.InnerException?.Message ?? e.Message}); started from the installation, which blocks app updates while it runs");
+            return null;
+        }
+    }
+
+    // Starts from the copy, leased until start returns (a started process maps the executable, which
+    // keeps Prune off it), or from the installed executable when the copy is unavailable.
+    internal static T Start<T>(string what, string installed, Func<string, T> start, Action<string> log, Func<Prepared>? prepare = null)
+    {
+        using var image = TryPrepare(what, log, prepare);
+        return start(image?.Executable ?? installed);
+    }
+
     internal static Snapshot Describe(string source, string cache)
     {
         source = Path.GetFullPath(source);

@@ -246,7 +246,7 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    starts a headless Copilot session, as `fleet launch --headless` (only Copilot, a workspace that
    is not a new worktree, no effort or context, and only while that host's `agents.headless.copilot`
    is on, the default; another machine refuses it until it can honor the source's start-slot proof).
-   `end_agent_session` has only the narrow agent-started target route below.
+   `end_agent_session` ends any session (optional `machine` and `force`), as `fleet end` below.
    Registration does not restore legacy reply or widen the end route.
 
    **See or clear messages:** inspect received text in the target CLI and its app/phone
@@ -323,8 +323,9 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    and `launch.enabled` (`agents.launch.enabled` is not an end gate). Without a grant (owner,
    Dec 15) it ends any session on the host by its full UUID, whoever started it; a working
    (mid-turn) one is refused `working` unless `--force` is given, and nothing is typed into a
-   session that is not idle. MCP `end_agent_session` uses only the narrow local route for now.
-   Remote ending requires a grant. Unconfirmed is not ended.
+   session that is not idle. `fleet end --target <another host>` is sent there by the source host
+   and the target applies the same rule; MCP `end_agent_session` does the same, with `machine` and
+   `force`. Unconfirmed is not ended.
    **Resume remains on HOLD:** leave `agents.resume.roles` absent/empty; no enabling steps
    are authorized. None of this lifts the invitation or diagnostics holds.
 
@@ -658,8 +659,9 @@ ids and secrets masked; a log entry that names a password or token is masked who
 the app recorded before a freeze, recent crashes (when, the error type and code, and where in the
 app's own code; no messages or paths),
 and your note. A screenshot, the last turns of one session and **Include additional diagnostic
-data** (up to 2000 earlier lines of the activity log, masked the same way) are added only if you
-choose them. "What's included" lists each part, and the preview shows exactly what is sent.
+data** (up to 2000 earlier lines of the activity log, masked the same way, and up to 10 recent
+Windows error reports of Slipgates' programs: when, the kind of failure, versions and error codes; no
+paths) are added only if you choose them. "What's included" lists each part, and the preview shows exactly what is sent.
 
 When the app did not close cleanly, the next launch opens a crash report and sends it once without a
 click. An update closing the app, or Windows shutting down, restarting or signing you out, is a clean close and
