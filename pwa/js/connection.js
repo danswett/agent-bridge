@@ -85,6 +85,7 @@ export class BridgeConnection {
   #registryRequest = null;
   #registryTimer = null;
   #registryDeadline = null;
+  #registryExpiry = null;
   // The last connection was closed as a slow registry subscriber: the next one does not start the backoff over.
   #slowDrop = false;
   // The account's machines that are offline (relay.js); null while the relay keeps no roster.
@@ -292,7 +293,7 @@ export class BridgeConnection {
       clearTimeout(this.#registryDeadline);
       this.#registryDeadline = null;
     } else { return; }
-    this.#emit('registry', this.registry);
+    this.#registryShown();
   }
 
   #registryChanged(m, apply = true) {
@@ -325,6 +326,16 @@ export class BridgeConnection {
     }, 1000 * 2 ** this.#registryTries++);
   }
 
+  // Each change is drawn, and again when a record would read differently by time alone (a live one
+  // going stale), so an expired record is not shown live until the next frame.
+  #registryShown() {
+    clearTimeout(this.#registryExpiry);
+    const delay = this.registry.nextExpiry();
+    this.#registryExpiry = Number.isFinite(delay) ? setTimeout(() => this.#registryShown(), Math.min(Math.max(delay, 0), 2 ** 31 - 1)) : null;
+    this.#registryExpiry?.unref?.();
+    this.#emit('registry', this.registry);
+  }
+
   // Another account may sign in next: nothing of this one's machines is kept, not even offline.
   #registryForget() {
     this.registry.clear();
@@ -342,7 +353,7 @@ export class BridgeConnection {
     this.#registryRequest = null;
     this.#registryBytes = 0;
     this.registry.offline();
-    this.#emit('registry', this.registry);
+    this.#registryShown();
   }
 
   #connect() {

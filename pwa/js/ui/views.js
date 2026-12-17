@@ -1425,6 +1425,20 @@ function measurementAge(health, now) {
   return `${['fresh', 'partial'].includes(health.state) ? 'Updated' : 'Last measured'} ${age} ago`;
 }
 
+// A screen reader hears a machine's Health word change, not the first draw nor a new machine (ui.md §6.6.1).
+const spokenHealth = new WeakMap();
+function announceHealth(list, hosts, healths) {
+  const was = spokenHealth.get(list);
+  const words = new Map(hosts.map((d) => [d.id, (HEALTH_WORDS[healths.get(d.id)?.word] ?? HEALTH_WORDS['not-measured'])[1]]));
+  spokenHealth.set(list, words);
+  const said = hosts.filter((d) => was?.has(d.id) && was.get(d.id) !== words.get(d.id))
+    .map((d) => `${d.name || 'A machine'}: Health is ${words.get(d.id)}`).join('. ');
+  if (!said || !list.parentElement) { return; }
+  let region = list.parentElement.querySelector(':scope > .machine-health-announce');
+  if (!region) { region = h('p', { class: 'sr-only machine-health-announce', 'aria-live': 'polite' }); list.after(region); }
+  region.textContent = said;
+}
+
 function machineHealth(health) {
   const [mark, word] = HEALTH_WORDS[health?.word] ?? HEALTH_WORDS['not-measured'];
   return h('p', { class: 'tile-health' },
@@ -1551,6 +1565,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   const leftNow = [...restarting].filter((id) => !offline.some((k) => k.id === id));
   const rows = new Map([...hosts, ...offline, ...leftNow.map((id) => ({ id }))].map((d) => [d.id, updateRow(updates, d.id, d.name, now, together, hosts.some((host) => host.id === d.id))]));
   announceUpdates(list, updates, hosts);
+  announceHealth(list, hosts, healths);
   const signInRows = new Map(hosts.map((d) => [d.id, signInRow(signInDevices?.(d.id))]));
   const diagnoses = new Map(hosts.map((d) => [d.id, diagnoseRow(diagnose, d.id, d.name)]));
   const updating = hosts.filter((d) => rows.get(d.id).el);
