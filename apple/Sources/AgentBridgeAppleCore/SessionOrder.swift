@@ -129,6 +129,8 @@ public final class SessionOrder {
     /// Told of each of this device's own changes, never a roamed record's (onChange in pwa/js/session-order.js).
     public var onChange: (() -> Void)?
     private var applyingRecord = false
+    /// The highest register counter of a roamed record staged but not drawn yet: this device's next write goes above it.
+    private var stagedCounter: Int64 = 0
 
     /// storage: where the order is kept, or nil to keep it only while the app runs. now: the clock
     /// a deletion's tombstone and a row's listing time read.
@@ -708,7 +710,7 @@ public extension SessionOrder {
         if state.groupDeviceTag == nil {
             state.groupDeviceTag = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         }
-        return (counters.max() ?? 0) + 1
+        return max(counters.max() ?? 0, stagedCounter) + 1
     }
 
     /// A person's move or pin is a row register, so it can roam (§5), as #project in pwa/js/session-order.js. The
@@ -808,6 +810,14 @@ extension SessionOrder {
         (local.rows, local.membership) = (local.rows.filter { !$0.key.hasPrefix("\n") },
                                           local.membership.filter { !$0.key.hasPrefix("\n") })
         return try OrderRows.fit(local, nowDay: today).text
+    }
+
+    /// Raises this device's next register counter above every one in a record staged but not drawn yet.
+    func observeCounters(_ text: String) throws {
+        let staged = try OrderRecord.parse(text)
+        for registers in [staged.rows, staged.membership, staged.groups] {
+            for register in registers.values { stagedCounter = max(stagedCounter, register.counter) }
+        }
     }
 
     /// Merges a record from the hub into this device's registers, draws its rows into the lists and saves them.

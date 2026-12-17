@@ -211,6 +211,7 @@ public final class OrderRoaming {
         run = nil
         cancelPush?()
         cancelPush = nil
+        sync?.stop()
         (sync, keyring, starting) = (nil, nil, false)
     }
 
