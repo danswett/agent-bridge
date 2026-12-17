@@ -23,6 +23,9 @@ public sealed partial class ReleaseDiscovery
     const int PolicyLargest = 4 * 1024 * 1024;
     internal sealed record HaltPolicyCache(VerifiedHaltPolicy? Policy, DateTimeOffset? At, DateTimeOffset NotBefore, string? ETag,
         DateTimeOffset? AttemptedAt = null, long Attempt = 0, long Verified = 0, HaltPolicyPhase Phase = HaltPolicyPhase.Unknown);
+    // A renewal holds the shared lock for its whole request (GitHub's 30 s, the relay's 10 s, verification), so one still
+    // Renewing this long after its attempt began ended with its process.
+    static readonly TimeSpan RenewalBound = TimeSpan.FromMinutes(5);
 
     public HaltPolicySnapshot HaltPolicy => PolicyView(memory);
     HaltPolicySnapshot PolicyView(State state)
@@ -55,6 +58,17 @@ public sealed partial class ReleaseDiscovery
             var state = Sane(Read(out var unreadable), now);
             var policy = state.HaltPolicy ?? new(null, null, DateTimeOffset.MinValue, null);
             if (held is null) { log?.Invoke("update policy: shared lock unavailable; no policy request made"); return PolicyView(state); }
+            // Under the lock no renewal runs: one still Renewing past any live renewal's bound ended (its process killed
+            // mid-request, or a live writer that could not save). Its hourly reservation becomes a bounded retry, so the
+            // policy is renewed within minutes, not the hour. Its freshness stays revoked: that writer may have verified
+            // newer halts it could not save, so an older policy is never made fresh again from here.
+            if (!unreadable && policy.Phase == HaltPolicyPhase.Renewing && policy.AttemptedAt is { } began && now - began > RenewalBound)
+            {
+                policy = PolicyRetry(state, policy);
+                state = state with { HaltPolicy = policy };
+                Write(state);
+                log?.Invoke("update policy: a renewal that never finished was abandoned; renewing again after a backoff, not the hour");
+            }
             if (unreadable)
             {
                 if (now < policy.NotBefore || state.NotBefore is { } wait && now < wait)

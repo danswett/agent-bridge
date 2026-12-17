@@ -81,6 +81,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // The lane's stuck mailbox hold (session.mailboxStuck), read as it is on each commit, like QueueDeferral.
     public Func<string, MailboxStuck?>? MailboxStuck { get; set; }
     public Func<string, (string? Text, DateTimeOffset At)?>? DisplayTitle { get; set; }
+    // The host's fleet name for a session: its title while the agent itself names it nothing (a headless
+    // session's ACP Copilot takes no --name), so it reads as its fleet name and not its first prompt.
+    public Func<string, string?>? FleetTitle { get; set; }
     // The most a Codex nothing accounts for keeps a registration naming no process held, from when
     // it was written: a backstop where what launched what cannot be read (macOS), so nothing
     // that only looks like a session holds discovery for good.
@@ -133,6 +136,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public QueueDeferral? CommittedDeferral;
         public MailboxStuck? CommittedStuck;
         public (string? Text, DateTimeOffset At)? CommittedTitle;
+        public string? CommittedFleetTitle;
         public (DateTimeOffset? Touched, DateTimeOffset? Ending, DriverKind? Driver, string? Principal, bool AgentsPrompt, string? AgentLabel, SessionRestored? Restored, DateTimeOffset? Boundary, bool Prompted, SessionStatus Turn, bool PhoneSignIn, bool Attempted) CommittedWith;
         // The turns whose prompt the host showed as an agent's (#489), newest last, as many as
         // history serves: the transcript does not mark them, and history shows them as live did.
@@ -170,6 +174,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     void Log(string message) => _options.Log?.Invoke(message);
 
     public DiscoveryHeld? Held { get { lock (_gate) { return _held; } } }
+    // When the current hold began, whatever its reasons since; null while none is held (the roster's discoveryHeld).
+    public DateTimeOffset? HeldSince { get { lock (_gate) { return _heldSince; } } }
+    DateTimeOffset? _heldSince;
 
     // The current user's sessions on the real machine, with default roots.
     public static SessionSource ForCurrentUser() => new(SessionSourceOptions.ForCurrentUser());
@@ -288,6 +295,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             return _entries.TryGetValue(id, out var e) && e.Tracker.Discovered is { ProcessId: { } pid } d ? new SessionProcess(pid, d.ProcessStartedAt) : null;
         }
     }
+
+    public string? OtherHolder(string id, ISet<SessionProcess> console) =>
+        CopilotDiscovery.OtherHolder(_options.CopilotHome, id, _processes.Observe(AgentKind.Copilot), console);
 
     public SessionFiles? Files(string id)
     {
@@ -662,8 +672,19 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             var preparing = observed.Processes.Where(p => starting.Any(l => l.ProcessId == 0 && l.SessionId == CommandLine.CopilotSessionId(p.CommandLine)
                 && p.StartedAt >= l.StartedAt && _time.GetUtcNow() < l.Until)).Select(p => p.Id).ToHashSet();
             var holds = new List<string>();
-            var sessions = CopilotDiscovery.Find(_options.CopilotHome, observed.Processes.Where(p => !preparing.Contains(p.Id)).ToList(), holds, observed.Unidentified);
+            var relaunchWrappers = new HashSet<int>();
+            var sessions = CopilotDiscovery.Find(_options.CopilotHome, observed.Processes.Where(p => !preparing.Contains(p.Id)).ToList(), holds, observed.Unidentified,
+                observed.CopilotRelaunchOf, relaunchWrappers);
             var accounted = sessions.Where(s => s.ProcessId is not null).Select(s => s.ProcessId!.Value).ToHashSet();
+            // #7432: a CLI's self-relaunch wrapper is its session's once the child it waits on is accounted for (a chain of them, each in turn).
+            for (var more = true; more;)
+            {
+                more = false;
+                foreach (var (child, wrapper) in observed.CopilotRelaunchOf)
+                {
+                    if (relaunchWrappers.Contains(wrapper) && accounted.Contains(child) && accounted.Add(wrapper)) { more = true; }
+                }
+            }
             accounted.UnionWith(preparing);
             // Scout's embedded `copilot --headless` is nobody's session and never will be.
             accounted.UnionWith(observed.Processes.Where(p => CommandLine.IsEmbedded(p.CommandLine)).Select(p => p.Id));
@@ -1030,6 +1051,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         lock (_gate)
         {
             if (Same(_held, held)) { return; }
+            _heldSince = held is null ? null : _held is null ? now : _heldSince ?? now;
             _held = held;
             foreach (var s in _subscribers) { s.Channel.Writer.TryWrite(new SessionEvent(Events.DiscoveryChanged, new DiscoveryChanged(held))); }
         }
@@ -1437,6 +1459,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var deferral = QueueDeferral?.Invoke(full.Id);
         var stuck = MailboxStuck?.Invoke(full.Id);
         var title = DisplayTitle?.Invoke(full.Id);
+        var fleetTitle = full.NamedTitle is null ? FleetTitle?.Invoke(full.Id) : null;
         var inputs = (entry.Touched, endingSince, driver.Kind, driver.Principal, agentsPrompt, agentLabel, restored, boundary, prompted, turn, phoneSignIn, attempted);
         // The tracker hands back the very session it built last when nothing it reads changed.
         // Fitting and serialising it again (about 37 MB/min, #608) found the same JSON every time.
@@ -1444,7 +1467,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // Pending), and the clearing of one gone stale, is decided below and nowhere else, often
         // with the same session and the same time (#634 review, H2). It is held only while a
         // sign-in is under way.
-        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && stuck == entry.CommittedStuck && title == entry.CommittedTitle)
+        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && stuck == entry.CommittedStuck && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle)
         {
             lock (_gate)
             {
@@ -1453,6 +1476,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
         var shown = entry.Touched is { } touched && touched > full.UpdatedAt ? full with { UpdatedAt = touched } : full;
         shown = shown with { StartedAt = null };
+        if (fleetTitle is not null) { shown = shown with { Title = fleetTitle }; }
+        entry.CommittedFleetTitle = fleetTitle;
         if (title is { } display) { shown = shown with { DisplayTitle = display.Text, UpdatedAt = display.At > shown.UpdatedAt ? display.At : shown.UpdatedAt }; }
         entry.CommittedTitle = title;
         lock (_gate)

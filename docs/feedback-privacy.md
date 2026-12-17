@@ -2,7 +2,11 @@
 
 Design note for [diagnostics and feedback privacy](https://github.com/danswett/agent-bridge/issues/732).
 **Design requirements, not implementation, security clearance or deployed facts.**
-Real-report processing and optional diagnostic uploads remain held. The independent
+Full diagnostics in a feedback report are allowed for the beta: a tester may choose them
+for each report (owner rulings u65 and u66, under Eng's m266 and u65 conditions). Only the
+separate automatic diagnostics service ([#741](https://github.com/danswett/agent-bridge/issues/741)),
+which is not built, waits for its own clearance. Real-report processing runs for the beta by the
+owner's Dec 14 ruling ([feedback-custody.md](feedback-custody.md)), not by clearance. The independent
 security review required by that issue must precede further F3, F4 or F7 feature
 work; merging this note or an author self-review does not satisfy that review.
 
@@ -59,9 +63,16 @@ screen text/pixels, account/device/session IDs or hashes of those values.
 
 **Current gap:** the documented Windows sender gathers redacted journal/crash
 lines and accepts some redacted string settings. Pattern replacement cannot make
-these fields a structural allowlist. Their limits above do not approve their raw
+these fields a structural allowlist. Eng ruling m266 sets the default report's
+log: the app.log lines from 60 s before to 10 s after the report (at most 200)
+and the newest last-state line, every line masked with the m242 typed
+placeholders, a log entry naming a credential masked in place, and nothing
+sent if masking fails; crash records go as closed fields only (time, exception
+type and code, the app's own frames). The off-by-default "Include
+additional diagnostic data" choice adds a wider log, masked the same way (at
+most 2000 lines and 256 KB). Their limits above do not approve their raw
 contents. Replace them with reviewed typed projections and pin their absence of
-private content before allowing real reports; do not describe the current bundle
+private content, an open gap while real reports send for the beta; do not describe the current bundle
 as meeting this target solely because it has a preview or a redactor.
 
 ### Validation and redaction
@@ -117,8 +128,10 @@ client constant, bound to the private key in the feedback team's isolated tool.
 Only that worker holds the runtime private key; relay, clients and supervising
 agents never receive it. Explicitly approved recovery custody, rotation, old-key
 availability and revocation follow the custody document, not a sender-generated
-key or staging fallback. Missing/unverified production key custody keeps sending
-unavailable; encryption to an unverified recipient is not privacy clearance.
+key or staging fallback. Missing production key custody keeps sending unavailable. For the beta,
+the owner's Dec 14 ruling (feedback-custody.md) lets sending use the compiled production key before
+its custody evidence is recorded; encryption to that recipient is not privacy clearance. The custody
+document records what that ruling changes and what it does not.
 
 The relay sees an authenticated upload request, padded size and opaque envelope,
 not report plaintext. Encryption does not make transport metadata anonymous.
@@ -221,9 +234,9 @@ suppression at diagnostics ingestion, per-table retention (including possible
 31-day provider behavior), exports/backups and deletion on the real pipeline.
 The upload protocol deploys the policy unlocked; the beta notice separately
 reports a reviewed locked production setting. Neither description substitutes
-for the admission evidence. The no-delete promise below applies only after the
-lock is proved. Compliance must resolve the handling of actionable erasure
-requests and unlawful content during an irreversible hold before real reports;
+for the admission evidence: full lock and lifecycle evidence remains outstanding,
+and the configured hold is not proof of erasure from every copy. Compliance must resolve the handling of actionable erasure
+requests and unlawful content during an irreversible hold, still open while real reports send;
 do not promise that engineering can bypass a storage lock.
 Settings alone do not prove erasure. The factual notice must describe immutable
 upload limits and provider residuals; unresolved legal duties go to Compliance,
@@ -241,8 +254,9 @@ queue; a node leaving does not authorize reconstruction from private logs.
 
 The published notice address is <https://slipgates.com/privacy>. The beta guide
 owns current provider/region/contact facts and unknowns; do not publish proposed
-controls as deployed promises. Keep real-report and optional-diagnostics holds
-visible until their respective clearance. Proposed feature wording, to be
+controls as deployed promises. Keep the automatic-diagnostics (#741) hold visible until its clearance;
+the real-report hold was lifted by the owner's Dec 14 ruling (#7451), and testers may send full
+diagnostics with a feedback report (u65). Proposed feature wording, to be
 reviewed with Compliance and reconciled with that factual notice before use:
 
 > **Optional diagnostics:** Off unless you choose Allow diagnostics. If enabled,
@@ -258,12 +272,11 @@ reviewed with Compliance and reconciled with that factual notice before use:
 > Check the note and every selected attachment; redaction can miss sensitive
 > information. The report is encrypted on your device for the feedback tool,
 > which can decrypt it for authorized private processing. It is not public or
-> anonymous. Real reports cannot open until the storage lock is verified. Once
-> locked, encrypted uploads cannot be deleted during their 30-day minimum hold
+> anonymous. Encrypted uploads cannot be deleted during their 30-day minimum hold
 > and are scheduled for deletion at day 31. Active readable copies must be
 > removed within 30 days of original upload, earlier for actionable requests;
-> processing, deletion and provider-copy controls are not yet cleared for real
-> reports. Upload success does not promise filing or a reply. See the privacy
+> processing, deletion and provider-copy controls are not yet independently
+> cleared. Upload success does not promise filing or a reply. See the privacy
 > notice and its private contact route for questions and requests.
 
 ## Review and admission evidence
@@ -276,7 +289,7 @@ findings and dispositions; a merged design is not an implementation receipt.
 Outside counsel is not a beta prerequisite under the issue's later owner policy;
 that does not waive lawful-basis/notice review or distribution obligations.
 
-Before any real report or optional diagnostic upload, Quality needs synthetic
+Before any optional diagnostic upload, and still owed for the real reports the beta sends, Quality needs synthetic
 evidence of exact preview/decrypted-byte equality, closed schemas and bounds,
 canary privacy/secret exclusion, unknown-field/scan/key failure refusals,
 off/withdrawal/re-consent behavior (including host producers), authenticated

@@ -26,9 +26,32 @@ static partial class SelfTest
         // A shard (#1755) runs the start below and then only its stages; the file says which, so a join can add them up.
         List<string> ran = [];
         result["shard"] = shard.ToString(); result["stages"] = ran; result["stagesAll"] = SelfTestStages.All;
-        bool Stage(string name) { if (!shard.Runs(name)) { return false; } ran.Add(name); return true; }
         var checks = new List<string>();
         var failures = new List<string>();
+        // Each stage's checks and time, so a join can hold every shard's stage to the whole run's (#6369): a stage that
+        // misses state an earlier stage leaves behind makes fewer checks there, not only a failed one.
+        Dictionary<string, int> stageChecks = [];
+        Dictionary<string, long> stageMs = [];
+        result["stageChecks"] = stageChecks; result["stageMs"] = stageMs;
+        string? current = null;
+        var mark = 0;
+        var stageClock = System.Diagnostics.Stopwatch.StartNew();
+        void EndStage()
+        {
+            if (current is null) { return; }
+            stageChecks[current] = checks.Count + failures.Count - mark;
+            stageMs[current] = stageClock.ElapsedMilliseconds;
+            current = null;
+        }
+        bool Stage(string name)
+        {
+            EndStage();
+            if (!shard.Runs(name)) { return false; }
+            ran.Add(name);
+            (current, mark) = (name, checks.Count + failures.Count);
+            stageClock.Restart();
+            return true;
+        }
         var latestTiming = new LatestTiming(AppLog.Write);
         result["latestTiming"] = latestTiming.Records;
         void Check(bool ok, string what)
@@ -452,7 +475,8 @@ static partial class SelfTest
             // Last, as it adds sessions every check above counts without (#765).
             await Write(outFile, result, checks, failures, "live resize");
             await MeasureResize(window, main, demo, Check, outFile, result);
-        done:;
+        done:
+            EndStage();
         }
         catch (Exception e)
         {
