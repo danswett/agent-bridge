@@ -7,9 +7,12 @@ using Xunit;
 // R2 (#6866): fleet.find { role } resolves a catalog role's seat holder through the relay's seat store, then finds it by its ID.
 public sealed partial class FleetFindTests
 {
-    sealed class Seats(SeatHolder holder) : IRoleSeatClient
+    sealed class Seats(SeatHolder holder, SeatList? all = null) : IRoleSeatClient
     {
         public readonly List<string> Read = [];
+        public int ReadAll;
+        public Action? OnReadAll;
+        public Task<SeatList> ReadAllAsync(CancellationToken ct = default) { ReadAll++; OnReadAll?.Invoke(); return Task.FromResult(all ?? new("unavailable", [])); }
         public Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<SeatHolder> ReadAsync(string roleName, CancellationToken ct = default) { Read.Add(roleName); return Task.FromResult(holder); }
         public Task<string?> EndAsync(string roleName, string sessionId, CancellationToken ct = default) => throw new NotSupportedException();
