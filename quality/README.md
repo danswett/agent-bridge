@@ -2090,7 +2090,8 @@ the merge step instead: it never arms, it disarms any armed pull request (GitHub
 main has since left), and it merges itself (`mergePullRequest`, SQUASH, `expectedHeadOid` the verdict's head) only on
 `arm: yes` (so a success tagged with main's current generation), `mergeStateStatus` `CLEAN` or `UNSTABLE`, and main's
 head and its `merge-rule-generation` checkpoint, read again in one query just before the merge, still the commit and
-generation the snapshot judged (`repository.main`). Its runs share one group (`merge-step`), so its merges never race
+generation the snapshot judged (`repository.main`) and still posted by the `status_poster` (another writer's
+checkpoint under that name merges nothing and is named in the summary). Its runs share one group (`merge-step`), so its merges never race
 each other. Anything else merges nothing until the next Merge rule run or sweep; an unreadable main fails the step.
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request

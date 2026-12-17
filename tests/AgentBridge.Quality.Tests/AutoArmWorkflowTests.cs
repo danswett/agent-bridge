@@ -106,7 +106,8 @@ public class AutoArmWorkflowTests
         Assert.Contains("s/^arm: yes head=\\([0-9a-f]\\{40\\}\\)$/\\1/p", Raw, StringComparison.Ordinal);
         Assert.Equal("mergePullRequest(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head})",
             Assert.Single(Regex.Matches(Raw, @"mergePullRequest\([^)]*\)")).Value);
-        Assert.DoesNotMatch(@"gh pr merge|/merge\b|pulls/[^ ]*/merge", Raw);
+        // No REST merge endpoint; the rules file the step reads its status poster from (quality/merge-rule.yml) is not one.
+        Assert.DoesNotMatch(@"gh pr merge|/merge(?![\w-])|pulls/[^ ]*/merge", Raw);
         var arm = Assert.Single(Jobs.Children.Values.Cast<YamlMappingNode>());
         Assert.Equal("false", Scalar(arm["concurrency"], "cancel-in-progress"));
         Assert.Contains("github.event.pull_request.number", Scalar(arm["concurrency"], "group"), StringComparison.Ordinal);
@@ -183,7 +184,7 @@ public class AutoArmWorkflowTests
 
             """;
         var start = new System.Diagnostics.ProcessStartInfo(OperatingSystem.IsWindows()
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true };
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true, WorkingDirectory = Root };
         start.ArgumentList.Add("-c");
         start.ArgumentList.Add((Stub + script[..script.IndexOf("arm_one() {", StringComparison.Ordinal)]
             + $"act 7 PR_x {armed} {state} {(yes ? 0 : 1)} \"$VERDICT\" {Oid}").ReplaceLineEndings("\n"));
@@ -204,7 +205,9 @@ public class AutoArmWorkflowTests
 
     const string Main = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
     const string Generation = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    const string Judged = Main + " SUCCESS " + Generation;
+    // Who posted main's checkpoint, as the final read returns it: the rules' status_poster (pinned to the file below).
+    const string Poster = "agent-bridge-merge-rule";
+    const string Judged = Main + " SUCCESS " + Generation + " " + Poster;
 
     // Barrier slice 4 (Engineering, Dec 14): with MERGE_STEP on, GitHub's auto-merge never merges (it would on a success main
     // has since left): any armed pull request is disarmed, and this step merges, pinned to the head, only on arm-check's yes
@@ -212,12 +215,19 @@ public class AutoArmWorkflowTests
     [Theory]
     [InlineData("false", "CLEAN", true, Judged, "", "ref merge", true, "#7 merged at " + Oid + " on main " + Main)]
     [InlineData("false", "UNSTABLE", true, Judged, "", "ref merge", true, "#7 merged at " + Oid)]
-    [InlineData("false", "CLEAN", true, Main + " PENDING " + Generation, "", "ref merge", true, "#7 merged at " + Oid)]
+    [InlineData("false", "CLEAN", true, Main + " PENDING " + Generation + " " + Poster, "", "ref merge", true, "#7 merged at " + Oid)]
     [InlineData("true", "CLEAN", true, Judged, "", "disable ref merge", true, "#7 disarmed at " + Oid + ": the merge step merges")]
-    [InlineData("false", "CLEAN", true, "fedcbafedcbafedcbafedcbafedcbafedcbafedc SUCCESS " + Generation, "", "ref", true, "main or its generation moved")]
+    [InlineData("false", "CLEAN", true, "fedcbafedcbafedcbafedcbafedcbafedcbafedc SUCCESS " + Generation + " " + Poster, "", "ref", true, "main or its generation moved")]
     // The same commit, judged again on newer CI evidence: a new generation, so the old success no longer merges.
-    [InlineData("false", "CLEAN", true, Main + " SUCCESS fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", "", "ref", true, "main or its generation moved")]
-    [InlineData("false", "CLEAN", true, Main + " FAILURE " + Generation, "", "ref", true, "main or its generation moved")]
+    [InlineData("false", "CLEAN", true, Main + " SUCCESS fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 " + Poster, "", "ref", true, "main or its generation moved")]
+    [InlineData("false", "CLEAN", true, Main + " FAILURE " + Generation + " " + Poster, "", "ref", true, "main or its generation moved")]
+    // Review, Dec 17. Arm-check said yes on the poster's generation; the evaluator then recorded a newer one on main, and
+    // another status writer posted the old one back under the same context. Its checkpoint is not the poster's: no merge.
+    [InlineData("false", "CLEAN", true, Main + " PENDING " + Generation + " some-other-app", "", "ref", true, "main's checkpoint was not posted by " + Poster)]
+    [InlineData("false", "CLEAN", true, Main + " SUCCESS " + Generation + " github-actions", "", "ref", true, "main's checkpoint was not posted by " + Poster)]
+    [InlineData("false", "CLEAN", true, Main + " SUCCESS " + Generation + " ", "", "ref", true, "main's checkpoint was not posted by " + Poster)]
+    [InlineData("false", "CLEAN", true, Main + " SUCCESS " + Generation, "", "ref", true, "main or its generation moved")]
+    [InlineData("false", "CLEAN", true, Main + " SUCCESS " + Generation + " " + Poster + "x", "", "ref", true, "main's checkpoint was not posted by " + Poster)]
     [InlineData("false", "BLOCKED", true, Judged, "", "", true, "#7 waiting at " + Oid + ": BLOCKED")]
     [InlineData("true", "BLOCKED", true, Judged, "", "disable", true, "disarmed")]
     [InlineData("false", "CLEAN", false, Judged, "", "", true, "")]
@@ -242,7 +252,7 @@ public class AutoArmWorkflowTests
 
             """;
         var start = new System.Diagnostics.ProcessStartInfo(OperatingSystem.IsWindows()
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true };
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true, WorkingDirectory = Root };
         start.ArgumentList.Add("-c");
         start.ArgumentList.Add((Stub + script[..script.IndexOf("arm_one() {", StringComparison.Ordinal)]
             + $"owner=danswett name=agent-bridge; act 7 PR_x {armed} {state} {(yes ? 0 : 1)} \"$VERDICT\" {Oid} \"$SNAPSHOT_MAIN\" \"$SNAPSHOT_GENERATION\"").ReplaceLineEndings("\n"));
@@ -265,6 +275,27 @@ public class AutoArmWorkflowTests
 
     const string Moved = "fedcbafedcbafedcbafedcbafedcbafedcbafedc";
 
+    // The final read asks for the checkpoint's creator and the script compares it with the one name main's rules give
+    // arm-check, read from the same file by the step itself; a second name written into the workflow could drift from it.
+    [Fact]
+    public void The_final_read_names_the_checkpoints_poster_and_the_step_takes_that_name_from_mains_rules()
+    {
+        Assert.Equal(Poster, MergeRuleConfig.Load(Path.Combine(Root, "quality", "merge-rule.yml")).StatusPoster);
+        Assert.DoesNotContain(Poster, Raw, StringComparison.Ordinal);
+        Assert.Contains("""context(name: "merge-rule-generation") { state description creator { login } }""", Raw, StringComparison.Ordinal);
+        Assert.Contains("""(.status.context.description // ""), (.status.context.creator.login // "")] | join(" ")""", Raw, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void With_the_merge_step_on_a_checkpoint_from_another_writer_is_named_in_the_summary_and_never_merged()
+    {
+        var (calls, succeeded, output) = Act("on", "false", "CLEAN", $"arm: yes head={Oid}", mainNow: Main + " PENDING " + Generation + " some-other-app");
+
+        Assert.Equal(("ref", true), (calls, succeeded));
+        Assert.Contains($"::warning::#7 not merged at {Oid}: main's checkpoint was not posted by {Poster}", output, StringComparison.Ordinal);
+        Assert.Contains($"SUMMARY - #7 is green by the merge rule but was not merged at {Oid}: main's merge-rule-generation checkpoint was not posted by {Poster}\n", output, StringComparison.Ordinal);
+    }
+
     // act() once, as arm_one calls it (the snapshot's main and generation included), against a gh that records each call
     // and fails the kinds named in failing. A null mergeStep leaves it unset. Its own job summary's lines follow the log, marked SUMMARY.
     static (string Calls, bool Succeeded, string Output) Act(string? mergeStep, string armed, string state, string verdict,
@@ -284,7 +315,7 @@ public class AutoArmWorkflowTests
 
             """;
         var start = new System.Diagnostics.ProcessStartInfo(OperatingSystem.IsWindows()
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true };
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true, WorkingDirectory = Root };
         start.ArgumentList.Add("-c");
         start.ArgumentList.Add((Stub + script[..script.IndexOf("arm_one() {", StringComparison.Ordinal)]
             + $"owner=danswett name=agent-bridge; act 7 PR_x {armed} {state} {(verdict.StartsWith("arm: yes", StringComparison.Ordinal) ? 0 : 1)} \"$VERDICT\" {snapshotOid} {Main} {Generation}").ReplaceLineEndings("\n"));
