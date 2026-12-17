@@ -115,16 +115,15 @@ public sealed class RelayMessageLaneRecoveryTests : IDisposable
         host.Dispose();
     }
 
-    // After payload, before journal: the restart collects the never-routed payload (#6612), so S8's protection ends there and
-    // the first arrival wins; the relay's own same-id request-conflict check is the guard against a conflicting re-offer
-    // (docs/design/relay-store-and-forward.md). A stale conflict is refused (authorityChanged) and binds the UUID; a live one
-    // queues and types once. Either way the original re-offer is then refused (requestReused): held, never acked or typed.
+    // After payload, before journal: the saved payload is the only proof of the original, so a conflict that arrives first
+    // must not bind the UUID to itself with a Refused record, or the original could never recover. A stale conflict (its
+    // fence no longer current) once took the authorityChanged exit, which recorded that refusal before the payload was read.
     [WindowsTheory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
     [InlineData(true, true)]
-    public async Task After_a_restart_collects_the_orphan_payload_the_first_arrival_wins_and_a_conflicting_original_is_held(bool impostor, bool stale)
+    public async Task A_conflicting_reoffer_that_arrives_first_after_the_payload_was_saved_leaves_the_original_to_queue_and_type_once(bool impostor, bool stale)
     {
         var sender = new DeliverySender("agent:sender");
         var message = Message(sender, "the original body");
@@ -140,25 +139,23 @@ public sealed class RelayMessageLaneRecoveryTests : IDisposable
         var conflict = impostor ? Message(new("agent:impostor"), message.Body, message.Request) : Message(sender, "a changed body", message.Request);
         if (stale) { conflict = conflict with { Current = () => false }; }
         relay.Queued.Add(conflict);
-        Assert.Equal(stale ? new RelayLaneTick(true, 1, 0, 1) : new RelayLaneTick(true, 1, 1, 0), await lane.TickAsync(CancellationToken.None));
-        Assert.Equal(stale ? 0 : 1, relay.Acks.Count);
+        Assert.Equal(new RelayLaneTick(true, 1, 0, 1), await lane.TickAsync(CancellationToken.None));
+        Assert.Same(conflict, Assert.Single(relay.Queued));
         relay.Queued.Clear();
+        Assert.Empty(relay.Acks);
+        Assert.Empty(disk);
+        Assert.Equal(1, Payloads());
 
         relay.Queued.Add(message);
-        Assert.Equal(new RelayLaneTick(true, 1, 0, 1), await lane.TickAsync(CancellationToken.None));
-        Assert.Same(message, Assert.Single(relay.Queued));
-        Assert.Equal(stale ? 0 : 1, relay.Acks.Count);
-        Assert.Equal(1, log.Count(l => l.Contains($"relay message {message.Request:D}: lane answered Refused (requestReused);", StringComparison.Ordinal)));
+        Assert.Equal(new RelayLaneTick(true, 1, 1, 0), await lane.TickAsync(CancellationToken.None));
+        Assert.Equal(message.Request, Assert.Single(relay.Acks));
+        Assert.Equal(message.Request.ToString("D"), Assert.Single(host.ReadQueue("t").Messages).Request);
+        Assert.Equal(1, Enqueued(message.Request));
         var scheduler = host.Resolve().Scheduler!;
         await host.Screens.RefreshAsync("t");
         await scheduler.DeliverNextAsync("t");
-        if (stale) { Assert.Empty(typed); }
-        else
-        {
-            Assert.Equal(1, Enqueued(message.Request));
-            Assert.Contains(conflict.Body, Assert.Single(typed), StringComparison.Ordinal);
-            if (!impostor) { Assert.DoesNotContain(message.Body, typed[0], StringComparison.Ordinal); }
-        }
+        Assert.Contains(message.Body, Assert.Single(typed), StringComparison.Ordinal);
+        Assert.DoesNotContain(impostor ? "agent:impostor" : "a changed body", typed[0], StringComparison.Ordinal);
         host.Dispose();
     }
 
