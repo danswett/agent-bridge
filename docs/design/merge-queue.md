@@ -1,0 +1,226 @@
+# A GitHub merge queue for main
+
+Status: Proposed, Dec 17 2026. Owner order, Dec 17 05:10 PT: "GitHub merge queue for main: batch approved PRs,
+main CI once per batch; keep merge-rule and quality-gate required; auto-arm feeds the queue; stacks land by their
+top." Target: **five-minute merges** (enqueue to merged, p50). This note is design only. Each slice below changes a
+workflow or the merge gate, so it is sensitive and needs two distinct-family receipts (`quality/README.md:825-833`).
+**[decision]** marks choices that are not settled here (§9).
+
+Builds on [validation rings](validation-rings-and-release-train.md) (R0 is the merge gate, R1 `full.yml` runs
+post-merge), [the publication barrier](merge-rule-publication-barrier.md) (auto-arm arms only on a current-generation
+`merge-rule` success), [merge-rule capacity](merge-rule-capacity.md),
+[native merge stall](native-merge-stall.md) and [native armed-blocked](native-armed-blocked.md).
+
+## 1. Problem
+
+- **Each PR lands alone.** Auto-arm (`.github/workflows/auto-arm.yml:96-121`) merges a CLEAN or UNSTABLE PR at
+  once with `mergePullRequest`, or arms GitHub auto-merge. Each squash is one push to main, and each push starts its
+  own CI run and R1 run. Main push to `main_green` takes about 41 min p50
+  (`validation-rings-and-release-train.md:17-19`). Pushes queue behind each other, so a burst of merges multiplies
+  main CI load without adding confidence.
+- **Merging waits on main's newest evidence.** `merge-rule` fails every PR except `fixes-main` while main is red
+  (`quality/README.md:877-966`). A merge that breaks main stops every other merge until revert-culprit or a fix lands.
+- **Stacks need a person.** GitHub never auto-merged a stacked PR, so auto-arm skips stacks
+  (`auto-arm.yml:101-103`).
+- **Nothing tests the PR against the main it lands on.** The ruleset is not strict (no up-to-date requirement), so
+  a PR is judged on its own head, built against an older main. Two PRs that each pass can break main together.
+
+## 2. What GitHub's merge queue provides
+
+Sources: [managing a merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue),
+[`merge_group` event](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#merge_group),
+[ruleset `merge_queue` rule](https://docs.github.com/en/rest/repos/rules#create-a-repository-ruleset),
+[stacked PRs GA](https://blog.github.com/changelog/2026-10-06-stacked-pull-requests-generally-available/).
+
+- A PR enters the queue only when it meets the ruleset (required checks green on its head, threads resolved).
+  GitHub then builds a temporary commit on `gh-readonly-queue/main/pr-<N>-<base sha>`: main plus the queued PRs in
+  order. It asks for the required checks again **on that commit** (`merge_group` / `checks_requested`).
+- Required checks may be check runs or commit statuses. A required check with an `integration_id` must come from that
+  App on the group commit too. The docs do not show an App-posted *status* on a group commit, so slice 1 proves it
+  (§8).
+- On green, GitHub fast-forwards main to the group commit. That is **one push per group** however many PRs it
+  carries, and `on: push` workflows run once for it. With `SQUASH` each PR stays one commit on main.
+- On a failure or timeout, GitHub removes the failing PR and rebuilds the group behind it without that PR.
+- `enqueuePullRequest(expectedHeadOid)` enqueues now. `enablePullRequestAutoMerge` enqueues when the PR becomes
+  ready. `mergePullRequest` is refused unless the caller can bypass the rule.
+- Native stacks are supported: enqueueing a PR lands the contiguous stack below it, in order, as one group. A group
+  may exceed `max_entries_to_merge` by up to 50% to keep a stack together. Stack auto-merge is still rolling out
+  **[prototype]**.
+
+## 3. The design
+
+### 3.1 The ruleset rule
+
+Ruleset 26510567 "main: the merge rule" keeps everything it has: required `quality-gate` (Actions) and `merge-rule`
+(the merge-rule App), squash only, resolved threads, extra approval for unattributed changes, admin bypass. We add one
+`merge_queue` rule:
+
+| Parameter | Value | Why |
+|---|---|---|
+| `merge_method` | `SQUASH` | Matches the ruleset and keeps one commit per PR (revert-culprit, §3.6) |
+| `grouping_strategy` | `HEADGREEN` | Only the group's head commit is checked: one group CI run per batch, not one per PR. `ALLGREEN` checks each prefix and costs N runs **[decision]** |
+| `max_entries_to_merge` | 5 | Large enough to batch a burst, small enough that a red batch has a short culprit list |
+| `min_entries_to_merge` | 1 | Never hold a lone PR back |
+| `min_entries_to_merge_wait_minutes` | 0 | No waiting: batches form only when PRs arrive while a group is building |
+| `max_entries_to_build` | 2 | One group building plus one behind it. GitHub rebuilds speculative groups on any failure, so more just spends slots |
+| `check_response_timeout_minutes` | 15 | Three times the five-minute target. A stuck check removes the PR instead of holding the queue |
+
+Only the owner or an admin edits the ruleset. Slice 4 asks for this through the Chief, as the exact JSON to append
+(`GET` the ruleset, add the rule, `PUT` it back unchanged otherwise).
+
+### 3.2 `quality-gate` on the group: R0-light
+
+`ci.yml` gains `merge_group: types: [checks_requested]`. Every PR in a group already passed R0 (ring 1, affected
+suites) on its own head. The group run therefore checks only what merging can break, and must take about 4 minutes
+to meet the target:
+
+- `plan` selects **ring 0** for `merge_group`, the same fast ring a draft PR gets (`quality/README.md:227-243`), over
+  the files changed between `merge_group.base_sha` and `merge_group.head_sha`. It builds the whole solution (a
+  compile catches most semantic conflicts) and runs the affected in-process suites and the `light` jobs.
+- It runs hosted, never on the main pool: group commits contain unmerged code. `ci.yml`'s runner selection
+  (`ci.yml:91`) picks self-hosted only for a push to `refs/heads/main` or a same-repository `pull_request`, so a
+  `merge_group` run already falls to `ubuntu-latest`. Hosted runners also skip the main pool's queue (§8). A test
+  pins this.
+- `quality-gate` judges ring 0's selected set exactly as it does for a draft PR.
+- No release, publish, sign, packaging or coalesce job runs for `merge_group`. Slice 1 checks every such job's
+  `if:` (26 test `github.event_name == 'push'` today) and adds a fixture asserting that none is selected for
+  `merge_group`.
+- `full.yml` keeps no `merge_group` trigger. R1 stays post-merge (`full.yml:5`; ruling A, Dec 13).
+
+Main CI then runs **once per batch**, on the push GitHub makes, as today. R1 follows that push. A batch is
+"validated" when both are green.
+
+### 3.3 `merge-rule` on the group, posted by main's workflow
+
+`merge-rule` is the App's status. Its key lives in the `merge-rule` environment, which only `main` may deploy from
+(`docs/merge-rule-app.md`). A `merge_group` workflow runs the **group's** copy of the workflow, so it must not mint
+that token. Instead, main's `merge-rule.yml` posts the group verdict from `workflow_run`, which always runs the
+default branch's copy:
+
+1. CI's `merge_group` run completes. `merge-rule.yml` already wakes on `workflow_run` of CI, with
+   `head_branch = gh-readonly-queue/main/...`. Today that path takes the scoped `--sha` route and finds no open PR on
+   that head, so it posts nothing.
+2. A new evaluator mode, `merge-rule --merge-group <head sha> --ref <head_branch>`, does the following:
+   - reads `repository.mergeQueue(branch: "main").entries` (state, position, PR, headRefOid);
+   - takes the entries whose group commit is this head;
+   - posts `success` on the group head **only when** every one of those PRs is still open and queued, and its current
+     head has a current-generation `merge-rule` success (the same check `arm-check` makes);
+   - otherwise it posts `failure` naming the PR.
+
+   It does not judge `main_green` again: each PR's own verdict already carried it when the PR entered. A main that
+   goes red after enqueue reaches the group through the PRs' own re-judged verdicts on main's CI completion.
+3. To get under five minutes, the verdict should not wait on the group's CI. **[decision]** Either add `requested` to
+   the CI `workflow_run` types for `merge_group` runs only (the #4104 objection was a sweep per start, and this is one
+   head), or accept about one extra minute after CI completes. The default is to wait for completion: one more minute,
+   no trigger change.
+4. Concurrency: the group head gets its own `merge-rule-head-<sha>` lock, like any scoped head
+   (`merge-rule.yml` evaluate `concurrency`).
+
+`merge-rule` keeps its meaning: "this exact commit's PRs passed the merge rule." `quality-gate` keeps its meaning:
+"this exact commit passed R0's selected set."
+
+### 3.4 Auto-arm feeds the queue
+
+`auto-arm.yml` `act()` changes only its last step. `arm-check` stays the authority, with the same head pin and
+disarming:
+
+- CLEAN or UNSTABLE: `enqueuePullRequest(pullRequestId, expectedHeadOid)` in place of `mergePullRequest`. When the
+  queue is not required (the rule is off), GitHub rejects the enqueue, and auto-arm falls back to today's merge once.
+  The ruleset is then the only switch.
+- Otherwise: `enablePullRequestAutoMerge` as today. With a queue it means "enqueue when ready".
+- On disarm: if `isInMergeQueue`, `dequeuePullRequest(id)` as well as `disablePullRequestAutoMerge`.
+- The sweep query adds `isInMergeQueue` so queued PRs are re-checked, and are dequeued if a hold label lands.
+
+### 3.5 Stacks land by their top
+
+A native stack lands when its **top** PR is enqueued: GitHub queues the whole contiguous stack as one group.
+
+- `arm-check` gains a stack mode. It is `yes` for the top only when every PR from the stack's base to the top passes
+  `arm-check` on its own head, and only the last slice carries `Fixes <url>` (`quality/merge-rule.yml`
+  `last-slice`). PRs below the top are never enqueued on their own.
+- Auto-arm then enqueues the top. When `enqueuePullRequest` is refused for a stack (stack auto-merge still rolling
+  out), it uses the stack-capable REST merge endpoint that GitHub recommends for API callers.
+- The `"not supported for stacked pull requests"` branch stays only as the fallback when the rule is off.
+
+### 3.6 When the batch turns main red
+
+`RevertCulprit.cs:98-107` refuses to name a culprit when more than one commit landed between green and red. With
+batches that becomes the normal case. Slice 3 teaches it a batch:
+
+- Within one batch push, read each squash commit's PR. If exactly one PR's changed files intersect the failing
+  suite's ownership (`quality/catalog.yml`), that PR is the culprit.
+- Otherwise dispatch R0 on each prefix of the batch, at most 5, and name the first red one.
+- Batch size 5 bounds the dispatch. A main red also stops every PR's `merge-rule` (`main_green`), and so stops the
+  queue, exactly as today.
+
+### 3.7 Measures (every Chief tick, one line)
+
+`agent-bridge-quality merge-queue-report --since <iso>` reads Actions runs and PR timelines:
+
+- **Hosted slots per PR.** Hosted runner jobs across the PR's runs, its share of the group run, and its share of the
+  batch's main push run, divided across the batch. Today a PR pays for one main run alone; at batch size k it pays
+  1/k.
+- **Receipts-to-green wait.** The last clean receipt on a head, to the first `merge-rule` success on that head.
+- **Merge-to-validated.** Group merged (main push), to both R0 (`main_green`) and R1 green on that push's SHA.
+- **Enqueue-to-merged.** This is the five-minute target: p50 and p90.
+
+The line reads: `MQ <tick>: slots/PR h=<n>; receipts->green p50 <m>m; enqueue->merged p50 <m>m p90 <m>m; merge->validated p50 <m>m; batches <n> (avg <k>)`.
+Until slice 4 is live, the report covers the same measures for direct merges, so the baseline is on record.
+
+## 4. Why not the alternatives
+
+- **Strict (up-to-date) branches.** Every merge forces each waiting PR to rebase and run R0 again: N runs per
+  merge, not 1 per batch.
+- **Our own queue bot.** Re-implements grouping, speculative builds and removal, and still cannot stop direct pushes
+  around it. The native rule is enforced by GitHub.
+- **Posting `merge-rule` from the group's own workflow.** That would put the App key in a run of unmerged workflow
+  code. `workflow_run` keeps it on main's copy (§3.3).
+
+## 5. Safety
+
+- Group code runs only with `GITHUB_TOKEN` read scopes, on the PR pool, as for any same-repository PR.
+  `merge_group` needs no `pull_request_target` and no secrets.
+- `merge-rule` on a group commit is posted only by main's workflow with the App key, judging that commit's PRs. A PR
+  whose head moved after enqueue is removed by GitHub (the head no longer matches the entry), and the evaluator
+  refuses a moved head too.
+- Admin bypass stays. A bypassing merge skips the queue, and is visible on the PR timeline and in the report.
+- The ruleset rule is the kill switch. Removing it restores today's flow, since auto-arm's fallback is the old merge.
+
+## 6. Slices (native stack, each under 520 changed lines; the last says `Fixes <issue>`)
+
+1. **`merge_group` R0-light.** `ci.yml` trigger and plan ring 0 for `merge_group`; jobs gated off; PR pool. Plus
+   tests pinning triggers, ring and pool. Dormant until the rule exists. A `merge_group` run never happens without a
+   queue.
+2. **`merge-rule --merge-group`.** The evaluator mode, a `merge-rule.yml` route for `gh-readonly-queue/main/*`
+   heads, and fixtures (entries green, one stale head, a missing PR, a moved head).
+3. **Auto-arm enqueue and stack top.** `act()` enqueue with fallback, dequeue on disarm, `arm-check` stack mode,
+   and the snapshot query fields. Also revert-culprit batches (§3.6), if it fits under the cap; else its own slice.
+4. **Report and switch-on.** `merge-queue-report`, this note's status set to Accepted, and the ruleset JSON for the
+   owner. Switch-on order: slices 1-3 merged and green; owner adds the rule; first enqueue watched by the lane (see
+   §8); the report runs from the next Chief tick on.
+
+## 7. What changes for people
+
+- Builders: nothing. Reads, receipts and `merge-rule` work as before. A PR shows "Queued" instead of "Merged" for
+  up to about 5 minutes.
+- Quality: arming is unchanged. "Merge now" becomes "enqueue now" (GitHub's "Merge when ready" button).
+- Stacks: put `Fixes <url>` on the top slice. Auto-arm lands the whole stack when every slice is green.
+
+## 8. Open risks and how slice 4 checks them
+
+- **An App status on a group commit satisfies a required check with `integration_id`.** The docs imply it but show
+  no example. On the first enqueue, if `merge-rule` posts on the group commit and the queue still waits, the lane
+  dequeues within the 15-minute timeout and reports it. The fallback is to post a `merge-rule` check run from the same
+  App, which needs `checks: write` on the App.
+- **R0-light misses a semantic conflict** that R0 on main then catches. Main goes red, and §3.6 names the batch PR.
+  The report counts batches that went red to measure it.
+- **Group CI waits for runners.** Group runs are hosted (§3.2), so they avoid the main pool's 12.9 min p50 plan queue,
+  but they spend hosted slots: about one R0-light run per batch. If hosted queueing exceeds a minute, give
+  `merge_group` its own small self-hosted PR-pool label **[decision]**.
+
+## 9. Decisions for the owner
+
+1. `HEADGREEN` (one run per batch) or `ALLGREEN` (one per PR, culprit known at once). Recommended: `HEADGREEN`.
+2. Wait for group CI to complete before posting `merge-rule` (+1 min), or answer on CI `requested` (§3.3).
+   Recommended: wait.
+3. A dedicated self-hosted pool label for `merge_group` runs if hosted queueing exceeds 1 minute (§8).

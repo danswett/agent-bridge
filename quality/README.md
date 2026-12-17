@@ -2089,6 +2089,13 @@ run a branch's edited copy; a sweep dispatched on main never lands on a pull req
 `pull_request` run of an edited auto-arm.yml, still counts. `AutoArmWorkflowTests`
 pins all of this.
 
+Proposed (owner order, Dec 17): a GitHub merge queue for main
+([docs/design/merge-queue.md](../docs/design/merge-queue.md)). Once the ruleset carries a
+`merge_queue` rule, the merge at once becomes `enqueuePullRequest` (falling back to the merge
+when no queue is required), arming means "enqueue when ready", a disarm also dequeues, and a
+native stack lands by enqueueing its top once every slice passes arm-check. Until then nothing
+above changes.
+
 A sweep reads only the first 50 open pull requests (oldest first); any beyond wait for their own
 event or a later sweep once older ones close. Runs may overlap: each pull request's event runs in
 its own concurrency group (`auto-arm-<number>`, cancel-in-progress false, so a later event queues
