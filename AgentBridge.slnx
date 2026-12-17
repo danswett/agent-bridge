@@ -3,14 +3,17 @@
     <Project Path="src/AgentBridge.App.Core/AgentBridge.App.Core.csproj" />
     <Project Path="src/AgentBridge.AgentEnvelope/AgentBridge.AgentEnvelope.csproj" />
     <Project Path="src/AgentBridge.FeedbackEnvelope/AgentBridge.FeedbackEnvelope.csproj" />
+    <Project Path="src/AgentBridge.FeedbackDispatch/AgentBridge.FeedbackDispatch.csproj" />
     <Project Path="src/AgentBridge.FeedbackInbox/AgentBridge.FeedbackInbox.csproj" />
     <Project Path="src/AgentBridge.HomeAssistant/AgentBridge.HomeAssistant.csproj" />
     <Project Path="src/AgentBridge.Hook/AgentBridge.Hook.csproj" />
     <Project Path="src/AgentBridge.Hooks/AgentBridge.Hooks.csproj" />
+    <Project Path="src/AgentBridge.McpShim/AgentBridge.McpShim.csproj" />
     <Project Path="src/AgentBridge.Host.Core/AgentBridge.Host.Core.csproj" />
     <Project Path="src/AgentBridge.Host.Delivery/AgentBridge.Host.Delivery.csproj" />
     <Project Path="src/AgentBridge.Host/AgentBridge.Host.csproj" />
     <Project Path="src/AgentBridge.HostLauncher/AgentBridge.HostLauncher.csproj" />
+    <Project Path="src/AgentBridge.Inbox/AgentBridge.Inbox.csproj" />
     <Project Path="src/AgentBridge.Injector/AgentBridge.Injector.csproj" />
     <Project Path="src/AgentBridge.Local/AgentBridge.Local.csproj" />
     <Project Path="src/AgentBridge.Protocol/AgentBridge.Protocol.csproj" />
@@ -21,6 +24,7 @@
   </Folder>
   <Folder Name="/tools/">
     <Project Path="tools/AgentBridge.AcceptRelay/AgentBridge.AcceptRelay.csproj" />
+    <Project Path="tools/AgentBridge.FeedbackInboxRun/AgentBridge.FeedbackInboxRun.csproj" />
     <Project Path="tools/AgentBridge.Quality/AgentBridge.Quality.csproj" />
     <Project Path="tools/AgentBridge.QualityBootstrap/AgentBridge.QualityBootstrap.csproj" />
     <Project Path="tools/AgentBridge.Rehearsal/AgentBridge.Rehearsal.csproj" />
@@ -37,6 +41,7 @@
     <Project Path="tests/AgentBridge.Host.Core.Tests/AgentBridge.Host.Core.Tests.csproj" />
     <Project Path="tests/AgentBridge.Host.Delivery.Tests/AgentBridge.Host.Delivery.Tests.csproj" />
     <Project Path="tests/AgentBridge.Host.Tests/AgentBridge.Host.Tests.csproj" />
+    <Project Path="tests/AgentBridge.Inbox.Tests/AgentBridge.Inbox.Tests.csproj" />
     <Project Path="tests/AgentBridge.Local.Tests/AgentBridge.Local.Tests.csproj" />
     <Project Path="tests/AgentBridge.PerfHook/AgentBridge.PerfHook.csproj" />
     <Project Path="tests/AgentBridge.AgentEnvelope.Tests/AgentBridge.AgentEnvelope.Tests.csproj" />

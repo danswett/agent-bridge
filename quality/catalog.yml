@@ -45,6 +45,9 @@
 #   tier_jobs     required with tier: post-merge: the exact ci.yml job display names it makes
 #                 post-merge ("pwa-ui (webkit 1/3)"), each a job its where names. Any post-merge
 #                 suite naming a job makes it post-merge; a renamed job blocks again
+#   schedule_after_merge
+#                 exact ci.yml job names to schedule only after merge, without exempting their
+#                 main-green results. Each must belong to this suite's where; default empty.
 #   lane          fast (the default) | full (S2, #4104, quality/README.md §4.7). A fast suite's where names
 #                 ci.yml jobs, the merge gate; a full suite's where names full.yml jobs, the FULL lane that
 #                 never gates a merge. check reports an unknown lane (it counts as fast), a full suite whose
@@ -76,6 +79,7 @@ global_triggers:
   - tools/AgentBridge.Quality/**
   - tools/AgentBridge.QualityBootstrap/**
   - src/AgentBridge.Transport/ProfileFolders.cs # linked selector source; cannot select its own tests
+  - src/AgentBridge.App.Core/SelfTestShard.cs # linked self-test stage plan; cannot select its own tests
   - tests/AgentBridge.Quality.Tests/**
 
 no_test_paths:
@@ -134,7 +138,7 @@ suites:
     runner: local
     triggers: [tools/connector-conformance/**, docs/protocol/connector-read*]
     command: node --test tools/connector-conformance/mock-host.test.mjs
-    where: ci.yml light
+    where: ci.yml light-node
     status: exists
 
   - id: mcp-server
@@ -146,7 +150,7 @@ suites:
     runner: local
     triggers: [mcp/**, docs/protocol/local-pipe*]
     command: node --test "mcp/test/*.test.mjs"
-    where: ci.yml light
+    where: ci.yml light-node
     status: exists
 
   - id: transport
@@ -173,6 +177,19 @@ suites:
     runner: local
     project: tests/AgentBridge.FeedbackInbox.Tests
     command: dotnet test tests/AgentBridge.FeedbackInbox.Tests -c Release
+    where: ci.yml product
+    status: exists
+
+  - id: inbox-contract
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    security_sensitive: true  # owner-only answers and authenticated origin (docs/protocol/inbox-contract.md)
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Inbox.Tests
+    command: dotnet test tests/AgentBridge.Inbox.Tests -c Release
     where: ci.yml product
     status: exists
 
@@ -217,7 +234,8 @@ suites:
     runner: local
     project: tests/AgentBridge.Host.Core.Tests
     # FleetLoadTests reads the shared limits file and checks its schema (#1587), which the graph cannot see.
-    triggers: [docs/fleet-load-limits.json]
+    # UpdateComponentTableTests reads the no-restart design's component table and the src/ folders (#6371 U1).
+    triggers: [docs/fleet-load-limits.json, docs/design/no-restart-update-architecture.md, AgentBridge.slnx]
     command: dotnet test tests/AgentBridge.Host.Core.Tests -c Release
     where: ci.yml product
     baseline: { tests: 402, seconds: 7 }
@@ -273,7 +291,7 @@ suites:
     status: exists
 
   # Required and never skipped, retried or quarantined (owner Q1, Dec 6, #4791): untagged, so ring 0 and every product
-  # shard run it; product-test-retry.ps1 never retries it; its guard test fails the build on any Skip, Category trait or
+  # shard run it; native product-test-retry never retries it; its guard test fails the build on any Skip, Category trait or
   # CI exclusion. The host suite runs it with its project; these triggers name the delivery files it guards.
   - id: typed-delivery-contract
     validation_plan: native
@@ -401,7 +419,7 @@ suites:
     runner: local
     triggers: [.github/workflows/ci.yml, quality/run.ps1, tools/AgentBridge.Quality/DotnetTestCommand.cs, tests/AgentBridge.Quality.Tests/DotnetTestCommandTests.cs, quality/test-product-crash.ps1]
     command: pwsh -NoProfile -File quality/test-product-crash.ps1
-    where: ci.yml light
+    where: ci.yml light-dotnet
     status: exists
 
   - id: product-test-retry
@@ -411,9 +429,9 @@ suites:
     select: affected
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [.github/workflows/ci.yml, quality/product-test-retry.ps1, quality/test-product-retry.ps1, quality/product-test-shards.ps1, quality/test-product-shards.ps1, quality/watchdog.ps1, quality/fixtures/watchdog-logs.ps1]
-    command: pwsh -NoProfile -File quality/test-product-retry.ps1
-    where: ci.yml light
+    triggers: [.github/workflows/ci.yml, tools/AgentBridge.Quality/ProductTestRetry.cs, tools/AgentBridge.Quality/ProductTestShards.cs, tools/AgentBridge.Quality/ProductTrx.cs, tools/AgentBridge.Quality/KnownFlakes.cs, tools/AgentBridge.Quality/RerunKnownFlakesCommand.cs, tests/AgentBridge.Quality.Tests/ProductTestRetryTests.cs, tests/AgentBridge.Quality.Tests/ProductTestShardsTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~ProductTestRetryTests|FullyQualifiedName~ProductTestShardsTests"
+    where: ci.yml light-dotnet
     status: exists
 
   - id: catalog-check
@@ -423,14 +441,15 @@ suites:
     select: always
     # CI's plan job: this catalog is complete (every test project, workflow job and PWA test
     # folder is in it, every tracked file is claimed by a rule, and ci.yml's wiring to the plan
-    # agrees: gated jobs, the plan's JOBS, quality-gate's needs, the suite ids steps test for),
-    # then the selection that gates every other ci.yml job. quality-gate is the one check that
-    # sums them up. It runs on every pull request, docs-only ones too, since nothing else would
-    # run without it. runner-pool only picks which Windows product shards may self-host (#5034).
+    # agrees: gated jobs, the plan's JOBS, both gates' needs, the suite ids steps test for),
+    # then the selection that gates every other ci.yml job. quality-gate and app-gate sum up
+    # tests and packaging separately. It runs on every pull request, docs-only ones too, since nothing else would
+    # run without it. runner-pool only picks which Windows product shards may self-host (#5034);
+    # coalesce only cancels superseded main-push runs during a burst (AB_CI_COALESCE).
     platforms: [linux-x64]
     runner: hosted
     command: dotnet run --project tools/AgentBridge.Quality -c Release -- check
-    where: ci.yml plan, quality-gate, product-complete, runner-pool
+    where: ci.yml plan, quality-gate, app-gate, product-complete, runner-pool, coalesce
     status: exists
 
   - id: silent-revert-guard
@@ -453,12 +472,12 @@ suites:
     ring: 1
     select: affected
     # A changed plan, test source or test project selects product (quality/** and the tool already select the whole ring). Not "always": docs-only pull requests would build it all.
-    triggers: [quality/test-shards.json, tests/**/*.cs, tests/**/*.csproj]
+    triggers: [quality/test-shards.json, quality/test-shards-windows.json, tests/**/*.cs, tests/**/*.csproj]
     security_sensitive: true  # a CI gate (AGENTS.md rule 5): it decides whether a test can be silently dropped from the shards
     # S4 (#4104): a metadata-only, fail-closed check in product's unprivileged Linux leg that each test method runs in exactly one shard (quality/README.md, CI speed).
     platforms: [linux-x64]
     runner: hosted
-    command: see ci.yml "Verify the test shard plan" (shard-verify over every built tests/*/bin/Release/net10.0/*.Tests.dll)
+    command: see ci.yml "Verify the test shard plan" (shard-verify of Linux's and Windows' plans over every built tests/*/bin/Release/net10.0/*.Tests.dll)
     where: ci.yml product
     status: exists
 
@@ -516,13 +535,14 @@ suites:
     # every open pull request into main against main's quality/merge-rule.yml and posts the
     # merge-rule status main's ruleset requires. Never a pull request's own run, so it can't loosen
     # its own gate. Its logic is quality-tool's MergeRule.cs, tested there. Its triggers (#4104):
-    # every open-PR workflow's start and finish, CI's push run on main finishing only, statuses on any
+    # listed open-PR workflows finishing only (#6326), CI's push run on main finishing only, statuses on any
     # failure, error or pending and on success only for the contexts read by name; one run per key
-    # (MergeRuleTests: the event table, the status table, the cancel proof).
+    # (MergeRuleTests: the event table, the status table, the cancel proof). auto-arm.yml arms on
+    # main's arm-check, dormant until AUTO_ARM_ENABLED (AutoArmWorkflowTests).
     platforms: [linux-x64]
     runner: hosted
     command: see merge-rule.yml (a dry run of the same verdict, posting nothing - dotnet run --project tools/AgentBridge.Quality -c Release -- merge-rule --pr N)
-    where: merge-rule.yml backstop, evaluate; merge-rule-review.yml relay
+    where: merge-rule.yml backstop, evaluate; merge-rule-review.yml relay; auto-arm.yml arm
     status: exists
 
   - id: mac-host
@@ -591,7 +611,7 @@ suites:
     runner: local
     triggers: [build/app-installer-input.ps1, build/test-app-installer-input.ps1, build/app-notices.ps1, build/app-channels.ps1]
     command: pwsh -NoProfile -File build/test-app-installer-input.ps1
-    where: ci.yml light
+    where: ci.yml light-dotnet
     status: exists
 
   - id: build-scripts
@@ -618,21 +638,22 @@ suites:
     runner: local
     triggers: [quality/lab/**]
     command: pwsh -NoProfile -File quality/lab/test-scripts.ps1
-    where: ci.yml light
+    where: ci.yml light-dotnet
     status: exists
 
-  - id: post-receipt-script
+  - id: post-receipt
     validation_plan: native
     kind: unit
     ring: 0
     select: affected
-    # The receipts App's posting script: argument refusals and a dry run with a throwaway key.
+    # Native receipt parity: argument refusals, exact status bodies and a throwaway signing key.
     # Nothing reaches GitHub and the real key is never read.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/post-receipt.ps1, quality/test-post-receipt.ps1]
-    command: pwsh -NoProfile -File quality/test-post-receipt.ps1
-    where: ci.yml light
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/ReceiptCommand.cs, tools/AgentBridge.Quality/ReceiptCarry.cs, tests/AgentBridge.Quality.Tests/ReceiptCommandTests.cs, tests/AgentBridge.Quality.Tests/ReceiptWorkflowTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~ReceiptCommandTests|FullyQualifiedName~ReceiptWorkflowTests"
+    where: ci.yml light-dotnet
     status: exists
 
   - id: red-minutes
@@ -646,24 +667,8 @@ suites:
     runner: local
     triggers: [tools/AgentBridge.Quality/RedMinutesCommand.cs, tests/AgentBridge.Quality.Tests/RedMinutesCommandTests.cs, tests/fixtures/red-minutes/**, quality/red-minutes.ps1]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~RedMinutesCommandTests"
-    where: ci.yml light
+    where: ci.yml light-dotnet
     status: exists
-
-  - id: ci-speed-script
-    validation_plan: native
-    kind: unit
-    ring: 0
-    select: affected
-    # How fast main's CI is (#4104): the merge-gate wall from created_at and from run_started_at, the full run, the gate's queue
-    # wait and the red rate per day, on a fixed run and job list. Nothing reaches GitHub.
-    platforms: [win-x64, linux-x64]
-    runner: local
-    triggers: [quality/ci-speed.ps1, quality/test-ci-speed.ps1]
-    command: pwsh -NoProfile -File quality/test-ci-speed.ps1
-    where: ci.yml light
-    # planned until the ci.yml step lands (patches/ci-speed-step-4104.patch, applied by Quality): until then only a local run tests it.
-    # Flip to exists with that patch.
-    status: planned
 
   - id: full-red-script
     validation_plan: native
@@ -676,7 +681,21 @@ suites:
     runner: local
     triggers: [tools/AgentBridge.Quality/FullRedCommand.cs, tests/AgentBridge.Quality.Tests/FullRedCommandTests.cs]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~FullRedCommandTests"
-    where: ci.yml light, full-red.yml report
+    where: ci.yml light-dotnet, full-red.yml report
+    status: exists
+
+  - id: ring-drift-script
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    # The daily whole ring's alarm (#2567): a red scheduled main run is one comment on the ring-drift issue, naming each failed job and its
+    # runner image, and the schedule runs both Arm64 legs without releasing, on a stub gh. Nothing reaches GitHub.
+    platforms: [win-x64, linux-x64]
+    runner: local
+    triggers: [tools/AgentBridge.Quality/RingDriftCommand.cs, tests/AgentBridge.Quality.Tests/RingDriftCommandTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~RingDriftCommandTests"
+    where: ci.yml light-dotnet, ci.yml ring-drift
     status: exists
 
   - id: stale-pwa
@@ -709,6 +728,18 @@ suites:
     where: ci.yml product
     status: exists
 
+  - id: ci-gate
+    validation_plan: native
+    kind: unit
+    ring: 1
+    select: affected
+    platforms: [linux-x64]
+    runner: hosted
+    triggers: [.github/workflows/ci.yml, tools/ci-gate/**]
+    command: node --test tools/ci-gate/gate.test.mjs
+    where: ci.yml light-node
+    status: exists
+
   - id: rerun-known-flakes
     validation_plan: native
     kind: unit
@@ -718,9 +749,10 @@ suites:
     # issues and every refusal, against a stand-in for gh. Nothing reaches GitHub.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/rerun-known-flakes.ps1, quality/test-rerun-known-flakes.ps1, .github/workflows/rerun-known-flakes.yml]
-    command: pwsh -NoProfile -File quality/test-rerun-known-flakes.ps1
-    where: ci.yml light; rerun-known-flakes.yml rerun
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/RerunKnownFlakesCommand.cs, tools/AgentBridge.Quality/KnownFlakes.cs, tests/AgentBridge.Quality.Tests/RerunKnownFlakesTests.cs, .github/workflows/rerun-known-flakes.yml]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~RerunKnownFlakesTests"
+    where: ci.yml product; rerun-known-flakes.yml rerun
     status: exists
 
   - id: main-red
@@ -730,9 +762,10 @@ suites:
     select: affected
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/main-red.ps1, quality/test-main-red.ps1, quality/fixtures/main-red-2026-11-23.json, .github/workflows/main-red.yml]
-    command: pwsh -NoProfile -File quality/test-main-red.ps1
-    where: ci.yml light; main-red.yml
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/MainRed*.cs, tests/AgentBridge.Quality.Tests/MainRed*.cs, quality/fixtures/main-red-2026-11-23.json, .github/workflows/main-red.yml]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~MainRed"
+    where: ci.yml product; main-red.yml
     status: exists
 
   - id: merge-rule-sweep
@@ -742,9 +775,9 @@ suites:
     select: affected
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/merge-rule-sweep.ps1, quality/test-merge-rule-sweep.ps1, .github/workflows/merge-rule-sweep.yml]
-    command: pwsh -NoProfile -File quality/test-merge-rule-sweep.ps1
-    where: ci.yml light; merge-rule-sweep.yml sweep
+    triggers: [tools/AgentBridge.Quality/MergeRuleSweepCommand.cs, tests/AgentBridge.Quality.Tests/MergeRuleSweepTests.cs, .github/workflows/merge-rule-sweep.yml]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~MergeRuleSweepTests"
+    where: ci.yml light-dotnet; merge-rule-sweep.yml sweep
     status: exists
 
   - id: revert-culprit
@@ -793,7 +826,7 @@ suites:
     select: affected
     # Publish, pack, release-vs-dev host identity, the published app's self-test, the
     # installer's silent per-user install and the installed copy's self-test, publish dry run.
-    # The installer half reuses app's tested pack and notices from this run, without repacking.
+    # Published and installed checks reuse app-pack's pack from this run, in parallel.
     platforms: [win-x64, win-arm64]
     runner: hosted
     # What the app's build takes in from outside src/ (the protocol's example sessions, embedded
@@ -802,12 +835,13 @@ suites:
     # src/** is not a trigger (#1249): the app's folder and what it builds from (builds), the other
     # projects pack-app.ps1 publishes, and the packaging inputs are. app-package-host adds the
     # host's own closure.
-    triggers: [src/AgentBridge.App/**, src/AgentBridge.HostLauncher/**, src/AgentBridge.Injector/**, src/AgentBridge.Hook/**, build/pack-app.ps1, build/app-*.ps1, build/host-identity.ps1, build/publish-prerelease.ps1, build/release-notes.ps1, build/notices/**, LICENSE, design/**]
-    command: see ci.yml app and app-installer jobs; app-full.yml is an uncalled additive definition
-    where: ci.yml app, app-installer; app-full.yml verify, app, app-installer
+    triggers: [src/AgentBridge.App/**, src/AgentBridge.HostLauncher/**, src/AgentBridge.Injector/**, src/AgentBridge.Hook/**, build/pack-app.ps1, build/app-*.ps1, build/host-identity.ps1, build/publish-prerelease.ps1, build/notices/**, LICENSE, design/**]
+    command: see ci.yml app-pack, app and app-installer jobs; app-full.yml is an uncalled additive definition
+    where: ci.yml app-pack, app, app-installer, app-shards, app-shards-join; app-full.yml verify, app, app-installer
     # Arm64 packaging and both installers run after merge (#3208); app (win-x64) blocks.
     tier: post-merge
     tier_jobs: [app (win-arm64), app-installer (win-x64), app-installer (win-arm64)]
+    schedule_after_merge: [app-pack (win-arm64)]
     status: exists
 
   - id: app-package-host
@@ -820,8 +854,8 @@ suites:
     platforms: [win-x64, win-arm64]
     runner: hosted
     builds: src/AgentBridge.Host
-    command: see ci.yml app and app-installer jobs
-    where: ci.yml app, app-installer
+    command: see ci.yml app-pack, app and app-installer jobs
+    where: ci.yml app-pack, app, app-installer
     status: exists
 
   - id: app-publish
@@ -873,7 +907,7 @@ suites:
     select: always
     platforms: [linux-x64]
     runner: hosted
-    command: see ha-contract-drift.yml (daily, against agent-ha-bridge main)
+    command: see ha-contract-drift.yml (daily export, native ha-contract-compare and ha-contract-publish)
     where: ha-contract-drift.yml
     status: exists
 
@@ -886,7 +920,7 @@ suites:
     # fixtures, run at the fixtures' pinned agent-ha-bridge commit, must reproduce them exactly.
     platforms: [win-x64]
     runner: hosted
-    triggers: [tools/ha-contract/**, tests/AgentBridge.HomeAssistant.Tests/Fixtures/**]
+    triggers: [tools/ha-contract/**, tools/AgentBridge.Quality/**, tests/AgentBridge.Quality.Tests/**, tests/AgentBridge.HomeAssistant.Tests/Fixtures/**]
     command: see ha-contract-drift.yml (pull_request)
     where: ha-contract-drift.yml
     status: exists
@@ -918,7 +952,7 @@ suites:
     runner: hosted
     triggers: ['**/*.md']
     command: lychee --offline --include-fragments --no-progress '**/*.md'
-    where: ci.yml light
+    where: ci.yml light-pwa
     status: exists
 
   # ---------------------------------------------------------------- PWA and design
@@ -937,7 +971,7 @@ suites:
     # and ui.md's motion section. So all of pwa/ and the app; the job takes under a minute.
     triggers: [design/**, tools/design-gen/**, pwa/**, src/AgentBridge.App/**, src/AgentBridge.App.Core/DesignLayout.cs, src/AgentBridge.App.Core/AppAssets.cs, build/pack-app.ps1, build/app-channels.ps1, docs/design/ui.md]
     command: node tools/design-gen/generate.mjs --check && node --test "tools/design-gen/test/*.test.mjs"
-    where: ci.yml light
+    where: ci.yml light-node
     status: exists
 
   - id: pwa-unit
@@ -950,10 +984,10 @@ suites:
     triggers: [pwa/**, docs/protocol/**]
     # CI runs it twice: as below, then with Node's coverage for the pwa-coverage artifact (#363).
     # The coverage run skips only the markdown pathological-input timing test, which coverage
-    # slows past its limit; the first run still enforces it. Both run in light, beside the
+    # slows past its limit; the first run still enforces it. Both run in light-pwa, beside the
     # Playwright jobs rather than before them (#457).
     command: cd pwa && node --test "test/unit/*.test.mjs"
-    where: ci.yml light
+    where: ci.yml light-pwa
     baseline: { files: 27 }
     status: exists
 
@@ -966,10 +1000,10 @@ suites:
     runner: hosted
     triggers: [pwa/**, design/**]
     # The e2e specs, which this runs too, skip themselves (and pass) without the dev stack built.
-    # CI splits it (#457, #1836): pwa-ui runs three Chromium and three WebKit shards, leaving
+    # CI splits it (#457, #1836): pwa-ui runs three Chromium and six WebKit shards, leaving
     # test/e2e out (PWA_SKIP_E2E) for pwa-e2e, the one job that builds the dev stack.
     command: cd pwa && dotnet build ../spikes/s4-relay/src/S4.DevStack -c Release --nologo && npx playwright test   # Chromium and WebKit, demo mode, the published build's CSP
-    # The FULL lane's since S2 piece 5c (#4104): all six legs, Chromium and WebKit, run in full.yml after the merge, none on a pull request.
+    # The FULL lane's since S2 piece 5c (#4104): all nine legs, Chromium and WebKit, run in full.yml after the merge, none on a pull request.
     where: full.yml pwa-ui
     lane: full
     baseline: { files: 25 }
@@ -999,9 +1033,9 @@ suites:
     select: affected
     platforms: [linux-x64]
     runner: hosted
-    triggers: [pwa/tools/**, pwa/index.html, .github/workflows/pages.yml, quality/test-pages-workflow.ps1, quality/test-pages-gate.ps1, quality/pages-gate.ps1]
-    command: see ci.yml light "The Pages build accepts the live relay and its blob store, and refuses bad ones"
-    where: ci.yml light
+    triggers: [pwa/tools/**, pwa/index.html, .github/workflows/pages.yml, quality/test-pages-workflow.ps1]
+    command: see ci.yml light-pwa "The Pages build accepts the live relay and its blob store, and refuses bad ones"
+    where: ci.yml light-pwa, light-dotnet
     status: exists
 
   - id: playwright-apt
@@ -1017,7 +1051,20 @@ suites:
     # after matching live signed indexes, and package errors fail at once.
     triggers: [.github/actions/playwright-system-packages/**]
     command: bash .github/actions/playwright-system-packages/test.sh
-    where: ci.yml light
+    where: ci.yml light-node
+    status: exists
+
+  - id: playwright-browser-cache
+    validation_plan: native
+    kind: packaging
+    ring: 2
+    select: affected
+    platforms: [linux-x64]
+    runner: hosted
+    triggers: [.github/workflows/playwright-browser-cache.yml, pwa/package-lock.json, spikes/s2-noise-interop/package-lock.json, spikes/s4-relay/package-lock.json]
+    # Main-only cache priming, not a required check; FULL's misses still install normally.
+    command: see playwright-browser-cache.yml (main push only; exact-key browser bundle for FULL)
+    where: playwright-browser-cache.yml browsers
     status: exists
 
   - id: pwa-pages
@@ -1030,9 +1077,9 @@ suites:
     # names the relay and blob store, publishes it to GitHub Pages: built in one job, with no
     # install scripts and no token that can publish, and deployed by another (#650), which then
     # checks the live config.js and sw.js against the build's sha256 (#1313). Offline,
-    # quality/test-pages-workflow.ps1 and test-pages-gate.ps1 fail if the deploy stops waiting for
+    # quality/test-pages-workflow.ps1 fails if the deploy stops waiting for
     # green main CI, or skips the newest green commit. PagesRollbackCommandTests covers the
-    # native manual rollback fence used by the gate's existing Quality build.
+    # native manual rollback fence; PagesGateCommandTests covers the native deploy/skip evaluator.
     platforms: [linux-x64]
     runner: hosted
     triggers: ['spikes/**/web/**', pwa/**, design/fonts/**, .github/workflows/pages.yml]
@@ -1047,9 +1094,9 @@ suites:
     select: affected
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [.github/workflows/halts-upload.yml, quality/test-halts-upload.ps1, build/validate-halt-list.ps1, ops/halts.json]
+    triggers: [.github/workflows/halts-upload.yml, quality/test-halts-upload.ps1, tools/AgentBridge.Quality/ValidateHaltListCommand.cs, tests/AgentBridge.Quality.Tests/HaltsUploadWorkflowTests.cs, ops/halts.json]
     command: pwsh -NoProfile -File quality/test-halts-upload.ps1
-    where: ci.yml light
+    where: ci.yml light-dotnet
     status: exists
 
   - id: halts-upload
@@ -1060,7 +1107,7 @@ suites:
     platforms: [linux-x64]
     runner: hosted
     triggers: [ops/halts.json, .github/workflows/halts-upload.yml]
-    command: see halts-upload.yml (main policy pushes or manual dispatch from main; no build)
+    command: see halts-upload.yml (main policy pushes or manual dispatch from main; native Quality build)
     where: halts-upload.yml upload
     status: exists
 
@@ -1125,7 +1172,7 @@ suites:
     platforms: [linux-x64]
     runner: hosted
     triggers: [infra/**, ops/alerts.md, ops/queries/**, tools/AgentBridge.Quality/LogcapAlerts.cs]
-    command: az bicep build -f infra/main.bicep; bash infra/test-rollback-target.sh; bash infra/test-appinsights-wiring.sh; dotnet run --project tools/AgentBridge.Quality -c Release -- logcap-alerts
+    command: az bicep build -f infra/main.bicep; bash infra/test-rollback-target.sh; bash infra/test-ci-apply.sh; bash infra/test-appinsights-wiring.sh; dotnet run --project tools/AgentBridge.Quality -c Release -- logcap-alerts
     where: relay.yml infra
     status: exists
 
@@ -1165,8 +1212,9 @@ suites:
     platforms: [linux-x64]
     runner: staging
     # rollback is production's other path: an earlier image, rolled out and smoke-tested the same way.
-    command: see relay.yml production and rollback
-    where: relay.yml production, rollback
+    # gate decides whether production rolls: only on the train or a dispatch, and only on a relay change.
+    command: see relay.yml gate, production and rollback
+    where: relay.yml gate, production, rollback
     status: exists
 
   - id: ab-ci-smoke
@@ -1181,6 +1229,20 @@ suites:
     runner: lab
     command: see ab-ci-smoke.yml smoke
     where: ab-ci-smoke.yml smoke
+    status: exists
+
+  - id: ab-ci-linux-smoke
+    validation_plan: native
+    kind: e2e
+    ring: 4
+    select: always
+    # By hand on main with use_ab_ci and pool linux: proves an ab-ci-linux runner (#6147) before AB_CI_LINUX_PRODUCT is
+    # set. No Windows mount, interop or PATH reachable from the job; dotnet, git, node, pwsh, gh and jq resolve; ci.yml
+    # product's own self-hosted steps pass (they failed at pwsh on #6703), and a test class builds and runs.
+    platforms: [linux-x64]
+    runner: lab
+    command: see ab-ci-smoke.yml smoke-linux
+    where: ab-ci-smoke.yml smoke-linux
     status: exists
 
   - id: release-feed-worker
@@ -1209,6 +1271,20 @@ suites:
     where: release-feed-deploy.yml deploy, purge-check
     status: exists
 
+  - id: infra-deploy
+    validation_plan: native
+    kind: e2e
+    ring: 4
+    select: always
+    # Applies infra/ to the relay stamp (owner ruling Dec 13): staging on merge, production by hand after the owner's
+    # approval, each behind infra/ci-apply.sh's what-if gate (the target's own resources only, no deletes). Its logic is
+    # tested by infra-bicep (infra/test-ci-apply.sh).
+    platforms: [linux-x64]
+    runner: staging
+    command: see infra-deploy.yml staging, production-preview and production
+    where: infra-deploy.yml staging, production-preview, production
+    status: exists
+
   - id: epic-dashboard-unit
     validation_plan: native
     kind: unit
@@ -1219,7 +1295,7 @@ suites:
     runner: local
     triggers: [tools/epic-dashboard/**]
     command: python3 -m unittest discover -s tools/epic-dashboard -v
-    where: ci.yml light
+    where: ci.yml light-pwa
     status: exists
 
   - id: ops-probe
@@ -1279,7 +1355,7 @@ suites:
     runner: local
     triggers: [quality/lab/**, .github/workflows/lab-nightly.yml, tools/AgentBridge.Quality/LabNightlyGateCommand.cs, tools/AgentBridge.Quality/LabNightlyVerdict.cs]
     command: pwsh quality/lab/test-nightly.ps1
-    where: ci.yml light
+    where: ci.yml light-dotnet
     status: exists
 
   - id: lab-e2e-simulated
@@ -1306,8 +1382,7 @@ suites:
     # The same scenarios with the real Copilot CLI, Claude Code and Codex, on test accounts.
     platforms: [win-x64, linux-x64, macos-arm64]
     runner: lab
-    command: agent-bridge-rehearsal soak run (tools/AgentBridge.Rehearsal), generalized from shadow-soak-vm.ps1
-    status: partial
+    status: planned
 
   - id: winui-ui
     validation_plan: native
@@ -1332,16 +1407,6 @@ suites:
     command: docs/parity-checklist.md
     status: partial
 
-  - id: shadow-soak
-    validation_plan: ha-compatibility
-    kind: live
-    ring: 4
-    select: always
-    platforms: [win-x64]
-    runner: lab
-    command: build/shadow-soak-vm.ps1 -Status (gate PASS)
-    status: exists
-
   - id: lab-release-verify
     validation_plan: native
     kind: unit
@@ -1355,7 +1420,7 @@ suites:
     runner: local
     triggers: [quality/lab/release-*, quality/lab/test-release-verify.ps1, .github/workflows/lab-release-verify.yml]
     command: pwsh quality/lab/test-release-verify.ps1
-    where: ci.yml light
+    where: ci.yml light-dotnet
     status: exists
 
   - id: lab-release-verification
@@ -1495,8 +1560,8 @@ suites:
     runner: hosted
     # CycloneDX SBOMs on every build; provenance and SBOM attestations on main (#433). Still to do:
     # a check that an installed copy's binaries match them.
-    command: see ci.yml app (trivy fs --format cyclonedx), ci.yml attest and relay.yml scan, attest (actions/attest)
-    where: ci.yml app, attest; relay.yml scan, attest
+    command: see ci.yml app-pack (trivy fs --format cyclonedx), ci.yml attest and relay.yml scan, attest (actions/attest)
+    where: ci.yml app-pack, attest; relay.yml scan, attest; pr-result-attest.yml attest-result
     status: partial
 
   # ---------------------------------------------------------------- accessibility
@@ -1526,7 +1591,7 @@ suites:
     runner: local
     triggers: [design/**, tools/design-gen/**]
     command: node --test tools/design-gen/test/contrast.test.mjs
-    where: ci.yml light
+    where: ci.yml light-node
     status: exists
 
   - id: a11y-winui

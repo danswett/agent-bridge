@@ -151,6 +151,163 @@ public sealed class ReplyClearTests
     };
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_second_urgent_handoff_to_a_working_copilot_within_a_minute_queues_with_ctrl_q_only_when_on(bool on)
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work();
+        using var setting = QueueSubmitPolicy.UseBusyQueue(on);
+        foreach (var words in new[] { "first", "second" })
+        {
+            h.Draft = "";
+            await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => words, Urgent = true });
+        }
+        Assert.Equal(on ? [SubmitKey.Enter, SubmitKey.Queue] : [SubmitKey.Enter, SubmitKey.Enter], h.Submits);
+    }
+
+    [Fact]
+    public async Task A_queued_handoff_that_finds_copilot_idle_at_send_time_submits_with_enter()
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        using var setting = QueueSubmitPolicy.UseBusyQueue(true);
+        var result = await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => "later", QueueSubmit = true });
+        Assert.Equal([SubmitKey.Enter], h.Submits);
+        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+    }
+
+    [Fact]
+    public async Task A_queued_handoff_to_copilot_whose_screen_shows_a_turn_under_a_stale_idle_status_submits_with_ctrl_q()
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        h.Footer = "Working \u00B7 ctrl+c interrupt";
+        using var setting = QueueSubmitPolicy.UseBusyQueue(true);
+        await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => "later", QueueSubmit = true });
+        Assert.Equal([SubmitKey.Queue], h.Submits);
+    }
+
+    [Fact]
+    public async Task A_ctrl_q_handoff_interrupted_after_its_paste_offers_no_enter_recovery()
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work();
+        using var setting = QueueSubmitPolicy.UseBusyQueue(true);
+        Assert.True(h.Replier.Steers.TrySpend(Id));
+        h.BeforeKeys = () => { if (h.Attempts == 2) h.Draft += " and more"; };
+        var result = await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => "queued words", Urgent = true });
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        var resume = Assert.IsType<Func<Task<string?>>>(result.ResumeHandoff);
+        h.BeforeKeys = null;
+        await h.EndTurn();
+        await resume();
+        await resume();
+        Assert.Equal("queued words and more", h.Draft);
+        Assert.Equal(0, h.Clears);
+        Assert.Empty(h.Submits);
+    }
+
+    [Fact]
+    public async Task A_refused_urgent_handoff_spends_no_steer()
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work();
+        using var setting = QueueSubmitPolicy.UseBusyQueue(true);
+        var urgent = h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => "now", Urgent = true };
+        await h.Replier.ReplyAsync(urgent with { LimitHandoff = _ => false });
+        await h.Replier.ReplyAsync(urgent with { Request = Guid.NewGuid().ToString() });
+        Assert.Equal([SubmitKey.Enter], h.Submits);
+    }
+
+    [Fact]
+    public async Task An_urgent_handoff_that_types_nothing_gives_its_steer_back()
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work();
+        using var setting = QueueSubmitPolicy.UseBusyQueue(true);
+        var urgent = h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => "now", Urgent = true };
+        h.BeforeKeys = () => h.Draft = "a person's draft";
+        Assert.Equal(AnswerOutcome.Refused, (await h.Replier.ReplyAsync(urgent)).Outcome);
+        (h.BeforeKeys, h.Draft) = (null, "");
+        await h.Replier.ReplyAsync(urgent with { Request = Guid.NewGuid().ToString() });
+        Assert.Equal([SubmitKey.Enter], h.Submits);
+    }
+
+    [Theory]
+    [InlineData("queued", AnswerOutcome.Delivered)]
+    [InlineData("steering", AnswerOutcome.Unconfirmed)]
+    public async Task A_ctrl_q_handoff_is_confirmed_only_by_a_queued_record(string delivery, AnswerOutcome expected)
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work();
+        h.QueueDelivery = delivery;
+        using var setting = QueueSubmitPolicy.UseBusyQueue(true);
+        Assert.True(h.Replier.Steers.TrySpend(Id));
+        var result = await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => "queued words", Urgent = true });
+        Assert.Equal([SubmitKey.Queue], h.Submits);
+        Assert.Equal(expected, result.Outcome);
+    }
+
+    // The key is chosen again at the post-paste submit fence, from the status and screen read there (#6184 review).
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task A_busy_handoff_picks_its_key_from_the_screen_after_the_paste(bool turnStarts, bool turnAtEnter)
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        using var setting = QueueSubmitPolicy.UseBusyQueue(true);
+        Assert.True(h.Replier.Steers.TrySpend(Id));
+        const string working = "Working \u00B7 ctrl+c interrupt";
+        (h.Footer, h.HoldingFooter) = turnStarts ? (null, working) : (working, " Interactive \u00B7 @ files \u00B7 # issues");
+        h.BeforeEnter = turnAtEnter ? () => h.HoldingFooter = working : null;
+        var result = await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => "words", Urgent = true });
+        Assert.Equal(turnAtEnter ? [] : [turnStarts ? SubmitKey.Queue : SubmitKey.Enter], h.Submits);
+        Assert.Equal(turnAtEnter ? AnswerOutcome.Unconfirmed : AnswerOutcome.Delivered, result.Outcome);
+    }
+
+    [Fact]
+    public async Task Only_an_urgent_handoff_spends_a_steer_and_only_on_the_enter_it_sends()
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        using var setting = QueueSubmitPolicy.UseBusyQueue(true);
+        h.HoldingFooter = "Working \u00B7 ctrl+c interrupt";
+        var urgent = h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => "now", Urgent = true };
+        h.BeforeKeys = () => { if (h.Attempts == 2) h.Draft += " and more"; };
+        await h.Replier.ReplyAsync(urgent);
+        h.BeforeKeys = null; h.Draft = "";
+        await h.Replier.ReplyAsync(urgent with { Request = Guid.NewGuid().ToString(), Urgent = false });
+        h.Draft = "";
+        await h.Replier.ReplyAsync(urgent with { Request = Guid.NewGuid().ToString() });
+        await h.Replier.ReplyAsync(urgent with { Request = Guid.NewGuid().ToString() });
+        Assert.Equal([SubmitKey.Queue, SubmitKey.Enter, SubmitKey.Queue], h.Submits);
+    }
+
+    // Both lane dispatchers carry agentMessaging.copilotBusyQueue into the send and restore it after (#6184 review).
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task The_lane_holds_the_busy_queue_setting_through_its_own_and_a_per_offer_dispatch(bool on, bool perOffer)
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        if (on) await h.Work();
+        bool? inside = null;
+        h.BeforeKeys = () => inside ??= QueueSubmitPolicy.CanEnqueue(AgentKind.Copilot, DeliveryTerminalKind.Unknown);
+        using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true, CopilotBusyQueue = on },
+            () => true, h.Gate, h.Replier, LaneScreens.Create(h.Source, h, TimeProvider.System), "unused", h.Log.Add,
+            open: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add),
+            openPriority: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add));
+        lane.Offer(Guid.NewGuid(), Id, new("agent"), "one handoff", () => true,
+            dispatch: perOffer ? (r, c) => h.Replier.ReplyAsync(r, null, c) : null);
+        await lane.Screens.RefreshAsync(Id);
+        Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Id));
+        Assert.Equal(on, inside);
+        Assert.Equal([on ? SubmitKey.Queue : SubmitKey.Enter], h.Submits);
+        Assert.False(QueueSubmitPolicy.CanEnqueue(AgentKind.Copilot, DeliveryTerminalKind.Unknown));
+    }
+
+    [Theory]
     [InlineData(false, "ctrl+c stop agents")]
     [InlineData(true, "ctrl+c stop agents")]
     [InlineData(true, "esc stop agents")]
@@ -176,15 +333,18 @@ public sealed class ReplyClearTests
         Assert.Equal(1, h.Replies); Assert.Equal(0, h.Clears);
     }
 
+    // #6307: a turn that resumes into a background wait is not idle either.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Idle_background_controls_do_not_hide_generation_starting_before_paste_or_submit(bool beforeSubmit)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Idle_background_controls_do_not_hide_generation_starting_before_paste_or_submit(bool beforeSubmit, bool backgroundWait)
     {
         await using var h = await Harness.Create(); h.Draft = "";
         await h.Work(background: true); await h.EndTurn();
         h.Footer = "Interactive \u00B7 ctrl+c stop agents";
-        Action generate = () => h.Footer += " ctrl+c interrupt";
+        Action generate = backgroundWait ? () => h.Footer = "Waiting for background agents ctrl+c stop agents" : () => h.Footer += " ctrl+c interrupt";
         if (beforeSubmit) h.BeforeEnter = generate; else h.BeforeKeys = generate;
         var request = BackgroundRequest(h);
         var result = await h.Replier.ReplyAsync(request);
@@ -203,27 +363,18 @@ public sealed class ReplyClearTests
         await h.Work(background: true);
         h.Footer = "Waiting for background agents ctrl+c stop agents";
         h.RecordPrompt = row != "missing"; h.HelperPrompt = row == "helper";
-        using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true },
-            () => true, h.Gate, h.Replier, LaneScreens.Create(h.Source, h, TimeProvider.System),
-            "unused", h.Log.Add, open: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add),
-            openPriority: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add));
-        var id = Guid.NewGuid(); var sender = new DeliverySender("agent");
-        Assert.Equal(DeliveryOfferState.Pending, lane.Offer(id, Id, sender, "one handoff", () => true).State);
-        await lane.Screens.RefreshAsync(Id);
-        var scheduler = lane.Resolve().Scheduler!;
-        Assert.Equal(expected == AnswerOutcome.Delivered ? LaneResult.HandedOff : LaneResult.Unconfirmed,
-            await scheduler.DeliverNextAsync(Id));
-        Assert.Equal(1, h.Replies);
-        Assert.Equal(expected == AnswerOutcome.Delivered ? DeliveryOfferState.Delivered : DeliveryOfferState.Unconfirmed,
-            lane.Offer(id, Id, sender, "one handoff", () => true).State);
-        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Id));
-        Assert.Equal(2, h.Attempts);
+        var request = BackgroundRequest(h);
+        var result = await h.Replier.ReplyAsync(request);
+        Assert.Equal(expected, result.Outcome);
+        Assert.Equal(result, await h.Replier.ReplyAsync(request));
+        Assert.Equal(1, h.Replies); Assert.Single(h.EmittedText);
         Assert.DoesNotContain("allowBackgroundWait", JsonSerializer.Serialize(BackgroundRequest(h), ProtocolJson.Options));
     }
 
     // Copilot draws its stop-agents control only while the box is empty: once the words are in it, the control reads
     // "clear input", with the enqueue hint while the CLI is still processing (CLI 1.0.114-1.0.121). The pasted handoff
-    // must still get its Enter, never sit unsubmitted in the composer (#4791).
+    // must still get its Enter, never sit unsubmitted in the composer (#4791). A turn still waiting for that work holds the
+    // lane send untyped until it ends (#6307).
     [Theory]
     [InlineData(false, "Waiting for background agents ctrl+c stop agents", "Waiting for background agents  ctrl+c clear input \u00B7 ctrl+q enqueue")]
     [InlineData(false, "Waiting for background agents ctrl+c stop agents", "Waiting for background agents  ctrl+c clear input")]
@@ -241,8 +392,8 @@ public sealed class ReplyClearTests
             openPriority: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add));
         lane.Offer(Guid.NewGuid(), Id, new("agent"), "one handoff", () => true);
         await lane.Screens.RefreshAsync(Id);
-        Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Id));
-        Assert.Equal(1, h.Replies); Assert.Equal("", h.Draft);
+        Assert.Equal(idle ? LaneResult.HandedOff : LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Id));
+        Assert.Equal(idle ? 1 : 0, h.Replies); Assert.Equal(idle ? 1 : 0, h.EmittedText.Count); Assert.Equal("", h.Draft);
     }
 
     [Fact]
@@ -300,6 +451,29 @@ public sealed class ReplyClearTests
         Assert.Empty(h.EmittedText);
     }
 
+    [Theory]
+    [InlineData("ours")]
+    [InlineData("other")]
+    [InlineData("other-then-ours")]
+    public async Task A_handoff_left_unrecorded_under_a_turn_has_no_recovery_Enter_but_reads_its_later_record_keylessly(string next)
+    {
+        // #6858: the Enter went, a turn started, and nothing was recorded within the timeout: a busy Copilot may submit ours itself.
+        await using var h = await Harness.Create(); h.Draft = ""; h.RecordPrompt = false;
+        h.BeforeEnter = () => h.Work().GetAwaiter().GetResult();
+        var result = await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => "late words" });
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Null(result.ResumeHandoff);
+        var recorded = Assert.IsType<Func<bool?>>(result.Recorded);
+        Assert.Null(recorded());
+        Assert.Null(recorded());
+        await h.Person(next == "ours" ? "late words" : "someone else's words");
+        // Only the first prompt past the boundary can be ours: a person's later copy never delivers it.
+        if (next == "other-then-ours") { await h.Person("late words"); }
+        Assert.Equal(next == "ours", recorded());
+        Assert.Equal(next == "ours", recorded());
+        Assert.Equal(1, h.Replies);
+    }
+
     [Fact]
     public async Task Generation_starting_between_text_and_Enter_is_unconfirmed_and_never_replayed()
     {
@@ -340,7 +514,7 @@ public sealed class ReplyClearTests
             _ => () => true, () => "acct") { Composition = lane, Drivers = h.Drivers };
         h.BeforeKeys = () =>
         {
-            Assert.Equal(laneOn ? DeliveryState.Handoff : (DeliveryState?)null, journal.State(Id, request));
+            Assert.Equal(laneOn ? DeliveryState.Typed : (DeliveryState?)null, journal.State(Id, request));
             Assert.Equal(SessionDrivers.Agent, h.Drivers.For(Id).Driver);
         };
         var offered = await deliver.DeliverAsync(envelope, "hi", default);
@@ -876,7 +1050,9 @@ public sealed class ReplyClearTests
         public string Folder => f.Root;
         public readonly List<string> Log = [];
         public readonly List<string> EmittedText = [];
+        public readonly List<SubmitKey> Submits = [];
         public string Draft = "unfinished draft";
+        public string QueueDelivery = "queued";
         public bool Shell, Stuck, Unresponsive, Unreadable, HelperPrompt;
         public bool RecordPrompt = true;
         public string? Footer, Output, HoldingFooter;
@@ -965,6 +1141,12 @@ public sealed class ReplyClearTests
                     {
                         Assert.Equal("", Draft);
                         Draft += send.Text; EmittedText.Add(send.Text);
+                    }
+                    if (send.Submit != SubmitKey.None) Submits.Add(send.Submit);
+                    if (send.Submit == SubmitKey.Queue)
+                    {
+                        if (RecordPrompt) Fixture.Append(events, Copilot.Event("user.message", new { content = Draft, attachments = Array.Empty<object>(), delivery = QueueDelivery }, 10));
+                        Draft = "";
                     }
                     if (send.Enter)
                     {

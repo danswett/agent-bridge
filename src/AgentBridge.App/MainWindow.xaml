@@ -235,6 +235,7 @@
                                 Text="{x:Bind ViewModel.FleetSummary, Mode=OneWay}" />
                             <InfoBar
                                 AutomationProperties.AutomationId="MachinesFleetNote"
+                                local:ReceiptMarkView.Announcement="{x:Bind ViewModel.UpdateAnnouncement, Mode=OneWay}"
                                 IsClosable="False"
                                 Severity="Informational"
                                 IsOpen="{x:Bind ViewModel.HasFleetNote, Mode=OneWay}"
@@ -321,18 +322,20 @@
                                                         Text="{x:Bind HostVersionText, Mode=OneWay}" />
                                                     <!-- The machine's update (#51), inside its row. -->
                                                     <StackPanel Spacing="2" AutomationProperties.AutomationId="MachineUpdate" Visibility="{x:Bind local:Ui.Show(HasUpdate), Mode=OneWay}">
-                                                        <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" TextWrapping="Wrap" Text="{x:Bind Update.StatusText, Mode=OneWay}" />
+                                                        <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" TextWrapping="Wrap" Text="{x:Bind Update.StatusText, Mode=OneWay}" local:ReceiptMarkView.Announcement="{x:Bind Update.StatusAnnouncement, Mode=OneWay}" />
                                                         <TextBlock
                                                             Style="{StaticResource AbTypeMeta}"
                                                             Foreground="{ThemeResource AbText2}"
                                                             TextWrapping="Wrap"
                                                             Text="{x:Bind Update.LastText, Mode=OneWay}"
+                                                            local:ReceiptMarkView.Announcement="{x:Bind Update.LastAnnouncement, Mode=OneWay}"
                                                             Visibility="{x:Bind local:Ui.Some(Update.LastText), Mode=OneWay, FallbackValue=Collapsed}" />
                                                         <TextBlock
                                                             Style="{StaticResource AbTypeMeta}"
                                                             Foreground="{ThemeResource AbText2}"
                                                             TextWrapping="Wrap"
                                                             Text="{x:Bind Update.Note, Mode=OneWay}"
+                                                            local:ReceiptMarkView.Announcement="{x:Bind Update.Note, Mode=OneWay}"
                                                             Visibility="{x:Bind local:Ui.Some(Update.Note), Mode=OneWay, FallbackValue=Collapsed}" />
                                                     </StackPanel>
                                                     <!-- Diagnose (#802): read here, copied only once the person says they reviewed it. -->
@@ -400,11 +403,11 @@
                                                             Visibility="{x:Bind local:Ui.Show(HasUpdate), Mode=OneWay}"
                                                             Click="OnCheckMachine" />
                                                         <Button
-                                                            Content="Install"
+                                                            Content="Update now"
                                                             Tag="{x:Bind}"
                                                             AutomationProperties.AutomationId="InstallMachineUpdate"
-                                                            AutomationProperties.Name="{x:Bind Update.InstallName, Mode=OneWay}"
-                                                            IsEnabled="{x:Bind Update.CanInstall, Mode=OneWay}"
+                                                            AutomationProperties.Name="{x:Bind Update.UpdateNowName, Mode=OneWay}"
+                                                            IsEnabled="{x:Bind Update.CanUpdateNow, Mode=OneWay}"
                                                             Visibility="{x:Bind local:Ui.Show(HasUpdate), Mode=OneWay}"
                                                             Click="OnInstallMachine" />
                                                         <Button

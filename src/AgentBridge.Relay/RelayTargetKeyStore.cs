@@ -101,12 +101,14 @@ public sealed class RelayTargetKeyStore(IRosterStore store, ILogger<RelayTargetK
     {
         if (!Account(account) || !Id(host) || !Id(roster.Generation)) { throw new RelayKeyException("record"); }
         if (roster.Account != account) { throw new RelayKeyException("account-mismatch"); }
-        if (!roster.AcceptHostSign || !roster.Serving.TryGetValue(host, out var add) || roster.SignerKeyCollides(add) ||
-            roster.State.Device(host) is not { Kind: RosterKinds.Host, HostSign: not null } device ||
-            !P256.IsPoint(device.HostSign))
-        { throw new RelayKeyException("device-unapproved"); }
-        return device;
+        return ApprovedHost(host, roster) ?? throw new RelayKeyException("device-unapproved");
     }
+
+    // A served host whose hostSign key is a valid point that no other device also holds.
+    internal static DeviceDescriptor? ApprovedHost(string host, RosterVerifier roster) =>
+        roster.AcceptHostSign && roster.Serving.TryGetValue(host, out var add) && !roster.SignerKeyCollides(add) &&
+        roster.State.Device(host) is { Kind: RosterKinds.Host, HostSign: not null } device &&
+        P256.IsPoint(device.HostSign) ? device : null;
 
     static void Shape(RelayTargetKey record)
     {
@@ -116,9 +118,9 @@ public sealed class RelayTargetKeyStore(IRosterStore store, ILogger<RelayTargetK
         if (record.Signature is { Length: > 72 }) { throw new RelayKeyException("signature"); }
     }
 
-    static bool Account(string? value) => value is { Length: > 0 and <= 20 } && value.All(c => c is >= '0' and <= '9') &&
+    internal static bool Account(string? value) => value is { Length: > 0 and <= 20 } && value.All(c => c is >= '0' and <= '9') &&
         (value.Length == 1 || value[0] != '0');
-    static bool Id(string? value) => Wire.IsDeviceId(value) && value == value!.ToLowerInvariant();
+    internal static bool Id(string? value) => Wire.IsDeviceId(value) && value == value!.ToLowerInvariant();
     static string Name(string account, string host, string generation) => "message-keys/v1/" +
         Convert.ToHexString(SHA256.HashData(Framing.F(Framing.Utf8(account), Framing.Utf8(generation), Framing.Utf8(host))));
 

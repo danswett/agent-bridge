@@ -16,6 +16,8 @@ public sealed partial class SettingsView : UserControl
     public SettingsView() => InitializeComponent();
 
     internal event Action? FeedbackRequested;
+    // Typed here and kept only by this view (#7004): a script credential's or role class's name not yet added.
+    internal bool HasDraft => ScriptsSection.HasDraft || RoleCatalogSection.HasDraft;
 
     void OnSendFeedback(object sender, RoutedEventArgs e) => FeedbackRequested?.Invoke();
 
@@ -26,8 +28,12 @@ public sealed partial class SettingsView : UserControl
         {
             if (viewModel is not null) { viewModel.UpdateStatusAnnounced -= AnnounceUpdate; viewModel.PropertyChanged -= OnViewModelChanged; }
             viewModel = value;
-            if (viewModel is not null) { viewModel.UpdateStatusAnnounced += AnnounceUpdate; viewModel.PropertyChanged += OnViewModelChanged; viewModel.ConfirmAgentMessagingOff = ConfirmMessagingOff; }
+            if (viewModel is not null) { viewModel.UpdateStatusAnnounced += AnnounceUpdate; viewModel.PropertyChanged += OnViewModelChanged; viewModel.ConfirmAgentMessagingOff = ConfirmMessagingOff; viewModel.ConfirmAgentMessagingOn = ConfirmMessagingOn; }
             ScriptsSection.Attach(viewModel);
+            FleetFlagsSection.Attach(viewModel);
+            AgentSwitchesSection.Attach(viewModel);
+            SendHistorySection.Attach(viewModel);
+            RoleCatalogSection.Attach(viewModel);
             Bindings.Update();
         }
     }
@@ -37,19 +43,22 @@ public sealed partial class SettingsView : UserControl
         if (e.PropertyName is "" or nameof(SettingsViewModel.AgentOffers)) { AnnounceOffers(); }
         if (e.PropertyName == nameof(SettingsViewModel.WorkspaceApprovalStatus))
         {
-            DispatcherQueue.TryEnqueue(() => FrameworkElementAutomationPeer.CreatePeerForElement(WorkspaceApprovalStatusLine)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged));
+            DispatcherQueue.TryEnqueueGuarded(() => FrameworkElementAutomationPeer.CreatePeerForElement(WorkspaceApprovalStatusLine)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged));
         }
     }
 
     // After the binding has put the new words in.
     void AnnounceUpdate() =>
-        DispatcherQueue.TryEnqueue(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(UpdateStatusText)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
+        DispatcherQueue.TryEnqueueGuarded(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(UpdateStatusText)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
 
     // The page came into view: the log is read then, not on every host event.
     public void Opened()
     {
         viewModel?.RefreshLog();
         ScriptsSection.Opened();
+        FleetFlagsSection.Opened();
+        SendHistorySection.Opened();
+        RoleCatalogSection.Opened();
         AnnounceOffers();
     }
 
@@ -63,24 +72,49 @@ public sealed partial class SettingsView : UserControl
     void AnnounceOffers()
     {
         if (viewModel is null) { return; }
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() => AfterLayout(OfferList,
+            () => viewModel is not { } v || Descendants(OfferList).OfType<AgentOfferGroup>().Count() == v.AgentOffers.Count, SayOffers)));
+    }
+
+    void SayOffers()
+    {
+        var cards = Descendants(OfferList).OfType<AgentOfferGroup>().Select(g => (Group: g, Name: AutomationProperties.GetName(g))).ToList();
+        // A card that is gone is forgotten, so one that returns at the same version (after a failed
+        // setup, say) is said again.
+        offersSaid.IntersectWith(cards.Select(c => c.Name));
+        if (Visibility != Visibility.Visible) { return; }
+        foreach (var (group, name) in cards)
         {
-            OfferList.UpdateLayout();
-            var cards = Descendants(OfferList).OfType<AgentOfferGroup>().Select(g => (Group: g, Name: AutomationProperties.GetName(g))).ToList();
-            // A card that is gone is forgotten, so one that returns at the same version (after a failed
-            // setup, say) is said again.
-            offersSaid.IntersectWith(cards.Select(c => c.Name));
-            if (Visibility != Visibility.Visible) { return; }
-            foreach (var (group, name) in cards)
+            if (name.Length == 0 || !offersSaid.Add(name)) { continue; }
+            if ((FrameworkElementAutomationPeer.FromElement(group) ?? FrameworkElementAutomationPeer.CreatePeerForElement(group)) is { } peer)
             {
-                if (name.Length == 0 || !offersSaid.Add(name)) { continue; }
-                if ((FrameworkElementAutomationPeer.FromElement(group) ?? FrameworkElementAutomationPeer.CreatePeerForElement(group)) is { } peer)
-                {
-                    peer.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
-                    OffersAnnounced.Add(peer.GetName());
-                }
+                peer.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+                OffersAnnounced.Add(peer.GetName());
             }
-        });
+        }
+    }
+
+    // #7605: run once the list has drawn what run needs, by the list's own layout pass, never by forcing one. An UpdateLayout from a
+    // queued callback that lands inside a layout pass raised a layout cycle (0x88000FA8, 7 crash reports); a few in a row end the app.
+    // ready: what run needs is drawn. Otherwise after the list's next pass, or a few, then with what is there: a missed announcement is
+    // not a crash.
+    void AfterLayout(FrameworkElement list, Func<bool> ready, Action run)
+    {
+        if (ready()) { run(); return; }
+        var tries = 0;
+        void Once(object? sender, object e)
+        {
+            // All of it guarded (ready reads the drawn tree too); unhooked once it runs, on the last try, or if anything throws.
+            var done = true;
+            UiCallbacks.Guard.Run(() =>
+            {
+                if (!ready() && ++tries < 3) { done = false; return; }
+                list.LayoutUpdated -= Once;
+                run();
+            });
+            if (done) { list.LayoutUpdated -= Once; }
+        }
+        list.LayoutUpdated += Once;
     }
 
     internal ItemsControl Offers => OfferList;
@@ -91,15 +125,15 @@ public sealed partial class SettingsView : UserControl
     {
         if (viewModel is not { } v || sender is not Button { Tag: string id }) { return; }
         v.DismissAgentOffer(id);
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() =>
         {
             OfferList.UpdateLayout();
             var next = Descendants(OfferList).OfType<Button>().FirstOrDefault(b => AutomationProperties.GetAutomationId(b).StartsWith("AgentOfferSetUp_", StringComparison.Ordinal));
             (next ?? CheckAgentsButton).Focus(FocusState.Programmatic);
-        });
+        }));
     }
 
-    public static string HaNote(string? why) => $"{why}. {Product.Name} only watches while it runs: answering, replying and ending sessions stay with agent-ha-bridge until you move over.";
+    public static string LegacyBridgeNote(string? why) => $"{why}. {Product.Name} only watches while it runs: answering, replying and ending sessions stay with agent-ha-bridge until you move over.";
     // The section is already about the host, so it needs no product name (brand.md N1).
     public static string HostSection => "Host on this machine";
     public static string HostLine(string version, string profile) => version.Length > 0 ? $"Version {version} · profile {profile}" : $"Profile {profile}";
@@ -133,6 +167,13 @@ public sealed partial class SettingsView : UserControl
         };
         return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
+
+    async Task<bool> ConfirmMessagingOn() => await new ContentDialog
+    {
+        XamlRoot = XamlRoot, Title = "Turn on messaging between your agents?",
+        Content = AgentWords.McpConsent, PrimaryButtonText = "Turn on and register MCP",
+        CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close,
+    }.ShowAsync() == ContentDialogResult.Primary;
 
     async void OnRunVerification(object sender, RoutedEventArgs e)
     {
@@ -184,20 +225,23 @@ public sealed partial class SettingsView : UserControl
     {
         if (viewModel is not { CanManageAgents: true } v || sender is not Button { Tag: string id }
             || v.Agents.FirstOrDefault(a => a.Id == id) is not { } row) { return; }
+        var mcpConsent = !remove && row.SupportsMcpSetup;
         var dialog = new ContentDialog
         {
             XamlRoot = XamlRoot,
-            Title = remove ? row.RemoveQuestion : row.SetUpQuestion,
+            Title = remove ? row.RemoveQuestion : row.ShowSetUpMcp ? $"{row.SetUpMcpName}?" : row.SetUpQuestion,
             Content = remove
-                ? "Remove only this installation's hook registrations and owned guidance blocks. Other settings, instructions, CLI sign-in and hook trust stay unchanged. Existing sessions keep their hooks until they end."
-                : "Register hooks and guidance owned by this installation, preserving other settings and instructions. Copilot CLI and Agency share their hooks. You will need to restart the host and start a new agent session. Codex also asks you to trust its hooks at this machine. Nothing restarts or accepts trust automatically.",
-            PrimaryButtonText = remove ? "Remove connection" : row.SetUpVerb ?? "Set up",
+                ? "Remove only this installation's hooks and guidance blocks, and its owned Copilot MCP registration. Claude and Codex MCP registrations remain. Other settings, instructions, CLI sign-in and hook trust stay unchanged. Existing sessions keep their hooks until they end."
+                : "Register hooks and guidance owned by this installation, preserving other settings and instructions. Copilot CLI and Agency share their hooks. You will need to restart the host and start a new agent session. Codex also asks you to trust its hooks at this machine. Nothing restarts or accepts trust automatically."
+                    + (!mcpConsent ? "" : AgentReadinessRow.HooksOf(id) == "copilot" ? " " + AgentWords.McpConsent
+                        : " Register the packaged slipgates MCP server in this CLI's user-wide config. Any session of this CLI can read local titles, latest answers, folders and questions across your workspaces without a token. Prior config is backed up; exact or owned agent-bridge entries migrate to slipgates."),
+            PrimaryButtonText = remove ? "Remove connection" : row.SetUpVerb ?? "Set up MCP",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
         };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) { return; }
         announcements.Begin(id);
-        var pending = v.SetUpAgentAsync(id, remove);
+        var pending = v.SetUpAgentAsync(id, remove, mcpConsent);
         Announce(id, StatusOf(v, id));
         await pending;
         Announce(id, StatusOf(v, id));
@@ -211,16 +255,18 @@ public sealed partial class SettingsView : UserControl
     // the TextBlock that says it is new and Narrator would not hear a change: the change is raised
     // on it once it is drawn, for "Setting up…" and again for the result, unless the row has moved
     // on from what it said when the raise was queued (AgentAnnouncements).
-    internal void Announce(string id, string expected) => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+    internal void Announce(string id, string expected) => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() =>
+        AfterLayout(AgentList, () => AgentStatusOf(id)?.Text == expected, () => Say(id, expected))));
+
+    void Say(string id, string expected)
     {
-        AgentList.UpdateLayout();
         if (AgentStatusOf(id) is { } status && announcements.Take(id, expected, status.Text)
             && (FrameworkElementAutomationPeer.FromElement(status) ?? FrameworkElementAutomationPeer.CreatePeerForElement(status)) is { } peer)
         {
             peer.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
             Announced.Add((id, peer.GetName()));
         }
-    });
+    }
 
     // What was raised for Narrator, by agent, as Narrator names it, for the self-test to see.
     internal List<(string Id, string Text)> Announced { get; } = [];

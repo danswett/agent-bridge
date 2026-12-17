@@ -5,9 +5,15 @@ namespace AgentBridge.Relay;
 
 // Put-only custody. Delivery controls stay unsupported until durable host admission is wired.
 public sealed class RelayMessageIngress(IRosterStore? store, DeviceRoster roster,
-    ILogger<RelayMessageIngress> log, ILogger<RelayMessageQueue> queueLog, IRelayMessageAdmissionLog? admissions = null)
+    ILogger<RelayMessageIngress> log, ILogger<RelayMessageQueue> queueLog, IRelayMessageAdmissionLog? admissions = null, RoleSeatBackend? seats = null,
+    RelayMessageOptions? policy = null)
 {
-    readonly RelayMessageQueue? queue = store is null ? null : new(store, queueLog);
+    // A role-addressed put (roleId and epoch) is admitted by the seat store's S1 transaction before it is queued (#6866). Only a
+    // relay with seats and messages on advertises it; a sender must never send roleId to one that does not, since an older relay
+    // ignores the member and would queue the put unadmitted.
+    public const string RoleSendCapability = "roleSendV1";
+
+    readonly RelayMessageQueue? queue = store is null ? null : (policy ?? new()).Queue(store, queueLog);
     readonly IRelayMessageAdmissionLog admissions = admissions ?? new LoggedRelayMessageAdmissions(log);
 
     public static IRosterStore? CreateStore(RelayMessageOptions options) => !options.Enabled ? null :
@@ -38,7 +44,26 @@ public sealed class RelayMessageIngress(IRosterStore? store, DeviceRoster roster
                 !capsule.AsSpan(0, 4).SequenceEqual("ABMC"u8) || capsule[4] != 1 || capsule[5] != 4)
             { throw new RelayQueueException("bad-request"); }
             if (!await roster.HostsApprovedAsync(account, device, host, ct)) { throw new RelayQueueException("not-approved"); }
-            receipt = await queue.AcceptAsync(account, host, new(request, device, principal, session, capsule), ct);
+            RelayMessageQueue.Offer offer = new(request, device, principal, session, capsule);
+            if (message.TryGetProperty("roleId", out _) || message.TryGetProperty("epoch", out _) || message.TryGetProperty("holder", out _))
+            {
+                if (seats?.Store is not { } seatStore) { throw new RelayQueueException("unsupported"); }
+                // The seat binding is admitted by the holder's full session id (holder), which must be the put's routed node.
+                if (Text(message, "roleId") is not { } roleId || !message.TryGetProperty("epoch", out var e) || e.ValueKind != JsonValueKind.Number
+                    || !e.TryGetInt32(out var epoch) || epoch < 1 || AgentBridge.Protocol.FleetSessionId.ForNode(Text(message, "holder"), session) is not { } holder)
+                { throw new RelayQueueException("bad-request"); }
+                // A retry of a put already committed gets its receipt (or request-conflict), whatever the seat holds now: that
+                // send was admitted and started. Only a new request is admitted, and with no unadmitted fallback: any refusal
+                // (stale, no-holder, closed, killed, busy, unknown, unavailable) is the answer. Hosts no longer approved when the
+                // fenced attempt asks are refused not-approved, as by the check above.
+                receipt = await queue.BoundAsync(account, host, offer, ct);
+                if (receipt is null)
+                {
+                    var (refused, _) = await seatStore.AdmitAsync(account, roleId, ct, epoch, holder, host, t => roster.HostsApprovedAsync(account, device, host, t));
+                    if (refused is not null) { throw new RelayQueueException(refused == "not-allowed" ? "not-approved" : refused); }
+                }
+            }
+            receipt ??= await queue.AcceptAsync(account, host, offer, new RelayMessageEvidence(account, device, RelayMessageEvidence.HostSocketRoster), ct);
         }
         catch (RelayQueueException e) { error = e.Code; }
         catch (Exception e) when (e is ArgumentException or FormatException) { error = "bad-request"; }
@@ -76,6 +101,7 @@ public sealed class RelayMessageIngress(IRosterStore? store, DeviceRoster roster
             ["state"] = receipt?.State, ["error"] = error
         };
         if (receipt?.Reason is { } reason) { result["reason"] = reason; }
+        RelayMessageQueue.AddOutcome(result, receipt);
         return result;
     }
 

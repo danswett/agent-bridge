@@ -238,9 +238,10 @@ key order is not part of the contract), numbers by value, `updated` stamps as a 
 
 The fixtures are pinned at agent-ha-bridge **`8b9f2f4`** (`Release 1.33.33`). agent-ha-bridge
 keeps shipping, so `.github/workflows/ha-contract-drift.yml` records the contract again from
-its `main` every day (and on demand) with `tools/ha-contract/Test-HaContractDrift.ps1`, which
-writes the recording outside the repository and compares it with the committed fixtures,
-ignoring only the commit each was recorded from. When something moved it opens, or brings up to
+its `main` every day (and on demand) with the retained `tools/ha-contract/Export-HaContract.ps1`,
+writing outside the repository. Native `ha-contract-compare` compares the recording with the
+committed fixtures, ignoring commit, dirty provenance and CRLF differences. Native
+`ha-contract-publish` opens, or brings up to
 date, **one issue labelled `parity`** with the diff (a comment only when agent-ha-bridge has
 moved to a new commit since, so it does not add one a day), and the run fails; an exporter that
 can no longer record (a ported function renamed or removed) is reported the same way. When the
@@ -252,7 +253,9 @@ It is read-only against agent-ha-bridge: a shallow checkout with no credentials 
 the exporter's syntax-tree loader and `git rev-parse`/`status`. Recording runs
 agent-ha-bridge's functions, which loading them from the syntax tree does not sandbox, so it is
 a job holding no credential at all; a second job, the only one allowed to write the issue, runs
-only this repository's script on what the first wrote, as data. Every run that may write the
+only this repository's native publisher on what the first wrote, as data. Exporter failure
+is exit 2 with the last 40 log lines; missing inputs or a failed comparison refuse publication
+instead of reusing an earlier summary. Every run that may write the
 issue shares one concurrency group, so two can never each open one.
 
 To re-pin, as its own pull request: regenerate from the new commit
@@ -652,7 +655,7 @@ publish acks, or provide native receipt. Slice a stores it in the host identity 
 from that session's reply pass; the crash window between typing and recording delivery remains (see above).
 
 **Agent sends** use `agent-bridge-host send --session-id <id> --text-file <path|->`, not the retired HA sender.
-Keep its JSON `request`, `outcome` and `code` as correlated evidence: exit 0 is `delivered`, 6 is `queued`/`pending` (accepted, not delivered), 1 is refusal/off/undeliverable, and 2 is unconfirmed/discarded.
+Keep its JSON `request`, `outcome` and `code` as correlated evidence: exit 0 is `acknowledged`, 6 is `queued` (accepted, not delivered), 1 is `refused`, and 2 is `unconfirmed`; see [native send outcomes](host-replies.md#native-send-outcomes).
 Never blindly resend an uncertain result or fall back to HA; a missing request after dispatch is uncertainty, not non-delivery. Existing ID-routing and composer protections remain; see [native messaging](design/native-launcher.md).
 
 **The reply card** publishes `{at, text, images: [{id, name, content_type}], files: [{name,
@@ -767,7 +770,11 @@ card keeps while it asks (`Get-DaemonCardSummary`).
 * What the button holds when the connector first reads it is not a press; a session asking a
   question can be ended like any other.
 
-The graceful budget covers typing admission and `/exit`; a blocked typing slot or provisional
+Typing admission has its own budget and the graceful budget covers `/exit`. A blocked typing slot
+refuses without termination; an occupied or unverified input box refuses without typing, and a
+refusal proven to have sent no key closes its intent as `cancelled` and releases any recovery hold it set. A session this host's
+launch record shows an agent started (`LaunchService.IsAgentLaunched`) is the exception (owner, Dec 12): its occupied or
+unverified box is never typed into but the stop goes on to terminate it, as for a session asking a question. A provisional
 departure exclusion skips typing and forces termination, while a committing or committed departure
 answers Busy. While any failed injector worker (this stop's or an earlier delivery's) is not proven
 exited, a stop never terminates or reports ended: it returns Failed and keeps the PID handle, and its

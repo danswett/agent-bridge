@@ -256,6 +256,27 @@ public sealed class LaneCompositionTests : IDisposable
         Assert.False(restarted.HasPending("t"));
     }
 
+    // #6403: before, the cut append made every restart refuse lane delivery and stranded the accepted body behind it.
+    [WindowsFact("restart recovery uses Windows journal custody")]
+    public void A_torn_journal_tail_after_an_accepted_message_does_not_disable_restart_recovery()
+    {
+        var saved = new DeliveryQueueItem(Guid.NewGuid(), "t", "t", new("user"), "survive a torn tail",
+            "account", new(42, DateTimeOffset.UnixEpoch), clock.GetUtcNow());
+        using (var original = Create(recover: true))
+        {
+            Assert.Equal(DeliveryOfferState.Queued, original.Offer(saved.Request, "t", saved.Sender,
+                saved.Body, () => true, durable: saved).State);
+        }
+        var journal = Path.Combine(root, "delivery.jsonl");
+        var complete = File.ReadAllBytes(journal);
+        File.AppendAllText(journal, "{\"session\":\"t\",\"header\":{\"from\":");
+        using var restarted = Create(recover: true);
+        Assert.Equal(LaneStatus.Ready, restarted.Resolve().Status);
+        Assert.Equal(complete, File.ReadAllBytes(journal));
+        Assert.Equal(saved.Body, Assert.Single(restarted.ReadQueue("t", request: saved.Request.ToString("D")).Messages).Text);
+        Assert.Equal(DeliveryOfferState.Queued, restarted.Status(saved.Request, "t", saved.Sender)!.State);
+    }
+
     sealed class CapturingReplier(List<string> sent) : ISessionReplier
     {
         public bool Available => true;

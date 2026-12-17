@@ -40,6 +40,11 @@ function objectBytes(bytes) {
 }
 const importKey = (key, use) => crypto.subtle.importKey('raw', fixed(key, 32, 'bad-key'), 'AES-GCM', false, [use]);
 
+export function sealedSize(plaintextBytes) {
+  if (!(plaintextBytes instanceof Uint8Array)) { refuse('bad-plaintext'); }
+  return plaintextBytes.length + LIMITS.overhead;
+}
+
 // counters is a per-record Map<lowercase writer hex, uint64>; retain only authenticated floors.
 // Equal counters allow rereads. Callers advance their seal counter and persist history themselves.
 export async function chainFields({ writer, counter }, { counters = new Map(), lastSealed = null } = {}) {
@@ -54,9 +59,9 @@ export async function chainFields({ writer, counter }, { counters = new Map(), l
 // All byte inputs are Uint8Arrays; counters are bigint (or safe nonnegative integers).
 // Nonces have no public injection seam: tests mock getRandomValues, never supply a nonce.
 export async function seal(recordKey, fields, plaintextBytes) {
-  if (!(plaintextBytes instanceof Uint8Array)) { refuse('bad-plaintext'); }
-  if (plaintextBytes.length > LIMITS.bytes - LIMITS.overhead) { refuse('too-large'); }
-  const out = new Uint8Array(plaintextBytes.length + LIMITS.overhead);
+  const size = sealedSize(plaintextBytes);
+  if (size > LIMITS.bytes) { refuse('too-large'); }
+  const out = new Uint8Array(size);
   out.set([65, 66, 83, 82, 1, 0]);
   out.set(fixed(fields.epochId, 16, 'bad-header'), 6);
   out.set(fixed(fields.writer, 16, 'bad-header'), 22);

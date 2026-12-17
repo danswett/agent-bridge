@@ -41,7 +41,7 @@ public class QualityToolDeliveryTests
     {
         var steps = ((YamlSequenceNode)((YamlMappingNode)((YamlMappingNode)Read(".github/workflows/quality-tool.yml")["jobs"])["build"])["steps"])
             .Children.Cast<YamlMappingNode>().Where(s => s.Children.ContainsKey("run")).Select(s => s["run"].ToString()).ToArray();
-        Assert.Contains("--self-contained false", steps.Single(s => s.Contains("dotnet publish", StringComparison.Ordinal)), StringComparison.Ordinal);
+        Assert.Contains("--self-contained false", steps.Single(s => s.Contains("dotnet publish tools/AgentBridge.Quality ", StringComparison.Ordinal)), StringComparison.Ordinal);
         Assert.Contains(steps, s => s.Contains("out/quality/agent-bridge-quality.exe shard-verify", StringComparison.Ordinal) && s.Contains("AgentBridge.Quality.Tests.dll", StringComparison.Ordinal));
     }
 

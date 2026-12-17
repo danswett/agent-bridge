@@ -1,5 +1,5 @@
 // A machine's updates in the machines list, in demo mode (#51): what its app found, Install
-// (which its app carries out once no session there is busy, and the outcome coming back), a
+// (which its app carries out at once, and the outcome coming back), a
 // press the machine refuses, Check all, and none at all on a read-only machine; and Update now
 // (#1159): one press on a quiet machine, its confirmation on a busy one, a confirm outcome, a
 // refusal's code, why it can't be pressed, and Restarting to update. On the Machines page.
@@ -28,7 +28,7 @@ test('a release the machine found is shown, and Install downloads it, installs i
   const block = updateOf(page);
   await expect(block.locator('.machine-update-line')).toHaveText('Update available · 0.2.0 (running 0.1.0)');
 
-  await block.getByRole('button', { name: 'Install 0.2.0 on Demo machine when no session there is busy' }).click();
+  await block.getByRole('button', { name: 'Install 0.2.0 on Demo machine' }).click();
 
   await expect(block.locator('.machine-update-line')).toHaveText(/^(Downloading 0\.2\.0 \(50%\)|Installing 0\.2\.0: its app and host restart)\u2026$/);
   await expect(block.locator('.machine-update-line')).toHaveText('Up to date · 0.2.0');
@@ -56,12 +56,12 @@ test("a press the machine refuses says why on the machine's row, and Check all a
   // the block, and every button that can cause it points at it (#858).
   const row = rowOf(page);
   await expect(row).toHaveClass(/selected/);
-  const error = row.locator(':scope > .machine-error');
+  const error = row.locator(':scope > .machine-tile > .machine-error');
   await expect(error).toHaveCount(1);
   const look = await row.evaluate((li) => {
     const bg = (el) => getComputedStyle(el).backgroundColor;
-    const err = li.querySelector(':scope > .machine-error');
-    const blk = li.querySelector(':scope > .machine-block');
+    const err = li.querySelector(':scope > .machine-tile > .machine-error');
+    const blk = li.querySelector(':scope > .machine-tile > .machine-block');
     return { error: bg(err), row: bg(li), block: bg(blk), gap: err.getBoundingClientRect().top - blk.getBoundingClientRect().bottom };
   });
   expect(look.error).toBe('rgba(0, 0, 0, 0)');

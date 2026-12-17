@@ -112,9 +112,9 @@ It stays on HOLD until trusted own-lane enforcement exists.
    records the refusal (a caller with no live agent session credential is refused earlier, at the pipe, which logs it and writes
    no such row). A repeat resumes nothing twice while it is remembered; after a host restart a session still running refuses.
    (No durable intent row: the resume is not an op the gate audit knows; a follow-up if Quality wants it.)
-6. **Receipt.** `{request, outcome: resumed | refused | unconfirmed, reason?, sessionId?}`. Closed reasons reuse the fleet set
-   (`scope`, `policy`, `kill-switch`, `bad-argument`, `audit-unavailable`) plus `running` and `busy`; a launcher failure is
-   `unconfirmed` / `failed`.
+6. **Receipt.** `{request, outcome: resumed | refused | failed | unconfirmed, reason?, sessionId?}`. Closed reasons reuse the fleet set
+   (`scope`, `policy`, `kill-switch`, `bad-argument`, `audit-unavailable`) plus `running` and `busy`; a resume whose start turn
+   never came (nothing started) is `failed` / `queue-timeout`; any other launcher failure is `unconfirmed` / `failed`.
 
 ## Known limits (not built in this change)
 
@@ -145,7 +145,8 @@ It stays on HOLD until trusted own-lane enforcement exists.
 - Coordinator roles come from the person-set `agents.resume.roles` list (empty = resume off); the host has no other
   source of a role today (see above).
 - Sessions only a person launched stay out of reach (R10: "refused for person-launched-only").
-- The MCP wrapper (`resume_agent_session`) follows with the .NET server port; it is a thin wrapper over `fleet.resume`.
+- The MCP wrapper `resume_agent_session` and agent CLI `fleet resume` are thin doors over `fleet.resume`
+  ([wire arguments and unchanged HOLD](../protocol/local-pipe.md#fleetresume-4318)); neither enables resume policy.
 
 ## Where it runs, what happens when the node leaves, where state lives
 

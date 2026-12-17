@@ -30,13 +30,16 @@ public sealed class MailboxRouteTests
         MailboxHealth health = MailboxHealth.Healthy, DoorbellTarget? incarnation = null, DoorbellPointer? p = null) =>
         MailboxRouting.Decide(mode, agent, fleet, health, readers, incarnation ?? target, p ?? pointer);
 
+    // #6344: all is the default, so a release update alone turns the doorbell on.
     [Theory]
-    [InlineData("{}", "off")]
-    [InlineData("""{"messageDelivery":null}""", "off")]
+    [InlineData("{}", "all")]
+    [InlineData("""{"messageDelivery":null}""", "all")]
+    [InlineData("""{"messageDelivery":{}}""", "all")]
+    [InlineData("""{"messageDelivery":{"mailbox":null}}""", "all")]
     [InlineData("""{"messageDelivery":{"mailbox":"off"}}""", "off")]
     [InlineData("""{"messageDelivery":{"mailbox":"fleet"}}""", "fleet")]
     [InlineData("""{"messageDelivery":{"mailbox":"all"}}""", "all")]
-    public void Setting_reads_the_three_values_and_defaults_to_off(string json, string expected)
+    public void Setting_reads_the_three_values_and_defaults_to_all(string json, string expected)
     {
         Assert.Equal(expected, Mode(json));
         Assert.Empty(HostSettings.Parse(json, "config.json").Settings.SectionProblems);
@@ -57,8 +60,80 @@ public sealed class MailboxRouteTests
         Assert.Contains(settings.SectionProblems, p => p.Contains("messageDelivery", StringComparison.Ordinal));
     }
 
+    // A file the host cannot trust may have said off, so the default never turns the mailbox on through it.
+    [Theory]
+    [InlineData("{not json")]
+    [InlineData("""{"version":999}""")]
+    public void Unreadable_or_newer_file_is_off(string json) => Assert.Equal(MessageDeliverySettings.Off, Mode(json));
+
     [Fact]
-    public void Unreadable_file_is_off() => Assert.Equal(MessageDeliverySettings.Off, Mode("{not json"));
+    public void A_person_can_still_set_the_mailbox_off_at_the_machine()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-mailbox-off-config-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            Assert.Equal(MessageDeliverySettings.All, HostSettings.Load(folder).Settings.MessageDelivery.Mailbox);
+            Assert.Equal(0, ConfigCommands.Run(["config", "set", "messageDelivery.mailbox", "off"], folder, TextWriter.Null, TextWriter.Null));
+            Assert.Equal(MessageDeliverySettings.Off, HostSettings.Load(folder).Settings.MessageDelivery.Mailbox);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    [Fact]
+    public void Default_on_still_types_to_a_Copilot_session_without_a_proven_reader_and_to_Claude_or_Codex()
+    {
+        var mode = Mode("{}");
+        Assert.Equal(new RouteDecision(MessageRoute.Typed), Route(mode: mode, fleet: false));
+        doors.Advertise(target);
+        Assert.Equal(MessageRoute.Typed, Route(mode: mode, agent: AgentKind.Claude).Route);
+        Assert.Equal(MessageRoute.Typed, Route(mode: mode, agent: AgentKind.Codex).Route);
+        Assert.Equal(MessageRoute.Mailbox, Route(mode: mode, fleet: false).Route);
+        Assert.Equal(MessageRoute.Typed, Route(mode: mode, incarnation: target with { Pid = 43 }).Route);
+    }
+
+    [Theory]
+    [InlineData("{}", 60)]
+    [InlineData("""{"messageDelivery":{"mailbox":"all","ttlMinutes":null}}""", 60)]
+    [InlineData("""{"messageDelivery":{"mailbox":"all","ttlMinutes":1}}""", 1)]
+    [InlineData("""{"messageDelivery":{"mailbox":"all","ttlMinutes":5}}""", 5)]
+    [InlineData("""{"messageDelivery":{"mailbox":"all","ttlMinutes":10080}}""", 10080)]
+    public void Ttl_setting_reads_whole_minutes_up_to_a_week_and_defaults_to_60(string json, int expected)
+    {
+        var settings = HostSettings.Parse(json, "config.json").Settings;
+        Assert.Equal(expected, settings.MessageDelivery.TtlMinutes);
+        Assert.Equal(expected, MailboxCaps.For(settings.MessageDelivery).TtlMinutes);
+        Assert.Empty(settings.SectionProblems);
+    }
+
+    // As for any other bad value in the section: said, and the whole section reads as off and 60 minutes.
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-5")]
+    [InlineData("10081")]
+    [InlineData("1.5")]
+    [InlineData("\"30\"")]
+    [InlineData("true")]
+    public void Out_of_range_or_non_integer_ttl_is_said_and_reads_as_60_with_the_mailbox_off(string ttl)
+    {
+        var settings = HostSettings.Parse("""{"messageDelivery":{"mailbox":"all","ttlMinutes":""" + ttl + "}}", "config.json").Settings;
+        Assert.Equal((MessageDeliverySettings.Off, 60), (settings.MessageDelivery.Mailbox, settings.MessageDelivery.TtlMinutes));
+        Assert.Contains(settings.SectionProblems, p => p.Contains("messageDelivery.ttlMinutes", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Ttl_is_set_at_the_machine_and_a_bad_value_is_never_written()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-mailbox-ttl-config-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            Assert.Equal(0, ConfigCommands.Run(["config", "set", "messageDelivery.ttlMinutes", "15"], folder, TextWriter.Null, TextWriter.Null));
+            Assert.Equal(1, ConfigCommands.Run(["config", "set", "messageDelivery.ttlMinutes", "0"], folder, TextWriter.Null, TextWriter.Null));
+            Assert.Equal(15, HostSettings.Load(folder).Settings.MessageDelivery.TtlMinutes);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
 
     [Fact]
     public void Advertised_reader_routes_to_the_mailbox_with_a_doorbell_that_keeps_the_session_id()
@@ -66,8 +141,8 @@ public sealed class MailboxRouteTests
         doors.Advertise(target);
         var decision = Route();
         Assert.Equal(MessageRoute.Mailbox, decision.Route);
-        Assert.Equal($"[ab:inbox r=0 n=3 seq=m7-m9 run: agent-bridge-host inbox read --session-id {S} --through m9]", decision.Doorbell);
-        Assert.Equal(pointer, Doorbell.Parse(decision.Doorbell!));
+        Assert.Equal($"[ab:inbox r=0 n=3 seq=m7-m9 run: agent-bridge-host inbox read --session-id {FleetSessionId.Short(S)} --through m9]", decision.Doorbell);
+        Assert.Equal(pointer with { Session = FleetSessionId.Short(S)! }, Doorbell.Parse(decision.Doorbell!));
     }
 
     [Fact]

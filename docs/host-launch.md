@@ -1,5 +1,21 @@
 # How the host launches sessions
 
+## .NET first-run PATH protection
+
+Every launch and resume overlays `DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0`, regardless of
+the machine's inherited setting. Isolated .NET homes must not append their tools
+directories to the persistent user PATH.
+
+Startup and `host.status` check the inherited process PATH and Windows' combined
+machine/user PATH. More than 30,000 characters or foreign `.dotnet\tools` entries
+produce a **PATH overflow** warning in the log and app host status; a TPM
+`0x80090030` startup error includes the PATH check too. Diagnostics expose only a
+closed startup health code, never PATH contents. Registry-read failures are explicit.
+Nothing repairs PATH automatically: remove stale/duplicate foreign tools entries
+in Windows Environment Variables, preserve `%USERPROFILE%\.dotnet\tools`, set
+the first-run guard for isolated homes, then explicitly restart the host and start
+fresh agent sessions.
+
 ## Showing a session window
 
 `sessions.window.show` advertises `session.window.show { id }`. The local app or a
@@ -27,7 +43,7 @@ only rows at least 15 minutes old expire. Records are principal/request keyed; a
 UUID query returns unknown. Invalid status records are logged, never abort launch completion.
 Corruption reads empty with a log warning. Deduplication, provenance and authorization
 are unchanged; unknown never authorizes a relaunch.
-The launch ledger retains used request IDs for 30 days (4096 entries); at capacity it refuses new IDs rather than evicting unexpired ones.
+The launch ledger retains used request IDs for 30 days (4096 entries). It never refuses a launch for being full (owner, Dec 14, 2026): at capacity the oldest finished outcome becomes a used ID early, then the oldest finished ID is forgotten, each with a host-log line. Queued, launching and intent-held IDs are never dropped; a forgotten ID sent again launches again.
 
 ## Opt-in one-shot Copilot launches
 
@@ -91,6 +107,29 @@ as `composerNotEmpty`
 The variable wins over a person's `promptSuggestionEnabled` setting. A Claude session the host
 did not start keeps the person's own setting.
 
+## Home Assistant launch busy holder
+
+The connector's production busy gate has a named `HaConnectorOptions.LaunchHolderTimeout`
+(10 minutes by default, longer than the normal 60-second registration answer).
+On its first launch pass at or after that age it releases a stuck turn exactly once.
+A normal completion gets one pass of publication grace; failed control refresh or
+outcome-note publication cannot hold the gate forever. A late completion retains its own outcome but cannot
+release a newer holder or overwrite that holder's Starting note.
+Unsettled dispatched requests stay tracked independently of busy ownership, including
+completions awaiting note publication. Pausing and resuming the same connector preserves
+their pending outcomes; a fresh connector still marks abandoned requests unconfirmed.
+Each busy refusal and each expiry writes one `host.log` line naming the holding request
+id, agent, configured folder label and monotonic age in seconds; no prompt, credentials,
+full working directory or session text is added.
+
+This releases only the connector's busy turn: it does not cancel or retry the underlying
+launch, prove it failed, answer a trust question, or change the launcher's start lock.
+Existing busy answers, press ordering and launch-request deduplication are unchanged.
+Agent launches now wait for a start turn in `LaunchService` (`LaunchStartQueue`,
+[native-launcher.md](design/native-launcher.md) 4.1); that queue and its `queue-timeout` are separate from this busy turn.
+Fleet launches still pass through the HA launch route; its retirement is tracked in
+[HA retirement](https://github.com/danswett/agent-bridge/issues/5434).
+
 ## Terminal process isolation
 
 For incident triage, see [Distinguishing a terminal-wide incident from a host incident](runbooks/session-terminal-crash.md).
@@ -111,6 +150,10 @@ descendants. The existing guarded `session.stop` still targets the agent process
 The session-long bootstrap runs from a content-addressed runtime copy under the user's
 local `AgentBridge/session-console` cache, outside the installed package. The app updater
 neither holds nor ends this copy; existing package-process guards are not bypassed.
+Uncapped consoles and headless keepers (`agent-bridge-host keeper`) start from the same copy, so a
+live session does not block an app update; each keeps its version until its next start. When the
+copy cannot be prepared, a capped launch refuses, while an uncapped console or a keeper starts from
+the installation and logs one line, and then blocks app updates while it runs.
 Runtime copies contain no launch prompts or credentials. On Windows, preparing a new copy prunes idle versions;
 loaded images and startup leases protect live versions, and abandoned staging ages out after an hour.
 The job and its accounting live only in that machine's bootstrap: a host restart leaves
@@ -136,6 +179,17 @@ before dispatch, then binds it to the discovered session and exact process/start
 Ordinary launches and older unattributed records never acquire that grant. Origin
 proof survives reopening the store, but conflicting person/process records, unfinished
 launches and corrupt storage fail closed. Names and caller-supplied fields are not proof.
+One exception keeps headless launches from blocking every end on the host: a headless launch whose keeper
+has not yet named its session (up to the 10-minute follow, or while a running keeper stays unnamed, which the host bounds: see inbox-contract.md §6)
+does not refuse a session whose exact process another record already binds. A headless record binds only a
+session whose process runs under its own keeper, so it cannot be that process. It still refuses every
+process no record holds, so the keeper's own registered but unbound Copilot is never adopted or ended as a
+worker. Reads by session alone (fleet launch, role, scope, `--chief-override`) still refuse in that window.
+Any other unfinished launch with no session yet is treated the same way once no follow can bind it: one an earlier
+host run prepared (nothing resumes it after a restart) or one older than the 40-minute longest follow window.
+Such a row stays, so the process it may have started is never adopted, but it no longer refuses every worker on
+the host, nor any session's read by session alone, since it can never name one (a row left by a launch
+interrupted on Nov 22 had silently stopped every `--end-when-idle` and reviewer idle end, and every resume).
 This reconciles the predecessor provenance work for
 [agent stopping](https://github.com/danswett/agent-bridge/issues/2741) with the current
 host-owned fleet grant; it does not itself enable fleet launch admission.
@@ -150,18 +204,41 @@ fleet route. A person-started session, no record, an unfinished or unreadable re
 or unknown id, a held host, a kill switch or an excluded workspace refuses (`scope`, `policy`,
 `kill-switch`) before anything is typed. The same gates apply as for a grant: one press, never
 `person-required` confirmation, audited under the agent's principal. The plain `session.stop` stays
-person-only.
+person-only. A no-grant end naming another host (`--target`) is sent by this host with the caller's signed
+subject, and the target applies these same rules to its own launch record ([fleet-grants.md](design/fleet-grants.md), G10).
 
 Who may call: the caller must be a live agent session credential with `read+reply+launch` scope at depth 0
-and not adopted (the same subject check as a granted launch). Any such session may end any agent-launched
-session on this host (owner, Nov 16 on #2741): the record keeps no launcher principal, so a stop is not
-limited to the sessions that caller started. It cannot end its own session.
+and not adopted (the same subject check as a granted launch). Phase 1 is grantless (owner, Dec 15, "don't make it overly
+restrictive"): any such session may end any session on this host whose process the host knows, whoever started it. No launch
+record, role, display role, standing, workspace or provenance is asked for, and uncommitted or unpushed work does not refuse it.
+The only guard is a working (mid-turn) session: it is refused `working` unless the end says `force` (`fleet end --force`). A
+forced end, or one of a session that is waiting, asking, holding background work or has an occupied input box, is ended without
+typing into it (the process is ended, as for one asking); an idle one has `/exit` typed first, as before. A hung or errored
+session an agent launched is recovered on its launch record (below); one with no record is ended as a forced end. Every end is
+audited (intent, then terminal row, naming the caller, the session and its process). It cannot end its own session, and the
+kill switches (`agents.enabled`, `launch.enabled`, read-only) still refuse.
 
-Work is never ended over: the host reads git in the session's folder, once per request, and refuses with
-`policy` on uncommitted or untracked files (whatever `status.showUntrackedFiles` says), a stash, a commit
+The host's own idle end (`agents.endWhenIdle`) keeps its stricter rules: work is never ended over by it. It reads git in the
+session's folder, once per request, and does not end on uncommitted or untracked files (whatever `status.showUntrackedFiles` says), a stash, a commit
 on any local branch that has not been pushed, a local branch with no upstream, or git that cannot be read
-or does not finish, pipes included, inside one 5 s deadline for the whole check (the git process tree is killed, and the refusal is the answer). An open pull request is GitHub's to say and the host
-makes no GitHub call, so a caller that must not end such a session checks it first (follow-up for program C).
+or does not finish, pipes included, inside one 5 s deadline for the whole check (the git process tree is killed, and the refusal is the answer).
+A folder git itself says is in no repository (exit 128, "not a git repository") has no git work to lose and is not refused for it
+(Chief ruling, Dec 15: reviewers run in a plain workspace folder); any other git failure still refuses. Its result keeps the one code
+`policy`, but the host log names the check behind it, for example `end when idle: … kept (policy: stash)`: `settings`, or for work
+`uncommitted`, `stash`, `unpushed`, `upstream-gone`, `no-upstream`, `head-unproven` and `git-unreadable`. A `fleet end` refused `policy`
+(the wire keeps the one code older clients know) is logged the same way, for example `fleet end 2837ae68: refused policy (settings)`; its
+checks are `settings`, `caller-credential`, `caller-scope` (a caller whose credential is not a session's, or, with restrictions on, is
+nested, adopted or lacks the launch scope), `remote-caller`, `restrictions-caller` and `stop-refused`. Every end of one session this host
+checks (a single `fleet end` or each target of a batch) that does not end is logged with its code; a refusal of a whole batch, or of a
+remote request before it reaches those checks, is not. An open pull request is GitHub's to say and the host
+makes no GitHub call, so the caller checks it first: `agent-bridge-quality end-check --repository OWNER/REPO
+--folder PATH` reads the folder's branch and its upstream name, asks GitHub in one GraphQL read for open pull
+requests headed by either name from any fork, and exits 0 only when there are none (a detached HEAD owns no branch).
+An open one, or git or GitHub that cannot answer, exits 1, and the caller does not send `fleet.end`.
+`OWNER/REPO` must be the pull request's base repository, not a contributor's fork, and `PATH` must be
+the target session's associated checkout. This helper checks only its current and upstream branch names,
+not other local branches or all work owned by a session. Callers must establish that association and
+account for any other owned branches before treating this preflight as the issue's complete open-PR safeguard.
 
 What the check does not count, by design: files git is told to hide are the repository's own decision about what
 is work, so `.git/info/exclude`, `core.excludesFile` and `.gitignore` matches, and files marked `assume-unchanged` or
@@ -187,43 +264,23 @@ refusal is still answered, and one made before the launcher is then recorded now
 `read+reply+launch` scope at depth 0, but default-empty `agents.resume.roles` keeps resume off and on HOLD until trusted
 own-lane enforcement exists. No enabling step is supplied.
 
-## Answering `launch.options` without a sessions scan of its own (#1527)
+## Listing sessions to resume without asking Agency (#1527, #7526)
 
-Agency's `hub list-local-sessions --json` took 18.5 s on a cold run against its 20 s cap, so
-`launch.options` no longer waits for a scan of its own. It takes the sessions from the last scan
-that worked. With `launch.resumeCount` above 0 and Agency installed, while none has worked it
-answers with its other choices and `resumablePending: true`; at 0 it lists nothing to resume, sends
-no `resumablePending` and starts no scan. It is not always immediate: where Agency is installed its
-profile lookup shares the scan's turn, so it waits behind a scan a resume is waiting for, and asks
-Agency for the profiles itself when the copy it keeps is old. The scan runs in the background when
-the host starts and when a session registers or ends (data events, never a timer, owner rule #1511),
-and, with `launch.resumeCount` above 0, when `launch.options` asks while no scan has worked, one
-background scan at a time, and an event during one asks for one more after it. A scan that times
-out or fails keeps the last good list. A resume, a restore and handing a session to another machine
-wait for a scan (its cap is 20 s), unless one was waited for within the last minute, and are
-validated against the list held then, the one `launch.options` answers with (#4104).
-Background scans can overlap scans that resumes wait for. The held list is from the successful
-scan that started last, not the one that finished last: a slower, earlier scan cannot replace a
-newer successful result. Agency Copilot candidates are ranked by the later of Agency's `updated_at`
-and the local `events.jsonl` last-write time, read anew even when the catalog is cached: a long-lived
-session's transcript activity need not update its workspace metadata. With `launch.resumeCount` 0
-there is no resume picker list, but a person's explicit session id, like a resume the host runs itself
-(a restore, `fleet.resume`, the deaf-session resume), is looked up beyond that limit and waits for a
-scan. A hand-over still requires its session on the list. While no
-scan has worked for this Agency executable, Agency adds nothing: the next resume that waits for a
-scan scans again, and so does the next `launch.options` when `launch.resumeCount` is above 0; a
-resume the host runs itself waits for one such scan, not two (with resume lists on, its second,
-by-id lookup does not wait, though it can start a background scan). Sessions seen running, or
-started here and still starting, are left out whichever list is used. While scans fail, the held
-list ages: a session Agency has since dropped, or moved to another folder, can still be resumed, in
-the folder the list has, if that folder is approved. A scan that exits 0 with output that cannot be
-read counts as an empty list. A launch that resumes nothing builds no resume list at all (no scan of
-its own, no transcript reads, no resume folder checks), but where Agency is installed its profile
-lookup shares the scan's turn, so it can wait behind other requests' scans even when the profiles
-are already cached: while no scan has worked, each queued resume that waits for a scan runs its own,
-so at most about 20 s of scanning for each. Each `launch.options` call logs one line of phase times
-(launcher lookup, profiles, resumable) and each scan one line (count, timed out or failed,
-milliseconds): counts and milliseconds only.
+`launch.options`, a resume, a restore and a hand-over never ask Agency for its session list. Its
+`hub list-local-sessions --json` rebuilt Agency's whole catalog on every ask (18.5 s cold against a
+20 s cap, and past the cap with thousands of old session folders, #7471) and held no session
+Copilot's own store lacks. With Agency installed, Copilot's store's sessions are listed under Agency,
+ranked by transcript activity (the `events.jsonl` last-write time), leaving out any with an empty or
+missing transcript, as Agency's list did; with Copilot alone they are listed under Copilot, as before.
+`resumablePending` is no longer sent. Agency is still asked for profiles, on a separate turn (#4711);
+this does not bound that lookup or the resume folder checks. A person's explicit session id, like a
+resume the host runs itself (a restore, `fleet.resume`, the deaf-session resume), is looked up beyond
+the newest 200 and with `launch.resumeCount` 0, and a Copilot session is resumed under Agency when it
+is installed. A hand-over still requires its session on the list. Sessions seen running, or started
+here and still starting, are left out. A launch that resumes nothing builds no resume list at all (no
+transcript reads, no resume folder checks). Each `launch.options` call logs one line of phase times
+(launcher lookup, profiles, resumable): counts and milliseconds only. No launcher script or host
+setting is changed.
 
 ## Agent launch readback and cap tuning (#2173, staged C1)
 
@@ -380,6 +437,13 @@ From `hooks/daemon-launch.ps1` (`Use-DaemonLaunchRequest`, `Resolve-DaemonReques
   marked `agent-bridge-created` in its git administration folder, locked while the session
   starts, capped per repository (10), failing closed. The cap is enforced after a reclaimer
   has removed finished, idle, marked worktrees.
+* **A folder of repositories.** A new Copilot or Agency session (not a resume or transfer) in
+  a workspace that is not itself a git checkout but holds one directly below it (`~/repos`)
+  starts in its empty `.agent-bridge-workspace` folder, made if missing. Copilot lists every
+  `AGENTS.md` and `CLAUDE.md` below where it starts, and on 2026-12-10 about 2,200 of them
+  failed every turn for want of context. Copilot trusts the folder as it trusts the workspace;
+  a session that ran there resumes there and counts as the workspace's. A link in its place is
+  not used: the session starts in the workspace, and the log says so.
 
 ## What this host does
 
@@ -392,8 +456,8 @@ differences, each deliberate:
 | The prompt | Any length through the payload; line breaks become spaces | At most 16 KiB in the request; every control character becomes a space; one starting with `/` or `!` is refused (the agent would run it as a command, as for a reply); one too long for the command line is refused, not cut |
 | A batch-file agent (npm's `copilot.cmd`, `codex.cmd`) | Quoted for `CommandLineToArgvW` only, so `cmd.exe` acts on `&`, `|`, `%VAR%` in the prompt | `cmd.exe /e:ON /v:OFF /d /c` with each argument quoted as Rust's standard library does since CVE-2024-24576: `%` cannot expand and nothing can leave its quotes. Tested end to end through `cmd.exe` |
 | Folder trust | Answered by the bridge on a person's second press | **Never answered on its own.** The outcome says the agent is asking, with the question (folder, repository root, the agent's words), and a person answers it at the machine or, with `launch.remoteFolderTrust` on, from their phone, browser or Windows app with a command that device signs (`launch.trust.answer`, below). Never on a press of Launch, from Home Assistant, the MCP server or an agent. Copilot's own "Confirm folder trust" is recognised too. Launches are `busy` while it shows, for up to two minutes |
-| Worker MCP servers | Copilot loads every server in the owner's `mcp-config.json` into every session it starts | A direct `copilot` launch that carries a `role` has every owner server not listed for that role in `launch.workerMcp` disabled by name, and the built-in servers off unless listed. The coordinator MCP tool now supplies `default` when the role is omitted: Copilot workers keep none unless `launch.workerMcp.default` lists them. Coordinators that relied on full MCP must request an explicit listed role. Null or blank roles are refused by the tool; caller-supplied origin fields are ignored. Person-started launches without a role stay unchanged. This is a cost/context control, not a security boundary or new launch authority: the host still narrows only on a role, direct Copilot only; Claude and Codex are not narrowed, and Agency still uses `--profile-only` when a profile is set. The local pipe's agent-launch refusal is unchanged. A restore does not carry the role yet, so a restored worker starts with the owner's list ([host-config.md](host-config.md)) |
-| Copilot account | The session uses whichever login Copilot has stored | A Copilot or Agency launch passes the user-level `COPILOT_GITHUB_TOKEN` to the child and first checks the account and quota with the host's own calls, before a worktree or process exists. No token, a bad one, a different login than `launch.copilotAccount`, zero premium interactions, or a check that cannot finish is refused with a plain reason; a stored login is never a fallback ([host-config.md](host-config.md)) |
+| Worker MCP servers | Copilot loads every server in the owner's `mcp-config.json` into every session it starts | A direct `copilot` launch that carries a `role` has every owner server not listed for that role in `launch.workerMcp` disabled by name, and the built-in servers off unless listed. The coordinator MCP tool now supplies `default` when the role is omitted: Copilot workers keep none unless `launch.workerMcp.default` lists them, except the `slipgates` messaging server, which every worker keeps. Coordinators that relied on full MCP must request an explicit listed role. Null or blank roles are refused by the tool; caller-supplied origin fields are ignored. Person-started launches without a role stay unchanged. This is a cost/context control, not a security boundary or new launch authority: the host still narrows only on a role, direct Copilot only; Claude and Codex are not narrowed, and Agency still uses `--profile-only` when a profile is set. The local pipe's agent-launch refusal is unchanged. A restore does not carry the role yet, so a restored worker starts with the owner's list ([host-config.md](host-config.md)) |
+| Copilot account | The session uses whichever login Copilot has stored | A Copilot or Agency launch passes the user-level `COPILOT_GITHUB_TOKEN` to the child and first checks the account with the host's own calls, before a worktree or process exists. No token, a bad one, a different login than `launch.copilotAccount`, or an identity check that cannot finish is refused with a plain reason; a stored login is never a fallback. Quota never refuses: none left or unreadable is logged and the launch goes ahead. The Agency profile never picks the account ([host-config.md](host-config.md)) |
 | Followed | One launch at a time; a newer press stops following the last | Each launch is followed on its own; starting (worktree, process) is one at a time |
 | Codex binding | The first Codex registration written after the launch | A new Codex session whose process is the one started or runs under it (a process-tree walk, start times checked so a recycled id does not count). Timing alone only when the process cannot be traced and no other Codex launch could claim the session; a session is bound to one launch at most |
 | Resuming twice | Prevented by following one launch at a time | A session a launch started an agent on is not resumable while that agent runs, checked again under the start lock, so two presses from two devices start one agent |
@@ -427,7 +491,8 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
    returned for a repeat, which starts nothing.
 2. Platform, agent-ha-bridge (G5), `launch.enabled`, and whether this process can start an
    agent on the desktop (`refused`); `LaunchProtocol.Check` (`refused`).
-3. A trust question waiting (`busy`). A resume not on the list while discovery is held
+3. A trust question waiting (`busy`; an agent's launch waits its start turn instead, up to
+   `launch.queue.waitSeconds`). A resume not on the list while discovery is held
    (`busy`).
 4. The machine's options, resolved for this launch, and the request against them: the
    launcher installed; a resume on the resume list (built only for a resume, above), or a person's
@@ -477,14 +542,13 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
 ### The PWA keeps the last choices
 
 `launch.options` puts the agents, profiles and resumable sessions together on each call (Agency's
-profiles kept for up to 10 minutes, its sessions from the last scan that worked, above), which can
+profiles kept for up to 10 minutes, sessions from each agent's own store, above), which can
 be slow on a loaded machine (its 60 s budget bounds only the resume folder checks). The PWA
 therefore keeps the last answer from each machine (memory only) and shows it at once, with its age,
 while it asks again in the background (#1527). The kept copy is only for display: the host checks a
 launch's agent, workspace and settings against what it offers then, so a stale choice of those is
 refused there, never launched. A person's resume is found in the host's resume list or looked up by
-id in the held catalog or local store, still checked for an approved folder and a non-live session.
-The catalog can itself be old while Agency's scans fail (above).
+id in the local store, still checked for an approved folder and a non-live session.
 
 ## Isolation
 
@@ -561,7 +625,7 @@ the primary checkout.
 | A live session, of any agent, works in it or below it (physically, links resolved) | `a live session is working in it` |
 | A session waiting to be restored after a reboot or a crash worked in it or below it, or the host's record of those cannot be read, which keeps every one ([below](#restoring-after-a-reboot-or-a-crash)) | `a live session is working in it`, or `the sessions waiting to be restored cannot be read` |
 | Its git common folder is not the repository's | `which repository it belongs to is uncertain` |
-| It is locked (`git worktree lock`): a launch still starting, or anyone's lock | `it is locked (…)` |
+| It is locked (`git worktree lock`): a launch still starting, or anyone's lock. A launch lock this host process is not starting and that is over 40 minutes old was left by a host restarted mid-launch (#7790): it is unlocked and the rows below decide | `it is locked (…)` |
 | A tracked entry is a link, a submodule or a conflict; a path in it is a junction or symlink; a tracked file is missing | `it holds a link, a submodule, a conflict, or a tracked file that is missing or unreadable` |
 | Any uncommitted or untracked file | `it has uncommitted or untracked files` |
 | Any ignored file except the build outputs named below | `it has ignored files, which may be someone's local data` |

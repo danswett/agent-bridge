@@ -10,6 +10,7 @@ public static class SendsCommands
     static readonly TimeZoneInfo Pacific = TimeZoneInfo.FindSystemTimeZoneById("America/Los_Angeles");
     sealed record SendRecord(DateTimeOffset At, string? Direction, string? Request, string Principal, string? Target, string Outcome);
     sealed record SendPair(string Principal, string? Target, Dictionary<string, int> Counts, DateTimeOffset First, DateTimeOffset Last);
+    sealed record SendHour(DateTimeOffset Hour, Dictionary<string, int> Counts);
 
     public static int Run(IReadOnlyList<string> args, string profileRoot, TextWriter output, TextWriter error)
     {
@@ -48,7 +49,11 @@ public static class SendsCommands
         var pairs = records.GroupBy(r => (r.Principal, r.Target))
             .OrderBy(g => g.Key.Principal, StringComparer.Ordinal).ThenBy(g => g.Key.Target, StringComparer.Ordinal)
             .Select(g => new SendPair(g.Key.Principal, g.Key.Target, Count(g), g.Min(r => r.At), g.Max(r => r.At))).ToList();
-        if (json) { output.WriteLine(JsonSerializer.Serialize(new { complete, counts, pairs, records }, Json)); }
+        // The retired hourly report (#5413). Records are already in Pacific, so the hour start keeps
+        // its offset: the fall-back hour that happens twice stays two buckets, not one.
+        var hours = records.GroupBy(r => new DateTimeOffset(r.At.Year, r.At.Month, r.At.Day, r.At.Hour, 0, 0, r.At.Offset))
+            .OrderBy(g => g.Key).Select(g => new SendHour(g.Key, Count(g))).ToList();
+        if (json) { output.WriteLine(JsonSerializer.Serialize(new { complete, counts, pairs, hours, records }, Json)); }
         else
         {
             output.WriteLine(FormattableString.Invariant($"sends list: {records.Count} audit records ({(complete ? "complete" : "incomplete")})"));
@@ -56,6 +61,8 @@ public static class SendsCommands
             { output.WriteLine($"{JsonSerializer.Serialize(outcome, Json)}: {count.ToString(CultureInfo.InvariantCulture)}"); }
             output.WriteLine(FormattableString.Invariant($"{pairs.Count} sender-receiver pairs"));
             foreach (var pair in pairs) { output.WriteLine("pair " + JsonSerializer.Serialize(pair, Json)); }
+            output.WriteLine(FormattableString.Invariant($"{hours.Count} hours"));
+            foreach (var hour in hours) { output.WriteLine("hour " + JsonSerializer.Serialize(hour, Json)); }
             foreach (var record in records) { output.WriteLine(JsonSerializer.Serialize(record, Json)); }
         }
         return complete ? 0 : 1;

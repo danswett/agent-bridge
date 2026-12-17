@@ -1,0 +1,20 @@
+{
+  "cases": [
+    { "value": "vm1", "allowed": false },
+    { "value": "VM42", "allowed": false },
+    { "value": "By_vM007", "allowed": false },
+    { "value": "vm3_Case", "allowed": false },
+    { "value": "Xvm3", "allowed": true },
+    { "value": "vm3X", "allowed": true },
+    { "value": "vm", "allowed": true },
+    { "value": "vm\u0663", "allowed": true },
+    { "value": "\u03a9vm3", "allowed": true },
+    { "value": "vm3\u03a9", "allowed": true },
+    { "value": "\u0661vm3", "allowed": true },
+    { "value": "vm3\u0661", "allowed": true },
+    { "value": "A\u0301vm3", "allowed": false },
+    { "value": "vm3\u0301", "allowed": false }
+  ],
+  "nestedClass": "Pack.vm3+Inner",
+  "assembly": "Pack-vm3.dll"
+}

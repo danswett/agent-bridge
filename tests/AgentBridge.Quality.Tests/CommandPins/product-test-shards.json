@@ -1,0 +1,4 @@
+{"Order":100,"Args":["--wat","x"],"Code":null,"Text":"Expected unique product-test-shards options with values.","Usage":[
+  "  product-test-shards --target SOLUTION --shard N --of M [--plan FILE] [--filter FILTER] [--results DIR]",
+  "      Execute selected product projects with bounded workers, TRX validation and merged coverage."
+]}

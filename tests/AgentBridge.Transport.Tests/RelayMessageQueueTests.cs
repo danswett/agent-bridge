@@ -138,7 +138,7 @@ public class RelayMessageQueueTests
         Assert.Equal(code, (await Assert.ThrowsAsync<RelayQueueException>(operation)).Code);
 
     [Theory]
-    [InlineData("\"Version\":2", "\"Version\":3")]
+    [InlineData("\"Version\":4", "\"Version\":5")]
     [InlineData("\"TargetHost\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", "\"TargetHost\":\"invalid\"")]
     [InlineData("\"State\":\"queued\"", "\"State\":\"unknown\"")]
     [InlineData("\"Capsule\":\"AQID\"", "\"Capsule\":\"AQQD\"")]
@@ -285,7 +285,7 @@ public class RelayMessageQueueTests
         for (var i = 0; i < 8; i++) { await queue.AcceptAsync("7", Host, filler with { Request = Guid.NewGuid() }); }
         var length = (await store.ReadAsync(name, default))!.Body.Length;
         var entryBytes = (length - initial) / 8;
-        filler = filler with { Capsule = new byte[3 * ((RelayMessageQueue.MaxDocumentBytes - length - entryBytes + Convert.ToBase64String(filler.Capsule).Length) / 4)] };
+        filler = filler with { Capsule = new byte[3 * ((RelayMessageQueue.MaxDocumentBytes - length - entryBytes - 10 * RelayMessageQueue.OutcomeReserve + Convert.ToBase64String(filler.Capsule).Length) / 4)] };
         await Code("queue-bound", () => queue.AcceptAsync("7", Host, filler));
         var noTimestampRoom = filler with { Capsule = new byte[filler.Capsule.Length - 9] };
         await Code("queue-bound", () => queue.AcceptAsync("7", Host, noTimestampRoom));
