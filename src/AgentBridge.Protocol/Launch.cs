@@ -44,9 +44,11 @@ public static partial class LaunchProtocol
         if (CheckMcpProfiles(launch.McpProfiles) is { } profiles) { return profiles; }
         if (launch.FleetName is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "fleetName is only for a new session"; }
         if (launch.Agent is { } agent && !Agents.Contains(agent, StringComparer.Ordinal)) { return $"unknown agent '{Cut(agent)}'; this protocol launches {string.Join(", ", Agents)}"; }
-        if (launch.Headless == true && (launch.Agent != "copilot" || launch.Resume is not null || launch.Transfer is not null || launch.OneShot == true
+        if (launch.Headless == true && (launch.Agent is not ("copilot" or "codex") || launch.Resume is not null || launch.Transfer is not null || launch.OneShot == true
             || launch.Attachments is { Count: > 0 }))
-        { return "headless is only for an explicit new copilot session, without oneShot or attachments"; }
+        { return "headless is only for an explicit new copilot or codex session, without oneShot or attachments"; }
+        // Plan mode is a headless Codex session's alone (X4): only there does the host start the turns, so only there can it ask for it.
+        if (launch.Plan == true && (launch.Agent != "codex" || launch.Headless != true)) { return "plan is only for a headless codex session"; }
         foreach (var (name, value) in new[] { ("workspace", launch.Workspace), ("resume", launch.Resume), ("profile", launch.Profile), ("model", launch.Model), ("effort", launch.Effort), ("context", launch.Context) })
         {
             if (value is null) { continue; }
@@ -206,9 +208,13 @@ public sealed record LaunchRequest
     public string? Claim { get; init; }
     public bool? EndWhenIdle { get; init; }
     // Headless (inbox-contract §6, docs/design/session-adoption.md section 4): the session runs under a keeper over ACP, its input inbox-owned
-    // from the start and its first prompt sent through the inbox, never typed. Only an explicit new Copilot session; the host admits it only
-    // while its person-set agents.headless.copilot is on.
+    // from the start and its first prompt sent through the inbox, never typed. Only an explicit new Copilot or Codex session; the host admits
+    // it only while its person-set agents.headless.<agent> is on, and says which agents it offers it for in launch.options (agents[].headless).
     public bool? Headless { get; init; }
+    // Plan mode (owner-approved Dec 16, an explicit choice, never a default): a headless Codex session whose every turn is started in
+    // Codex's Plan mode. Codex asks its blocking questions only there, and works differently there (it plans before it acts), which is
+    // why it is asked for and not assumed. Only with headless and agent codex; offered when launch.options says agents[].plan.
+    public bool? Plan { get; init; }
     [JsonConverter(typeof(LaunchDeadlineConverter))]
     public DateTimeOffset? QueueDeadline { get; init; }
     [JsonConverter(typeof(LaunchDeadlineConverter))]
@@ -349,6 +355,11 @@ public sealed record LaunchAgent
     public bool? Attachments { get; init; }
     // It starts its session only on a first message, so a launch must carry a prompt.
     public bool? NeedsPrompt { get; init; }
+    // The host would admit a headless launch of this agent now (its headless path is composed and agents.headless.<agent> is on). For
+    // Copilot, LaunchOptions.headless says the same and stays, for the clients that read it there.
+    public bool? Headless { get; init; }
+    // A headless launch of this agent may ask for Plan mode (plan on the launch).
+    public bool? Plan { get; init; }
 }
 
 public sealed record LaunchTuning

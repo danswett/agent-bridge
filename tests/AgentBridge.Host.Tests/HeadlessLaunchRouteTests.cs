@@ -70,11 +70,17 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [Theory]
     [InlineData("isolated")]
     [InlineData("agency")]
+    // X4 (K3a): the protocol now lets a headless Codex launch, with or without Plan mode, through its own check. Until the host's
+    // route takes Codex (K3d) the host still refuses it here, and nothing starts.
+    [InlineData("codex")]
+    [InlineData("codex-plan")]
     public async Task The_pilot_takes_only_a_new_copilot_session_in_a_plain_workspace(string which)
     {
         var taken = new Taken();
         var config = which == "isolated" ? Config(c => c with { Workspaces = [c.Workspaces[0] with { Isolate = true }] }) : Config();
-        var result = await Launcher(config, headless: taken).LaunchAsync(Request() with { Agent = which == "agency" ? "agency" : "copilot" }, "phone");
+        var asked = Request() with { Agent = which switch { "agency" => "agency", "codex" or "codex-plan" => "codex", _ => "copilot" }, Plan = which == "codex-plan" ? true : null };
+        if (which.StartsWith("codex", StringComparison.Ordinal)) { Assert.Null(LaunchProtocol.Check(asked)); }
+        var result = await Launcher(config, headless: taken).LaunchAsync(asked, "phone");
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);
         Assert.Empty(taken.Seen);
         Assert.Empty(starter.Specs);
