@@ -155,6 +155,39 @@ public sealed partial class MailboxActivationTests
         Assert.Equal<(string, bool)>([(Doorbell.Format(new(0, 1, 1, 1, S))!, false), ("", true)], console.Sent.Select(s => (s.Text, s.Enter)));
     }
 
+    // #6215: the live composition reads recovered owner mail on the owner queue's fence, behind the lane's switch; with no owner
+    // queue wired it is held. Passing the Lite fence straight to the mailbox (the unwired form) judges both cases alike.
+    [WindowsFact("mailbox reader composition uses Windows process attribution")]
+    public async Task The_live_mailbox_reads_recovered_owner_mail_on_the_owner_queue_fence()
+    {
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "config.json"), """{"messageDelivery":{"mailbox":"all"}}""");
+        var deliveryGate = new DeliveryGate(time);
+        var launcher = new LaunchService(deliveryGate, source, null!, console, null!, null!, null!,
+            new LaunchServiceOptions { CopilotHome = folder, ClaudeHome = folder, CodexHome = folder });
+        using var key = P256KeyPair.Generate();
+        var laneOn = true;
+        var lite = LiteComposition.Create(source, typed, console, () => new() { LaneDelivery = laneOn }, () => true,
+            () => "account", launcher, folder, key, logs.Add, gate: deliveryGate);
+        using var lane = lite.Composition!;
+        await using var pump = lite.Pump!;
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: time);
+        var mailbox = lane.OpenMailbox!(journal, () => true);
+        Assert.NotNull(mailbox);
+        using var sweep = mailbox.Sweep;
+        var reader = lite.Inbox!.Reader!;
+        var owned = new DeliveryQueueItem(Guid.NewGuid(), S, S, new DeliverySender("me", Owner: true), "words", "account",
+            source.Process!, time.GetUtcNow()) { Owner = new OwnerReplyAuthority("me") };
+        Assert.False(reader.Authorized(owned));
+        var current = true;
+        lane.OwnerRecovery = _ => (() => current, () => false);
+        Assert.True(reader.Authorized(owned));
+        current = false;
+        Assert.False(reader.Authorized(owned));
+        current = true; laneOn = false;
+        Assert.False(reader.Authorized(owned));
+    }
+
     sealed class WindowsTheoryAttribute : TheoryAttribute
     {
         public WindowsTheoryAttribute(string why)
