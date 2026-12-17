@@ -1163,9 +1163,10 @@ the same UUID returns its current queue outcome without a second send.
 This is distinct from `stage: "queued"` (keys already sent to a CLI's native queue).
 The app and PWA show `queued, will type when the session is ready`, without a
 delivered check or an error. The host sends no word when a queued reply types, so the
-app asks again with the same `request` and words each time the session's status changes
-(for up to an hour from the first send, and only of the host process that queued it),
-and shows the later outcome in place of the queued line. A reply to an inbox-owned (headless) session is never
+app and PWA ask again with the same `request` and words each time the session's status changes
+(for up to an hour from the first send, and only of the host process that queued it; the PWA,
+only on the channel it was sent on),
+and show the later outcome in place of the queued line. A reply to an inbox-owned (headless) session is never
 typed: the host appends it to the session's inbox and answers `queued` with a
 `reason` starting `inbox:` (`inbox:queued`, `inbox:provider-admitted`), and the app
 and PWA show `queued, delivered to its inbox` instead. They remove only the accepted draft, preserving later
