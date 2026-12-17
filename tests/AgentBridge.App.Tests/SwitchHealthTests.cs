@@ -167,4 +167,3 @@ public sealed class SwitchHealthTests
         Assert.Equal((V.Failed, "malformed"), Judge(Result(), (_, _) => false, baseline));
     }
 }
-
