@@ -20,7 +20,7 @@ enum OrderRecord {
     }
 
     static func ordinal(_ a: String, _ b: String) -> Bool { a.utf16.lexicographicallyPrecedes(b.utf16) }
-    private static func refuse(_ code: String) -> OrderRecordError { OrderRecordError(code: code) }
+    static func refuse(_ code: String) -> OrderRecordError { OrderRecordError(code: code) }
     /// Reads a record into its merge form, refusing it with ParseOrder's code in ParseOrder's order.
     static func parse(_ text: String) throws -> OrderState {
         guard text.utf8.count <= maxPlaintextBytes else { throw refuse("too-large") }
@@ -75,13 +75,13 @@ enum OrderRecord {
         return state
     }
 
-    private static func fields(_ node: JSONNode, _ names: Set<String>) throws {
+    static func fields(_ node: JSONNode, _ names: Set<String>) throws {
         guard let pairs = node.pairs else { throw refuse("bad-shape") }
         if pairs.contains(where: { !names.contains($0.0) }) { throw refuse("unknown-field") }
         if names.contains(where: { name in !pairs.contains { $0.0 == name } }) { throw refuse("missing-field") }
     }
 
-    private static func table(_ node: JSONNode?, _ valid: (String) -> Bool) throws -> [String] {
+    static func table(_ node: JSONNode?, _ valid: (String) -> Bool) throws -> [String] {
         guard case let .array(items)? = node else { throw refuse("bad-shape") }
         guard items.count <= 64 else { throw refuse("limit") }
         let list = items.compactMap { $0.text.flatMap { valid($0) ? $0 : nil } }
@@ -92,7 +92,7 @@ enum OrderRecord {
         return list
     }
 
-    private static func rowHost(_ key: String, hosts: Int) throws -> (Int, String) {
+    static func rowHost(_ key: String, hosts: Int) throws -> (Int, String) {
         let units = Array(key.utf16)
         guard let at = units.firstIndex(of: 10), at > 0 else { throw refuse("bad-key") }
         let index = String(decoding: units[..<at], as: UTF16.self)
@@ -115,7 +115,7 @@ enum OrderRecord {
     }
 
     /// C0 and C1 controls; JSONReader reads a lone surrogate as U+0000, so it is refused here, as text.
-    private static func badText(_ text: String) -> Bool {
+    static func badText(_ text: String) -> Bool {
         text.unicodeScalars.contains { $0.value < 32 || (127 ..< 160).contains($0.value) }
     }
 
@@ -216,7 +216,7 @@ enum JSONNode {
 }
 
 /// Reads JSON, noting whether it was canonical (JSON.stringify, sorted keys), and lone surrogates as U+0000.
-private struct JSONReader {
+struct JSONReader {
     let units: [UInt16]
     var at = 0, canonical = true
     private static let bad = OrderRecordError(code: "bad-json")
