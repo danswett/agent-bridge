@@ -70,6 +70,28 @@ public sealed class MachineHealthTests
         Assert.Null(health.Fresh(Start.AddSeconds(61)));
     }
 
+    // The roster's own performance rides health as a band word only (owner, Dec 15): never a count, percentile or cause.
+    [Theory]
+    [InlineData("""{"value":"ok","observedAt":"2026-12-01T12:00:00Z"}""", true)]
+    [InlineData("""{"value":"degraded","observedAt":"2026-12-01T12:00:00Z"}""", true)]
+    [InlineData("""{"value":"poor","observedAt":"2026-12-01T12:00:00Z"}""", true)]
+    [InlineData("""{"value":"good","observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"value":3,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"value":"ok","reads":120,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"reads":120,"readMiss":3,"refused":1,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    public void Roster_stats_ride_health_as_a_band_word_only(string stats, bool accepted)
+    {
+        using var doc = JsonDocument.Parse($$"""{"rosterStats":{{stats}}}""");
+        var health = MachineHealth.Read(doc.RootElement);
+        Assert.Equal(accepted, health is not null);
+        if (!accepted) { return; }
+        Assert.NotNull(health!.RosterStats);
+        Assert.NotNull(health.Fresh(Start));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+        var again = MachineHealth.Read(JsonSerializer.SerializeToElement(health, ProtocolJson.Options));
+        Assert.Equal(health.RosterStats, again!.RosterStats);
+    }
+
     // The health band (ui.md §6.6.1): a fixed word and the measurement state with its time, never a figure; stale or unavailable is
     // always not-measured, and only an unavailable reading has no measuredAt.
     [Theory]

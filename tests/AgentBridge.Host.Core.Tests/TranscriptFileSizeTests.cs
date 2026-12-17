@@ -55,13 +55,40 @@ public class TranscriptFileSizeTests
         Assert.Equal(1, smaller.TranscriptBytes);
         Assert.Equal(f.Time.GetUtcNow(), smaller.TranscriptObservation!.ObservedAt);
         File.AppendAllText(path, "unparsed");
-        Assert.Equal(9, tracker.Update(discovered).TranscriptBytes);
+        // Growth alone under TranscriptStep shows nothing new (#7703 P14).
+        var quiet = tracker.Update(discovered);
+        Assert.Equal((1L, smaller.UpdatedAt, smaller.TranscriptObservation), (quiet.TranscriptBytes!.Value, quiet.UpdatedAt, quiet.TranscriptObservation));
         File.Delete(path);
         var missing = tracker.Update(discovered);
         Assert.Null(missing.TranscriptBytes);
         Assert.Equal("not-found", missing.TranscriptBytesUnavailable);
         var noPath = tracker.Update(discovered with { TranscriptPath = null });
         Assert.Equal("path-unavailable", noPath.TranscriptBytesUnavailable);
+    }
+
+    [Fact]
+    public void A_size_change_alone_is_shown_only_past_the_step_and_any_shown_change_carries_the_exact_size()
+    {
+        using var f = new Fixture();
+        var path = Path.Combine(f.Root, "synthetic.jsonl");
+        File.WriteAllText(path, "unfinished");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-5));
+        var discovered = new DiscoveredSession("session-one", AgentKind.Copilot, path, null, 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time, hostId: "host-one");
+        var first = tracker.Update(discovered);
+
+        using (var grow = new FileStream(path, FileMode.Open, FileAccess.Write)) { grow.SetLength(10 + SessionTracker.TranscriptStep - 1); }
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        var quiet = tracker.Update(discovered);
+        Assert.Equal((first.TranscriptBytes, first.UpdatedAt, first.TranscriptObservation), (quiet.TranscriptBytes, quiet.UpdatedAt, quiet.TranscriptObservation));
+
+        // Something shown (the process here) carries the size as it is now.
+        var shown = tracker.Update(discovered with { ProcessId = 101 });
+        Assert.Equal(10 + SessionTracker.TranscriptStep - 1, shown.TranscriptBytes);
+        Assert.Equal(f.Time.GetUtcNow(), shown.TranscriptObservation!.ObservedAt);
+
+        using (var grow = new FileStream(path, FileMode.Open, FileAccess.Write)) { grow.SetLength(10 + 2 * SessionTracker.TranscriptStep - 1); }
+        Assert.Equal(10 + 2 * SessionTracker.TranscriptStep - 1, tracker.Update(discovered with { ProcessId = 101 }).TranscriptBytes);
     }
 
     [Fact]
