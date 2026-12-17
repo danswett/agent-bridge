@@ -55,7 +55,7 @@ public static class HistoryDraw
     // The live turn is drawn by the card, not twice. Prompt matching is only for older hosts
     // without turn ids: repeated or budget-shortened prompts cannot identify a turn (#2144).
     public static IReadOnlyList<HistoryRow> Rows(IReadOnlyList<HistoryTurn> turns, string? livePrompt, IDictionary<string, HistoryDisclosure>? kept = null, MessageClock? clock = null,
-        IDictionary<string, ClosedQuestion>? closed = null, string? activeQuestion = null, string? liveTurn = null)
+        IDictionary<string, ClosedQuestion>? closed = null, string? activeQuestion = null, string? liveTurn = null, Func<string, string?>? machineNameOf = null)
     {
         clock ??= MessageClock.Local;
         if (!string.IsNullOrEmpty(liveTurn)) { turns = [.. turns.Where(t => t.Id != liveTurn || closed is not null && t.Parts.Any(IsClosed))]; }
@@ -73,12 +73,12 @@ public static class HistoryDraw
         }
         var rows = new List<HistoryRow>(count - from);
         var drawn = new HashSet<string>();
-        for (var i = from; i < count; i++) { rows.Add(Row(turns[i], kept, clock, closed, retained, drawn)); }
+        for (var i = from; i < count; i++) { rows.Add(Row(turns[i], kept, clock, closed, retained, drawn, machineNameOf)); }
         return rows;
     }
 
     static HistoryRow Row(HistoryTurn turn, IDictionary<string, HistoryDisclosure>? kept, MessageClock clock,
-        IDictionary<string, ClosedQuestion>? closed, HashSet<string> retained, HashSet<string> drawn)
+        IDictionary<string, ClosedQuestion>? closed, HashSet<string> retained, HashSet<string> drawn, Func<string, string?>? machineNameOf)
     {
         if (turn.Unreadable == true) { return new(turn.Id, null, null, [], Unreadable); }
         var blocks = new List<ConversationBlock>();
@@ -107,7 +107,7 @@ public static class HistoryDraw
         }
         // A prompt has no time of its own and takes its turn's; a reply takes its first part's.
         var times = new HistoryTimes(turn.Prompt is null || turn.At == default ? null : clock.Stamp(turn.At), replyAt is { } at ? clock.Stamp(at) : null);
-        if (PromptOrigin.OfHistory(turn.Prompt, kind: turn.Kind) is not { } origin) { return new(turn.Id, null, turn.Prompt?.Text is { } said ? DeliveryEnvelope.ForDisplay(said) : null, blocks, cut ? CutShort : null, times) { Items = items }; }
+        if (PromptOrigin.OfHistory(turn.Prompt, kind: turn.Kind, machineNameOf: machineNameOf) is not { } origin) { return new(turn.Id, null, turn.Prompt?.Text is { } said ? DeliveryEnvelope.ForDisplay(said) : null, blocks, cut ? CutShort : null, times) { Items = items }; }
         if (kept is null || !kept.TryGetValue(turn.Id, out var disclosure) || disclosure.Origin.Text != origin.Text || disclosure.Origin.Label != origin.Label)
         {
             disclosure = new HistoryDisclosure(origin);

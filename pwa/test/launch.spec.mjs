@@ -320,6 +320,60 @@ test.describe('on a phone', () => {
     await expect(tick).toBeChecked();
   });
 
+  // A headless Codex launch (#8089's desktop form): its own tick, unticked by default and after every launch; Plan mode under it, only
+  // while ticked; and Allow all asked for here rather than refused by the machine.
+  test('Codex keeps its own Headless tick, with Plan mode under it, and asks for Allow all', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => {
+      const h = window.agentBridgeDemo.host;
+      const agents = h.launchOptions.agents.map((a) => (a.id === 'codex' ? { ...a, headless: true, plan: true } : a));
+      h.launchOptions = { ...h.launchOptions, headless: true, agents };
+    });
+    await openPanel(page);
+    await field(page, 'workspace').selectOption('notes');
+    const tick = field(page, 'headless');
+    const plan = field(page, 'plan');
+    await expect(tick).toBeChecked();
+    await field(page, 'agent').selectOption('codex');
+    await expect(tick).toBeVisible();
+    await expect(tick).not.toBeChecked();
+    await expect(plan).toBeHidden();
+    await tick.check();
+    await expect(plan).toBeVisible();
+    await expect(plan).not.toBeChecked();
+    // Hidden unticks it: ticked again, it is an explicit choice again.
+    await plan.check();
+    await tick.uncheck();
+    await expect(plan).toBeHidden();
+    await tick.check();
+    await expect(plan).not.toBeChecked();
+    await plan.check();
+    // Copilot's tick is its own, left as it was.
+    await field(page, 'agent').selectOption('copilot');
+    await expect(tick).toBeChecked();
+    await expect(plan).toBeHidden();
+    await field(page, 'agent').selectOption('codex');
+    await expect(tick).toBeChecked();
+    await plan.check();
+    await field(page, 'prompt').fill('Plan it.');
+    await field(page, 'permissions').selectOption({ label: 'Ask permission' });
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Not launched: a headless Codex session needs permissions “Allow all” for now: nothing answers its approval requests yet.');
+    expect(await log(page)).toHaveLength(0);
+    await field(page, 'permissions').selectOption({ label: 'Allow all' });
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [sent] = await log(page);
+    expect(sent).toMatchObject({ agent: 'codex', workspace: 'notes', headless: true, plan: true, prompt: 'Plan it.' });
+    expect(sent.effort).toBeUndefined();
+    await openPanel(page);
+    await field(page, 'agent').selectOption('codex');
+    await expect(tick).not.toBeChecked();
+    await expect(plan).toBeHidden();
+    await field(page, 'agent').selectOption('copilot');
+    await expect(tick).toBeChecked();
+  });
+
   test('a ticked launch whose send fails leaves Headless unticked, and Try again resends it headless', async ({ page }) => {
     await openDemo(page);
     await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true }; });
