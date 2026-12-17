@@ -2019,7 +2019,7 @@ public partial class MergeRuleTests
         // Off, every writer, scoped or not, takes the one global group again.
         var group = Scalar(concurrency, "group").Trim();
         Assert.Contains("format('merge-rule-head-{0}'", group, StringComparison.Ordinal);
-        Assert.Equal("merge-rule", IfExpression.Value(group[3..^2], new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+        Assert.Equal("merge-rule-writer-v2", IfExpression.Value(group[3..^2], new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
         {
             ["vars.FLEET_MERGERULE"] = "off", ["github.event_name"] = "pull_request_target", ["github.event.pull_request.head.sha"] = Head,
             ["github.repository"] = "danswett/agent-bridge",
@@ -4174,19 +4174,19 @@ public partial class MergeRuleTests
                     IfExpression.Value(name[3..^2], github));
                 // A scoped writer holds only its head's lock, and judges exactly that head; a sweep holds the global one.
                 // Labels (holds) and the MERGE_RULE_HEAD_LOCK switch keep the global lock too. Two heads, two locks.
-                Assert.Equal(sweep is null ? "merge-rule-head-" + head : "merge-rule", IfExpression.Value(writerGroup[3..^2], github));
+                Assert.Equal(sweep is null ? "merge-rule-head-" + head : "merge-rule-writer-v2", IfExpression.Value(writerGroup[3..^2], github));
                 Assert.Equal(sweep is null ? head : "", IfExpression.Value(lockedHead[3..^2], github));
                 foreach (var (key, value) in new[] { ("vars.FLEET_MERGERULE", "off"), ("vars.MERGE_RULE_HEAD_LOCK", "off") })
                 {
                     github[key] = value;
-                    Assert.Equal("merge-rule", IfExpression.Value(writerGroup[3..^2], github));
+                    Assert.Equal("merge-rule-writer-v2", IfExpression.Value(writerGroup[3..^2], github));
                     Assert.Equal("", IfExpression.Value(lockedHead[3..^2], github));
                     github[key] = null;
                 }
                 if (eventName == "pull_request_target")
                 {
                     github["github.event.action"] = "labeled";
-                    Assert.Equal("merge-rule", IfExpression.Value(writerGroup[3..^2], github));
+                    Assert.Equal("merge-rule-writer-v2", IfExpression.Value(writerGroup[3..^2], github));
                     Assert.Equal("", IfExpression.Value(lockedHead[3..^2], github));
                     github["github.event.action"] = action;
                 }
