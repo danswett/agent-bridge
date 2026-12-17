@@ -67,10 +67,6 @@ static partial class CachePolicy
         "5F98A7578DFF50A017EBAC96B4675B5F902FD261630D2C77BF98D7896A5B6E85", // Gate: selected jobs passed
         "E409D6CCAAD54502AB11D4B120C9366510D1DF239A67ED149F52F1B2E3F8A2E8", // Gate: draft notice
     ];
-    // ci.yml coalesce on ab-ci-linux (a main push with AB_CI_MAIN_LINUX): the one job on a reused runner with nothing to isolate
-    // or clean. No checkout, no action, no build: one pinned gh script. Another step, a shell or a script edit holds it to the
-    // reused-machine rules again; re-review what its actions: write token can reach there before changing this fingerprint.
-    static readonly HashSet<string> NoWorkspaceScripts = ["A470F990DD5E6F0E5E3D1DA4084AA656AEC2CD180DC99923146997E840D64A8B"];
 
     public static IReadOnlyList<string> Violations(string yaml, Func<string, string?>? readAction = null)
     {
@@ -103,7 +99,6 @@ static partial class CachePolicy
                 if (with is not null && Scalar(with, "path") is { } path && BuildOutput().IsMatch(path)) { problems.Add($"ci.yml job {name} caches build output ({path.Trim()}): obj and bin are never cached"); }
             }
             if (!RunnerRouting.MayRunSelfHosted(job, name, "ci.yml")) { continue; }
-            if (name == "coalesce" && Child(root, "defaults") is null && Child(job, "defaults") is null && top.All(s => Scalar(s, "uses") is null) && Pinned(top, NoWorkspaceScripts)) { continue; }
             var caches = steps.Where(s => Action(s.Step).Contains("cache", StringComparison.Ordinal)).Select(s => s.Step).ToList();
             var first = top.FindIndex(s => caches.Contains(s) || Run(s).Contains("dotnet", StringComparison.Ordinal) || (Scalar(s, "uses") ?? "").StartsWith("./", StringComparison.Ordinal));
             var perJob = top.FindIndex(s => PerJob.All(p => Run(s).Contains(p, StringComparison.Ordinal)));
@@ -117,7 +112,7 @@ static partial class CachePolicy
             if (caches.Any(s => !(Child(s, "with") is YamlMappingNode w && (Scalar(w, "path") ?? "").Trim().StartsWith("${{ runner.temp }}", StringComparison.Ordinal)))) { problems.Add($"{ab} it caches only from ${{{{ runner.temp }}}}"); }
             // Artifact uploads cannot start .NET build servers and may publish the cleanup result.
             var last = top.LastOrDefault(s => Action(s) != "actions/upload-artifact");
-            if (!(name is "plan" or "quality-gate" && Child(root, "defaults") is null && Child(job, "defaults") is null && Pinned(steps.Select(s => s.Step), PlanningScripts))
+            if (!(name is "plan" or "quality-gate" && Child(root, "defaults") is null && Child(job, "defaults") is null && DisablesBuildServers(steps.Select(s => s.Step)))
                 && (last is null || Expression(Scalar(last, "if")) != "always()" || !Run(last).Contains("dotnet build-server shutdown", StringComparison.Ordinal)))
             {
                 problems.Add($"{ab} its last non-upload step stops its build servers: if: always(), dotnet build-server shutdown; plan and quality-gate may instead disable build servers on every build");
@@ -126,10 +121,10 @@ static partial class CachePolicy
         return problems;
     }
 
-    static bool Pinned(IEnumerable<YamlMappingNode> steps, HashSet<string> fingerprints)
+    static bool DisablesBuildServers(IEnumerable<YamlMappingNode> steps)
     {
         var scripts = steps.Where(s => Scalar(s, "run") is not null).ToList();
-        return scripts.Count > 0 && scripts.All(s => fingerprints.Contains(Convert.ToHexString(SHA256.HashData(
+        return scripts.Count > 0 && scripts.All(s => PlanningScripts.Contains(Convert.ToHexString(SHA256.HashData(
             Encoding.UTF8.GetBytes((Scalar(s, "shell") ?? "") + "\n" + Scalar(s, "run")!.Replace("\r\n", "\n", StringComparison.Ordinal).Trim())))));
     }
 

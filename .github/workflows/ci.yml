@@ -586,17 +586,12 @@ jobs:
     # Cancels the earlier main-push runs plan's main-coalesce step listed, each read again first: one that is no first-attempt
     # main push still going, or whose product shards have left the queue since, is left alone. Its own job, so plan's token stays
     # read-only. Never part of the verdict: outside quality-gate's needs, and every failure only warns.
-    # With AB_CI_MAIN_LINUX true it takes ab-ci-linux instead of a hosted runner (Dec 17: it and main's Linux jobs queued 10-25
-    # minutes behind pull-request jobs on hosted while ab-ci-linux sat idle, so the runs it cancels kept their machines; the
-    # release was 5 hours old). It checks nothing out and runs only this script from main, with bash and gh (ab-ci-smoke.yml
-    # proves gh there). Its token is the first write token on a reused runner: actions: write for this repository, which
-    # can cancel, re-run and delete runs and dispatch workflows, held in the step's environment only (never written to disk) and
-    # revoked when the job ends, within 3 minutes (docs/design/ci-runners.md, "Main's Linux jobs on ab-ci-linux").
-    # Never while AB_CI_LINUX_PRODUCT is true: that switch admits pull-request code to the same reused machines, and a write token
-    # does not follow pull-request code onto a machine; it then waits for a hosted runner as before.
+    # It stays hosted, whatever AB_CI_MAIN_LINUX says: its actions: write token can cancel, re-run and dispatch runs, and a write
+    # token never runs on a reused machine that has run pull-request code (ab-ci-linux has; turning AB_CI_LINUX_PRODUCT off
+    # cleans no history). Dec 17: it waited 10-25 minutes for a hosted runner; the cure is fewer jobs in that queue, not this.
     needs: plan
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.coalesce != ''
-    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_LINUX == 'true' && vars.AB_CI_LINUX_PRODUCT != 'true' && fromJSON('["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 3
     continue-on-error: true
     permissions:

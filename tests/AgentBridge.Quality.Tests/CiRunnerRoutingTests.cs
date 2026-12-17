@@ -103,7 +103,7 @@ public sealed class CiRunnerRoutingTests
         Assert.Equal("ubuntu-latest", ((YamlMappingNode)jobs["ha-integration"])["runs-on"].ToString());
     }
 
-    // Dec 17: AB_CI_LINUX_PRODUCT was off for pull requests (#7594), so main's light jobs, Ubuntu shards and coalesce queued 10-25
+    // Dec 17: AB_CI_LINUX_PRODUCT was off for pull requests (#7594), so main's light jobs, Ubuntu shards queued 10-25
     // minutes on hosted behind pull-request jobs while ab-ci-linux sat idle. AB_CI_MAIN_LINUX is a main push's own switch for that
     // pool: only exactly 'true', only a push to main, only under the master switch. A pull request, a fork, another branch, the
     // schedule and a release dispatch route as they did without it.
@@ -159,29 +159,15 @@ public sealed class CiRunnerRoutingTests
             new() { ["github.ref"] = gitRef, ["vars.AB_CI_MAIN_LINUX"] = mainLinux, ["vars.AB_CI_MAIN_PUSH_SHARDS"] = windows,
                 ["vars.AB_CI_MAIN_PUSH_LINUX_SHARDS"] = linux, ["inputs.use_ab_ci"] = eventName == "workflow_dispatch" ? "true" : null }));
 
-    // ... and coalesce, which cancels the runs this push covers, stops waiting for a hosted runner. It follows AB_CI_MAIN_LINUX
-    // alone, and never while AB_CI_LINUX_PRODUCT admits pull-request code to that pool, and stays what it was: three minutes, one script, no checkout, no action, a
-    // token that is actions: write and nothing else, and no part of the verdict.
-    [Theory]
-    [InlineData("push", "refs/heads/main", "true", "false", "true", false, "ab-ci-linux")]
-    [InlineData("push", "refs/heads/main", "true", "true", "", false, "ubuntu-latest")]
-    [InlineData("push", "refs/heads/main", "true", "true", "false", false, "ubuntu-latest")]
-    [InlineData("push", "refs/heads/main", "true", "", "1", false, "ubuntu-latest")]
-    [InlineData("push", "refs/heads/main", "true", "true", "true", false, "ubuntu-latest")] // pull-request code is admitted to the pool: no write token there
-    [InlineData("push", "refs/heads/main", "true", "", "true", false, "ab-ci-linux")]
-    [InlineData("push", "refs/heads/main", "false", "false", "true", false, "ubuntu-latest")]
-    [InlineData("push", "refs/heads/other", "true", "false", "true", false, "ubuntu-latest")]
-    [InlineData("pull_request", "refs/pull/1/merge", "true", "false", "true", false, "ubuntu-latest")]
-    [InlineData("pull_request", "refs/heads/main", "true", "false", "true", false, "ubuntu-latest")]
-    [InlineData("pull_request", "refs/heads/main", "true", "false", "true", true, "ubuntu-latest")]
-    [InlineData("workflow_dispatch", "refs/heads/main", "true", "false", "true", false, "ubuntu-latest", "true")]
-    [InlineData("schedule", "refs/heads/main", "true", "false", "true", false, "ubuntu-latest")]
-    public void With_AB_CI_MAIN_LINUX_a_main_push_s_coalesce_takes_ab_ci_linux_and_keeps_its_one_script_and_token(
-        string eventName, string gitRef, string enabled, string linuxProduct, string mainLinux, bool fork, string expected, string? useAbCi = null)
+    // ... but never coalesce: its token is actions: write, and a write token never runs on a reused machine that has run
+    // pull-request code (#8300's review: turning AB_CI_LINUX_PRODUCT off cleans no history). It stays what it was: hosted,
+    // three minutes, one script, no checkout, no action, that one permission, and no part of the verdict.
+    [Fact]
+    public void Coalesce_holds_a_write_token_so_it_stays_on_a_hosted_runner_whatever_the_switches_say()
     {
         var jobs = RepositoryJobs();
         var coalesce = (YamlMappingNode)jobs["coalesce"];
-        Assert.Equal(expected, Route(jobs, "coalesce", MainLinux(eventName, gitRef, enabled, linuxProduct, mainLinux, fork, useAbCi)));
+        Assert.Equal("ubuntu-latest", coalesce["runs-on"].ToString());
         Assert.Equal("3", coalesce["timeout-minutes"].ToString());
         Assert.Equal("true", coalesce["continue-on-error"].ToString());
         var step = (YamlMappingNode)Assert.Single(((YamlSequenceNode)coalesce["steps"]).Children);

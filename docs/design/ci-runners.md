@@ -69,14 +69,14 @@ Linux pool stalls every main push's gate. **Noticing:** nobody is paged. A light
 15 minutes is visible in the run's job list, and `runner pool`'s summary line reads `ab-ci-linux=0` (or `unknown`);
 main_green stays pending, which the CI lane's merge-to-validated measurements show. **Kill switch:** the CI lane
 (CI-1 or CI-2) or the Chief sets `AB_CI_MAIN_LINUX` to `false` (and `AB_CI_LINUX_PRODUCT`, if that is `true`) when main pushes' light jobs wait on ab-ci-linux longer
-than 15 minutes, or its runners are offline. That also returns the Ubuntu product shards and `coalesce` to hosted. Queued jobs keep their
+than 15 minutes, or its runners are offline. That also returns the Ubuntu product shards to hosted. Queued jobs keep their
 runner, and so does a rerun: cancel the stuck run, and the next main push validates main on hosted.
 
 ### Main's Linux jobs on ab-ci-linux (AB_CI_MAIN_LINUX)
 
 `AB_CI_LINUX_PRODUCT` was one switch for two things: pull requests' Ubuntu shards on this pool, and a main push's use of
 it. It went to `false` for the first (#7594: the pool failed 35% of pull requests' Ubuntu product shards on Host.Tests
-timer timeouts), which also sent main's light jobs and listed Ubuntu shards back to hosted. On Dec 17 those and `coalesce`
+timer timeouts), which also sent main's light jobs and listed Ubuntu shards back to hosted. On Dec 17 those
 queued 10-25 minutes each there behind pull-request jobs while `ab-ci-linux` sat idle; the release was 5 hours old.
 
 The repository variable `AB_CI_MAIN_LINUX` is a main push's own switch for the pool. Exactly `true`, with
@@ -85,25 +85,18 @@ The repository variable `AB_CI_MAIN_LINUX` is a main push's own switch for the p
 - the three light jobs run there, as above;
 - the Ubuntu shards listed in `AB_CI_MAIN_PUSH_LINUX_SHARDS` run there; the list still needs
   `AB_CI_MAIN_PUSH_SHARDS` set and never takes shard 1 (static main-push admission, below). #7594's timeouts were on these runners, so an
-  empty list moves only the other two;
-- `coalesce` runs there instead of waiting for a hosted runner while the runs it cancels keep their machines.
+  empty list moves only the light jobs;
+- nothing else: `coalesce` stays hosted (below).
 
 Unset or any other value is the routing before it. It admits nothing for a pull request, same-repository or fork:
 `runner-pool`'s `ubuntu-product` admission, a pull request's only way onto the pool, still needs `AB_CI_LINUX_PRODUCT`
 alone. A release dispatch reads neither. The Chief or the owner sets it to `true`; the kill switch above (the same people,
 the same 15 minutes) sets it to `false`.
 
-**`coalesce`'s token.** It is the first job to hold a write token on a reused runner. The token is the run's
-`github.token` with `actions: write` and nothing else: in this repository it can cancel, re-run and delete workflow runs,
-delete artifacts and caches, enable or disable a workflow, approve a fork pull request's waiting run, and dispatch a
-workflow (a release dispatch of main included: unlike most events, a `workflow_dispatch` made with this token starts a run). It
-cannot read or write contents, packages, issues or secrets. Only main's own workflow reaches the step (its `if:` is a
-push to main), which checks nothing out and runs one script (`CachePolicy` pins it: another step or an edited script fails
-the catalog check). The token is in that step's environment only (`GH_TOKEN`): no checkout persists it, `gh` stores no
-login, and GitHub revokes it when the job ends, at most 3 minutes later. What no step can clean is the machine itself:
-pool labels are selectors, not access restrictions (above), so a `gh` or shell profile an earlier job replaced on
-that runner could use the token for those minutes. So `coalesce` takes the pool only while `AB_CI_LINUX_PRODUCT` is not `true`: that switch admits pull-request code to the same machines, and with it on the job waits for a hosted runner as before. The control is who can run a job on the pool, and SRE's hygiene of
-its runners; whoever does not accept that leaves `AB_CI_MAIN_LINUX` off, since one switch moves all three.
+**`coalesce` stays hosted.** Its token is `actions: write`: it can cancel, re-run and delete workflow runs and dispatch a
+workflow, a release dispatch of main included. A write token never runs on a reused machine that has run pull-request code,
+and `ab-ci-linux` has (pull requests' Ubuntu shards, until #7594); turning `AB_CI_LINUX_PRODUCT` off cleans no history and
+pool labels are selectors, not access restrictions (above). So `AB_CI_MAIN_LINUX` moves only jobs whose token is read-only.
 
 `RunnerPoolPolicyTests` lints this boundary offline through `RunnerPoolPolicy`: the entire
 four-step hosted job and its inherited workflow environment are pinned, including
@@ -210,7 +203,7 @@ queue, on a commit after this run's base (`git rev-list --parents base..HEAD`). 
 parent's run, so a run stays off the list while any run on its child commit, finished or not, relied on it, even one
 that is listed too (it may start, or its cancel fail, first). A `plan-base` record that is missing, malformed or not yet
 written counts as relying on it, as does a child commit with no run on the page. Any failed read lists
-nothing. The separate `coalesce` job (`needs: plan`, hosted or, with `AB_CI_MAIN_LINUX`, on `ab-ci-linux`; `actions: write` only, so `plan`'s token stays read-only)
+nothing. The separate `coalesce` job (`needs: plan`, always hosted; `actions: write` only, so `plan`'s token stays read-only)
 reads each listed run again and cancels it only if it is still a first-attempt main push with no product shard
 started. It is outside `quality-gate`'s needs and only warns on failure. A cancelled run is ignored by the merge rule,
 and `main-red`, `full-red` and `revert-culprit` act only on failures. Unset is the kill switch. Pull requests,
