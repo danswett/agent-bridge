@@ -33,7 +33,7 @@ public sealed class LiteNeverAnswersPromptTests
         Fixture Make()
         {
             var f = new Fixture(mode);
-            if (screen == "occupied") { f.Rows[1] = "\u2503 unfinished draft"; }
+            if (screen == "occupied") { f.Draft(); }
             if (screen == "question")
             {
                 f.Question = new Question
@@ -144,7 +144,7 @@ public sealed class LiteNeverAnswersPromptTests
     public async Task A_nonempty_composer_keeps_its_refusal_code_and_its_draft(string mode)
     {
         var f = new Fixture(mode);
-        f.Rows[1] = "\u2503 unfinished draft";
+        f.Draft();
         var before = f.Rows.ToArray();
         Assert.Equal(new LiteDelivery(false, LiteCodes.ComposerNotEmpty), await Send(f, "yes"));
         Assert.Empty(f.Replies);
@@ -206,6 +206,8 @@ public sealed class LiteNeverAnswersPromptTests
             "\u2579\u2580\u2580\u2580\u2580\u2580\u2580\u2580\u2580",
             $" \u2190 open sidebar \u00B7 Interactive \u00B7 {(mode == LaunchProtocol.Ask ? "Ask permission" : "Allow All")} \u00B7 / commands \u00B7 ? help"
         ];
+        // With words in it Copilot's footer lists "@ files" in place of the commands (1.0.128, seen live).
+        public void Draft() { Rows[1] = "\u2503 unfinished draft"; Rows[3] = Rows[3].Replace("/ commands \u00B7 ? help", "@ files \u00B7 # issues", StringComparison.Ordinal); }
         public SessionStatus Status = SessionStatus.Idle;
         public Question? Question;
         public int ScreenReads;

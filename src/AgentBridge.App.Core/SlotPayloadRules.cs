@@ -45,6 +45,10 @@ internal static class SlotPayloadRules
         }
     }
 
+    // The SDK's deps.json lists the Windows crash dumper as a native asset, but release packaging omits it (as
+    // SessionConsoleImage already allows); its absence is not an incomplete payload, though an empty copy still is.
+    internal static bool Optional(string name, byte type) => type == 2 && string.Equals(name, "createdump.exe", StringComparison.OrdinalIgnoreCase);
+
     internal static bool SafeRelative(string path) => path.Length > 0 && !path.Contains('\\')
         && path.Split('/').All(p => p.Length > 0 && p is not "." and not ".." && !p.EndsWith('.')
             && !p.EndsWith(' ') && !p.Any(c => c < 32 || "<>:\"|?*~".Contains(c))

@@ -284,6 +284,23 @@ test.describe('outcomes', () => {
     await expect(box(page, IDLE).getByRole('textbox', { name: 'Reply' })).not.toHaveValue('first');
   });
 
+  test('a queued reply is asked about again, with the same request and words, when the session\'s status changes', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate((id) => { const d = window.agentBridgeDemo; d.upsert({ ...d.host.get(id), status: 'working' }); }, IDLE);
+    await script(page, { outcome: 'queued', reason: 'unreadable composer' });
+    const reply = box(page, IDLE);
+    await reply.getByRole('textbox', { name: 'Reply' }).fill('when you can');
+    await reply.getByRole('button', { name: 'Send' }).click();
+    await expect(reply).toHaveAttribute('data-reply', 'queued');
+    await page.evaluate((id) => { const d = window.agentBridgeDemo; d.upsert({ ...d.host.get(id), status: 'idle', statusSince: new Date().toISOString() }); }, IDLE);
+    await expect.poll(() => log(page).then((l) => l.length)).toBe(2);
+    const [first, again] = await log(page);
+    expect([again.request, again.text]).toEqual([first.request, 'when you can']);
+    // The demo host repeats its first outcome, as a host does for a request still queued: the line stands.
+    await expect(reply.locator('.reply-status')).toHaveText('queued, will type when the session is ready');
+    expect(await typed(page)).toEqual([]);
+  });
+
   test('unconfirmed keeps the words and says to check the conversation before sending again', async ({ page }) => {
     await openDemo(page);
     await script(page, { outcome: 'unconfirmed', reason: 'the session did not record the reply within 60 seconds' });
