@@ -149,6 +149,7 @@ public partial class MergeRuleTests
     [InlineData("", "PARENT,7x,GENERATION", 1, "carry: no reason=malformed-input")]
     [InlineData("", "PARENT,0,GENERATION", 1, "carry: no reason=malformed-input")]
     [InlineData("", "PARENT,7,0123", 1, "carry: no reason=malformed-input")]
+    [InlineData("", "PARENT,7,0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF", 1, "carry: no reason=malformed-input")]
     [InlineData("", "PARENT,7,GENERATION,extra", 1, "carry: no reason=malformed-input")]
     [InlineData("", "COMMIT,7,GENERATION", 1, "carry: no reason=malformed-input")]
     [InlineData("", "OTHER,7,GENERATION", 0, "carry: no reason=1111111's only parent is not 3333333")]
