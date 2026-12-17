@@ -284,36 +284,35 @@ public sealed class CodexSteerTests
         Assert.Equal((Outcome.Unknown, "outcome-unknown:another-turn"), (result.Outcome, result.Reason));
     }
 
-    // What the inbox path writes for urgent and owner mail: an append, class urgent (its schedule stays next-turn). No turn is named
-    // by anyone: the adapter delivers it into the turn it has open.
+    // What the inbox path writes for urgent and owner mail: an append, class urgent (its schedule stays next-turn). The keeper steers
+    // it (SteerAsync, above) or sends it; this is the send.
     static Envelope Urgent(string text, Guid? op = null, Schedule schedule = Schedule.NextTurn, MessageClass cls = MessageClass.Urgent) => Encoding.UTF8.GetBytes(text) is var bytes ? Envelope.Create(new(1, op ?? Guid.NewGuid(), "acct",
         new("ls", AddressMode.SuccessorAllowed, null), Guid.Empty, 1, 1, Verb.Append, cls, schedule, null, null, null, "text/plain", bytes.Length,
         Convert.ToHexString(SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "corr", null, null), new(OriginKind.Person, "pc", null)) : null!;
     Task<AdapterResult> Sent(Envelope envelope) => adapter.SendAsync(envelope, default).WaitAsync(TimeSpan.FromSeconds(5));
 
+    // The keeper steers (SteerAsync) and holds the limit. A send that steered on its own would deliver a message the keeper had
+    // chosen NOT to steer now, so a send never does: it waits, urgent mail first.
     [Theory]
-    [InlineData(MessageClass.Urgent, Schedule.NextTurn)]
-    [InlineData(MessageClass.Normal, Schedule.NextEligibleBoundary)]
-    [InlineData(MessageClass.Urgent, Schedule.NextEligibleBoundary)]
-    public async Task An_urgent_append_during_a_turn_is_steered_into_the_adapters_own_open_turn(MessageClass cls, Schedule schedule)
+    [InlineData(Schedule.NextTurn)]
+    [InlineData(Schedule.NextEligibleBoundary)]
+    public async Task An_urgent_append_sent_during_a_turn_is_never_steered_by_the_send_path_and_goes_first_at_the_turns_end(Schedule schedule)
     {
         await InTurn();
-        var envelope = Urgent("owner: stop and read this", schedule: schedule, cls: cls);
+        var normal = adapter.SendAsync(Append("ordinary mail, sent first"), default);
+        var urgent = adapter.SendAsync(Urgent("owner: read this", schedule: schedule), default);
 
-        var sending = Sent(envelope);
-        var line = await server.NextLine();
-        server.Reply(line, """{"turnId":"turn_1"}""");
-        var result = await sending;
-
-        var call = JsonDocument.Parse(line).RootElement;
-        Assert.Equal(("turn/steer", "turn_1", "owner: stop and read this", envelope.Fields.OperationId.ToString("D")), (call.GetProperty("method").GetString(),
-            call.GetProperty("params").GetProperty("expectedTurnId").GetString(), call.GetProperty("params").GetProperty("input")[0].GetProperty("text").GetString(),
-            call.GetProperty("params").GetProperty("clientUserMessageId").GetString()));
-        Assert.Equal((Outcome.Admitted, "turn_1", S.ProviderAdmitted), (result.Outcome, result.NativeId, result.State));
-        // Once, by one door: nothing is queued behind it for the turn's end.
-        server.Completed("turn_1", "completed");
         Assert.True(await server.Silent());
-        Assert.Equal(S.Processed, (await adapter.QueryOutcomeAsync(envelope.Fields.OperationId, default)).State);
+        Assert.False(urgent.IsCompleted);
+        server.Completed("turn_1", "completed");
+        var next = await server.NextLine();
+
+        Assert.Contains("\"turn/start\"", next);
+        Assert.Contains("owner: read this", next);
+        Assert.DoesNotContain("turn/steer", next);
+        server.Reply(next, """{"turn":{"id":"turn_2"}}""");
+        Assert.Equal((Outcome.Admitted, "turn_2"), (await urgent.WaitAsync(TimeSpan.FromSeconds(5))) is var r ? (r.Outcome, r.NativeId) : default);
+        Assert.False(normal.IsCompleted);
     }
 
     [Fact]
@@ -329,51 +328,58 @@ public sealed class CodexSteerTests
         Assert.Equal(Outcome.Admitted, (await sending).Outcome);
     }
 
+    // What the keeper does after a steer that had no effect: it sends the same message. That attempt was forgotten, so the send is taken.
     [Fact]
-    public async Task An_urgent_append_the_server_refuses_to_steer_is_queued_first_in_line_and_delivered_once_at_the_turns_end()
+    public async Task A_message_whose_steer_the_server_refused_may_then_be_sent_and_is_delivered_once_first_in_line()
     {
         await InTurn();
         var normal = adapter.SendAsync(Append("ordinary mail, sent first"), default);
-        var urgent = adapter.SendAsync(Urgent("urgent, sent second"), default);
-        // The turn ended between this adapter's look and the server's: its error is proof nothing was steered.
+        var op = Guid.NewGuid();
+        var steering = Steered(Steer("urgent, steered then sent", op: op));
         server.Fail(await server.NextLine(), -32600, "expected turn is not active");
-        Assert.True(await server.Silent());
+        Assert.Equal((Outcome.Refused, true), (await steering) is var refused ? (refused.Outcome, refused.ProvenNoEffect) : default);
 
+        var sent = adapter.SendAsync(Urgent("urgent, steered then sent", op: op), default);
+        Assert.True(await server.Silent());
         server.Completed("turn_1", "completed");
         var next = await server.NextLine();
 
-        // The urgent one starts the next turn, ahead of the ordinary one that was accepted before it; and it is a start, not a steer.
         Assert.Contains("\"turn/start\"", next);
-        Assert.Contains("urgent, sent second", next);
+        Assert.Contains("urgent, steered then sent", next);
         server.Reply(next, """{"turn":{"id":"turn_2"}}""");
-        var delivered = await urgent.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal((Outcome.Admitted, "turn_2"), (delivered.Outcome, delivered.NativeId));
+        Assert.Equal((Outcome.Admitted, "turn_2"), (await sent.WaitAsync(TimeSpan.FromSeconds(5))) is var delivered ? (delivered.Outcome, delivered.NativeId) : default);
         Assert.False(normal.IsCompleted);
     }
 
     [Fact]
-    public async Task An_urgent_append_whose_steer_is_unknown_is_never_sent_again_by_either_door()
+    public async Task A_message_whose_steer_is_unknown_or_was_admitted_is_never_written_again_by_the_send_door()
     {
         await InTurn();
-        var envelope = Urgent("did it land");
+        var (lost, landed) = (Guid.NewGuid(), Guid.NewGuid());
         server.FailWrites = true;
-        var result = await Sent(envelope);
+        var unknown = await Steered(Steer("did it land", op: lost));
         server.FailWrites = false;
+        var steering = Steered(Steer("it landed", op: landed));
+        server.Reply(await server.NextLine(), """{"turnId":"turn_1"}""");
+        var admitted = await steering;
 
-        var again = await Sent(envelope);
+        // The same messages, sent: each is answered by its steer's own attempt, and nothing is written or queued.
+        var (again, same) = (await Sent(Urgent("did it land", op: lost)), await Sent(Urgent("it landed", op: landed)));
+        var other = await Sent(Urgent("another text under that id", op: landed));
         server.Completed("turn_1", "completed");
 
-        Assert.Equal((Outcome.Unknown, Outcome.Unknown), (result.Outcome, again.Outcome));
+        Assert.Equal((Outcome.Unknown, Outcome.Unknown), (unknown.Outcome, again.Outcome));
+        Assert.Equal((Outcome.Admitted, Outcome.Admitted, "turn_1"), (admitted.Outcome, same.Outcome, same.NativeId));
+        Assert.Equal((Outcome.Refused, "identity-conflict"), (other.Outcome, other.Reason));
         Assert.True(await server.Silent());
     }
-
     [Fact]
     public async Task Urgent_appends_queued_behind_an_unanswered_turn_start_keep_their_order_ahead_of_ordinary_mail()
     {
         await Negotiated();
         var first = adapter.SendAsync(Append("the prompt that starts the turn"), default);
         var start = await server.NextLine();
-        // turn/start is not answered yet: there is no turn to steer into, so these wait, urgent ones first, in the order accepted.
+        // These wait for the turn (a send never steers), urgent ones first, in the order accepted.
         _ = adapter.SendAsync(Append("ordinary"), default);
         _ = adapter.SendAsync(Urgent("urgent one"), default);
         _ = adapter.SendAsync(Urgent("urgent two"), default);
