@@ -419,7 +419,7 @@ Status: **S** = supported today, **P** = planned slice, **O** = owned elsewhere.
 | 1 | Scheduler | P | §11.2 runtime-origin turns plus the §11.3 durable ledger. | NATIVE N1a relay, N1b ledger and re-arm |
 | 2 | Slash commands | P | Publish `available_commands_update` in `commands[]`. A prompt whose first token is a listed command goes out as `session/prompt` only when the session is idle, never as steering, because steering skips slash commands. Interactive-only replies such as `/model` stay visible; the app uses row 5 controls instead. | NATIVE N2 |
 | 3 | MCP servers | S | User MCP servers load with `mcpServers:[]`, the same as typed sessions. The connectors warning is a runtime message and is not filtered. Per-launch servers are not a typed feature either. | NATIVE (verify in N2 tests) |
-| 4 | Steering | P | Land the stack #8088 > #8134 > #8143, and add the §11.2 rule for runtime-origin turns. | NATIVE + Fable; MESSAGING for delivery semantics |
+| 4 | Steering | P | No new design: land the existing stack #8088 > #8134 > #8143. Holding messages during runtime-origin turns is part of N1a (§11.2), not this row. | NATIVE (existing stack); MESSAGING for delivery semantics |
 | 5 | Model/mode/effort/context | P | Apply launch options after `session/new`/`load` through `session/set_config_option`. App changes use the same call. Each `config_option_update` refreshes `config`, and the domain is reread after a model change. A refused context shrink is shown, not retried. | NATIVE N5 + APPUI |
 | 6 | ask_user | S/P | Forms are already negotiated. N6 checks the elicitation schema and makes `openQuestion` drive the phone/HA prompt (row 8). | NATIVE N6 |
 | 7 | Permissions/folder trust | S/P | Keep the #5144 rule. Send `interactive:false` explicitly and opt in to `approveReadOnlyShellCommands`. Map the launch `--allow-all` to the `allow_all` config option. | NATIVE N7 |
@@ -435,7 +435,7 @@ Status: **S** = supported today, **P** = planned slice, **O** = owned elsewhere.
 | 17 | AGENTS.md/skills/agents | S | Verified to load (§11.1). | NATIVE (no slice) |
 | 18 | Compaction | S | Automatic in the runtime; `/compact` goes through row 2; `usage_update` shows the effect. | NATIVE (covered by N2, N5) |
 | 19 | Roster headless launch | O | Brief as the first prompt, then its `/every` line in a second turn (§11.3). | ROSTER |
-| 20 | Claude/Codex headless | O | #8105, #8142; #8278 question seam. They use the same §11.2 and §11.4 contract with provider evidence. | Fable + MESSAGING |
+| 20 | Claude/Codex headless | O | Not designed here. See Fable's stacks #8105 and #8142 and the #8278 question seam. | Fable |
 | 21 | Session list/attention | O | Consumes §11.4. | SESSIONLIST |
 
 ### 11.6 Slices
