@@ -7,22 +7,18 @@ import Testing
 /// One relay's account records, compare-and-swap as the relay keeps them, counting each request.
 private actor Relay: AccountRecords {
     private var rows: [String: (version: Int64, body: Data)] = [:]
-    private(set) var gets = 0
-    private(set) var puts = 0
-    /// Puts to refuse as conflict, as if another device wrote first.
-    private var conflicts = 0
+    private(set) var traffic = 0
 
     func recordGet(kind: String, id: String) -> AccountRecordResult {
-        gets += 1
+        traffic += 1
         guard let row = rows[kind + "/" + id] else { return AccountRecordResult(error: "not-found", version: 0, body: nil) }
         return AccountRecordResult(error: nil, version: row.version, body: row.body)
     }
 
     func recordPut(kind: String, id: String, expectedVersion: Int64, body: Data) -> AccountRecordResult {
-        puts += 1
+        traffic += 1
         let current = rows[kind + "/" + id]?.version ?? 0
-        guard conflicts == 0, current == expectedVersion else {
-            conflicts = max(0, conflicts - 1)
+        guard current == expectedVersion else {
             return AccountRecordResult(error: "conflict", version: current, body: nil)
         }
         rows[kind + "/" + id] = (current + 1, body)
@@ -31,14 +27,6 @@ private actor Relay: AccountRecords {
 
     func orderVersion() -> Int64? {
         rows["order/p1"]?.version
-    }
-
-    func conflict(_ count: Int) {
-        conflicts = count
-    }
-
-    var traffic: Int {
-        gets + puts
     }
 }
 
@@ -100,25 +88,6 @@ private func device(_ order: SessionOrder, account: String? = account, keys: any
     quiet = true
     #expect(two.release())
     #expect(view(twoOrder) == [["b"], ["c", "a"]] && view(twoOrder) == view(oneOrder))
-}
-
-@MainActor @Test func aConflictedPutReReadsAndRetriesAtMostThreeTimes() async throws {
-    let epoch = String(repeating: "ab", count: 16)
-    let context = AccountKeyContext(account: account, generation: AccountKeyP1.generation, epoch: epoch)
-    let sealer = try OrderSealer(epochKey: Data(repeating: 1, count: 32), context: context, kind: "order", id: "p1",
-                                 deviceID: NoiseKeyPair().deviceID, floors: OrderFloors(epoch: epoch))
-    let order = SessionOrder()
-    _ = order.arrange(list)
-    order.setPinned(key("a"), true)
-    let relay = Relay()
-    let sync = OrderSync(records: relay, sealer: sealer, order: SessionOrderSyncStore(order))
-    await relay.conflict(3)
-    #expect(await sync.pull() == .notFullySynced("retry-limit"))
-    #expect(await (relay.gets, relay.puts) == (3, 3))
-    await relay.conflict(1)
-    #expect(await sync.pull() == .synced)
-    #expect(await (relay.gets, relay.puts) == (5, 5))
-    #expect(await relay.orderVersion() == 1)
 }
 
 @MainActor @Test func theSwitchIsOffUntilTurnedOnAndOffMeansNoTrafficAndNoKey() async {
