@@ -1,4 +1,6 @@
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text.Json;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
@@ -1413,6 +1415,56 @@ public sealed class SendCommandsTests
         Assert.True(reply.GetProperty("nothingSent").GetBoolean());
         Assert.StartsWith("send: refused; textTooLong: text is over 4096 characters and the message already carries 10 attachments", error.ToString());
         Assert.DoesNotContain(text, output + error.ToString());
+    }
+
+    // Q8 P1: under a shared parent whose DACL lets Everyone read, message.md's folder is made private (protected, owner-only) before
+    // the text is written, so no other account can read it during the send; both are gone after.
+    [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task Long_text_staged_as_message_md_under_an_everyone_readable_parent_is_readable_only_by_this_user()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var parent = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        var everyone = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+        var users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+        var shared = new DirectorySecurity();
+        shared.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        const InheritanceFlags both = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+        shared.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.FullControl, both, PropagationFlags.None, AccessControlType.Allow));
+        shared.AddAccessRule(new FileSystemAccessRule(everyone, FileSystemRights.ReadAndExecute, both, PropagationFlags.None, AccessControlType.Allow));
+        Directory.CreateDirectory(parent);
+        new DirectoryInfo(parent).SetAccessControl(shared);
+        var text = new string('y', 5000);
+        string? md = null, seen = null;
+        var protectedFolder = false;
+        var grantees = new List<IdentityReference>();
+        try
+        {
+            using var error = new StringWriter();
+            var (_, exit) = await SendCommands.ExecuteAsync(new(null, null, "0123456789abcdef", text), "unused", "default", null, (op, data) =>
+            {
+                if (op == FleetList.FindOp) { return Task.FromResult(Found()); }
+                md = JsonSerializer.SerializeToElement(data, ProtocolJson.Options).GetProperty("attachments")[0].GetString()!;
+                var folder = new DirectoryInfo(Path.GetDirectoryName(md)!).GetAccessControl();
+                protectedFolder = folder.AreAccessRulesProtected;
+                foreach (var acl in new FileSystemSecurity[] { folder, new FileInfo(md).GetAccessControl() })
+                {
+                    foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier))) { grantees.Add(rule.IdentityReference); }
+                }
+                seen = File.ReadAllText(md);
+                return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+            }, error, spillParent: parent);
+            Assert.Equal(0, exit);
+            Assert.Equal(parent, Path.GetDirectoryName(Path.GetDirectoryName(md)));
+            Assert.Equal(text, seen);
+            Assert.True(protectedFolder);
+            Assert.NotEmpty(grantees);
+            Assert.All(grantees, g => Assert.Equal(WindowsIdentity.GetCurrent().User, g));
+            Assert.DoesNotContain(everyone, grantees);
+            Assert.DoesNotContain(users, grantees);
+            Assert.Empty(Directory.GetFileSystemEntries(parent));
+        }
+        finally { Directory.Delete(parent, true); }
     }
 
     [Fact]

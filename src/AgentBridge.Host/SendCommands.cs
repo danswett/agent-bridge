@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Host.Lite;
 using AgentBridge.Host.Mcp;
@@ -140,16 +141,48 @@ public static class SendCommands
     public static class LongMessage
     {
         public const string Name = "message.md";
-        public static readonly string NoRoom = $"send: refused; textTooLong: text is over {LiteAgentSend.MaxText} characters and the message already carries {AttachmentLimits.PerReply} attachments, so it cannot go whole as {Name}";
+        public static readonly string NoRoomWhy = $"text is over {LiteAgentSend.MaxText} characters and the message already carries {AttachmentLimits.PerReply} attachments, so it cannot go whole as {Name}";
+        public static readonly string NoRoom = "send: refused; textTooLong: " + NoRoomWhy;
         public static string Note(long bytes) =>
             $"This message is {bytes / 1024.0:F1} KiB, too long to send as text, so it is attached whole as {Name}. Read it in full.";
+    }
+
+    // The long text, written as message.md only once it is to go as an attachment (never for a send LongMessages saves), in its own
+    // folder made private (PrivateFolder: protected owner-only DACL, or 0700) before a byte is written, since temp may be readable by others.
+    sealed class Spill(string whole, string parent)
+    {
+        readonly byte[] bytes = new UTF8Encoding(false).GetBytes(whole);
+        public long Bytes => bytes.Length;
+        public string? Folder { get; private set; }
+
+        public string Stage()
+        {
+            Folder = Path.Combine(parent, "agent-bridge-send-" + Guid.NewGuid().ToString("N"));
+            var path = Path.Combine(PrivateFolder.Ensure(Folder, $"the folder for {LongMessage.Name}", "nothing is sent"), LongMessage.Name);
+            PrivateFolder.WriteNew(path, bytes);
+            return path;
+        }
+
+        // The host has read the file once the send returns. A file held open a moment (a scanner) gets a few tries, then is reported.
+        public async Task RemoveAsync(TextWriter error)
+        {
+            for (var attempt = 1; Folder is not null; attempt++)
+            {
+                try { if (Directory.Exists(Folder)) { Directory.Delete(Folder, true); } return; }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    if (attempt == 3) { error.WriteLine($"send: {LongMessage.Name} could not be removed from its private folder ({e.GetType().Name})"); return; }
+                    await Task.Delay(TimeSpan.FromMilliseconds(200 * attempt));
+                }
+            }
+        }
     }
 
     // Both doors use this typed operation; a supplied MCP exchange is already authenticated by McpHost.
     internal static async Task<(LiteSendReply Reply, int Exit)> ExecuteAsync(Input input, string root, string profile,
         string? token, Func<string, object?, Task<JsonElement>>? exchange, TextWriter error,
         Func<TimeSpan, Task>? lookupRetryDelay = null, Func<TimeSpan, Task>? busyRetryDelay = null, CancellationToken ct = default,
-        bool retryBusy = true, string? longMessages = null)
+        bool retryBusy = true, string? longMessages = null, string? spillParent = null)
     {
         if (input.Text is not { Length: > LiteAgentSend.MaxText } whole)
         { return await SendTextAsync(input, root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay, ct, retryBusy, null, null); }
@@ -164,37 +197,19 @@ public static class SendCommands
         }
         // The host reads the file while it sends (put in its store, or sealed and fetched by the target host), so it can go once the send returns.
         // A retry of the same request writes the same bytes, so the host names the same attachment again.
-        // Its own folder straight under temp, owner-only off Windows where temp may be a shared /tmp.
-        var folder = Path.Combine(Path.GetTempPath(), "agent-bridge-send-" + Guid.NewGuid().ToString("N"));
+        var spill = new Spill(whole, spillParent ?? Path.GetTempPath());
         try
         {
-            var path = Path.Combine(folder, LongMessage.Name);
-            var bytes = new UTF8Encoding(false).GetBytes(whole);
-            try
-            {
-                if (OperatingSystem.IsWindows()) { Directory.CreateDirectory(folder); }
-                else { Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
-                await File.WriteAllBytesAsync(path, bytes, ct);
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                error.WriteLine($"send: not sent; {LongMessage.Name} could not be written ({e.GetType().Name})");
-                return (new("refused", "notSent", AgentLiteSender.ValidRequest(input.RequestId) ? input.RequestId! : "", NothingSent: true), 1);
-            }
             return await SendTextAsync(input, root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay, ct, retryBusy,
-                longMessages, (path, bytes.Length));
+                longMessages, spill);
         }
-        finally
-        {
-            try { Directory.Delete(folder, true); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        }
+        finally { await spill.RemoveAsync(error); }
     }
 
     static async Task<(LiteSendReply Reply, int Exit)> SendTextAsync(Input input, string root, string profile,
         string? token, Func<string, object?, Task<JsonElement>>? exchange, TextWriter error,
         Func<TimeSpan, Task>? lookupRetryDelay, Func<TimeSpan, Task>? busyRetryDelay, CancellationToken ct, bool retryBusy,
-        string? longMessages, (string Path, long Bytes)? spill)
+        string? longMessages, Spill? spill)
     {
         var (machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo, role, attachments) = input;
         var byId = sessionId is not null || role is not null;
@@ -412,10 +427,17 @@ public static class SendCommands
                         var saved = LongMessages.Stage(longMessages, machine + "/" + session, text, DateTimeOffset.UtcNow);
                         text = LongMessages.Note(saved, length);
                     }
-                    else if (spill is { } md && (attachments?.Count ?? 0) < AttachmentLimits.PerReply)
+                    else if (spill is not null && (attachments?.Count ?? 0) < AttachmentLimits.PerReply)
                     {
-                        text = LongMessage.Note(md.Bytes);
-                        attachments = [.. attachments ?? [], md.Path];
+                        string md;
+                        try { md = spill.Stage(); }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                        {
+                            error.WriteLine($"send: not sent; {LongMessage.Name} could not be written ({e.GetType().Name})");
+                            return new("refused", "notSent", AgentLiteSender.ValidRequest(requestId) ? requestId! : "", NothingSent: true);
+                        }
+                        text = LongMessage.Note(spill.Bytes);
+                        attachments = [.. attachments ?? [], md];
                     }
                     else
                     {

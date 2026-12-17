@@ -339,6 +339,9 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 // No length limit (owner rule): text over the host's cap goes whole as an attached message.md (SendCommands.LongMessage),
                 // so only the most one attachment takes bounds it.
                 Str("text", (int)AttachmentLimits.DirectBytes);
+                // Ten files leave no room for message.md: refused before connecting, so nothing reaches the host.
+                if ((string)a["text"]! is { Length: > Lite.LiteAgentSend.MaxText } && a["attachments"] is JsonArray { Count: >= AttachmentLimits.PerReply })
+                { throw new McpToolException("refused: textTooLong: " + SendCommands.LongMessage.NoRoomWhy, McpFailure.Refused); }
                 break;
             case "launch_agent_session":
                 Str("prompt", MaxText, true); RequestKey(true);

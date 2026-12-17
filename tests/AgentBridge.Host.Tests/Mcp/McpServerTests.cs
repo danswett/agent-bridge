@@ -364,10 +364,25 @@ public sealed class McpServerTests
     public async Task A_send_over_the_host_verbs_text_cap_goes_to_agent_send_as_an_attached_message_md_with_a_note()
     {
         var conn = new Conn("agent:m/s", "sessions.read");
+        var request = Guid.NewGuid().ToString("D");
+        var correlation = Guid.NewGuid().ToString("D");
+        string? staged = null;
+        // The host reads the staged file during agent.send: the mock reads it then, and answers with its own correlated receipt.
+        conn.Answer = op =>
+        {
+            if (conn.Data.Last()!["attachments"] is JsonArray files) { staged = File.ReadAllText(files.Single()!.GetValue<string>(), new UTF8Encoding(false, true)); }
+            return new JsonObject { ["outcome"] = "delivered", ["request"] = request, ["correlation"] = correlation };
+        };
         string Send(int id, int length) => Call(id, "send_to_agent_session", $$"""{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":"{{new string('x', length)}}"}""");
         var over = await RunAsync(With(conn), Send(1, 20_000));
         Assert.Null(over[0]["result"]!["isError"]);
         Assert.Equal(["agent.send"], conn.Ops);
+        Assert.Equal(new string('x', 20_000), staged);
+        var receipt = over[0]["result"]!["structuredContent"]!;
+        Assert.Equal("delivered", (string?)receipt["outcome"]);
+        Assert.Equal(0, (int?)receipt["exit_code"]);
+        Assert.Equal(request, (string?)receipt["request"]);
+        Assert.Equal(correlation, (string?)receipt["correlation"]);
         var body = conn.Data.Single()!;
         Assert.Equal(SendCommands.LongMessage.Note(20_000), (string?)body["text"]);
         var file = (string)body["attachments"]!.AsArray().Single()!;
@@ -379,6 +394,19 @@ public sealed class McpServerTests
         Assert.Equal(new string('x', 4096), (string?)conn.Data.Last()!["text"]);
         Assert.Null(conn.Data.Last()!["attachments"]);
         Assert.Equal(TimeSpan.FromSeconds(45), conn.Timeouts.Last());
+    }
+
+    // Ten files plus message.md would be eleven: refused before the connection is even opened.
+    [Fact]
+    public async Task A_long_send_with_ten_attachments_is_refused_textTooLong_before_connecting()
+    {
+        var connected = false;
+        var files = string.Join(",", Enumerable.Range(0, 10).Select(i => JsonSerializer.Serialize(Path.Combine(Path.GetTempPath(), $"f{i}.txt"))));
+        var replies = await RunAsync(() => { connected = true; return Task.FromResult<IMcpConnection?>(new Conn("agent:m/s")); }, Call(1, "send_to_agent_session",
+            $$"""{"session_id":"agent_bridge_0123456789abcdef","text":"{{new string('x', 4097)}}","attachments":[{{files}}]}"""));
+        Assert.True((bool?)replies[0]["result"]!["isError"]);
+        Assert.StartsWith("refused: textTooLong: text is over 4096 characters", (string?)replies[0]["result"]!["content"]![0]!["text"]);
+        Assert.False(connected);
     }
 
     // The CLI caps an urgent reason at 256 characters, not bytes; 256 CJK characters are 768 UTF-8 bytes and must reach the host.
