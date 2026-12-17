@@ -134,4 +134,18 @@ public sealed class ProductTestRetryGapTests : IDisposable
         Assert.Equal(0, Cap(32, Machine(1), runner: "github-hosted"));
         Assert.Equal(0, Cap(32, Machine(1), runner: ""));
     }
+    [Theory]
+    [InlineData(8, 2, null, 4)]
+    [InlineData(16, 2, null, 4)]
+    [InlineData(6, 2, null, 3)]
+    [InlineData(4, 4, null, 1)]
+    [InlineData(2, 0, null, 2)]
+    [InlineData(1, 3, null, 1)]
+    [InlineData(16, 2, "2", 2)]
+    public void Linux_share_is_cpus_over_runners_from_1_to_4_unless_AB_TEST_THREADS_says(int cpus, int runners, string? threads, int cap)
+    {
+        Assert.Equal(cap, ProductTestRetry.LinuxCap(name => name switch
+            { "RUNNER_ENVIRONMENT" => "self-hosted", "AB_TEST_THREADS" => threads, _ => null }, () => (cpus, runners), output));
+        Assert.Equal(0, ProductTestRetry.LinuxCap(_ => null, () => throw new InvalidOperationException("hosted reads nothing"), output));
+    }
 }

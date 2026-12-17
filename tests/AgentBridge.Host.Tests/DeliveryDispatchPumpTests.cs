@@ -36,6 +36,27 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Equal((DeliveryOfferState.Unconfirmed, DeliveryOfferState.Delivered),
             (f.Lane.Status(original, "t", new("agent"))!.State, f.Lane.Status(fresh, "t", new("agent"))!.State));
     }
+
+    [Fact]
+    public async Task A_typed_send_submitted_after_the_watch_window_is_delivered_on_its_next_session_change_without_a_screen_read()
+    {
+        // #6858: past WatchFor nothing is pending, but the session's own change still reads the lingering watch, keyless.
+        await using var f = new Fake();
+        bool? recorded = null;
+        f.Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Unconfirmed) { Recorded = () => recorded });
+        var sent = f.Offer(); await f.Pump.WhenIdleAsync();
+        for (var i = 0; i < 3; i++) { f.Clock.Advance(TimeSpan.FromSeconds(2)); await f.Pump.WhenIdleAsync(); }
+        f.Clock.Advance(TimeSpan.FromMinutes(6)); await f.Pump.WhenIdleAsync();
+        Assert.False(f.Lane.HasPending("t"));
+        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Lane.Status(sent, "t", new("agent"))!.State);
+        var reads = f.Reads;
+        f.Sessions.Change(); await f.Pump.WhenIdleAsync();
+        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Lane.Status(sent, "t", new("agent"))!.State);
+        recorded = true; f.Sessions.Change(); await f.Pump.WhenIdleAsync();
+        Assert.Equal(DeliveryOfferState.Delivered, f.Lane.Status(sent, "t", new("agent"))!.State);
+        Assert.Equal(reads, f.Reads);
+        Assert.Single(f.Sent);
+    }
     sealed class Source : ISessionSource
     {
         public long Revision { get; private set; }
