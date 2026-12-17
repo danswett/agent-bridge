@@ -8,6 +8,7 @@ public sealed partial class SlotPreparationTests
     // Turned on as a person would first: SlotMigration.Activate publishes nothing while slots are off (#7820).
     SlotMigration Migration(string? description = EntryDescription)
     {
+        Directory.CreateDirectory(Root);
         if (!SlotActivation.IsOn(Root)) { Assert.Null(SlotActivation.Set(Root, true, () => null)); }
         return new(Root, HostwBundleTests.Target, _ => description);
     }
