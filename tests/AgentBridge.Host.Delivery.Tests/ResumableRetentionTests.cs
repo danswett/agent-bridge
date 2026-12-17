@@ -95,6 +95,19 @@ public sealed class ResumableRetentionTests : IDisposable
         Assert.Contains($"resumable retention: could not archive {a.Id}", log);
     }
 
+    [Fact]
+    public void A_dry_run_moves_nothing_and_counts_what_a_real_pass_would_move()
+    {
+        var folders = Enumerable.Range(0, 300).Select(i => Old(20 + i)).ToList();
+        var dry = new FakeFolders(folders);
+
+        var counted = new ResumableRetention(dry, time, log.Add).Prune(Limits with { DryRun = true }, _ => false);
+
+        Assert.Empty(dry.Archived);
+        Assert.Equal(["resumable retention: dry run, would archive 100, keep 200 of 300"], log);
+        Assert.Equal(new ResumableRetention(new FakeFolders(folders), time, _ => { }).Prune(Limits, _ => false), counted);
+    }
+
     string Session(string id, DateTime written, params string[] files)
     {
         var dir = Path.Combine(home, "session-state", id);
@@ -162,7 +175,14 @@ public sealed class ResumableRetentionTests : IDisposable
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    (LaunchService Service, string Newest, string Old, string Waiting) Wired(Source source, int keep)
+    sealed class Suspending(string session) : IHeadlessLauncher
+    {
+        public bool Composed => true;
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new NotSupportedException();
+        public IReadOnlyList<HeadlessSuspended> Suspended() => [new(Guid.NewGuid(), session, "", null, false, 0)];
+    }
+
+    (LaunchService Service, string Newest, string Old, string Waiting) Wired(Source source, int keep, bool archive = true, bool suspendOld = false)
     {
         var old = T0.UtcDateTime.AddDays(-30);
         string newest = Guid.NewGuid().ToString("D"), plain = Guid.NewGuid().ToString("D"), waiting = Guid.NewGuid().ToString("D");
@@ -173,7 +193,8 @@ public sealed class ResumableRetentionTests : IDisposable
         var service = new LaunchService(new DeliveryGate(), source, null!, null!, null!, null!, null!, new LaunchServiceOptions
         {
             CopilotHome = home, ClaudeHome = home, CodexHome = home, Time = time,
-            Config = keep == 0 ? LaunchConfig.Default : LaunchConfig.Default with { ResumableKeep = keep },
+            Config = keep == 0 ? LaunchConfig.Default : LaunchConfig.Default with { ResumableKeep = keep, ResumableArchive = archive },
+            Headless = suspendOld ? new Suspending(plain) : null,
         }, log.Add);
         return (service, newest, plain, waiting);
     }
@@ -197,6 +218,24 @@ public sealed class ResumableRetentionTests : IDisposable
         Assert.Equal(new RetentionResult(3, 1, 2, 0), service.RetainResumable());
         Assert.True(Archived(old));
         Assert.False(Archived(newest) || Archived(waiting));
+    }
+
+    [Fact]
+    public void Turned_on_without_resumableArchive_the_host_counts_but_moves_nothing()
+    {
+        var (service, newest, old, waiting) = Wired(new Source(), keep: 1, archive: false);
+
+        Assert.Equal(new RetentionResult(3, 1, 2, 0), service.RetainResumable());
+        Assert.False(Archived(newest) || Archived(old) || Archived(waiting));
+    }
+
+    [Fact]
+    public void A_suspended_headless_session_past_the_cap_is_kept()
+    {
+        var (service, newest, old, waiting) = Wired(new Source(), keep: 1, suspendOld: true);
+
+        Assert.Equal(new RetentionResult(3, 0, 3, 0), service.RetainResumable());
+        Assert.False(Archived(newest) || Archived(old) || Archived(waiting));
     }
 
     [Fact]

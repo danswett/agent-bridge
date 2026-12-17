@@ -358,18 +358,21 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     LaunchConfig Config => options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config;
 
-    // ResumableRetention, when launch.resumableKeep turns it on. Null, deciding nothing, while discovery is held: a session
-    // missing from it may still be live. Protected: every live session, and every one a launch here started or is starting.
+    // ResumableRetention, when launch.resumableKeep turns it on; a dry run, counting only, until launch.resumableArchive. Null,
+    // deciding nothing, while discovery is held: a session missing from it may still be live. Protected: every live session, every
+    // one a launch here started or is starting, and every headless one suspended for a keeper to resume.
     public RetentionResult? RetainResumable()
     {
         if (Config.ResumableKeep == 0 || source.Held is not null) { return null; }
         var kept = new HashSet<string>(source.Snapshot().Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
         lock (pendingGate) { kept.UnionWith(launchedOn.Keys); kept.UnionWith(pending.Select(p => p.SessionId).Where(id => id.Length > 0)); }
+        if (options.Headless is { } headless) { kept.UnionWith(headless.Suspended().Select(s => s.Session)); }
+        var dryRun = !Config.ResumableArchive;
         try
         {
             var result = new ResumableRetention(new CopilotResumableFolders(options.CopilotHome), options.Time, log)
-                .Prune(new RetentionLimits(Config.ResumableKeep, TimeSpan.FromDays(Config.ResumableMinAgeDays)), kept.Contains);
-            if (result.Archived > 0) { resumable.Forget(); }
+                .Prune(new RetentionLimits(Config.ResumableKeep, TimeSpan.FromDays(Config.ResumableMinAgeDays), dryRun), kept.Contains);
+            if (!dryRun && result.Archived > 0) { resumable.Forget(); }
             return result;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)

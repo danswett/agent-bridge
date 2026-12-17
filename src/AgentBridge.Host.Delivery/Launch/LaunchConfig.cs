@@ -31,9 +31,10 @@ public sealed record LaunchConfig
     public string? DefaultProfile { get; init; }
     public int ResumeCount { get; init; } = 12;
     // launch.resumableKeep and resumableMinAgeDays (#6230, ResumableRetention): the newest Copilot sessions kept resumable,
-    // and how long one past them must be quiet before it is archived. 0 is off.
+    // and how long one past them must be quiet before it is archived. 0 is off. Until launch.resumableArchive, a pass only counts.
     public int ResumableKeep { get; init; }
     public double ResumableMinAgeDays { get; init; } = 14;
+    public bool ResumableArchive { get; init; }
     public IReadOnlyDictionary<string, AgentConfig> Agents { get; init; } = new Dictionary<string, AgentConfig>();
     // Moving ended sessions between this account's machines (docs/host-transfer.md).
     public TransferConfig Transfer { get; init; } = TransferConfig.Default;
@@ -112,6 +113,11 @@ public sealed record LaunchConfig
             if (Get(l, "resumableMinAgeDays") is { } ra)
             {
                 try { config = config with { ResumableMinAgeDays = Number(ra, "launch.resumableMinAgeDays", 1, 36_500) }; }
+                catch (FormatException e) { problems.Add(e.Message + "; ignored"); }
+            }
+            if (Get(l, "resumableArchive") is { } rar)
+            {
+                try { config = config with { ResumableArchive = Bool(rar, "launch.resumableArchive") }; }
                 catch (FormatException e) { problems.Add(e.Message + "; ignored"); }
             }
             if (Get(l, "transfer") is { } tr) { config = config with { Transfer = ReadTransfer(tr) }; }
