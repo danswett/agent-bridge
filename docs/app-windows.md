@@ -643,7 +643,9 @@ controls consume that same contract; this extraction does not disable or remove 
   repair older installs. Uninstall removes only that installation's entries.
   Other PATH entries and expandable values are preserved. Windows is notified
   after a change; already-open terminals may retain their inherited PATH.
-  Portable copies never register PATH.
+  Portable copies never register PATH. Once the install root holds every command
+  `current` served (`agent-bridge-host.exe` and slot migration's `agent-bridge-hostw.exe`),
+  the entry moves in place from `current` to the root (#6842); until then it stays.
   Agent-session lifecycle refusals apply, and registration failures are logged.
 * `OnBeforeUpdateFastCallback` (the old version, before files are replaced) stops the host
   over the pipe and waits for its process to exit, so nothing in `current\` is locked. Every
@@ -1025,6 +1027,13 @@ controls consume that same contract; this extraction does not disable or remove 
     is missing, 0.0.0, a prerelease or not a release number is unknown, never skew); it is said once to a
     screen reader, and goes when the two agree. `AutoUpdater.Versions` is what it reads: the updater's
     installed release and the connected host's.
+  * **Older startup files** (#7990): an installation activated on slots by an older release keeps that release's
+    root `AgentBridge.exe` and `agent-bridge-hostw.exe`, which can't repair a damaged slot. Ahead of anything else (a
+    ready release's offer, or an update that did not install, follows once they are up to date) the banner says "This installation's startup files predate the current updater. Update startup files to bring them
+    up to date; your profile and sessions stay as they are." and its button, **Update startup files**, installs the
+    current ones from the installed release's verified package (docs/design/update-coordinator.md, D3a). It waits
+    for no host to run (Stop the host in Settings) and refuses anything it can't prove, saying "The startup files
+    weren't updated because ..." with the one action to take, and Try again.
   * **Every package is checked against its release** (`DownloadMark`, Engineering's
     second-family review of #719, 6676612221): Velopack (1.2.161) takes a package already in its
     folder under the release's file name for the release without checking its bytes, so one
