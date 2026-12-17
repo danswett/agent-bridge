@@ -207,3 +207,32 @@ test('verified history uses the host sender, legacy is explicitly unverified, an
   expect(drawn.own.bubble).toBe(true);
   expect(drawn.own.facts).toBeNull();
 });
+
+test('a drawn history prompt names its sender machine once that name is known, keeping its disclosure open', async ({ page }) => {
+  await page.goto('/?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const id = 'ab'.repeat(16);
+  const text = `[Slipgates \u00b7 from an agent on ${id} \u00b7 session s-9 \u00b7 request r-1 \u00b7 not typed by your user] Report.`;
+  const drawn = await page.evaluate(async ({ id, text }) => {
+    const { HistoryView } = await import('/js/ui/history-view.js');
+    const v = new HistoryView();
+    document.body.append(v.element);
+    const names = new Map();
+    v.machineName = (m) => names.get(m) ?? null;
+    const turn = { id: 't1', at: null, prompt: { text, from: 'agent', label: `s-9 on ${id}`.slice(0, 64) }, parts: [] };
+    const snapshot = (t) => ({ phase: 'ready', turns: [t], complete: true });
+    v.render(snapshot(turn));
+    const before = v.element.querySelector('.prompt-facts').textContent;
+    const toggle = v.element.querySelector('.prompt-toggle');
+    toggle.click();
+    names.set(id, 'BUILD-HOST-B');
+    v.render(snapshot({ ...turn }));
+    const after = v.element.querySelector('.prompt-toggle');
+    return { before, facts: v.element.querySelector('.prompt-facts').textContent, same: after === toggle, expanded: after.getAttribute('aria-expanded'), name: after.getAttribute('aria-label') };
+  }, { id, text });
+  expect(drawn.before).toContain(`s-9 on ${id.slice(0, 8)}`);
+  expect(drawn.facts).toBe('From: s-9 on BUILD-HOST-B');
+  expect(drawn.same).toBe(true);
+  expect(drawn.expanded).toBe('true');
+  expect(drawn.name).toBe('From: s-9 on BUILD-HOST-B, Hide prompt');
+});

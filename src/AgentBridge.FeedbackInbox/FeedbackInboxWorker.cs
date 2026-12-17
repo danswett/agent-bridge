@@ -3,11 +3,15 @@ using Microsoft.Extensions.Logging;
 
 namespace AgentBridge.FeedbackInbox;
 
+// The scheduled inbox sweep, every PollInterval; Enabled (off by default) is the processor's kill switch. With a writer
+// lock (#6309) a sweep goes ahead only while this worker alone holds it: another worker writing skips this sweep, and the
+// next poll tries again.
 public sealed class FeedbackInboxWorker(
     FeedbackInboxOptions options,
     FeedbackInboxProcessor processor,
     ILogger<FeedbackInboxWorker> logger,
-    TimeProvider? timeProvider = null) : BackgroundService
+    TimeProvider? timeProvider = null,
+    IFeedbackInboxWriterLock? writerLock = null) : BackgroundService
 {
     readonly TimeProvider time = timeProvider ?? TimeProvider.System;
 
@@ -18,7 +22,18 @@ public sealed class FeedbackInboxWorker(
         {
             try
             {
-                await processor.ProcessAsync(stoppingToken);
+                // Disabled: nothing at all, not even the lock's file.
+                using var writer = options.Enabled ? writerLock?.TryTakeWriter() : null;
+                if (options.Enabled && writerLock is not null && writer is null)
+                {
+                    logger.LogWarning(
+                        "Feedback inbox sweep skipped: another inbox worker is writing. Retrying after {PollInterval}.",
+                        options.PollInterval);
+                }
+                else
+                {
+                    await processor.ProcessAsync(stoppingToken);
+                }
             }
             catch (FeedbackInboxRepositoryNotPrivateException)
             {

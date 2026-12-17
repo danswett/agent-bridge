@@ -141,17 +141,22 @@ public sealed class CopilotStartupTests
         Assert.Equal("an unrecognised copilot process (pid 101)", source.Held?.Reason);
     }
 
-    [Fact]
-    public async Task A_registration_does_not_excuse_another_process_in_the_startup_record()
+    // A registered session does not excuse another process its startup record names. #7432: unless that process is the session's own CLI
+    // relaunched (its one Copilot child names the same --session-id): that wrapper is the session's, and nothing is held for it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_registration_does_not_excuse_another_process_in_the_startup_record(bool relaunched)
     {
         using var f = new Fixture();
         var at = f.Time.GetUtcNow();
         Fixture.Append(f.CopilotSession(Id, 101, lockWrite: at.AddSeconds(1)), Copilot.User("hi", 1));
-        var listing = new Listing { Processes = [new("copilot", 100, at, Cli), new("copilot", 101, at, Cli, 100)] };
+        var parent = relaunched ? Cli : @"""C:\Users\u\AppData\Local\GitHubCopilotCLI\copilot.exe"" --banner";
+        var listing = new Listing { Processes = [new("copilot", 100, at, parent), new("copilot", 101, at, Cli, 100)] };
         await using var source = new SessionSource(f.Options(), listing, f.Time);
         source.PendingCopilotLaunches = () => [new(Id, 100, at, at.AddMinutes(10))];
         await source.RefreshAsync();
-        Assert.Equal("an unrecognised copilot process (pid 100)", source.Held?.Reason);
+        Assert.Equal(relaunched ? null : "an unrecognised copilot process (pid 100)", source.Held?.Reason);
         Assert.Equal(101, source.ProcessOf(Id)?.Id);
     }
 

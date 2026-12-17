@@ -211,6 +211,22 @@ any end-to-end Done-when claim. Full scoped custody must be supplied before exec
 | X3 roster binding, 250-390 | `R/RelayHub.cs` (existing); `R/RosterFields.cs` (existing); `H/Fleet/RelayFleetRoster.Local.cs` (existing); `H/Fleet/RelayMessageBacklogProjection.cs`; `TT/RelayMessageBacklogRosterTests.cs`; `TH/RelayMessageBacklogProjectionTests.cs` | Add accepted relay-custody fields at the registry read/projection boundary, separate from host-published backlog; strict parser/read projection round-trip; unavailable relay remains explicit, no double counting | S12/X0/X2; 2914/3178/4892/5238 field owners and 3062/4038 test owners resolve complete custody; accepted 5040 field contract; split again if additional files are needed |
 | X4 capability/mixed-version proof, 240-380 | `R/RelayHub.cs` (existing); `H/Lite/RelayMessageComposition.cs` (from X2); `TT/RelayMessageEndToEndTests.cs`; `TH/RelayMessageSendEndToEndTests.cs`; `TH/AgentBridge.Host.Tests.csproj` (existing, in-process relay test reference) | Real CLI/local agent.send through fake replicas and production fence/lane seams: queued -> host -> session; offline/busy/restored targets for each adapter; old peer unsupported, no durable downgrade; admission-off retains/drains old custody | S1-S13/F1/X0-X3/X2b/X2c; OPEN O2/O5 and all source/test-project custody resolved; advertisement only when required pieces exist; no deployment/activation claim |
 
+**X4 status, first part ([5689](https://github.com/danswett/agent-bridge/issues/5689)):**
+`RelayMessageCompositionTests.A_message_to_an_offline_host_is_queued_then_held_at_that_host_once`
+runs both hosts' real `RelayMessageComposition` against the relay's real
+`RelayMessageHandlers`, `RelayMessageQueue` and `RelayMessageReceiptHandler` in
+process, with fakes only for the sockets and the lane. A put to an offline host is
+`queued`. When the host comes online it subscribes, opens and verifies the capsule,
+and the lane holds it once before the host acknowledges. The relay's receipt then
+reads `delivered-to-host`, and the sender's retry of the same request sees it,
+without resealing. A later reconciliation offers nothing. It proves the queued and
+host legs only. The sender still learns `delivered-to-host` only by retrying, and
+there is no session outcome until S9/S10
+([5578](https://github.com/danswett/agent-bridge/issues/5578),
+[5579](https://github.com/danswett/agent-bridge/issues/5579)). In production the
+sender has no key client yet (X3), so it refuses `keyUnavailable`. The CLI,
+adapter, busy/restored and mixed-version legs stay with the rest of X4.
+
 **X0 status ([5657](https://github.com/danswett/agent-bridge/issues/5657)):** a narrow,
 inert, internal X0 has landed. `RelayMessageConnection` carries a device's put,
 subscribe, ACK and deliver controls over one signed-in `RelayClient` socket. Sign-in

@@ -158,7 +158,7 @@ public sealed partial class AgentAuditLog
     }
     static string? FirstLine(string file)
     {
-        using var input = File.OpenRead(file);
+        using var input = OpenRead(file);
         var buffer = new byte[16384];
         var n = input.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
         var end = Array.IndexOf(buffer, (byte)'\n', 0, n);
