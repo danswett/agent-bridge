@@ -178,11 +178,15 @@ public static class McpTools
         var (effort, context) = role is null ? ((string?)options["effort"], (string?)options["context"]) : (role.Effort, role.Context);
         if (headless && (effort is not null || context is not null))
         { throw new McpToolException("refused: headless takes no effort or context yet (its ACP runtime applies only the model); drop them, or pick a role entry without them", McpFailure.Refused); }
+        // Plan mode: a headless Codex session's alone, refused here in the tool's own words before the host is asked.
+        var plan = options["plan"] is JsonValue pv && pv.TryGetValue<bool>(out var planning) && planning;
+        if (plan && (!headless || (string?)options["agent"] != "codex"))
+        { throw new McpToolException("refused: plan is only for a headless codex session (headless true and agent codex)", McpFailure.Refused); }
         // A machine pin is another device of this account: the host's grantless remote route, as fleet launch --target (G9c2).
         var data = new FleetLaunchInput(1, id, Guid.Empty, (string?)options["name"] ?? $"MCP {id:D}",
             (string?)options["workspace"] ?? "", (string)options["agent"]!, Target: machine, Model: role is null ? (string?)options["model"] : role.Model,
             LaunchProfile: (string?)options["profile"], Effort: effort, Context: context, Permissions: permissions, Prompt: prompt,
-            DisplayRole: role?.Kind, Headless: headless ? true : null, Resume: (string?)options["resume"]);
+            DisplayRole: role?.Kind, Headless: headless ? true : null, Plan: plan ? true : null, Resume: (string?)options["resume"]);
         var answer = new JsonObject { ["request"] = request, ["launch_request"] = id.ToString("D"), ["registered"] = false };
         if (machine is not null) { answer["machine"] = machine; }
         FleetLaunchReceipt Read(JsonElement wire)

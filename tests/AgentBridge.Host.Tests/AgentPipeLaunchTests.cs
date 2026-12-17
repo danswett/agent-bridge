@@ -317,6 +317,21 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.True(seen?.Headless);
     }
 
+    // X4 (K4): a fleet worker may be a headless Codex session, and its Plan mode reaches the launch service only when asked for.
+    // (Asked of the request the grant path builds: this fixture's host offers no Codex to launch end to end.)
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void An_ungranted_headless_codex_launch_asks_the_launch_service_for_headless_with_plan_only_when_asked(bool planning)
+    {
+        var input = Ungranted("allowAll").Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { Agent = "codex", Headless = true, Plan = planning ? true : null };
+        var asked = FleetGrantLaunch.UngrantedRequest(FleetGrantLaunch.Parse(JsonSerializer.SerializeToElement(input, ProtocolJson.Options)));
+        Assert.Equal(("codex", true, planning ? true : (bool?)null, "allowAll", "App"), (asked.Agent, asked.Headless, asked.Plan, asked.Permissions, asked.Workspace));
+        Assert.Null(LaunchProtocol.Check(asked));
+        // And a Copilot one is asked for exactly as before: no plan, ever.
+        var copilot = FleetGrantLaunch.UngrantedRequest(input with { Agent = "copilot", Plan = null });
+        Assert.Equal(("copilot", true, (bool?)null), (copilot.Agent, copilot.Headless, copilot.Plan));
+    }
     [Fact]
     public async Task Launch_status_reads_a_started_launch_and_keeps_it_for_the_retention_window()
     {

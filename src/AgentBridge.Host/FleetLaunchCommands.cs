@@ -197,6 +197,7 @@ public static class FleetLaunchCommands
             if (flag == "--isolated") { values.Add("isolated", true); continue; }
             if (flag == "--end-when-idle") { values.Add("endWhenIdle", true); continue; }
             if (flag == "--headless") { values.Add("headless", true); continue; }
+            if (flag == "--plan") { values.Add("plan", true); continue; }
             if (flag == "--wait")
             {
                 var seconds = 600;
@@ -250,6 +251,9 @@ public static class FleetLaunchCommands
         // The keeper's ACP runtime applies only the model, so an effort or context (given, or from the role) is refused, never dropped.
         if (values.ContainsKey("headless") && (values.GetValueOrDefault("effort") is not null || values.GetValueOrDefault("context") is not null))
         { throw new ArgumentRefused("--headless takes no effort or context yet (its ACP runtime applies only the model); drop them, or pick a role entry without them"); }
+        // Plan mode is a headless Codex session's alone: said here in the command's own words, before the host is asked.
+        if (values.ContainsKey("plan") && (!values.ContainsKey("headless") || values.GetValueOrDefault("agent") as string != "codex"))
+        { throw new ArgumentRefused("--plan is only for a headless Codex session: give --headless and --agent codex"); }
         if (promptFile is not null)
         {
             using var promptReader = promptFile == "-" ? null

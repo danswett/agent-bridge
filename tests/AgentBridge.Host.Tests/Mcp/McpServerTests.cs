@@ -226,6 +226,29 @@ public sealed class McpServerTests
         Assert.Contains("takes no effort or context", replies[2].ToJsonString());
     }
 
+    // X4 (K4): launch_agent_session can start a headless Codex session and ask for Plan mode, as fleet launch --headless --plan.
+    [Fact]
+    public async Task A_headless_Codex_launch_carries_plan_only_when_asked_and_plan_elsewhere_is_refused_before_any_call()
+    {
+        var conn = new Conn("agent:m/s", "sessions.read", "sessions.launch");
+        conn.Answer = op => JsonSerializer.SerializeToNode(new FleetLaunchReceipt(Guid.Parse((string)conn.Data.Last()!["request"]!), Guid.Empty, 0,
+            new(LaunchOutcome.Started) { Session = "s9" }, "allowAll", true, null, null), ProtocolJson.Options);
+        var replies = await RunAsync(With(conn),
+            Call(1, "launch_agent_session", """{"agent":"codex","workspace":"repos","headless":true,"plan":true,"permissions":"Allow all","prompt":"Plan it."}"""),
+            Call(2, "launch_agent_session", """{"agent":"codex","workspace":"repos","headless":true,"permissions":"Allow all","prompt":"Do it."}"""),
+            Call(3, "launch_agent_session", """{"agent":"codex","workspace":"repos","headless":true,"plan":"yes"}"""),
+            Call(4, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"plan":true}"""),
+            Call(5, "launch_agent_session", """{"agent":"codex","workspace":"repos","plan":true,"prompt":"x"}"""),
+            Call(6, "launch_agent_session", """{"agent":"codex","workspace":"repos","headless":true,"plan":false,"permissions":"Allow all","prompt":"x"}"""));
+        Assert.Equal(["session.launch", "session.launch", "session.launch"], conn.Ops);
+        Assert.Equal(("codex", true, true), ((string?)conn.Data[0]!["agent"], (bool?)conn.Data[0]!["headless"], (bool?)conn.Data[0]!["plan"]));
+        Assert.Null(conn.Data[1]!["plan"]);
+        Assert.Null(conn.Data[2]!["plan"]);
+        Assert.Contains("plan must be a boolean", replies[2].ToJsonString());
+        Assert.Contains("plan is only for a headless codex session", replies[3].ToJsonString());
+        Assert.Contains("plan is only for a headless codex session", replies[4].ToJsonString());
+    }
+
     // Chief P0 (Dec 13): find_fleet_session by an exact name reads every fleet.list page, as sessions find --name does; never fleet.find.
     [Theory]
     [InlineData("SG Lead", null, "ambiguous")]
