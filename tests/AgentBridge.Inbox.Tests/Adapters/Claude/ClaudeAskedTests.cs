@@ -29,14 +29,14 @@ public sealed class ClaudeAskedTests
         Assert.Null(asked.Invalid());
         return (turn, id, asked);
     }
-    static string Shape(AskedField f) => $"{f.Name}|{f.Title}|{f.Description}|{f.Type}|{f.AllowOther}|{string.Join(",", f.Options.Select(o => $"{o.Value}={o.Description}"))}";
+    static string Shape(AskedField f) => $"{f.Name}|{f.Title ?? "-"}|{f.Description ?? "-"}|{f.Type}|{f.AllowOther}|{string.Join(",", f.Options.Select(o => $"{o.Value}={o.Description}"))}";
 
     [Fact]
     public async Task A_form_is_asked_as_one_field_a_question_named_by_its_text_in_the_requests_order_and_an_answer_built_from_those_names_is_taken()
     {
         var (_, id, asked) = await Open(Ask(Several));
         Assert.Equal(("toolu_01", AskedKind.Form, "Which colour?\n\nWhich toppings?\n\nAnything else?", null), (asked.NativeId, asked.Kind, asked.Message, asked.Input));
-        Assert.Equal<string>(["Which colour?|Colour||Choice|True|Red=Choose red,Blue=", "Which toppings?|||Multi|False|Cheese=Cheese topping,Olives=Olives topping", "Anything else?|||Text|False|"], asked.Fields.Select(Shape));
+        Assert.Equal<string>(["Which colour?|Colour|-|Choice|True|Red=Choose red,Blue=", "Which toppings?|-|-|Multi|False|Cheese=Cheese topping,Olives=Olives topping", "Anything else?|-|-|Text|False|"], asked.Fields.Select(Shape));
         // Exactly what a host would send from those fields: a value of its own for the choice, offered values for the multi, words for the text.
         var payload = "{" + string.Join(",", asked.Fields.Select(f => System.Text.Json.JsonSerializer.Serialize(f.Name) + ":" + (f.Type == AskedType.Multi
             ? "[" + string.Join(",", f.Options.Select(o => System.Text.Json.JsonSerializer.Serialize(o.Value))) + "]" : f.Type == AskedType.Choice ? "\"my own colour\"" : "\"no thanks\""))) + "}";
@@ -48,7 +48,7 @@ public sealed class ClaudeAskedTests
     public async Task One_question_is_its_own_message_and_a_form_whose_question_reads_decision_is_still_a_form_answered_as_a_form()
     {
         var (_, id, asked) = await Open(Ask("""[{"question":"decision","header":"H","options":[{"label":"Allow"},{"label":"Deny"},{"label":"Later"}],"multiSelect":false}]"""));
-        Assert.Equal((AskedKind.Form, "decision", null, "decision|H||Choice|True|Allow=,Deny=,Later="), (asked.Kind, asked.Message, asked.Input, Shape(Assert.Single(asked.Fields))));
+        Assert.Equal((AskedKind.Form, "decision", null, "decision|H|-|Choice|True|Allow=,Deny=,Later="), (asked.Kind, asked.Message, asked.Input, Shape(Assert.Single(asked.Fields))));
         Assert.Equal(Outcome.Answered, (await adapter.AnswerAsync(id, Answer(id, """{"decision":"Later"}"""), default).WaitAsync(Within)).Outcome);
         Assert.EndsWith("""multiSelect":false}],"answers":{"decision":"Later"}}}}}""", await claude.Next()); // an allow carrying answers, never a deny
     }
