@@ -245,6 +245,7 @@ public sealed partial class DeliveryJournal
 
     void UnconfirmedReplay(DeliveryJournalRecord record)
     {
+        Evidence(record);
         var id = (record.Session, record.Header.Id);
         SetLatest(record);
         replayed.Add(id);

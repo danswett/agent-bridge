@@ -3,6 +3,16 @@
 Dated product decisions, Pacific time. Standing pipeline rules remain in the
 [Fleet register](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md).
 
+## Dec 14, 2026
+
+**Relayed by the Chief: a launch is never refused for the host's own bookkeeping.**
+A full or unreadable store, ledger or roster the host keeps for itself is not a reason to
+refuse a launch. The host makes room (oldest finished records first, each logged), or
+skips a precheck it cannot make, and the launch goes ahead. Authority, trust, the kill
+switch and the target's own answer still refuse. It supersedes the Nov 20 rule that a
+full launch request store refuses and never evicts. Applied in #7671 (launch request
+store) and the remote launch roster precheck.
+
 ## Dec 3, 2026
 
 **22:45 PT (ask_user to Chief S29): native-launcher answers Q1-Q5.**

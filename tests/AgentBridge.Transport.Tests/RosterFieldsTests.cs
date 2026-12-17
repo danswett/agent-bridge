@@ -128,8 +128,9 @@ public sealed class RosterFieldsTests
         var records = await host.Relay.RegistryGetAsync();
         Assert.Equal(host.Id, Assert.Single(records).GetProperty("machine").GetString());
         var wrong = JsonSerializer.SerializeToElement(Record(new string('f', 32)));
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => host.Relay.RegistryPutAsync(wrong));
-        Assert.Contains("bad-record", error.Message);
+        var error = await Assert.ThrowsAsync<RegistryPublicationRefusedException>(() => host.Relay.RegistryPutAsync(wrong));
+        Assert.Equal("bad-record", error.Reason);
+        Assert.Equal("registry publication refused: bad-record", error.Message);
         using var stop = new CancellationTokenSource();
         stop.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => host.Relay.RegistryPutAsync(wrong, stop.Token));

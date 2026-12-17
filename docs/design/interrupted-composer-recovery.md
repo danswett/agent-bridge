@@ -5,6 +5,32 @@ part of [messaging](https://github.com/danswett/agent-bridge/issues/728).
 Status: design and proposed slices, Dec 5, 2026 PT. No implementation, activation,
 native typing qualification, recovery or issue completion is claimed here.
 
+Session-state correction (#6566): lane evidence is independent metadata, never
+proof that the session failed. This supersedes the lane-derived `errored` state
+and its admission/drain proposals below, without waiving any recovery or input fence.
+
+## Owner decision, Dec 12 2026 (supersedes the lineage gate for these cases)
+
+After sessions c77c98a8, 1905f164, adadae21 and c1ed40b3 wedged with the host's own interrupted text in their boxes
+(`composerNotEmpty` at every safe point; nothing could feed or end them remotely), the owner ruled (relayed by the Chief, 13:3x PT):
+
+* **(A) Own stranded text.** The host clears its own interrupted text when the box shows exactly the prefix it
+  recorded typing, in that same session process (same PID and start time), and then redelivers the sends. Text
+  equality within the same process is sufficient proof of ownership here; the input-lineage producer below is not
+  required for this case. A box showing anything else (more, less, other words) is still never touched, and Enter
+  is never pressed on a partial prefix. Redelivery runs through the normal lane gates, with the original request
+  kept unconfirmed and recorded as cleared, never reported as delivered. Implementation: a follow-up slice.
+* **(B) End on an occupied box.** A native end of a session this host's launch record shows an agent started
+  (`LaunchService.IsAgentLaunched`) proceeds when the box is occupied or unverified: `/exit` is not typed and the
+  process is terminated, as for a session asking a question. A person-launched session's occupied box still refuses.
+  An agent's own `fleet end` keeps its existing idle and lane-error fences.
+* **Startup settle.** A launch never seen ready waits the same 10 s settle (`LateReadySettle`) when its first
+  transcript turn releases it, as one seen ready late already does
+  ([#7036](https://github.com/danswett/agent-bridge/pull/7036)).
+* **Unreadable stop audit (owner A, Chief 14:3x).** A person's End proceeds when the stop audit cannot be read or
+  written and is recorded unaudited, as an HA stop is ([HA gate counters](ha-gate-counters.md)). Why one host's audit
+  stays incomplete for good: [#7041](https://github.com/danswett/agent-bridge/issues/7041).
+
 ## Owner direction and scope
 
 The [latest owner direction](https://github.com/danswett/agent-bridge/issues/4791#issuecomment-7440724295)
@@ -22,7 +48,7 @@ The receiving host distinguishes three occupied-composer cases:
 | Proven own interrupted single-member attempt and execution | At the next existing safe point, finish with one fenced Enter; log `lane recovered` only after observed acceptance. Then permit eligible followers once that handoff is settled. |
 | Own whole handoff whose Enter went unrecorded (owner decision 2026-12-06) | One more fenced Enter, claimed once, only while one drawn row shows exactly the reserved words and the transcript never advanced; otherwise no keys and `composer-unverified` ([conditions](../message-delivery.md)). |
 | Proven foreign draft | No submit, deletion or typing. Keep deferring; roster and PWA card show `lane parked: foreign draft` and the episode's original time. Preserve the existing normalized activity/error; the draft does not itself create an agent error. |
-| Unverified ownership, including no write record, mismatch or unreadable screen | No keys. Publish `state: errored` and error `{kind: not-responding, category: other, code: lane-parked, reason: composer-unverified, since: <episode time>}`. PWA session card and machine view show the error and `clear the input box at the machine`. |
+| Unverified ownership, including no write record, mismatch or unreadable screen | No keys. Preserve actual session state and publish independent lane-error metadata under the [roster capability contract](../protocol/roster.md#session-registry-each-machines-sessions). Clients show the lane warning and `clear the input box at the machine`. |
 
 Observation-only recovery wakes cover real admitted pending work and unresolved
 interrupted handoffs, including targets latched `Unconfirmed` with no followers.
@@ -231,7 +257,9 @@ Persist the first park's FIFO admission cut; drain its never-handed-off items by
 delivery or reported durable drop. Later offers retain normal admission gates
 (errored refuses, foreign-draft queues), cannot extend the cut and may outlive null.
 An unrelated error, stale observation or replacement activation stays untouched.
-PWA displays an instruction, not a remote-clear button or an agent permission.
+PWA displays an instruction and no agent permission. (Owner P0, Dec 14, supersedes the
+earlier "no remote-clear button": a pinned person may clear the box from Details,
+`session.input.clear` in v1-sessions.md, confirming any words that are not a doorbell.)
 To avoid an errored-state/drain deadlock, slice 5 must define a narrow recovery
 transition for already admitted items in this episode: fresh proven empty,
 normal underlying safe-point evidence and every effect fence still required.
@@ -395,7 +423,8 @@ Existing overlapping files below are future file lists, not current custody.
    host roster and PWA lane-parked tests beside their existing suites.
    Verify fixed reason/time next to the queued badge, no content leak, both views,
    legacy/unknown presentation, accessibility and explicit recovery updates.
-   No remote-clear action; fake-only acceptance precedes any activation.
+   No remote-clear action here (the person's own clear is `session.input.clear`);
+   fake-only acceptance precedes any activation.
 
 Only slice 1 could fit as new files now, but it is unwired and does not fulfill
 a functional owner case; this delivery stops after Step A. Ownership production

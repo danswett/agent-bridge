@@ -1,6 +1,8 @@
 using System.Text.Json;
 using AgentBridge.Host.Core.Updates;
 using AgentBridge.Host.Core.Processes;
+using AgentBridge.Host.Core.Usage;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 using Velopack;
 using Velopack.Locators;
@@ -47,7 +49,25 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
     // The installed package decides the channel, and so the feed (releases.<channel>.json) a check
     // reads: x64's `win` or Arm64's `win-arm64` (build/app-channels.ps1). Nothing here names one,
     // so a copy is only ever offered its own architecture. A test hands in the package's place.
-    IVelopackLocator Locator() => locator ?? VelopackLocator.CreateDefaultForPlatform();
+    IVelopackLocator Locator() => locator ?? (OperatingSystem.IsWindows() && RunsFromSlot(Environment.ProcessPath)
+        ? SlotVelopackLocator.Create() : VelopackLocator.CreateDefaultForPlatform());
+
+    // D3b: a host running from an immutable slot reports that slot's own version (SlotVelopackLocator); anywhere else,
+    // as before, Velopack's own locator. Legacy current never counts, even in an installation whose root is named slots.
+    internal static bool RunsFromSlot(string? image) => image is not null
+        && Path.GetDirectoryName(Path.GetFullPath(image)) is { } folder
+        && !string.Equals(Path.GetFileName(folder), "current", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(Path.GetFileName(Path.GetDirectoryName(folder)), "slots", StringComparison.OrdinalIgnoreCase);
+
+    // C5: a native install replaces root\current, so it is refused once slots are in use or the setting is on; the
+    // app installs then (SlotLayout.RefusesNativeApply). Never keyed to the [slot-apply-v1] marker alone.
+    void RefuseNativeApplyUnderSlots()
+    {
+        if (Locator().RootAppDir is { Length: > 0 } root && SlotLayout.RefusesNativeApply(root))
+        {
+            throw new InvalidOperationException("this installation updates through the app's slots; install from the app");
+        }
+    }
 
     // The app's feed.txt: a folder or URL holding releases.<channel>.json, for a test VM or a private
     // channel. Absent is GitHub; one that is there but cannot be read is an error, as in the app,
@@ -156,6 +176,8 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
     // (the app starts the host of the profile it opens, and defaults to "default").
     internal static string[] RestartArguments(string profile) => ["--background", "--profile", profile];
 
+    internal static Action StopForUpdate(Action abandon, Action stop) => () => { abandon(); stop(); };
+
     // Whatever the update would end is safe to end, or why not (HostUpdateGate).
     public async Task ReadyAsync(CancellationToken cancellationToken)
     {
@@ -164,6 +186,7 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
 
     public void ApplyAndRestart(UpdateRelease release)
     {
+        RefuseNativeApplyUnderSlots();
         if (prepareStop is not null) { throw new InvalidOperationException("this update must acquire the delivery stop fence asynchronously"); }
         var found = Of(release);
         if (!found.Downloaded) { throw new InvalidOperationException($"{release.Version} has not been downloaded here"); }
@@ -174,6 +197,7 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
 
     public async Task ApplyAndRestartAsync(UpdateRelease release)
     {
+        RefuseNativeApplyUnderSlots();
         var found = Of(release);
         if (!found.Downloaded) { throw new InvalidOperationException($"{release.Version} has not been downloaded here"); }
         var prepared = prepareStop is not null ? await prepareStop() : null;
@@ -193,29 +217,33 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
 }
 
 // Before the host hands an update to Velopack from Home Assistant's Install (#238). Velopack ends
-// every process in the package, and a standalone Codex app-server whose input goes with a host must
-// not be cut mid-refresh. This host's own probes are held and waited for. Another profile's host
-// cannot be asked from here: its pipe takes management only from the app, never from this
-// program, so one running from the package is a refusal, not a guess: update from the app there,
-// which holds them all.
+// every process in the package. Another profile's host cannot be asked from here: its pipe takes
+// management only from the app, so one running from the package remains a refusal. This host's
+// verified allowance probes do not gate readiness; unverified owners retain the live hold.
 static class HostUpdateGate
 {
     public static readonly TimeSpan Wait = TimeSpan.FromMinutes(11);
 
-    // Cancelling (the host stopping) gives up the wait, never the probe.
-    public static async Task<string?> ReadyAsync(Func<string?> otherHosts, Func<TimeSpan, CancellationToken, Task<bool>>? settle, CancellationToken cancellationToken)
+    public static bool OwnsProbes(string dataRoot, string profileFolder, Action<string> log)
     {
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        return InstallationProbeOwnership.Profile(dataRoot, AppContext.BaseDirectory, process.Id, process.StartTime, log) is { } owner
+            && InstallationProbeOwnership.MatchesProfile(owner, profileFolder);
+    }
+
+    public static async Task<string?> ReadyAsync(Func<string?> otherHosts, Func<TimeSpan, CancellationToken, Task<bool>>? settle, CancellationToken cancellationToken, bool ownsProbes = false)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
         if (Others(otherHosts) is { } before) { return before; }
-        if (settle is not null && !await settle(Wait, cancellationToken))
+        if (!ownsProbes && settle is not null && !await settle(Wait, cancellationToken))
         {
             return $"Codex's app-server, started to read its allowance, was still finishing after {Wait.TotalMinutes:0} minutes; try again later";
         }
-        // Again just before the hand-over: one may have started while this host's probe finished.
         return Others(otherHosts);
     }
 
     static string? Others(Func<string?> otherHosts) => otherHosts() is { } others
-        ? $"{others}, whose usage probes cannot be held from here; install from the {Product.App} on this machine, which waits for them"
+        ? $"{others}, which cannot be stopped from here; install from the {Product.App} on this machine"
         : null;
 
     // Another profile's host running from this installation, or one that cannot be looked at

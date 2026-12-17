@@ -71,7 +71,8 @@ public sealed partial class AuditStorageBoundTests
         clock.Advance(TimeSpan.FromHours(2));
         var budget = Directory.GetFiles(Audit, "agents-*.jsonl").Sum(f => new FileInfo(f).Length) + 1500;
         var refused = false;
-        for (var i = 0; i < 50 && !refused; i++) { refused = !Writer(budget).Append(Lookup); }
+        // Lookups are optional and compact away, so fill with retained rows.
+        for (var i = 0; i < 50 && !refused; i++) { refused = !Writer(budget).Append(new("local", "request", "person:local", [], "push", "profile", "pushed")); }
         Assert.True(refused);
         Assert.Equal(GrantStoreProblem.None, new GrantStore(Profile, key, Writer(budget), scope, clock).TryGetUsable(grant.Id, 1).Problem);
     }
