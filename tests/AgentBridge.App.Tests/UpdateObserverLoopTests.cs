@@ -312,6 +312,113 @@ public sealed class UpdateObserverLoopTests : IDisposable
         public void Dispose() { release.Set(); thread.Join(TimeSpan.FromSeconds(10)); holding.Dispose(); release.Dispose(); }
     }
 
+    static UpdateObserver.Identity Me()
+    {
+        using var me = System.Diagnostics.Process.GetCurrentProcess();
+        return new(me.Id, me.StartTime.ToUniversalTime().Ticks);
+    }
+
+    UpdateRequest.Request Asked(long generation = 3, long? oldGeneration = null, UpdateObserver.Identity? helper = null)
+    {
+        var who = helper ?? Me();
+        return new("fedcba9876543210fedcba9876543210", generation, oldGeneration, Next, who.Pid, who.Started);
+    }
+
+    // A requested helper, its gates passing under the lock, is admitted: its intent is registered, the request consumed.
+    [Fact]
+    public async Task A_requested_helper_is_admitted_by_registering_its_intent()
+    {
+        new UpdateObserver(root).Ready(Me(), Me());
+        Directory.CreateDirectory(Path.Combine(root, Next.Slot.RelativePath));
+        new UpdateRequest(root).Write(Asked());
+
+        Assert.Equal("admitted", await Step());
+
+        var intent = new WriterIntent(root, time).Read()!;
+        Assert.Equal((Me().Pid, Me().Started, "fedcba9876543210fedcba9876543210", 3L), (intent.Pid, intent.Started, intent.Transaction, intent.Generation));
+        Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
+    }
+
+    [Theory]
+    [InlineData("helper-gone", "helper-not-running")]
+    [InlineData("pointer-moved", "pointer-changed")]
+    [InlineData("not-newer", "generation-not-newer")]
+    [InlineData("slot-missing", "slot-missing")]
+    [InlineData("no-watchdog", "watchdog-not-ready")]
+    public async Task A_request_whose_gates_fail_is_refused_and_consumed(string gap, string why)
+    {
+        if (gap != "no-watchdog") { new UpdateObserver(root).Ready(Me(), Me()); }
+        if (gap != "slot-missing") { Directory.CreateDirectory(Path.Combine(root, Next.Slot.RelativePath)); }
+        new UpdateRequest(root).Write(gap switch
+        {
+            "helper-gone" => Asked(helper: new(Me().Pid, Me().Started + 1)),
+            "pointer-moved" => Asked(oldGeneration: 2),
+            _ => Asked(),
+        });
+        if (gap == "not-newer")
+        {
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{JsonSerializer.Serialize(Next)}},"Previous":null,"Generation":1}""");
+            new UpdateRequest(root).Write(Asked(generation: 1, oldGeneration: 1));
+        }
+
+        var outcome = await Step();
+
+        Assert.Equal("request-refused: " + why, outcome);
+        Assert.Equal(gap == "intent-exists" ? 2 : null, new WriterIntent(root, time).Read()?.Generation);
+        Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
+    }
+
+    // A switch in flight keeps any request waiting: it is neither admitted nor consumed.
+    [Fact]
+    public async Task A_request_waits_while_a_switch_is_in_flight()
+    {
+        Pending(published: false);
+        helperRunning = true;
+        new UpdateRequest(root).Write(Asked(generation: 5));
+
+        Assert.Equal("owner-live", await Step());
+        Assert.True(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
+    }
+
+    // A request written while another is being taken waits for the next look: only the one read is consumed.
+    [Fact]
+    public void A_request_written_while_one_is_taken_is_kept()
+    {
+        var requests = new UpdateRequest(root, claimed: () => new UpdateRequest(root).Write(Asked(generation: 9)));
+        new UpdateRequest(root).Write(Asked(generation: 3));
+
+        Assert.Equal(3, requests.Take()!.Generation);
+        Assert.Equal(9, new UpdateRequest(root).Take()!.Generation);
+    }
+
+    // A slot reference that is not one (no slot, no path, outside slots/) is consumed as damage, never dereferenced.
+    [Theory]
+    [InlineData("""{"Slot":null,"Package":"packages/0.2.0.nupkg"}""")]
+    [InlineData("""{"Slot":{"RelativePath":null,"Version":"0.2.0","Digest":{"Algorithm":"sha256","Hex":"aa"},"ManifestIdentity":"i"},"Package":"packages/0.2.0.nupkg"}""")]
+    // Otherwise valid (a whole digest): only its path is wrong.
+    [InlineData("""{"Slot":{"RelativePath":"../../elsewhere","Version":"0.2.0","Digest":{"Algorithm":"SHA256","Hex":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"ManifestIdentity":"i"},"Package":"packages/0.2.0.nupkg"}""")]
+    [InlineData("""{"Slot":{"RelativePath":"slots/0.2.0-a/nested","Version":"0.2.0","Digest":{"Algorithm":"SHA256","Hex":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"ManifestIdentity":"i"},"Package":"packages/0.2.0.nupkg"}""")]
+    public void A_request_with_a_damaged_slot_reference_is_consumed_as_damage(string next)
+    {
+        File.WriteAllText(Path.Combine(root, UpdateRequest.FileName),
+            $$"""{"Transaction":"fedcba9876543210fedcba9876543210","Generation":3,"OldGeneration":null,"Next":{{next}},"HelperPid":1,"HelperStarted":1}""");
+
+        Assert.Null(new UpdateRequest(root).Take());
+        Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
+    }
+
+    // A legacy restoration's mark counts: a generation at or under it is not newer.
+    [Fact]
+    public async Task A_generation_under_the_legacy_mark_is_refused()
+    {
+        new UpdateObserver(root).Ready(Me(), Me());
+        Directory.CreateDirectory(Path.Combine(root, Next.Slot.RelativePath));
+        File.WriteAllText(Path.Combine(root, "slot-generation.json"), """{"Generation":10}""");
+        new UpdateRequest(root).Write(Asked(generation: 3));
+
+        Assert.Equal("request-refused: generation-not-newer", await Step());
+    }
+
     // An acknowledgment that cannot be written never keeps a dead or expired owner's switch from its abort.
     [Theory]
     [InlineData(false, false)]

@@ -22,6 +22,8 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
     // This observer, by pid and exact start: it acknowledges each record a committer publishes, before that committer may
     // move the pointer (UpdateAcknowledgment). None acknowledges nothing.
     public UpdateObserver.Identity? Self { get; init; }
+    // Whether a requested helper provably runs (positive proof: same pid and exact start), before it is admitted.
+    public Func<int, long, bool> HelperProvenRunning { get; init; } = UpdateObserver.Running;
 
     // HostsFor: how one switch's processes are asked, found and started (ObserverHosts); Alive: whether that exact
     // process may still run (unreadable is running); LauncherPassesSwitch: the recorded old launcher is a slot hostw the
@@ -110,13 +112,19 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
             found = new UpdateReconciler(root, time, adapters.HelperRunning).Reconcile(held);
             if (found == "idle")
             {
-                // An admitted helper that has not handed off yet: while it runs it has its turn; once it has provably
-                // ended, its intent goes (no-handoff reconciliation), so it never blocks the next update.
+                // An admitted helper that has not handed off yet: while it runs it has its turn (a request waits); once it
+                // has provably ended, its intent goes (no-handoff reconciliation), so it never blocks the next update.
                 var intents = new WriterIntent(root, time);
                 WriterIntent.Record? admitted;
                 try { admitted = intents.Read(); }
                 catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { return "unreadable"; }
                 if (admitted is not null) { return intents.Clear(held, admitted, adapters.HelperRunning) is null ? "intent-cleared" : "helper-admitted"; }
+                // Nothing in flight: a requester's helper may be admitted, its intent registered under this same hold
+                // (UpdateRequest). The request is consumed either way.
+                if (new UpdateRequest(root).Take() is { } request)
+                {
+                    found = UpdateRequest.Admit(root, held, request, HelperProvenRunning, time) is { } refused ? $"request-refused: {refused}" : "admitted";
+                }
             }
             // The switch completed is the one reconciliation judged, read under the same hold, never the earlier look.
             if (found == "published")
