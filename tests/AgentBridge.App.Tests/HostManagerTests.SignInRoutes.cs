@@ -103,4 +103,37 @@ public sealed partial class HostManagerTests
         Assert.Equal(0, run.Writes);
         Assert.Contains(logs, line => line.StartsWith("stable-entry routes not changed", StringComparison.Ordinal));
     }
+
+    // D3c: before a slot install hands over, every profile's enabled logon task goes through the root alias; a disabled one,
+    // a missing one and every host are left as they are.
+    [Fact]
+    public void A_slot_install_routes_every_profiles_enabled_logon_task_through_the_root_alias()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var root = Path.Combine(app, "install");
+        var own = RootInstall(root, rootLauncher: false, activated: false, []);
+        foreach (var name in new[] { "other", "disabled", "none" }) { Directory.CreateDirectory(Path.Combine(host.Folder, name)); }
+        var m = new HostManager(own.Layout, tasks, processes, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            OtherProfiles = () => new[] { "other", "disabled", "none" }.Select(n => Path.Combine(host.Folder, n)),
+            PackageHosts = () => [], Elevated = () => false,
+        };
+        HostManager For(string profile) => new(own.Layout with { Profile = profile }, tasks, processes, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001");
+        m.SetStartAtSignIn(true);
+        For("other").SetStartAtSignIn(true);
+        For("disabled").SetStartAtSignIn(true);
+        tasks.Disabled.Add(For("disabled").TaskName);
+        var before = tasks.Registered[For("disabled").TaskName];
+        Assert.Equal(0, m.RouteSignInThroughStableEntry());
+        File.WriteAllText(Path.Combine(root, "agent-bridge-hostw.exe"), "");
+
+        Assert.Equal(2, m.RouteSignInThroughStableEntry());
+
+        var alias = Path.Combine(root, "agent-bridge-hostw.exe");
+        Assert.Equal((alias, alias), (Command(m.TaskName), Command(For("other").TaskName)));
+        Assert.Equal(before, tasks.Registered[For("disabled").TaskName]);
+        Assert.False(tasks.Registered.ContainsKey(For("none").TaskName));
+        Assert.Empty(tasks.Ran);
+        Assert.Empty(processes.Started);
+    }
 }

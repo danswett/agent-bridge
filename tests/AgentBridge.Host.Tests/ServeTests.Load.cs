@@ -93,11 +93,12 @@ public sealed partial class ServeTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await ch.Events.ReadAsync(quiet.Token));
     }
 
+    // A pinned host of the account may read the load once, for its own agents (read_machine_load, owner m232), never subscribe to it.
     [Theory]
     [InlineData(TrustedPeerStore.Person, true)]
     [InlineData(TrustedPeerStore.Service, false)]
     [InlineData(TrustedPeerStore.Host, false)]
-    public async Task Relay_load_requires_enabled_sharing_and_a_person_role(string role, bool allowed)
+    public async Task Relay_load_requires_enabled_sharing_and_a_person_role_or_for_a_one_off_read_a_host(string role, bool allowed)
     {
         ServeLoad();
         var store = new TrustedPeerStore(Path.Combine(f.Root, "load-trust"), host.Key.Public, () => host.Relay.AccountId, loadTime);
@@ -108,7 +109,7 @@ public sealed partial class ServeTests
         host.Hub.Handler = authorization.Handler(service);
         var ch = await OpenAsync();
         foreach (var op in new[] { "load.get", "load.subscribe", "load.unsubscribe" })
-        { Assert.Equal(allowed, (await ch.RequestAsync(op, new { })).GetProperty("ok").GetBoolean()); }
+        { Assert.Equal(allowed || role == TrustedPeerStore.Host && op == "load.get", (await ch.RequestAsync(op, new { })).GetProperty("ok").GetBoolean()); }
         host.Hub.Handler = service.HandleAsync;
         loadEnabled = false;
         foreach (var op in new[] { "load.get", "load.subscribe", "load.unsubscribe", "load.update" })

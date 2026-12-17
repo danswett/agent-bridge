@@ -176,6 +176,40 @@ public sealed class McpHostTests : IDisposable
         Assert.Equal(["sessions.read", "usage"], host.Hello.Capabilities);
     }
 
+    // #7427: with no token, only a host that advertises attribution by ancestry is asked, with no token in the request. Pending is asked
+    // again on the same connection; a refusal leaves the connection unattributed rather than failing it.
+    [Theory]
+    [InlineData(true, "pending")]
+    [InlineData(true, "refused")]
+    [InlineData(false, "")]
+    public async Task Without_a_token_a_host_that_attributes_by_ancestry_is_asked_and_pending_is_asked_again(bool advertised, string first)
+    {
+        var seen = new List<string>();
+        var bodies = new List<string>();
+        var hellos = 0;
+        await using var server = Serve((op, data) =>
+        {
+            if (op != AgentProtocol.Hello) { return HelloAnswer(advertised ? ["sessions.read", AgentProtocol.AncestryHelloCapability] : ["sessions.read"]); }
+            bodies.Add(data.GetRawText());
+            if (hellos++ > 0) { return new { principal = "agent:m/s", scope = AgentProtocol.ScopeReadReplyLaunch }; }
+            return first == "pending" ? new AgentHelloPending(300) : throw new InvalidOperationException("refused: outside-session");
+        }, seen);
+        await using var host = await OpenAsync(server.Endpoint, null, TimeSpan.FromSeconds(5));
+        Assert.Null(host.Principal);
+        Assert.Equal(first == "pending" ? TimeSpan.FromMilliseconds(300) : null, host.RetryAttributionAfter);
+        Assert.Equal(first == "pending", await host.RetryAttributionAsync());
+        Assert.All(bodies, b => Assert.DoesNotContain("token", b, StringComparison.OrdinalIgnoreCase));
+        if (first != "pending")
+        {
+            Assert.Equal(advertised ? ["hello", AgentProtocol.Hello] : ["hello"], seen);
+            return;
+        }
+        Assert.Equal("agent:m/s", host.Principal);
+        Assert.True(host.Has("sessions.launch"));
+        Assert.Null(host.RetryAttributionAfter);
+        Assert.Equal(["hello", AgentProtocol.Hello, AgentProtocol.Hello, "inbox.register"], seen);
+    }
+
     [Theory]
     [InlineData(AgentProtocol.ScopeRead)]
     [InlineData(AgentProtocol.ScopeReadReplyLaunch)]
