@@ -27,7 +27,8 @@ public static class SlotPreparation
         "Assets/Fonts/SlipgatesSans-OFL.txt", "Assets/Fonts/SlipgatesMono.ttc", "Assets/Fonts/SlipgatesMono-OFL.txt",
         "coreclr.dll", "hostfxr.dll", "hostpolicy.dll", "System.Private.CoreLib.dll"];
 
-    // Preparation has no activation side effects. Existing slots are only read, never repaired.
+    // Preparation has no activation side effects. Existing slots are only read here; launch repair (SlotPointer.Restore)
+    // moves a damaged slot aside before preparing it again.
     public static Prepared Prepare(string root, string version, string package, PackageDigest digest, Func<string, string?> releaseIdentity) =>
         Prepare(root, version, package, digest, releaseIdentity, static path =>
         { if (!PrivateFolder.IsPrivate(path)) throw new IOException("Slot staging is not private; no slot is prepared."); });
@@ -238,7 +239,8 @@ public static class SlotPreparation
                 || (runtimeTarget is not null && runtimeTarget != target))
                 throw new InvalidDataException("Slot runtime closures must target the same Windows architecture.");
             runtimeTarget = target;
-            foreach (var (name, _) in SlotPayloadRules.RuntimeAssets(deps.RootElement, target)) Require(files, name, requiredPaths);
+            foreach (var (name, type) in SlotPayloadRules.RuntimeAssets(deps.RootElement, target))
+                if (!SlotPayloadRules.Optional(name, type) || files.ContainsKey(name)) Require(files, name, requiredPaths);
         }
         return (files, "AgentBridgeApp/" + actualVersion, runtimeTarget!, !separateHelper, requiredPaths);
     }

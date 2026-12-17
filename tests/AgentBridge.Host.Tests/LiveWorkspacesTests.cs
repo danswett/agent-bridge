@@ -1,0 +1,70 @@
+using AgentBridge.Host;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Launch;
+using Xunit;
+
+// Phase 1 friction (Chief m111): a folder approved while the host runs is launchable at once; the launcher reads launch.workspaces live.
+public sealed class LiveWorkspacesTests : IDisposable
+{
+    readonly string folder = Directory.CreateTempSubdirectory("live-ws-").FullName;
+
+    public void Dispose() => Directory.Delete(folder, true);
+
+    string Config => Path.Combine(folder, HostSettings.FileName);
+
+    void Approve(params string[] labels) => File.WriteAllText(Config, "{\"launch\":{\"workspaces\":["
+        + string.Join(",", labels.Select(l => $"{{\"label\":\"{l}\",\"path\":\"{Dir(l).Replace("\\", "\\\\")}\"}}")) + "]}}");
+
+    string Dir(string label) => Directory.CreateDirectory(Path.Combine(folder, label)).FullName;
+
+    LaunchService Launcher(LiveWorkspaces? live) => new(new DeliveryGate(), null!, null!, null!, null!, null!, null!,
+        new LaunchServiceOptions
+        {
+            CopilotHome = ".", ClaudeHome = ".", CodexHome = ".",
+            Config = LaunchConfig.Default with { Workspaces = [new("started", Dir("started"), false)] },
+            CurrentWorkspaces = live is null ? null : live.Read,
+        });
+
+    static string[] Labels(LaunchService launcher) => launcher.FleetConfig.Workspaces.Select(w => w.Label).ToArray();
+
+    [Fact]
+    public void An_approval_or_removal_while_the_host_runs_applies_to_the_launcher_without_a_restart()
+    {
+        Approve("started");
+        var launcher = Launcher(new LiveWorkspaces(folder, [new("started", Dir("started"), false)]));
+        Assert.Equal(["started"], Labels(launcher));
+
+        Approve("started", "repos");
+        Assert.Equal(["started", "repos"], Labels(launcher));
+
+        Approve("repos");
+        Assert.Equal(["repos"], Labels(launcher));
+    }
+
+    [Fact]
+    public void A_broken_or_deleted_file_keeps_the_last_list_read()
+    {
+        Approve("started", "repos");
+        var live = new LiveWorkspaces(folder, []);
+        Assert.Equal(["started", "repos"], live.Read().Select(w => w.Label));
+
+        File.WriteAllText(Config, "{ not json");
+        Assert.Equal(["started", "repos"], live.Read().Select(w => w.Label));
+
+        File.WriteAllText(Config, "{\"launch\":{\"permissions\":\"alow\",\"workspaces\":[]}}");
+        Assert.Equal(["started", "repos"], live.Read().Select(w => w.Label));
+
+        File.Delete(Config);
+        Assert.Equal(["started", "repos"], live.Read().Select(w => w.Label));
+
+        Approve("repos");
+        Assert.Equal(["repos"], live.Read().Select(w => w.Label));
+    }
+
+    [Fact]
+    public void Without_a_live_reader_the_launcher_keeps_its_start_list()
+    {
+        Approve("started", "repos");
+        Assert.Equal(["started"], Labels(Launcher(null)));
+    }
+}

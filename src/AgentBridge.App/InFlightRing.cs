@@ -102,9 +102,9 @@ public sealed partial class InFlightRing : UserControl
 
     // Raised off the UI thread.
     void OnAnimationsChanged(Windows.UI.ViewManagement.UISettings sender, Windows.UI.ViewManagement.UISettingsAnimationsEnabledChangedEventArgs args) =>
-        DispatcherQueue.TryEnqueue(() => { if (IsLoaded) { Apply(); } });
+        DispatcherQueue.TryEnqueueGuarded(() => { if (IsLoaded) { Apply(); } });
 
     // Raised off the UI thread too; applied after XAML's own handling of the change.
     void OnColoursChanged() =>
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { if (IsLoaded) { Apply(); } });
+        DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { if (IsLoaded) { Apply(); } });
 }

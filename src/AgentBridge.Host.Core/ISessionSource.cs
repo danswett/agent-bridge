@@ -116,6 +116,11 @@ public interface ISessionSource : IAsyncDisposable
     // tells it from a later process given the same id before the next discovery pass
     // notices. Null when the session has gone or the source cannot say.
     SessionProcess? ProcessOf(string id) => null;
+
+    // Convert to headless: why a Copilot runtime other than console (grown with its relaunch wrapper or child) may hold session id, read
+    // afresh from every lock and command line rather than from the one process discovery shows; null when none does. A source that cannot
+    // say fails closed.
+    string? OtherHolder(string id, ISet<SessionProcess> console) => "holders-unknown";
 }
 
 public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt);

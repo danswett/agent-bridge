@@ -58,16 +58,92 @@ public sealed class AppFeedbackSourcesTests : IDisposable
         Assert.Equal([FeedbackBundleSource.JournalOmitted], tail);
     }
 
+    static readonly DateTimeOffset At = new(2026, 11, 8, 10, 0, 0, TimeSpan.FromHours(-8));
+
+    static string Line(int secondsFromAt, string text) => $"{At.AddSeconds(secondsFromAt):O} {text}\n";
+
     [Fact]
-    public async Task Sensitive_names_before_the_tail_in_real_log_files_omit_the_journal()
+    public async Task The_log_window_keeps_the_entries_from_a_minute_before_to_ten_seconds_after_with_their_continuations()
     {
-        File.WriteAllText(Path.Combine(dir, "app.log.1"), "password=\n" + new string('x', 300 * 1024) + "\n");
-        File.WriteAllText(Path.Combine(dir, "app.log"), "MapleBoat7!\n" + string.Concat(Enumerable.Repeat("connected\n", 199)));
-        var source = Sources();
-        var result = await new FeedbackBundleSource(source).GatherAsync(new FeedbackRequest(), null, default);
+        File.WriteAllText(Path.Combine(dir, "app.log.1"), Line(-120, "too old") + Line(-60, "first kept") + "  continued\n");
+        File.WriteAllText(Path.Combine(dir, "app.log"),
+            Line(-5, "UI hang: the last UI state, 2 s before the freeze was seen: Settings") + Line(10, "last kept") + Line(11, "too late") + "  late continuation\n" + "2026-11-08T10:00:00 being writ");
+
+        var window = (await Sources().LogWindowAsync(At, false, default))!;
+
+        Assert.Equal([Line(-60, "first kept").TrimEnd(), "  continued", Line(-5, "UI hang: the last UI state, 2 s before the freeze was seen: Settings").TrimEnd(), Line(10, "last kept").TrimEnd()], window.Lines);
+        Assert.Equal("UI hang: the last UI state, 2 s before the freeze was seen: Settings", window.LastState);
+    }
+
+    [Fact]
+    public async Task The_log_window_keeps_at_most_the_newest_200_lines_and_the_newest_last_state_outside_it()
+    {
+        File.WriteAllText(Path.Combine(dir, "app.log"),
+            Line(-600, "UI hang: the last UI state: none was recorded (no ping was ever answered)") + Line(-300, "UI hang: the last UI state, 1 s before the freeze was seen: Chat")
+            + string.Concat(Enumerable.Range(0, 300).Select(i => Line(-30, $"line {i}"))));
+
+        var window = (await Sources().LogWindowAsync(At, false, default))!;
+
+        Assert.Equal(FeedbackLimits.MaxJournalLines, window.Lines.Count);
+        Assert.EndsWith("line 100", window.Lines[0]);
+        Assert.EndsWith("line 299", window.Lines[^1]);
+        Assert.Equal("UI hang: the last UI state, 1 s before the freeze was seen: Chat", window.LastState);
+    }
+
+    [Fact]
+    public async Task The_wide_log_window_reaches_before_the_minute_and_keeps_at_most_the_newest_2000_lines()
+    {
+        File.WriteAllText(Path.Combine(dir, "app.log.1"), Line(-3600, "an hour ago"));
+        File.WriteAllText(Path.Combine(dir, "app.log"), Line(-600, "ten minutes ago") + Line(11, "too late"));
+
+        Assert.Equal([Line(-3600, "an hour ago").TrimEnd(), Line(-600, "ten minutes ago").TrimEnd()], (await Sources().LogWindowAsync(At, true, default))!.Lines);
+
+        File.WriteAllText(Path.Combine(dir, "app.log"), string.Concat(Enumerable.Range(0, 2500).Select(i => Line(-900, $"line {i}"))));
+        var wide = (await Sources().LogWindowAsync(At, true, default))!;
+        Assert.Equal(FeedbackLimits.MaxAdditionalLogLines, wide.Lines.Count);
+        Assert.EndsWith("line 500", wide.Lines[0]);
+    }
+
+    [Fact]
+    public async Task A_credential_entry_and_its_continuations_are_masked_in_place()
+    {
+        File.WriteAllText(Path.Combine(dir, "app.log.1"), Line(-61, "password=") + Line(-50, "UI hang: the last UI state, 1 s before the freeze was seen: token=MapleBoat7!"));
+        File.WriteAllText(Path.Combine(dir, "app.log"), Line(-40, "token:") + "  MapleBoat8!\n" + Line(-35, "MapleBoat9!") + Line(-30, "relay connected"));
+
+        var window = (await Sources().LogWindowAsync(At, false, default))!;
+
+        Assert.Equal([FeedbackBundleSource.LineMasked, FeedbackBundleSource.LineMasked, FeedbackBundleSource.LineMasked, Line(-30, "relay connected").TrimEnd()], window.Lines);
+        Assert.Equal(FeedbackBundleSource.LineMasked, window.LastState);
+    }
+
+    [Fact]
+    public async Task A_bare_value_logged_as_the_entry_after_its_name_is_masked_even_when_the_name_is_outside_the_window()
+    {
+        File.WriteAllText(Path.Combine(dir, "app.log.1"), Line(-61, "password:"));
+        File.WriteAllText(Path.Combine(dir, "app.log"), Line(-59, "tulip-harbor-91") + Line(-50, "api key") + Line(-49, "UI hang: the last UI state, 1 s before the freeze was seen: tulip-harbor-92") + Line(-30, "relay connected"));
+
+        var window = (await Sources().LogWindowAsync(At, false, default))!;
+
+        Assert.Equal([FeedbackBundleSource.LineMasked, FeedbackBundleSource.LineMasked, FeedbackBundleSource.LineMasked, Line(-30, "relay connected").TrimEnd()], window.Lines);
+        Assert.Equal(FeedbackBundleSource.LineMasked, window.LastState);
+    }
+
+    [Fact]
+    public async Task A_credential_in_a_real_log_window_is_not_sent_but_the_rest_of_the_log_is()
+    {
+        var now = DateTimeOffset.Now;
+        string L(int s, string t) => $"{now.AddSeconds(s):O} {t}\n";
+        File.WriteAllText(Path.Combine(dir, "app.log"), L(-20, "relay connected") + L(-10, "password=") + "MapleBoat7!\n" + L(-9, "relay retried") + L(-5, @"opened C:\Users\alice\repos\x"));
+
+        var result = await new FeedbackBundleSource(Sources(), () => now, null, ["alice"]).GatherAsync(new FeedbackRequest(), null, default);
         var bundle = Assert.IsType<FeedbackGatherResult.Ready>(result).Bundle;
-        Assert.Contains(FeedbackBundleSource.JournalOmitted, bundle.Text);
-        Assert.DoesNotContain("MapleBoat7!", bundle.Text);
+
+        Assert.Contains("relay connected", bundle.Text);
+        Assert.Contains("opened <path>", bundle.Text);
+        Assert.DoesNotContain("relay retried", bundle.Text);
+        Assert.Contains(FeedbackBundleSource.LineMasked, bundle.Text);
+        Assert.DoesNotContain("MapleBoat", bundle.Text);
+        Assert.DoesNotContain("alice", bundle.Text);
     }
 
     [Fact]
@@ -91,7 +167,9 @@ public sealed class AppFeedbackSourcesTests : IDisposable
         Assert.Contains("third", records[0]);
         Assert.Contains("second", records[1]);
         Assert.Contains("at C()", records[1]);
-        Assert.Equal([FeedbackBundleSource.CrashOmitted], await Sources().CrashRecordsAsync(2, default));
+        var newest = await Sources().CrashRecordsAsync(2, default);
+        Assert.Equal(2, newest.Count);
+        Assert.Contains("third", newest[0]);
     }
 
     [Fact]
@@ -116,12 +194,14 @@ public sealed class AppFeedbackSourcesTests : IDisposable
     }
 
     [Fact]
-    public async Task Crash_continuations_across_records_omit_the_class()
+    public async Task Crash_records_that_name_a_credential_are_still_read_for_their_closed_fields()
     {
         File.WriteAllText(Path.Combine(dir, "crash.log"),
-            "2026-11-01T10:00:00.0000000-07:00 password=\n" +
+            "2026-11-01T10:00:00.0000000-07:00 System.OperationCanceledException 0x8013153B\n   at AgentBridge.App.Probe.Wait(CancellationToken ct)\n" +
             "2026-11-02T10:00:00.0000000-07:00 MapleBoat7!\n");
-        Assert.Equal([FeedbackBundleSource.CrashOmitted], await Sources().CrashRecordsAsync(5, default));
+        var records = await Sources().CrashRecordsAsync(5, default);
+        Assert.Equal(2, records.Count);
+        Assert.Equal("2026-11-01T17:00:00Z\nSystem.OperationCanceledException 0x8013153B\n  at AgentBridge.App.Probe.Wait", FeedbackBundleSource.CrashFields(records[1]));
     }
 
     [Fact]
@@ -271,16 +351,14 @@ public sealed class FeedbackSenderFactoryTests
 
     static FeedbackSenderFactory Factory(AppPreferences prefs, RelayClient? relay) => new(() => prefs, () => relay, new HttpClient());
 
+    // The owner's ruling of Dec 14 (docs/feedback-custody.md): a default install sends with the compiled production key, so only the
+    // relay decides now (none here).
     [Fact]
-    public void Until_production_custody_is_verified_the_compiled_key_opens_nothing()
+    public void A_default_install_sends_with_the_compiled_production_key()
     {
-        // The custody and privacy gates (docs/feedback-custody.md): the issued key is compiled in, but sending stays unavailable until
-        // Quality's matching-key proof, the worker binding and the reviewed sender head are complete.
-        Assert.False(FeedbackSenderFactory.ProductionCustodyVerified);
         var f = Factory(new AppPreferences(), null);
 
-        Assert.Equal(FeedbackAvailability.NoRecipientKey, f.Availability);
-        Assert.Null(f.TryCreate());
+        Assert.Equal(FeedbackAvailability.NoRelay, f.Availability);
         Assert.NotNull(FeedbackRecipient.TryParse(FeedbackSenderFactory.ProductionKeyId, FeedbackSenderFactory.ProductionPublicKey));
     }
 
@@ -299,8 +377,9 @@ public sealed class FeedbackSenderFactoryTests
     [Fact]
     public void The_staging_override_needs_both_the_id_and_the_key()
     {
-        // Half an override is no override, and the compiled production key opens nothing until its custody is verified.
-        Assert.Equal(FeedbackAvailability.NoRecipientKey, Factory(Ready() with { FeedbackKeyId = null }, null).Availability);
+        // Half an override is no override: the compiled production key is used, so only the relay decides (none here).
+        Assert.Equal(FeedbackAvailability.NoRelay, Factory(Ready() with { FeedbackKeyId = null }, null).Availability);
+        Assert.Equal(FeedbackAvailability.NoRelay, Factory(Ready() with { FeedbackPublicKey = null }, null).Availability);
     }
 
     [Fact]
@@ -322,5 +401,26 @@ public sealed class FeedbackSenderFactoryTests
         var f = Factory(Ready(), onClient.Relay);
         Assert.Equal(FeedbackAvailability.Available, f.Availability);
         Assert.NotNull(f.TryCreate());
+    }
+
+    // What a default install actually uploads (owner ruling, Dec 14): an envelope sealed to the compiled production key id; a whole
+    // staging override still wins and seals to its own.
+    [Theory]
+    [InlineData(false, FeedbackSenderFactory.ProductionKeyId)]
+    [InlineData(true, "beta-v1")]
+    [Trait("Category", "Network")]
+    public async Task A_send_seals_to_the_production_key_unless_a_whole_staging_override_is_set(bool staging, string keyId)
+    {
+        await using var relay = await TestRelay.StartAsync(o => o.Feedback.Backend = "local");
+        var phone = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "phone", "pwa");
+        using var http = BlobHttp.CreateClient();
+        var sender = new FeedbackSenderFactory(() => staging ? Ready() : new AppPreferences(), () => phone.Relay, http).TryCreate()!;
+
+        var sent = await sender.SendAsync(new FeedbackBundle("{}"u8.ToArray(), RandomNumberGenerator.GetBytes(16), DateTimeOffset.UnixEpoch, []), default);
+
+        Assert.IsType<FeedbackSendResult.Sent>(sent);
+        var stored = Assert.Single(((AgentBridge.Relay.LocalFeedbackSink)Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions
+            .GetRequiredService<AgentBridge.Relay.FeedbackService>(relay.App.Services).Sink!).Stored);
+        Assert.Equal(keyId, AgentBridge.FeedbackEnvelope.FeedbackEnvelopeV1.Parse(stored.Value).KeyId);
     }
 }

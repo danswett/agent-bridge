@@ -47,7 +47,7 @@ public sealed class ScriptCredentialsView : UserControl
 
     public async void Opened() { if (viewModel is { } vm) { await vm.ScriptCredentials.RefreshAsync(); Draw(); } }
 
-    void Changed(object? sender, System.ComponentModel.PropertyChangedEventArgs e) => DispatcherQueue.TryEnqueue(Draw);
+    void Changed(object? sender, System.ComponentModel.PropertyChangedEventArgs e) => DispatcherQueue.TryEnqueueGuarded(Draw);
 
     bool Idle => !working && viewModel?.Busy == false;
 

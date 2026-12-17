@@ -40,6 +40,10 @@ It shows that console on its host machine, not in the browser; stale sessions ca
 be acted on. The status reports connection failures, refusals and windows that became
 visible but could not take foreground focus. No terminal output is streamed.
 
+On hosts offering `sessions.input.clear`, a Copilot session's Details includes **Clear
+input box**. A parked doorbell clears at once; any other words are counted, never shown,
+and cleared only after the person confirms and only if the box still reads the same.
+
 The app was called Agent Bridge before it became Slipgates (#538). The app shows the new name
 as soon as it updates, and an installed app takes the new name and icon too, except that an
 installed iPhone/iPad app keeps its old icon until you choose to reinstall it, with the name

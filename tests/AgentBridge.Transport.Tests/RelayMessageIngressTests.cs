@@ -37,6 +37,7 @@ public class RelayMessageIngressTests
             o.TokenKey = Convert.ToBase64String(new byte[32]);
             if (enabled is { } on) { o.Messages.Enabled = on; }
             o.Messages.Store = store;
+            MessagePolicy.Set(o.Messages);
             if (devices is not null) { o.Roster.DevicesStore = devices; }
             if (seats) { o.RoleSeats.Enabled = true; o.RoleSeats.Table = new RoleSeatTestTable(); }
         }, b => b.Logging.ClearProviders());
@@ -152,7 +153,16 @@ public class RelayMessageIngressTests
     [Fact]
     public void Enabled_ingress_without_durable_backend_fails_startup_instead_of_using_roster_memory()
     {
-        Assert.Throws<InvalidOperationException>(() => RelayApp.Build([], o => o.Messages.Enabled = true));
+        Assert.Throws<InvalidOperationException>(() => RelayApp.Build([], o => { o.Messages.Enabled = true; MessagePolicy.Set(o.Messages); }));
+    }
+
+    // #7847: messages on with no store-and-forward policy would fill every mailbox for good, so the relay refuses to start.
+    [Fact]
+    public void Enabled_ingress_without_a_store_and_forward_policy_fails_startup()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => RelayApp.Build([], o =>
+        { o.TokenKey = Convert.ToBase64String(new byte[32]); o.Messages.Enabled = true; o.Messages.Store = new MemoryRosterStore(); }));
+        Assert.Contains("MessageTtl, ReceiptRetention and RequestBindingLifetime", error.Message);
     }
 
     [Theory]
