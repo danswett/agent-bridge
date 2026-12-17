@@ -1000,7 +1000,7 @@ public static class ProtocolVectors
             .Valid("full", new LaunchOptions { Agents = [copilot, codex], Workspaces = [workspace], Resumable = [resumable], Defaults = defaults, Busy = "a launch is starting", Trust = [Trust] })
             .Valid("nothing-offered", new LaunchOptions { Defaults = new LaunchDefaults { Permissions = LaunchProtocol.Ask } })
             .Valid("some-resumable-sessions-left-out", new LaunchOptions { Agents = [copilot], Workspaces = [workspace], Resumable = [resumable], Defaults = defaults, ResumableIncomplete = new ResumableIncomplete(2, "deadline") })
-            .Valid("versioned", new LaunchOptions { Defaults = defaults, Version = 7 })
+            .Valid("versioned", new LaunchOptions { Agents = [copilot], Workspaces = [workspace], Defaults = defaults, Version = 7 })
             .Reads("a-count-left-out-of-zero-reads-as-absent", """{"defaults":{"permissions":"ask"},"resumableIncomplete":{"omitted":0,"reason":"deadline"}}""");
         // B2/B3 (#7697, #7698): what launch.options answers changed, with its version now.
         f.Record<LaunchOptionsChanged>(Host).Valid("changed", new LaunchOptionsChanged { Version = 7 });
