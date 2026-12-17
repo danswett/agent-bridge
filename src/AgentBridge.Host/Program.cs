@@ -567,7 +567,16 @@ async Task<int> ServeAsync(HostHandover handover)
     var deliveryGate = new DeliveryGate();
     var plannedStops = new PlannedStops(deliveryGate, TimeSpan.FromSeconds(15), Log);
     Task<IDisposable?> PrepareStop() => plannedStops.PrepareStopAsync();
-    Task<IDisposable?> PrepareUpdateStop(CancellationToken cancellation) => plannedStops.PrepareStopAsync(HostStopRequest.ReplacementFence, cancellation);
+    // An update's stop also suspends the headless keepers (HeadlessLauncher.SuspendForUpdate), composed once they exist: null while one is in a
+    // turn, so the stop is refused busy and the updater tries again; given back (the update not stopping the host after all), they are resumed.
+    Func<Task<IDisposable?>>? suspendKeepers = null;
+    async Task<IDisposable?> PrepareUpdateStop(CancellationToken cancellation)
+    {
+        var fence = await plannedStops.PrepareStopAsync(HostStopRequest.ReplacementFence, cancellation);
+        if (fence is null || suspendKeepers is not { } suspend) { return fence; }
+        if (await suspend() is not { } suspended) { fence.Dispose(); return null; }
+        return new Released(() => { suspended.Dispose(); fence.Dispose(); });
+    }
     async Task StopOnCancelAsync()
     {
         try { if (await PrepareStop() is not null) { stop.Cancel(); } }
@@ -941,8 +950,17 @@ async Task<int> ServeAsync(HostHandover handover)
     // Owner, Dec 15: every roster read and fleet.list/fleet.find call counted, with outcomes and latency (host.roster.stats).
     var rosterStats = new AgentBridge.Host.Fleet.RosterStats(TimeProvider.System);
     Func<object?> rosterStatsView = () => null;
+    Func<DateTimeOffset, HealthObservation?> rosterBand = _ => null;
     // This host's discovery hold and when it began, for the roster (MachineHealth.DiscoveryHeld).
     HeldSince? HeldNow(DateTimeOffset now) => source.HeldSince is { } since ? new("held", since, now) : null;
+    // This host's health band (ui.md §6.6.1), from the reading the load channel answers with (LoadService); none while load sharing is off.
+    HealthBand? LoadBandNow(DateTimeOffset now)
+    {
+        if (!settings.LoadEnabled) { return null; }
+        var record = AgentBridge.Host.Core.Load.MachineLoadMapper.Map(load.Current, now, TimeSpan.FromSeconds(15));
+        var (band, state) = AgentBridge.Host.Core.Load.LoadBand.Of(record);
+        return new(band, state, state == "unavailable" ? null : record.SampledAt, now);
+    }
     var fleetPublication = new AgentBridge.Host.Fleet.FleetPublication(source, machine.Id, share: settings.FleetShare,
         name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf,
         // Audit item 5: a lane that stopped delivering rides the signed health until it resumes (published at the next 20 s heartbeat).
@@ -956,6 +974,9 @@ async Task<int> ServeAsync(HostHandover handover)
             // The Fleet page (owner, Dec 15): why this host is view only, and since when its discovery is held, as fixed words.
             ViewOnly = ViewOnlyCode() is { } code ? new(code, now) : null,
             DiscoveryHeld = HeldNow(now),
+            // The roster's own performance on this host as a band word (owner, Dec 15); not computed while it is dark.
+            RosterStats = MachineHealth.PublishRosterStats ? rosterBand(now) : null,
+            Load = LoadBandNow(now),
         },
         // Cut 22: the lane's own fresh screen reads ride the row; each read that changes them wakes the publication.
         screen: (id, process) => laneComposition?.Screens.Proof(id, process),
@@ -970,6 +991,7 @@ async Task<int> ServeAsync(HostHandover handover)
     fleetNames.Committed += fleetPublication.MetadataCommitted;
     launcher.RegistryMetadataCommitted += fleetPublication.MetadataCommitted;
     var loadService = new LoadService(source, () => load.Current, () => settings.LoadEnabled, Log);
+    var machineLoads = new MachineLoadReads(machine.Id, () => settings.LoadEnabled ? loadService.Record() : null) { Trust = trustedPeers };
     var recentFleetActivity = new AgentBridge.Host.Fleet.RecentFleetActivity(() => identity.Account?.AccountId, samePcPin.AccountGate);
     // Owner P0 (Dec 14): the person's remote clear of a Copilot input box. Its own composer (the mailbox's opens with the lane), under the
     // inbox fence, the delivery gate and a reply's final fences: not read-only, no launch holding the window, the same live incarnation.
@@ -1236,6 +1258,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var liteRegistry = new AgentBridge.Host.Fleet.RelayFleetRoster(accountGate: samePcPin.AccountGate, currentAccount: () => identity.Account?.AccountId,
         verifiedHealth: fleetTrust.VerifiedRoster, checkpointPath: Path.Combine(identity.Folder, "fleet-reader-checkpoint.json")) { ReadMetrics = rosterReads };
     rosterStatsView = () => rosterStats.Read(rosterReads, liteRegistry.PublishedMachines);
+    rosterBand = now => new(AgentBridge.Host.Fleet.RosterStats.Band(rosterStats.Read(rosterReads, liteRegistry.PublishedMachines)), now);
+    diagnostics.BindRoster(() => AgentBridge.Host.Fleet.RosterStats.Diagnostics(rosterStats.Read(rosterReads, liteRegistry.PublishedMachines)));
     // One fixed-key line every 10 minutes for the fleet telemetry collector (RosterStats.Line).
     _ = Task.Run(async () =>
     {
@@ -1300,7 +1324,11 @@ async Task<int> ServeAsync(HostHandover handover)
         if (stops is StopService fleetStopper)
         {
             fleetStop = new FleetStopCommands(identity.Folder, identity.Key, () => identity.Account?.AccountId,
-                Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper, log: Log);
+                Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper, log: Log)
+                { IsRemote = remoteLaunch.IsRemote, RemoteEnd = (caller, input) => remoteLaunch.SendEndAsync(caller, input with { ChiefOverride = null }, null, CancellationToken.None,
+                    () => HostSettings.RestrictionsOff(identity.Folder)) };
+            // Serve fleet.end from another host of this account, gated by the same lite kill as remote launch.
+            service.FleetRemoteEnd = new FleetRemoteEnd(fleetStop, new AgentBridge.Host.Fleet.Grants.GrantStore(identity.Folder, identity.Key, new(identity.Folder), new([], [], [], [], [], [], [], [])), liteMode);
             var idleEligible = EndWhenIdleService.Eligible(session => FleetStopCommands.EndWhenIdleRequest(grantRequests, session, (request, launched) => service.LaunchedBy(request, launched)),
                 service.LaunchedBy, () => source.Held is not null, Log);
             var endWhenIdle = new EndWhenIdleService(source, session =>
@@ -1309,7 +1337,7 @@ async Task<int> ServeAsync(HostHandover handover)
                     catch (InvalidOperationException) { return false; }
                 },
                 observed => FleetStopCommands.IdleEndVeto(identity.Folder, observed),
-                () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy: { Enabled: true, EndWhenIdleEnabled: true } },
+                IdleEndOn,
                 (request, dispatch) => fleetStopper.StopAuditedAsync(request, dispatch, principal: EndWhenIdleService.Principal, personConfirmation: false),
                 agentAudit, hostMeter.Time.For("EndWhenIdleService"), Log,
                 // As above: that agent launch request binds the current process (never a resume or a person's coordinator launch).
@@ -1322,7 +1350,8 @@ async Task<int> ServeAsync(HostHandover handover)
                     }
                     catch (InvalidOperationException) { return false; }
                 },
-                reviewersOn: () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy: var agents } && !(agents.EndWhenIdleSet && !agents.EndWhenIdleEnabled));
+                reviewersOn: IdleEndOn);
+            bool IdleEndOn() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.IdleEndOn: true };
             _ = endWhenIdle.RunAsync(stop.Token);
         }
         // Resume in place for a coordinator (#4318): the launch record decides who is a coordinator and what the session was.
@@ -1347,7 +1376,7 @@ async Task<int> ServeAsync(HostHandover handover)
             keeperRegister: new KeeperRegisterOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Registration,
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
-                committed: headless.Committed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))), meter: hostMeter)), Log); }
+                committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))), meter: hostMeter, loadReads: machineLoads)), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);
@@ -1392,6 +1421,19 @@ async Task<int> ServeAsync(HostHandover handover)
     startGate.Serving();
     // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
     if (local is not null) { launcher.ResumeSuspended(stop.Token); }
+    suspendKeepers = async () =>
+    {
+        if (await headless.SuspendForUpdateAsync() is not { } suspension) { return null; }
+        var resume = new Released(() => _ = Task.Run(async () =>
+        {
+            try { await headless.KeepersEndedAsync(suspension.Ended, stop.Token); }
+            catch (OperationCanceledException) { return; }
+            if (local is not null) { launcher.ResumeSuspended(stop.Token); }
+        }));
+        if (suspension.Complete) { return resume; }
+        resume.Dispose();
+        return null;
+    };
     lanePump?.Start();
     // The try covers the loop below; its body is left at its old indent so this stays a small diff.
     try
@@ -1457,6 +1499,7 @@ async Task<int> ServeAsync(HostHandover handover)
             liteRegistry.Attach(relay);
             Volatile.Write(ref pinRelay, relay);
             usagePeers?.Attach(relay, hub);
+            machineLoads.Attach(relay, hub);
             trustAnswers.Attach(relay);
             escapedApprovals.Attach(relay);
             replyClear.Attach(relay);
@@ -1484,6 +1527,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsDevBoxKeepAwake: relay.Capabilities.Contains(MachineHealth.DevBoxKeepAwakeCapability),
                 relaySupportsHostBuild: MachineHealth.PublishHostBuild && relay.Capabilities.Contains(MachineHealth.HostBuildCapability),
                 relaySupportsHostState: MachineHealth.PublishHostState && relay.Capabilities.Contains(MachineHealth.HostStateCapability),
+                relaySupportsRosterStats: MachineHealth.PublishRosterStats && relay.Capabilities.Contains(MachineHealth.RosterStatsCapability),
+                relaySupportsLoadBand: MachineHealth.PublishLoadBand && relay.Capabilities.Contains(MachineHealth.LoadBandCapability),
                 // Eng flip (#6397): every online roster reader runs #6947 or later (v0.1.13043; host floors met per the owner, Dec 12), so widened stamps break none.
                 relaySupportsFieldObservedAtV2: relay.Capabilities.Contains(RosterFieldObservedAt.WidenedCapability),
                 // Owner flip (#6397 slice 7): every host reads the wait axis (v0.1.13138 or later; all hosts at or above 0.1.13155, Dec 12).
@@ -1555,6 +1600,7 @@ async Task<int> ServeAsync(HostHandover handover)
             liteRegistry.Attach(null);
             Volatile.Write(ref pinRelay, null);
             usagePeers?.Attach(null, null);
+            machineLoads.Attach(null, null);
             trustAnswers.Attach(null);
             escapedApprovals.Attach(null);
             replyClear.Attach(null);
@@ -1829,4 +1875,9 @@ sealed class NoScreens : IConsoleInjector
 {
     public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default) =>
         Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "not supported on this platform"));
+}
+
+sealed class Released(Action release) : IDisposable
+{
+    public void Dispose() => release();
 }
