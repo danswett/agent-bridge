@@ -1561,7 +1561,7 @@ With `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and `AB_CI_RUNNER_POOLS=true`, each take
 only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
 ([ci-runners.md](../docs/design/ci-runners.md)). A main push with `AB_CI_MAIN_PUSH_SHARDS` (and `AB_CI_MAIN_PUSH_LINUX_SHARDS`)
 set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. `AB_CI_PR_STATIC_SHARDS` does the same for
-every pull request (same-repository, not `fixes-main`: listed Windows shards to `ab-ci-pr`, the rest hosted). With `AB_CI_MAIN_SPILL_AHEAD`,
+every pull request (same-repository, not `fixes-main`: listed Windows shards to `ab-ci-pr`, the rest hosted). With `AB_CI_PR_LIGHT=true`, a same-repository pull request runs `plan`, `product-complete` and `quality-gate` on the reserved `ab-ci-pr-light` lane, never a main, release or Linux pool. With `AB_CI_MAIN_SPILL_AHEAD`,
 a main push that finds that many earlier main-push runs unfinished runs those shards and `product-complete` hosted instead. Fork PRs use hosted runners for all shards.
 With `AB_CI_MAIN_LINUX=true`, a push to main (and nothing else) runs its light jobs and its listed Ubuntu shards (never `coalesce`, whose token can write) on
 `ab-ci-linux` whatever `AB_CI_LINUX_PRODUCT` says ([ci-runners.md](../docs/design/ci-runners.md#mains-linux-jobs-on-ab-ci-linux-ab_ci_main_linux)).
