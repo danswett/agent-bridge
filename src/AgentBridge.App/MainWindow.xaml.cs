@@ -347,6 +347,7 @@ public sealed partial class MainWindow : Window
         GrantsPane.Visibility = Visibility.Collapsed;
         var tag = (args.SelectedItem as NavigationViewItem)?.Tag as string;
         page = tag;
+        Program.Marker?.NotePage(tag);
         SessionsView.Visibility = Ui.Show(tag == "sessions");
         SyncSessionsOnScreen();
         MachinesPage.Visibility = Ui.Show(tag == "machines");

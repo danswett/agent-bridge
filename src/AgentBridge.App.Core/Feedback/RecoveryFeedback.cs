@@ -12,6 +12,8 @@ static class RecoveryFeedback
         var component = HostCrashOffer.IsComponent(run) ? run.Component : null;
         // #7765: read from the marker, so checked again before it is sent; none for a hang or an unclean exit.
         var frames = run.Crash is null ? null : CrashFrames.Kept(run.Frames);
+        // #5847: the page the app showed, checked again as it is read from the marker; none for a host or hook crash.
+        var page = component is null && (run.Crash is not null || run.Hang is not null) ? CrashPage.Of(run.Page) : null;
         using var buffer = new MemoryStream();
         using (var w = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = true, NewLine = "\n" }))
         {
@@ -39,6 +41,7 @@ static class RecoveryFeedback
                 foreach (var frame in frames) { w.WriteStringValue(frame); }
                 w.WriteEndArray();
             }
+            if (page is not null) { w.WriteString("Page", page); }
             w.WriteEndObject();
             w.WriteEndObject();
         }
@@ -67,10 +70,13 @@ static class RecoveryFeedback
         var component = r.TryGetProperty("Component", out var named);
         // Frames (#7765) is optional too, and exactly what CrashFrames.Kept writes.
         var frames = r.TryGetProperty("Frames", out var listed);
+        // Page (#5847) is optional too, and only ever a nav tag or "other".
+        var page = r.TryGetProperty("Page", out var shown);
         if (!Fields(r, ["Version", "Stage", "StartedAt", "HangAt", "SecondsStalled", "ExceptionType", "HResult",
                 .. exits ? ["UncleanExits"] : Array.Empty<string>(), .. component ? ["Component"] : Array.Empty<string>(),
-                .. frames ? ["Frames"] : Array.Empty<string>()])
+                .. frames ? ["Frames"] : Array.Empty<string>(), .. page ? ["Page"] : Array.Empty<string>()])
             || frames && !CrashFrames.IsAllowed(listed)
+            || page && !(shown.ValueKind == JsonValueKind.String && CrashPage.IsAllowed(shown.GetString()))
             || exits && count.ValueKind != JsonValueKind.Null
                 && !(count.ValueKind == JsonValueKind.Number && count.TryGetInt32(out var n) && n is >= 1 and <= UncleanExitCount.Max)
             || component && !(named.ValueKind == JsonValueKind.String && named.GetString() is HostComponent or HostCrashOffer.HookComponent)) { return false; }

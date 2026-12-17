@@ -15,6 +15,8 @@ public sealed record PreviousRun(bool Unclean, string? Version = null, DateTimeO
     // Kept once seen: a later crash replaces Crash and CrashHResult, and the run that ends in a layout cycle usually
     // ends with a different error (0x88000FA8 from a queued callback, then a CoreMessaging fail-fast), HOME P0 Dec 14.
     public bool LayoutCycle { get; init; }
+    // #5847: the page the app was showing (a nav tag, CrashPage.Of), for a layout cycle that has no frames of ours.
+    public string? Page { get; init; }
     // Set only by RunMarker when it recovers this run (UncleanExitCount); never read from or written to a marker.
     [JsonIgnore] public int? UncleanExits { get; init; }
     // The run was still going when an update began (RunMarker.MarkLiveRunsForUpdate, EndingForUpdate); read from its sibling file.
@@ -33,6 +35,7 @@ public sealed class RunMarker : IDisposable
     readonly FileStream ownership;
     PreviousRun current;
     bool completed, disposed;
+    volatile string? page;
 
     public PreviousRun Previous { get; }
     // The version of a previous run an update ended (see the constructor); null otherwise.
@@ -200,10 +203,13 @@ public sealed class RunMarker : IDisposable
             if (completed || disposed) { return; }
             var lines = FeedbackRedactor.RedactLogLines(string.Join('\n', lastLogLines))
                 .Split('\n').TakeLast(40).Select(line => Limit(line, 2048)).ToArray();
-            current = current with { Hang = new(clock.GetUtcNow(), threadId, stalled.TotalSeconds, lines) };
+            current = current with { Hang = new(clock.GetUtcNow(), threadId, stalled.TotalSeconds, lines), Page = page };
             Save();
         }
     }
+
+    // The UI notes each page it shows, so a crash or hang handler (on any thread) never reads UI objects.
+    public void NotePage(string? tag) => page = CrashPage.Of(tag);
 
     public void RecordCrash(Exception? error)
     {
@@ -217,6 +223,7 @@ public sealed class RunMarker : IDisposable
                 Crash = DescribeCrash(error), CrashHResult = error?.HResult, ShutdownCompleted = false,
                 Frames = CrashFrames.Of(error) is { Count: > 0 } frames ? frames : null,
                 LayoutCycle = current.LayoutCycle || LayoutReset.IsLayoutCycle(error),
+                Page = page,
             };
             Save();
         }

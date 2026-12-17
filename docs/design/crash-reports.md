@@ -323,7 +323,7 @@ Compliance's lawful-basis and notice review under
 [the tester guide](https://github.com/danswett/agent-bridge/issues/744) must cover
 automatic crash reporting before enablement. The notice must say that the automatic
 payload names the product's own methods the error passed through (#7765), and nothing
-else of the error.
+else of the error, and the page the app was showing as a fixed navigation tag (#5847).
 Only fixed outcome codes, counts and durations enter logs or alerts. No report
 content enters agent context, shell output, CI artifacts or public issues.
 
