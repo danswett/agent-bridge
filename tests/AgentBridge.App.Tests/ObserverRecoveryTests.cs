@@ -174,6 +174,25 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Single(starts);
     }
 
+    // A late or retried recovery runs on its own reserve (RecoveryDeadline), past the update's original deadline: both
+    // actions still act and are proven within it, and refuse once that reserve has run out too.
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(-1, false)]
+    public void A_recovery_past_the_original_deadline_acts_within_its_own_reserve(int reserveMinutes, bool acts)
+    {
+        var late = Record with { UpdateDeadline = T.AddMinutes(-2), RecoveryDeadline = T.AddMinutes(reserveMinutes) };
+        Pair(300, 301, Next.Slot.RelativePath);
+        var actions = Actions;
+
+        Assert.Equal(acts, actions.StopFailedPair(late));
+        List<string> ended = acts ? ["end 1", "end 301", "end 300"] : [];
+        Assert.Equal(ended, this.acts);
+
+        Assert.False(actions.StartPreviousPair(late));
+        Assert.Equal(acts ? 1 : 0, starts.Count);
+    }
+
     // The pair seen before the marker's lock is proven again once it is held: one that ended while the lock was awaited
     // is no previous pair started, so the step stays pending (for the start path's next look) whether or not a person's
     // Stop stands.
