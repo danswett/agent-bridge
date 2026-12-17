@@ -124,6 +124,7 @@ export class ReplyBox {
   #ended = null;
   // When the session's turn that was running at the last update began, to see the next one start.
   #turn;
+  #statusSeen = null;
   #sent = null;
   // The hidden reply.md of the last long reply not yet accepted: a later send lets it go.
   #longFile = null;
@@ -395,6 +396,13 @@ export class ReplyBox {
     const turn = session.status === 'working' ? session.statusSince ?? null : null;
     if (turn && this.#turn !== undefined && turn !== this.#turn) { this.#end('turn'); }
     this.#turn = turn;
+    // The host sends no word when a queued reply types: each change of status asks it again.
+    const status = `${session.status}|${session.statusSince ?? ''}`;
+    if (status !== this.#statusSeen) {
+      this.#statusSeen = status;
+      const { service, hostId, sessionId } = this.replying;
+      void service.recheck?.(hostId, sessionId);
+    }
     this.#show(this.entry);
   }
 

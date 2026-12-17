@@ -106,7 +106,7 @@ test('the Machines page has no All machines row, says the fleet in one line, and
   const laptop = page.locator(`#machine-list [data-device-id="${LAPTOP}"]`);
   await expect(laptop.getByRole('region', { name: 'Laptop' })).toBeVisible();
   await expect(laptop.locator('.tile-health-word')).toHaveText('Not measured yet');
-  await expect(laptop.getByRole('button', { name: 'Running, 2 sessions' })).toHaveAttribute('aria-expanded', 'false');
+  await expect(laptop.getByRole('button', { name: 'Running, 1 idle · 1 needs you on Laptop', exact: true })).toHaveAttribute('aria-expanded', 'false');
   await expect(laptop.getByText('Can run')).toHaveCount(0);
   await expect(laptop.getByRole('button', { name: 'Launch here' })).toBeVisible();
   // A machine that is view only says why there is nothing to launch, in text.
@@ -188,10 +188,13 @@ test.describe('Fleet running sessions', () => {
       const laptop = page.locator(`#machine-list [data-device-id="${LAPTOP}"]`);
       const running = laptop.getByRole('button', { name: /^Running,/ });
       const rows = laptop.locator('.tile-running-list > li');
+      const named = rows.locator('.tile-running-title');
+      await expect(running).toHaveAccessibleName('Running, 1 working · 2 idle on Laptop');
       await expect(running).toHaveAttribute('aria-expanded', 'false');
       await running.click();
       await expect(rows).toHaveCount(3);
-      await expect(rows).toHaveText(titles);
+      await expect(named).toHaveText(titles);
+      await expect(rows.locator('.tile-running-state')).toHaveText(['Working', 'Idle', 'Idle']);
       await expect(laptop.getByRole('list', { name: 'Running sessions on Laptop' })).toBeVisible();
       for (const row of await rows.all()) {
         await expect(row).toBeVisible();
@@ -204,17 +207,45 @@ test.describe('Fleet running sessions', () => {
         const host = window.agentBridgeDemo.machines[id];
         host.upsert({ ...host.get('running-0'), title: 'Renamed build' });
       }, LAPTOP);
-      await expect(rows).toHaveText(['Renamed build', ...titles.slice(1)]);
+      await expect(named).toHaveText(['Renamed build', ...titles.slice(1)]);
       await expect(running).toHaveAttribute('aria-expanded', 'true');
       await expect(running).toBeFocused();
       await page.evaluate((id) => window.agentBridgeDemo.machines[id].remove('running-1'), LAPTOP);
       await expect(rows).toHaveCount(2);
-      await expect(rows).toHaveText(['Renamed build', titles[2]]);
+      await expect(named).toHaveText(['Renamed build', titles[2]]);
       await laptop.getByRole('button', { name: 'Show sessions on Laptop', exact: true }).click();
       await expect(page).toHaveURL(/#\/sessions$/);
       await expect(tab(page, LAPTOP)).toHaveAttribute('aria-selected', 'true');
     });
   }
+
+  test('a Fleet card shows five running sessions, then Show all N, which reveals the rest and keeps them through a redraw', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate((id) => {
+      const host = window.agentBridgeDemo.machines[id];
+      for (const key of [...host.sessions.keys()]) { host.remove(key); }
+      for (let i = 0; i < 7; i++) {
+        host.upsert({ id: `many-${i}`, title: `Session ${i}`, agent: 'copilot', status: 'idle', model: 'model-a', effort: 'high',
+          updatedAt: `2026-11-12T20:00:0${i}Z`, activity: {} });
+      }
+    }, LAPTOP);
+    await go(page, 'machines');
+    const laptop = page.locator(`#machine-list [data-device-id="${LAPTOP}"]`);
+    await laptop.locator('.tile-running-toggle').click();
+    const rows = laptop.locator('.tile-running-list > li');
+    await expect(laptop.locator('.tile-running-list > li:visible')).toHaveCount(5);
+    await expect(rows.first().locator('.tile-running-detail')).toHaveText('model-a · high');
+    await laptop.getByRole('button', { name: 'Show all 7 running sessions on Laptop' }).click();
+    await expect(laptop.locator('.tile-running-list > li:visible')).toHaveCount(7);
+    await expect(rows.nth(5)).toBeFocused();
+    await expect(laptop.locator('.tile-running-all')).toHaveCount(0);
+    await page.evaluate((id) => {
+      const host = window.agentBridgeDemo.machines[id];
+      host.upsert({ ...host.get('many-0'), title: 'Renamed' });
+    }, LAPTOP);
+    await expect(rows.locator('.tile-running-title').filter({ hasText: 'Renamed' })).toBeVisible();
+    await expect(laptop.locator('.tile-running-list > li:visible')).toHaveCount(7);
+  });
 
   test('a Fleet card with no sessions renders no invented running list', async ({ page }) => {
     await openDemo(page);

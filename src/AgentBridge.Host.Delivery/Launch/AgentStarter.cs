@@ -56,7 +56,8 @@ internal static class ConsoleStartup
         var client = WindowsCommandLine.For(spec.Executable, spec.Arguments, out problem);
         if (client is null) { return null; }
         var conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
-        var helper = caps is null ? Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe") : Runtime(runtime ?? (() => SessionConsoleImage.Executable));
+        // Without caps and a prepared copy (the length check, or a copy that could not be made) it is the installation.
+        var helper = caps is null && runtime is null ? Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe") : Runtime(runtime ?? (() => SessionConsoleImage.Executable));
         var console = WindowsCommandLine.For(conhost, ["-ForceNoHandoff", "--", helper, "--session-console", pipe], out problem);
         return console is { } line ? new(line, client.Value.Application, client.Value.CommandLine, hidden, caps) : null;
     }
@@ -132,7 +133,9 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
 
     public async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
     {
-        using var image = caps is null ? null : ConsoleStartup.Runtime(SessionConsoleImage.Prepare);
+        // Capped sessions refuse without the copy; others fall back to the installation, which then blocks app updates.
+        using var image = caps is null ? SessionConsoleImage.TryPrepare("session console", Console.Error.WriteLine)
+            : ConsoleStartup.Runtime(SessionConsoleImage.Prepare);
         using var pipe = SessionConsole.Server(out var name);
         var plan = ConsoleStartup.PreparedCommand(spec, name, hidden, out var problem, caps, image)
             ?? throw new InvalidOperationException(problem);
