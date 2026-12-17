@@ -352,6 +352,11 @@ public class AttemptLedgerTests
         Assert.Contains(logged, l => l.Contains(aside!, StringComparison.Ordinal));
         Assert.True(ledger.IsClaimed(Waiting("early", -1)));
         Assert.False(ledger.IsClaimed(Waiting("late", 1)));
+        // A time the host only guessed (a line with none) may be later than the ask was: it counts as by the floor.
+        var guessed = Waiting("guessed", 1);
+        guessed = guessed with { Question = guessed.Question! with { AskedAtGuessed = true } };
+        Assert.True(ledger.IsClaimed(guessed));
+        Assert.Null(AttemptLedger.Asked(guessed.Question!));
         Assert.Contains("already typed", ledger.Claim(AttemptLedger.Key("claude", "s1", "early"), Guid.NewGuid(), Asked("early", -1)));
         Assert.Null(ledger.Claim(AttemptLedger.Key("claude", "s1", "late"), Guid.NewGuid(), Asked("late", 1)));
 

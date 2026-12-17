@@ -821,7 +821,7 @@ public sealed class AnswerService : ISessionAnswerer
             }
             (plan, from) = (planned, call.ScannedTo);
 
-            if (Claim(attempt, request, by, new("copilot", transcript, question.Id, from), question.AskedAt, timeline) is { } claimed) { return Refused(claimed); }
+            if (Claim(attempt, request, by, new("copilot", transcript, question.Id, from), AttemptLedger.Asked(question), timeline) is { } claimed) { return Refused(claimed); }
             (typed, held, partial) = await TypeWordsApartAsync(session.Id, pid, form, plan.Keys, StillAsked, timeline, progress);
             trace.Stage("typed");
         }
@@ -1742,7 +1742,7 @@ public sealed class AnswerService : ISessionAnswerer
             keys = new KeyPlan([new KeySend(choice.Key, false, 0, 0, choice.Hold)]);
             from = after.ScannedTo;
 
-            if (Claim(attempt, request, by, null, question.AskedAt, timeline) is { } claimed) { return Refused(claimed); }
+            if (Claim(attempt, request, by, null, AttemptLedger.Asked(question), timeline) is { } claimed) { return Refused(claimed); }
             typed = await TypeAsync(pid, keys, timeline);
         }
         finally { gate.DoneTyping(); }
@@ -1839,7 +1839,7 @@ public sealed class AnswerService : ISessionAnswerer
             if (planned is null) { return Refused(problem!); }
             (plan, from) = (planned, call.ScannedTo);
 
-            if (Claim(attempt, request, by, new("claude", transcript, question.Id, from), question.AskedAt, timeline) is { } claimed) { return Refused(claimed); }
+            if (Claim(attempt, request, by, new("claude", transcript, question.Id, from), AttemptLedger.Asked(question), timeline) is { } claimed) { return Refused(claimed); }
             typed = await TypeAsync(pid, plan.Keys, timeline);
         }
         finally { gate.DoneTyping(); }
@@ -1962,7 +1962,7 @@ public sealed class AnswerService : ISessionAnswerer
             if (EscapedRefusal(question, request, confirmed) is { } unconfirmed) { return Refused(unconfirmed); }
             if (marker.Attempted) { return Refused("agent-ha-bridge has already typed an answer into this approval, and it is never typed again"); }
 
-            if (Claim(attempt, request, by, null, question.AskedAt, timeline) is { } claimed) { return Refused(claimed); }
+            if (Claim(attempt, request, by, null, AttemptLedger.Asked(question), timeline) is { } claimed) { return Refused(claimed); }
             typed = await TypeAsync(pid, keys, timeline);
         }
         finally { gate.DoneTyping(); }
@@ -2005,7 +2005,7 @@ public sealed class AnswerService : ISessionAnswerer
     // The prompt claimed before the first key, for the sender, session and question the request
     // was admitted for, with a hash of the answer; and, where its record can be read again
     // (reread), the answer's words, kept apart (AnswerWords), or it is refused before any key.
-    string? Claim(string attempt, AnswerRequest request, AttemptLedger.Owner by, AttemptLedger.Reread? reread, DateTimeOffset asked, DeliveryTimeline timeline)
+    string? Claim(string attempt, AnswerRequest request, AttemptLedger.Owner by, AttemptLedger.Reread? reread, DateTimeOffset? asked, DeliveryTimeline timeline)
     {
         var problem = ledger.Claim(attempt, Guid.Parse(request.Request), new AttemptLedger.Admission(by, AnswerDigest.Of(request), reread,
             reread is null ? null : new AnswerWords.Words(request.Text, request.Fields), asked));
