@@ -195,9 +195,9 @@ Until slice 4 is live, the report covers the same measures for direct merges, so
 - `merge-rule` on a group commit is posted only by main's workflow with the App key, judging that commit's PRs. A PR
   whose head moved after enqueue is removed by GitHub (the head no longer matches the entry), and the evaluator
   refuses a moved head too.
-- Bypass follows `quality/README.md` (decision 5, §4.9): the ruleset has no bypass, and
-  `quality/rulesets/main-merge-queue.json` lists no bypass actor. The live ruleset today also lets the repository admin
-  role bypass in `pull_request` mode; applying the file drops that unless the owner keeps it **[decision]**. No
+- Bypass: the owner keeps the live ruleset's repository admin role bypass in `pull_request` mode (decided, §9 item
+  4), so `quality/rulesets/main-merge-queue.json` lists that one bypass actor and applying the file preserves it. This
+  is the owner's exception to `quality/README.md` decision 5 (§4.9), for emergency reverts such as #8291. No
   session or workflow ever bypasses. A bypassing merge would skip the queue, and is visible on the PR timeline and in
   the report.
 - The ruleset rule is the kill switch. Removing it restores today's flow, since auto-arm's fallback is the old merge.
@@ -238,15 +238,17 @@ Until slice 4 is live, the report covers the same measures for direct merges, so
 
 ## 9. Decisions for the owner
 
-Decided by the owner, Dec 17 07:02 PT:
+Decided by the owner, Dec 17 07:02 PT (items 1-3) and 08:25 PT (item 4):
 
 1. **Decided: `HEADGREEN`** (one run per batch), not `ALLGREEN` (one per PR, culprit known at once).
 2. **Decided: wait** for group CI to complete before posting `merge-rule` (+1 min), rather than answer on CI
    `requested` (§3.3).
 3. **Decided: yes.** A dedicated self-hosted pool label for `merge_group` runs once hosted queueing exceeds 1 minute
    (§8). Slice 4's report measures hosted queueing; the label lands as its own change when the report crosses that.
+4. **Decided: keep** the live ruleset's admin `pull_request` bypass when applying the queue rule (§5). It is
+   needed today for emergency reverts (#8291). The ruleset JSON keeps it, as an owner exception to
+   `quality/README.md` §4.9. No session or workflow uses it.
 
-Open:
-
-4. Keep or drop the live ruleset's admin `pull_request` bypass when applying the queue rule (§5). Recommended: drop,
-   as `quality/README.md` §4.9 already says.
+Open (Dec 17 08:24 PT): GitHub merge queue is available only on organization-owned repositories, and this repository
+is owned by a personal account (GraphQL `mergeQueue(branch: "main")` returns null). The slices are paused until the
+owner transfers the repository to an organization or drops the queue.
