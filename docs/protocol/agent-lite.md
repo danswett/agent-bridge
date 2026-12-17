@@ -422,8 +422,18 @@ mailbox's `mailboxed` row) keeps `receiptDigest`: HMAC-SHA256, under the journal
 and a copy of the journal must not confirm a guess. The receiver echoes the named digest only when its keyed digest equals the
 record's (compared in fixed time); otherwise it answers the state with no digest, as before. A record written before this (nothing
 is migrated), a probe that names no digest (an older sender), a named digest of other text, and a request the lane does not hold
-(an inbox-owned target, a refused or rate-limited attempt) all carry none, so the send stays `unconfirmed` or is asked about as
-`lookup:unproven`. `receiptDigest` is outside the record's own MACs, being a MAC itself, so a build from before it still reads the
+(a refused or rate-limited attempt) all carry none, so the send stays `unconfirmed` or is asked about as
+`lookup:unproven`. **A headless (inbox-owned) target: a state without proof (#8018).** Its mail never enters the lane, so a request
+the lane does not hold is then asked of the inbox store's own record (`HostInboxDelivery.Recorded`), read-only, and only for the
+principal that sent it, the target it named and the account it was signed for; anyone else learns nothing. `queued` and
+`provider-admitted` answer `queued`; `runtime-ingested`, `applied` and `processed` answer `delivered` (the runtime ingested it,
+[inbox-contract.md](inbox-contract.md) section 3); a reconciling receipt answers `unconfirmed`; a no-effect end (`target-ended`,
+`rejected-stale`) is not held and falls back to the replay memory, then `unknown`. The answer **never** carries a digest, whatever
+the probe names: the inbox keeps a digest of the framed text, not of the text the sender signed, and drops the body at the turn's
+end, so the signed digest cannot be checked after it, and no body is opened for a probe. Every late ask about a headless target
+therefore answers `lookup:unproven:queued` or `lookup:unproven:delivered` (a state, honestly labelled, where it used to be a bare
+`unknown`) or `unconfirmed`. A keyed digest written when the inbox accepts the mail is the follow-up that would let it prove the
+text. A probe never creates an inbox store: a host with none, or an account with none, answers as before. `receiptDigest` is outside the record's own MACs, being a MAC itself, so a build from before it still reads the
 journal. A receipt carries no reply marker, so a
 reply send (`replyTo`) is not looked up. The original is never sent again
 and never under a new id. Switched off or killed, nothing is asked. `agent.receipt` (`ILiteReceipts`) asks the same way later, one probe

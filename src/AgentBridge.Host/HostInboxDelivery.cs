@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using AgentBridge.Host.Delivery.Staging;
+using AgentBridge.Host.Lite;
 using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Host;
 using AgentBridge.Inbox.Store;
@@ -214,6 +215,34 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         if (result.Outcome is AnswerOutcome.Refused or AnswerOutcome.Stale)
         { log($"inbox: launch {launch:D}'s first prompt was not taken for {session}: {result.Reason ?? result.Outcome.ToString()}"); }
         return result;
+    }
+
+    // #8018, state only: what the store holds for an agent's request, for a receipt asked after the receiver's replay memory has gone.
+    // Read-only (Sent and Outcome), and only for the principal that sent it, under the account it was signed for; the caller checks
+    // the target against Session. It never proves a body: the store keeps a digest of the framed text and drops the body at the turn's
+    // end, so the digest a sender signed cannot be checked here, and no body is opened for a probe. Delivered is runtime-ingested or
+    // later (inbox-contract section 3), as InboxReplies tells a first answer; a no-effect end (target-ended, rejected-stale) is not held.
+    public (string Session, LiteDelivery Became)? Recorded(Guid request, string signedFor, string peer, string sender)
+    {
+        try
+        {
+            if (account() != signedFor || inbox.Existing() is not { } store || store.Sent(request) is not { } sent
+                || sent.Origin != new Origin(OriginKind.Agent, peer, sender) || store.Outcome(request) is not { } outcome) { return null; }
+            LiteDelivery? became = outcome.Receipt switch
+            {
+                { Reconciling: true } => new(false, null) { Outcome = LiteKind.Unconfirmed },
+                { State: ReceiptState.RuntimeIngested or ReceiptState.Applied or ReceiptState.Processed } => new(true, null) { Outcome = LiteKind.Delivered },
+                { State: ReceiptState.Queued or ReceiptState.ProviderAdmitted } => new(false, null) { Outcome = LiteKind.Queued, Durable = true },
+                _ => null,
+            };
+            return became is null ? null : (sent.Fields.Destination.LogicalSessionId, became);
+        }
+        // A store closed by a sign-out racing it, locked or unreadable: nothing is known, as before this could answer at all.
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            log($"inbox: a receipt for {request:D} could not be read ({e.GetType().Name})");
+            return null;
+        }
     }
 
     bool Sent(Guid launch)
