@@ -428,6 +428,10 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll merge-rule-static --repository "$env:GITHUB_REPOSITORY" --pr "$env:PR" --head-sha "$env:HEAD_SHA"
+      # Native repository guards (quality/README.md, "Repository guards"): file checks that once failed product shards 15+ min in.
+      - name: Repository guards
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll repo-guards
       # Fleet machine names in the lines this change adds (Chief rule, Dec 15): a minute in, with each file:line, not in a
       # product shard 20 minutes later; a main push doesn't select the machine-name tests at all. Those tests stay the backstop.
       - name: No fleet machine names in this change
