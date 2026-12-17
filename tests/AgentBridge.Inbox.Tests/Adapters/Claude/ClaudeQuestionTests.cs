@@ -115,6 +115,10 @@ public sealed class ClaudeQuestionTests
         var asked = (await Open()).Select(adapter.Question).Where(q => q!.Tool != "AskUserQuestion").OrderBy(q => q!.Tool).ToList();
         Assert.Equal([("Bash", "Bash", "toolu_01"), ("Write", "Write: note.txt", "toolu_02")], asked.Select(q => (q!.Tool, q.Questions.Single().Text, q.ToolUseId)));
         Assert.All(asked, q => Assert.Equal(("Allow,Deny", "Permission", false), (string.Join(",", q!.Questions[0].Options.Select(o => o.Label)), q.Questions[0].Header, q.Questions[0].MultiSelect)));
+        // What an Allow would let run goes with the question, exactly as the runtime wrote it, for whatever shows it to a person;
+        // a question the model asks carries no such thing.
+        Assert.Equal("""{"file_path":"C:\\work\\note.txt","content":"hi"}""", asked.Single(q => q!.Tool == "Write")!.Input);
+        Assert.Null((await Open()).Select(adapter.Question).Single(q => q!.Tool == "AskUserQuestion")!.Input);
         Assert.True(await claude.Silent() && claude.Written.Count == 2); // initialize and the one message: no request was answered
     }
     [Theory]

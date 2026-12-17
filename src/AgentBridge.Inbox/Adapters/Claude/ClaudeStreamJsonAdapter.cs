@@ -404,7 +404,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             if (down is not null || open is null) { return; }
             var qid = new Guid(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes($"{RuntimeEpoch:N}|{sessionId}|{open.Uuid}|{r.RequestId}")).AsSpan(0, 16));
             if (questions.ContainsKey(qid) || retired.Contains(qid) || questions.Count + retired.Count >= capacity) { return; }
-            questions[qid] = new(open.Uuid, new(qid, r.RequestId, tool, name, asked), input);
+            questions[qid] = new(open.Uuid, new(qid, r.RequestId, tool, name, asked, name != "AskUserQuestion" ? input.GetRawText() : null), input);
             Emit("question", open, null, qid);
         }
     }
@@ -491,6 +491,9 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
 }
 // One can_use_tool request shown as a question (the capture's AskUserQuestion: one or more questions to be answered together). RequestId
 // is the runtime's, ToolUseId the tool call it is for, Tool the tool's name. A question's Text is also the key its answer is given under.
-public sealed record ClaudeQuestion(Guid Id, string RequestId, string ToolUseId, string Tool, IReadOnlyList<ClaudeAsked> Questions);
+// Input: for a permission, the tool call's input exactly as the runtime wrote it (JSON), which is what an Allow lets run. The question's
+// text names only the tool and the runtime's short description, so whatever shows this question to a person must show this too
+// before it offers Allow: approving a call unseen is not an approval. Null for an AskUserQuestion, which asks nothing of the kind.
+public sealed record ClaudeQuestion(Guid Id, string RequestId, string ToolUseId, string Tool, IReadOnlyList<ClaudeAsked> Questions, string? Input = null);
 public sealed record ClaudeAsked(string Text, string Header, IReadOnlyList<ClaudeOption> Options, bool MultiSelect);
 public sealed record ClaudeOption(string Label, string Description);
