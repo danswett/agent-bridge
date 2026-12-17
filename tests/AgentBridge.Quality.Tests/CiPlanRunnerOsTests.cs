@@ -7,7 +7,7 @@ public sealed class CiPlanRunnerOsTests
 
     static string Workflow(string runner, string os) => $$$"""
         concurrency:
-          group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
+          group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'merge_group' && format('mq-{0}', github.event.merge_group.head_sha) || github.run_id) }}
           cancel-in-progress: ${{ github.event_name == 'pull_request' }}
         jobs:
           plan:

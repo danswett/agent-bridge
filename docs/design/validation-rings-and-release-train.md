@@ -32,7 +32,8 @@ validation rings... with app releases separated out. We release updates too fast
 
 Each ring is a separate stage with one job: R0 fast feedback, each later ring a confidence level gating one promotion,
 never a merge. R0 is README §2's ring 1; R1 and R2 split its ring 2; R3 and R4 are its rings 3 and 4. Draft PRs keep
-the ring-0 fast ring (`quality/README.md:227-243`).
+the ring-0 fast ring (`quality/README.md:227-243`), and so does a merge-queue group (`merge_group`, R0-light:
+`merge-queue.md` §3.2).
 
 | Ring | Job | Runs | Target | Its green makes a commit |
 |---|---|---|---|---|

@@ -343,7 +343,7 @@ public class PlanScriptTests
                     JsonSerializer.Deserialize<string[]>(productOs));
             }
             Assert.Equal("!cancelled() && (needs.plan.outputs.app == 'true')", ((YamlMappingNode)jobs["app"])["if"].ToString());
-            Assert.Equal("!cancelled() && github.event_name != 'pull_request' && (needs.plan.outputs.app-installer == 'true')",
+            Assert.Equal("!cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && (needs.plan.outputs.app-installer == 'true')",
                 ((YamlMappingNode)jobs["app-installer"])["if"].ToString());
             Assert.Equal("${{ steps.whole-ring.outputs.base-known }}",
                 ((YamlMappingNode)select["env"])["BASE_KNOWN"].ToString());

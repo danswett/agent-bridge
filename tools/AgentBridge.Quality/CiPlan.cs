@@ -66,7 +66,7 @@ static partial class CiPlan
     // merely mentions the expression is not it (YAML comments never reach the parsed scalar).
     const string AppStepRun = "\"result=$((ConvertFrom-Json $env:NEEDS -AsHashtable).app.result ?? 'null')\" | Add-Content $env:GITHUB_OUTPUT";
     const string ConcurrencyGroup =
-        "${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}";
+        "${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'merge_group' && format('mq-{0}', github.event.merge_group.head_sha) || github.run_id) }}";
     const string CancelInProgress = "${{ github.event_name == 'pull_request' }}";
     // publish's own group, keeping every waiting publish (queue: max) where the default lets the
     // next to arrive replace the one waiting: a re-run of an old run could otherwise replace a
@@ -109,15 +109,15 @@ static partial class CiPlan
     }
 
     // Tiers (quality/README.md §4.9, #3209): a pull request runs only blocking legs, main both. A
-    // job with some post-merge legs lists them in its matrix include only off pull requests.
-    const string NotPullRequest = "github.event_name != 'pull_request'";
+    // job with some post-merge legs lists them in its matrix include only off pull requests and merge-queue groups.
+    const string NotPullRequest = "github.event_name != 'pull_request' && github.event_name != 'merge_group'";
     // A push on the release train may also leave the post-merge legs to the release dispatch (docs/design/validation-rings-and-release-train.md §3.10).
-    [GeneratedRegex(@"^\$\{\{ fromJSON\(format\('\[\{0\}\{1\}\]', '(?<blocking>[^']*)', github\.event_name != 'pull_request'(?: && !\(github\.event_name == 'push' && vars\.AB_CI_RELEASE_TRAIN == 'true' && needs\.plan\.outputs\.app-installer != 'true'\))? && ',(?<post>[^']*)' \|\| ''\)\) \}\}$")]
+    [GeneratedRegex(@"^\$\{\{ fromJSON\(format\('\[\{0\}\{1\}\]', '(?<blocking>[^']*)', github\.event_name != 'pull_request' && github\.event_name != 'merge_group'(?: && !\(github\.event_name == 'push' && vars\.AB_CI_RELEASE_TRAIN == 'true' && needs\.plan\.outputs\.app-installer != 'true'\))? && ',(?<post>[^']*)' \|\| ''\)\) \}\}$")]
     private static partial Regex TierInclude();
     [GeneratedRegex(@"\$\{\{ matrix\.([A-Za-z0-9_-]+) \}\}")]
     private static partial Regex MatrixName();
     static string PullRequestOff(IEnumerable<string> jobs) =>
-        $"${{{{ github.event_name == 'pull_request' && '{string.Join(" ", jobs)}' || '' }}}}";
+        $"${{{{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '{string.Join(" ", jobs)}' || '' }}}}";
 
     public static IReadOnlyList<Problem> Check(Catalog catalog, string yaml)
     {

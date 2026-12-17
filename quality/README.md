@@ -248,6 +248,11 @@ the same head, and so does every later push while it stays ready. A draft's gate
 ring 1's on the same head: nothing merges on the fast ring alone.
 A docs-only draft runs just `plan` and the gate.
 
+**A merge-queue group runs the fast ring too** (R0-light, [merge-queue.md](../docs/design/merge-queue.md) §3.2):
+`merge_group` (`checks_requested`) plans ring 0 over the group's `base_sha..head_sha`, hosted only,
+with nothing that releases, signs, builds installers, publishes, coalesces or writes a cache. Its
+gate reports as the required `quality-gate`: every PR in the group already passed ring 1 on its own head.
+
 Escalations within ring 1:
 
 - **Security-sensitive paths** (`security_sensitive: true` in the catalog: Transport, Local,
@@ -601,7 +606,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - `product`'s runners, from its selected suites' `platforms` (all three when the whole
      ring runs; only Linux on a draft);
    - the test filter `product` adds: ring 0's on a draft, none otherwise (ci.yml passes it
-     on only for a draft pull request, whatever the plan says).
+     on only for a draft pull request or a merge group, whatever the plan says).
 
    The jobs, and what each one's for (#459):
    - `app-pack` builds unsigned packages, publish folders, installer inputs and SBOMs once per attempt; uploads overwrite retained same-run artifacts.

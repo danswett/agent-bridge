@@ -5,7 +5,7 @@ public class CiPlanTests
     // ci.yml's wiring to the plan as the repository has it, cut down to two gated jobs.
     const string Wired = """
         concurrency:
-          group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
+          group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'merge_group' && format('mq-{0}', github.event.merge_group.head_sha) || github.run_id) }}
           cancel-in-progress: ${{ github.event_name == 'pull_request' }}
         jobs:
           plan:
@@ -69,13 +69,15 @@ public class CiPlanTests
     [InlineData("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", "cancel-in-progress: true", false)]
     [InlineData("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", "cancel-in-progress: false", false)]
     [InlineData("concurrency:", "x-concurrency:", false)]
+    // A merge-queue group has its own group by head commit, never cancelled by this workflow (docs/design/merge-queue.md).
+    [InlineData("|| github.event_name == 'merge_group' && format('mq-{0}', github.event.merge_group.head_sha) ", "", false)]
     [InlineData("format('{0}-{1}', github.workflow,", "format('{0}-{1}',   github.workflow,", true)]
     public void Ci_concurrency_gives_every_main_push_its_own_run_and_never_cancels_it(string from, string to, bool fine)
     {
         Assert.Contains(from, Wired, StringComparison.Ordinal);
         var problems = Check(Wired.Replace(from, to, StringComparison.Ordinal));
         string[] expected = fine ? [] : [
-            "ci.yml's concurrency isn't group ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}"
+            "ci.yml's concurrency isn't group ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'merge_group' && format('mq-{0}', github.event.merge_group.head_sha) || github.run_id) }}"
             + " with cancel-in-progress ${{ github.event_name == 'pull_request' }}"];
 
         Assert.Equal(expected, problems);
@@ -418,17 +420,17 @@ public class CiPlanTests
     }
 
     // Wired with tiers (#3209): app's win-arm64 leg and all of ha-integration are post-merge.
-    const string AppLegs = "'{\"runtime\":\"win-x64\"}', github.event_name != 'pull_request' && ',{\"runtime\":\"win-arm64\"}' || ''";
+    const string AppLegs = "'{\"runtime\":\"win-x64\"}', github.event_name != 'pull_request' && github.event_name != 'merge_group' && ',{\"runtime\":\"win-arm64\"}' || ''";
     const string HaGated = "needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.ha-integration == 'true'";
-    const string HaOff = "github.event_name != 'pull_request' && (" + HaGated + ")";
-    const string GateOff = "ci.yml quality-gate needs exactly one step env PR_OFF: ${{ github.event_name == 'pull_request' && '{0}' || '' }}, " +
+    const string HaOff = "github.event_name != 'pull_request' && github.event_name != 'merge_group' && (" + HaGated + ")";
+    const string GateOff = "ci.yml quality-gate needs exactly one step env PR_OFF: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '{0}' || '' }}, " +
         "so it doesn't wait on the post-merge jobs pull requests skip";
     static readonly string TierWired = Wired
         .Replace("    if: needs.plan.outputs.app == 'true'", "    if: needs.plan.outputs.app == 'true'\n    name: app (${{ matrix.runtime }})\n" +
             "    strategy:\n      matrix:\n        include: ${{ fromJSON(format('[{0}{1}]', " + AppLegs + ")) }}", StringComparison.Ordinal)
         .Replace("if: " + HaGated, "if: " + HaOff, StringComparison.Ordinal)
         .Replace("      app: ${{ needs.app.result }}", "      app: ${{ needs.app.result }}\n    steps:\n      - name: The check\n        env:\n" +
-            "          PR_OFF: ${{ github.event_name == 'pull_request' && 'ha-integration' || '' }}", StringComparison.Ordinal);
+            "          PR_OFF: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'ha-integration' || '' }}", StringComparison.Ordinal);
 
     [Theory]
     [InlineData("", "", new[] { "app (win-arm64)", "ha-integration" }, new string[0])]
@@ -441,17 +443,17 @@ public class CiPlanTests
         new[] { "ci.yml job app leaves app (win-arm64) to main, but the catalog doesn't make it post-merge" })]
     [InlineData("", "", new[] { "app (win-arm64)", "app (win-x86)", "ha-integration" },
         new[] { "the catalog makes app (win-x86) post-merge, but ci.yml job app has no such leg" })]
-    [InlineData(AppLegs, "'{\"runtime\":\"win-x64\"},{\"runtime\":\"win-arm64\"}', github.event_name != 'pull_request' && ',{\"runtime\":\"win-x86\"}' || ''",
+    [InlineData(AppLegs, "'{\"runtime\":\"win-x64\"},{\"runtime\":\"win-arm64\"}', github.event_name != 'pull_request' && github.event_name != 'merge_group' && ',{\"runtime\":\"win-x86\"}' || ''",
         new[] { "app (win-arm64)", "ha-integration" },
         new[] { "ci.yml job app runs post-merge leg app (win-arm64) on pull requests",
             "ci.yml job app leaves app (win-x86) to main, but the catalog doesn't make it post-merge" })]
     // A release-train push leaves the post-merge legs to the release dispatch unless the installers run (design §3.10): still the tier shape.
-    [InlineData("github.event_name != 'pull_request' && ',", "github.event_name != 'pull_request' && !(github.event_name == 'push' && vars.AB_CI_RELEASE_TRAIN == 'true' && needs.plan.outputs.app-installer != 'true') && ',",
+    [InlineData("github.event_name != 'pull_request' && github.event_name != 'merge_group' && ',", "github.event_name != 'pull_request' && github.event_name != 'merge_group' && !(github.event_name == 'push' && vars.AB_CI_RELEASE_TRAIN == 'true' && needs.plan.outputs.app-installer != 'true') && ',",
         new[] { "app (win-arm64)", "ha-integration" }, new string[0])]
-    [InlineData("github.event_name != 'pull_request' && ',", "github.event_name != 'pull_request' && !(github.event_name == 'push' && vars.AB_CI_RELEASE_TRAIN == 'true') && ',",
+    [InlineData("github.event_name != 'pull_request' && github.event_name != 'merge_group' && ',", "github.event_name != 'pull_request' && github.event_name != 'merge_group' && !(github.event_name == 'push' && vars.AB_CI_RELEASE_TRAIN == 'true') && ',",
         new[] { "app (win-arm64)", "ha-integration" },
         new[] { "ci.yml job app has post-merge legs in the catalog, but which legs pull requests run can't be told: give its matrix include the tier shape" })]
-    [InlineData("github.event_name != 'pull_request' && ',", "github.event_name == 'push' && ',", new[] { "app (win-arm64)", "ha-integration" },
+    [InlineData("github.event_name != 'pull_request' && github.event_name != 'merge_group' && ',", "github.event_name == 'push' && ',", new[] { "app (win-arm64)", "ha-integration" },
         new[] { "ci.yml job app has post-merge legs in the catalog, but which legs pull requests run can't be told: give its matrix include the tier shape" })]
     public void Pull_requests_skip_exactly_the_catalog_post_merge_jobs_and_legs(string from, string to, string[] tierJobs, string[] expected)
     {
@@ -716,7 +718,7 @@ public class CiPlanTests
         var installerNeeds = Assert.IsType<YamlDotNet.RepresentationModel.YamlSequenceNode>(installer["needs"]);
         Assert.Equal(new[] { "plan", "app-pack" },
             installerNeeds.Children.Select(n => n.ToString()));
-        Assert.StartsWith("!cancelled() && github.event_name != 'pull_request' && (", installer["if"].ToString(), StringComparison.Ordinal);
+        Assert.StartsWith("!cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && (", installer["if"].ToString(), StringComparison.Ordinal);
         var strategy = (YamlDotNet.RepresentationModel.YamlMappingNode)installer["strategy"];
         var matrix = (YamlDotNet.RepresentationModel.YamlMappingNode)strategy["matrix"];
         var legs = (YamlDotNet.RepresentationModel.YamlSequenceNode)matrix["include"];

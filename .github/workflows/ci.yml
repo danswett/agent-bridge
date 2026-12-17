@@ -14,6 +14,10 @@ on:
   # By hand, only as a release of main's head: Quality's critical fix (critical-release with a reason; docs/app-windows.md,
   # "Spacing"), or the release dispatch (release: dev or train; docs/design/validation-rings-and-release-train.md §3.10). The plan
   # job refuses anything else. The apt fallback proof is full.yml's. A run by hand writes no cache and runs every job (the whole ring).
+  # The merge queue (docs/design/merge-queue.md, slice 1): a group's commit runs R0-light, the fast ring a draft gets (ring 0
+  # over base_sha..head_sha), hosted only, and nothing that releases, signs, packages, publishes, coalesces or writes a cache.
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
     inputs:
       release:
@@ -54,7 +58,7 @@ permissions:
 # and publish's checks keep releases in version and commit order (publish-gate). A re-run (attempt 2 on) has a group of
 # its own too, its run id, never cancelled.
 concurrency:
-  group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
+  group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'merge_group' && format('mq-{0}', github.event.merge_group.head_sha) || github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -67,12 +71,12 @@ env:
   # which also needs the app built here): only then is the host a release build, whose Home
   # Assistant connector may write to a real Home Assistant (design G6). Every pull request and
   # fork builds a dev host.
-  APP_RELEASE: ${{ github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' }}
+  APP_RELEASE: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' }}
   # 'true' when this run's package is to be signed with Azure Artifact Signing (#734): the publish
   # path, once the owner has set the repository variable APP_SIGNING to 'true' (docs/app-windows.md,
   # Signing). Then a package that is not signed by the pinned publisher fails the run rather than
   # going out unsigned. Until then, and on every pull request and fork, packages are unsigned.
-  APP_SIGNING: ${{ github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true' }}
+  APP_SIGNING: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true' }}
 
 jobs:
   plan:
@@ -209,8 +213,8 @@ jobs:
           # number of commits back, so it fetches the whole history: commits and trees, without old file contents
           # (blob:none). Every plan step on a push reads names, trees and the checked-out files only (the selector's
           # name diffs, the catalog check, PR-result reuse's ls-tree), so the self-hosted clone stops paying for every blob.
-          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
-          filter: ${{ github.event_name == 'push' && 'blob:none' || '' }}
+          fetch-depth: ${{ (github.event_name == 'push' || github.event_name == 'merge_group') && '0' || '2' }}
+          filter: ${{ (github.event_name == 'push' || github.event_name == 'merge_group') && 'blob:none' || '' }}
       - name: Use the PR head only when its files equal the merge checkout
         id: reuse-head
         if: github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
@@ -270,11 +274,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TRAIN: ${{ vars.AB_CI_RELEASE_TRAIN }}
           COALESCE: ${{ vars.AB_CI_COALESCE }}
+          MQ_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           $roots = '^src/AgentBridge\.Transport/ProfileFolders\.cs$|^src/AgentBridge\.App\.Core/SelfTestShard\.cs$|^(\.github|quality|tools/AgentBridge\.Quality(?:Bootstrap)?|tests/AgentBridge\.Quality\.Tests|build)/|(^|/)(Directory\.[^/]+\.(props|targets)|[^/]+\.slnx?|global\.json|nuget\.config)$'
           $odd = '^"|[\x00-\x1f\x7f\uFFFD]'
           $base = 'HEAD^1'
           $known = $env:EVENT -eq 'pull_request'
+          # A merge-queue group diffs from the base its payload names (main's head when the group formed), never a guess.
+          $queued = $env:EVENT -eq 'merge_group'
+          if ($queued) {
+            if ($env:MQ_BASE -cnotmatch '^[0-9a-f]{40}$') { throw "merge_group base_sha '$env:MQ_BASE' is not a commit id" }
+            $base = $env:MQ_BASE; $known = $true
+          }
           if ($env:EVENT -eq 'push') {
             # First attempts run at once, so the first parent's own run is often still in progress here; a rerun of it counts too.
             # While the first parent's own run is in progress it will test the parent's change (never cancelled by a later
@@ -391,7 +402,7 @@ jobs:
           $changed = @((@($out) -join "`n") -split "`0" | Where-Object { $_ })
           $touched = @($changed | Where-Object { $_ -match $roots -or $_ -match $odd })
           # A run by hand, and main without a known base, run everything.
-          $whole = if (-not $known) { $true } elseif ($env:DRAFT -eq 'true') { $false } else { $touched.Count -gt 0 }
+          $whole = if (-not $known) { $true } elseif ($env:DRAFT -eq 'true' -or $queued) { $false } else { $touched.Count -gt 0 }
           "whole-ring=$($whole.ToString().ToLowerInvariant())" | Add-Content -Path $env:GITHUB_OUTPUT -Encoding utf8
           "base=$base" | Add-Content -Path $env:GITHUB_OUTPUT -Encoding utf8
           "base-known=$($known.ToString().ToLowerInvariant())" | Add-Content -Path $env:GITHUB_OUTPUT -Encoding utf8
@@ -560,7 +571,8 @@ jobs:
           $jobs = @($env:JOBS -split '\s+' | Where-Object { $_ })
           $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
           $compare = @(if ($ring -gt 1) { '--compare-ring1' })
-          if ($env:EVENT -eq 'pull_request' -and $env:DRAFT -eq 'true') {
+          # A draft and a merge-queue group run the fast ring (R0-light, docs/design/merge-queue.md §3.2).
+          if (($env:EVENT -eq 'pull_request' -and $env:DRAFT -eq 'true') -or $env:EVENT -eq 'merge_group') {
             dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll plan --pull-request --fast-ring --base $env:BASE --head HEAD --jobs $jobs
           } elseif ($env:EVENT -eq 'pull_request') {
             # A pull request leaves the windows-11-arm product leg to the schedule; packaging needs
@@ -857,8 +869,8 @@ jobs:
       WHOLE_SOLUTION: ${{ needs.plan.outputs.whole-solution }}
       PRODUCT_OS: ${{ matrix.os }}
       PRODUCT_SHARD: ${{ matrix.shard }}
-      # Ring 0's filter on a draft's fast ring, and nothing anywhere else, whatever the plan said.
-      TEST_FILTER: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && needs.plan.outputs.test-filter || '' }}
+      # Ring 0's filter on a draft's or a merge-queue group's fast ring, and nothing anywhere else, whatever the plan said.
+      TEST_FILTER: ${{ (github.event_name == 'pull_request' && github.event.pull_request.draft || github.event_name == 'merge_group') && needs.plan.outputs.test-filter || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1322,7 +1334,7 @@ jobs:
         include: >-
           ${{ fromJSON(format('[{0}{1}]',
           '{"runtime":"win-x64","runner":"windows-latest","out":"out/app","artifact":"agent-bridge-windows"}',
-          github.event_name != 'pull_request' && !(github.event_name == 'push' && vars.AB_CI_RELEASE_TRAIN == 'true' && needs.plan.outputs.app-installer != 'true') && ',{"runtime":"win-arm64","runner":"windows-11-arm","out":"out/app-arm64","artifact":"agent-bridge-windows-arm64"}' || '')) }}
+          github.event_name != 'pull_request' && github.event_name != 'merge_group' && !(github.event_name == 'push' && vars.AB_CI_RELEASE_TRAIN == 'true' && needs.plan.outputs.app-installer != 'true') && ',{"runtime":"win-arm64","runner":"windows-11-arm","out":"out/app-arm64","artifact":"agent-bridge-windows-arm64"}' || '')) }}
     runs-on: ${{ matrix.runner }}
     steps:
       - &app-checkout
@@ -1669,8 +1681,8 @@ jobs:
     # The existing install, architecture, distribution and installed-app checks remain intact.
     name: app-installer (${{ matrix.runtime }})
     needs: [plan, app-pack]
-    # Post-merge (quality/catalog.yml app suite, #3209): pull requests skip both installers.
-    if: "!cancelled() && github.event_name != 'pull_request' && (needs.plan.outputs.app-installer == 'true')"
+    # Post-merge (quality/catalog.yml app suite, #3209): pull requests and merge-queue groups skip both installers.
+    if: "!cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && (needs.plan.outputs.app-installer == 'true')"
     strategy:
       fail-fast: false
       matrix:
@@ -1796,7 +1808,7 @@ jobs:
     # The catalog check pins both links; !cancelled() replaces the implicit success().
     needs: [quality-gate, app-gate]
     if: >-
-      !cancelled() && github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && !(github.event_name == 'push' && vars.AB_CI_RELEASE_TRAIN == 'true') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge'
+      !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && !(github.event_name == 'push' && vars.AB_CI_RELEASE_TRAIN == 'true') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge'
       && needs.quality-gate.result == 'success' && needs.app-gate.result == 'success' && needs.app-gate.outputs.app == 'success'
     runs-on: ubuntu-latest
     permissions:
@@ -1834,8 +1846,8 @@ jobs:
     # Only a signing run enters the `signing` environment, the one subject the signing identity's
     # federated credential trusts (repo:danswett/agent-bridge:environment:signing), deployable from
     # main only. Without it this job's OIDC token signs in nowhere.
-    environment: ${{ (github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'signing' || '' }}
-    runs-on: ${{ (github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'windows-latest' || 'ubuntu-latest' }}
+    environment: ${{ (github.event_name != 'pull_request' && github.event_name != 'merge_group' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'signing' || '' }}
+    runs-on: ${{ (github.event_name != 'pull_request' && github.event_name != 'merge_group' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'windows-latest' || 'ubuntu-latest' }}
     permissions:
       contents: read
       id-token: write # azure/login's OIDC sign-in, used only when APP_SIGNING is 'true'
@@ -2578,8 +2590,8 @@ jobs:
         env:
           # The waiver's needs when it waived something, otherwise the real ones.
           NEEDS: ${{ steps.waiver.outputs.needs || toJSON(needs) }}
-          # Whole jobs the catalog makes post-merge: they skip pull requests, which aren't gated on them.
-          PR_OFF: ${{ github.event_name == 'pull_request' && 'app-installer' || '' }}
+          # Whole jobs the catalog makes post-merge: they skip pull requests and merge-queue groups, which aren't gated on them.
+          PR_OFF: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'app-installer' || '' }}
         run: |
           $needs = ConvertFrom-Json $env:NEEDS -AsHashtable
           foreach ($job in $needs.GetEnumerator()) { "$($job.Key): $($job.Value.result ?? 'null')" }

@@ -76,6 +76,8 @@ public sealed class PlanCommandTests : GitRepoTestBase
 
     [Theory]
     [InlineData("pull_request", "src/AgentBridge.App/View.cs", false, "fast")]
+    // A merge-queue group (no draft flag) runs exactly a draft's fast ring: PlanParity.tsv gives it the draft row's fingerprint.
+    [InlineData("merge_group", "src/AgentBridge.App/View.cs", false, "fast")]
     [InlineData("pull_request", "src/AgentBridge.App/View.cs", false, "")]
     [InlineData("pull_request", "docs/nested/guide.md", false, "")]
     [InlineData("pull_request", "quality/merge-rule.yml", true, "")]
@@ -187,7 +189,7 @@ public sealed class PlanCommandTests : GitRepoTestBase
             // Freeze the legacy output set for its byte fingerprints; new producer selection is tested above.
             child.Environment["JOBS"] = jobs.Replace(',', ' ');
             child.Environment["EVENT"] = eventName == "unknown-base" ? "push" : eventName;
-            child.Environment["DRAFT"] = ringOverride == "fast" ? "true" : "false";
+            child.Environment["DRAFT"] = eventName == "merge_group" ? "" : ringOverride == "fast" ? "true" : "false";
             child.Environment["WHOLE_RING"] = whole ? "true" : "false";
             child.Environment["BASE"] = baseRef;
             child.Environment["BASE_KNOWN"] = eventName == "unknown-base" ? "false" : "true";
