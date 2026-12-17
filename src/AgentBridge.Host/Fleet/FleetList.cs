@@ -838,9 +838,14 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         if (Seats is null) { throw new InvalidOperationException("refused: fleet.find roleId: this host reads no role seats"); }
         var seat = await Seats.ReadIdAsync(roleId, ct);
         if (seat.Error is { } why) { throw new InvalidOperationException($"refused: fleet.find roleId {roleId}: seat {why}"); }
-        return seat.HolderSessionId is { } holder && FleetSessionMatch.IsId(holder) && seat.Epoch >= 1 && seat.RoleId == roleId ? seat
+        return VerifiedHolder(seat, roleId) is not null ? seat
             : throw new InvalidOperationException($"refused: fleet.find roleId {roleId} has no holder");
     }
+
+    // The fleet.find {roleId} rule, shared with lead notify (#6866 slice 3): the seat's current holder, only when the read is
+    // clean, names a session id, carries an epoch, and is of exactly this roleId.
+    internal static string? VerifiedHolder(SeatHolder seat, string roleId) =>
+        seat is { Error: null, HolderSessionId: { } holder, Epoch: >= 1 } && FleetSessionMatch.IsId(holder) && seat.RoleId == roleId ? holder : null;
 
     // A row or coverage refusal may clear with the next publication, so it gets the same bounded backoff as an outage.
     internal static bool TransientLookup(Exception e) => e is IOException or HttpRequestException or TimeoutException or LiteFleetRoster.ReconnectPending

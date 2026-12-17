@@ -199,6 +199,22 @@ public sealed class RoleSeatClientTests
         return (time, relay, new RoleSeatClient(time, null, relay.Send));
     }
 
+    // #6866 slice 3: a launcher's held seat is what its launch records as leadRoleId; none for another session or once ended.
+    [Fact]
+    public async Task The_seat_a_session_holds_here_is_its_canonical_role_id_until_ended()
+    {
+        using var client = Fake().Item3;
+        Assert.Null(client.HeldBy(Session));
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        Assert.Equal(RoleSeatId.For(Role), client.HeldBy(Session));
+        Assert.Equal(RoleSeatId.For(Role), client.HeldBy(Session.ToUpperInvariant()));
+        Assert.Null(client.HeldBy("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"));
+        Assert.Null(await client.EndAsync(Role, Session));
+        Assert.Null(client.HeldBy(Session));
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        Assert.Equal(RoleSeatId.For(Role), client.HeldBy(Session));
+    }
+
     // Readers (#7046 at 174cca7e): a renewal refused not-allowed (the registry not yet republished after a reconnect) keeps the
     // binding and retries; only a whole lease without a renewal, or a final refusal, gives it up. The client's own 20 s timer
     // also renews as fake time advances.

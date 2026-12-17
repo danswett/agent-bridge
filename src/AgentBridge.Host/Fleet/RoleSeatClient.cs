@@ -58,6 +58,16 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
 
     public void Attach(RelayClient? connection) => Volatile.Write(ref relay, connection);
 
+    // #6866 slice 3: the canonical roleId of the one seat this session holds here now (not ending, not lapsed), recorded as a
+    // launch's leadRoleId. None when it holds none or more than one: a lead is never guessed.
+    public string? HeldBy(string sessionId)
+    {
+        var now = time.GetUtcNow();
+        var roles = held.Values.Where(b => string.Equals(b.SessionId, sessionId, StringComparison.OrdinalIgnoreCase) && !b.Ending && !b.Lapsed(now))
+            .Select(b => b.RoleId).Distinct(StringComparer.Ordinal).ToArray();
+        return roles is [var role] && RoleSeatId.IsCanonical(role) ? role : null;
+    }
+
     public async Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default)
     {
         var roleId = RoleSeatId.For(roleName);

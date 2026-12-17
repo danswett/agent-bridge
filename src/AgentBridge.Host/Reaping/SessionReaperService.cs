@@ -12,7 +12,13 @@ public sealed record SessionReaperEvidence(ReaperSnapshot Snapshot, IReadOnlyLis
 }
 internal sealed record SessionReaperHealthFact(SessionHealthIdentity Identity, SessionHealthObservation? Observation);
 public sealed record SessionReaperStaleIntent(string Session, string State, long Revision, DateTimeOffset EnteredAt,
-    string Operation, string Reason);
+    string Operation, string Reason)
+{
+    // notify-session only (#6866 slice 3): the exact lead it would go to, the seat it was resolved through, or why there is none.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Target { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? TargetRoleId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Undeliverable { get; init; }
+}
 public sealed record SessionReaperHealth(string Session, string? State, string Evidence, DateTimeOffset? Since,
     double? SecondsInState, string NextAction);
 public sealed record SessionReaperReceipt(int Schema, string Id, string Machine, DateTimeOffset At, string Mode,
@@ -38,6 +44,8 @@ public sealed class SessionReaperService : IAsyncDisposable
     int started, disposed;
     public event Action<SessionReaperReceipt>? Completed;
     internal Func<IReadOnlyList<string>?>? ReadStopIntents { get; set; }
+    // Resolves a session's launch lead for its notify-session intent (#6866 slice 3); null: intents name no target.
+    internal Func<string, CancellationToken, Task<LeadNoticeRoute?>>? RouteLead { get; set; }
 
     public SessionReaperService(string folder, string machine, Func<CancellationToken, Task<SessionReaperEvidence>> read,
         Func<SessionReaperSettings> settings, Action<string> log, TimeProvider? time = null, CancellationToken stopping = default)
@@ -109,7 +117,7 @@ public sealed class SessionReaperService : IAsyncDisposable
                     Kept = SessionReaperPolicy.Plan(snapshot, clock.GetUtcNow(), config.ProtectedIds, config.ProtectedNames, evidence.StopIntents)
                         .Select(row => row.Eligible ? row with { Eligible = false, Reason = "dry-run: eligible" } : row).ToArray(),
                 };
-                if (config.StalePolicy) { (receipt, nextStale) = PlanStale(receipt, evidence.Health); }
+                if (config.StalePolicy) { (receipt, nextStale) = PlanStale(receipt, evidence.Health); receipt = await RouteNoticesAsync(receipt, token); }
                 else { staleHealth.Clear(); }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested || stop.IsCancellationRequested) { throw; }
@@ -149,6 +157,20 @@ public sealed class SessionReaperService : IAsyncDisposable
         // A cycle that ends without a written receipt leaves a gap; no state age may cross it.
         catch { staleHealth.Clear(); throw; }
         finally { gate.Release(); }
+    }
+
+    // Still dry-run: the lead each notice would reach is recorded, and nothing is sent.
+    async Task<SessionReaperReceipt> RouteNoticesAsync(SessionReaperReceipt receipt, CancellationToken token)
+    {
+        if (RouteLead is not { } route || receipt.Stale is not { Count: > 0 } stale) { return receipt; }
+        var routed = new List<SessionReaperStaleIntent>(stale.Count);
+        foreach (var intent in stale)
+        {
+            if (intent.Operation != "notify-session" || await route(intent.Session, token) is not { } lead) { routed.Add(intent); continue; }
+            routed.Add(intent with { Target = lead.Session, TargetRoleId = lead.RoleId, Undeliverable = lead.Undeliverable });
+            if (lead.Undeliverable is { } why) { log($"session reaper stale dry-run: notice for {intent.Session} undeliverable: {why}"); }
+        }
+        return receipt with { Stale = routed };
     }
 
     // Proposals only: the shared planner's intents are recorded, never probed, marked, sent or ended.

@@ -643,6 +643,36 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Assert.Equal(2, json.RootElement.GetProperty("stale").GetArrayLength());
     }
 
+    // #6866 slice 3 (audit R10): the notify-session intent names where the notice would go, through the launch's leadRoleId; still nothing is sent.
+    [Fact]
+    public async Task A_stale_notice_records_its_routed_lead_or_why_it_is_undeliverable()
+    {
+        LeadNoticeRoute? route = new("22222222-2222-4222-8222-222222222222", "77777777-7777-4777-8777-777777777777");
+        var asked = new List<string>();
+        await using var service = Service(_ => Task.FromResult(Unresponsive()), () => Settings with { StalePolicy = true });
+        service.RouteLead = (session, _) => { asked.Add(session); return Task.FromResult<LeadNoticeRoute?>(route); };
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var routed = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Equal([Target.Session], asked);
+        Assert.Equal((null, null, null), (routed.Stale![0].Target, routed.Stale[0].TargetRoleId, routed.Stale[0].Undeliverable));
+        Assert.Equal(("22222222-2222-4222-8222-222222222222", "77777777-7777-4777-8777-777777777777", (string?)null),
+            (routed.Stale[1].Target, routed.Stale[1].TargetRoleId, routed.Stale[1].Undeliverable));
+        using (var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "reaper", "receipts", routed.Id + ".json"))))
+        {
+            Assert.False(json.RootElement.GetProperty("stale")[0].TryGetProperty("target", out _));
+            Assert.Equal("77777777-7777-4777-8777-777777777777", json.RootElement.GetProperty("stale")[1].GetProperty("targetRoleId").GetString());
+        }
+
+        route = new(null, "77777777-7777-4777-8777-777777777777", "no verified holder");
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var dead = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        var notice = Assert.Single(dead.Stale!, intent => intent.Operation == "notify-session");
+        Assert.Equal(((string?)null, "no verified holder"), (notice.Target, notice.Undeliverable));
+        Assert.Contains(log, line => line == $"session reaper stale dry-run: notice for {Target.Session} undeliverable: no verified holder");
+        Assert.Empty(dead.Ended);
+    }
+
     [Fact]
     public async Task Health_visibility_records_state_age_and_next_action_but_clears_age_after_missing_evidence()
     {
