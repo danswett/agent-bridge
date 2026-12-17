@@ -128,6 +128,11 @@ error too, so an ordinary end never terminates a parked lane.
 `fleet launch` takes flags, or `--json <path|->` with the same fields. Unknown
 fields, enum values and versions exit 2. An empty or syntactically invalid `--json` path also
 emits a structured `bad-argument` refusal (exit 2) without contacting the host.
+A `--json` launch takes the same defaults as flags: no `version` is 1 and no `grant` is the
+all-zero (grantless) grant. A `bad-argument` refusal names its first offending JSON field or
+flag when one is known, as `"field"` in the object and a `fleet launch: bad field <name>` line on
+stderr; a field that breaks a `resume` or `headless` rule is reported as `resume` or `headless`.
+A serializer's own message is never shown.
 
 With flags, `--prompt-file <path|->` supplies the opening prompt instead of
 `--prompt`; `-` reads stdin. It cannot be combined with `--prompt` or `--json`.

@@ -37,7 +37,13 @@ internal sealed record FleetLaunchContext(FleetLaunchInput Input, GrantSubject S
     // Phase 1 (#6382): no grant named; admitted only while agents.restrictions is off, with no grant counters.
     public bool Ungranted => Input.Grant == Guid.Empty;
 }
-internal sealed class FleetLaunchDenied(string reason) : InvalidOperationException(reason);
+// Field names the offending launch field or flag of a bad-argument refusal when one is known. It can come from remote JSON, so only a short
+// ASCII alphanumeric name (after any leading dashes) is kept.
+internal sealed class FleetLaunchDenied(string reason, string? field = null) : InvalidOperationException(reason)
+{
+    public string? Field { get; } = field is { Length: > 0 and <= 40 } && field.TrimStart('-') is { Length: > 0 } bare
+        && bare.All(char.IsAsciiLetterOrDigit) ? field : null;
+}
 
 public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string?> account, string device,
     AgentCredentials credentials, ISessionLauncher launcher, ProfileDisk? disk = null, Func<int, GrantProcessObservation>? inspect = null)
@@ -79,29 +85,47 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         catch (Exception e) when (e is FleetLaunchDenied or JsonException) { return null; }
     }
 
+    static readonly string[] Required = ["version", "request", "grant", "name", "workspace", "agent"];
+    // A bad launch is refused bad-argument naming its first offending field (FleetLaunchDenied.Field), never with a serializer's own text.
     internal static FleetLaunchInput Parse(JsonElement data)
     {
-        if (data.ValueKind != JsonValueKind.Object || ProtocolJson.ByteCount(data) > LaunchProtocol.MaxRequest
-            || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)) { throw new FleetLaunchDenied("bad-argument"); }
-        var input = data.Deserialize<FleetLaunchInput>(Json);
-        if (input is null || input.Version != 1 || input.Request == Guid.Empty || input.WatchUntil is not null && input.Grant != Guid.Empty
-            || string.IsNullOrWhiteSpace(input.Name) || input.Resume is null && string.IsNullOrWhiteSpace(input.Workspace)
-            || input.Resume is not null && (input.Grant != Guid.Empty || input.Workspace.Length != 0 || input.Isolated || input.Headless is not null
-                || input.DisplayRole is not null || input.SeatRole is not null || input.EndWhenIdle is not null || input.Claim is not null
-                || input.Resume.Length is 0 or > 128 || input.Resume.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_')))
-            || !LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal) || input.Permissions is not (null or "ask" or "allowAll")
-            || new[] { input.Model, input.Effort, input.Context }.Any(v => v is not null && !LaunchProtocol.IsTuning(v))
-            || input.LaunchProfile is not null && !Identity.IsValidProfile(input.LaunchProfile)
-            || input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null
-            || input.SeatRole is not null && (!LaunchProtocol.IsRole(input.SeatRole) || input.DisplayRole is null)
-            || input.Headless is not null && (input.Headless != true || input.Grant != Guid.Empty || input.Agent != "copilot" || input.Isolated
-                || input.Effort is not null || input.Context is not null)
-            || LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"),
-                Claim = input.Claim, DisplayRole = input.DisplayRole }) is not null)
-        { throw new FleetLaunchDenied("bad-argument"); }
-        if (LaunchProtocol.CheckEndWhenIdle(new LaunchRequest { Request = input.Request.ToString("D"),
-            EndWhenIdle = input.EndWhenIdle, DisplayRole = input.DisplayRole }) is not null) { throw new FleetLaunchDenied("bad-argument"); }
-        return input;
+        static FleetLaunchDenied Bad(string field) => new("bad-argument", field);
+        if (data.ValueKind != JsonValueKind.Object || ProtocolJson.ByteCount(data) > LaunchProtocol.MaxRequest) { throw Bad("launch"); }
+        if (data.EnumerateObject().GroupBy(p => p.Name).FirstOrDefault(g => g.Count() != 1) is { } twice) { throw Bad(twice.Key); }
+        if (Required.FirstOrDefault(name => !data.TryGetProperty(name, out _)) is { } absent) { throw Bad(absent); }
+        FleetLaunchInput? input;
+        try { input = data.Deserialize<FleetLaunchInput>(Json); }
+        catch (JsonException e) { throw Bad(e.Path is ['$', '.', .. var rest] ? rest.Split('.', '[')[0] : "launch"); }
+        return input is null ? throw Bad("launch") : Invalid(input) is { } field ? throw Bad(field) : input;
+    }
+
+    // The first field of a parsed launch that breaks a rule, or null.
+    static string? Invalid(FleetLaunchInput input)
+    {
+        if (input.Version != 1) { return "version"; }
+        if (input.Request == Guid.Empty) { return "request"; }
+        if (input.WatchUntil is not null && input.Grant != Guid.Empty) { return "watchUntil"; }
+        if (string.IsNullOrWhiteSpace(input.Name)) { return "name"; }
+        if (input.Workspace is null || input.Resume is null && string.IsNullOrWhiteSpace(input.Workspace)) { return "workspace"; }
+        // A resume reopens a stored session as it was, so any member it cannot carry refuses the resume itself.
+        if (input.Resume is { } resume && (resume.Length is 0 or > 128 || resume.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+            || input.Grant != Guid.Empty || !string.IsNullOrEmpty(input.Workspace) || input.Isolated || input.Headless is not null
+            || input.DisplayRole is not null || input.SeatRole is not null || input.EndWhenIdle is not null || input.Claim is not null))
+        { return "resume"; }
+        if (!LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal)) { return "agent"; }
+        if (input.Permissions is not (null or "ask" or "allowAll")) { return "permissions"; }
+        if (input.Model is not null && !LaunchProtocol.IsTuning(input.Model)) { return "model"; }
+        if (input.Effort is not null && !LaunchProtocol.IsTuning(input.Effort)) { return "effort"; }
+        if (input.Context is not null && !LaunchProtocol.IsTuning(input.Context)) { return "context"; }
+        if (input.LaunchProfile is not null && !Identity.IsValidProfile(input.LaunchProfile)) { return "launchProfile"; }
+        if (input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null) { return "displayRole"; }
+        if (input.SeatRole is not null && (!LaunchProtocol.IsRole(input.SeatRole) || input.DisplayRole is null)) { return "seatRole"; }
+        if (input.Headless is not null && (input.Headless != true || input.Grant != Guid.Empty || input.Agent != "copilot" || input.Isolated
+            || input.Effort is not null || input.Context is not null)) { return "headless"; }
+        if (LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"), Claim = input.Claim, DisplayRole = input.DisplayRole }) is not null)
+        { return "claim"; }
+        return LaunchProtocol.CheckEndWhenIdle(new LaunchRequest { Request = input.Request.ToString("D"),
+            EndWhenIdle = input.EndWhenIdle, DisplayRole = input.DisplayRole }) is not null ? "endWhenIdle" : null;
     }
     internal Task<FleetLaunchContext> PrepareAsync(AgentCredential caller, FleetLaunchInput input) =>
         PrepareAsync(Subject(credentials, account() ?? "", device, caller, input.Grant == Guid.Empty

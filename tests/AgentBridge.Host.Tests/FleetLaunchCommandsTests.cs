@@ -1013,6 +1013,65 @@ public sealed class FleetLaunchCommandsTests
             input: json.ToJsonString());
         Assert.Equal(2, result.Exit);
         Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
+        Assert.Equal(field, result.Json.GetProperty("field").GetString());
+        Assert.Contains($"fleet launch: bad field {field}", result.Error);
+    }
+
+    [Theory]
+    [InlineData("""{"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","workspace":"repo","agent":"claude"}""", "name")]
+    [InlineData("""{"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","name":"n","workspace":"repo","agent":"claude","agent":"copilot"}""", "agent")]
+    [InlineData("""{"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","name":"n","workspace":"repo","agent":"copilot","headless":true,"effort":"high"}""", "headless")]
+    [InlineData("""{"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","name":"n","workspace":"repo","agent":"claude","isolated":"yes"}""", "isolated")]
+    [InlineData("""{"request":""", "--json")]
+    [InlineData("""[1]""", "launch")]
+    public async Task Bad_json_names_its_field_without_serializer_text(string json, string field)
+    {
+        var result = await Run(["fleet", "launch", "--json", "-"], (_, _) => throw new Exception("must not connect"), input: json);
+        Assert.Equal((2, "bad-argument", field), (result.Exit, result.Json.GetProperty("reason").GetString(),
+            result.Json.GetProperty("field").GetString()));
+        Assert.Contains($"fleet launch: bad field {field}", result.Error);
+        Assert.DoesNotContain("Path:", result.Error);
+    }
+
+    [Theory]
+    [InlineData(new[] { "--wait", "0" }, "--wait")]
+    [InlineData(new[] { "--bogus", "x" }, "--bogus")]
+    [InlineData(new[] { "--target", "nowhere" }, "target")]
+    public async Task Bad_flags_name_their_flag(string[] extra, string field)
+    {
+        var result = await Run([.. Flags, .. extra], (_, _) => throw new Exception("must not connect"));
+        Assert.Equal((2, field), (result.Exit, result.Json.GetProperty("field").GetString()));
+        Assert.Contains($"fleet launch: bad field {field}", result.Error);
+    }
+
+    [Fact]
+    public async Task A_field_name_from_input_is_kept_only_when_short_and_plain()
+    {
+        var result = await Run(["fleet", "launch", "--json", "-"], (_, _) => throw new Exception("must not connect"),
+            input: """{"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","name":"n","workspace":"repo","agent":"claude","bad field\n":1,"bad field\n":2}""");
+        Assert.Equal(2, result.Exit);
+        Assert.False(result.Json.TryGetProperty("field", out _));
+        Assert.DoesNotContain("bad field", result.Error);
+    }
+
+    [Fact]
+    public async Task Json_without_grant_or_version_launches_grantless_version_1()
+    {
+        var expected = Input with { Grant = Guid.Empty };
+        var launches = 0;
+        var result = await Run(["fleet", "launch", "--json", "-"], (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch)
+            {
+                launches++;
+                Assert.Equal(expected, Assert.IsType<FleetLaunchInput>(data));
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)(Receipt(true) with { Grant = Guid.Empty }) : new { }, ProtocolJson.Options));
+        }, input: $$"""{"request":"{{Request}}","name":"{{Input.Name}}","workspace":"repo","agent":"claude"}""");
+        Assert.Equal(0, result.Exit);
+        Assert.Equal(1, launches);
+        Assert.False(result.Json.TryGetProperty("field", out _));
     }
 
     [Theory]
