@@ -158,6 +158,8 @@ export class LaunchPanel {
   #probeVisibility = null;
   #target = null;
   #options = null;
+  // Each agent's own Headless tick: Copilot's ticked by default (owner decision, Dec 15: headless by default); Codex's an explicit choice.
+  #headlessFor = { copilot: true, codex: false };
   // When #options was read from its machine (ms), for the age shown beside them.
   #optionsAt = 0;
   // Sessions the account's other machines offer: [{ hostId, machineName, key, resumable }].
@@ -266,10 +268,11 @@ export class LaunchPanel {
     e.permissions = h('select', { name: 'permissions' },
       h('option', { value: ASK }, 'Ask permission'),
       h('option', { value: ALLOW_ALL }, 'Allow all'));
-    // The Headless tick (session-adoption.md section 4), as the desktop Launch form has it: no console, its input its inbox. Ticked by
-    // default (owner decision, Dec 15: headless by default).
-    e.headless = h('input', { type: 'checkbox', name: 'headless', onchange: () => this.#drawHeadless() });
-    e.headless.checked = true;
+    // The Headless tick (session-adoption.md section 4), as the desktop Launch form has it: no console, its input its inbox. It reads the
+    // agent picked, each keeping its own (#headlessFor).
+    e.headless = h('input', { type: 'checkbox', name: 'headless', onchange: () => { this.#headlessFor[e.agent.value] = e.headless.checked; this.#drawHeadless(); } });
+    // Plan mode (owner, Dec 16): an explicit choice for each launch, never a default.
+    e.plan = h('input', { type: 'checkbox', name: 'plan' });
     // May start agents (#2777): the session gets the agent launch scope. Ticked by default (owner ruling, Dec 14).
     e.mayStart = h('input', { type: 'checkbox', name: 'mayStart', onchange: () => { this.#mayStartEdited = true; this.#drawMore(); } });
     e.mayStart.checked = true;
@@ -295,6 +298,7 @@ export class LaunchPanel {
       context: field('Context', e.context, e.gone.context),
       permissions: field('Permissions', e.permissions),
       headless: h('label', { class: 'check launch-headless', hidden: true }, e.headless, ' Headless (no console: messages go to its inbox)'),
+      plan: h('label', { class: 'check launch-plan', hidden: true }, e.plan, ' Plan mode (Codex plans before it acts)'),
       mayStart: h('label', { class: 'check launch-may-start', hidden: true }, e.mayStart, ' May start agents (the session can start more sessions)'),
       role: field('Role (coordinators only)', e.role),
       // Where Headless or May start agents cannot apply, one line in its place says why (ui.md 6.15 rule 4, #7713).
@@ -318,7 +322,7 @@ export class LaunchPanel {
       h('summary', { 'aria-describedby': 'launch-more-description' }, h('span', { class: 'launch-more-title' }, 'More options'), e.moreSummary),
       e.moreDescription,
       h('div', { class: 'launch-more-body' },
-        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'headlessNote', 'mayStart', 'mayStartNote', 'role'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete] : [e.fields[name]])));
+        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'headlessNote', 'plan', 'mayStart', 'mayStartNote', 'role'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete] : [e.fields[name]])));
     e.more.open = this.#readMoreOpen();
     e.form = h('form', { class: 'launch-form', novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.#press(); } },
       e.fields.agent, e.fields.workspace, e.resumeLink, e.fields.prompt, e.fields.fleetName, e.more,
@@ -599,18 +603,23 @@ export class LaunchPanel {
     });
   }
 
-  // The Headless tick: only while the machine offers it, for a new Copilot session in a plain workspace (a new worktree is a console
-  // launch, so the tick hides there and sends nothing).
+  // The Headless tick: only while the machine offers it for the agent picked, for a new session in a plain workspace (a new worktree is a
+  // console launch, so the tick hides there and sends nothing). The top-level flag is Copilot's alone (a stated false wins); Codex's is
+  // only agents[codex].headless.
   #drawHeadless() {
     const e = this.els;
     const o = this.#options;
     const worktree = o?.workspaces.find((w) => w.label === e.workspace.value)?.isolate === true;
     const agent = this.#agent(e.agent.value);
-    e.fields.headless.hidden = !(o?.headless && !this.#resumable() && agent?.id === 'copilot' && !worktree);
+    const offered = agent?.id === 'copilot' ? (o?.headless ?? agent.headless) === true : agent?.id === 'codex' && agent.headless;
+    e.fields.headless.hidden = !(offered && !this.#resumable() && !worktree);
+    e.headless.checked = this.#headlessFor[agent?.id] === true;
+    // Offered on this machine for some agent: Copilot by the top-level flag (or its own), Codex only by its own.
+    const anyOffered = o && ((o.headless ?? this.#agent('copilot')?.headless) === true || this.#agent('codex')?.headless === true);
     const why = !o || !e.fields.headless.hidden ? ''
-      : !o.headless ? `Headless isn't available on ${this.#target?.machineName || 'this machine'}.`
+      : !anyOffered ? `Headless isn't available on ${this.#target?.machineName || 'this machine'}.`
         : this.#resumable() ? "Headless isn't available for a resumed session."
-          : agent?.id !== 'copilot' ? `Headless isn't available for ${agent?.label ?? 'this agent'}.`
+          : !offered ? `Headless isn't available for ${agent?.label ?? 'this agent'}.`
             : "Headless isn't available for an isolated workspace.";
     if (e.fields.headlessNote.textContent !== why) { e.fields.headlessNote.textContent = why; }
     e.fields.headlessNote.hidden = !why;
@@ -618,6 +627,10 @@ export class LaunchPanel {
     // refuses them), so the form shows what the session gets; unticking shows them again with what was picked.
     const ticked = !e.fields.headless.hidden && e.headless.checked;
     for (const axis of ['effort', 'context']) { e.fields[axis].hidden = !e.fields[axis].dataset.offered || ticked; }
+    // Plan mode only for a ticked headless Codex launch the host offers it for. Unticked whenever it hides, so it never goes with a launch
+    // it was not picked in sight for.
+    e.fields.plan.hidden = !(ticked && agent?.id === 'codex' && agent.plan);
+    if (e.fields.plan.hidden) { e.plan.checked = false; }
     // A headless session takes no agent launch scope (the host refuses one): the tick hides while Headless is ticked, keeping its choice.
     const resume = this.#resumable();
     const mayStart = o?.agentLaunch && !resume && agent?.kind !== 'codex';
@@ -850,6 +863,8 @@ export class LaunchPanel {
     if (e.prompt.value.trim()) { launch.prompt = e.prompt.value; }
     if (!e.fields.fleetName.hidden && e.fleetName.value.trim()) { launch.fleetName = e.fleetName.value.trim(); }
     if (!e.fields.headless.hidden && e.headless.checked) { launch.headless = true; }
+    // Omitted unless ticked, never false: a host from before the field sees the request it always saw.
+    if (!e.fields.plan.hidden && e.plan.checked) { launch.plan = true; }
     if (!e.fields.role.hidden && e.role.value.trim()) { launch.coordinatorRole = e.role.value.trim(); }
     if (!e.fields.mayStart.hidden && e.mayStart.checked) { launch.agentScope = AGENT_SCOPE_LAUNCH; }
     return launch;
@@ -872,6 +887,9 @@ export class LaunchPanel {
       ?? (launch.fleetName != null ? this.#nameProblem(launch.fleetName)?.replace(/^./, (c) => c.toLowerCase()).replace(/\.$/, '') ?? null : null)
       ?? (launch.headless && this.#options.workspaces.find((w) => w.label === launch.workspace)?.isolate
         ? 'a headless session runs in an approved folder itself, not a new worktree; pick another workspace or untick Headless' : null)
+      // The host refuses it (nothing answers a headless Codex session's approval requests yet): said here, the permissions left as picked.
+      ?? (launch.headless && launch.agent === 'codex' && launch.permissions !== ALLOW_ALL
+        ? 'a headless Codex session needs permissions “Allow all” for now: nothing answers its approval requests yet' : null)
       ?? (agent?.needsPrompt && !launch.resume && !launch.transfer && !launch.prompt ? `${agent.label} starts its session only on a first message; give it a prompt` : null);
     if (problem) {
       this.#local({ text: `Not launched: ${sentence(problem)}`, tone: 'bad' });
@@ -1214,14 +1232,12 @@ export class LaunchPanel {
     this.#track(hostId, entry);
     this.#show(entry);
     this.#drawTrust();
-    // As on the desktop: off after a send that failed or a launch the machine refused, so the next press is a console session unless ticked again (Try again resends
-    // the launch as it was); ticked again after a launch starts.
-    if (entry?.state === 'failed' || (entry?.state === 'done' && entry.outcome === 'refused')) { this.els.headless.checked = false; this.#drawHeadless(); }
-    if (entry?.state === 'done' && ['started', 'unconfirmed'].includes(entry.outcome)) {
-      if (!this.#mayStartEdited) { this.els.mayStart.checked = true; }
-      this.els.headless.checked = true;
-      this.#drawHeadless();
-    }
+    // As on the desktop: Copilot's is off after a send that failed or a launch the machine refused, so the next press is a console session
+    // unless ticked again (Try again resends the launch as it was), and ticked again after a launch starts. Codex's is off after either.
+    const failed = entry?.state === 'failed' || (entry?.state === 'done' && entry.outcome === 'refused');
+    const started = entry?.state === 'done' && ['started', 'unconfirmed'].includes(entry.outcome);
+    if (started && !this.#mayStartEdited) { this.els.mayStart.checked = true; }
+    if (failed || started) { this.#headlessFor = { copilot: started, codex: false }; this.#drawHeadless(); }
     if (entry?.state !== 'done') { return; }
     if (entry.outcome === 'started') { this.els.prompt.value = ''; this.els.role.value = ''; this.#drawCount(); this.#clearName(entry.answer?.fleetName); this.#openSession(false); }
     // What it offers has changed: a resumed session is no longer resumable, a worktree counts. A

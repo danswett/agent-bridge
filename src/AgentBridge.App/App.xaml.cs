@@ -172,6 +172,7 @@ public partial class App : Application
                 Capabilities = () => conn.Capabilities,
                 MachineName = () => m?.Name,
                 ShowMachine = () => self?.ShowMachines == true,
+                MachineNameOf = id => self?.MachineNameOf(id),
                 ReadOnlyWhy = readOnlyWhy,
                 ShowDetail = () => prefs.ShowDetail,
                 ReturnSends = () => prefs.ReturnSends,
