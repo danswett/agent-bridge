@@ -924,6 +924,18 @@ async Task<int> ServeAsync(HostHandover handover)
         Path.Combine(Path.GetDirectoryName(identity.Folder) ?? Identity.DefaultRoot, "app"), log: Log);
     using var haltHttp = new HttpClient();
     var haltSource = new GitHubHaltListSource(haltHttp, haltDiscovery);
+    // U7d: with the app closed, Install between turns is carried out here (HeadlessInstall), through the host-only switch only.
+    // A read-only host updates too: read-only withholds what other devices may do (the buttons above), not the person's own
+    // choice here, so it gets an updater of its own that never stops the host (it installs only through the switch).
+    if ((hostUpdates as VelopackHostUpdates ?? (OperatingSystem.IsWindows() ? new VelopackHostUpdates(Path.GetDirectoryName(identity.Folder) ?? Identity.DefaultRoot, profile, () => { }, Log) : null))
+        is { } unasked)
+    {
+        var appFolder = Path.Combine(Path.GetDirectoryName(identity.Folder) ?? Identity.DefaultRoot, "app");
+        _ = new HeadlessInstall(ct => unasked.CheckAsync(ct), (r, ct) => unasked.DownloadAsync(r, _ => { }, ct), unasked.SwitchUnaskedAsync, haltSource.ReadSnapshotAsync,
+            () => HeadlessInstall.Chosen(Path.Combine(appFolder, $"{profile}-settings.json"))
+                ?? (HeadlessInstall.AppRuns(Path.Combine(appFolder, "runs", profile)) ? "app-running" : null),
+            Log).RunAsync(stop.Token);
+    }
     var updates = new UpdateService(HostVersion(), Log)
     {
         ReadHaltPolicy = haltSource.ReadSnapshotAsync,
