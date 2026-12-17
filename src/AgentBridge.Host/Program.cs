@@ -1260,6 +1260,8 @@ async Task<int> ServeAsync(HostHandover handover)
     fleetPublication.Changed += control.Refresh;
     // The roster changing changes who the app's Settings lists (#972).
     personRoster.Changed += control.Refresh;
+    // An inbox store fault raised or cleared (#7788) changes the Settings host line.
+    hostInbox.Changed += control.Refresh;
     LocalServer? local = null;
     var liteLink = new AgentBridge.Host.Lite.RelayLiteLink(service.LiteReceiver, identity.Key.Public, () => identity.Account?.AccountId ?? "");
     // Both readers count into one accumulator, so RosterStats sees every roster read once.
@@ -1386,7 +1388,8 @@ async Task<int> ServeAsync(HostHandover handover)
             keeperRegister: new KeeperRegisterOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Registration,
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
-                committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel))), Log); }
+                committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))),
+            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel))), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);
