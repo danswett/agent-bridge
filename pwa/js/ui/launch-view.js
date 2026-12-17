@@ -301,7 +301,7 @@ export class LaunchPanel {
       h('summary', { 'aria-describedby': 'launch-more-description' }, h('span', { class: 'launch-more-title' }, 'More options'), e.moreSummary),
       e.moreDescription,
       h('div', { class: 'launch-more-body' },
-        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete] : [e.fields[name]])));
+        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'plan'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete] : [e.fields[name]])));
     e.more.open = this.#readMoreOpen();
     e.form = h('form', { class: 'launch-form', novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.#press(); } },
       e.fields.agent, e.fields.workspace, e.resumeLink, e.fields.prompt, e.fields.fleetName, e.more,
@@ -636,6 +636,7 @@ export class LaunchPanel {
     }
     if (e.permissions.value !== ALLOW_ALL) { parts.push(label(e.permissions)); }
     if (!e.fields.headless.hidden && !e.headless.checked) { parts.push('Headless off'); }
+    if (!e.fields.plan.hidden && e.plan.checked) { parts.push('Plan mode'); }
     return parts;
   }
 
