@@ -426,6 +426,10 @@ public sealed partial class HaConnector
             await SayAsync(() => PublishUpdateAsync(time.GetUtcNow(), ct), "show the restart", ct);
             log($"Home Assistant connector: self-update: restarting into {release.Version}");
             await updates.ApplyAndRestartAsync(release);
+            // Handed over: this host is ended (the wait with it) once the update takes it. Still here past the wait, it was
+            // not restarted (a switch recovered to it): the attempt failed, and Install is free again.
+            await Task.Delay(options.UpdateRestartWait, time, ct);
+            throw new InvalidOperationException($"this host was not restarted into {release.Version} within {options.UpdateRestartWait.TotalMinutes:0} minutes");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception e)
