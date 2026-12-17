@@ -44,11 +44,12 @@ public sealed class OrderRoamingTests
         public bool Quiet = true;
         public int Redraws, Asked;
 
-        public Device(TimeProvider time)
+        public Device(TimeProvider time, string? bound = Account)
         {
             var key = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
             var p = key.ExportParameters(false);
             Identity = new(Codec.Hex(SHA256.HashData([4, .. p.Q.X!, .. p.Q.Y!]).AsSpan(0, 16)), key);
+            Order.UseAccount(bound);
             Order.Arrange(List);
             Roaming = new(Order, time, () => { Asked++; return Quiet; }, () => Redraws++, kept: Kept);
         }
@@ -60,6 +61,13 @@ public sealed class OrderRoamingTests
         {
             var r = Order.Arrange(List);
             return string.Join(",", r.Pinned.Select(e => e.Session.Id)) + "|" + string.Join(",", r.Sessions.Select(e => e.Session.Id));
+        }
+
+        // The order record as the relay holds it for account, opened with that account's key.
+        public async Task<string> Uploaded(Records records, string account)
+        {
+            var key = (await new AccountKeyring(records, Identity, account, Kept).PullAsync()).Key!;
+            return await new OrderSealer(key, account, Identity.DeviceId, new(key.Epoch), TimeProvider.System).Open(records.Rows["order/p1"].Body);
         }
     }
 
@@ -154,6 +162,66 @@ public sealed class OrderRoamingTests
         var (calls, puts) = (records.Calls, records.OrderPuts);
         time.Advance(TimeSpan.FromMinutes(1));
         Assert.Equal((false, false, calls, puts), (a.HoldsKey, a.Roaming.Running, records.Calls, records.OrderPuts));
+    }
+
+    // #759 W7: signing in to another account on this profile never uploads the first one's order under it.
+    [Fact]
+    public async Task Another_account_never_gets_this_accounts_order_and_it_comes_back_with_its_account()
+    {
+        var a = new Device(time);
+        a.Roaming.SetEnabled(true);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        var group = a.Order.Groups.Create("Private");
+        a.Order.Groups.SetGroup(K("b"), group);
+        a.Order.SetPinned(K("c"), true);
+        var puts = records.OrderPuts;
+        time.Advance(OrderRoaming.PushDelay);
+        await Until(() => records.OrderPuts > puts);
+        a.Roaming.SignedOut();
+
+        Records other = new();
+        a.Roaming.Connected(other, a.Identity, "67890");
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        Assert.Empty(a.Order.Groups.Items);
+        var x = SessionOrder.KeyOf("h2", "x");
+        a.Order.Arrange([new("h2", Make.Session("x", updated: Make.T0))]);
+        puts = other.OrderPuts;
+        a.Order.SetPinned(x, true);
+        time.Advance(OrderRoaming.PushDelay);
+        await Until(() => other.OrderPuts > puts);
+        var uploaded = await a.Uploaded(other, "67890");
+        Assert.Contains("h2", uploaded);
+        Assert.DoesNotContain("h1", uploaded);
+        Assert.DoesNotContain("Private", uploaded);
+        Assert.DoesNotContain(group, uploaded);
+
+        a.Roaming.SignedOut();
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        Assert.Equal(("Private", group, true, false), (Assert.Single(a.Order.Groups.Items).Name, a.Order.Groups.GroupOf(K("b")), a.Order.IsPinned(K("c")), a.Order.IsPinned(x)));
+        Assert.DoesNotContain("h2", await a.Uploaded(records, Account));
+    }
+
+    // An order kept before roaming knew accounts may be anyone's who used this profile: it stays on this device.
+    [Fact]
+    public async Task An_order_kept_before_roaming_knew_accounts_is_never_uploaded_and_is_drawn_again_when_off()
+    {
+        var a = new Device(time, bound: null);
+        a.Order.SetPinned(K("b"), true);
+        a.Roaming.SetEnabled(true);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        Assert.Equal(("|a,b,c", 1), (a.View(), a.Redraws));
+        var puts = records.OrderPuts;
+        a.Order.SetPinned(K("c"), true);
+        time.Advance(OrderRoaming.PushDelay);
+        await Until(() => records.OrderPuts > puts);
+        var uploaded = await a.Uploaded(records, Account);
+        Assert.Contains("\"0\\nc\"", uploaded);
+        Assert.DoesNotContain("\\nb", uploaded);
+        a.Roaming.SetEnabled(false);
+        Assert.Equal(("b|a,c", 2), (a.View(), a.Redraws));
     }
 
     [Fact]

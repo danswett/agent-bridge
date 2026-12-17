@@ -183,8 +183,13 @@ Anything that arrives is drawn only when `MainViewModel`'s list holds end. Turni
 or signing out forgets the epoch key and the floors. W6 keeps the epoch key across restarts in
 `FileKeyValueStore`, one DPAPI (CurrentUser) file per key under the app's data folder, and gives the
 keyring the device key as its public point and raw ECDH, so a TPM-held key unwraps without leaving
-the TPM. Known gaps:
-- The app does not start it yet. Activation lands with account scoping (W7), so one account's order is never resealed under another's key.
+the TPM. W7 scopes the roamed order to its account: pins, order, groups and memberships are
+stashed per account in the profile's order file, and roaming starts only on the connected account's
+own (empty if new), so signing in to another account never uploads the last one's order. Its order
+comes back when it signs in again. Switching off draws this device's own order again. An order
+saved before W7 is this device's own and is never uploaded. The switch stays global, which is safe
+because the swap happens before any sync. The app starts following the relay here, now that the
+order is scoped. Known gaps:
 - The relay has no record-change push yet, so `OnChanged` is not wired.
 - The floors are kept in memory only; the clock keeps a restarted device's counters ahead.
 

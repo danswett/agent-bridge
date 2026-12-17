@@ -73,6 +73,17 @@ public sealed class SessionOrder
         public List<string> CollapsedGroups { get; set; } = [];  // this device's, never roamed
         public string? GroupDeviceTag { get; set; }
         public JsonObject? Staged { get; set; }  // a synced record written but not yet drawn (OrderSync Write, before ReleaseBatch)
+        public string? Account { get; set; }  // whose Pinned, Order, GroupRecords, GroupListed and Staged these are; null is this device's own
+        public Dictionary<string, Scoped> Accounts { get; set; } = [];  // the others, set aside by UseAccount; "" is this device's own
+    }
+
+    sealed class Scoped
+    {
+        public List<string> Pinned { get; set; } = [];
+        public List<string> Order { get; set; } = [];
+        public GroupRecordSet GroupRecords { get; set; } = new();
+        public Dictionary<string, DateTimeOffset> GroupListed { get; set; } = [];
+        public JsonObject? Staged { get; set; }
     }
 
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -220,6 +231,39 @@ public sealed class SessionOrder
     }
 
     public SessionGroups Groups { get; }
+
+    // The order that roams is one account's (#759 W7): that account's order is drawn, and the one drawn before is set aside until its
+    // account comes back. Null is this device's own order, as kept before roaming knew accounts: it never roams. Sort, unread and
+    // collapse stay the device's. True when the drawn order changed.
+    public string? Account => state.Account;
+
+    public bool UseAccount(string? account)
+    {
+        if (state.Account == account) { return false; }
+        var g = state.GroupRecords;
+        state.Accounts ??= [];
+        state.Accounts[state.Account ?? ""] = new()
+        {
+            Pinned = state.Pinned, Order = state.Order, Staged = state.Staged, GroupListed = new(state.GroupListed),
+            GroupRecords = new() { Rows = g.Rows, Groups = new(g.Groups), Membership = new(g.Membership) },
+        };
+        var next = state.Accounts.Remove(account ?? "", out var s) ? s : new Scoped();
+        state.Account = account;
+        state.Pinned = (next.Pinned ?? []).Where(k => k is not null).Distinct(StringComparer.Ordinal).ToList();
+        state.Order = (next.Order ?? []).Where(k => k is not null && !state.Pinned.Contains(k)).Distinct(StringComparer.Ordinal).ToList();
+        state.Staged = next.Staged is null ? null : OrderMerge.MergeOrder(next.Staged, null);
+        g.Rows = OrderMerge.MergeOrder(new JsonObject { ["rows"] = next.GroupRecords?.Rows?.DeepClone() }, null)["rows"]!.AsObject();
+        foreach (var (to, from) in new[] { (g.Groups, next.GroupRecords?.Groups), (g.Membership, next.GroupRecords?.Membership) })
+        {
+            to.Clear();
+            foreach (var (k, v) in from ?? []) { if (v is not null) { to[k] = v; } }
+        }
+        state.GroupListed.Clear();
+        foreach (var (k, v) in next.GroupListed ?? []) { state.GroupListed[k] = v; }
+        (shownPinned, shownSessions, pending) = ([], [], new(StringComparer.Ordinal));
+        Save();
+        return true;
+    }
 
     // Collapse is this device's (session-order-roaming.md §3): kept in the local file beside the order, never in the group registers.
     public bool IsGroupCollapsed(string id) => state.CollapsedGroups.Contains(id) && Groups.Items.Any(g => g.Id == id);

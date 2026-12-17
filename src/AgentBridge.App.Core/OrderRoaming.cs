@@ -154,7 +154,8 @@ public enum OrderRoamState { Off, Waiting, Synced, NotFullySynced, Unavailable }
 
 // Your order roams on Windows (#759 W4), rule for rule pwa/js/order-roam-wire.js: on and connected, the
 // keyring, then a pull now and every PullEvery, an own edit pushed PushDelay after the last, and what
-// arrives drawn only while the list is quiet. Off or signed out forgets the key and the floors. Timers
+// arrives drawn only while the list is quiet. Off or signed out forgets the key and the floors. Each account roams
+// its own order, and off draws this device's own again (SessionOrder.UseAccount, #759 W7). Timers
 // fire off the UI thread, so their work goes through post. The relay sends no record-change push yet,
 // so OnChanged is not wired: the periodic pull stands in for it.
 public sealed class OrderRoaming
@@ -172,7 +173,7 @@ public sealed class OrderRoaming
     OrderFloors? floors;
     OrderSync? sync;
     int run;
-    bool starting;
+    bool starting, switched;
     ITimer? pushTimer, pullTimer;
 
     public OrderRoaming(SessionOrder order, TimeProvider time, Func<bool> quiet, Action redraw, Action<Action>? post = null, IKeyValueStore? kept = null)
@@ -200,7 +201,7 @@ public sealed class OrderRoaming
         if (on == Enabled) { return; }
         Enabled = on;
         if (on && where is not null) { _ = Begin(); }
-        else if (!on) { End(); Report(OrderRoamState.Off); _ = Stop(); }
+        else if (!on) { End(); Report(OrderRoamState.Off); _ = Stop(); Draw(order.UseAccount(null)); }
         Timers();
         Changed?.Invoke();
     }
@@ -230,7 +231,9 @@ public sealed class OrderRoaming
     // The list is quiet (MainViewModel's holds ended): what arrived is drawn now.
     public void Release()
     {
-        if (sync is not { } s || !quiet()) { return; }
+        if (!quiet()) { return; }
+        if (switched) { switched = false; redraw(); }
+        if (sync is not { } s) { return; }
         try { if (s.ReleaseBatch()) { redraw(); } }
         catch (Exception e) when (e is not OutOfMemoryException) { Report(OrderRoamState.NotFullySynced); }
     }
@@ -261,6 +264,8 @@ public sealed class OrderRoaming
     async Task Begin()
     {
         if (where is not { Account: { } account, Identity: { } identity, Records: var records }) { return; }
+        // Only the account's own order roams under it: never one kept for another account, nor this device's own (#759 W7).
+        Draw(order.UseAccount(account));
         var mine = ++run;
         starting = true;
         AccountKeyringPull got;
@@ -292,6 +297,13 @@ public sealed class OrderRoaming
         };
         if (state == OrderRoamState.Synced) { SyncedAt = time.GetUtcNow(); }
         Report(state, again: state == OrderRoamState.Synced);
+        Release();
+    }
+
+    // A switched order is drawn, like what arrives, once the list is quiet.
+    void Draw(bool changed)
+    {
+        switched |= changed;
         Release();
     }
 
