@@ -364,7 +364,7 @@ public sealed class UpdateObserverLoopTests : IDisposable
         var outcome = await Step();
 
         Assert.Equal("request-refused: " + why, outcome);
-        Assert.Equal(gap == "intent-exists" ? 2 : null, new WriterIntent(root, time).Read()?.Generation);
+        Assert.Null(new WriterIntent(root, time).Read());
         Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
     }
 
@@ -419,6 +419,26 @@ public sealed class UpdateObserverLoopTests : IDisposable
         Assert.Equal("request-refused: generation-not-newer", await Step());
     }
 
+    // An admitted helper that has not handed off yet keeps its turn while it runs (a request waits); once it has provably
+    // ended, its intent goes and the next request is admitted.
+    [Fact]
+    public async Task An_admitted_helper_keeps_its_turn_until_it_has_ended()
+    {
+        new UpdateObserver(root).Ready(Me(), Me());
+        Directory.CreateDirectory(Path.Combine(root, Next.Slot.RelativePath));
+        using (var held = Lock()) { new WriterIntent(root, time).Register(held, 500, 600, "0123456789abcdef0123456789abcdef", 2, () => null); }
+        running.Add((500, 600));
+        new UpdateRequest(root).Write(Asked());
+
+        Assert.Equal("helper-admitted", await Step());
+        Assert.True(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
+
+        running.Remove((500, 600));
+        Assert.Equal("intent-cleared", await Step());
+        Assert.Equal("admitted", await Step());
+        Assert.Equal(3, new WriterIntent(root, time).Read()!.Generation);
+    }
+
     // An acknowledgment that cannot be written never keeps a dead or expired owner's switch from its abort.
     [Theory]
     [InlineData(false, false)]
@@ -458,11 +478,13 @@ public sealed class UpdateObserverLoopTests : IDisposable
         var now = time.GetUtcNow();
         File.WriteAllText(Path.Combine(root, "writer-intent.json"), JsonSerializer.Serialize(new WriterIntent.Record(500, 600, Txn, 2, now, now + WriterIntent.UpdateBudget, now + WriterIntent.WriterBudget)));
         helperRunning = true;
+        running.Add((500, 600));
 
         Assert.Equal("helper-admitted", await Step());
         Assert.NotNull(new WriterIntent(root, time).Read());
 
         helperRunning = false;
+        running.Remove((500, 600));
         Assert.Equal("intent-cleared", await Step());
         Assert.Null(new WriterIntent(root, time).Read());
         Assert.Equal("idle", await Step());
