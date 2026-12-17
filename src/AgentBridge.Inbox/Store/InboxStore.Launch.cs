@@ -166,8 +166,68 @@ public sealed partial class InboxStore
         return true;
     });
 
+    // An app update's stop: every given keeper still registered to its named session is suspended in one transaction, or none is. Busy: the
+    // first of those sessions with a turn in flight (a live dispatch claim, or an operation admitted to its runtime and not yet processed);
+    // the update then waits. Once suspended no claim is made for the session (Transition), so no turn starts before its keeper ends.
+    public (string? Busy, IReadOnlyList<Guid> Suspended) SuspendAll(IReadOnlyCollection<(Guid Request, string Keeper)> keepers) => Progress(() =>
+    {
+        using var t = Begin();
+        var named = keepers.Select(k => Launch(k.Request) is { Registered: true, Session: { } session } row && row.Keeper == k.Keeper
+            ? (k.Request, k.Keeper, session) : default).Where(k => k.session is not null).ToList();
+        if (named.FirstOrDefault(k => InFlight(k.session)) is { session: { } busy }) { return (busy, (IReadOnlyList<Guid>)[]); }
+        foreach (var (request, keeper, session) in named)
+        {
+            Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", request, $"{LaunchRow.SuspendedMark} {session}", Guid.NewGuid(),
+                $"{keeper} {session}");
+        }
+        Commit();
+        return ((string?)null, (IReadOnlyList<Guid>)[.. named.Select(k => k.Request)]);
+    });
+
+    bool InFlight(string session) => Scalar<long>("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND" +
+        " (r.state IN ($1, $2, $3) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))", session, (int)Contract.ReceiptState.ProviderAdmitted,
+        (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied, (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching) > 0;
+
+    // Transition: a dispatch claim (queued, made reconciling) on a session whose launch is suspended or failed to resume.
+    bool ClaimHeld(Guid operationId) => Scalar<long>("SELECT count(*) FROM operations o JOIN launches l ON l.keeper IN ($1 || ' ' || o.session, $2 || ' ' || o.session)" +
+        " WHERE o.id = $0", operationId, LaunchRow.SuspendedMark, LaunchRow.FailedMark) > 0;
+
     public IReadOnlyList<(Guid Request, string Session)> SuspendedLaunches() => Rows($"SELECT request, keeper FROM launches WHERE keeper LIKE '{LaunchRow.SuspendedMark} %'",
         r => (r.GetGuid(0), r.GetString(1)[(LaunchRow.SuspendedMark.Length + 1)..]));
+
+    // Convert to headless: a typed session (its console still running, between turns) becomes a launch born suspended at this nonce, its
+    // input inbox-owned, in one transaction. The caller then stops the console and resumes the row like an update's (Resume, then the new
+    // keeper's Register). Refused when any launch named the session or it is inbox-owned already, so one session has one launch at most.
+    public string? Adopt(Guid requestId, Guid nonce, string session)
+    {
+        if (!Guid.TryParseExact(session, "D", out var id) || id.ToString("D") != session) { return "bad-session"; }
+        return Progress(() =>
+        {
+            using var t = Begin();
+            if (Scalar<long>("SELECT count(*) FROM launches WHERE request = $0", requestId) > 0) { return "known-request"; }
+            if (Scalar<long>("SELECT count(*) FROM launches WHERE keeper LIKE '% ' || $0", session) > 0) { return "session-named-elsewhere"; }
+            if (OwnerOf(session) == InputOwner.Inbox) { return "session-owned"; }
+            if (Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches) { return "backpressure: launches"; }
+            if (Scalar<long>("SELECT count(*) FROM sessions") >= MaxOwnedSessions) { return "backpressure: sessions"; }
+            if (Measure().Wal + LaunchWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
+            Exec("INSERT INTO launches VALUES($0, $1, $2, $3)", requestId, nonce, $"{LaunchRow.SuspendedMark} {session}", clock().UtcTicks);
+            Exec("INSERT INTO sessions VALUES($0, $1)", session, clock().UtcTicks);
+            Commit();
+            return (string?)null;
+        });
+    }
+
+    // The console did not stop: an adopted row still at its adopt nonce (never resumed) is given up, and the session's input is the console's
+    // again. The request never starts; converting again takes a new request. False once a resume turned the nonce over, or another state won.
+    public bool Unadopt(Guid requestId, Guid nonce) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Launch(requestId) is not { Suspended: true, Session: { } session } row || row.Nonce != nonce) { return false; }
+        Exec("UPDATE launches SET keeper = '' WHERE request = $0 AND nonce = $1", requestId, nonce);
+        Exec("DELETE FROM sessions WHERE session = $0", session);
+        Commit();
+        return true;
+    });
 
     // Before a suspended row's keeper is spawned again: the nonce that keeper is given (only it can register). False when the row is not suspended.
     public bool Resume(Guid requestId, Guid fresh) => Progress(() =>

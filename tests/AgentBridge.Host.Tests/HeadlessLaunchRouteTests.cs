@@ -150,6 +150,66 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
 
     const string Session = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 
+    sealed class Converting : IHeadlessLauncher
+    {
+        public bool Composed => true;
+        public readonly List<HeadlessSuspended> Adopted = [];
+        public readonly List<(HeadlessStart Start, string Session)> Resumed = [];
+        public string? AdoptAnswer, ResumeAnswer;
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
+        public string? Adopt(HeadlessSuspended s) { Adopted.Add(s); return AdoptAnswer; }
+        public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) { Resumed.Add((start, session)); return Task.FromResult(ResumeAnswer); }
+    }
+
+    // Convert to headless: a typed session is resumed by a keeper in its own folder, with its model, Allow all only as asked, at the depth
+    // it keeps (unknown, so 1). Nothing reaches its console unless headless and launching are on and the account passes; the exit adopts it; a console that stays is not resumed.
+    [Theory]
+    [InlineData("resumed", null)]
+    [InlineData("account", "no premium interactions left")]
+    [InlineData("off", "headless-unavailable")]
+    [InlineData("disabled", "kill-switch")]
+    [InlineData("stays", "console-did-not-exit")]
+    [InlineData("not-adopted", "its console exited but it was not adopted (backpressure: launches); resume it at the machine")]
+    [InlineData("resume-fails", "its keeper ended without loading the session")]
+    [InlineData("held-at-load", "its console exited but another process may hold it (other-holder); resume it at the machine")]
+    public async Task A_typed_session_converts_to_headless_through_its_console_exit_and_a_resume(string how, string? expected)
+    {
+        const string Typed = "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e";
+        var events = f.CopilotSession(Typed, 7200, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+        Resumable(Typed, app, "typed");
+        Fixture.Append(events, Copilot.Event("session.start", new { sessionId = Typed, selectedModel = "gpt-6.1-sol" }, 0));
+        f.Processes.Run(AgentKind.Copilot, 7200, "copilot", DateTimeOffset.UtcNow);
+        await source.RefreshAsync();
+        Assert.Equal(app, source.Get(Typed)?.Cwd);
+        var converting = new Converting { AdoptAnswer = how == "not-adopted" ? "backpressure: launches" : null, ResumeAnswer = how == "resume-fails" ? expected : null };
+        var launcher = Launcher(how == "disabled" ? Config(c => c with { Enabled = false }) : Config(), headless: converting, headlessOn: () => how != "off",
+            account: new Account(how == "account" ? LaunchAccount.Refuse("no premium interactions left") : LaunchAccount.Allowed("fake-pat-headless")));
+        var exits = new List<Guid>();
+
+        var result = await launcher.ToHeadlessAsync(Typed, allowAll: false, (key, adopt) =>
+        {
+            exits.Add(key);
+            if (how == "stays") { return Task.FromResult(new HeadlessExit(false, "console-did-not-exit")); }
+            f.Processes.Exit(AgentKind.Copilot, 7200);
+            // A runtime that resumed it after the exit check is fenced off from the keeper's load.
+            if (how == "held-at-load") { f.Processes.Run(AgentKind.Copilot, 7300, $"copilot --session-id {Typed}", DateTimeOffset.UtcNow); }
+            return Task.FromResult(new HeadlessExit(true, adopt()));
+        }, CancellationToken.None);
+
+        Assert.Equal(expected, result);
+        Assert.Equal(how is "account" or "off" or "disabled" ? 0 : 1, exits.Count);
+        Assert.Equal(how is "account" or "off" or "disabled" or "stays" ? 0 : 1, converting.Adopted.Count);
+        if (converting.Adopted is [var adopted]) { Assert.Equal(new HeadlessSuspended(exits[0], Typed, app, "gpt-6.1-sol", false, 1), adopted); }
+        var resumes = how is "resumed" or "resume-fails" ? 1 : 0;
+        Assert.Equal(resumes, converting.Resumed.Count);
+        if (converting.Resumed is [var (start, session)])
+        {
+            Assert.Equal((exits[0], Typed, app, "gpt-6.1-sol", false, 1), (start.Key, session, start.Directory, start.Model, start.AllowAll, start.Depth));
+            Assert.Equal("fake-pat-headless", start.Environment["COPILOT_GITHUB_TOKEN"]);
+        }
+        Assert.Empty(starter.Specs);
+    }
+
     // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
     sealed class Playing(Fixture f) : IHeadlessLauncher
     {

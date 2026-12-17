@@ -99,6 +99,45 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.False(store.Resume(request, Guid.NewGuid()));
     }
 
+    // Convert to headless: a typed session is adopted as a launch born suspended and inbox-owned, resumed like an update's; a console that does
+    // not stop gives the row up and hands the input back. A session any launch holds, or the inbox owns, is never adopted.
+    [Fact]
+    public async Task A_typed_session_is_adopted_suspended_once_and_undone_only_before_its_resume()
+    {
+        Restart();
+        var session = Guid.NewGuid().ToString("D");
+        var adopt = Guid.NewGuid();
+        Assert.Equal("bad-session", store!.Adopt(request, adopt, "not-a-session"));
+        Assert.Null(store.Adopt(request, adopt, session));
+        Assert.Equal((true, session, adopt), (store.Launch(request)!.Suspended, store.Launch(request)!.Session, store.Launch(request)!.Nonce));
+        Assert.Equal(InputOwner.Inbox, store.OwnerOf(session));
+        Assert.Equal((request, session), Assert.Single(store.SuspendedLaunches()));
+        Assert.Equal("known-request", store.Adopt(request, Guid.NewGuid(), Guid.NewGuid().ToString("D")));
+        Assert.Equal("session-named-elsewhere", store.Adopt(Guid.NewGuid(), Guid.NewGuid(), session));
+        await host.LaunchAsync(request); // a known request: never spawned by a launch, only by its resume
+        Assert.Empty(spawner.Spawned);
+
+        Assert.False(store.Unadopt(request, Guid.NewGuid()));
+        Assert.True(store.Unadopt(request, adopt));
+        Assert.Equal((true, InputOwner.Legacy), (store.Launch(request)!.GivenUp, store.OwnerOf(session)));
+        Assert.False(store.Unadopt(request, adopt));
+        Assert.Null(store.LaunchOf(session));
+
+        var again = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        Assert.Null(store.Adopt(again, second, session));
+        var resumed = Guid.NewGuid();
+        Assert.True(store.Resume(again, resumed));
+        Assert.False(store.Unadopt(again, second)); // resumed: the nonce turned over
+        Assert.Null(store.Register(again, resumed, "keeper-1"));
+        Assert.Null(store.NameSession(again, "keeper-1", session));
+        Assert.Equal(again, store.LaunchOf(session));
+
+        var owned = Guid.NewGuid().ToString("D");
+        Assert.Null(store.SetOwner(owned, InputOwner.Legacy, InputOwner.Inbox));
+        Assert.Equal("session-owned", store.Adopt(Guid.NewGuid(), Guid.NewGuid(), owned));
+    }
+
     // The keeper reconnect (Dec 14): a row a host restart left starting is given up after the grace, never replaced (its spawn parameters are
     // not persisted). Its late original is refused, its request answers host-restarted, and this incarnation's own launch is untouched.
     [Fact]
