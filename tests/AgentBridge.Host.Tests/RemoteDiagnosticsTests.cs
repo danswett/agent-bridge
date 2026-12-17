@@ -112,10 +112,11 @@ public sealed class RemoteDiagnosticsTests
         Assert.Contains("\"listP95Ms\":null", JsonSerializer.Serialize(bound, ProtocolJson.Options), StringComparison.Ordinal);
 
         diagnostics.BindRoster(() => throw new InvalidOperationException($"{Canary} {Token}"));
-        var failed = await diagnostics.SnapshotAsync(10, time.GetUtcNow());
-        Assert.Null(failed.Roster);
-        Assert.Contains("diagnostics: roster figures unavailable (InvalidOperationException)", lines);
-        Assert.DoesNotContain(lines, l => l.Contains(Canary, StringComparison.Ordinal));
+        var failed = await diagnostics.ReadAsync("device-a", 10);
+        Assert.Null(failed.Snapshot.Roster);
+        Assert.Empty(lines);
+        Assert.Contains("; roster figures unavailable (InvalidOperationException)", failed.Note, StringComparison.Ordinal);
+        Assert.DoesNotContain(Canary, failed.Note, StringComparison.Ordinal);
     }
 
     [Fact]

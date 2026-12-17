@@ -120,11 +120,12 @@ public sealed class RemoteDiagnostics
             try
             {
                 Gone(closed, linked.Token);
-                var (snapshot, journalFailure) = await ReadSnapshotAsync(entries, now, linked.Token).ConfigureAwait(false);
+                var (snapshot, journalFailure, rosterFailure) = await ReadSnapshotAsync(entries, now, linked.Token).ConfigureAwait(false);
                 Gone(closed, linked.Token);
                 var given = GivenUp;
                 return new Served(snapshot, $"diagnostics read by {peer[..Math.Min(8, peer.Length)]}: {snapshot.Journal.Entries.Count} journal entries"
                     + (journalFailure is null ? "" : $"; the journal could not be read ({journalFailure})")
+                    + (rosterFailure is null ? "" : $"; roster figures unavailable ({rosterFailure})")
                     + (given == 0 ? "" : $"; {given} given up since the host started"));
             }
             catch (OperationCanceledException)
@@ -145,16 +146,17 @@ public sealed class RemoteDiagnostics
     public async Task<DiagnosticsSnapshot> SnapshotAsync(int maxEntries, DateTimeOffset now, CancellationToken cancellationToken = default) =>
         (await ReadSnapshotAsync(maxEntries, now, cancellationToken).ConfigureAwait(false)).Snapshot;
 
-    // The snapshot, and the type of what kept the journal from being read (sent as failed), for
-    // the log line written after the reply.
-    async Task<(DiagnosticsSnapshot Snapshot, string? JournalFailure)> ReadSnapshotAsync(int maxEntries, DateTimeOffset now, CancellationToken cancellationToken)
+    // The snapshot, and the types of what kept the journal (sent as failed) and the roster's figures
+    // (left out) from being read, for the log line written after the reply.
+    async Task<(DiagnosticsSnapshot Snapshot, string? JournalFailure, string? RosterFailure)> ReadSnapshotAsync(int maxEntries, DateTimeOffset now, CancellationToken cancellationToken)
     {
         var bound = Volatile.Read(ref sources);
         var (part, failure) = await JournalAsync(Math.Clamp(maxEntries, 1, DiagnosticsProtocol.MaxEntries), cancellationToken).ConfigureAwait(false);
+        var (figures, rosterFailure) = Roster();
         var snapshot = new DiagnosticsSnapshot(DiagnosticsProtocol.Schema, now, Host(bound, now),
             new DiagnosticsRestart(bound?.StartedAt, bound?.RestartCause is null ? DiagnosticsMissing.NotRecorded : null, bound?.RestartCause),
-            Relay(bound), Holds(), Readiness(bound), part, Roster());
-        return (Fit(snapshot), failure);
+            Relay(bound), Holds(), Readiness(bound), part, figures);
+        return (Fit(snapshot), failure, rosterFailure);
     }
 
     DiagnosticsHost Host(Sources? bound, DateTimeOffset now)
@@ -255,14 +257,11 @@ public sealed class RemoteDiagnostics
             read.EvictedByBytes, read.RejectedOversized, read.RejectedMalformed, read.DroppedOnLoad, read.LoadFailed, read.PersistFailures), null);
     }
 
-    DiagnosticsRoster? Roster()
+    // Nothing logged here: this runs inside the bounded read, so a failure's type rides the note.
+    (DiagnosticsRoster? Figures, string? Failure) Roster()
     {
-        try { return Volatile.Read(ref roster)?.Invoke(); }
-        catch (Exception e) when (e is not OutOfMemoryException)
-        {
-            log($"diagnostics: roster figures unavailable ({e.GetType().Name})");
-            return null;
-        }
+        try { return (Volatile.Read(ref roster)?.Invoke(), null); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return (null, e.GetType().Name); }
     }
     static DiagnosticsJournalPart Empty(DiagnosticsMissing why) => new([], 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, why);
 
