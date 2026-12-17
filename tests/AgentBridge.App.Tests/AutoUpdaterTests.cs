@@ -2900,7 +2900,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         held.SetResult("another profile's host (pid 77) runs from this installation");
         await press;
 
-        Assert.Equal("The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation", banner.Message);
+        Assert.Equal("The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation. " + AppUpdateViewModel.SlotInstallsHint, banner.Message);
         Assert.Equal(("Try again", "", true), (banner.ActionLabel, banner.ActionStatus, banner.Failed));
     }
 
@@ -2915,7 +2915,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
         Assert.Equal(refusal, await banner.RestartAsync(null));
 
-        Assert.Equal($"The update didn't install because {refusal}.", banner.Message);
+        Assert.Equal($"The update didn't install because {refusal}. {AppUpdateViewModel.SlotInstallsHint}", banner.Message);
         Assert.True(banner.Failed);
         Assert.Equal("Try again", banner.ActionLabel);
     }
@@ -2949,7 +2949,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
-        Assert.Equal("The update didn't install because bridge profile 'work' host (pid 4242) runs from this installation.", banner.Message);
+        Assert.Equal("The update didn't install because bridge profile 'work' host (pid 4242) runs from this installation. " + AppUpdateViewModel.SlotInstallsHint, banner.Message);
         Assert.Equal("Try again", banner.ActionLabel);
     }
 
@@ -2966,7 +2966,9 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     public void A_failed_install_keeps_its_summary_and_shows_the_exact_refusal(string why, string kind)
     {
         var said = AppUpdateViewModel.DidNotInstall(why, again: true);
-        Assert.Equal($"The update didn't install because {kind}. Details: {why}", said);
+        // Only a process running from the package (which only the legacy install refuses for) is told of slot installs.
+        var hint = why.Contains("runs from this installation", StringComparison.Ordinal) ? $". {AppUpdateViewModel.SlotInstallsHint}" : "";
+        Assert.Equal($"The update didn't install because {kind}. Details: {why}{hint}", said);
     }
     // Copilot on #709 (r4487867309), folded into #719: a check answered from the machine's shared
     // copy of GitHub's list, overlapping one that fetched it afresh, was given the fresh fetch's
@@ -7693,7 +7695,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
         Assert.Equal(1, restarts);
         Assert.Equal((true, true), (banner.Shown, banner.CanRestart));
-        Assert.Equal("The update didn't install because another bridge profile is running from this installation. Details: " + why, banner.Message);
+        Assert.Equal("The update didn't install because another bridge profile is running from this installation. Details: " + why + ". " + AppUpdateViewModel.SlotInstallsHint, banner.Message);
 
         // Another release ready since: that failure is old news.
         ready = "0.3.0";
@@ -7737,7 +7739,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         banner.Changed();
 
         Assert.Equal(["Version 0.2.0 is ready. Restart to update.", "Restarting to update\u2026", "during: Restarting to update\u2026",
-            "The update didn't install because another bridge profile is running from this installation. Details: " + why], said);
+            "The update didn't install because another bridge profile is running from this installation. Details: " + why + ". " + AppUpdateViewModel.SlotInstallsHint], said);
     }
 
     [Fact]

@@ -895,7 +895,10 @@ controls consume that same contract; this extraction does not disable or remove 
   6674096426): Settings has "Include pre-releases in updates" and "Download updates
   automatically", both per profile (`<profile>-settings.json`) and both on by default. The
   installed app checks on start and every 30 minutes, and downloads a release it finds at once,
-  without stopping the host or closing anything. Then **When an update is ready**, a two-choice
+  without stopping the host or closing anything. Below them, "Install updates beside running
+  sessions" (per installation, person-only; `HostManager.ActivateSlotsAsync` and
+  `DeactivateSlotsAsync`, docs/design/update-coordinator.md) installs into a new slot so running
+  hosts and headless sessions keep running and move at their next start. Then **When an update is ready**, a two-choice
   picker kept per machine and profile (`whenUpdateReady`, unset meaning the default,
   `AppPreferences.DefaultWhenReady`), says what happens:
   * **Restart to update** (*For a machine you use*), the default for a new install and any
