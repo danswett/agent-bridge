@@ -317,7 +317,8 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
 
     // kind is one of the relay's device kinds: host, app, pwa, phone or test.
     // reviewHead: this host consumes review-head hints (review-records.md S3); off unless the host is configured as a consumer.
-    public static async Task<RelayClient> ConnectAsync(Uri relay, string token, P256KeyPair key, string name, string kind, CancellationToken ct = default, string? start = null, bool streamRegistry = false, bool registryShards = false, bool reviewHead = false)
+    // reviewNotice: this host takes owner notices for the sessions it publishes (S5c); off unless review.notices is on.
+    public static async Task<RelayClient> ConnectAsync(Uri relay, string token, P256KeyPair key, string name, string kind, CancellationToken ct = default, string? start = null, bool streamRegistry = false, bool registryShards = false, bool reviewHead = false, bool reviewNotice = false)
     {
         var ws = new ClientWebSocket();
         // Keeps NATs, proxies and the hosting ingress from timing out an idle host. The timeout
@@ -333,7 +334,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
             // challenge after the hello, as always.
             await ws.ConnectAsync(new UriBuilder(SocketUri(relay)) { Query = "admit=1" }.Uri, ct);
             c = new RelayClient(ws, Wire.DeviceId(key.Public), relay);
-            await c.SendTextAsync(new { t = "hello", token, pub = Wire.Hex(key.Public), name, kind, start = StartModes.Clean(start), reviewHead = reviewHead ? true : (bool?)null,
+            await c.SendTextAsync(new { t = "hello", token, pub = Wire.Hex(key.Public), name, kind, start = StartModes.Clean(start), reviewHead = reviewHead ? true : (bool?)null, reviewNotice = reviewNotice ? true : (bool?)null,
                 // Shard-carrier pages (cut 4, #6128) only for a reader that says it assembles them: the host's serving connection (cut 6).
                 registry = registryShards ? (object)new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true, shards = true }
                     : new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true } }, ct);
@@ -448,6 +449,9 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
     // A review-head hint from the relay (repository, pr, head): untrusted, a hint only; the consumer re-reads the head.
     public event Action<JsonElement>? ReviewHeadReceived;
 
+    // An owner notice from the relay (review-records.md S5b/S5c): the record's identity only, for the PR's bound owner session here.
+    public event Action<JsonElement>? ReviewNoticeReceived;
+
     // Store-and-forward replies for RelayMessageConnection (X0), which sends only message-* controls.
     event Action<JsonElement>? messageControl;
     event Action<JsonElement>? IRelayMessageSocket.MessageControl { add => messageControl += value; remove => messageControl -= value; }
@@ -528,6 +532,9 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
                             break;
                         case "review-head":
                             ReviewHeadReceived?.Invoke(j.Clone());
+                            break;
+                        case "review-notice":
+                            ReviewNoticeReceived?.Invoke(j.Clone());
                             break;
                         case "seat-result" or "review-result":
                             if (j.TryGetProperty("id", out var sid) && sid.TryGetInt64(out var skey) && seatRequests.TryRemove(skey, out var seat)) { seat.TrySetResult(j.Clone()); }

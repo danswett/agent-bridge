@@ -175,4 +175,14 @@ public sealed class ReviewSettingsTests
             Assert.NotEmpty(problems);
         }
     }
+
+    // S5c-2: review.notices is its own switch, off by default, and any problem in the section turns it off too.
+    [Fact]
+    public void Notices_are_on_only_when_said_plainly()
+    {
+        Assert.False(ReviewSettings.Read(null).Settings.Notices);
+        Assert.Equal((true, false, 0), Read("""{"notices":true}""") is var on ? (on.Settings.Notices, on.Settings.Consumer, on.Problems.Count) : default);
+        Assert.False(Read("""{"notices":"yes"}""").Settings.Notices);
+        Assert.False(Read("""{"notices":true,"other":1}""").Settings.Notices);
+    }
 }

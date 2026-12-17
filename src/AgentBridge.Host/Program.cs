@@ -857,6 +857,11 @@ async Task<int> ServeAsync(HostHandover handover)
         ? new AgentBridge.Host.Fleet.ReviewHeadConsumer(new AgentBridge.Host.Fleet.GitHubHeadReader(new SocketsHttpHandler(), () => reviewToken?.Read()).ReadAsync,
             async (repository, pr, head, ct) => (await reviewClaimer.ClaimAsync(repository, pr, head, ct)).Settled, log: Log)
         : null;
+    // review.notices (review-records.md S5c-2), off by default: owner notices filed in the bound session's mailbox as system notices.
+    // The filing seam is MESSAGING's LiteDeliver.SystemNotices (#7375); until it is wired here this host asks for no notices.
+    var reviewNotices = settings.Review.Notices
+        ? new AgentBridge.Host.Fleet.ReviewNoticeDelivery(null, roleSeats.ReviewRequestAsync, Log)
+        : null;
     var replyClear = new ReplyClearConfirmations(identity.Key, settings.ClearAndSend,
         EscapedApprovals.Devices(settings.EscapedApprovalDevices, () => launcher.RemoteFolderTrust, () => launcher.TrustDevices), Log) { Trust = trustedPeers };
     // Before the connector, which launches from the card through it.
@@ -1484,7 +1489,15 @@ async Task<int> ServeAsync(HostHandover handover)
             attempt.Restart();
             // Roster cut 6 (#6121): this host assembles shard pages (RelayFleetRoster.Shards), so it says so; publishing stays a separate flag.
             await using var relay = await RelayClient.ConnectAsync(relayUri, account.Token, identity.Key, name, "host", current.Token, streamRegistry: true, registryShards: true,
-                reviewHead: reviewHeads is not null);
+                reviewHead: reviewHeads is not null, reviewNotice: reviewNotices?.CanFile == true);
+            if (reviewNotices is { CanFile: true } notices)
+            {
+                relay.ReviewNoticeReceived += frame => _ = Task.Run(async () =>
+                {
+                    try { await notices.HandleAsync(frame, current.Token); }
+                    catch (Exception e) { Log($"review notice: not handled ({e.GetType().Name})"); } // a detached task: every failure is observed here
+                });
+            }
             if (reviewHeads is not null)
             {
                 relay.ReviewHeadReceived += frame => _ = Task.Run(async () =>
