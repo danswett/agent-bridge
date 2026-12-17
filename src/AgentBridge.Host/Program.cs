@@ -1391,7 +1391,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
                 committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))),
-            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels)), Log); }
+            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel))), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);
