@@ -124,7 +124,89 @@ public sealed class KeeperScheduleTests : IDisposable
             for (var i = 0; i < 500; i++) { lock (Log) { if (Log.Any(l => l.Contains("#999"))) { Log.RemoveAll(l => l.Contains("#999")); return; } } await Task.Delay(10); }
             throw new TimeoutException();
         }
+        public int Reloads;
+        // N1d: the wake's reload check; reload answers null while a turn runs.
+        public Task<bool> Reload(Func<int, Guid?> reload) => Schedules.ReloadIfPendingAsync("sess", _ => Task.FromResult(reload(++Reloads)),
+            text => { Armed.Add(text); return null; }, () => DateTimeOffset.MinValue, TimeSpan.FromMilliseconds(1), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
         public void Dispose() { stop.Cancel(); run.Wait(TimeSpan.FromSeconds(10)); }
+    }
+
+    (Guid Report, Guid Tidy) TwoSchedules()
+    {
+        using var s = Open();
+        Assert.Null(s.RecordSchedule("sess", epoch, 1, "report", 3_600_000, true, now));
+        Assert.Null(s.RecordSchedule("sess", epoch, 2, "tidy", null, true, now));
+        return s.Schedules("sess") is [var a, var b] ? (a.Id, b.Id) : default;
+    }
+
+    object? Marks() => Sql("SELECT count(*) FROM meta WHERE name LIKE 'schedules-reload:%'");
+
+    [Fact]
+    public async Task Cancelling_one_of_two_reloads_once_and_rearms_only_the_other()
+    {
+        var (_, tidy) = TwoSchedules();
+        using (var s = Open()) { Assert.Null(s.CancelSchedule("sess", tidy)); }
+        Assert.Equal((object)1L, Marks());
+        var next = Guid.NewGuid();
+        using var rig = new Rig(Open);
+        Assert.True(await rig.Reload(_ => next));
+        Assert.Equal<string>(["/every 1h report"], rig.Armed);
+        Assert.Equal((object)0L, Marks());
+        rig.Schedules.Post(new("sess", next, 1, false, "report", 3_600_000, true, now));
+        await rig.Settle();
+        Assert.False(await rig.Reload(_ => Guid.NewGuid())); // nothing pending: no second reload
+        Assert.Equal(1, rig.Reloads);
+        using var after = Open();
+        Assert.Equal(("report", next), after.Schedules("sess") is [var only] ? (only.Prompt, only.Epoch) : default);
+    }
+
+    [Fact]
+    public async Task A_keeper_killed_between_the_cancel_and_the_reload_rearms_only_the_rest_on_restart()
+    {
+        var (_, tidy) = TwoSchedules();
+        using (var s = Open()) { Assert.Null(s.CancelSchedule("sess", tidy)); } // killed here: its runtime goes with it
+        using var rig = new Rig(Open);
+        await rig.Rearm(Guid.NewGuid(), now); // the restart's session/load and re-arm
+        Assert.Equal<string>(["/every 1h report"], rig.Armed);
+        Assert.Equal((object)0L, Marks());
+        Assert.False(await rig.Reload(_ => Guid.NewGuid()));
+        Assert.Equal(0, rig.Reloads);
+        Assert.Equal<string>(["/every 1h report"], rig.Armed);
+        using var after = Open();
+        Assert.Equal("report", after.Schedules("sess") is [var only] ? only.Prompt : null);
+    }
+
+    [Fact]
+    public async Task Cancelling_an_unknown_or_fired_one_off_is_refused_and_reloads_nothing()
+    {
+        using (var s = Open())
+        {
+            Assert.Null(s.RecordSchedule("sess", epoch, 1, "once", 60_000, false, now));
+            var once = s.Schedules("sess").Single().Id;
+            Assert.Null(s.ScheduleFired("sess", epoch, 1, now.AddMinutes(1)));
+            Assert.Equal("unknown-schedule", s.CancelSchedule("sess", once));
+            Assert.Equal("unknown-schedule", s.CancelSchedule("sess", Guid.NewGuid()));
+            Assert.Null(s.RecordSchedule("other", epoch, 1, "theirs", 60_000, true, now));
+            Assert.Equal("unknown-schedule", s.CancelSchedule("sess", s.Schedules("other").Single().Id)); // another session's
+            Assert.Single(s.Schedules("other"));
+        }
+        Assert.Equal((object)0L, Marks());
+        using var rig = new Rig(Open);
+        Assert.False(await rig.Reload(_ => Guid.NewGuid()));
+        Assert.Equal(0, rig.Reloads);
+        Assert.Empty(rig.Armed);
+    }
+
+    [Fact]
+    public async Task A_cancel_during_a_turn_waits_for_it_then_reloads_and_rearms()
+    {
+        var (report, _) = TwoSchedules();
+        using (var s = Open()) { Assert.Null(s.CancelSchedule("sess", report)); }
+        using var rig = new Rig(Open);
+        Assert.True(await rig.Reload(n => { Assert.Empty(rig.Armed); return n <= 3 ? null : Guid.NewGuid(); })); // a turn runs for three tries
+        Assert.Equal(4, rig.Reloads);
+        Assert.Equal<string>(["/every tidy"], rig.Armed);
+        Assert.Equal((object)0L, Marks());
     }
 
     [Fact]

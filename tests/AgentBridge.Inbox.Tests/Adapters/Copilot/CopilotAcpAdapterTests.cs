@@ -771,6 +771,33 @@ public sealed class CopilotAcpAdapterTests
         await Prompted("mail");
         Assert.Equal(Outcome.Admitted, (await mail.WaitAsync(HangGuard)).Outcome);
     }
+
+    // #8288 row 1 (N1d): a cancel's reload waits for an idle runtime, holds mail behind the load, and reads its replay as no turn or schedule.
+    [Fact]
+    public async Task A_reload_waits_for_idle_loads_the_session_again_and_moves_the_schedule_epoch()
+    {
+        var seen = new List<AgentBridge.Inbox.Keeper.ScheduleNotice>();
+        adapter.Scheduled += n => { lock (seen) { seen.Add(n); } };
+        var prompt = await Working("mine");
+        Assert.Null(await adapter.ReloadAsync(default));
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn"], await Events(3));
+        var reload = adapter.ReloadAsync(default);
+        var load = await agent.Next();
+        Assert.Equal(("session/load", "sess_1"), (load.GetProperty("method").GetString(), load.GetProperty("params").GetProperty("sessionId").GetString()));
+        var mail = adapter.SendAsync(Env("mail"), default);
+        Runtime("session.schedule_created", """{"id":1,"intervalMs":60000,"prompt":"old","recurring":true}""");
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        Assert.True(await agent.Silent());
+        agent.Reply(load, "null");
+        var epoch = await reload.WaitAsync(HangGuard);
+        Assert.NotEqual(adapter.RuntimeEpoch, epoch);
+        await Prompted("mail");
+        Runtime("session.schedule_created", """{"id":1,"intervalMs":60000,"prompt":"new","recurring":true}""");
+        for (var i = 0; i < 500 && seen.Count == 0; i++) { await Task.Delay(10); }
+        lock (seen) { Assert.Equal(("new", epoch), seen is [var only] ? (only.Prompt, (Guid?)only.Epoch) : default); }
+    }
+
     [Fact]
     public async Task A_question_asked_in_a_runtime_turn_is_answerable_in_it_and_closed_when_it_settles()
     {

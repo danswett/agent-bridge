@@ -96,6 +96,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, since, held.Count, held.Count(o => o.Urgent))
         : runtime is { } r ? new(r.Id, r.Since, held.Count, held.Count(o => o.Urgent)) : null; } } }
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
+    Guid? reloaded; // N1d: the schedule epoch since the last ReloadAsync (RuntimeEpoch before any)
+    bool reloading;
     // #8288 row 1 (N1b): the runtime's schedules as it reports them (created, fired), for the keeper's ledger (KeeperSchedules). The runtime
     // keeps them in memory only, so the ledger is what outlives it. Raised on the reader, outside the gate: a handler must not block.
     public event Action<ScheduleNotice>? Scheduled;
@@ -198,6 +200,29 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         _ = PumpAsync();
         return null;
+    }
+    // #8288 row 1 (N1d, §11.3): loads the session again, which drops every schedule the runtime holds; the keeper then re-arms the ledger's
+    // rest under the fresh schedule epoch this returns. Null while a turn runs or a prompt is being written, to retry once idle; no prompt is
+    // written during the load, and its replay is read as neither a turn nor a schedule.
+    public async Task<Guid?> ReloadAsync(CancellationToken ct)
+    {
+        string session;
+        lock (gate)
+        {
+            if (lost || sessionId is null || writing is not null || current is not null || runtime is not null || holdPrompts > 0) { return null; }
+            (session, reloading) = (sessionId, true);
+            holdPrompts++;
+        }
+        try
+        {
+            await acp.RequestAsync("session/load", new(session, cwd, []), AcpJson.Default.AcpLoadSession, ct);
+            lock (gate) { return reloaded = Guid.NewGuid(); }
+        }
+        finally
+        {
+            lock (gate) { (reloading, holdPrompts) = (false, holdPrompts - 1); }
+            _ = PumpAsync();
+        }
     }
     // At most this much of a prompt's images goes inline, each at most InlineImageBytes (under common model image limits); the rest are linked.
     internal const long InlineImageBytes = 3 * 1024 * 1024, InlineBytes = 15 * 1024 * 1024;
@@ -489,10 +514,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     {
         "session.schedule_created" when Long(data, "id") is { } id && Text(data, "prompt") is { Length: > 0 } prompt
             && (Long(data, "intervalMs") is not null || True(data, "selfPaced")) =>
-            new(session, RuntimeEpoch, id, false, prompt, True(data, "selfPaced") ? null : Long(data, "intervalMs"), True(data, "recurring"), Clock()),
+            new(session, reloaded ?? RuntimeEpoch, id, false, prompt, True(data, "selfPaced") ? null : Long(data, "intervalMs"), True(data, "recurring"), Clock()),
         "user.message" when Text(data, "source") is { } source && source.StartsWith("schedule-", StringComparison.Ordinal)
             && long.TryParse(source.AsSpan("schedule-".Length), NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id > 0 =>
-            new(session, RuntimeEpoch, id, true, null, null, false, Clock()),
+            new(session, reloaded ?? RuntimeEpoch, id, true, null, null, false, Clock()),
         _ => null,
     };
     // #8288 row 1: a turn the runtime started, not us (a scheduled prompt). While our own prompt is writing or running, its events are that
@@ -508,12 +533,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         {
             // Before the turn checks: a schedule is the session's whatever turn is running. Load's replay comes before sessionId is set, so
             // a replayed history never records a schedule again.
-            notice = sessionId is null || Text(p, "sessionId") != sessionId ? null : ScheduleOf(sessionId, Text(p, "type"), data);
+            notice = sessionId is null || reloading || Text(p, "sessionId") != sessionId ? null : ScheduleOf(sessionId, Text(p, "type"), data);
         }
         if (notice is not null) { Scheduled?.Invoke(notice); return; }
         lock (gate)
         {
-            if (sessionId is null || Text(p, "sessionId") != sessionId || lost || writing is not null || current is not null) { return; }
+            if (sessionId is null || reloading || Text(p, "sessionId") != sessionId || lost || writing is not null || current is not null) { return; }
             switch (Text(p, "type"))
             {
                 case "assistant.turn_start" when runtime is null:

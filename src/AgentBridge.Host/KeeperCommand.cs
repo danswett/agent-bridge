@@ -109,7 +109,7 @@ public static class KeeperCommand
                             await forms.ReportAllAsync(over, c2);
                             return null;
                         }, c),
-                        session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
+                        session => Drain(host!, session, adapter, schedules, error), link.Events, async () => await runtime.DisposeAsync(), ct,
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
                     if (code != KeeperServe.NoSession || adapter.ResumeFailure is not { } why) { return code; }
                     error.WriteLine($"{KeeperServe.ResumeFailedCode} keeper: session {launch.Resume} was not loaded: {why}");
@@ -156,12 +156,20 @@ public static class KeeperCommand
     static string? Text(JsonElement reply, string name) =>
         reply.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
-    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, CopilotAcpAdapter adapter, TextWriter error)
+    static readonly TimeSpan ReloadPoll = TimeSpan.FromSeconds(1);
+
+    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, CopilotAcpAdapter adapter, KeeperSchedules schedules, TextWriter error)
     {
         var store = InboxStore.Open(host.Store, host.Account, () => DateTimeOffset.UtcNow);
         var drain = KeeperDrain.TryOpen(Path.Combine(host.Store, "drain-locks"), store, host.Account, session, adapter, () => DateTimeOffset.UtcNow);
         if (drain is null) { store.Dispose(); return null; }
-        return KeeperDrainHandle.Of(drain, DrainEvery, e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
+        var handle = KeeperDrainHandle.Of(drain, DrainEvery, e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
+        // N1d (§11.3): a wake also reloads the session for a schedule cancelled in the store, once no turn runs, and re-arms the rest.
+        return handle with { Drain = async c =>
+        {
+            await handle.Drain(c);
+            _ = schedules.ReloadIfPendingAsync(session, adapter.ReloadAsync, adapter.Arm, () => DateTimeOffset.UtcNow, ReloadPoll, c);
+        } };
     }
 
 }
