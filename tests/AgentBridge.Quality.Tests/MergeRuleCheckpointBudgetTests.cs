@@ -21,7 +21,31 @@ public partial class MergeRuleTests
                 Assert.Equal("pending", github.Checkpoints.Last().State);
                 Assert.Contains("status budget", output.ToString(), StringComparison.Ordinal);
             }
-            Assert.Contains(github.Posted, p => p.StartsWith($"{Head} success merge-rule ", StringComparison.Ordinal));
+            // A retained checkpoint (all 1000 used) records no generation, so the head waits pending (barrier slice 3).
+            Assert.Contains(github.Posted, p => p.StartsWith(used < 1000 ? $"{Head} success merge-rule "
+                : $"{Head} pending merge-rule {MergeRuleCommand.UnrecordedDescription}", StringComparison.Ordinal));
+        }
+        finally { File.Delete(config); }
+    }
+
+    // Barrier slice 3: a retained checkpoint no longer names main's current generation, and arm-check reads it as current.
+    // Verdicts are posted untagged instead (arm-check refuses them), and a success tagged earlier is replaced, never left to arm.
+    [Fact]
+    public void A_spent_checkpoint_budget_posts_no_success_and_replaces_a_tagged_one()
+    {
+        const string Success = "Copilot reviewed abcdef0; every check passed; independent review on file";
+        var pr = GraphQLPullRequest(Head, extraStatuses: [new { context = "merge-rule", state = "SUCCESS", description = Success,
+            createdAt = "2026-11-03T20:09:00Z", targetUrl = "https://run/0?generation=0123456789abcdef", creator = new { login = "github-actions" } }]);
+        var github = new FakeGitHub(pr) { CheckpointLimit = 1000 };
+        github.Checkpoints.AddRange(Enumerable.Repeat((MainCommit, "pending", "old"), 999));
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            MergeRuleCommand.Run(["--all", "--coalesce", "--force-sweep", "--post", "--target-url", "https://run/1", "--config", config], output, github, OnMain);
+            Assert.Contains("status budget", output.ToString(), StringComparison.Ordinal);
+            Assert.Equal($"{Head} pending merge-rule {MergeRuleCommand.UnrecordedDescription} https://run/1",
+                Assert.Single(github.Posted, p => p.StartsWith(Head, StringComparison.Ordinal)));
         }
         finally { File.Delete(config); }
     }
@@ -46,7 +70,8 @@ public partial class MergeRuleTests
             string[] args = ["--all", "--coalesce", "--force-sweep", "--config", config, "--post"];
             var output = new StringWriter();
             Assert.Equal(succeeds ? 0 : 1, MergeRuleCommand.Run(args, output, github, OnMain));
-            Assert.Equal(succeeds, github.Posted.Any(p => p.StartsWith($"{Head} success merge-rule ", StringComparison.Ordinal)));
+            // Success only while this run could record its generation (barrier slice 3): a retained checkpoint can't.
+            Assert.Equal(succeeds && used < 1000, github.Posted.Any(p => p.StartsWith($"{Head} success merge-rule ", StringComparison.Ordinal)));
             Assert.Contains(github.Posted, p => p.StartsWith($"{Older} failure merge-rule ", StringComparison.Ordinal));
             Assert.Contains("status budget", output.ToString(), StringComparison.Ordinal);
             Assert.InRange(github.Checkpoints.Count, 999, 1000);
@@ -56,7 +81,8 @@ public partial class MergeRuleTests
             output = new StringWriter();
             Assert.Equal(succeeds ? 0 : 1, MergeRuleCommand.Run(args, output, github, OnMain));
             Assert.Equal(slots, github.Checkpoints.Count);
-            Assert.Equal(succeeds, github.Posted.Any(p => p.StartsWith($"{Head} success merge-rule ", StringComparison.Ordinal)));
+            Assert.DoesNotContain(github.Posted, p => p.StartsWith($"{Head} success merge-rule ", StringComparison.Ordinal));
+            if (succeeds) Assert.Contains(github.Posted, p => p.StartsWith($"{Head} pending merge-rule {MergeRuleCommand.UnrecordedDescription}", StringComparison.Ordinal));
             Assert.Contains(github.Posted, p => p.StartsWith($"{Older} failure merge-rule ", StringComparison.Ordinal));
             if (succeeds) Assert.Equal("pending", github.Checkpoints.Last().State);
         }

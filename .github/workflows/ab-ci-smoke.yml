@@ -6,7 +6,8 @@ name: ab-ci smoke
 # the pinned mirror only, nuget.org-signed packages only), and that the tests which failed only on ab-ci (HostManagerTests;
 # EfficiencyActiveSessionTests, 2 of its 3 run, the third being quarantined in issue 3121) run and pass there. Run it by hand on main with use_ab_ci ticked, once per VM's
 # pool, before AB_CI_SELF_HOSTED is set again. Without use_ab_ci it runs on a hosted runner, which proves nothing about
-# the pool. No secret is read.
+# the pool. No secret is read. With pool linux it proves an ab-ci-linux runner instead (smoke-linux, below), before
+# AB_CI_LINUX_PRODUCT is set.
 on:
   workflow_dispatch:
     inputs:
@@ -14,12 +15,18 @@ on:
         description: Run on the ab-ci pool (main only), to prove a runner's environment
         type: boolean
         default: false
+      pool:
+        description: Which pool's environment to prove (linux is ab-ci-linux, for AB_CI_LINUX_PRODUCT)
+        type: choice
+        options: [windows, linux]
+        default: windows
 
 permissions:
   contents: read
 
 jobs:
   smoke:
+    if: inputs.pool != 'linux'
     # The one alternative to the guard: a run by hand on main with use_ab_ci (quality/README.md routing guard).
     runs-on: ${{ (vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && fromJSON('["self-hosted","windows","x64","ab-ci"]') || 'windows-latest' }}
     timeout-minutes: 40
@@ -96,6 +103,76 @@ jobs:
           }
           Invoke-SmokeTests tests/AgentBridge.App.Tests/AgentBridge.App.Tests.csproj HostManagerTests
           Invoke-SmokeTests tests/AgentBridge.Quality.Tests/AgentBridge.Quality.Tests.csproj EfficiencyActiveSessionTests
+      - name: Stop this job's build servers
+        if: always()
+        run: dotnet build-server shutdown
+
+  # ab-ci-linux (#6147), before AB_CI_LINUX_PRODUCT is set: the steps ci.yml's routed Ubuntu product shards run, which
+  # failed there at their first pwsh step on #6703 (run 48617095316, "pwsh: command not found"), and that a job can't
+  # reach the Windows host its WSL distro runs on (the job's PATH listed /mnt/c/Windows/... there). Dispatch with
+  # use_ab_ci and pool linux once per runner (two at once take both).
+  smoke-linux:
+    if: inputs.pool == 'linux'
+    # The one alternative to the guard: a run by hand on main with use_ab_ci (quality/README.md routing guard).
+    runs-on: ${{ (vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && fromJSON('["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: No Windows host reachable from the job (WSL automount and interop off)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          echo "runner: $RUNNER_NAME, account: $(id -un)"
+          bad=()
+          if [ -e /mnt/c/Windows ]; then bad+=("/mnt/c is mounted (wsl.conf [automount] enabled=false)"); fi
+          if [ -e /proc/sys/fs/binfmt_misc/WSLInterop ] || [ -e /proc/sys/fs/binfmt_misc/WSLInterop-late ]; then bad+=("Windows interop is on (wsl.conf [interop] enabled=false)"); fi
+          case ":$PATH:" in *:/mnt/*) bad+=("PATH lists Windows folders (wsl.conf [interop] appendWindowsPath=false)") ;; esac
+          if [ "${#bad[@]}" -gt 0 ]; then printf '::error::%s\n' "${bad[@]}"; exit 1; fi
+          echo "no Windows mount, interop or PATH"
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.404'
+      - name: Where the tools the routed jobs use resolve
+        shell: bash
+        run: |
+          missing=()
+          for tool in dotnet git node pwsh gh jq; do
+            printf '%-7s %s\n' "$tool" "$(command -v "$tool" || echo 'NOT FOUND')"
+            command -v "$tool" > /dev/null || missing+=("$tool")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then echo "::error::not on this runner's PATH: ${missing[*]}"; exit 1; fi
+      # From here, ci.yml product's own steps for a self-hosted leg.
+      - name: NuGet, .NET tools and MSBuild state for this job only, in a clean workspace
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          "NUGET_PACKAGES=$t/nuget-packages", "NUGET_HTTP_CACHE_PATH=$t/nuget-http", "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins", "DOTNET_CLI_HOME=$t/dotnet-home", "MSBUILDDISABLENODEREUSE=1" | Add-Content $env:GITHUB_ENV
+          git clean -ffdx
+      - name: NuGet through the runner's mirror, nuget.org-signed packages only (self-hosted only)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          $cfg = Join-Path $env:RUNNER_TEMP ("mirror-" + [guid]::NewGuid() + ".nuget.config")
+          dotnet run --project tools/AgentBridge.QualityBootstrap -c Release -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
+      - name: dotnet tool restore (through the mirror on ab-ci-linux)
+        shell: pwsh
+        run: dotnet tool restore @(if ($env:NUGET_MIRROR_CONFIG) { '--configfile', $env:NUGET_MIRROR_CONFIG })
+      # A cross-platform test project the Ubuntu shards run, built and partly run as the runner's account.
+      - name: Build and run a Linux product test class (CiRunnerPoolTests)
+        shell: pwsh
+        run: |
+          dotnet test tests/AgentBridge.Quality.Tests/AgentBridge.Quality.Tests.csproj -c Release --nologo --filter "FullyQualifiedName~CiRunnerPoolTests" --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory "$env:RUNNER_TEMP/smoke-results" --logger "trx;LogFileName=pool.trx"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $trx = Join-Path $env:RUNNER_TEMP 'smoke-results/pool.trx'
+          $ran = if (Test-Path $trx) { [int](Select-Xml -Path $trx -XPath '//t:Counters' -Namespace @{ t = 'http://microsoft.com/schemas/VisualStudio/TeamTest/2010' }).Node.executed } else { 0 }
+          Write-Host "CiRunnerPoolTests: $ran tests ran"
+          if ($ran -lt 1) { Write-Host "::error::the filter matched no tests, so this step proved nothing"; exit 1 }
       - name: Stop this job's build servers
         if: always()
         run: dotnet build-server shutdown

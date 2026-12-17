@@ -145,9 +145,18 @@ public static class HookRunner
             }
             return 0;
         }
-        catch
+        catch (Exception failure)
         {
             Reply();
+            // #742: left for the host as the hook's release and the exception's type only (SpoolContract.RecordFailure).
+            try
+            {
+                if (RuntimeRoot(env.ExecutableDirectory).Root is { } root)
+                {
+                    SpoolContract.RecordFailure(root, env.Version, failure.GetType().FullName, env.Now(), env.ProcessId);
+                }
+            }
+            catch (Exception e) when (e is not OutOfMemoryException) { }
             return 0;
         }
     }

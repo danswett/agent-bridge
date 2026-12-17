@@ -7,10 +7,14 @@ which answers `fleet.launch.revalidate`. Row 3a, the target's start-slot hook
 (`ISessionLauncher.RequireSlotProof`, run once just before the process starts), and row 3b, the target's challenger
 ([LaunchSlotChallenger](../../src/AgentBridge.Host/Lite/LaunchSlotChallenger.cs), registered by the remote route through
 `AgentPipeLaunch.RemoteSlotProof`) are implemented, and the host sets `RemoteSlotProof` (owner, Dec 12, once every host
-carried row 2): a remote launch from a source that cannot answer is refused `unavailable` (fail closed, section 5).
+carried row 2): a granted remote launch from a source that cannot answer is refused `unavailable` (fail closed, section 5); an
+ungranted (Phase 1) one starts without the proof (owner, Dec 14, section 5 amendment).
 Row 3b holds the admitted grant generation and exact subject in memory (`FleetLaunchContext`); protected intent (parent C1/S4)
 carries them across a restart in row 4. On `live` the target's own dispatch checks run inside the answer's window, and the
-launcher asks that window once more just before the process starts (`SlotProof.StillFresh`), and the starter asks again after its own pipe and creation waits, just before it creates the agent (`StartSpec.StillFresh`; a lapse terminates the bootstrap and settles as the first look would); the proof is bounded by the
+launcher asks that window once more just before the process starts (`SlotProof.StillFresh`), and the starter asks again after its own pipe and creation waits, just before it creates the agent (`StartSpec.StillFresh`; a lapse terminates the bootstrap and settles as the first look would). A window that passed only
+through the target's own start waits (`unavailable`, queue deadline still open) is proved again once, by a fresh challenge, at
+whichever of those looks first finds it so (`StartSpec.Reprove`, [#7492](https://github.com/danswett/agent-bridge/issues/7492));
+that answer decides, and a second lapse, kill switch or deadline refuses. Each proof is bounded by the
 remaining queue deadline, which wins (`failed queue-timeout`). Row 4 remains unimplemented.**
 Completes the design note in [issue 5669](https://github.com/danswett/agent-bridge/issues/5669),
 part of [native launcher 5292](https://github.com/danswett/agent-bridge/issues/5292).
@@ -122,6 +126,9 @@ The source's signed `checkedAt` must fall within that same window and not be in
 the target's future. Deadline or cancellation invalidates the pending attempt.
 Hold the exclusive start turn through this single bounded exchange (at most
 10 seconds); no polling or automatic challenge retry extends that FIFO hold.
+The one exception is section 4's fresh challenge after the target's own start
+waits: a new attempt with its own nonce and 10-second window, at most once per
+launch, never a resend of a lost or refused exchange.
 
 After authenticating the target, signature and exact request binding, the source:
 
@@ -172,6 +179,10 @@ grant/revocations, current policy, approved workspace, effective launch options,
 caps and kill switch immediately before the existing starter boundary. Recheck
 the proof deadline there too. No intervening wait may reuse a consumed proof:
 if another await/hold is needed, invalidate it and require a new slot challenge.
+The native target does this once (#7492): when the window passed only through its
+own start waits (console start, the agent created suspended), it issues one fresh
+challenge before the agent is resumed; any refusal, or a second lapse, ends the
+unresumed agent and starts nothing.
 Count the existing reservation once and never recharge the request.
 
 Never persist a successful answer as restored permission. After target restart,
@@ -188,13 +199,26 @@ does not make a `starting`/`following` record eligible for relaunch.
 | Verified source reports original caller ended | `refused caller-ended` |
 | Verified source reports credential/policy no longer permits launch | `refused policy` |
 | Either host's kill gate is off | `refused kill-switch` when locally known or authenticated by the source |
-| Source offline, missing binding, timeout, malformed/unsigned/mismatched/replayed/unsupported proof, unknown process, clock failure or full replay cache | `refused unavailable` |
+| Source offline, missing binding, timeout, malformed/unsigned/mismatched/replayed/unsupported proof, unknown process, clock failure or full replay cache | Granted: `refused unavailable`. Ungranted (Phase 1): starts, after the target's own checks (amendment below) |
 | Target grant revoked/expired, scope or live cap fails | Existing target refusal, such as `grant-revoked`, `grant-expired`, `scope` or `live-limit` |
 | Target grant generation differs from admission, or grant/audit state is unreadable | Existing grant-store mapping: `refused audit-unavailable` |
 | Queue deadline wins before dispatch | `failed queue-timeout`, under the parent queue contract |
 
 Queue-deadline expiry takes precedence over proof timeout. Pre-dispatch exchange
 cancellation invalidates the attempt and gives `refused unavailable`.
+
+**Amendment (owner, Dec 14: a launch is never refused for the hosts' own bookkeeping).** For an ungranted (Phase 1, all-zero
+grant) launch, `unavailable` evidence (any row-4 cause, including a window that lapsed in the target's own start waits) no longer
+refuses: the target logs `fleet launch <id8>: slot proof unavailable (cause=<word>); ungranted launch admitted without it`,
+runs its own final checks, and starts. Only its kill gate still refuses at the later looks. The source's own verified answers
+(`caller-ended`, `policy`, `kill-switch`) and caller cancellation still refuse. A granted launch keeps the fail-closed table.
+Both hosts now name the cause in their own log only; the wire still carries the one fixed code. Target causes: `no-account`,
+`account-mismatch`, `same-host`, `no-signer`, `seal`, `no-answer:<exception type>`, `late`, `unreadable-answer`,
+`answer-<envelope code>`, `answer-invalid`, `source-unavailable`. Source causes (`slot revalidation from <peer8> refused
+unavailable`): `untrusted-peer`, `unreadable-challenge`, `not-forwarded`, `forward-expired`, `account-mismatch`,
+`challenge-<envelope code>` (`challenge-lifetime` is a window or clock-skew miss), `challenge-invalid`, `nonces-full`,
+`nonce-replayed`, `no-signer`, `result-changed`, `answer-outside-window`, `window-closed`; and a signed `unavailable` answer is
+logged with `credentials-unreadable`, `caller-unconfirmed` or `caller-process-unobserved`.
 A valid `live` answer permits only the final target checks, not a launch by itself.
 Persist the terminal refusal/result through the existing request/audit path before
 releasing the start turn; audit/store failure blocks effects under existing rules.
@@ -219,7 +243,7 @@ S7's continuation scope; S3 does not depend on downstream S4/S7 recovery wiring.
 |---|---|---|
 | 1 | AgentEnvelope/Protocol codec and peer-operation contract | Shared signed byte vectors; tampering, wrong domain/key/account/audience/subject, bounds and noncanonical data refuse |
 | 2 | Source Host forwarding metadata retention, credential/process revalidator and signed responder | Retain the exact non-secret forwarding binding (in memory) before the original send; absent metadata, including after a source restart, refuses; ended/revoked/expired/successor/PID-reused/unknown caller; kill/revocation during signer wait; replay/cache-full refusal |
-| 3 | Target Host/Host.Delivery start-slot adapter, after parent S2, protected intent and row 2. Split: **3a** a generic slot-proof hook in `LaunchService`, awaited once after every awaited preparation (worktree, account) and immediately before the starter, so no later wait can outlive the proof; a launcher that cannot run one refuses. **3b** the remote route registers the signed challenge as that proof, after protected intent (parent C1) | Valid proof starts once; duplicate/late/wrong-attempt answers start zero; grant/policy/cap/kill change and deadline after answer start zero; no recharge |
+| 3 | Target Host/Host.Delivery start-slot adapter, after parent S2, protected intent and row 2. Split: **3a** a generic slot-proof hook in `LaunchService`, awaited once after every awaited preparation (worktree, account) and immediately before the starter, so no later wait can outlive the proof; a window that passes only through the start's own waits is proved again once by a fresh challenge (#7492); a launcher that cannot run one refuses. **3b** the remote route registers the signed challenge as that proof, after protected intent (parent C1) | Valid proof starts once; duplicate/late/wrong-attempt answers start zero; grant/policy/cap/kill change and deadline after answer start zero; no recharge |
 | 4 | Restart/transport composition, after parent S4 and S7 | Fresh challenge after restart; missing source metadata refuses; stale answer/reconnect/cancellation cannot relaunch; post-dispatch lost result stays uncertain |
 
 Use fake clocks, signing peers, credential/process readers, stores and starters.

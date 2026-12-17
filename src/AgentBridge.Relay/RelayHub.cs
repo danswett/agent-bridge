@@ -292,9 +292,9 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         conn.RegistryOffered = RegistryFitsReader(conn);
         await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised, registry = RosterFields.Advertised,
             capabilities = new[] { LaunchClaims.ReservationCapability, LaneErrors.RelayCapability, FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability, FleetLaunchOffers.SeatRolesCapability, MachineHealth.RelayCapability,
-                RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, RosterFieldObservedAt.WidenedCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, RosterScreenProof.RelayCapability, RegistryStreamProtocol.PagesCapability, RegistryStreamProtocol.DualViewCapability, RosterSessionHealth.RelayCapability, RosterDurableError.RelayCapability, RosterWait.RelayCapability, RegistryStreamProtocol.ShardsCapability, RoleSeatIngress.RelayCapability, RelayMessageIngress.RoleSendCapability, LaunchIndexIngress.RelayCapability }
+                RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, RosterFieldObservedAt.WidenedCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, MachineHealth.HostBuildCapability, MachineHealth.HostStateCapability, MachineHealth.LoadBandCapability, MachineHealth.RosterStatsCapability, RosterScreenProof.RelayCapability, RegistryStreamProtocol.PagesCapability, RegistryStreamProtocol.DualViewCapability, RosterSessionHealth.RelayCapability, RosterDurableError.RelayCapability, RosterWait.RelayCapability, RegistryStreamProtocol.ShardsCapability, RoleSeatIngress.RelayCapability, RoleSeatIngress.CustodyCapability, RelayMessageIngress.RoleSendCapability, RosterExecutionIdentity.RelayCapability, RosterLaneHold.RelayCapability, RosterLastTool.RelayCapability, RosterTurn.RelayCapability, LaunchIndexIngress.RelayCapability }
                 .Where(c => c != RegistryStreamProtocol.RelayCapability || conn.RegistryOffered)
-                .Where(c => c != RoleSeatIngress.RelayCapability || seatBackend.Store is not null)
+                .Where(c => c is not (RoleSeatIngress.RelayCapability or RoleSeatIngress.CustodyCapability) || seatBackend.Store is not null)
                 .Where(c => c != LaunchIndexIngress.RelayCapability || seatBackend.LaunchScopeKey is not null)
                 .Where(c => c != RelayMessageIngress.RoleSendCapability || seatBackend.Store is not null && options.Messages.Enabled) });
         metrics.ConnectTime(conn.Kind, Stopwatch.GetElapsedTime(opened));
@@ -419,7 +419,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                     continue;
                 }
                 if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var messageType)
-                    && messageType.ValueKind == JsonValueKind.String && messageType.GetString() is "message-put" or "message-subscribe" or "message-ack")
+                    && messageType.ValueKind == JsonValueKind.String && messageType.GetString() is "message-put" or "message-subscribe" or "message-ack" or "message-outcome")
                 {
                     await messageSocket.HandleAsync(data, aborted);
                     continue;
@@ -431,10 +431,11 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                     continue;
                 }
                 // roleSeatsV1: answered for a pending device too, which is refused needs-device-approval before any read.
-                if (seatBackend.Store is { } seats && m.TryGetProperty("t", out var seatType) && seatType.GetString() is { } seatOp && seatOp.StartsWith("seat-", StringComparison.Ordinal))
+                if (seatBackend.Store is { } seats && m.TryGetProperty("t", out var seatType) && seatType.GetString() is { } seatOp
+                    && (seatOp.StartsWith("seat-", StringComparison.Ordinal) || seatOp.StartsWith("custody-", StringComparison.Ordinal)))
                 {
                     var seatMessage = m.Clone();
-                    SeatMessage(conn, false, "seat-result", seatMessage, () => new RoleSeatIngress(seats, registry.HostsSession, (account, device, _) => SeatAdmittedAsync(conn, account, device))
+                    SeatMessage(conn, false, seatOp.StartsWith("custody-", StringComparison.Ordinal) ? "custody-result" : "seat-result", seatMessage, () => new RoleSeatIngress(seats, registry.HostsSession, (account, device, _) => SeatAdmittedAsync(conn, account, device))
                         .HandleAsync(conn.Account.Id, conn.DeviceId, conn.Kind, conn.Pending, seatMessage));
                     continue;
                 }

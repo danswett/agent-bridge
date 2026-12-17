@@ -58,6 +58,13 @@ public sealed class CiRunnerResolutionTests
     [InlineData("{ os: '${{ fromJSON(needs.other.outputs.os) }}' }", false)]
     [InlineData("{ include: \"${{ fromJSON(format('[{0}]', '{\\\"os\\\":\\\"windows-latest\\\"}')) }}\" }", true)]
     [InlineData("{ include: \"${{ fromJSON(format('[{0}]', vars.ROW)) }}\" }", false)]
+    // A read only in a condition chooses among literal rows: hosted when they all are, never a way to name a runner.
+    [InlineData("{ include: \"${{ fromJSON(format('[{0}]', vars.ON == 'true' && needs.plan.outputs.x != 'true' && '{\\\"os\\\":\\\"windows-11-arm\\\"}' || '')) }}\" }", true)]
+    [InlineData("{ include: \"${{ fromJSON(format('[{0}]', vars.ON == 'true' && '{\\\"os\\\":\\\"ab-ci\\\"}' || '')) }}\" }", false)]
+    [InlineData("{ include: \"${{ fromJSON(format('[{0}]', vars.ON == 'true' && vars.ROW || '')) }}\" }", false)]
+    [InlineData("{ include: \"${{ fromJSON(format('[{0}]', vars.ROW || '{\\\"os\\\":\\\"windows-latest\\\"}')) }}\" }", false)]
+    // A && returns a falsy condition itself: where nothing follows it, an unset var could rewrite the row (os from o{0}s).
+    [InlineData("{ os: [windows-latest], include: \"${{ fromJSON(format('[{{\\\"o{0}s\\\":\\\"ab-ci\\\"}}]', vars.ON && 'x')) }}\" }", false)]
     // B226: any read of something the workflow doesn't hold makes the matrix self-hosted-capable.
     [InlineData("{ include: \"${{ fromJSON(inputs.rows) }}\" }", false)]
     [InlineData("{ include: \"${{ fromJSON(github.event.inputs.rows) }}\" }", false)]

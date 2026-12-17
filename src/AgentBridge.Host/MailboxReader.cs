@@ -57,6 +57,9 @@ internal sealed class MailboxReader
     internal MailboxReader(MailboxStore store, DeliveryJournal journal, DeliveryQueueStore queue, Func<DeliveryQueueItem, bool> authorized,
         Func<IReadOnlyList<InboxSession>> live, Action<string> log) : this(store, journal, queue.TryLoad, authorized, live, log) { }
 
+    // Whether a message with no retained offer fence (a restart's recovery) may be read: what the composition wired.
+    internal bool Authorized(DeliveryQueueItem item) => authorized(item);
+
     // Unread messages only, up to `through`; nothing is committed until the reader sends the page token back.
     internal InboxReply Read(string? session, ProcessAncestry caller, string? through = null, Action<InboxSession>? served = null) => Locked(session, caller, (bound, alive) =>
     {
@@ -195,7 +198,14 @@ internal sealed class MailboxReader
                 : new MailboxChange(e.Id, "read-part", Part: page.Part, End: e.Ends![page.Part - 1]))
             .Concat(entries.Where(e => e is { State: "dropped", Reason: "ttl", Page: null } && expired.Contains(e.Id))
                 .Select(e => new MailboxChange(e.Id, "reported", Page: evidence))).ToArray();
-        if (changes.Length > 0) { store.Commit(bound.Id, changes); }
+        if (changes.Length > 0)
+        {
+            store.Commit(bound.Id, changes);
+            // The one place a read advances: ids and counts only, so a lost range can be traced to the read that took it.
+            var read = changes.Where(c => c.State is "read" or "read-part").Select(c => entries.First(e => e.Id == c.Id).M).Order().ToArray();
+            log(string.Create(CultureInfo.InvariantCulture,
+                $"inbox read advanced: session={bound.Id} through={page.Reply.Through} read={(read.Length == 0 ? "none" : string.Join(',', read.Select(m => "m" + m)))}{(page.Part > 0 ? $" part={page.Part}" : "")} reported={changes.Length - read.Length} page={token}"));
+        }
         page.Committed = true;
         return new InboxReply(Page: token);
     });
