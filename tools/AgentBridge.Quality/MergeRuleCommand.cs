@@ -267,12 +267,13 @@ static partial class MergeRuleCommand
 
     // What a scoped run needs of the open list: which pull requests are on one head. A number and
     // a head each, so a page of a hundred costs a point, where the full list is read twenty-five
-    // to a page. Every pull request on the head is then read in full, one at a time.
+    // to a page. Every pull request on the head is then read in full, one at a time. Every base,
+    // not only the base: a native stack layer on the head is judged too (StackLayer).
     static readonly string LightQuery = """
-        query($owner: String!, $name: String!, $base: String!, $cursor: String) {
+        query($owner: String!, $name: String!, $cursor: String) {
           rateLimit { cost remaining }
           repository(owner: $owner, name: $name) {
-            pullRequests(states: OPEN, baseRefName: $base, first: 100, after: $cursor, orderBy: { field: CREATED_AT, direction: ASC }) {
+            pullRequests(states: OPEN, first: 100, after: $cursor, orderBy: { field: CREATED_AT, direction: ASC }) {
               pageInfo { hasNextPage endCursor }
               nodes { number headRefOid }
             }
@@ -303,7 +304,11 @@ static partial class MergeRuleCommand
         public int GraphQLPoints { get; private set; }
         public int? GraphQLRemaining { get; private set; }
         public int RestCalls { get; private set; }
+        /// <summary>Each compare read, keyed "base...sha": a stack layer is measured on its own base.</summary>
         public System.Collections.Concurrent.ConcurrentDictionary<string, (List<string> Files, bool Complete, long? Whole)> FilesBySha { get; } = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Whether each pull request not into the base is a native stack layer (StackLayer), read once.</summary>
+        public System.Collections.Concurrent.ConcurrentDictionary<int, bool> Layers { get; } = new();
+        public System.Collections.Concurrent.ConcurrentQueue<string> Warnings { get; } = new();
         public Dictionary<string, List<JsonElement>> CheckpointStatuses { get; } = new(StringComparer.OrdinalIgnoreCase);
         /// <summary>main_green at each main commit judged (GreenAt), per evaluation, probes included (a commit's file never changes): a good
         /// read, or the failed reads so far.</summary>
@@ -785,6 +790,8 @@ static partial class MergeRuleCommand
         }
         if (prs.Count == 0 && !(options.ContainsKey("pr") && !widened))
             output.WriteLine(options.TryGetValue("sha", out var s) ? $"No open pull request into {config.Base} has head {s}." : $"No open pull requests into {config.Base}.");
+        foreach (var warning in session.Warnings)
+            output.WriteLine($"::warning::merge-rule: {MergeRule.Printable(warning)}");
         output.WriteLine($"API: {session.Cost}.");
         // A run that can't read fails its heads with error, so say why before the budget runs out.
         if (session.GraphQLRemaining is < 200)
@@ -1793,8 +1800,43 @@ static partial class MergeRuleCommand
         if (node.ValueKind != JsonValueKind.Object)
             throw new InvalidOperationException($"{session.Slug} has no pull request #{number}.");
         light = ParseFacts(node, session.Config);
-        var facts = ParseFacts(node, session.Config, session.Arm64Waiver, session.PostMerge) with { CodexWaiverOn = session.CodexWaiver };
+        var layer = StackLayer(session, light);
+        light = light with { StackLayer = layer };
+        var facts = ParseFacts(node, session.Config, session.Arm64Waiver, session.PostMerge) with { CodexWaiverOn = session.CodexWaiver, StackLayer = layer };
         return history ? WithReceiptHistory(session, facts) : facts;
+    }
+
+    /// <summary>
+    /// Whether an open pull request not into the base is a native stack layer: a member of an open
+    /// stack on the base whose base branch is the head branch of the member below it (merged or
+    /// not). A stacks read that fails or isn't understood leaves it not judged, with a warning.
+    /// </summary>
+    static bool StackLayer(Session session, PullRequestFacts pr)
+    {
+        if (pr.State != "OPEN" || pr.BaseRef == session.Config.Base)
+            return false;
+        return session.Layers.GetOrAdd(pr.Number, number =>
+        {
+            try
+            {
+                using var doc = session.Rest($"repos/{session.Slug}/stacks?pull_request={number}");
+                foreach (var stack in doc.RootElement.EnumerateArray())
+                {
+                    if (!stack.GetProperty("open").GetBoolean() || stack.GetProperty("base").GetProperty("ref").GetString() != session.Config.Base)
+                        continue;
+                    var members = stack.GetProperty("pull_requests").EnumerateArray().ToList();
+                    var at = members.FindIndex(m => m.GetProperty("number").GetInt32() == number);
+                    if (at > 0 && members[at - 1].GetProperty("head").GetProperty("ref").GetString() == pr.BaseRef)
+                        return true;
+                }
+                return false;
+            }
+            catch (Exception e) when (IsReadFailure(e))
+            {
+                session.Warnings.Enqueue($"couldn't read #{number}'s native stack ({e.Message}): not judged as a stack layer");
+                return false;
+            }
+        });
     }
 
     /// <summary>
@@ -1805,21 +1847,23 @@ static partial class MergeRuleCommand
     static PullRequestFacts FetchFull(Session session, int number)
     {
         var facts = FetchOne(session, number, checks: true, history: true);
-        var (files, complete, whole) = FilesOf(session, facts.HeadSha);
+        var (files, complete, whole) = FilesOf(session, facts.StackLayer ? facts.BaseRef : session.Config.Base, facts.HeadSha);
         return facts with { Files = files, FilesComplete = complete, Whole = whole };
     }
 
     /// <summary>
-    /// What a commit changes since it left the base: compare base...sha, three dots, as a pull
-    /// request's own diff does. GitHub lists at most 300 files there, so 300 means "maybe more",
-    /// which counts as incomplete, as a missing list does. Renamed files' old paths count too.
+    /// What a commit changes since it left the base (a stack layer's own base branch): compare
+    /// base...sha, three dots, as a pull request's own diff does. GitHub lists at most 300 files
+    /// there, so 300 means "maybe more", which counts as incomplete, as a missing list does.
+    /// Renamed files' old paths count too.
     /// </summary>
-    static (List<string> Files, bool Complete, long? Whole) FilesOf(Session session, string sha)
+    static (List<string> Files, bool Complete, long? Whole) FilesOf(Session session, string @base, string sha)
     {
-        if (session.FilesBySha.TryGetValue(sha, out var known))
+        var key = $"{@base}...{sha}";
+        if (session.FilesBySha.TryGetValue(key, out var known))
             return known;
-        using var doc = session.Rest(ComparePath(session.Slug, session.Config.Base, sha));
-        return session.FilesBySha[sha] = CompareFiles(doc.RootElement);
+        using var doc = session.Rest(ComparePath(session.Slug, @base, sha));
+        return session.FilesBySha[key] = CompareFiles(doc.RootElement);
     }
 
     internal static string ComparePath(string slug, string @base, string sha) => $"repos/{slug}/compare/{Uri.EscapeDataString(@base)}...{sha}";
@@ -1900,7 +1944,7 @@ static partial class MergeRuleCommand
         var read = 0;
         do
         {
-            var variables = new Dictionary<string, object> { ["owner"] = owner, ["name"] = name, ["base"] = session.Config.Base };
+            var variables = new Dictionary<string, object> { ["owner"] = owner, ["name"] = name };
             if (cursor is not null)
                 variables["cursor"] = cursor;
             try
@@ -1934,7 +1978,8 @@ static partial class MergeRuleCommand
             try
             {
                 FetchOne(session, number, checks: false, history: false, out var light);
-                prs.Add(light);
+                if (light.BaseRef == session.Config.Base || light.StackLayer)
+                    prs.Add(light);
             }
             catch (Exception e) when (IsReadFailure(e))
             {

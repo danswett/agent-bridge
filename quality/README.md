@@ -870,6 +870,11 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      status description, so mixed gates never hide overage notes or other blockers.
      Written Chief exceptions live in `size_cap.exceptions` as `pr`, full `head` and
      `reason`; they lift only that PR/head's hard cap, never other gates or unknown counts.
+     A native stack layer (an open PR whose base is the head branch of the member below it
+     in an open stack based on main, read from GitHub's stacks API) is judged like a PR into
+     main but sized on its base branch...head (owner ruling Dec 18). Only `--pr` and `--sha`
+     (status, workflow_run and check_suite events) reach layers; the sweep lists PRs into main.
+     Any other base is not judged; a failed stacks read warns and leaves the PR not judged.
      Quality's Dec 8 band decision changes config values only, not evaluator code.
    - **Delivery outcome guard (#4791):** `outcome_guard` in [`merge-rule.yml`](merge-rule.yml)
      fails a fully read head that touches a guarded delivery file (lane scheduler, dispatch pump,

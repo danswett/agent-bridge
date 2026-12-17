@@ -242,6 +242,9 @@ sealed record PullRequestFacts(
 
     /// <summary>Whether the CODEX_WAIVER variable is "on" (codex_waiver): off unless set.</summary>
     public bool CodexWaiverOn { get; init; }
+
+    /// <summary>A native stack layer (MergeRuleCommand.StackLayer): judged like a pull request into the base, sized on its own base.</summary>
+    public bool StackLayer { get; init; }
 }
 
 /// <summary>The `merge-rule` status to post: success, pending, failure or error, and why.</summary>
@@ -286,7 +289,7 @@ static class MergeRule
     /// </summary>
     public static MergeVerdict? Evaluate(MergeRuleConfig config, MainFact main, PullRequestFacts pr)
     {
-        if (pr.State != "OPEN" || pr.BaseRef != config.Base)
+        if (pr.State != "OPEN" || pr.BaseRef != config.Base && !pr.StackLayer)
             return null;
         var sha = Short(pr.HeadSha);
         var failures = new List<string>();
@@ -430,6 +433,8 @@ static class MergeRule
                 description = $"{size.Note}; {description}";
             reasons.Add(size.Note);
         }
+        if (pr.StackLayer)
+            reasons.Add($"stack layer: size measured on {pr.BaseRef}...head");
         // Blocking reasons first: alerts are informational, and the 140-character cut must never
         // drop a hold. The detailed log names every alert.
         if (main.Alerts.Count > 0)

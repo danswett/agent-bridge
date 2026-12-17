@@ -41,7 +41,7 @@ sealed class SizeCapConfig
             return (null, null);
         var exception = Exceptions.FirstOrDefault(e => e.Pr == pr.Number
             && string.Equals(e.Head, pr.HeadSha, StringComparison.OrdinalIgnoreCase));
-        var detail = $"size WHOLE={whole} {numbers}";
+        var detail = $"size WHOLE={whole}{(pr.StackLayer ? $" measured as a stack layer on {pr.BaseRef}...head" : "")} {numbers}";
         if (whole > band.Hard && exception is null)
             return (detail, null);
         return (null, $"{detail}: over soft by {whole - band.Soft}"

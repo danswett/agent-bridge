@@ -458,6 +458,53 @@ public partial class MergeRuleTests
 
     static readonly MainFact MainGreen = new("success", "main's CI 2222222 passed");
 
+    static string Stack(string below) => JsonSerializer.Serialize(new[] { new { number = 8097, @base = new { @ref = "main" }, open = true,
+        pull_requests = new[] { new { number = 41, state = "open", head = new { @ref = below, sha = Older } }, new { number = 42, state = "open", head = new { @ref = "layer-2", sha = Head } } } } });
+
+    [Theory]
+    [InlineData("layer-1", "success")] // own 300 lines against layer-1, not 644 against main
+    [InlineData("other", null)] // not the head branch of the member below: not a layer
+    public void A_native_stack_layer_is_judged_and_sized_on_its_base_branch(string below, string? state)
+    {
+        static string Size(int whole) => JsonSerializer.Serialize(new { files = new[] { new { filename = "docs/old.md", additions = whole, deletions = 0 } } });
+        var github = new FakeGitHub(GraphQLPullRequest(Head).Replace("\"baseRefName\":\"main\"", "\"baseRefName\":\"layer-1\"", StringComparison.Ordinal), files: Size(644))
+        { RestFor = p => p.Contains("/stacks?pull_request=42", StringComparison.Ordinal) ? Stack(below) : p.Contains("/compare/layer-1...", StringComparison.Ordinal) ? Size(300) : null };
+        var config = WriteConfig();
+        File.AppendAllText(config, SizeYaml);
+        try
+        {
+            RecordMain(github, config);
+            var output = new StringWriter();
+            MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post"], output, github, OnMain);
+            if (state is null)
+            {
+                Assert.Empty(github.Posted);
+                Assert.Contains("not judged", output.ToString(), StringComparison.Ordinal);
+                return;
+            }
+            Assert.Contains($" {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+            Assert.Contains("stack layer: size measured on layer-1...head", output.ToString(), StringComparison.Ordinal);
+            Assert.DoesNotContain(github.RestPaths, p => p.Contains("/compare/main...", StringComparison.Ordinal));
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Fact]
+    public void A_failed_stacks_read_leaves_a_non_main_PR_not_judged_with_a_warning()
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head).Replace("\"baseRefName\":\"main\"", "\"baseRefName\":\"layer-1\"", StringComparison.Ordinal))
+        { RestFor = p => p.Contains("/stacks?", StringComparison.Ordinal) ? throw new InvalidOperationException("gh: Not Found (HTTP 404)") : null };
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post"], output, github, OnMain);
+            Assert.Empty(github.Posted);
+            Assert.Contains("::warning::merge-rule: couldn't read #42's native stack", output.ToString(), StringComparison.Ordinal);
+        }
+        finally { File.Delete(config); }
+    }
+
     // Barrier slice 3: merge-rule posts success only on a main generation recorded by a checkpoint. A sweep of no pull
     // requests over the same main records it; a scoped test that expects success starts from that record.
     static List<(string Sha, string State, string Generation)> RecordMain(FakeGitHub github, string config, string? mainRuns = null)
@@ -6227,6 +6274,8 @@ public partial class MergeRuleTests
     sealed class FakeGitHub(string one, string[]? listed = null, string statuses = "[]", IReadOnlyDictionary<int, string>? byNumber = null, string? files = null, bool failChecks = false, bool listFailsAfterFirstPage = false, bool failStatuses = false, string? mainRuns = null, bool failMain = false, string? mainJobs = null, string? mainHead = null, string[]? mainJobPages = null, IReadOnlyDictionary<long, string>? jobsByRun = null, string[]? mainRunPages = null, string annotations = "[]", IReadOnlyDictionary<long, string>? unreadableRuns = null, IReadOnlyDictionary<long, int>? unreadableTimes = null, int restDelayMs = 0, Func<string, int>? restDelayFor = null, int overlapOf = 0, Func<string, bool>? overlapOn = null, IReadOnlyDictionary<long, string>? planRecords = null, (string Sha, string Runs)? changeAfterLookup = null, Action<string>? beforeRest = null, Action<string>? onPost = null, string? mainCommits = null) : IGitHub
     {
         public Func<string, string>? CommitHistoryFor { get; init; }
+        /// <summary>Answers any REST path it returns JSON for (or throws for) before the defaults.</summary>
+        public Func<string, string?>? RestFor { get; init; }
         /// <summary>quality/merge-rule.yml at a commit (the ref asked for); null, or unset, fails the read; "!base64 " sends the rest as the content.</summary>
         public Func<string, string?>? MergeRuleAt { get; init; }
         public bool RespectLightQueries { get; init; } = true;
@@ -6361,6 +6410,8 @@ public partial class MergeRuleTests
         JsonDocument RestCore(string path)
         {
             restPaths.Add(path);
+            if (RestFor?.Invoke(path) is { } given)
+                return JsonDocument.Parse(given);
             if (path.Contains("/contents/quality/merge-rule.yml?ref=", StringComparison.Ordinal))
                 return MergeRuleAt?.Invoke(path[(path.LastIndexOf('=') + 1)..]) is { } yaml
                     ? JsonDocument.Parse(JsonSerializer.Serialize(new { encoding = "base64", content = yaml.StartsWith("!base64 ", StringComparison.Ordinal) ? yaml[8..] : Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(yaml)) }))
