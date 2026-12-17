@@ -2392,8 +2392,8 @@ machine, online ones first, then the account's offline machines (#213):
        counts left out. Open: one session row per session (the §5.1 row: title, state; line 2 "model ·
        effort · context"), the first five, then "Show all N" in place. Not reported: the count from
        line 2 only. "Needs you" rows open the session as in the lane (§6.1).
-       PWA #2206 is a names-only presentation: it lists all titles currently held in the existing
-       per-machine store in a stable order, without the first-five/"Show all N" treatment above.
+       The PWA (#7658) draws these rows and counts from the sessions held in the existing
+       per-machine store, in a stable order; its rows do not open a session yet.
        Names are available only for already-held links (All machines or the chosen machine);
        other machines keep their reported count until selected. It opens no new link or request.
        Empty or missing data produces no list. Last-reported names stay through the reconnect grace
