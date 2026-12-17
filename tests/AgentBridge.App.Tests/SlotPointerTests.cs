@@ -253,4 +253,91 @@ public sealed partial class SlotPreparationTests
         Assert.ThrowsAny<Exception>(() => new SlotPointer(Root).Publish(target));
         Assert.False(File.Exists(PointerFile));
     }
+
+    // Pruning (SlotPrune): fake slots, since only the pointer's and ledger's metadata are read.
+    string PruneSlot(int minor, char hash)
+    {
+        var name = $"0.{minor}.0-{new string(hash, 64)}";
+        var folder = Directory.CreateDirectory(Path.Combine(Root, "slots", name, "nested")).FullName;
+        File.WriteAllText(Path.Combine(folder, "agent-bridge-host.exe"), "image");
+        File.WriteAllText(Path.Combine(folder, "..", "AgentBridge.exe"), "image");
+        return name;
+    }
+
+    static SlotPointer.Target PruneTarget(string name) =>
+        new(new("slots/" + name, name[..name.IndexOf('-')], new(PackageDigest.Sha256, new string('a', 64)), "AgentBridgeApp/x"), "packages/a.nupkg");
+
+    string[] Pruned(string? state = null)
+    {
+        Directory.CreateDirectory(Path.Combine(Root, "packages"));
+        Assert.Null(SlotActivation.Set(Root, state != "off", () => null));
+        string[] slots = [PruneSlot(1, 'a'), PruneSlot(2, 'b'), PruneSlot(3, 'c'), PruneSlot(4, 'd')];
+        File.WriteAllText(Path.Combine(Root, "stable-entry.json"), state == "damaged-ledger" ? "{" : JsonSerializer.Serialize(PruneTarget(slots[0])));
+        if (state != "no-pointer")
+        {
+            File.WriteAllText(PointerFile, state == "damaged-pointer" ? "{}"
+                : JsonSerializer.Serialize(new { Current = PruneTarget(slots[3]), Previous = PruneTarget(slots[2]), Generation = 2 }));
+        }
+        if (state == "transaction") { File.WriteAllText(Path.Combine(Root, "update-txn.json"), "{}"); }
+        Directory.CreateDirectory(Path.Combine(Root, "slots", "notes"));
+        Directory.CreateDirectory(Path.Combine(Root, "slots", ".preparing-x"));
+        File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(Root, "slots", ".retired-old")).FullName, "f"), "");
+        using var held = state switch
+        {
+            "install-lock" => File.Open(Path.Combine(Root, "packages", ".velopack_lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None),
+            "migration-lock" => File.Open(Path.Combine(Root, ".migration.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None),
+            "running" => File.Open(Path.Combine(Root, "slots", slots[1], "nested", "agent-bridge-host.exe"), FileMode.Open, FileAccess.Read, FileShare.Read),
+            _ => null,
+        };
+        var lines = new List<string>();
+        SlotPrune.Run(Root, lines.Add);
+        Assert.True(lines.Count <= 2, string.Join("\n", lines));
+        return Directory.GetDirectories(Path.Combine(Root, "slots")).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToArray()!;
+    }
+
+    [Fact]
+    public void Pruning_keeps_the_active_previous_and_bootstrap_slots_and_deletes_older_ones()
+    {
+        var kept = Pruned();
+        Assert.Contains(".preparing-x", kept);
+        Assert.Contains("notes", kept);
+        Assert.DoesNotContain(kept, name => name.StartsWith(".retired-", StringComparison.Ordinal));
+        var slots = kept.Where(name => name.StartsWith("0.", StringComparison.Ordinal)).Select(name => name[..5]).ToArray();
+        // Elsewhere no slot is proven unused, so none is deleted.
+        Assert.Equal(OperatingSystem.IsWindows() ? ["0.1.0", "0.3.0", "0.4.0"] : ["0.1.0", "0.2.0", "0.3.0", "0.4.0"], slots);
+        var lines = new List<string>();
+        SlotPrune.Run(Root, lines.Add);
+        Assert.Equal(kept, Directory.GetDirectories(Path.Combine(Root, "slots")).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToArray());
+        Assert.Equal(OperatingSystem.IsWindows() ? 0 : 1, lines.Count);
+    }
+
+    [Theory]
+    [InlineData("off"), InlineData("transaction"), InlineData("install-lock"), InlineData("migration-lock")]
+    [InlineData("no-pointer"), InlineData("damaged-pointer"), InlineData("damaged-ledger"), InlineData("running")]
+    public void Pruning_deletes_nothing_when_it_cannot_prove_a_slot_unneeded(string state)
+    {
+        var kept = Pruned(state);
+        Assert.Equal(4, kept.Count(name => name.StartsWith("0.", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void Pruning_never_follows_a_link()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var outside = Directory.CreateDirectory(Path.Combine(Root, "outside")).FullName;
+        File.WriteAllText(Path.Combine(outside, "AgentBridge.exe"), "image");
+        Directory.CreateDirectory(Path.Combine(Root, "slots"));
+        foreach (var name in new[] { $"0.0.9-{new string('e', 64)}", ".retired-link" })
+        {
+            using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe",
+                ["/c", "mklink", "/J", Path.Combine(Root, "slots", name), outside]) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
+            mklink.WaitForExit();
+            Assert.Equal(0, mklink.ExitCode);
+        }
+        var kept = Pruned();
+        Assert.Contains($"0.0.9-{new string('e', 64)}", kept);
+        Assert.Contains(".retired-link", kept);
+        Assert.True(File.Exists(Path.Combine(outside, "AgentBridge.exe")));
+        foreach (var name in new[] { $"0.0.9-{new string('e', 64)}", ".retired-link" }) { Directory.Delete(Path.Combine(Root, "slots", name)); }
+    }
 }

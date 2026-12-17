@@ -353,6 +353,20 @@ Convergence of a running host is `VersionSkewHeal`, not E. Quality owns two-fami
 existing fleet VM with SRE, before activation is turned on; focused managed tests
 do not establish native or power-loss durability.
 
+### Pruning
+
+Each start through the stable entry prunes old slots in the background (`SlotPrune`), never
+delaying or failing the start. It keeps the active slot, the pointer's `Previous` (the slot
+recovery rolls back to and the stable entry falls back to, #7822; none after the first switch
+from legacy, whose fallback is `current`), and the bootstrap ledger's slot, which every update
+pins. It is skipped when slots are off, `packages\.velopack_lock` or `.migration.lock` is
+busy, an update is recorded or its record is unreadable, or the pointer or ledger is missing or
+unreadable. Under both locks, only direct children of `slots` named `<version>-<sha256>`
+that are not links are candidates; each is retired (renamed to `.retired-<guid>`) only once
+every `.exe` in it opens for writing (a loaded image refuses), and any failure keeps it and
+logs one line. Retired folders are deleted after the locks are let go, and leftovers on a later
+start; a prepared slot not yet published is prepared again by activation.
+
 ### E: bounded automatic apply retry
 
 The adapter owns at most three known-failed apply attempts with one- then
