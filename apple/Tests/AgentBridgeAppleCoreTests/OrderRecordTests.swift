@@ -103,10 +103,11 @@ private func build(_ v: [String: Any]) -> String {
 @Test func sessionOrderMergesARecordKeepsItsRowsAndNeverWritesCollapse() throws {
     let text = try #require(try vectors("merge").first?["text"] as? String)
     let storage = try UserDefaultsSessionOrderStorage(#require(UserDefaults(suiteName: UUID().uuidString)))
-    let order = SessionOrder(storage: storage)
+    let day = { Date(timeIntervalSince1970: 20400 * 86400) }
+    let order = SessionOrder(storage: storage, now: day)
     try order.applyOrderRecord(text)
     try order.setGroupCollapsed(work, true)
-    #expect(try order.orderRecordText() == text && SessionOrder(storage: storage).orderRecordText() == text)
+    #expect(try order.orderRecordText() == text && SessionOrder(storage: storage, now: day).orderRecordText() == text)
     #expect(order.groupOf(String(repeating: "a", count: 32) + "\ns1") == work)
     try order.renameGroup(work, to: "Home")
     #expect(try OrderRecord.parse(order.orderRecordText()).groups[work]?.counter == 9)

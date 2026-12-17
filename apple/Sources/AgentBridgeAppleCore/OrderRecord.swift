@@ -21,9 +21,10 @@ enum OrderRecord {
 
     static func ordinal(_ a: String, _ b: String) -> Bool { a.utf16.lexicographicallyPrecedes(b.utf16) }
     static func refuse(_ code: String) -> OrderRecordError { OrderRecordError(code: code) }
-    /// Reads a record into its merge form, refusing it with ParseOrder's code in ParseOrder's order.
-    static func parse(_ text: String) throws -> OrderState {
-        guard text.utf8.count <= maxPlaintextBytes else { throw refuse("too-large") }
+    /// Reads a record into its merge form, refusing it with ParseOrder's code in ParseOrder's order. Without limits,
+    /// this device's own rows store: no size or count limit, which only a record written to the hub must keep.
+    static func parse(_ text: String, limits: Bool = true) throws -> OrderState {
+        guard !limits || text.utf8.count <= maxPlaintextBytes else { throw refuse("too-large") }
         var reader = JSONReader(units: Array(text.utf16))
         let rec = try reader.document()
         guard reader.canonical else { throw refuse("not-canonical") }
@@ -70,7 +71,7 @@ enum OrderRecord {
             throw refuse("both-maps")
         }
         let counts = ["r", "m", "g"].map { rec[$0]?.pairs?.count ?? 0 }
-        guard counts[0] <= 500, counts[1] <= 500, counts[2] <= 32 else { throw refuse("limit") }
+        guard !limits || counts[0] <= 500 && counts[1] <= 500 && counts[2] <= 32 else { throw refuse("limit") }
         guard usedDevices.count == devices.count, usedHosts.count == hosts.count else { throw refuse("unused") }
         return state
     }
