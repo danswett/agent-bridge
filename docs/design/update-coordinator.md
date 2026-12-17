@@ -359,12 +359,14 @@ Each start through the stable entry prunes old slots in the background (`SlotPru
 delaying or failing the start. It keeps the active slot, the pointer's `Previous` (the slot
 recovery rolls back to and the stable entry falls back to, #7822; none after the first switch
 from legacy, whose fallback is `current`), and the bootstrap ledger's slot, which every update
-pins. It is skipped when slots are off, `packages\.velopack_lock` or `.migration.lock` is
-busy, an update is recorded or its record is unreadable, or the pointer or ledger is missing or
-unreadable. Under both locks, only direct children of `slots` named `<version>-<sha256>`
-that are not links are candidates; each is retired (renamed to `.retired-<guid>`) only once
-every `.exe` in it opens for writing (a loaded image refuses), and any failure keeps it and
-logs one line. Retired folders are deleted after the locks are let go, and leftovers on a later
+pins, and every slot an agent's MCP config still names: Claude's and Codex's entries are written only
+at setup, so each serve start writes the slots its profile's Copilot, Claude and Codex configs name to
+`slots\.pins\<profile hash>.txt` (`SlotPins.Pin`). It is skipped when slots are off, `packages\.velopack_lock` or `.migration.lock` is
+busy, an update is recorded or its record is unreadable, the pointer or ledger is missing or
+unreadable, or no host has written pins yet. Under both locks, only direct children of `slots` named `<version>-<sha256>`
+that are not links are candidates; each is first moved aside to `.pruning-<guid>`, so nothing can start
+from it, then retired (renamed to `.retired-<guid>`) only once every `.exe` and `.dll` in it opens for
+writing (a loaded image refuses); any failure moves it back, keeps it and logs one line. Retired folders are deleted after the locks are let go, and leftovers on a later
 start; a prepared slot not yet published is prepared again by activation.
 
 ### E: bounded automatic apply retry

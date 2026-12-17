@@ -272,7 +272,12 @@ public sealed partial class SlotPreparationTests
         Directory.CreateDirectory(Path.Combine(Root, "packages"));
         Assert.Null(SlotActivation.Set(Root, state != "off", () => null));
         string[] slots = [PruneSlot(1, 'a'), PruneSlot(2, 'b'), PruneSlot(3, 'c'), PruneSlot(4, 'd')];
-        File.WriteAllText(Path.Combine(Root, "stable-entry.json"), state == "damaged-ledger" ? "{" : JsonSerializer.Serialize(PruneTarget(slots[0])));
+        if (state != "no-ledger") { File.WriteAllText(Path.Combine(Root, "stable-entry.json"), state == "damaged-ledger" ? "{" : JsonSerializer.Serialize(PruneTarget(slots[0]))); }
+        // A Claude entry, as setup writes it, still runs the second slot's host; any other profile pinned nothing.
+        var claude = Path.Combine(Root, "claude.json");
+        File.WriteAllText(claude, JsonSerializer.Serialize(new { mcpServers = new { slipgates = new { command = Path.Combine(Root, "slots", slots[1], "agent-bridge-host.exe") } } }));
+        if (state != "no-pins") { AgentBridge.Host.Core.Updates.SlotPins.Pin(Root, Path.Combine(Root, "other"), [Path.Combine(Root, "missing.json")], _ => { }); }
+        if (state == "mcp") { AgentBridge.Host.Core.Updates.SlotPins.Pin(Root, Path.Combine(Root, "profile"), [claude], _ => { }); }
         if (state != "no-pointer")
         {
             File.WriteAllText(PointerFile, state == "damaged-pointer" ? "{}"
@@ -314,10 +319,20 @@ public sealed partial class SlotPreparationTests
     [Theory]
     [InlineData("off"), InlineData("transaction"), InlineData("install-lock"), InlineData("migration-lock")]
     [InlineData("no-pointer"), InlineData("damaged-pointer"), InlineData("damaged-ledger"), InlineData("running")]
+    [InlineData("no-ledger"), InlineData("no-pins")]
     public void Pruning_deletes_nothing_when_it_cannot_prove_a_slot_unneeded(string state)
     {
         var kept = Pruned(state);
         Assert.Equal(4, kept.Count(name => name.StartsWith("0.", StringComparison.Ordinal)));
+    }
+
+    // Claude's and Codex's MCP entries are written only at setup: a slot one still runs is kept, whatever the pointer says.
+    [Fact]
+    public void Pruning_keeps_a_slot_an_agents_MCP_entry_still_runs()
+    {
+        var slots = Pruned("mcp").Where(name => name.StartsWith("0.", StringComparison.Ordinal)).Select(name => name[..5]).ToArray();
+        Assert.Equal(["0.1.0", "0.2.0", "0.3.0", "0.4.0"], slots);
+        Assert.Equal([$"0.2.0-{new string('b', 64)}"], Directory.GetFiles(Path.Combine(Root, "slots", ".pins")).SelectMany(File.ReadAllLines).Distinct());
     }
 
     [Fact]

@@ -6,13 +6,15 @@ namespace AgentBridge.App.Core;
 // the active slot, the pointer's Previous (what recovery rolls back to and the stable entry falls back to, #7822) and
 // the bootstrap ledger's slot (SlotMigration.Prepare pins it on every update). Best effort: it never throws, and a
 // slot is retired only under the install and migration locks, with no update recorded and every image in it proven
-// unused, by a rename inside slots; retired folders are deleted after the locks are let go.
+// unused, by a rename inside slots; retired folders are deleted after the locks are let go. Also kept: every slot an
+// agent's MCP registration still runs (SlotPins): Claude's and Codex's are written only at setup, so they can name a slot
+// long gone from the pointer. Nothing is pruned until a host has pinned once.
 public static class SlotPrune
 {
     static readonly Regex SlotName = new(@"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9a-z.-]+)?-[0-9a-f]{64}\z",
         RegexOptions.NonBacktracking | RegexOptions.CultureInvariant);
     const string Retired = ".retired-";
-
+    const string Pruning = ".pruning-";
     public static void Run(string root, Action<string> log)
     {
         try
@@ -44,19 +46,32 @@ public static class SlotPrune
         if (keep is null) { log("slot prune skipped: no slot pointer"); return; }
         var ledger = Path.Combine(root, "stable-entry.json");
         SlotPreparation.NoLinks(ledger);
-        if (File.Exists(ledger)) { keep.Add(SlotPointer.Folder(SlotMigration.Ledger(ledger))); }
+        if (!File.Exists(ledger)) { log("slot prune skipped: no bootstrap ledger"); return; }
+        keep.Add(SlotPointer.Folder(SlotMigration.Ledger(ledger)));
+        if (AgentBridge.Host.Core.Updates.SlotPins.Pinned(slots) is not { } pinned) { log("slot prune skipped: no host has pinned its MCP slots yet"); return; }
+        keep.UnionWith(pinned);
         foreach (var folder in Directory.EnumerateDirectories(slots))
         {
             var name = Path.GetFileName(folder);
             if (!SlotName.IsMatch(name) || keep.Contains(name) || Link(folder)) { continue; }
+            // Moved aside first, so nothing can start from the slot between the check and the retire.
+            var aside = Path.Combine(slots, Pruning + Guid.NewGuid().ToString("N"));
+            try { Directory.Move(folder, aside); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { log($"slot prune: kept {name} ({e.Message})"); continue; }
             try
             {
-                Unused(folder);
-                Directory.Move(folder, Path.Combine(slots, Retired + Guid.NewGuid().ToString("N")));
+                Unused(aside);
+                Directory.Move(aside, Path.Combine(slots, Retired + Guid.NewGuid().ToString("N")));
                 log($"slot prune: retired {name}");
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            { log($"slot prune: kept {name} ({e.Message})"); }
+            {
+                log($"slot prune: kept {name} ({e.Message})");
+                try { Directory.Move(aside, folder); }
+                catch (Exception back) when (back is IOException or UnauthorizedAccessException)
+                { log($"slot prune: {name} left at {Path.GetFileName(aside)} ({back.Message})"); }
+            }
         }
     }
 
@@ -80,9 +95,9 @@ public static class SlotPrune
             {
                 if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) { throw new IOException($"it holds a link: {entry.Name}"); }
                 if (entry is DirectoryInfo) { pending.Push(entry.FullName); }
-                else if (entry.Extension.Equals(".exe", StringComparison.OrdinalIgnoreCase))
+                else if (entry.Extension.ToLowerInvariant() is ".exe" or ".dll")
                 {
-                    using var image = new FileStream(entry.FullName, FileMode.Open, FileAccess.ReadWrite, FileShare.Delete);
+                    using var probe = new FileStream(entry.FullName, FileMode.Open, FileAccess.ReadWrite, FileShare.Delete);
                 }
             }
         }

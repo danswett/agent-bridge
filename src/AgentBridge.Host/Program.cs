@@ -1116,6 +1116,12 @@ async Task<int> ServeAsync(HostHandover handover)
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         { Log($"Owned Copilot MCP registration could not be refreshed: {e.Message}"); }
     }
+    // Slot pruning keeps every slot an agent's MCP entry still runs; Claude's and Codex's are refreshed only at setup.
+    if (AgentBridge.Host.Core.Updates.SlotPins.RootFor(AppContext.BaseDirectory) is { } slotRoot)
+    {
+        AgentBridge.Host.Core.Updates.SlotPins.Pin(slotRoot, identity.Folder, [Path.Combine(agentHomes.Copilot, "mcp-config.json"),
+            UsageOptions.ClaudeAccountFor(agentHomes.Claude, agentHomes.ClaudeConfigDirExplicit), Path.Combine(agentHomes.Codex, "config.toml")], Log);
+    }
     if (agentSetup is not null) { manage.Hooks = new AgentSetupHookRepair(agentSetup, agentHomes, identity.Folder); }
     var agentProbes = new VersionCommandRunner(() => AgentEnvironment.For(agentHomes.Copilot,
         agentHomes.Claude, agentHomes.Codex, agentHomes.ClaudeConfigDirExplicit, agentLocator.ChildPath()));
