@@ -540,6 +540,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
 
         await QuietTicksAsync();
+        // The heal may still be running on a settle tick when the ticks return: wait for its failed start to be handled.
+        await Wait.UntilAsync(() => log.Any(l => l.Contains("did not restart onto", StringComparison.Ordinal)), "the failed start handled", TimeSpan.FromSeconds(30));
         Assert.Single(processes.Started);
         Assert.Single(host.Sent(HostOps.Stop));
         going.SetResult();
