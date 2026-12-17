@@ -230,7 +230,7 @@ export class SessionsPage {
     this.replies = new ReplyService({ current, accepts, ...timing, blobs, onTap: (e) => this.turns.sent(e.hostId, e.sessionId),
       persistence: replyScope ? { storage, account: replyScope } : null });
     this.stops = new StopService({ current, accepts, ...timing });
-    this.launches = new LaunchService({ current, accepts, ...timing });
+    this.launches = new LaunchService({ current, accepts, ...timing, persistence: replyScope ? { storage, account: replyScope } : null });
     // Each machine's last launch.options, asked for in the background, so Start a session shows at once (#1527).
     this.launchOptions = new LaunchOptionsCache();
     this.launchPanel = new LaunchPanel($('launch'), {
@@ -335,6 +335,7 @@ export class SessionsPage {
       // A session registered may be the one a launch's machine was busy with, or the one a launch
       // reported unconfirmed started (#896).
       if (c?.type === 'upsert') { this.launchPanel.sessionSeen(c.hostId, hosts.sessions.get(c.hostId, c.id)); }
+      if (c?.type === 'upsert') { this.replies.sessionSeen?.(c.hostId, hosts.sessions.get(c.hostId, c.id)); }
       // A question that came or went in the session shown is said again (sessions.focus).
       if (c?.type === 'upsert') { this.#reportOpen(); }
     });
