@@ -767,6 +767,36 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Contains(log, l => l.Contains("reason=low-disk", StringComparison.Ordinal));
     }
 
+    // U9 (#6842): an automatic install deferred for low disk waits, doubling, before it tries again, not at every poll.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_low_disk_deferral_is_not_tried_again_at_every_poll()
+    {
+        InstallBetweenTurns();
+        updater.KeepsHostRunning = true;
+        var attempts = 0;
+        updater.OnApply = () => attempts++;
+        updater.ApplyFails = new LowDiskException("Not enough disk space to install the update (needs 1.2 GB, has 300 MB).");
+        await StartAsync(null, Make.Session("s1", SessionStatus.Idle));
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.SettleFor);
+        await Wait.UntilAsync(() => attempts == 1, "the first low-disk deferral", TimeSpan.FromSeconds(10));
+
+        for (var i = 0; i < 9; i++)
+        {
+            time.Advance(TimeSpan.FromMinutes(1));
+            await auto.TickAsync();
+        }
+        Assert.Equal(1, attempts);
+        Assert.Null(prefs.UpdateRetryAt);
+
+        updater.ApplyFails = null;
+        time.Advance(UpdateBackoff.First);
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.SettleFor);
+        await Wait.UntilAsync(() => updater.Applied, "the install tried again once the wait is over", TimeSpan.FromSeconds(10));
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_manual_restart_abandons_a_usage_probe_that_stays_busy()

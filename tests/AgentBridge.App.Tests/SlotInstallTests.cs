@@ -90,7 +90,19 @@ public sealed class SlotInstallTests : IDisposable
         string? staged = null;
         Assert.Throws<InvalidDataException>(() => SlotInstall.Stage(new CoordinatorHandoff(Destination, HostwBundleTests.Target, _ => SlotApply), Request(), Hostw,
             (package, _, _) => { staged = package; throw new InvalidDataException("slot"); }));
-        // Released: the staged target can be opened for writing again.
-        File.OpenWrite(staged!).Dispose();
+        // Released and deleted: no coordinator runs on it.
+        Assert.False(Directory.Exists(Path.GetDirectoryName(staged!)));
+    }
+
+    // U9 (#6842): a low-disk deferral, retried at every poll, never leaves a coordinator copy behind to fill the disk further.
+    [Fact]
+    public void Repeated_low_disk_deferrals_leave_no_coordinator_copies()
+    {
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.Throws<LowDiskException>(() => SlotInstall.Stage(new CoordinatorHandoff(Destination, HostwBundleTests.Target, _ => SlotApply), Request(), Hostw,
+                (_, _, _) => throw new LowDiskException("Not enough disk space to install the update (needs 1.2 GB, has 300 MB).")));
+        }
+        Assert.Empty(Directory.GetDirectories(Destination));
     }
 }

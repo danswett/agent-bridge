@@ -57,6 +57,19 @@ public sealed partial class SlotPreparationTests
     }
 
     [Fact]
+    public void A_launch_repair_needs_only_the_slots_own_room_not_the_reserve()
+    {
+        MakePackage();
+        Directory.CreateDirectory(Root);
+        // Room for the payload but not for the reserve: an install defers, a repair of a slot that was there goes ahead.
+        Refused(_ => SlotDiskBudget.Required(0), () => Prepare());
+        SlotDiskBudget.Probe = _ => SlotDiskBudget.Required(0);
+        try { SlotPreparation.Prepare(Root, Version, Package, Digest, static v => v == " v0.2.0+build " ? Version : v, reserve: false); }
+        finally { SlotDiskBudget.Probe = null; }
+        Assert.True(Directory.Exists(Slot));
+    }
+
+    [Fact]
     public void Migration_refuses_low_disk_before_caching_the_package()
     {
         MigrationLegacy();

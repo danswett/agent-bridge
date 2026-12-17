@@ -18,14 +18,15 @@ public static class SlotDiskBudget
     // The bytes needed plus a reserve of a tenth of them, at least 256 MiB.
     public static long Required(long bytes) => bytes + Math.Max(bytes / 10, Floor);
 
-    public static void Check(string root, long bytes)
+    // Without the reserve (a launch repair putting back a slot that was there), only the bytes themselves.
+    public static void Check(string root, long bytes, bool reserve = true)
     {
         long free;
         try { free = Free(root); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException
             or System.Security.SecurityException)
         { throw new LowDiskException($"The free disk space for the update couldn't be read ({e.GetType().Name}), so it wasn't installed."); }
-        var required = Required(bytes);
+        var required = reserve ? Required(bytes) : bytes;
         if (free < required) { throw new LowDiskException($"Not enough disk space to install the update (needs {Size(required)}, has {Size(free)})."); }
     }
 

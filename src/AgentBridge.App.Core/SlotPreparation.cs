@@ -28,12 +28,12 @@ public static class SlotPreparation
         "coreclr.dll", "hostfxr.dll", "hostpolicy.dll", "System.Private.CoreLib.dll"];
 
     // Preparation has no activation side effects. Existing slots are only read here; launch repair (SlotPointer.Restore)
-    // moves a damaged slot aside before preparing it again.
-    public static Prepared Prepare(string root, string version, string package, PackageDigest digest, Func<string, string?> releaseIdentity) =>
+    // moves a damaged slot aside before preparing it again, and needs only the slot's own room, never the reserve (#6842).
+    public static Prepared Prepare(string root, string version, string package, PackageDigest digest, Func<string, string?> releaseIdentity, bool reserve = true) =>
         Prepare(root, version, package, digest, releaseIdentity, static path =>
-        { if (!PrivateFolder.IsPrivate(path)) throw new IOException("Slot staging is not private; no slot is prepared."); });
+        { if (!PrivateFolder.IsPrivate(path)) throw new IOException("Slot staging is not private; no slot is prepared."); }, reserve);
 
-    internal static Prepared Prepare(string root, string version, string package, PackageDigest digest, Func<string, string?> releaseIdentity, Action<string> secureStaging)
+    internal static Prepared Prepare(string root, string version, string package, PackageDigest digest, Func<string, string?> releaseIdentity, Action<string> secureStaging, bool reserve = true)
     {
         if (!Regex.IsMatch(version, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z", RegexOptions.NonBacktracking)
             || version.Split('-')[0].Split('+')[0] == "0.0.0"
@@ -64,7 +64,7 @@ public static class SlotPreparation
         Directory.CreateDirectory(slots);
         NoLinks(slots, custody: true);
         var staging = Path.Combine(slots, ".preparing-" + Guid.NewGuid().ToString("N"));
-        SlotDiskBudget.Check(install, files.Values.Sum(entry => entry.Length));
+        SlotDiskBudget.Check(install, files.Values.Sum(entry => entry.Length), reserve);
         ClaimStaging(staging);
         try
         {
