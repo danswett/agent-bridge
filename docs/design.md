@@ -887,6 +887,10 @@ anonymous, it carries identifiers, and it is held to its own rules:
   bounded timing and count buckets, and an optional screen outline of locally generated
   structural enums and buckets. Never prompts, answers, commands, code, titles, paths,
   names, screen words or pixels, arbitrary strings, or raw exceptions. Daily caps apply.
+  Automatic crash reports are not this tier: they go to the encrypted feedback store, and
+  since 2026-12-16 (owner decision, #7765) may name the product's own methods an error
+  passed through, by identity only ([crash reports](design/crash-reports.md)). No frame
+  ever enters a diagnostics event.
 * **Identifiers.** The install id is random, created only after opt-in, rotated at least
   every 30 days and on reset or re-consent, never derived from a device or account id, and
   no old-to-new mapping is kept. Each attempt has its own random id, never reused and not

@@ -266,7 +266,7 @@ public sealed class PublishPendingCommandTests
     {
         public string Releases = Release("v0.1.19", minutes: 5 * 60), Dispatches = "", Main = Head, R0 = """{"status":"completed","conclusion":"success"}""",
             Full = $$"""{"display_title":"Full {{Head}}","status":"completed","conclusion":"success"}""", Daily = """{"conclusion":"success"}""", Tagged = Sha,
-            Plan = """{"name":"plan","conclusion":"success"}""";
+            Plan = """{"name":"plan","conclusion":"success"}""", DailyJobs = "";
         public List<string[]> Calls = [];
         public string Check(string train = "true")
         {
@@ -281,6 +281,7 @@ public sealed class PublishPendingCommandTests
             return (0, path.StartsWith("repos/o/r/releases?", StringComparison.Ordinal) ? Releases :
                 path.Contains("event=workflow_dispatch", StringComparison.Ordinal) ? Dispatches :
                 path.StartsWith("repos/o/r/actions/runs/7/jobs?", StringComparison.Ordinal) ? Plan :
+                path.StartsWith("repos/o/r/actions/runs/9/jobs?", StringComparison.Ordinal) ? DailyJobs :
                 path == "repos/o/r/commits/main" ? Main :
                 path.Contains("head_sha=", StringComparison.Ordinal) ? R0 :
                 path.Contains("/full.yml/", StringComparison.Ordinal) ? Full :
@@ -304,6 +305,24 @@ public sealed class PublishPendingCommandTests
         // No release yet: the first train leaves too.
         Assert.StartsWith("dispatched the release train", new Train { Releases = "" }.Check());
     }
+    // The permanent win-arm64 waiver (#2454): Dec 15, one app-installer (win-arm64) failure in the daily ring held the train 20 hours.
+    [Fact]
+    public void A_daily_ring_red_only_on_waived_arm64_legs_does_not_hold_the_train()
+    {
+        var f = new Train { Daily = """{"id":9,"conclusion":"failure"}""",
+            DailyJobs = """{"name":"app-installer (win-arm64)","conclusion":"failure"}""" + "\n" + """{"name":"product (windows-11-arm)","conclusion":"timed_out"}""" + "\n" + """{"name":"plan","conclusion":"success"}""" };
+        Assert.StartsWith("dispatched the release train", f.Check());
+        Assert.Contains(f.Calls, c => c[1] == "repos/o/r/actions/runs/9/jobs?filter=latest&per_page=100" && c[2] == "--paginate");
+    }
+
+    [Fact]
+    [Trait("Category", "Process")]
+    public void The_release_guard_waives_the_same_arm64_legs()
+    {
+        var ci = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"));
+        Assert.Contains("grep -vxF " + string.Join(" ", Arm64Waiver.Waivable.Select(name => $"-e '{name}'")), ci, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Train_waits_without_dispatching_until_main_head_would_pass_the_release_guard()
     {
@@ -321,6 +340,10 @@ public sealed class PublishPendingCommandTests
         new Train { Full = $$"""{"display_title":"Full {{Sha}}","status":"completed","conclusion":"success"}""" }
             .Waits($"main's head {Head}: R1 (Full {Head}) is none; the train waits for a head R0 and R1 passed");
         new Train { Daily = """{"conclusion":"timed_out"}""" }.Waits("the latest daily whole ring is timed_out; the train waits for it to pass");
+        // A daily red on another leg, or red with no failed job to show for it, still holds the train.
+        new Train { Daily = """{"id":9,"conclusion":"failure"}""", DailyJobs = """{"name":"app-installer (win-arm64)","conclusion":"failure"}""" + "\n" + """{"name":"product (ubuntu-latest, 2/4)","conclusion":"failure"}""" }
+            .Waits("the latest daily whole ring is failure; the train waits for it to pass");
+        new Train { Daily = """{"id":9,"conclusion":"failure"}""" }.Waits("the latest daily whole ring is failure; the train waits for it to pass");
         new Train { Tagged = Head }.Waits($"{Head} is released already as v0.1.19");
         Assert.StartsWith("::warning::nothing re-run this time: main's head is 'main', not a commit", new Train { Main = "main" }.Check());
         Assert.StartsWith("::warning::nothing re-run this time: --release-train takes true or false", new Train().Check("yes"));

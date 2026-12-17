@@ -211,9 +211,18 @@ static class PublishPendingCommand
         var r1State = r1.ValueKind == JsonValueKind.Undefined ? "none" : Equal(Text(r1, "status"), "completed") ? Text(r1, "conclusion") : Text(r1, "status");
         if (!Equal(r1State, "success")) return $"main's head {head}: R1 (Full {head}) is {r1State}; the train waits for a head R0 and R1 passed";
         var daily = Read($"{root}/actions/workflows/{workflow}/runs?branch=main&event=schedule&status=completed&per_page=1",
-            ".workflow_runs[] | {conclusion}", "the daily ring");
+            ".workflow_runs[] | {id, conclusion}", "the daily ring");
         if (daily.Length > 0 && Text(daily[0], "conclusion") is var ring && (Equal(ring, "failure") || Equal(ring, "timed_out")))
-            return $"the latest daily whole ring is {ring}; the train waits for it to pass";
+        {
+            // The permanent win-arm64 waiver (#2454): a daily ring red only on those legs isn't red (Dec 15: one
+            // app-installer (win-arm64) failure held the train 20 hours). The plan guard reads it the same way.
+            var failed = Equal(ring, "failure")
+                ? Read($"{root}/actions/runs/{Number(daily[0], "id")}/jobs?filter=latest&per_page=100", ".jobs[] | {name, conclusion}", "the daily ring's jobs", true)
+                    .Where(j => Equal(Text(j, "conclusion"), "failure") || Equal(Text(j, "conclusion"), "timed_out")).Select(j => Text(j, "name")).ToList()
+                : [];
+            if (failed.Count == 0 || failed.Any(name => !Arm64Waiver.Waivable.Contains(name, StringComparer.Ordinal)))
+                return $"the latest daily whole ring is {ring}; the train waits for it to pass";
+        }
         var latest = releases.Select(r => Text(r, "tag_name")).Where(tag => Regex.IsMatch(tag, @"\Av\d+\.\d+\.\d+\z"))
             .OrderByDescending(tag => Version.Parse(tag[1..])).FirstOrDefault();
         if (latest is not null)
