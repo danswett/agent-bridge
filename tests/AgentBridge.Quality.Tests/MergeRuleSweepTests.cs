@@ -154,8 +154,7 @@ public sealed class MergeRuleSweepTests
                 Assert.Equal((0, "", 0), (At(60).Lines.Count, Writes(), File.ReadAllLines(holders).Length));
             }
             Reset(); Set("queued", Merging(72, 40, "queued"));
-            Sweep();
-            Assert.Equal("", Writes());
+            Assert.Equal((1, ""), (Lines(Sweep(), @"^skipped run 72 \(queued\): its jobs gave no complete judge evidence; never cancelled blind$"), Writes()));
         }
         finally { File.Delete(holders); }
     }
