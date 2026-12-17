@@ -109,7 +109,7 @@ enum SealVector {
     }
 }
 
-private func refuses<T>(_ code: String, _ body: () throws -> T) {
+private func refuses(_ code: String, _ body: () throws -> some Any) {
     #expect(throws: RecordSeal.Failure(rawValue: code)!) { _ = try body() }
 }
 

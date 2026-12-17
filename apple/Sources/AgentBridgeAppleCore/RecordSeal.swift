@@ -58,7 +58,8 @@ public enum RecordSeal {
     /// The writer, counter and predecessor of the next seal. `counters` maps lowercase writer hex to the
     /// highest authenticated counter for this record and epoch; an equal counter is a reread.
     public static func chainFields(writer: Data, counter: UInt64, counters: [String: UInt64] = [:],
-                                   lastSealed: Data? = nil) throws -> Chain {
+                                   lastSealed: Data? = nil) throws -> Chain
+    {
         let writer = try fixed(writer, 16)
         try checkCounter(writer, counter, counters)
         let predecessor = try lastSealed.map { try Data(SHA256.hash(data: objectBytes($0))) } ?? Data(count: 32)
@@ -71,7 +72,8 @@ public enum RecordSeal {
 
     /// Internal like RecordSeal.cs's fillNonce: a fixed nonce is for contract vectors only.
     static func seal(key: SymmetricKey, context: Context, fields: Fields, plaintext: Data,
-                     nonce: AES.GCM.Nonce) throws -> Data {
+                     nonce: AES.GCM.Nonce) throws -> Data
+    {
         guard plaintext.count <= maximumSize - overhead else { throw Failure.tooLarge }
         var header = format
         header += try fixed(fields.epochID, 16) + fixed(fields.writer, 16)
@@ -84,7 +86,8 @@ public enum RecordSeal {
 
     /// Authenticates the envelope against its name, then refuses a counter below the writer's floor.
     public static func open(key: SymmetricKey, context: Context, sealed: Data,
-                            counters: [String: UInt64] = [:]) throws -> Opened {
+                            counters: [String: UInt64] = [:]) throws -> Opened
+    {
         let bytes = try objectBytes(sealed)
         let aad = try additionalData(context, Array(bytes[..<headerSize]))
         let key = try checked(key)
