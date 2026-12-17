@@ -948,6 +948,14 @@ It never changes today's file or overwrites an archive; it prints the number mov
 Unlike automatic size pruning, it does not retire recent days just to meet the byte quota.
 Launch files remain untouched: launch-evidence pruning is still deferred as described below.
 An archive is not an evidence repair; later retained-tail truncation still reports a coverage break.
+Before retention or `audit archive` retires an agents day, the host carries that day's `session.stop` rows (request id and
+target) into `<profile>\audit\stops.index`. The index is MACed with the device key and bound to the agents root, root hash
+and retained gate floor that the retirement commits. If any retired day held a row the session reaper cannot trust (an
+`audit_write_failed` row, or a stop with no valid gate metadata), or the live gate sequences above the old floor are not
+contiguous, the index is marked unusable. Compaction moves a bound index to its new root. `audit archive` uses the profile's
+existing device key and never creates one; without a key there is no index, and the reaper keeps every session. The reaper keeps reading stop
+intents after retention only through an index that is valid and bound to the current agents head. Otherwise every session is
+kept. Its read budget is the audit quota (64 MiB agents, 16 MiB launches, plus 16 MiB), not a fixed scan size.
 Agent sessions are refused by the host CLI.
 
 `session.launch` records use a separate owner-only file,

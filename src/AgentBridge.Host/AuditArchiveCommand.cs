@@ -17,7 +17,11 @@ public static class AuditArchiveCommand
         if (args.Count == 4) { profile = args[3]; }
         try
         {
-            var count = new AgentAuditLog(Path.Combine(profileRoot, profile), log: error.WriteLine).Archive(DateTimeOffset.UtcNow);
+            var folder = Path.Combine(profileRoot, profile);
+            // The stop index is MACed with the device key: use an existing one, never provision one just to archive.
+            using var key = File.Exists(Path.Combine(folder, "key.json")) || DeviceKeys.Exists(folder)
+                ? Identity.Load(profile, root: profileRoot).Key : null;
+            var count = new AgentAuditLog(folder, log: error.WriteLine) { DeviceKey = key }.Archive(DateTimeOffset.UtcNow);
             output.WriteLine($"Archived {count} audit files.");
             return 0;
         }
