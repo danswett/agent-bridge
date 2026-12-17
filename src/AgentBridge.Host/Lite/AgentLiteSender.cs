@@ -289,7 +289,7 @@ public sealed class AgentLiteSender(
         for (var attempt = 0; attempt < LookupTries; attempt++)
         {
             if (attempt > 0) { await Task.Delay(LookupGap * attempt, time, ct).ConfigureAwait(false); }
-            var (ack, _) = await ProbeAsync(from, peerId, session, request, account, key, Open, ct).ConfigureAwait(false);
+            var (ack, _) = await ProbeAsync(from, peerId, session, request, account, key, Open, ct, dataSha256).ConfigureAwait(false);
             if (!Open()) { return null; }
             if (ack is null || ack.Request != request) { continue; }
             // Another body's outcome, or one the receiver cannot bind to a body: nothing learned about this text.
@@ -304,8 +304,10 @@ public sealed class AgentLiteSender(
 
     // One signed receipt probe, bounded, watching the mode as a send does: switched off or killed while it opens or waits, it is
     // cancelled and sends nothing. Null with why it learned nothing (off, timeout, channel).
+    // dataSha256 (#8018): the digest of the text this send sealed, named so the receiver's durable record can say whether it was made
+    // for it once its replay memory has gone. Unsigned and additive: a receiver from before it ignores it and answers as it always did.
     async Task<(LiteAck? Ack, string? Failure)> ProbeAsync(LiteSender from, string peerId, string session, string request, string account,
-        (IEnvelopeSigner Sign, byte[] Point) key, Func<bool> Open, CancellationToken ct)
+        (IEnvelopeSigner Sign, byte[] Point) key, Func<bool> Open, CancellationToken ct, string? dataSha256)
     {
         if (!Open()) { return (null, "off"); }
         using var limit = new CancellationTokenSource(LookupWait, time);
@@ -325,8 +327,10 @@ public sealed class AgentLiteSender(
         try
         {
             var probe = LiteProfile.SealReceipt(from, new LiteTarget(peerId, session, Zero12), request, time.GetUtcNow().ToUnixTimeSeconds(), key.Sign);
-            ack = await link.SendAsync(peerId, account, new Dictionary<string, object?>
-            { ["envelope"] = Codec.Base64Url(probe), ["text"] = "", ["killEpoch"] = mode.KillEpoch, ["signPoint"] = Codec.Base64Url(key.Point) }, linked.Token).ConfigureAwait(false);
+            var message = new Dictionary<string, object?>
+            { ["envelope"] = Codec.Base64Url(probe), ["text"] = "", ["killEpoch"] = mode.KillEpoch, ["signPoint"] = Codec.Base64Url(key.Point) };
+            if (dataSha256 is not null) { message["dataSha256"] = dataSha256; }
+            ack = await link.SendAsync(peerId, account, message, linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return (null, Open() ? "timeout" : "off"); }
         catch (TimeoutException) { return (null, Open() ? "timeout" : "off"); }
@@ -385,7 +389,7 @@ public sealed class AgentLiteSender(
         bool Open() => sent.Peer != link.Self && mode is FleetMode fleet ? fleet.RelayOn : mode.On;
         if (!Open()) { return new("unknown", "lookup:off", request); }
         if (signer() is not { } key) { return new("unknown", "lookup:" + NoSigner, request); }
-        var (ack, failure) = await ProbeAsync(sent.From, sent.Peer, sent.Session, request, sent.Account, key, Open, ct).ConfigureAwait(false);
+        var (ack, failure) = await ProbeAsync(sent.From, sent.Peer, sent.Session, request, sent.Account, key, Open, ct, sent.DataSha256).ConfigureAwait(false);
         if (ack is null) { return new("unknown", "lookup:" + failure, request); }
         // A receiver may refuse before it reads the envelope (off, rate) and name no request: its code is still the reason.
         if (ack.Status == "refused" && (ack.Request == request || string.IsNullOrEmpty(ack.Request))) { return new("unknown", "lookup:" + (string.IsNullOrEmpty(ack.Code) ? "refused" : ack.Code), request); }

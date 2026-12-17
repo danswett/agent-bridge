@@ -119,12 +119,17 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             // The record binds its body only by HMAC, so its answer carries a digest only from an attempt whose body the lane itself took
             // against that record (LaneBody: a lane Offer that was not refused). An inbox, refused, rate-limited or forgotten attempt lends
             // none, so the sender learns the state but cannot take it as proof for its text.
+            // #8018: past that memory the record itself can say so, but only of a digest the asker names (additive and unsigned: it can
+            // win nothing but its own echo), and only when the record's keyed digest matches it. A probe that names none, as an older
+            // sender's does, or names another, is answered as before: the state and no digest.
+            var named = data.TryGetProperty("dataSha256", out var asked) && asked.ValueKind == JsonValueKind.String
+                && Codec.TryBase64Url(asked.GetString()!, out var digest) && digest.Length == SHA256.HashSizeInBytes ? asked.GetString() : null;
             var remembered = Replays.Peek(key, owner);
-            if (remembered is not { State: "delivered" }
-                && (deliver as ILiteReceiptRecord)?.Recorded(verified) is { Outcome: LiteKind.Delivered or LiteKind.Queued or LiteKind.Pending or LiteKind.Unconfirmed } held)
+            if (remembered is not { State: "delivered" } && deliver is ILiteReceiptRecord record
+                && record.Recorded(verified) is { Outcome: LiteKind.Delivered or LiteKind.Queued or LiteKind.Pending or LiteKind.Unconfirmed } held)
             {
                 return new LiteAck("receipt", held.Outcome.ToString()!.ToLowerInvariant(), body.Request, mode.KillEpoch)
-                { DataSha256 = remembered is { LaneBody: true } taken ? taken.DataSha256 : null };
+                { DataSha256 = remembered is { LaneBody: true } taken ? taken.DataSha256 : named is not null && record.Proves(verified, named) ? named : null };
             }
             // A refusal that could not have typed answers its own status (#3891); older receivers said `receipt` + `refused:<code>` even when it may have.
             return remembered is not { } o ? new LiteAck("unknown", null, body.Request, mode.KillEpoch)

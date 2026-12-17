@@ -739,6 +739,9 @@ No text may be retained or resent. Reply: `{ "outcome", "code", "request" }`, wi
 `delivered`, `refused` (the recorded nonempty refusal code), `pending`, `queued`,
 `unconfirmed`, `in-flight` or `unknown`. A lookup failure must return `unknown` with
 `lookup:<reason>`; a receiver with no record returns `unknown` without a code.
+`lookup:unproven:delivered` and `lookup:unproven:queued` say the receiver holds that state under the id but did not show it to be
+this send's text. The sender names the digest of the text it sealed in its probe, and a receiver whose record kept a keyed digest
+of it (#8018) proves it long after its 150 s replay memory and across its restart; an older record or receiver does not.
 Neither is a recorded refusal, proof of non-delivery or permission to resend,
 reoffer or fall back to Home Assistant. See [receipt semantics](agent-lite.md#receipt-lookup-for-an-unconfirmed-send-slices-1-to-3).
 
