@@ -57,14 +57,15 @@ public sealed class CiCachePolicyTests
 
     static string Composite(string steps) => "name: x\nruns:\n  using: composite\n  steps:\n" + steps.Replace("\n      ", "\n    ", StringComparison.Ordinal).Replace("      - ", "    - ", StringComparison.Ordinal);
 
-    static string Planning(string? command = null)
+    static string Planning(string? command = null, string job = "plan", string? uses = null)
     {
         var stream = new YamlStream();
         stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
         var root = (YamlMappingNode)stream.Documents[0].RootNode;
-        var plan = (YamlMappingNode)((YamlMappingNode)root["jobs"])["plan"];
-        root.Children[new YamlScalarNode("jobs")] = new YamlMappingNode { { "plan", plan } };
+        var plan = (YamlMappingNode)((YamlMappingNode)root["jobs"])[job];
+        root.Children[new YamlScalarNode("jobs")] = new YamlMappingNode { { job, plan } };
         if (command is not null) ((YamlSequenceNode)plan["steps"]).Add(new YamlMappingNode { { "run", command } });
+        if (uses is not null) ((YamlSequenceNode)plan["steps"]).Children.Insert(0, new YamlMappingNode { { "uses", uses } });
         using var writer = new StringWriter();
         stream.Save(writer, false);
         return writer.ToString();
@@ -188,6 +189,24 @@ public sealed class CiCachePolicyTests
         foreach (var command in new[] { "run --project tools/AgentBridge.QualityBootstrap -c Release", "build tools/AgentBridge.Quality -c Release --nologo -v q" })
             Assert.Contains(Check(yaml.Replace(command + " --disable-build-servers", command, StringComparison.Ordinal)),
                 problem => problem.Contains("build servers", StringComparison.Ordinal));
+    }
+
+    // Dec 17: coalesce takes ab-ci-linux on a main push (AB_CI_MAIN_LINUX). It has no workspace to clean and builds nothing, so
+    // it is excused the reused-machine rules only as exactly its one reviewed script: it holds a write token there.
+    [Fact]
+    public void Coalesce_on_a_reused_runner_is_excused_the_workspace_rules_only_as_its_one_pinned_script()
+    {
+        Assert.Empty(Check(Planning(job: "coalesce")));
+        foreach (var edited in new[]
+        {
+            Planning("echo after", "coalesce"), Planning(job: "coalesce", uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"),
+            Planning(job: "coalesce").Replace("/cancel", "/rerun", StringComparison.Ordinal),
+            Planning(job: "coalesce").Replace("name: CI", "defaults: { run: { shell: 'sh {0}' } }\nname: CI", StringComparison.Ordinal),
+            Planning(job: "coalesce").Replace("  coalesce:", "  cancel:", StringComparison.Ordinal),
+        })
+        {
+            Assert.Contains(Check(edited), problem => problem.Contains("reused ab-ci machine", StringComparison.Ordinal));
+        }
     }
 
     [Theory]

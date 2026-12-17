@@ -67,7 +67,7 @@ public sealed class CiRunnerRoutingTests
         => Assert.Equal(expected, ProductRoute(eventName, shard, enabled, "", fork, "ubuntu-latest", "", true, admitted, linuxEnabled));
 
     // Eng ruling (Dec 14): light-node, light-dotnet and light-pwa take ab-ci-linux only for a push to main with both
-    // switches on, unadmitted; AB_CI_LINUX_PRODUCT off puts them back on hosted. Every pull request and fork stays hosted.
+    // switches on, unadmitted; AB_CI_LINUX_PRODUCT off (and AB_CI_MAIN_LINUX unset) puts them back on hosted. Every pull request and fork stays hosted.
     // A release dispatch on main with use_ab_ci takes the release pool, whatever AB_CI_LINUX_PRODUCT says, while AB_CI_SELF_HOSTED is on.
     [Theory]
     [InlineData("push", "refs/heads/main", "true", "true", false, "ab-ci-linux")]
@@ -102,6 +102,108 @@ public sealed class CiRunnerRoutingTests
         }
         Assert.Equal("ubuntu-latest", ((YamlMappingNode)jobs["ha-integration"])["runs-on"].ToString());
     }
+
+    // Dec 17: AB_CI_LINUX_PRODUCT was off for pull requests (#7594), so main's light jobs, Ubuntu shards and coalesce queued 10-25
+    // minutes on hosted behind pull-request jobs while ab-ci-linux sat idle. AB_CI_MAIN_LINUX is a main push's own switch for that
+    // pool: only exactly 'true', only a push to main, only under the master switch. A pull request, a fork, another branch, the
+    // schedule and a release dispatch route as they did without it.
+    [Theory]
+    [InlineData("push", "refs/heads/main", "true", "false", "true", false, "ab-ci-linux")]
+    [InlineData("push", "refs/heads/main", "true", "", "true", false, "ab-ci-linux")]
+    [InlineData("push", "refs/heads/main", "true", "true", "", false, "ab-ci-linux")]
+    [InlineData("push", "refs/heads/main", "true", "false", "", false, "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "true", "false", "false", false, "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "true", "false", "1", false, "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "false", "false", "true", false, "ubuntu-latest")]
+    [InlineData("push", "refs/heads/other", "true", "false", "true", false, "ubuntu-latest")]
+    [InlineData("pull_request", "refs/pull/1/merge", "true", "false", "true", false, "ubuntu-latest")]
+    [InlineData("pull_request", "refs/pull/1/merge", "true", "false", "true", true, "ubuntu-latest")]
+    [InlineData("pull_request", "refs/heads/main", "true", "false", "true", false, "ubuntu-latest")]
+    [InlineData("schedule", "refs/heads/main", "true", "false", "true", false, "ubuntu-latest")]
+    [InlineData("workflow_dispatch", "refs/heads/main", "true", "false", "true", false, "ubuntu-latest")]
+    [InlineData("workflow_dispatch", "refs/heads/main", "true", "false", "true", false, "ab-ci-release", "true")]
+    [InlineData("workflow_dispatch", "refs/heads/main", "true", "false", "", false, "ab-ci-release", "true")]
+    [InlineData("workflow_dispatch", "refs/heads/main", "false", "false", "true", false, "ubuntu-latest", "true")]
+    public void With_AB_CI_MAIN_LINUX_a_main_push_s_light_jobs_take_ab_ci_linux_and_no_other_event_does(
+        string eventName, string gitRef, string enabled, string linuxProduct, string mainLinux, bool fork, string expected, string? useAbCi = null)
+    {
+        var jobs = RepositoryJobs();
+        foreach (var job in new[] { "light-node", "light-dotnet", "light-pwa" })
+        {
+            Assert.Equal(expected, Route(jobs, job, MainLinux(eventName, gitRef, enabled, linuxProduct, mainLinux, fork, useAbCi)));
+        }
+    }
+
+    // ... and its listed Ubuntu shards do too: the list still needs the Windows list (the static kill switch) and never takes
+    // shard 1. runner-pool's admission, the only way a pull request reaches ab-ci-linux, still needs AB_CI_LINUX_PRODUCT.
+    [Theory]
+    [InlineData("push", "refs/heads/main", "true", "false", "true", "7", "2,3", 2, "[]", "ab-ci-linux")]
+    [InlineData("push", "refs/heads/main", "true", "", "true", "7", "2,3", 3, "[]", "ab-ci-linux")]
+    [InlineData("push", "refs/heads/main", "true", "false", "true", "7", "2,3", 4, "[]", "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "true", "false", "true", "7", "1,2", 1, "[]", "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "true", "false", "", "7", "2,3", 2, "[]", "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "true", "false", "false", "7", "2,3", 2, "[]", "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "true", "false", "1", "7", "2,3", 2, "[]", "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "false", "false", "true", "7", "2,3", 2, "[]", "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "true", "false", "true", "", "2,3", 2, "[]", "ubuntu-latest")]
+    [InlineData("push", "refs/heads/other", "true", "false", "true", "7", "2,3", 2, "[]", "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "true", "false", "true", "", "", 2, "[2,3]", "ubuntu-latest")]
+    [InlineData("pull_request", "refs/pull/1/merge", "true", "false", "true", "7", "2,3", 2, "[2,3]", "ubuntu-latest")]
+    [InlineData("pull_request", "refs/heads/main", "true", "false", "true", "7", "2,3", 2, "[2,3]", "ubuntu-latest")]
+    [InlineData("pull_request", "refs/pull/1/merge", "true", "true", "", "7", "2,3", 2, "[2,3]", "ab-ci-linux")]
+    [InlineData("pull_request", "refs/pull/1/merge", "true", "true", "true", "7", "2,3", 2, "[]", "ubuntu-latest")]
+    [InlineData("workflow_dispatch", "refs/heads/main", "true", "false", "true", "7", "2,3", 2, "[2,3]", "ubuntu-latest")]
+    public void With_AB_CI_MAIN_LINUX_a_main_push_s_listed_ubuntu_shards_take_ab_ci_linux_and_a_pull_request_never_does(
+        string eventName, string gitRef, string enabled, string linuxProduct, string mainLinux, string windows, string linux, int shard, string admitted, string expected)
+        => Assert.Equal(expected, ProductRoute(eventName, shard, enabled, "true", false, "ubuntu-latest", "true", true, admitted, linuxProduct,
+            new() { ["github.ref"] = gitRef, ["vars.AB_CI_MAIN_LINUX"] = mainLinux, ["vars.AB_CI_MAIN_PUSH_SHARDS"] = windows,
+                ["vars.AB_CI_MAIN_PUSH_LINUX_SHARDS"] = linux, ["inputs.use_ab_ci"] = eventName == "workflow_dispatch" ? "true" : null }));
+
+    // ... and coalesce, which cancels the runs this push covers, stops waiting for a hosted runner. It follows AB_CI_MAIN_LINUX
+    // alone (AB_CI_LINUX_PRODUCT never moves it), and stays what it was: three minutes, one script, no checkout, no action, a
+    // token that is actions: write and nothing else, and no part of the verdict.
+    [Theory]
+    [InlineData("push", "refs/heads/main", "true", "false", "true", false, "ab-ci-linux")]
+    [InlineData("push", "refs/heads/main", "true", "true", "", false, "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "true", "true", "false", false, "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "true", "", "1", false, "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "false", "true", "true", false, "ubuntu-latest")]
+    [InlineData("push", "refs/heads/other", "true", "true", "true", false, "ubuntu-latest")]
+    [InlineData("pull_request", "refs/pull/1/merge", "true", "true", "true", false, "ubuntu-latest")]
+    [InlineData("pull_request", "refs/heads/main", "true", "true", "true", false, "ubuntu-latest")]
+    [InlineData("pull_request", "refs/heads/main", "true", "true", "true", true, "ubuntu-latest")]
+    [InlineData("workflow_dispatch", "refs/heads/main", "true", "true", "true", false, "ubuntu-latest", "true")]
+    [InlineData("schedule", "refs/heads/main", "true", "true", "true", false, "ubuntu-latest")]
+    public void With_AB_CI_MAIN_LINUX_a_main_push_s_coalesce_takes_ab_ci_linux_and_keeps_its_one_script_and_token(
+        string eventName, string gitRef, string enabled, string linuxProduct, string mainLinux, bool fork, string expected, string? useAbCi = null)
+    {
+        var jobs = RepositoryJobs();
+        var coalesce = (YamlMappingNode)jobs["coalesce"];
+        Assert.Equal(expected, Route(jobs, "coalesce", MainLinux(eventName, gitRef, enabled, linuxProduct, mainLinux, fork, useAbCi)));
+        Assert.Equal("3", coalesce["timeout-minutes"].ToString());
+        Assert.Equal("true", coalesce["continue-on-error"].ToString());
+        var step = (YamlMappingNode)Assert.Single(((YamlSequenceNode)coalesce["steps"]).Children);
+        Assert.Equal(["env", "name", "run"], step.Children.Keys.Select(k => k.ToString()).Order(StringComparer.Ordinal));
+        Assert.Equal("actions: write", string.Join(", ", ((YamlMappingNode)coalesce["permissions"]).Children.Select(p => $"{p.Key}: {p.Value}")));
+        foreach (var gate in new[] { "quality-gate", "app-gate" })
+        {
+            Assert.DoesNotContain("coalesce", ((YamlSequenceNode)((YamlMappingNode)jobs[gate])["needs"]).Children.Select(n => n.ToString()));
+        }
+    }
+
+    static YamlMappingNode RepositoryJobs()
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(RepositoryWorkflow()));
+        return (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
+    }
+
+    static Dictionary<string, string?> MainLinux(string eventName, string gitRef, string enabled, string linuxProduct, string mainLinux, bool fork, string? useAbCi) => new()
+    {
+        ["github.event_name"] = eventName, ["github.ref"] = gitRef, ["github.repository"] = "owner/repo",
+        ["github.event.pull_request.head.repo.full_name"] = eventName == "pull_request" ? (fork ? "fork/repo" : "owner/repo") : null,
+        ["vars.AB_CI_SELF_HOSTED"] = enabled, ["vars.AB_CI_LINUX_PRODUCT"] = linuxProduct, ["vars.AB_CI_MAIN_LINUX"] = mainLinux, ["inputs.use_ab_ci"] = useAbCi,
+    };
 
     // Eng ruling Dec 14: a main push with AB_CI_MAIN_PUSH_SHARDS skips the hosted runner-pool check and sends exactly the
     // listed shards to ab-ci-main (AB_CI_MAIN_PUSH_LINUX_SHARDS: ab-ci-linux, never shard 1), whatever the inventory said.
@@ -448,6 +550,7 @@ public sealed class CiRunnerRoutingTests
     [InlineData("\"ab-ci-pr\"", "\"ab-ci\"")]
     [InlineData(" && " + RunnerRouting.ProductCapacity, "")]
     [InlineData("vars.AB_CI_LINUX_PRODUCT == 'true' && ", "")]
+    [InlineData("(vars.AB_CI_LINUX_PRODUCT == 'true' || vars.AB_CI_MAIN_LINUX == 'true') && contains(", "contains(")]
     public void Routing_lint_pins_the_reserved_pools_and_hosted_overflow(string pinned, string edit)
     {
         var yaml = RepositoryWorkflow();
