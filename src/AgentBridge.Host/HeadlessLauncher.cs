@@ -45,6 +45,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     readonly Lock gate = new();
     // Until its keeper names a session, however long that takes: a commit after the launch stopped waiting still hands over the first prompt.
     readonly ConcurrentDictionary<Guid, Pending> pending = new();
+    // Launches given up (one byte each, for the host's life): a late keeper.session is refused (GivenUp), never committed after the give-up.
+    readonly ConcurrentDictionary<Guid, byte> abandoned = new();
     (InboxStore Store, HeadlessLaunch Launch, KeeperRegistration Registration)? composed;
 
     sealed record Pending(HeadlessStart Start, TaskCompletionSource<string> Session)
@@ -55,12 +57,19 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         public volatile string? Refusal;
         // A resume's: the suspended session its keeper loads.
         public string? Resume { get; init; }
+        // Commit and give-up both take this (CommitClaimed, Abandon): one launch is either accepted or given up, never both.
+        public readonly Lock Claim = new();
+        public bool Accepted;
+        public bool GivenUp;
     }
+
+    public const string GivenUp = "given-up";
 
     // The keeper starts Copilot and ACP negotiates before it can name a session; past this the launch answers unconfirmed.
     public TimeSpan CommitWait { get; init; } = TimeSpan.FromSeconds(90);
     // Past CommitWait, how often the keeper is looked at until it names a session or is gone (HeadlessStart.Ended).
     public TimeSpan KeeperCheck { get; init; } = TimeSpan.FromSeconds(2);
+    public TimeSpan EndSend { get; init; } = TimeSpan.FromSeconds(5);
     // Past CommitWait, how long a keeper may go on naming no session before it is ended and its launch given up: past the keeper's own
     // negotiation bound (KeeperCommand.NegotiateWithin), so this only catches a keeper hung somewhere else.
     public TimeSpan KeeperGiveUp { get; init; } = TimeSpan.FromMinutes(4);
@@ -208,7 +217,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     KeeperProcess? Stored(Guid key)
     {
-        if (Existing()?.Launch(key)?.Keeper is not { } identity) { return null; }
+        return Existing()?.Launch(key)?.Keeper is { } identity ? Process(identity) : null;
+    }
+
+    static KeeperProcess? Process(string identity)
+    {
         var parts = identity.Split(' ')[0].Split(':');
         return parts.Length == 2 && int.TryParse(parts[0], out var pid) && long.TryParse(parts[1], out var ticks) && ticks is >= 0 and <= 3155378975999999999
             ? new(pid, new DateTimeOffset(ticks, TimeSpan.Zero)) : null;
@@ -226,6 +239,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (!Composed) { return new(LaunchOutcome.Refused, NotComposed); }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously));
         if (!pending.TryAdd(start.Key, waiting)) { return new(LaunchOutcome.Refused, "this launch request is already starting"); }
+        abandoned.TryRemove(start.Key, out _);
         if (start.Request.Prompt is { Length: > 0 } prompt) { HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer); }
         var reply = await headless.LaunchAsync(start.Key, ct);
         if (waiting.Refusal is { } refused) { return new(LaunchOutcome.Refused, refused); }
@@ -242,7 +256,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             await Task.WhenAny(waiting.Session.Task, deadline, alive is null ? deadline : Task.Delay(KeeperCheck, ct));
             if (waiting.Session.Task.IsCompleted) { break; }
             ct.ThrowIfCancellationRequested();
-            if (Gone(waiting) && pending.TryRemove(new(start.Key, waiting)))
+            if (Gone(waiting) && Abandon(start.Key, waiting) && pending.TryRemove(new(start.Key, waiting)))
             {
                 log($"launch {start.Key.ToString("D")[..8]}: the headless keeper ended without naming a session");
                 Tell(start.Key, waiting);
@@ -274,6 +288,31 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {request.ToString("D")[..8]}: its keeper could not be ended: {e.GetType().Name}"); }
         log($"launch {request.ToString("D")[..8]}: the headless keeper {why}; it was {(ended ? "ended" : "not ended")}");
         return ended;
+    }
+
+    // keeper.session's durable commit, run under its launch's claim: refused (GivenUp) once the launch was given up, and once committed,
+    // the launch is never given up (F25 follow-up: the give-up could otherwise end a keeper whose session was just accepted).
+    public string? CommitClaimed(Guid request, Func<string?> commit)
+    {
+        if (!pending.TryGetValue(request, out var waiting)) { return abandoned.ContainsKey(request) ? GivenUp : commit(); }
+        lock (waiting.Claim)
+        {
+            if (waiting.GivenUp) { return GivenUp; }
+            var refused = commit();
+            if (refused is null) { waiting.Accepted = true; }
+            return refused;
+        }
+    }
+
+    // The give-up's side of the claim: false when the session was already accepted (Committed follows), so the launch is not given up.
+    bool Abandon(Guid request, Pending waiting)
+    {
+        lock (waiting.Claim)
+        {
+            if (waiting.Accepted || waiting.Session.Task.IsCompleted) { return false; }
+            if (!waiting.GivenUp) { waiting.GivenUp = true; abandoned[request] = 0; }
+            return true;
+        }
     }
 
     // keeper.session acked (each ack, a retry's too): the session is inbox-owned now, and its held first prompt is delivered.
@@ -419,8 +458,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             if (waiting.Session.Task.IsCompleted) { break; }
             var why = waiting.Keeper is { } keeper && alive is not null && !alive(keeper) ? "its keeper ended without loading the session"
                 : clock() >= until ? $"it was not loaded within {ResumeWait.TotalSeconds:0} s" : null;
-            // A commit that won the race (Committed removes it first) is a resume, not a failure.
-            if (why is not null && pending.TryRemove(new(start.Key, waiting)))
+            // A commit that won the race (accepted under the claim, or Committed removed it first) is a resume, not a failure.
+            if (why is not null && Abandon(start.Key, waiting) && pending.TryRemove(new(start.Key, waiting)))
             {
                 // Still loading past ResumeWait: its keeper is ended too, so it never names the session it gave up.
                 if (!Gone(waiting) && waiting.Keeper is { } slow) { End(start.Key, slow, "loaded no session in time"); }
@@ -433,6 +472,51 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     }
 
     public void GiveUpResume(Guid key, string session, string reason) => GiveUpResume(key, session, reason, null);
+
+    // An app update's stop, deliveries already held: the keepers connected now are suspended, all or none (InboxStore.SuspendAll), and asked to
+    // end, so the update can replace the files they run from; the new host resumes their sessions. False while a session is in a turn: the
+    // update waits for it (Chief, Dec 15: no turn is interrupted). A keeper not connected now is not suspended, and the update waits for it.
+    // The end is sent before the stop is accepted (the host's stop closes the pipes). A keeper it does not reach stays suspended (its link
+    // broken, it reconnects, is refused stale-nonce and exits) and the stop is refused (Complete false): all of them are then resumed as after
+    // an abandoned stop. Null if busy.
+    public async Task<KeeperSuspension?> SuspendForUpdateAsync()
+    {
+        try
+        {
+            if (Existing() is not { } current) { return new([], true); }
+            var keepers = Channels.Connected().Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: not null } ? (r, k) : default)
+                .Where(k => k.k is not null).ToDictionary(k => k.r, k => k.k);
+            if (keepers.Count == 0) { return new([], true); }
+            var (busy, suspended) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
+            if (busy is not null) { log($"not stopping for the update yet: headless session {busy[..Math.Min(8, busy.Length)]} is in a turn"); return null; }
+            using var bound = new CancellationTokenSource(EndSend);
+            var sent = await Task.WhenAll(suspended.Select(request => Channels.EndAsync(request, bound.Token)
+                .ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default)));
+            var missed = sent.Count(s => !s);
+            var ended = suspended.Select(request => Process(keepers[request])).OfType<KeeperProcess>().ToList();
+            log(missed == 0 ? $"suspended {ended.Count} headless keeper(s) for the update; the new host resumes their sessions"
+                : $"not stopping for the update yet: {missed} suspended headless keeper(s) could not be asked to end; all are resumed once they have exited");
+            return new(ended, missed == 0);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            log($"not stopping for the update yet: headless keepers could not be suspended ({e.GetType().Name})");
+            return null;
+        }
+    }
+
+    // An update's stop given back: the suspended sessions are resumed only once their old keepers have exited (a keeper holds its session's
+    // drain until it exits, and one the end did not reach exits only once its link breaks), however long that takes.
+    public async Task KeepersEndedAsync(IReadOnlyList<KeeperProcess> ended, CancellationToken ct)
+    {
+        if (alive is null) { return; }
+        var told = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
+        while (ended.Any(alive))
+        {
+            if (DateTimeOffset.UtcNow > told) { log("headless keepers suspended for an abandoned update have not exited yet; their sessions resume once they do"); told = DateTimeOffset.MaxValue; }
+            await Task.Delay(KeeperCheck, ct);
+        }
+    }
 
     // From the resume's nonce, or a still-suspended row's (taken now): marked resume-failed, so it is never loaded again. A keeper that
     // registered meanwhile is ended. Another state having won (resumed, given up) changes nothing.
@@ -467,19 +551,22 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         var (tried, ended) = (false, false);
         while (pending.TryGetValue(request, out var still) && ReferenceEquals(still, waiting))
         {
-            if (Gone(waiting) && pending.TryRemove(new(request, waiting)))
+            if (Gone(waiting) && Abandon(request, waiting) && pending.TryRemove(new(request, waiting)))
             {
                 log($"launch {request.ToString("D")[..8]}: {KeeperEnded}");
                 Tell(request, waiting);
                 return;
             }
-            if (!ended && terminate is not null && clock() >= until && waiting.Keeper is { } hung && !waiting.Session.Task.IsCompleted)
+            if (!ended && terminate is not null && clock() >= until && waiting.Keeper is { } hung && Abandon(request, waiting))
             {
                 if (!tried) { ended = End(request, hung, $"named no session within {(CommitWait + KeeperGiveUp).TotalSeconds:0} s"); }
-                else { try { ended = terminate(hung); } catch (Exception e) when (e is not OutOfMemoryException) { } }
+                else { try { ended = terminate(hung); } catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {request.ToString("D")[..8]}: its keeper could not be ended: {e.GetType().Name}"); } }
                 tried = true;
             }
             await Task.Delay(KeeperCheck);
         }
     }
 }
+
+// HeadlessLauncher.SuspendForUpdateAsync: the suspended keepers' processes, and whether every one of them was asked to end.
+public sealed record KeeperSuspension(IReadOnlyList<KeeperProcess> Ended, bool Complete);
