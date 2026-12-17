@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { remembered } from '../../js/ui/agent-switches-view.js';
 import { AGENT_SWITCHES, AgentSwitchesControl, readSwitchResult, rolesBeside, switchArgs, switchLine } from '../../js/agent-switches.js';
 
 const presence = [
@@ -88,4 +89,12 @@ test('a role catalog goes beside each press as typed, bound by the SHA-256 the p
   await assert.rejects(control.setEverywhere({ enabled: true, roles: '{bad' }));
   assert.equal(control.pressing, false);
   assert.equal(sent.length, 1);
+});
+
+test('a form saved under the old key keeps every choice but the idle end, which takes its new default', () => {
+  const saved = { 'agent-switches': JSON.stringify({ launch: false, allowAllLaunch: false, endWhenIdle: false, chiefRole: 'lead', roles: '[]' }) };
+  const storage = { getItem: (k) => saved[k] ?? null };
+  assert.deepEqual(remembered(storage), { enabled: true, launch: false, allowAllLaunch: false, endWhenIdle: true, chiefRole: 'lead', roles: '[]' });
+  saved['agent-switches-2'] = JSON.stringify({ endWhenIdle: false });
+  assert.equal(remembered(storage).endWhenIdle, false);
 });
