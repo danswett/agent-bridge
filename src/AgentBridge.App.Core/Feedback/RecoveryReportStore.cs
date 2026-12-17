@@ -50,6 +50,20 @@ public sealed class RecoveryReportStore : IFeedbackBundleSource
     }
 
     public IFeedbackSender Wrap(FeedbackSender sender) => new CustodySender(this, sender);
+
+    // A report the person chose not to send (automatic crash reports off, #742): removed, so no later start offers it.
+    public bool Discard(FeedbackBundle bundle)
+    {
+        try
+        {
+            using var lease = Take();
+            var entry = ReadEntries().FirstOrDefault(e => e.Bundle.BundleId.AsSpan().SequenceEqual(bundle.BundleId) && Eligible(e.Path));
+            if (entry.Bundle is null) { return false; }
+            File.Delete(entry.Path);
+            return true;
+        }
+        catch (Exception e) when (StorageError(e)) { Signal(RecoveryCustodyOutcome.Unavailable); return false; }
+    }
     sealed class CustodySender(RecoveryReportStore store, FeedbackSender sender) : IFeedbackSender
     {
         public Task<FeedbackSendResult> SendAsync(FeedbackBundle bundle, CancellationToken ct) => store.SendAsync(sender, bundle, ct);
@@ -124,7 +138,8 @@ public sealed class RecoveryReportStore : IFeedbackBundleSource
                 var idText = root.GetProperty("bundleId").GetString();
                 var id = BlobFormat.FromBase64Url(idText);
                 if (id is not { Length: 16 } || BlobFormat.Base64Url(id) != idText) { throw new JsonException(); }
-                entries.Add((file, RecoveryFeedback.Restore(buffer[..count], id, root.GetProperty("createdAt").GetDateTimeOffset())));
+                entries.Add((file, RecoveryFeedback.Restore(buffer[..count], id, root.GetProperty("createdAt").GetDateTimeOffset(),
+                    frames: root.GetProperty("recovery").TryGetProperty("Frames", out _))));
             }
             catch (Exception e) when (StorageError(e)) { Signal(RecoveryCustodyOutcome.Unavailable); if (capturing) { throw; } }
             catch (Exception e) when (e is JsonException or InvalidOperationException)

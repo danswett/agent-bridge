@@ -32,6 +32,10 @@ param production = {
   customDomain: 'relay.bad-duck.com'
   extraCustomDomains: ['relay.slipgates.com']
   blobStorageName: 'abblobprodwus2'
+  // Production's 30-day feedback retention is locked: the deploy leaves it alone (#7446).
+  feedbackRetentionLocked: true
+  // The relay's create-only feedback role was assigned before the template named it: adopt that assignment (#7446).
+  feedbackAccessName: 'cef7828f-1393-4b80-a198-0b0e3e26ab50'
   rosterStorageName: 'abrosterprodwus2'
 }
 

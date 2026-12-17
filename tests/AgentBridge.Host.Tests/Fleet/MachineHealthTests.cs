@@ -31,6 +31,68 @@ public sealed class MachineHealthTests
         Assert.Null(health.Fresh(Start.AddSeconds(-61)));
     }
 
+    // Owner, Dec 15: the host's channel and architecture ride the roster's health beside its version, in fixed words only.
+    [Theory]
+    [InlineData("hostChannel", "release", true)]
+    [InlineData("hostChannel", "dev", true)]
+    [InlineData("hostChannel", "beta", false)]
+    [InlineData("hostArch", "x64", true)]
+    [InlineData("hostArch", "arm64", true)]
+    [InlineData("hostArch", "x86", true)]
+    [InlineData("hostArch", "ppc64", false)]
+    public void Host_channel_and_architecture_ride_health_in_fixed_words(string member, string value, bool accepted)
+    {
+        using var doc = JsonDocument.Parse($$$"""{"{{{member}}}":{"value":"{{{value}}}","observedAt":"2026-12-01T12:00:00Z"}}""");
+        var health = MachineHealth.Read(doc.RootElement);
+        Assert.Equal(accepted, health is not null);
+        if (!accepted) { return; }
+        Assert.Equal(value, (member == "hostChannel" ? health!.HostChannel : health!.HostArch)!.Value);
+        Assert.NotNull(health.Fresh(Start));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+    }
+
+    // The Fleet page (owner, Dec 15): view only as a fixed code, and a discovery hold as "held" with since, never its reasons.
+    [Theory]
+    [InlineData("""{"viewOnly":{"value":"config","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"viewOnly":{"value":"agent-ha-bridge","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"viewOnly":{"value":"launch-off","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"discoveryHeld":{"value":"held","since":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"discoveryHeld":{"value":"an unrecognised copilot process (pid 4)","since":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"discoveryHeld":{"value":"held","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    public void View_only_and_a_discovery_hold_ride_health_in_fixed_words(string json, bool accepted)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var health = MachineHealth.Read(doc.RootElement);
+        Assert.Equal(accepted, health is not null);
+        if (!accepted) { return; }
+        Assert.True(health!.ViewOnly is not null || health.DiscoveryHeld is { Value: "held" });
+        Assert.NotNull(health.Fresh(Start));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+    }
+
+    // The health band (ui.md §6.6.1): a fixed word and the measurement state with its time, never a figure; stale or unavailable is
+    // always not-measured, and only an unavailable reading has no measuredAt.
+    [Theory]
+    [InlineData("""{"load":{"value":"tight","state":"fresh","measuredAt":"2026-12-01T11:59:58Z","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"load":{"value":"not-measured","state":"stale","measuredAt":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"load":{"value":"not-measured","state":"unavailable","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"load":{"value":"full","state":"stale","measuredAt":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"healthy","state":"fresh","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"not-measured","state":"unavailable","measuredAt":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"busy","state":"fresh","measuredAt":"2026-12-01T11:59:58Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"full","state":"fresh","measuredAt":"2026-12-01T11:59:58Z","observedAt":"2026-12-01T12:00:00Z","cpu":97}}""", false)]
+    public void The_health_band_rides_health_as_a_word_and_a_state_never_a_figure(string json, bool accepted)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var health = MachineHealth.Read(doc.RootElement);
+        Assert.Equal(accepted, health is not null);
+        if (!accepted) { return; }
+        Assert.Equal(health!.Load!.State == "unavailable", health.Load.MeasuredAt is null);
+        Assert.Equal(health, MachineHealth.Read(JsonSerializer.SerializeToElement(health, ProtocolJson.Options)));
+        Assert.NotNull(health.Fresh(Start));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+    }
+
     public MachineHealthTests()
     {
         world.Genesis("P");

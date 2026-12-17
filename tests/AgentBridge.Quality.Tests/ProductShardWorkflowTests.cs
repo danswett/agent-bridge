@@ -46,11 +46,21 @@ public sealed class ProductShardWorkflowTests
         Assert.Equal(Enumerable.Range(1, of), legs);
     }
 
+    // While a release of main is in flight (plan's release output), AB_CI_PR_RELEASE_MAX_PARALLEL (unset 3) replaces the PR cap.
     [Theory]
-    [InlineData("pull_request", 7)]
-    [InlineData("push", 13)]
-    [InlineData("workflow_dispatch", 13)]
-    public void Only_PR_runs_limit_product_parallelism_below_the_full_matrix(string eventName, int expected)
+    [InlineData("pull_request", null, 7)]
+    [InlineData("pull_request", "4", 4)]
+    [InlineData("push", null, 13)]
+    [InlineData("push", "4", 13)]
+    [InlineData("workflow_dispatch", null, 13)]
+    [InlineData("pull_request", null, 3, "true")]
+    [InlineData("pull_request", "4", 3, "true")]
+    [InlineData("pull_request", "4", 2, "true", "2")]
+    [InlineData("pull_request", "4", 4, "false", "2")]
+    [InlineData("pull_request", "4", 4, "", "2")]
+    [InlineData("push", null, 13, "true", "2")]
+    public void Only_PR_runs_limit_product_parallelism_below_the_full_matrix(string eventName, string? prCap, int expected,
+        string? release = null, string? releaseCap = null)
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         var yaml = new YamlStream();
@@ -58,7 +68,8 @@ public sealed class ProductShardWorkflowTests
         var jobs = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["jobs"];
         var strategy = (YamlMappingNode)((YamlMappingNode)jobs["product"])["strategy"];
         var expression = strategy["max-parallel"].ToString().Replace("${{", "", StringComparison.Ordinal).Replace("}}", "", StringComparison.Ordinal);
-        Assert.Equal(expected, Assert.IsType<int>(MergeRuleTests.IfExpression.Value(expression, new Dictionary<string, string?> { ["github.event_name"] = eventName })));
+        Assert.Equal(expected, Assert.IsType<int>(MergeRuleTests.IfExpression.Value(expression, new Dictionary<string, string?> { ["github.event_name"] = eventName, ["vars.AB_CI_PR_MAX_PARALLEL"] = prCap,
+            ["needs.plan.outputs.release"] = release, ["vars.AB_CI_PR_RELEASE_MAX_PARALLEL"] = releaseCap })));
         Assert.Equal("false", strategy["fail-fast"].ToString());
     }
 

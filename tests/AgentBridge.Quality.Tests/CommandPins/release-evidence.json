@@ -1,0 +1,5 @@
+{"Order":100,"Args":["--sha","nope"],"Code":1,"Text":"isn't a commit","Usage":[
+  "  release-evidence --sha SHA [--repository OWNER/REPO]",
+  "      Write the plan job's release-skip output (the x64 job families R0 ran whole",
+  "      and green at SHA, as a JSON list) and evidence-run, with a summary table."
+]}

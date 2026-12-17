@@ -380,6 +380,11 @@ public static class ProtocolVectors
             .Valid("host-version", new("0.1.200", T0));
         f.Record<LaneDeliveryStop>(HostToHost)
             .Valid("journal", new("journal", T0.AddMinutes(-5), T0));
+        f.Record<HeldSince>(HostToHost)
+            .Valid("held", new("held", T0.AddMinutes(-5), T0));
+        f.Record<HealthBand>(HostToHost)
+            .Valid("tight", new(HealthBand.Tight, "fresh", T0.AddSeconds(-2), T0))
+            .Valid("unavailable", new(HealthBand.NotMeasured, "unavailable", null, T0));
         f.Record<MachineHealth>(HostToHost)
             .Valid("full", new(new("0.1.200", T0), new("pending", T0)))
             .Valid("lane-delivery-stopped", new(new("0.1.200", T0), null, new("pump-exception", T0.AddMinutes(-5), T0)));
@@ -758,6 +763,18 @@ public static class ProtocolVectors
             .Valid("shown", new ShowWindowResult(ShowWindowOutcome.Shown))
             .Valid("refused", new ShowWindowResult(ShowWindowOutcome.Refused, "the session has no current console process"))
             .Valid("failed", new ShowWindowResult(ShowWindowOutcome.Failed, "the console window helper failed or stopped responding"))
+            .Reads("an-unknown-outcome-reads-as-failed", """{"outcome":"future","reason":"later"}""")
+            .Refused("not-an-object", "[]");
+        f.Record<ClearInputRequest>(Client)
+            .Valid("a-session", new ClearInputRequest(SessionId))
+            .Valid("confirmed", new ClearInputRequest(SessionId, "3f2a9c41d07b5e18"))
+            .Refused("not-an-object", "[]");
+        f.Record<ClearInputResult>(Host)
+            .Valid("cleared", new ClearInputResult(ClearInputOutcome.Cleared, Chars: 94))
+            .Valid("empty", new ClearInputResult(ClearInputOutcome.Empty))
+            .Valid("confirm", new ClearInputResult(ClearInputOutcome.Confirm, Confirm: "3f2a9c41d07b5e18", Chars: 27))
+            .Valid("refused", new ClearInputResult(ClearInputOutcome.Refused, "the session is busy or asking; nothing was typed"))
+            .Valid("failed", new ClearInputResult(ClearInputOutcome.Failed, "the input box did not read empty afterward"))
             .Reads("an-unknown-outcome-reads-as-failed", """{"outcome":"future","reason":"later"}""")
             .Refused("not-an-object", "[]");
     }
@@ -1284,7 +1301,10 @@ public static class ProtocolVectors
     static void AgentPrincipals(VectorFileBuilder f)
     {
         f.Record<AgentHelloRequest>(Client)
-            .Valid("a-token", new AgentHelloRequest { Token = AgentProtocol.TokenPrefix + Repeat('A', 43) });
+            .Valid("a-token", new AgentHelloRequest { Token = AgentProtocol.TokenPrefix + Repeat('A', 43) })
+            .Valid("by-ancestry", new AgentHelloRequest());
+        f.Record<AgentHelloPending>(Host)
+            .Valid("not-discovered-yet", new AgentHelloPending(500));
         f.Record<AgentHelloResult>(Host)
             .Valid("a-reader", new AgentHelloResult("agent:machine1/session-1", AgentProtocol.ScopeRead))
             .Valid("with-expiry", new AgentHelloResult("agent:machine1/session-1", AgentProtocol.ScopeRead, T0));

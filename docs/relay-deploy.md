@@ -621,6 +621,12 @@ Azure Storage on URLs the relay signs; no blob byte passes through a relay node.
 
   Until then the accepted risk is account-owner tampering; record the lock on #731.
 
+  Once locked, ARM refuses even an identical PUT of the policy (`ContainerImmutabilityPolicyFailure`), so
+  that app's config sets `feedbackRetentionLocked: true` and the deploy leaves the policy alone; production
+  does (#7446). Production's create-only feedback assignment also predates the template's name for it, and ARM
+  refuses a second one (`RoleAssignmentExists`): its config sets `feedbackAccessName` to the existing
+  assignment's name, so the deploy updates that one rather than adding another.
+
 Staging has its account (`abblobstgwus2`, applied with `./infra/deploy.ps1` on 2026-10-29,
 which also registered `Microsoft.Storage` in the subscription). Production gets
 `abblobprodwus2` the first time infra is applied with `-Production` after this change, as
@@ -703,7 +709,12 @@ Turn it on as for the roster: staging first (the merge applies it through `infra
 table service, the table, the one role assignment and the four variables), then production with a person's approval. The
 role assignment can take a few minutes; until then seat messages answer `unavailable`.
 `roleSendV1` also needs `Relay__Messages__*`, which stays off until hosts take delivery of
-queued messages.
+queued messages. When it is turned on, the store-and-forward policy is required, or the relay
+refuses to start ([design](design/relay-store-and-forward.md), #7847). The production values,
+approved by the owner (Dec 16): `Relay__Messages__MessageTtl=7.00:00:00`,
+`Relay__Messages__ReceiptRetention=7.00:00:00` and
+`Relay__Messages__RequestBindingLifetime=30.00:00:00`. A sender must never retry a request id
+older than 30 days: past it the id is free, and a retry would be a new message.
 
 ### Review records and the GitHub webhook (reviewRecordsV1, dark)
 

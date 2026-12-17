@@ -9,8 +9,8 @@ import { SessionOrder } from '../session-order.js';
 import { RecentOrder } from '../recent-order.js';
 import { ReadDwell } from '../read-dwell.js';
 import { ago } from './time.js';
-import { whileVisible } from './ticker.js';
-import { enter, flip, leave, seen, select as showSelection, slide } from './motion.js';
+import { isPageHidden, whileVisible } from './ticker.js';
+import { ease, enter, flip, leave, seen, select as showSelection, slide } from './motion.js';
 import { updateLine, updateDetails, lastLine, checkHeld, canCheck, canInstall, canUpdateNow, updateNowReason, RESTARTING } from '../update.js';
 import { openUpdateNowSheet } from './update-now-sheet.js';
 import { signInDevicesLines } from '../signin-devices.js';
@@ -24,6 +24,8 @@ const LONG_PRESS_MS = 500;
 // A finger that moves further than this is scrolling, not pressing.
 const LONG_PRESS_SLOP = 10;
 const titleOf = (card) => displayName(card.session);
+// What the list draws besides rows, by names no session's key (machine, newline, id) can be.
+const HEAD = { pinned: '\0pinned', sessions: '\0sessions', editor: '\0editor', ended: '\0ended', group: '\0group\n' };
 
 // Keeps one row per session, from every machine shown, in the person's order (session-order.js):
 // Pinned, then the rest, then an Ended group (ui.md §6.1); and each session's view in the session
@@ -60,13 +62,23 @@ export class SessionListView {
   #recentFocus = null;
   #recentListeners = new AbortController();
   #needsSeen = new Set();
+  // What the list showed, in order, when last drawn: a redraw that shows the same (most of them,
+  // as a session streams) measures nothing (#7703 P12). A row that changed height in it is seen
+  // after layout, where nothing is laid out again to learn so: what is below it eases aside then.
+  #keys = null;
+  #heights = new WeakMap();
+  #rows = typeof ResizeObserver === 'function' ? new ResizeObserver((entries) => this.#resized(entries)) : null;
+  // A redraw that measured nothing waits for its frame; one that flipped owns its frame.
+  #quiet = false;
+  #owned = false;
 
   get drawn() { return this.#drawn; }
 
   // sessions: { list() -> [{ hostId, session }], onChange } (HostSession.sessions).
   // fetchDetail(hostId, id) -> Promise<Session|null>; fetchDelegate(hostId, id, agent) ->
   // Promise<Subagent|null>, one delegate's own words; machine(hostId) -> { name, show }: what to
-  // call the machine, and whether its rows say so (with every machine shown).
+  // call the machine, and whether its rows say so (with every machine shown). machineNameOf(id) ->
+  // any known machine's name, or null: an agent's prompt names the machine it came from.
   // answering(hostId) -> { service, replies, stops, hostId, capabilities, readOnly } | null.
   // order: the person's order (SessionOrder). shows(hostId): whether a machine is shown.
   // settled(hostId): whether a machine has sent its whole list yet. views: where the sessions'
@@ -76,8 +88,8 @@ export class SessionListView {
   // heading() -> the list's heading, where focus goes when a session that had it ends with no
   // row left to take it.
   // history: the HistoryStore the cards draw their earlier conversation from, or null.
-  constructor(container, sessions, { history = null, fetchDetail, fetchDelegate = null, machine = () => ({ name: '', show: false }), answering = () => null, order = new SessionOrder(), shows = () => true, settled = () => true, views = null, layout = () => ({ inspector: false }), viewing = () => true, stale = () => null, heading = () => null, awake = () => globalThis.document?.hasFocus?.() !== false, showEmptyGroups = () => true, timers = null } = {}) {
-    Object.assign(this, { container, sessions, history, fetchDetail, fetchDelegate, machine, answering, order, shows, settled, layout, viewing, stale, heading, awake, showEmptyGroups });
+  constructor(container, sessions, { history = null, fetchDetail, fetchDelegate = null, machine = () => ({ name: '', show: false }), machineNameOf = () => null, answering = () => null, order = new SessionOrder(), shows = () => true, settled = () => true, views = null, layout = () => ({ inspector: false }), viewing = () => true, stale = () => null, heading = () => null, awake = () => globalThis.document?.hasFocus?.() !== false, showEmptyGroups = () => true, timers = null } = {}) {
+    Object.assign(this, { container, sessions, history, fetchDetail, fetchDelegate, machine, machineNameOf, answering, order, shows, settled, layout, viewing, stale, heading, awake, showEmptyGroups });
     // A session is read once open, visible and focused for about a second (session-order-roaming.md section 8).
     this.dwell = new ReadDwell({ mark: (key, at) => { this.order.markSeen(key, at); this.render(); }, timers });
     for (const [target, event] of [[globalThis.window, 'focus'], [globalThis.window, 'blur'], [globalThis.document, 'visibilitychange']]) { target?.addEventListener?.(event, () => this.schedule()); }
@@ -154,35 +166,94 @@ export class SessionListView {
   }
 
   #draw() {
-    if (!this.#drawn) { this.#layout(); return; }
-    const settled = !this.sessions.list().some(({ hostId }) => !this.settled(hostId));
+    const plan = this.#plan();
+    const still = this.#drawn && !this.#groupLeaving && plan.keys.join('\0') === this.#keys?.join('\0')
+      && [...this.#cards.keys()].every((key) => plan.live.has(key));
+    if (!this.#drawn || still) {
+      if (still) { this.#quiet = true; this.#afterFrame(() => { this.#quiet = false; }); }
+      if (isPageHidden(this.container.ownerDocument)) { this.#own(); }
+      this.#layout(plan);
+      return;
+    }
+    const settled = !plan.entries.some(({ hostId }) => !this.settled(hostId));
     const ownMove = this.#motionRow;
     let anchored = false;
-    flip(this.container, () => { anchored = this.#layout(); }, {
+    // A quiet redraw earlier in this frame changed heights not yet drawn: measured from where they were.
+    const unpainted = this.#quiet ? this.#unpainted() : null;
+    this.#quiet = false;
+    this.#own();
+    flip(this.container, () => { anchored = this.#layout(plan, unpainted ?? new Map()); }, {
       entry: (el) => !settled || el === ownMove ? null : this.#recent.moved.has(el.dataset.key) ? 'reorder' : 'shift',
       viewport: () => anchored,
+      drawn: unpainted && ((el, r) => ({ left: r.left, top: r.top - (unpainted.get(el) ?? 0) })),
     });
   }
 
-  #layout() {
+  #own() {
+    if (!this.#owned) { this.#owned = this.#afterFrame(() => { this.#owned = false; }); }
+  }
+
+  // Once the next frame has drawn, after its ResizeObserver callbacks.
+  #afterFrame(fn) {
+    const raf = this.container.ownerDocument.defaultView?.requestAnimationFrame;
+    if (typeof raf !== 'function') { return false; }
+    raf(() => setTimeout(fn));
+    return true;
+  }
+
+  // How far each item is below rows whose new heights no frame has drawn yet.
+  #unpainted() {
+    const by = new Map();
+    let acc = 0;
+    for (const el of this.container.children) {
+      if (acc) { by.set(el, acc); }
+      const was = this.#heights.get(el);
+      if (was !== undefined && el.getClientRects().length) { acc += el.getBoundingClientRect().height - was; }
+    }
+    return by;
+  }
+
+  #scroller() {
+    const pane = this.container.closest('#list-pane');
+    return pane && /auto|scroll/.test(getComputedStyle(pane).overflowY) ? pane : this.container.ownerDocument.scrollingElement;
+  }
+
+  // Rows that changed height in a quiet redraw, laid out now: what is below each eases from
+  // where it was drawn (ui.md �5.3, Easing aside), and a list scrolled down stays on its row.
+  #resized(entries) {
+    const grew = new Map();
+    for (const { target, borderBoxSize, contentRect } of entries) {
+      const now = borderBoxSize?.[0]?.blockSize ?? contentRect.height;
+      const was = this.#heights.get(target);
+      this.#heights.set(target, now);
+      if (was !== undefined && was !== now && target.parentNode === this.container) { grew.set(target, now - was); }
+    }
+    const quiet = this.#quiet;
+    this.#quiet = false;
+    if (!grew.size || !quiet || this.#owned || isPageHidden(this.container.ownerDocument)) { return; }
+    const scroller = this.#scroller();
+    const top = scroller?.scrollTop > 0 ? (scroller === this.container.ownerDocument.scrollingElement ? 0 : scroller.getBoundingClientRect().top) : null;
+    const moved = [];
+    let acc = 0;
+    let anchored = 0;
+    let anchor = top === null;
+    for (const el of this.container.children) {
+      if (!anchor && el.matches('.session') && el.getBoundingClientRect().bottom - acc > top) { anchor = true; anchored = acc; }
+      if (acc) { moved.push([el, acc]); }
+      acc += grew.get(el) ?? 0;
+    }
+    if (anchored) { this.onAnchor?.(); scroller.scrollTop += anchored; }
+    ease(moved.map(([el, dy]) => [el, dy - anchored]).filter(([, dy]) => dy));
+  }
+
+  // What the list shows, in order, worked out before anything on the page changes.
+  #plan() {
     const entries = this.sessions.list();
     const sort = this.order.sort;
     const held = this.needsOnly || this.#recentHolds.size > 0 || !!this.#recentFocus?.isConnected;
     const arranged = this.#recent.arrange(this.order.arrange(entries, { nameOf: (id) => this.machine(id).name, shows: this.shows, settled: this.settled }), { sort, held });
     clearTimeout(this.#recentTimer);
     if (this.#recent.wait !== null) { this.#recentTimer = setTimeout(() => this.schedule(), this.#recent.wait); }
-    const before = new Map();
-    if (this.#drawn) {
-      for (const el of this.container.querySelectorAll('.session')) {
-        if (!el.getClientRects().length) { continue; }
-        before.set(el, el.getBoundingClientRect());
-      }
-    }
-    if (this.#groupLeaving) { leave(this.#groupLeaving, 'listItem'); this.#groupLeaving = null; }
-    const pane = this.container.closest('#list-pane');
-    const scroller = !before.size ? null : pane && /auto|scroll/.test(getComputedStyle(pane).overflowY) ? pane : this.container.ownerDocument.scrollingElement;
-    const scrollTop = scroller?.scrollTop;
-    const anchor = scroller?.scrollTop > 0 ? [...before.keys()].find((el) => seen(el)) : null;
     const matches = (e) => this.matches(e.hostId, e.session);
     const current = (e) => { const stale = this.stale(e.hostId); return !stale || stale.grace === true; };
     const waiting = entries.filter((e) => e.session.question && current(e));
@@ -197,10 +268,39 @@ export class SessionListView {
       matches: keep, filtered: !!this.filter || this.needsOnly, showEmpty: this.showEmptyGroups() && !this.needsOnly,
     });
     const ended = this.needsOnly ? [] : arranged.ended.filter(keep);
+    const live = new Set([...arranged.pinned, ...arranged.sessions].map((e) => SessionListView.key(e.hostId, e.session.id)));
+    const key = (e) => SessionListView.key(e.hostId, e.session.id);
+    const pinnedShown = arranged.pinned.some(keep);
+    const sessionsShown = grouped.sessions.some(keep);
+    const keys = [
+      ...(pinnedShown ? [HEAD.pinned] : []), ...arranged.pinned.filter(keep).map(key),
+      ...grouped.groups.flatMap((g) => [HEAD.group + g.id, ...g.visible.map(key)]),
+      ...(this.#groupEditor?.form && live.has(this.#groupEditor.key) ? [HEAD.editor] : []),
+      ...((pinnedShown || grouped.groups.length) && sessionsShown ? [HEAD.sessions] : []),
+      ...grouped.sessions.filter(keep).map(key),
+      ...(ended.length ? [HEAD.ended] : []),
+    ];
+    return { entries, sort, arranged, grouped, ended, keep, live, keys };
+  }
+
+  // Draws the plan. measured: for a redraw that may move what is drawn, each item's place before,
+  // less how far rows not yet drawn at a new height put it down; absent, nothing is measured.
+  #layout({ entries, sort, arranged, grouped, ended, keep, live, keys }, measured = null) {
+    const before = new Map();
+    if (measured) {
+      for (const el of this.container.querySelectorAll('.session')) {
+        if (!el.getClientRects().length) { continue; }
+        const r = el.getBoundingClientRect();
+        before.set(el, { top: r.top - (measured.get(el) ?? 0) });
+      }
+    }
+    if (this.#groupLeaving) { leave(this.#groupLeaving, 'listItem'); this.#groupLeaving = null; }
+    const scroller = before.size ? this.#scroller() : null;
+    const scrollTop = scroller?.scrollTop;
+    const anchor = scroller?.scrollTop > 0 ? [...before.keys()].find((el) => seen(el)) : null;
     this.container.dataset.sort = this.order.sort;
     this.container.dataset.filtered = this.filter || this.needsOnly ? 'true' : 'false';
     this.onSorted?.();
-    const live = new Set([...arranged.pinned, ...arranged.sessions].map((e) => SessionListView.key(e.hostId, e.session.id)));
     if (this.#groupEditor && !live.has(this.#groupEditor.key)) { this.#groupEditor.close(); }
     // Moving a card takes focus out of it, and a card being answered moves when its
     // session updates in Most recent: the text box being typed in keeps focus and the caret.
@@ -223,7 +323,7 @@ export class SessionListView {
       if (!live.has(key) && this.#drawn && this.shows(card.hostId) && this.settled(card.hostId)) { leave(card.element, 'listItem'); }
     }
     let reading = false;
-    const cards = (list, isPinned, emit = true) => {
+    const cards = (list, isPinned) => {
       for (const entry of list) {
         const { hostId, session: s } = entry;
         const key = SessionListView.key(hostId, s.id);
@@ -234,7 +334,7 @@ export class SessionListView {
           card = new SessionCard(s, {
             hostId, history: this.history, fetchDetail: (id) => this.fetchDetail(hostId, id),
             fetchDelegate: this.fetchDelegate ? (id, agent) => this.fetchDelegate(hostId, id, agent) : null,
-            machineName: m.name, labelled: m.show, answering: () => this.answering(hostId),
+            machineName: m.name, machineNameOf: (id) => this.machineNameOf(id), labelled: m.show, answering: () => this.answering(hostId),
             stale: this.stale(hostId),
             onSelect: (c) => this.onSelect?.(c),
             onPin: (c, pinned) => this.#pin(c, pinned, c.els.pin),
@@ -250,6 +350,7 @@ export class SessionListView {
           card.handle = h('button', { type: 'button', class: 'drag-handle', title: 'Drag to move' });
           card.element.append(card.handle);
           this.views.append(card.view);
+          this.#rows?.observe(card.element);
           this.#cards.set(key, card);
         } else if (card.session !== s) {
           card.update(s);
@@ -262,34 +363,21 @@ export class SessionListView {
         const responseTurn = s.activity?.responseTurn;
         if (card.selected) { reading = true; this.dwell.watch(key, responseTurn, this.order.unread(key, responseTurn) && this.viewing() && this.awake()); }
         card.setUnread(this.order.unread(key, responseTurn));
-        if (!emit || !keep(entry)) { continue; }
-        want.push(card.element);
-        shown += 1;
       }
     };
-    const pinnedShown = arranged.pinned.some(keep);
-    const sessionsShown = grouped.sessions.some(keep);
-    if (pinnedShown) { want.push(this.#head('pinned', 'Pinned')); }
     cards(arranged.pinned, true);
-    cards(arranged.sessions, false, false);
-    for (const group of grouped.groups) {
-      want.push(this.#groupHead(group));
-      for (const entry of group.visible) {
-        want.push(this.#cards.get(SessionListView.key(entry.hostId, entry.session.id)).element);
-        shown++;
-      }
-    }
-    if (this.#groupEditor?.form) { want.push(this.#groupEditor.form); }
-    if ((pinnedShown || grouped.groups.length) && sessionsShown) { want.push(this.#head('sessions', 'Sessions')); }
-    for (const entry of grouped.sessions.filter(keep)) {
-      want.push(this.#cards.get(SessionListView.key(entry.hostId, entry.session.id)).element);
-      shown++;
+    cards(arranged.sessions, false);
+    const groups = new Map(grouped.groups.map((g) => [HEAD.group + g.id, g]));
+    for (const k of keys) {
+      const card = this.#cards.get(k);
+      if (card) { shown++; }
+      want.push(card ? card.element : k === HEAD.pinned ? this.#head('pinned', 'Pinned') : k === HEAD.sessions ? this.#head('sessions', 'Sessions')
+        : k === HEAD.editor ? this.#groupEditor.form : k === HEAD.ended ? this.#endedGroup(ended) : this.#groupHead(groups.get(k)));
     }
     if (!reading) { this.dwell.cancel(); }
     for (const id of this.#groups.keys()) {
       if (!this.order.groups.some((g) => g.id === id)) { this.#groups.delete(id); }
     }
-    if (ended.length) { want.push(this.#endedGroup(ended)); }
     // Move only what is out of place, so a card being read is not torn out and put back.
     let prev = null;
     for (const el of want) {
@@ -308,6 +396,7 @@ export class SessionListView {
       if (!live.has(key)) {
         if (active && (card.element.contains(active) || card.view.contains(active))) { goneAt = rowsWere.indexOf(card.element); }
         card.dispose();
+        this.#rows?.unobserve(card.element);
         this.history?.forget(card.hostId, card.id);
         card.element.remove();
         card.view.remove();
@@ -335,6 +424,7 @@ export class SessionListView {
       if (el?.isConnected) { enter(el, 'listItem'); }
     }
     this.#drawn = true;
+    this.#keys = keys;
     // An ended session that matches is a result too: Ended shows it.
     this.shownCount = shown + ended.length;
     this.onRender?.(entries.length);

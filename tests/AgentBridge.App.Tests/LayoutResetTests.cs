@@ -7,6 +7,7 @@ namespace AgentBridge.App.Tests;
 public sealed class LayoutResetTests : IDisposable
 {
     const int Cycle = unchecked((int)0x802B0014);
+    const int CycleDetected = unchecked((int)0x88000FA8);
     static readonly string[] Layout = ["window", "reading", "panes"];
     readonly string folder = Directory.CreateTempSubdirectory("ab-layout-reset-").FullName;
     readonly List<string> log = [];
@@ -89,7 +90,31 @@ public sealed class LayoutResetTests : IDisposable
     public void A_layout_cycle_is_known_by_its_HResult_anywhere_in_the_chain()
     {
         Assert.True(LayoutReset.IsLayoutCycle(new COMException("cycle", Cycle)));
+        Assert.True(LayoutReset.IsLayoutCycle(new COMException("cycle detected", CycleDetected)));
         Assert.True(LayoutReset.IsLayoutCycle(new InvalidOperationException("outer", new COMException("cycle", Cycle))));
         Assert.False(LayoutReset.IsLayoutCycle(new COMException("class not available", unchecked((int)0x80040111))));
+    }
+
+    // HOME P0 (Dec 14): the start's 0x802B0014 was followed by a queued callback's 0x88000FA8 and then a CoreMessaging
+    // fail-fast, so the run's last recorded crash was never the cycle the reset looked for, and every start crashed again.
+    [Theory]
+    [InlineData(unchecked((int)0x80131509))]
+    [InlineData(CycleDetected)]
+    public void A_run_that_died_after_a_cycle_resets_layout_whatever_error_was_recorded_last(int last)
+    {
+        var files = Layout.Select(Saved).ToArray();
+        var runs = Path.Combine(folder, "runs");
+        using (var marker = RunMarker.Start(runs, "test"))
+        {
+            marker.RecordCrash(new COMException("private", Cycle));
+            marker.RecordCrash(new COMException("private", last));
+        }
+        var previous = RunMarker.ReadPrevious(runs);
+        Assert.True(previous.LayoutCycle);
+
+        var moved = LayoutReset.Apply(previous, folder, "default", log.Add);
+
+        Assert.Equal(Layout.Length, moved.Count);
+        Assert.All(files, file => Assert.False(File.Exists(file)));
     }
 }
