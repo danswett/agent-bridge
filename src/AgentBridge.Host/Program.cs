@@ -965,6 +965,8 @@ async Task<int> ServeAsync(HostHandover handover)
         var (band, state) = AgentBridge.Host.Core.Load.LoadBand.Of(record);
         return new(band, state, state == "unavailable" ? null : record.SampledAt, now);
     }
+    // Roster cut 16b (#5743): the launch records lifecycle reads; set once the grant launch store opens, below. Until then none.
+    AgentBridge.Host.Core.Launch.LaunchRequestStore? lifecycleRequests = null;
     var fleetPublication = new AgentBridge.Host.Fleet.FleetPublication(source, machine.Id, share: settings.FleetShare,
         name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf,
         // Audit item 5: a lane that stopped delivering rides the signed health until it resumes (published at the next 20 s heartbeat).
@@ -991,7 +993,10 @@ async Task<int> ServeAsync(HostHandover handover)
         // Roster cut 7b (#6122): a Copilot execution's CLI version, used only with rosterExecutionIdentityV1 (off today).
         cliVersion: new AgentBridge.Host.Fleet.FleetCliVersions(options.CopilotHome, hostMeter.Time.For("FleetCliVersions")).Of,
         // Roster cut 16a (#5743): each session's stop intent from the verified stop journal, used only with rosterStopIntentV1 (off today).
-        stopIntents: AgentBridge.Host.Reaping.SessionReaperStopIntents.Cached(agentAudit, TimeProvider.System));
+        stopIntents: AgentBridge.Host.Reaping.SessionReaperStopIntents.Cached(agentAudit, TimeProvider.System),
+        // Roster cut 16b: each session's lifecycle from its launch record and the reaper's protected ids, used only with
+        // rosterLifecycleV1 (off today).
+        lifecycle: () => AgentBridge.Host.Fleet.FleetLifecycles.For(lifecycleRequests, AgentBridge.Host.Fleet.FleetLifecycles.Reaper(identity.Folder)));
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetPublication.Published = rosterStats.Published;
     fleetNames.Committed += fleetPublication.MetadataCommitted;
@@ -1296,6 +1301,7 @@ async Task<int> ServeAsync(HostHandover handover)
             { AvailabilityRoster = liteFleetRoster, SlotResponder = slotResponder, Log = Log, RosterRefused = rosterStats.RosterRefused };
         var (grantRequests, grantRequestsProblem) = homeAssistant is { } ha ? (ha.LaunchRequests, ha.LaunchRequestsProblem)
             : AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(identity.Folder, hostMeter.Time.For("LaunchRequestStore"), Log);
+        lifecycleRequests = grantRequests;
         grantPipe = new AgentPipeLaunch(identity.Folder, grantCredentials, service, agentAudit, grantRequests, grantRequestsProblem,
             fleetGrants: new FleetGrantLaunch(identity.Folder, identity.Key, () => identity.Account?.AccountId,
                 Wire.DeviceId(identity.Key.Public), grantCredentials, launcher) { Log = Log }) { Log = Log };
@@ -1557,6 +1563,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 // Dark (roster cut 16a, #5743): the same reader floor as cut 7 (shard rows are checked against the catalog), then
                 // relay.Capabilities.Contains(RosterStopIntent.RelayCapability).
                 relaySupportsStopIntent: false,
+                // Dark (roster cut 16b, #5743): the same reader floor, then relay.Capabilities.Contains(RosterLifecycle.RelayCapability).
+                relaySupportsLifecycle: false,
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),

@@ -33,7 +33,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
         Latest(requests, session, launchedBy) is { DisplayRole: "reviewer" } r ? r.Id : null;
     // The session's record: one launched under it, or (reaper, Dec 15) one whose launch answered unconfirmed and so recorded no session, when
     // launchedBy proves that very launch started this session (its launch record binds the session's process, as the host's idle end checks).
-    static Core.Launch.LaunchRequestRecord? Latest(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy)
+    internal static Core.Launch.LaunchRequestRecord? Latest(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy = null)
     {
         try
         {
