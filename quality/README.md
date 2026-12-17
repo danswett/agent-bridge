@@ -457,7 +457,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    Thus green CI that skipped publishing cannot erase unpaid app changes: the next main
    head builds, tests and publishes them through the existing serialized, ordered publish path.
    Missing, unreadable or non-ancestor release evidence runs the whole ring with packaging.
-   Pull requests keep cancelling a superseded run, and a run by hand its own group.
+   Pull requests keep cancelling a superseded run. A run by hand that is a release of main (`critical-release`, or
+   `release` `dev` or `train`) shares the one group `CI-release`, never cancelled in progress: a second release waits for
+   the first, and a third replaces the one waiting (docs/design/validation-rings-and-release-train.md §3.10, "One release
+   at a time"). Any other run by hand keeps its own group, and `plan` refuses it.
    Known docs/ordinary-test-only main changes also skip `product` through its plan output.
    The selector proves test-source ownership through the project graph: files linked into or
    referenced by shipped projects, embedded protocol examples, whole-ring inputs (including the
