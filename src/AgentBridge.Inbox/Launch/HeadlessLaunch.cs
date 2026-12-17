@@ -41,6 +41,24 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
     public async Task<bool> ResumeAsync(Guid requestId, Guid nonce, CancellationToken ct = default) =>
         store.Resume(requestId, nonce) && await Spawn(requestId, nonce, ct);
 
+    // Headless resume of an ended headless session (ruling A): the new request is born suspended with the session as the source launch is given
+    // up (InboxStore.Adopt with from, one transaction), and its keeper is spawned at the nonce. A replay of the same request while its row is
+    // still suspended (the spawn failed or the host restarted before it registered) turns the nonce over and spawns again; a registered row
+    // answers its status, a failed one resume-failed. Returns the nonce spawned at, for FailResume when the keeper exits without loading.
+    public async Task<(LaunchReply Reply, Guid? Nonce)> ResumeEndedAsync(Guid requestId, string session, AdoptSource from, CancellationToken ct = default)
+    {
+        var nonce = Guid.NewGuid();
+        var refused = store.Adopt(requestId, nonce, session, from);
+        if (refused == "known-request")
+        {
+            if (store.Launch(requestId) is not { Suspended: true } row) { return (Status(requestId), null); }
+            if (row.Session != session || !store.Resume(requestId, nonce)) { return (new(LaunchStatus.Refused, "stale-source"), null); }
+        }
+        else if (refused is not null) { return (new(LaunchStatus.Refused, refused), null); }
+        await Spawn(requestId, nonce, ct);
+        return (Status(requestId), nonce);
+    }
+
     // The caller acks the keeper only on null: the identity is committed first, and a same nonce and identity retry is acked again.
     public string? Register(Guid requestId, Guid nonce, string keeper) => store.Register(requestId, nonce, keeper);
 
@@ -53,6 +71,7 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
     {
         null => new(LaunchStatus.Refused, "unknown-request"),
         { GivenUp: true } => new(LaunchStatus.Refused, "host-restarted"),
+        { ResumeFailed: true } => new(LaunchStatus.Refused, LaunchRow.ResumeFailedCode),
         { Registered: true } => new(LaunchStatus.Registered),
         _ => new(LaunchStatus.Starting),
     };

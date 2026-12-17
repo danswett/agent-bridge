@@ -15,7 +15,7 @@ public static class KeeperProcesses
 {
     const uint CreateNewProcessGroup = 0x200, CreateUnicodeEnvironment = 0x400, CreateBreakawayFromJob = 0x01000000, CreateNoWindow = 0x08000000;
     const uint ProcessTerminate = 0x0001, ProcessQueryLimitedInformation = 0x1000, Synchronize = 0x00100000, WaitTimeout = 0x102;
-    const int AccessDenied = 5;
+    const int AccessDenied = 5, NoSuchProcess = 87;
 
     // environment: this process's environment with these over it; a null value removes the variable.
     public static KeeperHandle Start(string exe, IReadOnlyList<string> arguments, IReadOnlyDictionary<string, string?> environment, string workingDirectory)
@@ -37,6 +37,20 @@ public static class KeeperProcesses
             return failed == 0 ? Track(started, brokeAway: false) : throw new Win32Exception(failed);
         }
         finally { Marshal.FreeHGlobal(block); }
+    }
+
+    // Whether this keeper is proven gone (true), proven running (false), or cannot be told (null: not opened for another reason, or not read).
+    // A headless resume (ruling A) is admitted only on true: a keeper this host cannot read is never taken for ended.
+    public static bool? Exited(KeeperProcess keeper)
+    {
+        using var process = OpenProcess(ProcessQueryLimitedInformation | Synchronize, false, (uint)keeper.Pid);
+        if (process.IsInvalid) { return Marshal.GetLastPInvokeError() == NoSuchProcess ? true : null; }
+        return WaitForSingleObject(process, 0) switch
+        {
+            0 => true,
+            WaitTimeout => StartedAt(process) is { } at ? at != keeper.StartedAt : null,
+            _ => null,
+        };
     }
 
     // The keeper a stored identity names, if that very process is still running; null when it has exited or its pid now names another.

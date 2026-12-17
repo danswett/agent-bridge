@@ -138,6 +138,114 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.Equal("session-owned", store.Adopt(Guid.NewGuid(), Guid.NewGuid(), owned));
     }
 
+    // Headless resume of an ended headless session (ruling A, Eng m827 conditions 1, 3, 4): Adopt source the source launch gives it up and
+    // births the new row suspended in one transaction, compared with the source's keeper column exactly as read. The input stays inbox-owned
+    // and one launch names the session throughout. The old keeper is refused given-up; the new one is named only for the same session.
+    [Fact]
+    public async Task An_ended_headless_session_is_adopted_from_its_launch_in_one_transaction()
+    {
+        Restart();
+        var session = await Named();
+        var source = new AdoptSource(request, $"keeper-1 {session}");
+        var resume = Guid.NewGuid();
+        var nonce = Guid.NewGuid();
+        Assert.Equal("stale-source", store!.Adopt(resume, nonce, session, source with { Keeper = $"keeper-2 {session}" }));
+        Assert.Equal("stale-source", store.Adopt(resume, nonce, session, source with { Request = Guid.NewGuid() }));
+        Assert.Equal("known-request", store.Adopt(request, nonce, session, source));
+        Assert.Null(store.Launch(resume));
+
+        Assert.Null(store.Adopt(resume, nonce, session, source));
+        Assert.Equal((true, true, session), (store.Launch(request)!.GivenUp, store.Launch(resume)!.Suspended, store.Launch(resume)!.Session));
+        Assert.Equal((resume, InputOwner.Inbox), (store.LaunchOf(session), store.OwnerOf(session)));
+        Assert.Equal("stale-source", store.Adopt(Guid.NewGuid(), Guid.NewGuid(), session, source)); // given up: a second resume of it loses
+        Assert.Equal(("given-up", "given-up"), (store.Register(request, spawner.Spawned[0].Nonce, "keeper-1"), store.NameSession(request, "keeper-1", session)));
+        var resumed = Guid.NewGuid();
+        Assert.True(store.Resume(resume, resumed));
+        Assert.Null(store.Register(resume, resumed, "keeper-3"));
+        Assert.Equal("session-named", store.NameSession(resume, "keeper-3", Guid.NewGuid().ToString("D")));
+        Assert.Null(store.NameSession(resume, "keeper-3", session));
+        Assert.Equal(resume, store.LaunchOf(session));
+
+        var released = await Named(Guid.NewGuid());
+        Assert.Null(store.SetOwner(released.Session, InputOwner.Inbox, InputOwner.Legacy));
+        Assert.Equal("session-released", store.Adopt(Guid.NewGuid(), Guid.NewGuid(), released.Session, new(released.Request, $"keeper-1 {released.Session}")));
+    }
+
+    // Crash safety (m827 condition 3): a host stop before the adopt commits leaves the source launch as it was, still named and resumable; one
+    // after it leaves the new row suspended with the session, which a later incarnation lists for resume. Never unowned, never named twice.
+    [Fact]
+    public async Task A_crash_on_either_side_of_the_adopt_commit_leaves_the_session_resumable_or_adopted()
+    {
+        Restart();
+        var session = await Named();
+        var source = new AdoptSource(request, $"keeper-1 {session}");
+        var resume = Guid.NewGuid();
+        store!.Fault = p => { if (p == "before-adopt-commit") { throw new IOException("host killed"); } };
+        Assert.Throws<IOException>(() => store.Adopt(resume, Guid.NewGuid(), session, source));
+        Restart();
+        Assert.Equal((true, session, request), (store.Launch(request)!.Registered, store.Launch(request)!.Session, store.LaunchOf(session)));
+        Assert.Null(store.Launch(resume));
+        Assert.Equal(InputOwner.Inbox, store.OwnerOf(session));
+
+        var nonce = Guid.NewGuid();
+        store.Fault = p => { if (p == "after-adopt") { throw new IOException("host killed"); } };
+        Assert.Throws<IOException>(() => store.Adopt(resume, nonce, session, source));
+        Restart().Reattach();
+        Assert.Equal((true, true, nonce), (store.Launch(request)!.GivenUp, store.Launch(resume)!.Suspended, store.Launch(resume)!.Nonce));
+        Assert.Equal((resume, InputOwner.Inbox), (store.LaunchOf(session), store.OwnerOf(session)));
+        Assert.Equal((resume, session), Assert.Single(store.SuspendedLaunches()));
+        Assert.Equal("stale-source", store.Adopt(Guid.NewGuid(), Guid.NewGuid(), session, source));
+    }
+
+    // Idempotent replay (m827 condition 2): the same resume request while its row is still suspended turns the nonce over and spawns again; once
+    // its keeper registered it answers registered; once failed, resume-failed. A different session under the same request is stale.
+    [Fact]
+    public async Task A_replayed_headless_resume_respawns_only_while_suspended()
+    {
+        Restart();
+        var session = await Named();
+        var source = new AdoptSource(request, $"keeper-1 {session}");
+        var resume = Guid.NewGuid();
+        var (first, nonce) = await host.ResumeEndedAsync(resume, session, source);
+        Assert.Equal((LaunchStatus.Starting, nonce), (first.Status, spawner.Spawned[^1].Nonce));
+        var (again, renewed) = await host.ResumeEndedAsync(resume, session, source);
+        Assert.Equal((LaunchStatus.Starting, renewed, 3), (again.Status, spawner.Spawned[^1].Nonce, spawner.Spawned.Count));
+        Assert.NotEqual(nonce, renewed);
+        Assert.Equal("stale-nonce", store!.Register(resume, nonce!.Value, "keeper-3"));
+        Assert.Equal("stale-source", (await host.ResumeEndedAsync(resume, Guid.NewGuid().ToString("D"), source)).Reply.Refused);
+        Assert.Null(store.Register(resume, renewed!.Value, "keeper-3"));
+        var registered = await host.ResumeEndedAsync(resume, session, source);
+        Assert.Equal((LaunchStatus.Registered, (Guid?)null), (registered.Reply.Status, registered.Nonce));
+        Assert.Equal(3, spawner.Spawned.Count);
+        Assert.Null(store.NameSession(resume, "keeper-3", session));
+        Assert.True(store.Suspend(resume, "keeper-3"));
+        var failing = Guid.NewGuid();
+        Assert.True(store.Resume(resume, failing));
+        Assert.True(store.FailResume(resume, failing));
+        var failed = (await host.ResumeEndedAsync(resume, session, source)).Reply;
+        Assert.Equal((LaunchStatus.Refused, LaunchRow.ResumeFailedCode), (failed.Status, failed.Refused));
+    }
+
+    // A headless launch at a fresh request whose keeper registered and named a session; its input is inbox-owned source the start.
+    async Task<string> Named()
+    {
+        await host.LaunchAsync(request);
+        Assert.Null(await Keeper(spawner.Spawned[^1].Nonce).RegisterAsync());
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(store!.NameSession(request, "keeper-1", session));
+        Assert.Equal(InputOwner.Inbox, store.OwnerOf(session));
+        return session;
+    }
+
+    async Task<(Guid Request, string Session)> Named(Guid other)
+    {
+        await host.LaunchAsync(other);
+        Assert.Null(store!.Register(other, spawner.Spawned[^1].Nonce, "keeper-1"));
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(store.NameSession(other, "keeper-1", session));
+        return (other, session);
+    }
+
     // The keeper reconnect (Dec 14): a row a host restart left starting is given up after the grace, never replaced (its spawn parameters are
     // not persisted). Its late original is refused, its request answers host-restarted, and this incarnation's own launch is untouched.
     [Fact]

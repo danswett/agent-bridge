@@ -86,7 +86,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         var input = data.Deserialize<FleetLaunchInput>(Json);
         if (input is null || input.Version != 1 || input.Request == Guid.Empty || input.WatchUntil is not null && input.Grant != Guid.Empty
             || string.IsNullOrWhiteSpace(input.Name) || input.Resume is null && string.IsNullOrWhiteSpace(input.Workspace)
-            || input.Resume is not null && (input.Grant != Guid.Empty || input.Workspace.Length != 0 || input.Isolated || input.Headless is not null
+            || input.Resume is not null && (input.Grant != Guid.Empty || input.Workspace.Length != 0 || input.Isolated
                 || input.DisplayRole is not null || input.SeatRole is not null || input.EndWhenIdle is not null || input.Claim is not null
                 || input.Resume.Length is 0 or > 128 || input.Resume.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_')))
             || !LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal) || input.Permissions is not (null or "ask" or "allowAll")

@@ -26,6 +26,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     readonly Func<string?> copilot;
     readonly Func<HeadlessStart, IReadOnlyList<string>, KeeperProcess> startKeeper;
     readonly Func<KeeperProcess, bool>? alive;
+    // Proven gone (true), proven running (false), or not known (null): what a headless resume is admitted on (KeeperProcesses.Exited).
+    readonly Func<KeeperProcess, bool?>? exited;
     // Ends a keeper given up unnamed (F25 #7807); true when it was ended. Null: a keeper is only ever watched, never ended.
     readonly Func<KeeperProcess, bool>? terminate;
     readonly Func<int, ProcessAncestry> ancestry;
@@ -48,6 +50,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         public volatile string? Refusal;
         // A resume's: the suspended session its keeper loads.
         public string? Resume { get; init; }
+        // A headless resume of an ended session (ruling A): the nonce its keeper was spawned at, from which a failed load is marked.
+        public Guid? ResumeNonce;
+        // That resume's: its spawn settings are kept as a new launch's are, so an app update can resume it again.
+        public bool Reopens { get; init; }
         // Commit and give-up both take this (CommitClaimed, Abandon): one launch is either accepted or given up, never both.
         public readonly Lock Claim = new();
         public bool Accepted;
@@ -87,8 +93,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // keeper still runs (null: not known, so a launch that never names a session is not given up); terminate: ends that keeper.
     public HeadlessLauncher(Func<bool> enabled, Func<InboxStore?> store, Func<string?> account, string root, Func<string?> copilot,
         Func<HeadlessStart, IReadOnlyList<string>, KeeperProcess> startKeeper, Func<DateTimeOffset>? clock = null, Action<string>? log = null,
-        Func<KeeperProcess, bool>? alive = null, Func<int, ProcessAncestry>? ancestry = null, Func<KeeperProcess, bool>? terminate = null)
+        Func<KeeperProcess, bool>? alive = null, Func<int, ProcessAncestry>? ancestry = null, Func<KeeperProcess, bool>? terminate = null,
+        Func<KeeperProcess, bool?>? exited = null)
     {
+        this.exited = exited;
         this.enabled = enabled;
         this.store = store;
         this.account = account;
@@ -167,7 +175,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public KeeperHostDetails? Details() =>
         account() is { Length: > 0 } signedIn && copilot() is { Length: > 0 } cli ? new(signedIn, root, cli) : null;
 
-    public string? Named(Guid key) => Existing()?.Launch(key) is { Session: { } named } ? named : null;
+    public string? Named(Guid key) => Existing()?.Launch(key) is { Registered: true, Session: { } named } ? named : null;
 
     // The registered process runs under this launch's keeper: the keeper this host started, or, after a restart, the one its launch row
     // holds. Start times are compared within a second (discovery and the process table read them separately); anything unread is no.
@@ -198,21 +206,48 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         if (!enabled()) { return new(LaunchOutcome.Refused, Off); }
         if (Launch() is not { } headless) { return new(LaunchOutcome.Refused, "this host is not signed in to an account, so no headless session was started"); }
-        // A replay of a launch whose keeper already named its session answers with it, read before anything of this attempt is started.
-        if (store()?.Launch(start.Key) is { Session: { } named }) { return new(LaunchOutcome.Started) { Session = named }; }
+        // A replay of a launch whose keeper already named its session answers with it, read before anything of this attempt is started. A
+        // resume's row holds its session from birth (born suspended), so it counts only once a keeper registered at its nonce.
+        if (store()?.Launch(start.Key) is { Session: { } named } replayed && (start.Request.Resume is null || replayed.Registered))
+        { return new(LaunchOutcome.Started) { Session = named }; }
+        // Headless resume (ruling A): only an ended headless session, whose launch holds no live keeper; checked before anything is held.
+        AdoptSource source = default;
+        if (start.Request.Resume is { } reopened && store()?.Launch(start.Key) is null)
+        {
+            var (why, from) = ResumeSource(reopened);
+            if (why is not null) { return new(LaunchOutcome.Refused, ResumeRefusal(why) ?? why); }
+            source = from;
+        }
         // A new launch's first prompt would be dropped while the inbox side is unbound: refused before anything is held or started.
         if (!Composed) { return new(LaunchOutcome.Refused, NotComposed); }
-        var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously));
+        var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = start.Request.Resume, Reopens = start.Request.Resume is not null };
         if (!pending.TryAdd(start.Key, waiting)) { return new(LaunchOutcome.Refused, "this launch request is already starting"); }
         abandoned.TryRemove(start.Key, out _);
         if (start.Request.Prompt is { Length: > 0 } prompt) { HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer); }
-        var reply = await headless.LaunchAsync(start.Key, ct);
+        LaunchReply reply;
+        if (start.Request.Resume is { } session)
+        {
+            // Kept before the adopt commits, so a host that stops after it resumes the row at its next start as an update's (ResumeSuspended):
+            // a crash anywhere leaves the session ended-and-resumable under its old launch, or adopted and resumable under this one.
+            if (!KeepSpawn(start.Key, start.Directory, start.Model, start.AllowAll, start.Depth))
+            {
+                pending.TryRemove(new(start.Key, waiting));
+                return new(LaunchOutcome.Refused, "its spawn settings could not be kept, so it was not resumed");
+            }
+            (reply, var nonce) = await headless.ResumeEndedAsync(start.Key, session, source, ct);
+            waiting.ResumeNonce = nonce;
+            if (nonce is null && Existing()?.Launch(start.Key) is null)
+            {
+                try { File.Delete(SpawnFile(start.Key)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        else { reply = await headless.LaunchAsync(start.Key, ct); }
         if (waiting.Refusal is { } refused) { return new(LaunchOutcome.Refused, refused); }
         if (waiting.SpawnFailed) { return new(LaunchOutcome.Failed, "the headless keeper could not be started"); }
         if (reply.Status == AgentBridge.Inbox.Launch.LaunchStatus.Refused)
         {
             pending.TryRemove(new(start.Key, waiting));
-            return new(LaunchOutcome.Refused, $"the headless launch was refused ({reply.Refused})");
+            return new(LaunchOutcome.Refused, ResumeRefusal(reply.Refused) ?? $"the headless launch was refused ({reply.Refused})");
         }
         // F25 #7807: raced against the keeper's exit, so a keeper that dies before naming a session fails the launch now, not at CommitWait.
         var deadline = Task.Delay(CommitWait, ct);
@@ -225,7 +260,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             {
                 log($"launch {start.Key.ToString("D")[..8]}: the headless keeper ended without naming a session");
                 Tell(start.Key, waiting);
-                return new(LaunchOutcome.Failed, KeeperEnded);
+                return FailedLoad(start.Key, waiting) ? new(LaunchOutcome.Failed, ResumeRefusal(LaunchRow.ResumeFailedCode)!) : new(LaunchOutcome.Failed, KeeperEnded);
             }
             if (!deadline.IsCompleted) { continue; }
             log($"launch {start.Key.ToString("D")[..8]}: headless keeper named no session within {CommitWait.TotalSeconds:0} s");
@@ -238,6 +273,46 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public const string KeeperEnded = "the headless keeper ended without naming a session";
 
     bool Gone(Pending waiting) => waiting.Keeper is { } keeper && alive is not null && !alive(keeper);
+
+    // A headless resume's keeper gone before naming its session could not load it: its row, at the nonce it was spawned at, is marked
+    // resume-failed (FailResume), so it is never loaded again. False for a new launch, or once another state won.
+    bool FailedLoad(Guid request, Pending waiting)
+    {
+        if (!waiting.Reopens || waiting.ResumeNonce is not { } nonce) { return false; }
+        try { if (Existing()?.FailResume(request, nonce) != true) { return false; } }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {request.ToString("D")[..8]}: its row could not be marked resume-failed: {e.GetType().Name}"); return false; }
+        var resumed = waiting.Resume ?? "";
+        log($"launch {request.ToString("D")[..8]}: session {resumed[..Math.Min(8, resumed.Length)]} could not be loaded, so it is marked {LaunchRow.ResumeFailedCode}");
+        return true;
+    }
+
+    // Where an ended headless session's resume comes from: the one launch that names it, read as the store holds it, and only while no keeper
+    // of it can be running; else why not, as a refusal code (ResumeRefusal). Eng's conditions 1, 5 and 7 (m827).
+    (string? Refusal, AdoptSource Source) ResumeSource(string session)
+    {
+        if (Existing() is not { } current) { return (null, default); }
+        if (current.LaunchOf(session) is not { } request || current.Launch(request) is not { Keeper: { } column, Session: { } named } row || named != session)
+        { return ("not-headless", default); }
+        if (current.OwnerOf(session) != InputOwner.Inbox) { return ("session-released", default); }
+        if (row.ResumeFailed) { return (LaunchRow.ResumeFailedCode, default); }
+        if (row.Suspended || pending.ContainsKey(request)) { return ("resuming", default); }
+        if (Stored(request) is not { } keeper || exited?.Invoke(keeper) is not { } gone) { return ("keeper-unknown", default); }
+        if (!gone) { return ("live", default); }
+        return (null, new(request, $"{column} {named}")); // the keeper column as stored: identity, then session
+    }
+
+    // Each refusal of a headless resume in words (Eng's condition 7: named answers), led by its code.
+    static string? ResumeRefusal(string? code) => code switch
+    {
+        "not-headless" => "not-headless: that session was never a headless session here, so it cannot be resumed headless; resume it typed, or convert it to headless first",
+        "session-released" => "session-released: that session's input went back to its console, so it cannot be resumed headless; resume it typed",
+        LaunchRow.ResumeFailedCode => "resume-failed: that session's last resume could not load it, so it is not loaded again",
+        "resuming" => "resuming: that session is being resumed already",
+        "keeper-unknown" => "keeper-unknown: this host cannot tell whether that session's keeper still runs, so it was not resumed",
+        "live" => "live: that session's keeper is still running; two keepers on one session would corrupt it",
+        "stale-source" => "stale-source: that session's launch changed while the resume was asked; ask again",
+        _ => null,
+    };
 
     void Tell(Guid request, Pending waiting)
     {
@@ -516,6 +591,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             if (Gone(waiting) && Abandon(request, waiting) && pending.TryRemove(new(request, waiting)))
             {
                 log($"launch {request.ToString("D")[..8]}: {KeeperEnded}");
+                FailedLoad(request, waiting);
                 Tell(request, waiting);
                 return;
             }

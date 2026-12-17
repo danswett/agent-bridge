@@ -20,6 +20,9 @@ public sealed record LaunchRow(Guid Nonce, string? Keeper, DateTimeOffset Starte
         ? new(nonce, keeper, started, session) : new(nonce, column, started);
 }
 
+// The launch an ended headless session is adopted from (InboxStore.Adopt): its request and its keeper column ("<identity> <session>") as read.
+public readonly record struct AdoptSource(Guid Request, string Keeper);
+
 // f2 launch-once rows (§7.6, `launches`): one per request ID, never a second start. Rows are kept (no GC yet); MaxLaunches bounds them and
 // BootstrapDb charges them.
 public sealed partial class InboxStore
@@ -173,21 +176,38 @@ public sealed partial class InboxStore
     // Convert to headless: a typed session (its console still running, between turns) becomes a launch born suspended at this nonce, its
     // input inbox-owned, in one transaction. The caller then stops the console and resumes the row like an update's (Resume, then the new
     // keeper's Register). Refused when any launch named the session or it is inbox-owned already, so one session has one launch at most.
-    public string? Adopt(Guid requestId, Guid nonce, string session)
+    // from (headless resume of an ended headless session, ruling A): the session is already inbox-owned and named by from's launch, whose
+    // keeper the caller proved gone. In the same transaction that launch is given up, compared with its keeper column exactly as the caller
+    // read it, and the new row is born suspended with the session: one launch names it before and after, and the input never leaves the
+    // inbox. A crash before the commit leaves the old row as it was (still resumable); after it, the new row holds the session.
+    public string? Adopt(Guid requestId, Guid nonce, string session, AdoptSource? from = null)
     {
         if (!Guid.TryParseExact(session, "D", out var id) || id.ToString("D") != session) { return "bad-session"; }
         return Progress(() =>
         {
             using var t = Begin();
             if (Scalar<long>("SELECT count(*) FROM launches WHERE request = $0", requestId) > 0) { return "known-request"; }
-            if (Scalar<long>("SELECT count(*) FROM launches WHERE keeper LIKE '% ' || $0", session) > 0) { return "session-named-elsewhere"; }
-            if (OwnerOf(session) == InputOwner.Inbox) { return "session-owned"; }
+            if (from is { } source)
+            {
+                if (OwnerOf(session) != InputOwner.Inbox) { return "session-released"; }
+                if (LaunchOf(session) != source.Request || Launch(source.Request) is not { Registered: true, Keeper: { } k, Session: { } named }
+                    || named != session || source.Keeper != $"{k} {named}")
+                { return "stale-source"; }
+            }
+            else
+            {
+                if (Scalar<long>("SELECT count(*) FROM launches WHERE keeper LIKE '% ' || $0", session) > 0) { return "session-named-elsewhere"; }
+                if (OwnerOf(session) == InputOwner.Inbox) { return "session-owned"; }
+            }
             if (Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches) { return "backpressure: launches"; }
-            if (Scalar<long>("SELECT count(*) FROM sessions") >= MaxOwnedSessions) { return "backpressure: sessions"; }
+            if (from is null && Scalar<long>("SELECT count(*) FROM sessions") >= MaxOwnedSessions) { return "backpressure: sessions"; }
             if (Measure().Wal + LaunchWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
+            if (from is { } given && Exec("UPDATE launches SET keeper = '' WHERE request = $0 AND keeper = $1", given.Request, given.Keeper) != 1) { return "stale-source"; }
             Exec("INSERT INTO launches VALUES($0, $1, $2, $3)", requestId, nonce, $"{LaunchRow.SuspendedMark} {session}", clock().UtcTicks);
-            Exec("INSERT INTO sessions VALUES($0, $1)", session, clock().UtcTicks);
+            if (from is null) { Exec("INSERT INTO sessions VALUES($0, $1)", session, clock().UtcTicks); }
+            Fault?.Invoke("before-adopt-commit");
             Commit();
+            Fault?.Invoke("after-adopt");
             return (string?)null;
         });
     }
