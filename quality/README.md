@@ -2085,8 +2085,9 @@ armed, and a "clean status" or "unstable status" refusal falls back to the merge
 pull request is skipped. A moved head makes GitHub refuse: a warning.
 On anything else, an armed pull request is disarmed with
 `disablePullRequestAutoMerge`. Each merge, arm or disarm is logged with the number and head.
-With the repository variable `MERGE_STEP` set to `on` (publication barrier slice 4, Engineering, Dec 14), the workflow is
-the merge step instead: it never arms, it disarms any armed pull request (GitHub's auto-merge would merge on a success
+With the repository variable `MERGE_STEP` set to `on` (publication barrier slice 4, Engineering, Dec 14), this workflow's
+job never runs and merge-rule.yml's `merge` job is the merge step instead (`agent-bridge-quality merge-step`, the port of
+this workflow's step): it never arms, it disarms any armed pull request (GitHub's auto-merge would merge on a success
 main has since left), and it merges itself (`mergePullRequest`, SQUASH, `expectedHeadOid` the verdict's head) only on
 `arm: yes` (so a success tagged with main's current generation), `mergeStateStatus` `CLEAN` or `UNSTABLE`, and main's
 head and its `merge-rule-generation` checkpoint, read again in one query just before the merge, still the commit and
@@ -2113,6 +2114,17 @@ main's copy, since it waits on merge-rule. A workflow merely named Auto arm, a d
 run a branch's edited copy; a sweep dispatched on main never lands on a pull request's head), or a
 `pull_request` run of an edited auto-arm.yml, still counts. `AutoArmWorkflowTests`
 pins all of this.
+
+The `merge` job runs after each judgement that passed or failed (so on every trigger Merge rule has: a receipt, a
+workflow finishing, a label, main's CI finishing, the 30-minute cron), on its own hosted machine, and judges every
+candidate each time, about 1 GraphQL point a page of 50 open pull requests and 2 a candidate, nothing under 500 points
+left. Engineering's ruling: "the merge App's key lives only in the merge-rule environment, restricted to main with
+required reviewers or a branch policy. The evaluate job never holds it, and the merge job runs no repo code (no checkout
+of PR content)." It checks out main's `quality/` only, restores (never saves) the evaluator evaluate caches per main
+commit, building main on a miss, and mints the automation App's token after that; this workflow's job reads the same key
+from the same environment. Its timeout is 5 minutes, and `merge-rule-sweep` force-cancels a run whose merge job it has
+seen queued for a runner on sweeps 10 minutes apart (a merge is atomic; the next run reads everything again).
+`MergeStepTests` and `MergeJobWorkflowTests` pin this.
 
 A sweep lists every open pull request into main (oldest first, 50 a page, every page) and judges
 those armed or ready with merge-rule green. Without the merge step, runs may overlap: each pull
