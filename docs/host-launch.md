@@ -150,6 +150,10 @@ descendants. The existing guarded `session.stop` still targets the agent process
 The session-long bootstrap runs from a content-addressed runtime copy under the user's
 local `AgentBridge/session-console` cache, outside the installed package. The app updater
 neither holds nor ends this copy; existing package-process guards are not bypassed.
+Uncapped consoles and headless keepers (`agent-bridge-host keeper`) start from the same copy, so a
+live session does not block an app update; each keeps its version until its next start. When the
+copy cannot be prepared, a capped launch refuses, while an uncapped console or a keeper starts from
+the installation and logs one line, and then blocks app updates while it runs.
 Runtime copies contain no launch prompts or credentials. On Windows, preparing a new copy prunes idle versions;
 loaded images and startup leases protect live versions, and abandoned staging ages out after an hour.
 The job and its accounting live only in that machine's bootstrap: a host restart leaves
@@ -176,7 +180,7 @@ Ordinary launches and older unattributed records never acquire that grant. Origi
 proof survives reopening the store, but conflicting person/process records, unfinished
 launches and corrupt storage fail closed. Names and caller-supplied fields are not proof.
 One exception keeps headless launches from blocking every end on the host: a headless launch whose keeper
-has not yet named its session (up to the 10-minute follow, or for as long as a running keeper stays unnamed)
+has not yet named its session (up to the 10-minute follow, or while a running keeper stays unnamed, which the host bounds: see inbox-contract.md §6)
 does not refuse a session whose exact process another record already binds. A headless record binds only a
 session whose process runs under its own keeper, so it cannot be that process. It still refuses every
 process no record holds, so the keeper's own registered but unbound Copilot is never adopted or ended as a
@@ -200,7 +204,8 @@ fleet route. A person-started session, no record, an unfinished or unreadable re
 or unknown id, a held host, a kill switch or an excluded workspace refuses (`scope`, `policy`,
 `kill-switch`) before anything is typed. The same gates apply as for a grant: one press, never
 `person-required` confirmation, audited under the agent's principal. The plain `session.stop` stays
-person-only.
+person-only. A no-grant end naming another host (`--target`) is sent by this host with the caller's signed
+subject, and the target applies these same rules to its own launch record ([fleet-grants.md](design/fleet-grants.md), G10).
 
 Who may call: the caller must be a live agent session credential with `read+reply+launch` scope at depth 0
 and not adopted (the same subject check as a granted launch). Phase 1 is grantless (owner, Dec 15, "don't make it overly

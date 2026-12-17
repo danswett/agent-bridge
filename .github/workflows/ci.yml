@@ -598,6 +598,9 @@ jobs:
     # Its own hosted job with no checkout and no repository code: the token action keeps the App token for its
     # post-job revoke, so PR code later in the same job could take it (#5038 review). Only the non-secret shard
     # list leaves this job, and the token and inventory steps fail open to hosted.
+    # A pull request labelled fixes-main (a fix for a red main) admits no shard: its Windows shards all run hosted at once rather
+    # than queue behind other pull requests for ab-ci-pr, release hold included (Dec 16: two main fixes queued over an hour there).
+    # The label must be on the pull request when the run starts (a re-run keeps the original event's labels).
     # A main push with AB_CI_MAIN_PUSH_SHARDS set skips it: product takes that static list instead (docs/design/ci-runners.md),
     # so it never waits for a hosted runner here (Dec 14: 17 minutes queued for this 20-second check). So does a release dispatch
     # with use_ab_ci: its Windows shards queue for ab-ci-release unadmitted, and its Linux shards stay hosted (AB_CI_RELEASE_LINUX_SHARDS aside).
@@ -607,7 +610,7 @@ jobs:
     permissions:
       actions: read
     outputs:
-      shards: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}
+      shards: ${{ steps.runner-pool.outcome == 'success' && !contains(github.event.pull_request.labels.*.name, 'fixes-main') && steps.runner-pool.outputs.shards || '[]' }}
       ubuntu-product: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.ubuntu-product || '[]' }}
     steps:
       - name: Runner pool credentials available
@@ -803,7 +806,8 @@ jobs:
       # Leave hosted capacity for main and app jobs; every selected shard still runs. AB_CI_PR_MAX_PARALLEL (1-13, unset 7)
       # sheds a burst: Dec 15, 41 hosted jobs (the cap of 40) starved Merge rule's hosted evaluate (docs/design/ci-runners.md).
       # While a release of main is in flight (plan's release output), AB_CI_PR_RELEASE_MAX_PARALLEL (1-13, unset 3) replaces it.
-      max-parallel: ${{ github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.release == 'true' && (vars.AB_CI_PR_RELEASE_MAX_PARALLEL || '3') || vars.AB_CI_PR_MAX_PARALLEL || '7') || 13 }}
+      # A fixes-main pull request has no cap, like main: a red main blocks every release.
+      max-parallel: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'fixes-main') && fromJSON(needs.plan.outputs.release == 'true' && (vars.AB_CI_PR_RELEASE_MAX_PARALLEL || '3') || vars.AB_CI_PR_MAX_PARALLEL || '7') || 13 }}
       matrix:
         os: ${{ fromJSON(needs.plan.outputs.product-os) }}
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
@@ -1244,6 +1248,24 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.404'
+      # Pulled first, with retries: a Docker Hub token-auth blip (main run 49897297974, Dec 16) reddened main. Mosquitto comes
+      # from Google's Docker Hub mirror (mirror.gcr.io, as Trivy's database does), then Docker Hub itself, and is tagged with the
+      # name the job runs. The image is the same, wherever it came from.
+      - name: Pull the Mosquitto image
+        run: |
+          pull() {
+            local delay=5
+            for attempt in 1 2 3; do
+              for source in "$@"; do
+                if timeout 300 docker pull --quiet "$source" >&2; then echo "$source"; return 0; fi
+                echo "::warning title=ha-integration::pulling $source failed (attempt $attempt of 3)" >&2
+              done
+              sleep "$delay"; delay=$((delay * 3))
+            done
+            echo "::error title=ha-integration::couldn't pull any of: $*" >&2; return 1
+          }
+          got=$(pull "mirror.gcr.io/library/$MOSQUITTO_IMAGE" "docker.io/library/$MOSQUITTO_IMAGE")
+          [ "$got" = "$MOSQUITTO_IMAGE" ] || docker tag "$got" "$MOSQUITTO_IMAGE"
       - name: Start a disposable Home Assistant and Mosquitto
         run: |
           docker network create ha
