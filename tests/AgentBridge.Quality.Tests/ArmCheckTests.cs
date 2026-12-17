@@ -59,6 +59,23 @@ public sealed class ArmCheckTests : IDisposable
     [Fact]
     public void A_clear_pull_request_passes_every_guard_naming_its_exact_head() => Clear(Run(_ => { }));
 
+    // Freshness shadow (#8304 D3): the CI run's age is logged beside the answer and never changes it, however old or unreadable.
+    [Theory]
+    [InlineData(2.0, "hours=2.0 commits_behind=unreadable would_refuse=no (over 24h)")]
+    [InlineData(30.0, "hours=30.0 commits_behind=unreadable would_refuse=yes (over 24h)")]
+    [InlineData(null, "run=9 unreadable")]
+    public void The_freshness_shadow_logs_the_CI_runs_age_and_never_changes_the_answer(double? hoursAgo, string expected)
+    {
+        var result = Run(pr =>
+        {
+            if (hoursAgo is { } h)
+                pr["commits"]!["nodes"]![0]!["commit"]!["checkSuites"]!["nodes"]![0]!["workflowRun"]!["createdAt"] = DateTimeOffset.UtcNow.AddHours(-h).ToString("o");
+        });
+        Clear(result);
+        Assert.Contains($"freshness (shadow): {(hoursAgo is null ? "" : "run=9 tested_at=")}", result.Output, StringComparison.Ordinal);
+        Assert.Contains(expected, result.Output, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("state", "not-open")]
     [InlineData("draft", "draft")]

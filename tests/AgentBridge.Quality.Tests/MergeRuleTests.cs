@@ -1288,6 +1288,53 @@ public partial class MergeRuleTests
         Assert.Null(facts.CodeQlRun);
     }
 
+    // Freshness shadow (#8304 D3): every judgement logs the CI run's age in hours and in main commits since; it enforces nothing.
+    [Fact]
+    public void The_freshness_shadow_logs_hours_and_commits_behind_and_never_changes_the_verdict()
+    {
+        var tested = DateTimeOffset.UtcNow.AddHours(-30);
+        var ci = Suite("github-actions", new { databaseId = 11, @event = "pull_request", createdAt = tested.ToString("o"), workflow = new { name = "CI" } }, "COMPLETED", "SUCCESS");
+        var dated = JsonSerializer.Serialize(new[] { 1, 2, 40 }.Select(h => new { sha = Sha(h), commit = new { committer = new { date = tested.AddHours(h == 40 ? -10 : h).ToString("o") } } }));
+        var config = WriteConfig();
+        try
+        {
+            string Judge(FakeGitHub github)
+            {
+                RecordMain(github, config);
+                var output = new StringWriter();
+                Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config], output, github, OnMain));
+                return output.ToString();
+            }
+            var read = Judge(new FakeGitHub(GraphQLPullRequest(Head, extraSuites: [ci]), mainCommits: dated));
+            var unreadable = Judge(new FakeGitHub(GraphQLPullRequest(Head, extraSuites: [ci])));
+            var none = Judge(new FakeGitHub(GraphQLPullRequest(Head)));
+
+            Assert.Matches(@"    freshness \(shadow\): run=11 tested_at=\S+Z hours=30\.0 commits_behind=2 would_refuse=yes \(over 24h\)", read);
+            Assert.Contains("hours=30.0 commits_behind=unreadable would_refuse=yes", unreadable, StringComparison.Ordinal);
+            Assert.Contains("freshness (shadow): run=none unreadable", none, StringComparison.Ordinal);
+            static string Verdict(string output) => output.Split('\n').First(line => line.StartsWith("#42 ", StringComparison.Ordinal));
+            Assert.Equal(Verdict(none), Verdict(read));
+            Assert.Equal(Verdict(none), Verdict(unreadable));
+        }
+        finally
+        {
+            File.Delete(config);
+        }
+    }
+
+    [Theory]
+    [InlineData(100, 100, ">=100")]
+    [InlineData(100, 99, "99")]
+    [InlineData(3, 3, "3")]
+    public void The_freshness_shadow_says_when_main_moved_past_its_lookback(int read, int newer, string expected)
+    {
+        var tested = new DateTimeOffset(2026, 12, 16, 0, 0, 0, TimeSpan.Zero);
+        var facts = new PullRequestFacts(42, "OPEN", false, "main", Head, [], [], true, [], [], null, null) { TestedRunId = 7, TestedAt = tested };
+        var times = Enumerable.Range(0, read).Select(i => i < newer ? tested.AddMinutes(1 + i) : tested.AddMinutes(-1 - i)).ToList();
+        Assert.Equal($"freshness (shadow): run=7 tested_at=2026-12-16T00:00:00Z hours=6.0 commits_behind={expected} would_refuse=no (over 8h)",
+            MergeRuleCommand.FreshnessLine(facts, tested.AddHours(6), 8, () => times));
+    }
+
     [Fact]
     public void A_dry_run_posts_nothing_a_post_skips_a_status_that_already_says_the_same_and_a_renamed_files_old_path_counts()
     {

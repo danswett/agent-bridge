@@ -104,6 +104,18 @@ static class ArmCheckCommand
             }
             if (warning.Length > 0)
                 output.WriteLine($"warning: {warning}");
+            // Freshness shadow (#8304 D3): logged beside the answer, never part of it; commits behind needs main's history, which arm-check doesn't read.
+            try
+            {
+                var facts = MergeRuleCommand.ParseFacts(root, config);
+                var maxAge = double.TryParse(Environment.GetEnvironmentVariable("FRESHNESS_MAX_AGE_HOURS"), System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var hours) && hours > 0 ? hours : 24;
+                output.WriteLine(MergeRuleCommand.FreshnessLine(facts, DateTimeOffset.UtcNow, maxAge, () => null));
+            }
+            catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or JsonException)
+            {
+                output.WriteLine("freshness (shadow): unreadable");
+            }
             if (no.Count == 0)
             {
                 output.WriteLine($"arm: yes head={head}");
