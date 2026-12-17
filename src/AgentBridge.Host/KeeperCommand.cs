@@ -98,10 +98,16 @@ public static class KeeperCommand
                             return null;
                         }, c),
                         session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
-                        e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
+                        e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"),
+                        // The runtime exiting before the session to resume was loaded is a failed resume too (§7.6: exit 9 and its line).
+                        exit => launch.Resume is null || adapter.SessionId is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"));
                     if (code != KeeperServe.NoSession || adapter.ResumeFailure is not { } why) { return code; }
-                    error.WriteLine($"{KeeperServe.ResumeFailedCode} keeper: session {launch.Resume} was not loaded: {why}");
-                    return KeeperServe.ResumeFailed;
+                    return NotLoaded(why);
+                    int NotLoaded(string reason)
+                    {
+                        error.WriteLine($"{KeeperServe.ResumeFailedCode} keeper: session {launch.Resume} was not loaded: {Plain(reason)}");
+                        return KeeperServe.ResumeFailed;
+                    }
                 });
         }
         catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or LocalRefusedException or InvalidOperationException
@@ -120,6 +126,13 @@ public static class KeeperCommand
             try { if (linking is not null) { await linking; } else { await link.Current.DisposeAsync(); } }
             catch (Exception e) { error.WriteLine($"keeper: closing the host link failed: {e.GetType().Name}"); }
         }
+    }
+
+    // The agent's words on the one line the host keys on: no line breaks or control characters, at most 200 characters.
+    internal static string Plain(string reason)
+    {
+        var plain = new string([.. reason.Select(c => char.IsControl(c) ? ' ' : c)]);
+        return plain.Length <= 200 ? plain : plain[..200];
     }
 
     // The registration's answer: the host's details on registered, otherwise the refusal reason (null details).

@@ -99,6 +99,28 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.False(store.Resume(request, Guid.NewGuid()));
     }
 
+    // Quality on #7642: a resume failure is marked only from a nonce a resume gave out, so a launch never suspended keeps its keeper; the
+    // keeper a resume registered can be failed from that nonce. A suspended launch answers registered, a failed one resume-failed.
+    [Fact]
+    public async Task Only_a_resumes_nonce_fails_a_registered_launch()
+    {
+        Restart();
+        await host.LaunchAsync(request);
+        var nonce = Assert.Single(spawner.Spawned).Nonce;
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(await Keeper(nonce).RegisterAsync());
+        Assert.Null(store!.NameSession(request, "keeper-1", session));
+        Assert.False(store.FailResume(request, nonce));
+        Assert.True(store.Launch(request)!.Registered);
+        Assert.True(store.Suspend(request, "keeper-1"));
+        Assert.Equal(LaunchStatus.Registered, host.Status(request).Status);
+        var resumed = Guid.NewGuid();
+        Assert.True(store.Resume(request, resumed));
+        Assert.Null(store.Register(request, resumed, "keeper-2"));
+        Assert.True(store.FailResume(request, resumed));
+        Assert.Equal((LaunchStatus.Refused, LaunchRow.ResumeFailedCode), (host.Status(request).Status, host.Status(request).Refused));
+    }
+
     // Convert to headless: a typed session is adopted as a launch born suspended and inbox-owned, resumed like an update's; a console that does
     // not stop gives the row up and hands the input back. A session any launch holds, or the inbox owns, is never adopted.
     [Fact]
