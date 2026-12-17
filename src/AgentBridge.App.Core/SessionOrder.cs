@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using AgentBridge.Protocol;
 
@@ -59,6 +60,7 @@ public sealed class SessionOrder
     // Rows shown whose machine hasn't sent its whole list: they have no place yet to move from or to.
     HashSet<string> pending = new(StringComparer.Ordinal);
     bool seenDirty;
+    bool ownEdit;
 
     sealed class State
     {
@@ -70,6 +72,7 @@ public sealed class SessionOrder
         public Dictionary<string, DateTimeOffset> GroupListed { get; set; } = [];
         public List<string> CollapsedGroups { get; set; } = [];  // this device's, never roamed
         public string? GroupDeviceTag { get; set; }
+        public JsonObject? Staged { get; set; }  // a synced record written but not yet drawn (OrderSync Write, before ReleaseBatch)
     }
 
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -87,17 +90,133 @@ public sealed class SessionOrder
         if (!Usable) { state.Sort = SessionSort.Recent; }
         if (!Guid.TryParseExact(state.GroupDeviceTag, "N", out _)) { state.GroupDeviceTag = Guid.NewGuid().ToString("N"); }
         state.GroupRecords ??= new();
+        state.GroupRecords.Rows = OrderMerge.MergeOrder(new JsonObject { ["rows"] = state.GroupRecords.Rows?.DeepClone() }, null)["rows"]!.AsObject();
+        state.Staged = state.Staged is null ? null : OrderMerge.MergeOrder(state.Staged, null);
         state.CollapsedGroups ??= [];
         Groups = new(state.GroupRecords.Groups ??= [], state.GroupRecords.Membership ??= [], state.GroupListed ??= [],
             state.GroupDeviceTag, this.time, Save, key =>
             {
-                if (!IsPinned(key)) { state.Order.Remove(key); state.Order.Insert(0, key); }
+                if (!IsPinned(key)) { state.Order.Remove(key); state.Order.Insert(0, key); Project(key); }
             }, members =>
             {
                 var moved = state.Order.Where(members.Contains).ToList();
                 state.Order.RemoveAll(members.Contains);
                 state.Order.InsertRange(0, moved);
-            }, () => shownSessions);
+            }, () => shownSessions) { NextCounter = () => NextCounter() };
+    }
+
+    // Raised after a save that wrote a register on this device (a move, pin or group change), never for a synced record.
+    public event Action? OwnEdited;
+    // Raised after ApplyBatch draws a synced record: redraw the list.
+    public event Action? BatchApplied;
+
+    JsonObject Drawn() => new()
+    {
+        ["rows"] = state.GroupRecords.Rows.DeepClone(),
+        ["membership"] = JsonSerializer.SerializeToNode(state.GroupRecords.Membership),
+        ["groups"] = JsonSerializer.SerializeToNode(state.GroupRecords.Groups),
+    };
+
+    // Every register this device holds, drawn or staged.
+    JsonObject All() => OrderMerge.MergeOrder(Drawn(), state.Staged);
+
+    long NextCounter()
+    {
+        ownEdit = true;
+        return (long)OrderMerge.NextCounter(All());
+    }
+
+    // A person's move or pin is a row register, so it can roam (§5). The moved row, and any row in its list without one yet,
+    // get fractional keys between their neighbours in the drawn order; a list whose keys disagree with that order, or have no
+    // room left, is re-keyed whole.
+    void Project(string key)
+    {
+        var pinned = IsPinned(key);
+        var list = (pinned ? state.Pinned : state.Order).Where(k => !k.StartsWith('\n')).ToList();
+        if (!list.Contains(key)) { return; }
+        var rows = All()["rows"]!.AsObject();
+        var keys = list.Select(k => k != key && rows[k] is JsonObject r && r["tombstone"]?.GetValueKind() != JsonValueKind.True
+            && (r["value"]?["pinned"]?.GetValueKind() == JsonValueKind.True) == pinned ? r["value"]?["key"]?.ToString() : null).ToList();
+        var fresh = new List<(string, string)>();
+        var lo = "";
+        for (var i = 0; i < list.Count; i++)
+        {
+            if (keys[i] is { } known)
+            {
+                if (string.CompareOrdinal(known, lo) <= 0) { fresh.Clear(); break; }
+                lo = known;
+                continue;
+            }
+            if (OrderRows.KeyBetween(lo, keys.Skip(i + 1).FirstOrDefault(x => x is not null)) is not { } f) { fresh.Clear(); break; }
+            fresh.Add((list[i], f));
+            lo = f;
+        }
+        if (fresh.Count == 0) { fresh = [.. list.Zip(OrderRows.Spread(list.Count))]; }
+        var counter = NextCounter();
+        foreach (var (k, f) in fresh)
+        {
+            state.GroupRecords.Rows[k] = new JsonObject
+            {
+                ["value"] = new JsonObject { ["key"] = f, ["pinned"] = pinned },
+                ["counter"] = counter++,
+                ["deviceTag"] = state.GroupDeviceTag,
+            };
+        }
+    }
+
+    // The order store OrderSync reconciles (session-order-roaming.md §7; pwa/js/session-order.js syncStore). Read is this
+    // device's registers, drawn and staged, as a canonical record; Write stages a merged record without changing the list;
+    // ApplyBatch draws it. Registers only grow by merge, so a local edit made while a record is staged survives the batch.
+    public IOrderStore SyncStore(Func<int>? nowDay = null) =>
+        new Store(this, nowDay ?? (() => (int)(time.GetUtcNow().ToUnixTimeMilliseconds() / 86400000)));
+
+    sealed class Store(SessionOrder o, Func<int> nowDay) : IOrderStore
+    {
+        public string Read()
+        {
+            var all = o.All();
+            foreach (var map in new[] { "rows", "membership" })
+            {
+                var m = all[map]!.AsObject();
+                foreach (var k in m.Select(p => p.Key).Where(k => k.StartsWith('\n')).ToList()) { m.Remove(k); }
+            }
+            var text = OrderRecord.Canonical(OrderRecord.FromMergeForm(all, nowDay()));
+            OrderRecord.ParseOrder(text);
+            return text;
+        }
+
+        public void Write(string text)
+        {
+            o.Kept();
+            o.state.Staged = OrderMerge.MergeOrder(o.state.Staged, OrderRecord.ToMergeForm(OrderRecord.ParseOrder(text)));
+            o.Save();
+            o.Kept();
+        }
+
+        public void ApplyBatch(string text)
+        {
+            o.Kept();
+            var s = o.state;
+            var merged = OrderMerge.MergeOrder(OrderMerge.MergeOrder(o.Drawn(), s.Staged), OrderRecord.ToMergeForm(OrderRecord.ParseOrder(text)));
+            s.Staged = null;
+            s.GroupRecords.Rows = merged["rows"]!.AsObject();
+            foreach (var (name, map) in new[] { ("groups", s.GroupRecords.Groups), ("membership", s.GroupRecords.Membership) })
+            {
+                map.Clear();
+                foreach (var (k, v) in merged[name]!.AsObject())
+                {
+                    if (v.Deserialize<GroupRegister>() is { } r) { map[k] = r; }
+                }
+            }
+            (s.Pinned, s.Order) = OrderRows.ArrangeRows(merged, s.Pinned, s.Order);
+            o.Save();
+            o.BatchApplied?.Invoke();
+        }
+    }
+
+    void Kept()
+    {
+        if (!Usable) { throw new OrderRecordException("unavailable"); }
     }
 
     public SessionGroups Groups { get; }
@@ -321,6 +440,7 @@ public sealed class SessionOrder
         var list = state.Pinned.Contains(target, StringComparer.Ordinal) ? state.Pinned : state.Order;
         var at = list.IndexOf(target);
         list.Insert(at < 0 ? list.Count : after ? at + 1 : at, key);
+        Project(key);
         Save();
     }
 
@@ -337,6 +457,7 @@ public sealed class SessionOrder
         if (IsPinned(key) == pinned) { return; }
         Drop(key);
         if (pinned) { state.Pinned.Add(key); } else { state.Order.Insert(0, key); }
+        Project(key);
         Save();
     }
 
@@ -387,6 +508,7 @@ public sealed class SessionOrder
         seenDirty = false;
         Groups.Saved();
         state.CollapsedGroups.RemoveAll(id => Groups.Items.All(g => g.Id != id));  // a deleted group takes its collapse with it
+        if (ownEdit) { ownEdit = false; OwnEdited?.Invoke(); }
         // A failed read left fallback state, not the person's saved order. Never overwrite it.
         if (Failure == SessionOrderFailure.LoadFailed || path is null) { return; }
         try

@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace AgentBridge.App.Core;
@@ -8,13 +9,14 @@ public sealed record SessionGroup(string Id, string Name);
 // One register, written exactly as the PWA's order record writes it (pwa/js/session-order.js): { value, counter, deviceTag }, or
 // { tombstone: true, counter, deviceTag } with no value; a removed member is a null value, not a tombstone.
 [JsonConverter(typeof(GroupRegisterJson))]
-public sealed record GroupRegister(string? Value, long Counter, string DeviceTag, bool Tombstone = false);
+public sealed record GroupRegister(string? Value, long Counter, string DeviceTag, bool Tombstone = false, int? Day = null);
 
 // The two roaming maps, kept under "groupRecords" like the PWA's (group name by id, group id by session key).
 public sealed class GroupRecordSet
 {
     public Dictionary<string, GroupRegister> Groups { get; set; } = [];
     public Dictionary<string, GroupRegister> Membership { get; set; } = [];
+    public JsonObject Rows { get; set; } = [];
 }
 
 sealed class GroupRegisterJson : JsonConverter<GroupRegister>
@@ -28,13 +30,14 @@ sealed class GroupRegisterJson : JsonConverter<GroupRegister>
             || !o.TryGetProperty("deviceTag", out var d) || d.ValueKind != JsonValueKind.String) { return null; }
         var tomb = o.TryGetProperty("tombstone", out var t) && t.ValueKind == JsonValueKind.True;
         var v = o.TryGetProperty("value", out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-        return new(tomb ? null : v, counter, d.GetString()!, tomb);
+        var day = tomb && o.TryGetProperty("day", out var y) && y.TryGetInt32(out var n) ? n : (int?)null;
+        return new(tomb ? null : v, counter, d.GetString()!, tomb, day);
     }
 
     public override void Write(Utf8JsonWriter w, GroupRegister r, JsonSerializerOptions options)
     {
         w.WriteStartObject();
-        if (r.Tombstone) { w.WriteBoolean("tombstone", true); } else if (r.Value is null) { w.WriteNull("value"); } else { w.WriteString("value", r.Value); }
+        if (r.Tombstone) { w.WriteBoolean("tombstone", true); if (r.Day is { } day) { w.WriteNumber("day", day); } } else if (r.Value is null) { w.WriteNull("value"); } else { w.WriteString("value", r.Value); }
         w.WriteNumber("counter", r.Counter);
         w.WriteString("deviceTag", r.DeviceTag);
         w.WriteEndObject();
@@ -55,6 +58,7 @@ public sealed class SessionGroups
     readonly Func<IReadOnlyList<string>> unpinned;
     DateTimeOffset listingSavedAt;
     internal bool ListingDirty { get; private set; }
+    internal Func<long>? NextCounter { get; init; }
 
     internal SessionGroups(Dictionary<string, GroupRegister> groups, Dictionary<string, GroupRegister> membership,
         Dictionary<string, DateTimeOffset> listed, string deviceTag, TimeProvider time, Action save, Action<string> prepend,
