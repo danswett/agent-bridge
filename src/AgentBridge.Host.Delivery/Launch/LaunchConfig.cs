@@ -39,24 +39,32 @@ public sealed record LaunchConfig
     public bool RemoteFolderTrust { get; init; }
     // The devices, by id, a person approved at the machine to answer from: none until they do.
     public IReadOnlyList<string> RemoteFolderTrustDevices { get; init; } = [];
-    // The GitHub login a Copilot launch must be made as (launch.copilotAccount). Unset asks only
-    // that COPILOT_GITHUB_TOKEN be valid and have quota (#1518).
+    // The GitHub login a Copilot or Agency launch must be made as (launch.copilotAccount). Unset asks only
+    // that COPILOT_GITHUB_TOKEN be valid (#1518); quota never refuses (owner, Dec 13).
     public string? CopilotAccount { get; init; }
     public SessionJobCaps SessionCaps { get; init; } = new();
     // launch.workerMcp: for each role a coordinator may launch a worker as, the MCP servers (by
     // name, as in the person's own mcp-config.json) that worker keeps (#1525). A role not here
-    // keeps none. Matched exactly, never by pattern.
+    // keeps none but the slipgates messaging server (WorkerMcp). Matched exactly, never by pattern.
     public IReadOnlyDictionary<string, IReadOnlyList<string>> WorkerMcp { get; init; } = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+    // launch.queue (Q5, #5551): agent launches kept waiting for their start turn, and how long one waits before it fails
+    // queue-timeout; within LaunchStartQueue's caps of 32 and 10 minutes.
+    public int QueueMax { get; init; } = LaunchStartQueue.MaximumQueued;
+    public TimeSpan QueueWait { get; init; } = LaunchStartQueue.MaximumWait;
 
     public AgentConfig Agent(string id) => Agents.TryGetValue(id, out var a) ? a : AgentConfig.Default;
 
     // Reads the "launch" object. Problems are said, never thrown: an entry that is wrong is
     // left out, and a section that cannot be read turns launching off rather than guessing.
+    // Such a section's problem, and only it, ends in SectionOff (SectionUnread).
+    public const string SectionOff = "; launching is off";
+    public static bool SectionUnread(IReadOnlyList<string> problems) => problems.Any(p => p.EndsWith(SectionOff, StringComparison.Ordinal));
+
     public static (LaunchConfig Config, IReadOnlyList<string> Problems) Read(JsonElement? launch)
     {
         var problems = new List<string>();
         if (launch is not { } l || l.ValueKind == JsonValueKind.Null) { return (Default, problems); }
-        if (l.ValueKind != JsonValueKind.Object) { return (Default with { Enabled = false }, ["launch is not an object; launching is off"]); }
+        if (l.ValueKind != JsonValueKind.Object) { return (Default with { Enabled = false }, ["launch is not an object" + SectionOff]); }
         try
         {
             var config = Default;
@@ -108,6 +116,12 @@ public sealed record LaunchConfig
                 config = config with { WorkerMcp = roles };
             }
             if (Get(l, "remoteFolderTrust") is { } rft) { config = config with { RemoteFolderTrust = Bool(rft, "launch.remoteFolderTrust") }; }
+            if (Get(l, "queue") is { } q)
+            {
+                if (q.ValueKind != JsonValueKind.Object) { throw new FormatException("launch.queue is not an object"); }
+                if (Get(q, "maxQueued") is { } mq) { config = config with { QueueMax = (int)Number(mq, "launch.queue.maxQueued", 1, LaunchStartQueue.MaximumQueued, whole: true) }; }
+                if (Get(q, "waitSeconds") is { } ws) { config = config with { QueueWait = TimeSpan.FromSeconds(Number(ws, "launch.queue.waitSeconds", 1, LaunchStartQueue.MaximumWait.TotalSeconds, whole: true)) }; }
+            }
             if (Get(l, "remoteFolderTrustDevices") is { } rfd)
             {
                 var ids = Strings(rfd, "launch.remoteFolderTrustDevices");
@@ -129,7 +143,7 @@ public sealed record LaunchConfig
         }
         catch (FormatException e)
         {
-            problems.Add($"{e.Message}; launching is off");
+            problems.Add(e.Message + SectionOff);
             return (Default with { Enabled = false }, problems);
         }
     }

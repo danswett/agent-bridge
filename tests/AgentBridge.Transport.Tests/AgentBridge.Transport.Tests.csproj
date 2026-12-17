@@ -31,6 +31,7 @@
     <ProjectReference Include="..\..\tools\AgentBridge.RelaySmoke\AgentBridge.RelaySmoke.csproj" />
     <None Include="testdata\**" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\docs\protocol\vectors\registry-fields.json" Link="testdata\registry-fields.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\pwa\js\roster\field-catalog.js" Link="testdata\field-catalog.js" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

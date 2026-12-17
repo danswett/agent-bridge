@@ -213,6 +213,74 @@ public sealed class FleetRoleLaunchSettingsTests : IAsyncLifetime
         Assert.DoesNotContain(logged, line => line.Contains("changed", StringComparison.Ordinal));
     }
 
+    // #6862 N8b: host.fleet.roles, the role catalog the person edits in Settings, written only as FleetRoleCatalog would load it.
+    const string Roles = """{"builder":{"kind":"builder","agent":"copilot","models":[{"model":"claude-opus-5.5","effort":"medium"}],"brief":"Work your lane."},"chief":{"kind":"lead","models":[{"model":"m"}],"handover":{"transcriptMB":30}}}""";
+    static JsonElement Catalog(string roles) => JsonSerializer.Deserialize<JsonElement>("{\"roles\":" + roles + "}");
+
+    [Fact]
+    public async Task The_person_saves_a_role_catalog_that_fleet_roles_reads_and_other_settings_are_kept()
+    {
+        File.WriteAllText(Config, """{"version":1,"retained":7,"fleet":{"share":true}}""");
+        await using var ch = await Connect();
+        var result = await ch.CallAsync(HostOps.FleetRoles, Catalog(Roles));
+        Assert.True(JsonElement.DeepEquals(JsonSerializer.Deserialize<JsonElement>(Roles), result.GetProperty("roles")));
+        Assert.True(JsonElement.DeepEquals(result, await ch.CallAsync(HostOps.FleetRoles, new { })));
+        var (roles, problem) = FleetRoleCatalog.Current(folder);
+        Assert.Equal((null, "Work your lane."), (problem, roles[0].Brief));
+        Assert.Equal(["builder", "chief"], roles.Select(r => r.Name));
+        var saved = JsonNode.Parse(File.ReadAllText(Config))!;
+        Assert.Equal((7, true), (saved["retained"]!.GetValue<int>(), saved["fleet"]!["share"]!.GetValue<bool>()));
+        Assert.Single(logged, line => line.Contains(HostOps.FleetRoles, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("""{"roles":{"builder":{"kind":"builder","models":[]}}}""")]
+    [InlineData("""{"roles":{"builder":{"kind":"chief","models":[{"model":"m"}]}}}""")]
+    [InlineData("""{"roles":{"SG Builder":{"kind":"builder","models":[{"model":"m"}]}}}""")]
+    [InlineData("""{"roles":{"builder":{"kind":"builder","models":[{"model":"m"}],"extra":1}}}""")]
+    [InlineData("""{"roles":[]}""")]
+    [InlineData("""{"roles":{},"extra":1}""")]
+    public async Task An_invalid_role_catalog_is_refused_with_the_loaders_reason_and_nothing_is_written(string json)
+    {
+        await using var ch = await Connect();
+        await ch.CallAsync(HostOps.FleetRoles, Catalog(Roles));
+        var before = File.ReadAllText(Config);
+        var error = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.FleetRoles, JsonSerializer.Deserialize<JsonElement>(json)));
+        Assert.Contains("fleet.roles", error.Message);
+        Assert.Equal(before, File.ReadAllText(Config));
+    }
+
+    [Theory]
+    [InlineData(CallerKind.Agent, false)]
+    [InlineData(CallerKind.HostCli, false)]
+    [InlineData(CallerKind.Other, false)]
+    [InlineData(CallerKind.App, true)]
+    public async Task Only_the_person_in_the_app_without_a_credential_reads_or_saves_the_role_catalog(CallerKind kind, bool credentialed)
+    {
+        if (credentialed) { Agent(); }
+        callers.Kind = kind;
+        await using (var ch = await Connect())
+        {
+            Assert.Contains("person-only", (await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.FleetRoles, Catalog(Roles)))).Message);
+            await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.FleetRoles, new { }));
+        }
+        credential = credentials.MintScript("fixture").Credential;
+        callers.Kind = CallerKind.App;
+        await using (var ch = await Connect()) { await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.FleetRoles, Catalog(Roles))); }
+        await Assert.ThrowsAsync<InvalidOperationException>(() => handler(new Remote(), HostOps.FleetRoles, Catalog(Roles)));
+        Assert.False(File.Exists(Config));
+    }
+
+    [Fact]
+    public async Task A_person_connection_that_becomes_an_agent_before_commit_cannot_save_the_role_catalog()
+    {
+        var calls = 0;
+        callers.OnFresh = () => { if (++calls == 2) { callers.Kind = CallerKind.Agent; } };
+        await using var ch = await Connect();
+        Assert.Contains("person-only", (await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.FleetRoles, Catalog(Roles)))).Message);
+        Assert.False(File.Exists(Config));
+    }
+
     sealed class Callers : ICallerGuard
     {
         public CallerKind Kind { get; set; } = CallerKind.App;

@@ -318,30 +318,54 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
 
     // Where a device stands. Open: observe, no roster, or an outage for an account not latched. In enforce: Approved when the key is
     // active, Removed when an add of it was revoked, else Pending.
-    public async Task<Admission> AdmissionAsync(string accountId, string deviceId)
+    public async Task<Admission> AdmissionAsync(string accountId, string deviceId) => (await KindedAdmissionAsync(accountId, deviceId)).Admission;
+
+    // As AdmissionAsync, with the signed roster's kind for an approved device (null otherwise), for role seats, which must not
+    // trust the kind a device names in its hello.
+    internal async Task<(Admission Admission, string? Kind)> KindedAdmissionAsync(string accountId, string deviceId)
     {
-        if (store is null) { return Admission.Open; }
+        if (store is null) { return (Admission.Open, null); }
         try
         {
             using var cts = new CancellationTokenSource(o.Roster.StoreTimeout);
             if (Decode(await store.ReadAsync(NameOf(accountId), cts.Token)) is not { Mode: Enforce } s)
             {
-                return latched.ContainsKey(accountId) ? Admission.Unavailable : Admission.Open;
+                return (latched.ContainsKey(accountId) ? Admission.Unavailable : Admission.Open, null);
             }
             latched[accountId] = true;
             var verifier = Replay(accountId, s);
-            if (verifier.State.Active.ContainsKey(deviceId)) { return Admission.Approved; }
+            if (verifier.State.Active.ContainsKey(deviceId)) { return (Admission.Approved, verifier.State.Device(deviceId)?.Kind); }
             for (var i = 0; i < verifier.Graph.Count; i++)
             {
-                if (verifier.Graph[i].IsAdd && verifier.Graph[i].DeviceId == deviceId && verifier.State.IsRevoked(i)) { return Admission.Removed; }
+                if (verifier.Graph[i].IsAdd && verifier.Graph[i].DeviceId == deviceId && verifier.State.IsRevoked(i)) { return (Admission.Removed, null); }
             }
-            return Admission.Pending;
+            return (Admission.Pending, null);
         }
         catch (Exception e)
         {
             metrics.Roster("devices-admission", "error");
             log.LogWarning(e, "device roster admission read failed");
-            return latched.ContainsKey(accountId) ? Admission.Unavailable : Admission.Open;
+            return (latched.ContainsKey(accountId) ? Admission.Unavailable : Admission.Open, null);
+        }
+    }
+
+    // Host devices the enforced roster has removed (an add of kind host, revoked); empty outside enforce, null when unreadable.
+    internal async Task<IReadOnlySet<string>?> RemovedHostsAsync(string accountId)
+    {
+        if (store is null) { return new HashSet<string>(); }
+        try
+        {
+            using var cts = new CancellationTokenSource(o.Roster.StoreTimeout);
+            if (Decode(await store.ReadAsync(NameOf(accountId), cts.Token)) is not { Mode: Enforce } s) { return new HashSet<string>(); }
+            var verifier = Replay(accountId, s);
+            return Enumerable.Range(0, verifier.Graph.Count).Where(i => verifier.Graph[i].IsAdd && verifier.State.IsRevoked(i)
+                && verifier.Graph[i].Body.Device?.Kind == RosterKinds.Host && verifier.Graph[i].DeviceId is not null)
+                .Select(i => verifier.Graph[i].DeviceId!).ToHashSet(StringComparer.Ordinal);
+        }
+        catch (Exception e)
+        {
+            log.LogWarning(e, "device roster read for removed hosts failed");
+            return null;
         }
     }
 

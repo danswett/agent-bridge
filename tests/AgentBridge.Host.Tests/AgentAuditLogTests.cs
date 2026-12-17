@@ -102,7 +102,7 @@ public sealed class AgentAuditLogTests : IDisposable
             Assert.True(Log().Append(Entry(launch ? "session.launch" : "send")));
             clock.Advance(TimeSpan.FromDays(1));
         }
-        var back = new AgentAuditLog(profile, new FakeTimeProvider(clock.GetUtcNow().AddDays(-2)), said.Add);
+        var back = new AgentAuditLog(profile, new FakeTimeProvider(clock.GetUtcNow().AddDays(-3)), said.Add);
         Assert.False(back.Append(Entry(launch ? "session.launch" : "send")));
         Assert.Equal((true, false), Log().Verify(launch));
         Assert.True(Log().Append(Entry(launch ? "send" : "session.launch")));
@@ -459,6 +459,22 @@ public sealed class AgentAuditLogTests : IDisposable
         Assert.Equal((true, false), Log().Verify());
     }
 
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void A_clock_once_ahead_across_midnight_appends_to_the_newest_day_and_one_further_back_is_refused(bool launch)
+    {
+        var action = launch ? "session.launch" : "send";
+        var prefix = launch ? "launches" : "agents";
+        var real = new FakeTimeProvider(new DateTimeOffset(2026, 11, 8, 23, 50, 0, TimeSpan.Zero));
+        Assert.True(new AgentAuditLog(profile, real, said.Add).Append(Entry(action)));
+        Assert.True(new AgentAuditLog(profile, new FakeTimeProvider(real.GetUtcNow().AddMinutes(20)), said.Add).Append(Entry(action)));
+        var log = new AgentAuditLog(profile, real, said.Add);
+        Assert.True(log.Append(Entry(action)));
+        Assert.Equal(2, File.ReadLines(Path.Combine(Audit, $"{prefix}-2026-11-09.jsonl")).Count(l => l.Contains("\"action\"", StringComparison.Ordinal)));
+        Assert.Equal((true, false), log.Verify(launch));
+        Assert.False(new AgentAuditLog(profile, new FakeTimeProvider(real.GetUtcNow().AddDays(-1)), said.Add).Append(Entry(action)));
+    }
+
     [Fact]
     public void A_clock_that_jumps_forward_does_not_age_out_the_history_and_a_file_30_days_old_goes()
     {
@@ -490,10 +506,11 @@ public sealed class AgentAuditLogTests : IDisposable
         if (!OperatingSystem.IsWindows()) { return; }
         using (new FileStream(oldest, FileMode.Open, FileAccess.Read, FileShare.None))
         {
-            Assert.True(Log(max: 600).Append(Entry()));
+            Assert.False(Log(max: 600).Append(Entry()));
             // A file that cannot be read is held like one that cannot be deleted (it may hold an active gate run's rows, #2971).
-            Assert.Contains("kept agents-2026-11-08.jsonl", Assert.Single(said));
-            Assert.Equal(3, Directory.GetFiles(Audit).Length);
+            Assert.Contains(said, line => line.Contains("kept agents-2026-11-08.jsonl", StringComparison.Ordinal));
+            Assert.Contains(said, line => line.Contains("quota", StringComparison.Ordinal));
+            Assert.Equal(2, Directory.GetFiles(Audit).Length);
             Assert.All(Directory.GetFiles(Audit), file => Assert.True(new FileInfo(file).Length > 0));
         }
     }

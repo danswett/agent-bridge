@@ -90,6 +90,20 @@ public sealed partial class FleetFindTests
         Assert.False(result.TryGetProperty("session", out _));
     }
 
+    // Decision 4 (#6397): the awaitingAnswer filter is an alias for waiting on a form; a plain waiting row is not one.
+    [WindowsTheory("Fleet reads use Windows credential attribution")]
+    [InlineData("awaitingAnswer", new[] { "form" })]
+    [InlineData("waiting", new[] { "form", "plain" })]
+    public async Task Display_role_discovery_maps_the_awaiting_answer_filter_to_a_form_wait(string state, string[] expected)
+    {
+        var form = new FleetSession("form", "Builder", "waiting", Started, DisplayRole: "builder") { Wait = new(RosterWait.Form, Started) };
+        var result = await Find(Op(DiscoveryMachine("a", form, form with { Node = "plain", Wait = null })), new { displayRole = "builder", state });
+        var candidates = result.GetProperty("candidates").EnumerateArray().ToArray();
+        Assert.Equal(expected, candidates.Select(c => c.GetProperty("node").GetString()));
+        Assert.All(candidates, c => Assert.Equal("waiting", c.GetProperty("state").GetString()));
+        Assert.Equal("form", candidates[0].GetProperty("wait").GetProperty("kind").GetString());
+    }
+
     [WindowsFact("Fleet reads use Windows credential attribution")]
     public async Task Display_role_discovery_without_a_state_filter_keeps_awaiting_answer_candidates()
     {

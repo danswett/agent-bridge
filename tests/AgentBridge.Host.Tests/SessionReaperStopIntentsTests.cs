@@ -201,9 +201,9 @@ public sealed class SessionReaperStopIntentsTests
             Assert.Null(SessionReaperStopIntents.Read(audit, log.Add));
             var directory = Path.Combine(folder, AgentAuditLog.FolderName);
             var retired = Assert.Single(Directory.GetFiles(directory, "agents-*.jsonl"));
-            var quota = new FileInfo(retired).Length;
-            clock.Advance(TimeSpan.FromDays(1));
-            audit = new AgentAuditLog(folder, clock, log.Add, maxBytes: quota) { DeviceKey = key };
+            clock.Advance(TimeSpan.FromDays(31));
+            Assert.True(audit.Append(push));
+            clock.Advance(TimeSpan.FromDays(31));
             Assert.True(audit.Append(push));
             Assert.False(File.Exists(retired));
             Assert.Equal(0, AgentAuditLog.RetainedThrough(directory));

@@ -50,12 +50,12 @@ public sealed class MailboxExpiryTests : IDisposable
         using var journal = Journal(); var store = Store(journal);
         var owner = Item(owner: true);
         store.Accept(owner, "owner", "normal");
-        // 20 senders: agent-0 sends 1 message, agent-k sends k + 6 (7..25): 305 in all, urgent included.
+        // 20 senders: agent-0 sends 1 fyi notice, agent-k sends k + 6 (7..25): 305 in all.
         for (var k = 0; k < 20; k++)
         {
-            for (var i = 0; i < (k == 0 ? 1 : k + 6); i++) { store.Accept(Item("agent-" + k), "agent", i % 2 == 0 ? "urgent" : "normal"); }
+            for (var i = 0; i < (k == 0 ? 1 : k + 6); i++) { store.Accept(Item("agent-" + k), "agent", "fyi"); }
         }
-        time.Advance(TimeSpan.FromMinutes(60) - TimeSpan.FromSeconds(1));
+        time.Advance(TimeSpan.FromMinutes(30) - TimeSpan.FromSeconds(1));
         Assert.Equal(0, store.Sweep());
         var before = lines.Count;
         time.Advance(TimeSpan.FromSeconds(1));
@@ -71,21 +71,38 @@ public sealed class MailboxExpiryTests : IDisposable
     }
 
     [Fact]
-    public void The_host_ttl_setting_expires_agent_messages_at_that_age_and_owner_words_never()
+    public void The_host_ttl_setting_expires_fyi_notices_at_that_age_and_reliable_words_never()
     {
         var setting = HostSettings.Parse("""{"messageDelivery":{"mailbox":"all","ttlMinutes":5}}""", "config.json").Settings.MessageDelivery;
         using var journal = Journal();
         var store = new MailboxStore(folder, journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
             blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, MailboxCaps.For(setting) with { Store = 1L << 40 });
         store.Accept(Item(owner: true), "owner", "normal");
-        store.Accept(Item(), "agent", "urgent");
+        store.Accept(Item(), "agent", "fyi"); store.Accept(Item(), "agent", "urgent"); store.Accept(Item(), "system", "normal");
         time.Advance(TimeSpan.FromMinutes(5) - TimeSpan.FromSeconds(1));
         Assert.Equal(0, store.Sweep());
         time.Advance(TimeSpan.FromSeconds(1));
         Assert.Equal(1, store.Sweep());
         time.Advance(TimeSpan.FromDays(7));
         Assert.Equal(0, store.Sweep());
-        Assert.Equal(["mailboxed/", "dropped/ttl"], States(journal));
+        Assert.Equal(["mailboxed/", "dropped/ttl", "mailboxed/", "mailboxed/"], States(journal));
+    }
+
+    // #6415: accepted reliable words wait for a busy recipient past the old 60-minute TTL; only an fyi notice expires, with an outcome.
+    [Fact]
+    public void Reliable_mail_to_a_busy_recipient_outlives_60_minutes_while_an_fyi_notice_expires_at_30_with_an_outcome()
+    {
+        using var journal = Journal(); var store = Store(journal);
+        var reliable = new[] { (Item(), "agent", "normal"), (Item(), "agent", "urgent"), (Item("host"), "system", "normal"), (Item(owner: true), "owner", "urgent") };
+        foreach (var (item, cls, priority) in reliable) { Assert.Equal(MailboxAdmission.Queued, store.Accept(item, cls, priority)); }
+        var notice = Item("notifier"); store.Accept(notice, "agent", "fyi");
+        time.Advance(TimeSpan.FromMinutes(30) - TimeSpan.FromSeconds(1)); Assert.Equal(0, store.Sweep());
+        time.Advance(TimeSpan.FromSeconds(1)); Assert.Equal(1, store.Sweep());
+        Assert.Equal(("expired", time.GetUtcNow()), (journal.MailboxOutcome(notice.Request, "s1", notice.Sender)!.Outcome, journal.MailboxOutcome(notice.Request, "s1", notice.Sender)!.At));
+        Assert.Equal([("notifier", 1)], store.ExpiredSummary("s1").Senders);
+        foreach (var wait in new[] { TimeSpan.FromMinutes(31), TimeSpan.FromHours(4), TimeSpan.FromDays(7) }) { time.Advance(wait); Assert.Equal(0, store.Sweep()); }
+        Assert.All(reliable, r => Assert.Equal("queued", journal.MailboxOutcome(r.Item1.Request, "s1", r.Item1.Sender)!.Outcome));
+        Assert.Equal(["mailboxed/", "mailboxed/", "mailboxed/", "mailboxed/", "dropped/ttl"], States(journal));
     }
 
     [Fact]
@@ -95,7 +112,7 @@ public sealed class MailboxExpiryTests : IDisposable
         using (var journal = Journal())
         {
             var store = Store(journal);
-            foreach (var item in items) { store.Accept(item, item == items[2] ? "system" : "agent", "urgent"); }
+            foreach (var item in items) { store.Accept(item, "agent", "fyi"); }
             time.Advance(TimeSpan.FromHours(2));
             Assert.Equal(3, store.Expire("s1"));
         }
@@ -119,7 +136,7 @@ public sealed class MailboxExpiryTests : IDisposable
         var item = Item();
         using (var journal = Journal())
         {
-            Store(journal).Accept(item, "agent", "normal");
+            Store(journal).Accept(item, "agent", "fyi");
             time.Advance(TimeSpan.FromHours(2));
             Assert.Equal(1, Store(journal).Expire("s1"));
         }
@@ -137,7 +154,7 @@ public sealed class MailboxExpiryTests : IDisposable
         using (var journal = Journal())
         {
             var store = Store(journal);
-            store.Accept(read, "agent", "normal"); store.Accept(stale, "agent", "normal");
+            store.Accept(read, "agent", "normal"); store.Accept(stale, "agent", "fyi");
             store.Commit("s1", [new(read.Request, "read")]);
             time.Advance(TimeSpan.FromHours(2));
             Assert.Equal(1, store.Expire("s1"));
@@ -203,7 +220,7 @@ public sealed class MailboxExpiryTests : IDisposable
     {
         using var journal = Journal(); var store = Store(journal);
         var a = Item();
-        store.Accept(a, "agent", "normal");
+        store.Accept(a, "agent", "fyi");
         store.Hold("s1", "p1", [a.Request]);
         using var sweep = store.StartSweep();
         time.Advance(TimeSpan.FromMinutes(61));
@@ -223,7 +240,7 @@ public sealed class MailboxExpiryTests : IDisposable
     {
         using var journal = Journal(); var store = Store(journal);
         var a = Item();
-        store.Accept(a, "agent", "normal");
+        store.Accept(a, "agent", "fyi");
         Assert.Equal([a.Request], store.Hold("s1", "p1", [a.Request]));
         Assert.Equal([a.Request], store.Hold("s1", "p2", [a.Request]));
         // A replay of the same page holds it once: its single release frees it.
@@ -242,7 +259,7 @@ public sealed class MailboxExpiryTests : IDisposable
     {
         using var journal = Journal(); var store = Store(journal);
         var a = Item(); var b = Item("other");
-        store.Accept(a, "agent", "normal"); store.Accept(b, "agent", "normal");
+        store.Accept(a, "agent", "fyi"); store.Accept(b, "agent", "fyi");
         Assert.Equal([b.Request], store.Hold("s1", "p1", [b.Request]));
         time.Advance(TimeSpan.FromMinutes(61));
         Assert.Equal(1, store.Expire("s1"));
@@ -271,7 +288,7 @@ public sealed class MailboxExpiryTests : IDisposable
         using (var journal = Journal())
         {
             var store = Store(journal);
-            store.Accept(notice, "system", "normal"); store.Accept(fresh, "agent", "normal");
+            store.Accept(notice, "agent", "fyi"); store.Accept(fresh, "agent", "fyi");
             Assert.Equal([notice.Request], store.Hold("s1", "p1", [notice.Request]));
             // The split is fixed durably before the first part is served (design section 3, Parts).
             Assert.Throws<InvalidOperationException>(() => store.Commit("s1", [new(notice.Request, "parts", Ends: [30_000, 30_000])]));

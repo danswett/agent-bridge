@@ -14,7 +14,8 @@ internal sealed partial class DeliveryLaneScheduler
         public long Observed;
         public long? Updated;
         public QueueDeferral? Snapshot;
-        // Carried from a park: its error holds through the backlog drain after an empty reading (#6335 review).
+        // Carried from a park: its error holds while the box cannot be read, and a positive empty reading ends it (#6806;
+        // narrows the #6335 review, 47c26d49, which held it through the whole backlog drain).
         public bool Parked;
     }
     readonly Dictionary<string, Deferral> deferrals = new(StringComparer.Ordinal);
@@ -24,8 +25,8 @@ internal sealed partial class DeliveryLaneScheduler
     {
         if (!deferrals.TryGetValue(session, out var state))
         { if (ready) { return; } deferrals[session] = state = new(); }
-        // A real ready reading saw the box empty, so a draft error goes; a synthetic one (no reading) or a parked one keeps it (#6335).
-        if (ready) { state.Reason = null; state.Snapshot = state.Snapshot?.LaneError is null || box.Empty == true && !state.Parked ? null : state.Snapshot with { DraftBlocked = false }; return; }
+        // A real ready reading saw the box empty, so a draft error goes, parked or not; a synthetic one (no reading) keeps it (#6806).
+        if (ready) { state.Reason = null; state.Snapshot = state.Snapshot?.LaneError is null || box.Empty == true ? null : state.Snapshot with { DraftBlocked = false }; return; }
         var reason = SubmitGuard.Cause(box.Idle, box.Empty);
         var now = time.GetUtcNow();
         var changed = state.Reason != reason || time.GetElapsedTime(state.Observed) > ObservationLifetime;
@@ -33,16 +34,16 @@ internal sealed partial class DeliveryLaneScheduler
         state.Observed = time.GetTimestamp();
         var blocked = reason == "composerNotEmpty" && time.GetElapsedTime(state.Started) >= TimeSpan.FromMinutes(2);
         var refresh = state.Updated is not { } last || time.GetElapsedTime(last) >= TimeSpan.FromMinutes(1)
-            || !state.Parked && box.Empty != false && state.Snapshot?.LaneError is not null; // a box not seen holding text drops a draft error at once, even mid-turn
+            || (state.Parked ? box.Empty == true : box.Empty != false) && state.Snapshot?.LaneError is not null; // a box not seen holding text drops a draft error at once, even mid-turn; a parked one needs a positive empty reading
         if (changed || refresh || state.Snapshot?.DraftBlocked != blocked)
         {
             state.Updated = time.GetTimestamp();
             var lanes = sessions[session];
             var oldest = lanes.Urgent.Concat(lanes.Queueable).Min(i => i.Header.At);
             // Only a box seen holding text is a draft to clear; a hidden box (a busy turn's footer) or an empty one is not (#6335).
-            // A parked error stays through any reading, busy and empty included; only the episode's drain clears it (#6335 review).
+            // A parked error stays while the box cannot be read (a busy footer hides it); a positive empty reading ends it (#6806).
             state.Snapshot = new(reason, state.Since, oldest, Math.Max(0, (long)(now - oldest).TotalSeconds), blocked)
-            { LaneError = state.Parked ? state.Snapshot?.LaneError ?? (box.Empty == false ? "composer-unverified" : null)
+            { LaneError = state.Parked ? box.Empty == true ? null : state.Snapshot?.LaneError ?? (box.Empty == false ? "composer-unverified" : null)
                 : box.Empty != false ? null : state.Snapshot?.LaneError ?? "composer-unverified" };
         }
     }

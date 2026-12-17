@@ -77,6 +77,52 @@ public sealed class IdentityTests : IDisposable
         Assert.False(host.ReloadAccount());
     }
 
+    // #7808: account.json was written in place, so a crash mid-save left it cut short, and the next start threw reading it.
+    [Theory]
+    [InlineData(""), InlineData("{\"Token\":\"tok")]
+    public void An_account_file_cut_short_reads_as_signed_out_and_the_next_sign_in_replaces_it(string cut)
+    {
+        var first = Identity.Load("p1", KeyStorage.File, root);
+        first.Save(new SignInResult("token", "1", "octo"));
+        File.WriteAllText(Path.Combine(first.Folder, "account.json"), cut);
+
+        var again = Identity.Load("p1", null, root);
+        Assert.Null(again.Account);
+        Assert.Equal(first.Key.Public, again.Key.Public);
+
+        again.Save(new SignInResult("token2", "1", "octo"));
+        Assert.Equal("token2", Identity.Load("p1", null, root).Account!.Token);
+    }
+
+    // Off Windows a rename leaves the old file to whoever holds it open, which shows the save went to a new file. Windows replaces
+    // the contents under an open reader either way, so the same read cannot tell the two apart there.
+    [NotWindowsFact("an open handle keeps the replaced file only off Windows")]
+    public void A_sign_in_is_saved_to_a_new_file_moved_over_the_old_one_which_a_reader_still_holds_whole()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+        var id = Identity.Load("p1", KeyStorage.File, root);
+        id.Save(new SignInResult("token", "1", "octo"));
+        var file = Path.Combine(id.Folder, "account.json");
+        var before = File.ReadAllText(file);
+
+        using var reader = new StreamReader(new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+        id.Save(new SignInResult("a-much-longer-token-than-the-one-before", "1", "octo"));
+
+        Assert.Equal(before, reader.ReadToEnd()); // written in place, this read the new text
+        Assert.Contains("a-much-longer-token", File.ReadAllText(file));
+    }
+
+    [Fact]
+    public void Saving_a_sign_in_leaves_no_temporary_file_beside_it()
+    {
+        var id = Identity.Load("p1", KeyStorage.File, root);
+        id.Save(new SignInResult("token", "1", "octo"));
+        id.Save(new SignInResult("token2", "1", "octo"));
+
+        Assert.Equal(["account.json", "key.json"], Directory.GetFiles(id.Folder).Select(Path.GetFileName).Order());
+        Assert.Equal("token2", Identity.Load("p1", null, root).Account!.Token);
+    }
+
     [NotWindowsFact("Windows keeps the key in the TPM or DPAPI, under the user's own %LOCALAPPDATA%")]
     public void A_new_profile_off_Windows_keeps_its_key_and_token_where_only_the_owner_can_read_them()
     {
