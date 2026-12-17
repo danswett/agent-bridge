@@ -93,6 +93,19 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
         return Task.FromResult<IReadOnlyList<string>?>([.. found.OrderByDescending(r => r.At).Take(Math.Max(0, max)).Select(r => r.Text)]);
     }
 
+    // Reads the Application event log with a query, newest first, as event XML, at most the given number of entries; null
+    // when the log cannot be read. Unset leaves the item unavailable.
+    public Func<string, int, CancellationToken, IReadOnlyList<string>?>? EventLog { get; init; }
+
+    // Candidate entries scanned for ones about our programs.
+    const int MaxEventScan = 200;
+
+    public Task<IReadOnlyList<string>?> EventLogRecordsAsync(int max, CancellationToken cancellationToken)
+    {
+        if (EventLog?.Invoke(EventLogReport.Query, MaxEventScan, cancellationToken) is not { } events) { return Task.FromResult<IReadOnlyList<string>?>(null); }
+        return Task.FromResult<IReadOnlyList<string>?>([.. events.Where(EventLogReport.IsOwn).Take(Math.Max(0, max))]);
+    }
+
     // Report.wer is UTF-16 with a byte order mark. Read at most one byte past the bound, so a file still growing cannot pass it.
     // A folder with no Report.wer is skipped; any other read failure sets unreadable.
     static string? ReadWer(string path, ref bool unreadable)

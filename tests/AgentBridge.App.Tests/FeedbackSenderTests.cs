@@ -137,8 +137,10 @@ public class FeedbackSenderTests
         public IReadOnlyDictionary<string, string> Config = new Dictionary<string, string> { ["channel"] = "beta", ["theme"] = "dark", ["autoUpdate"] = "true" };
         public IReadOnlyList<FeedbackSessionTurn>? Turns;
         public IReadOnlyList<string>? Wer;
+        public IReadOnlyList<string>? Events;
         public FeedbackEnvironment Environment() => Env;
         public Task<IReadOnlyList<string>?> WerRecordsAsync(int n, CancellationToken ct) => Task.FromResult(Wer);
+        public Task<IReadOnlyList<string>?> EventLogRecordsAsync(int n, CancellationToken ct) => Task.FromResult(Events);
         public Task<IReadOnlyList<FeedbackAgent>> DetectAgentsAsync(CancellationToken ct) => Task.FromResult(Agents);
         public Task<IReadOnlyDictionary<string, string>> ConfigAsync(CancellationToken ct) =>
             Task.FromResult(Config);
@@ -167,10 +169,12 @@ public class FeedbackSenderTests
     {
         var (recipient, priv) = NewRecipient();
         var fake = new Fake();
-        var sources = new Sources { Wer = [FeedbackBundleTests.WerText(), FeedbackBundleTests.WerText("agent-bridge-host.exe", "AppHangB1")] };
+        var sources = new Sources { Wer = [FeedbackBundleTests.WerText(), FeedbackBundleTests.WerText("agent-bridge-host.exe", "AppHangB1")],
+            Events = [FeedbackBundleTests.AppError(), FeedbackBundleTests.RuntimeError()] };
         var gathered = await new FeedbackBundleSource(sources).GatherAsync(new FeedbackRequest { Note = "It crashed.", IncludeAdditional = true }, null, default);
         var bundle = Assert.IsType<FeedbackGatherResult.Ready>(gathered).Bundle;
         Assert.Contains("werRecords", bundle.Text);
+        Assert.Contains("Exception Type: System.InvalidOperationException", bundle.Text);
 
         Assert.IsType<FeedbackSendResult.Sent>(await new FeedbackSender(fake, recipient).SendAsync(bundle, default));
         Assert.Equal(bundle.CanonicalBytes.ToArray(), FeedbackEnvelopeV1.Open(Assert.Single(fake.Uploaded), priv));

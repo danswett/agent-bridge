@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 using System.Text.Json;
 using AgentBridge.App.Core.Feedback;
 using Xunit;
@@ -27,6 +27,7 @@ public class FeedbackBundleTests
         public string? LastState;
         public IReadOnlyList<string>? Crashes;
         public IReadOnlyList<string>? Wer;
+        public IReadOnlyList<string>? Events;
         public IReadOnlyList<FeedbackSessionTurn>? Turns;
         public FeedbackEnvironment? Env;
         public IReadOnlyList<FeedbackAgent>? Agents;
@@ -53,6 +54,7 @@ public class FeedbackBundleTests
         public Task<IReadOnlyList<string>> CrashRecordsAsync(int max, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>>(Crashes ?? (Junk ? Enumerable.Repeat(new string((char)1, 8000), 5).ToList() : [$"2026-11-08T01:59:00.0000000-08:00 System.InvalidOperationException 0x80131509\n   at AgentBridge.App.Core.Feedback.Probe.Run(String x) in C:\\Users\\alice\\a.cs:line 4\nboom token={Secret}"]));
         public Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string id, int max, CancellationToken ct) => FailTurns ? throw new IOException("x") : Task.FromResult(Turns);
         public Task<IReadOnlyList<string>?> WerRecordsAsync(int max, CancellationToken ct) => Task.FromResult(Wer);
+        public Task<IReadOnlyList<string>?> EventLogRecordsAsync(int max, CancellationToken ct) => Task.FromResult(Events);
     }
 
     static Task<FeedbackGatherResult> Gather(Fake f, FeedbackRequest? r = null, TimeSpan? timeout = null, CancellationToken ct = default)
@@ -905,15 +907,16 @@ public class FeedbackBundleTests
         var off = Ready(await Gather(new Fake { WideJournal = wide }));
         var on = Ready(await Gather(new Fake { WideJournal = wide }, new FeedbackRequest { IncludeAdditional = true }));
 
-        Assert.Equal(["additionalLog", "werRecords"], on.Items.Select(i => i.Id).Except(off.Items.Select(i => i.Id)));
+        Assert.Equal(["additionalLog", "werRecords", "eventLog"], on.Items.Select(i => i.Id).Except(off.Items.Select(i => i.Id)));
         Assert.True(on.Items.Single(i => i.Id == "additionalLog").Optional);
         using var offDoc = JsonDocument.Parse(off.Text);
         using var onDoc = JsonDocument.Parse(on.Text);
         Assert.False(offDoc.RootElement.TryGetProperty("additionalLog", out _));
         Assert.False(offDoc.RootElement.GetProperty("additionalDiagnostics").GetBoolean());
         Assert.True(onDoc.RootElement.GetProperty("additionalDiagnostics").GetBoolean());
-        Assert.Equal(offDoc.RootElement.EnumerateObject().Select(p => p.Name).Append("additionalLog").Append("werRecords"), onDoc.RootElement.EnumerateObject().Select(p => p.Name));
+        Assert.Equal(offDoc.RootElement.EnumerateObject().Select(p => p.Name).Append("additionalLog").Append("werRecords").Append("eventLog"), onDoc.RootElement.EnumerateObject().Select(p => p.Name));
         Assert.Equal("unavailable", onDoc.RootElement.GetProperty("werRecords").GetString());
+        Assert.Equal("unavailable", onDoc.RootElement.GetProperty("eventLog").GetString());
         var lines = onDoc.RootElement.GetProperty("additionalLog").EnumerateArray().Select(l => l.GetString()!).ToList();
         Assert.InRange(lines.Count, 1, FeedbackLimits.MaxAdditionalLogLines - 1);
         Assert.EndsWith("step 2599 at <path> " + Busy, lines[^1]);
@@ -1000,6 +1003,43 @@ public class FeedbackBundleTests
         Assert.Contains($"  Fault Module Name: {expected}", WerReport.Fields(WerText(module: module)));
         Assert.Equal($"time unknown CLR20r3 AgentBridge.exe\n  Problem Signature 04: {expected}\n  Problem Signature 08: 1f\n  Problem Signature 09: <value masked>", WerReport.Fields(clr));
         Assert.EndsWith("Problem Signature 09: System.IO.IOException", WerReport.Fields(clr.Replace("Contoso.Payroll.SalaryException", "System.IO.IOException")));
+    }
+
+    // Application event-log XML as Windows renders it, with the paths, ids and message text that must never leave the machine.
+    internal static string EventXml(string provider, int id, params string[] data) =>
+        "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System>"
+        + $"<Provider Name='{provider}'/><EventID Qualifiers='0'>{id}</EventID><TimeCreated SystemTime='2026-12-14T09:30:00.1234567Z'/>"
+        + "<Computer>ZELDA-PC</Computer><Security UserID='S-1-5-21-1-2-3-1001'/></System><EventData>"
+        + string.Concat(data.Select(d => $"<Data>{System.Security.SecurityElement.Escape(d)}</Data>")) + "</EventData></Event>";
+
+    internal static string AppError(string program = "AgentBridge.exe", string module = "KERNELBASE.dll") => EventXml("Application Error", 1000,
+        program, "0.1.13795.0", "6750a1b2", module, "10.0.26100.1", "f1e2d3c4", "0xc0000005", "0x000000000003a839", "0x1f2c", "0x01db4e0a",
+        @"C:\Users\zelda\AppData\Local\Slipgates\AgentBridge.exe", @"C:\Users\zelda\x.dll", "0f0e0d0c-0b0a-4908-0706-050403020100", "", "");
+
+    internal static string RuntimeError(string program = "AgentBridge.exe", string type = "System.InvalidOperationException") => EventXml(".NET Runtime", 1026,
+        $"Application: {program}\nCoreCLR Version: 10.0.125.57005\n.NET Version: 10.0.1\nDescription: The process was terminated due to an unhandled exception.\n"
+        + $"Exception Info: {type}: zelda's token=MapleBoat7! at C:\\Users\\zelda\n   at AgentBridge.App.Core.Hidden.Spin()\n");
+
+    [Fact]
+    public async Task Additional_diagnostic_data_keeps_only_closed_fields_of_event_log_entries()
+    {
+        var events = new[] { AppError(), EventXml("Application Hang", 1002, "agent-bridge-host.exe", "0.1.13795.0", "1f2c", "01db4e0a", "4294967295", @"C:\Users\zelda\h.exe", "id", "", "", "Cross-thread"),
+            RuntimeError(), RuntimeError(type: "Contoso.Payroll.SalaryException"), AppError("notepad.exe", @"C:\Users\zelda\x.dll"), AppError(module: "ContosoPayroll.dll"), "<Event><broken" };
+        var on = Ready(await Gather(new Fake { Events = events }, new FeedbackRequest { IncludeAdditional = true }));
+        using var doc = JsonDocument.Parse(on.Text);
+        Assert.Equal([
+            "2026-12-14T09:30:00Z Application Error 1000 AgentBridge.exe\n  Application Version: 0.1.13795.0\n  Application Timestamp: 6750a1b2\n  Fault Module Name: KERNELBASE.dll\n  Fault Module Version: 10.0.26100.1\n  Fault Module Timestamp: f1e2d3c4\n  Exception Code: 0xc0000005\n  Fault Offset: 0x000000000003a839",
+            "2026-12-14T09:30:00Z Application Hang 1002 agent-bridge-host.exe\n  Application Version: 0.1.13795.0",
+            "2026-12-14T09:30:00Z .NET Runtime 1026 AgentBridge.exe\n  CoreCLR Version: 10.0.125.57005\n  .NET Version: 10.0.1\n  Exception Type: System.InvalidOperationException",
+            "2026-12-14T09:30:00Z .NET Runtime 1026 AgentBridge.exe\n  CoreCLR Version: 10.0.125.57005\n  .NET Version: 10.0.1\n  Exception Type: <value masked>",
+            "2026-12-14T09:30:00Z <event masked>",
+            "2026-12-14T09:30:00Z Application Error 1000 AgentBridge.exe\n  Application Version: 0.1.13795.0\n  Application Timestamp: 6750a1b2\n  Fault Module Name: <value masked>\n  Fault Module Version: 10.0.26100.1\n  Fault Module Timestamp: f1e2d3c4\n  Exception Code: 0xc0000005\n  Fault Offset: 0x000000000003a839",
+            "<entry masked>"], doc.RootElement.GetProperty("eventLog").EnumerateArray().Select(r => r.GetString()!));
+        foreach (var leak in new[] { "zelda", "MapleBoat", "Hidden.Spin", "Contoso", "0x1f2c", "S-1-5", "0f0e0d0c", "Cross-thread" }) { Assert.DoesNotContain(leak, on.Text, StringComparison.OrdinalIgnoreCase); }
+        Assert.Contains("7 recent Windows event-log entries", on.Items.Single(i => i.Id == "eventLog").Summary);
+        Assert.False(JsonDocument.Parse(Ready(await Gather(new Fake { Events = events })).Text).RootElement.TryGetProperty("eventLog", out _));
+        Assert.Equal(FeedbackLimits.MaxEventLogRecords, JsonDocument.Parse(Ready(await Gather(new Fake { Events = [.. Enumerable.Repeat(AppError(), 12)] },
+            new FeedbackRequest { IncludeAdditional = true })).Text).RootElement.GetProperty("eventLog").GetArrayLength());
     }
 
     [Fact]

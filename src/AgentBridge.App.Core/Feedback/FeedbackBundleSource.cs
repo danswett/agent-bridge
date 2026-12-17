@@ -128,6 +128,7 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
         var crashes = (await Safe(c => sources.CrashRecordsAsync(FeedbackLimits.MaxCrashRecords, c), ct).ConfigureAwait(false))?.Select(c => c == CrashOmitted ? c : CrashFields(c)).ToList();
         var diagnostics = await Safe(c => sources.DiagnosticsAsync(FeedbackLimits.MaxDiagnosticsEntries, c), ct).ConfigureAwait(false);
         var wer = request.IncludeAdditional ? await Safe(c => sources.WerRecordsAsync(FeedbackLimits.MaxWerRecords, c), ct).ConfigureAwait(false) : null;
+        var events = request.IncludeAdditional ? await Safe(c => sources.EventLogRecordsAsync(FeedbackLimits.MaxEventLogRecords, c), ct).ConfigureAwait(false) : null;
 
         IReadOnlyList<FeedbackSessionTurn>? turns = null;
         if (request.SessionTurnsFor is { } session)
@@ -326,6 +327,19 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
                 }
                 items.Add(Item("werRecords", "Windows error reports", werRecords is null ? "Unavailable"
                     : $"{werRecords.Count} recent Windows error reports of the {Product.Name} programs: when, the event, versions, module and code; nothing else from the report",
+                    w, buffer, ref mark, true));
+
+                w.WritePropertyName("eventLog");
+                var eventLog = events?.Take(FeedbackLimits.MaxEventLogRecords).Select(r => CleanLog(EventLogReport.Fields(r), MaxCrashChars)).ToList();
+                if (eventLog is null) { w.WriteStringValue("unavailable"); }
+                else
+                {
+                    w.WriteStartArray();
+                    foreach (var entry in eventLog) { w.WriteStringValue(entry); }
+                    w.WriteEndArray();
+                }
+                items.Add(Item("eventLog", "Windows event log", eventLog is null ? "Unavailable"
+                    : $"{eventLog.Count} recent Windows event-log entries about the {Product.Name} programs: when, the event, versions, module, code and error type; no messages or paths",
                     w, buffer, ref mark, true));
             }
 
