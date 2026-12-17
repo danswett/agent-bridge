@@ -19,12 +19,7 @@ public sealed class InstalledHostPath(string directory, IUserPath storage, bool 
     public void Set(bool installed)
     {
         if (portable) { return; }
-        var (before, kind) = storage.Read();
-        if (kind is not (UserPathKind.Plain or UserPathKind.Expandable))
-        {
-            throw new InvalidOperationException("The user PATH is not a string value; it was left unchanged.");
-        }
-        var entries = string.IsNullOrEmpty(before) ? [] : before.Split(';');
+        var (entries, kind) = Entries();
         var matches = entries.Count(Owned);
         if (installed && matches == 1)
         {
@@ -39,15 +34,54 @@ public sealed class InstalledHostPath(string directory, IUserPath storage, bool 
         storage.Notify();
     }
 
+    // #6842: this installation's entry moves from legacy current to this directory, in its place; every other entry and
+    // their order are kept. Without a current entry it is Set, so a second run writes nothing.
+    void Follow(InstalledHostPath legacy)
+    {
+        if (portable) { return; }
+        var (entries, kind) = Entries();
+        if (!entries.Any(legacy.Owned)) { Set(true); return; }
+        var placed = entries.Any(Owned);
+        var after = new List<string>();
+        foreach (var entry in entries)
+        {
+            if (!legacy.Owned(entry)) { after.Add(entry); }
+            else if (!placed) { after.Add(directory); placed = true; }
+        }
+        storage.Write(string.Join(';', after), kind);
+        storage.Notify();
+    }
+
+    (string[] Entries, UserPathKind Kind) Entries()
+    {
+        var (before, kind) = storage.Read();
+        if (kind is not (UserPathKind.Plain or UserPathKind.Expandable))
+        {
+            throw new InvalidOperationException("The user PATH is not a string value; it was left unchanged.");
+        }
+        return (string.IsNullOrEmpty(before) ? [] : before.Split(';'), kind);
+    }
+
     bool Owned(string entry) =>
         string.Equals(Normalize(entry), Normalize(directory), StringComparison.OrdinalIgnoreCase);
 
     static string Normalize(string entry) =>
         Environment.ExpandEnvironmentVariables(entry.Trim().Trim('"')).Replace('/', '\\').TrimEnd('\\');
 
+    // The installation's entry: legacy current until slot migration writes the root's stable aliases (SlotMigration),
+    // then the root itself, moved there in place. Uninstalling removes either.
+    public static void ForRoot(string root, IUserPath storage, bool installed, bool portable)
+    {
+        var current = new InstalledHostPath(Path.Combine(root, "current"), storage, portable);
+        var stable = new InstalledHostPath(root, storage, portable);
+        if (!installed) { current.Set(false); stable.Set(false); }
+        else if (File.Exists(Path.Combine(root, "agent-bridge-hostw.exe"))) { stable.Follow(current); }
+        else { current.Set(true); }
+    }
+
     [SupportedOSPlatform("windows")]
-    public static void SetForUser(string directory, bool installed, bool portable) =>
-        new InstalledHostPath(directory, new WindowsUserPath(), portable).Set(installed);
+    public static void SetForUser(string root, bool installed, bool portable) =>
+        ForRoot(root, new WindowsUserPath(), installed, portable);
 
     [SupportedOSPlatform("windows")]
     sealed class WindowsUserPath : IUserPath

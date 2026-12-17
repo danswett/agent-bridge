@@ -192,6 +192,7 @@ public sealed class RunCompletionTests : IDisposable
             class CoordinatorHandoff { public static string RuntimeTarget => ""; public CoordinatorHandoff(string folder, string runtimeTarget) { } }
             class SlotMigration { public SlotMigration(string root, string runtimeTarget) { } public void Prepare(string package, string version, PackageDigest digest) { } }
             class RunKey { public RunKey(string exe) { } public bool Enabled => false; public void Set(bool on) { } }
+            static class InstalledHostPath { public static void SetForUser(string root, bool installed, bool portable) { } }
             class Process {
                 public void StartProcess(string exe, IReadOnlyList<string> args, string dir, bool wait) { State.Exe = exe; State.Args = [.. args]; }
                 public void Exit(int code) => State.Exit();
@@ -199,7 +200,7 @@ public sealed class RunCompletionTests : IDisposable
             class VelopackLocator {
                 public static bool IsCurrentSet => true; public static VelopackLocator Current => new();
                 public string UpdateExePath => Path.Combine(State.Folder, "Update.fake");
-                public string RootAppDir => State.Folder; public string PackagesDir => State.Folder;
+                public string RootAppDir => State.Folder; public string PackagesDir => State.Folder; public bool IsPortable => false;
                 public Process Process => new();
             }
             class Updater {

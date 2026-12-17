@@ -64,6 +64,7 @@ public static class SlotPreparation
         Directory.CreateDirectory(slots);
         NoLinks(slots, custody: true);
         var staging = Path.Combine(slots, ".preparing-" + Guid.NewGuid().ToString("N"));
+        SlotDiskBudget.Check(install, files.Values.Sum(entry => entry.Length));
         ClaimStaging(staging);
         try
         {

@@ -749,6 +749,24 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Empty(processes.Killed);
     }
 
+    // U9 (#6842): a slot install with too little disk is deferred, recorded as low-disk, without a failure's backoff.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_slot_install_without_disk_space_is_deferred_as_low_disk()
+    {
+        updater.KeepsHostRunning = true;
+        await StartAsync();
+        await auto.TickAsync();
+        updater.ApplyFails = new LowDiskException("Not enough disk space to install the update (needs 1.2 GB, has 300 MB).");
+
+        Assert.Contains("Not enough disk space", await auto.RestartToUpdateAsync());
+        Assert.False(updater.Applied);
+        Assert.Equal((UpdateOutcome.Refused, SlotDiskBudget.LowDisk), (auto.State.Last!.Outcome, auto.State.Last.Code));
+        Assert.Null(prefs.UpdateRetryAt);
+        Assert.Equal("0.2.0", auto.Pending);
+        Assert.Contains(log, l => l.Contains("reason=low-disk", StringComparison.Ordinal));
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_manual_restart_abandons_a_usage_probe_that_stays_busy()

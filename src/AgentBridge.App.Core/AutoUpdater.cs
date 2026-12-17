@@ -730,7 +730,7 @@ public sealed class AutoUpdater
         Keep();
         log($"update: asked {outcome.ToString().ToLowerInvariant()}{(reason is null ? "" : $": {reason}")}{(now && code is not null ? $" ({code})" : "")}"
             + (outcome == UpdateOutcome.Refused ? $" (reason={code ?? RefusalCode(reason ?? "")})" : ""));
-        Remember(outcome, reason, to, request, now ? code : null, step);
+        Remember(outcome, reason, to, request, now || code == SlotDiskBudget.LowDisk ? code : null, step);
     }
 
     void Remember(UpdateOutcome outcome, string? reason, string? to, string? request, string? code = null, string? step = null, string? from = null)
@@ -2298,6 +2298,20 @@ public sealed class AutoUpdater
             return already;
         }
         catch (StatusReadDeferredException) { Changed(); return NotNow; }
+        // U9 (#6842): the volume lacks room for the slot, or its free space couldn't be read; nothing was staged. Deferred,
+        // not failed: no backoff, the package kept, and offered again once there is room.
+        catch (LowDiskException e)
+        {
+            if (handedOff) { Journalled(UpdateStepCode.Install, started, to, JournalOutcome.Refused); }
+            installing = false;
+            var low = prefs();
+            save(low with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false,
+                UpdateInstallPress = request is not null && low.UpdateInstallPress?.Request == request ? null : low.UpdateInstallPress });
+            log($"auto-update: deferring {to} reason={e.Code}: {e.Message}");
+            if (request is null) { Remember(UpdateOutcome.Refused, e.Message, to, null, e.Code); }
+            else { End(UpdateOutcome.Refused, e.Message, e.Code); }
+            HoldOver(); Changed(); return e.Message;
+        }
         catch (InstallRefusedException e)
         {
             installing = false;
