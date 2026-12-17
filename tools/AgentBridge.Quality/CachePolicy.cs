@@ -42,6 +42,7 @@ static partial class CachePolicy
     static readonly HashSet<string> PlanningScripts = [
         "FEB16E24B6125FB814C793300F18C49D237947727DEEFE1059D5F0E920334632", // Git's bash (a release dispatch on ab-ci-release, a pull request on ab-ci-pr-light)
         "8838E78E6BCE872FA4EA9D0EC6AD2F0B8B007A214891BD12116DE5B15C14DF6A", // Manual admission (bash)
+        "6425924A4A446D86B183F99EE9811BDA9A06ACA7B96D2A8C34563E19D2742035", // One release at a time: a waited dispatch that is already out (gh reads only)
         "35EE2A0922839EBE43651863B657B19F1BF5F4702393FDC8C1F9370CB3D0D423", // PR tree equality (bash)
         "04CAAA104AA3E38D1B94033C76BFF204C5E06D39EED3850B156183FF8C9F0498", // Isolation
         "D707CE4D2557A4C8F8B6211A6B3CA3B33323E6E2CFBBA63C93984F7A4F41EBA1", // Mirror bootstrap
