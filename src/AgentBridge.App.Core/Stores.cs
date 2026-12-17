@@ -156,6 +156,9 @@ public sealed record AppPreferences
     public bool Prereleases { get; init; } = true;
     // Check for and download updates in the background (AutoUpdater).
     public bool AutoUpdate { get; init; } = true;
+    // #742: a crash report (the app's previous run, the host's or the hook's) is sent as soon as its dialog opens, without a
+    // click (owner ruling #6741, so on by default). Off, the person reviews it and chooses Send.
+    public bool AutoSendCrashReports { get; init; } = true;
     // When an update is ready, for this machine and profile, as the person set it; unset, it is
     // DefaultWhenReady, so a later default (Product's, for agent machines) reaches every machine
     // nobody set.

@@ -20,7 +20,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         await screens.RefreshAsync(id);
         var gate = new DeliveryGate(); var logs = new List<string>();
         var replier = new ReplyService(gate, source, fixture.Processes, console, console, console,
-            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero }, log: logs.Add);
+            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero, RecoverySettle = TimeSpan.Zero }, log: logs.Add);
         using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }); ReplyResult? last = null;
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
             _ => { }, fixture.Time) { Dispatch = async (request, ct) => last = await replier.ReplyAsync(request, cancellationToken: ct), TargetFailure = _ => ended ? "targetEnded" : null };
@@ -37,6 +37,8 @@ public sealed partial class DeliveryLaneSchedulerTests
         await source.RefreshAsync(); Assert.Equal((SessionStatus.Idle, SessionStatus.Idle, NotificationClass.Done), (source.Get(id)!.Status, source.GetForDelivery(id)!.Status, source.GetForDelivery(id)!.Class));
         Assert.Equal((NotificationClass.Done, source.GetForDelivery(id)!.ClassSince), (source.Get(id)!.Class, source.Get(id)!.ClassSince));
         Assert.Equal(scheduler.ReadDeferral(id), source.Get(id)!.QueueDeferral);
+        // P0 (Dec 13): a whole paste's recovery Enter needs the same box on two looks a second apart; this first look only settles.
+        if (mode is "submit" or "submit-fence") { Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); fixture.Time.Advance(AgentBridge.Host.Delivery.ReplyService.SettleTime); }
         var worker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         if (mode == "worker-exited") { worker.SetResult(); gate.MarkWorkerUncertain(worker.Task); } if (mode == "worker-fence") console.BeforeInject = () => gate.MarkWorkerUncertain(worker.Task);
         if (mode == "worker") { gate.TypingQueued = new(); await gate.WaitToTypeAsync(); }
@@ -95,7 +97,8 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     // #6110: the words are recorded only after the recovery look found a person's draft, or an empty box that freed the lane:
-    // read from the transcript with no key, the draft left as it was. A freed lane is watched for 5 minutes only (aged).
+    // read from the transcript with no key, the draft left as it was. A freed lane is watched for 5 minutes (aged); #6858: past
+    // that the lane is not kept busy for it, but its next pass still looks.
     [Theory, InlineData(true, false), InlineData(false, false), InlineData(false, true)]
     public async Task A_parked_send_recorded_late_ends_delivered_without_a_key(bool draft, bool aged)
     {
@@ -115,8 +118,8 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(draft ? LaneResult.Waiting : LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
         Assert.Equal((draft, DeliveryOfferState.Unconfirmed), (scheduler.CanResume(id), scheduler.Query(original, id, sender).State));
         if (aged) { fixture.Time.Advance(TimeSpan.FromMinutes(5)); }
-        Fixture.Append(events, Copilot.User(words, 5)); Assert.True(scheduler.HasPending(id)); await scheduler.DeliverNextAsync(id);
-        Assert.Equal((0, aged ? DeliveryOfferState.Unconfirmed : DeliveryOfferState.Delivered, draft ? "my own draft" : "", false),
+        Fixture.Append(events, Copilot.User(words, 5)); Assert.Equal(!aged, scheduler.HasPending(id)); await scheduler.DeliverNextAsync(id);
+        Assert.Equal((0, DeliveryOfferState.Delivered, draft ? "my own draft" : "", false),
             (console.Submits, scheduler.Query(original, id, sender).State, console.Text, scheduler.HasPending(id)));
     }
 }

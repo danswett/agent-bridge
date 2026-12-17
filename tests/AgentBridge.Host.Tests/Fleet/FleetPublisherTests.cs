@@ -88,7 +88,7 @@ public sealed partial class FleetPublisherTests
             Assert.Equal(i, sent[^1].GetProperty("seq").GetInt64());
             Assert.Equal("published", publication.Status.Result);
             disconnected.SetResult();
-            await run.WaitAsync(TimeSpan.FromSeconds(5));
+            await TestTimeoutDiagnostics.WaitAsync(run, TimeSpan.FromSeconds(5));
         }
         time.Advance(TimeSpan.FromMinutes(1));
         Assert.Equal(2, sent.Count);
@@ -191,7 +191,7 @@ public sealed partial class FleetPublisherTests
         finally
         {
             disconnected.SetResult();
-            await run.WaitAsync(TimeSpan.FromSeconds(5));
+            await TestTimeoutDiagnostics.WaitAsync(run, TimeSpan.FromSeconds(5));
         }
     }
 
@@ -520,6 +520,9 @@ public sealed partial class FleetPublisherTests
         public IReadOnlyList<Session> Snapshot() { BeforeSnapshot?.Invoke(); Snapshots++; return Sessions.ToArray(); }
         public SessionList List(string? cursor = null) => new(Snapshot(), 0);
         public Session? Get(string id) => Sessions.Find(s => s.Id == id);
+        // The form before the client budget, where a test needs it to differ from Get's.
+        public Func<string, Session?>? Unbudgeted { get; set; }
+        public Session? GetUnbudgeted(string id) => Unbudgeted is { } full ? full(id) : Get(id);
         public SessionSubscription Subscribe()
         {
             var subscription = new SessionSubscription(new SubscribeResult(0, Sessions.Count), s => Subscriptions.Remove(s));

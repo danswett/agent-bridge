@@ -47,6 +47,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     Func<string?>? othersProbe;
     // How the app's link reaches the host, when a test makes it hang.
     Func<CancellationToken, Task<LocalChannel>>? linkConnect;
+    // The UI the link posts to (its state among what it posts), when a test holds it back.
+    IUiDispatcher? linkUi;
     Func<CancellationToken, Task<LocalChannel>>? managerConnect;
     // The app's updater as Settings shares it, when a test plays Settings too.
     ObservedUpdater? shared;
@@ -123,6 +125,9 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         }
         public string? AppliedVersion;
         // As VelopackUpdater: only the release named, while it is the one ready.
+        // The mode the install was prepared in, as AutoUpdater passes it (D3c); null when not passed.
+        public bool? ApplyKeep;
+        public void ApplyAndRestart(string version, Action? handedOver, bool keepsHostRunning) { ApplyKeep = keepsHostRunning; if (keepsHostRunning != KeepsHostRunning) { throw new InvalidOperationException("mode changed"); } ApplyAndRestart(version, handedOver); }
         public void ApplyAndRestart(string version, Action? handedOver = null)
         {
             OnApply?.Invoke();
@@ -490,13 +495,95 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(log, l => l.Contains("not restarting it again for this release", StringComparison.Ordinal));
     }
 
+    // #7819: with slots on, the move onto the installed slot is the slot install's own: the host stopped by the marker and
+    // started again through the stable entry, never host.restart (which a legacy launcher answers from its own folder), with
+    // automatic updates off and outside the update window. Slots off, those still hold it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [Trait("Category", "Network")]
+    public async Task With_slots_on_the_host_is_switched_by_stop_and_start_whatever_the_automatic_setting_or_window(bool slots)
+    {
+        DefaultWindow();
+        prefs = prefs with { AutoUpdate = false };
+        updater.KeepsHostRunning = slots;
+        await StartOldHostAsync();
+        processes.OnStart = () => host.Start();
+
+        await QuietTicksAsync();
+        await Wait.UntilAsync(() => !slots || processes.Started.Count == 1, "the host started again", TimeSpan.FromSeconds(30));
+
+        Assert.Empty(host.Sent(HostOps.Restart));
+        Assert.Equal(slots ? 1 : 0, host.Sent(HostOps.Stop).Count);
+        Assert.Equal(slots ? 1 : 0, processes.Started.Count);
+        Assert.False(updater.Applied);
+        Assert.True(time.GetUtcNow() < WindowOpens);
+    }
+
+    // A slot switch whose stop went through but whose start failed is not left with the host down: the start is tried
+    // again after the backoff, though no host is connected for the heal to look at; a stop since (a person's) ends that.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_slot_switch_whose_start_failed_starts_the_host_again_later_unless_stopped_since(bool stoppedSince)
+    {
+        updater.KeepsHostRunning = true;
+        await StartOldHostAsync();
+        processes.OnStart = () => throw new InvalidOperationException("the launch failed");
+        // As on a starved runner (#8229): the stopped host is still going after the failed start, and the manager's looks
+        // at it timed out until then, so a look after the failure finds it answering. The start is owed all the same.
+        var going = new TaskCompletionSource();
+        host.HoldStop = going;
+        managerConnect = ct => host.Sent(HostOps.Stop).Count == 1 && processes.Started.Count == 0
+            ? Task.FromException<LocalChannel>(new TimeoutException("the look timed out"))
+            : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+
+        await QuietTicksAsync();
+        Assert.Single(processes.Started);
+        Assert.Single(host.Sent(HostOps.Stop));
+        going.SetResult();
+        await host.GoneAsync();
+        await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the stopped host seen gone", TimeSpan.FromSeconds(30));
+
+        processes.OnStart = () => host.Start();
+        if (stoppedSince) { await manager.StopAsync(); }
+        time.Advance(UpdateBackoff.Cap);
+        await QuietTicksAsync();
+        if (stoppedSince)
+        {
+            await QuietTicksAsync(3);
+            Assert.Single(processes.Started);
+            return;
+        }
+        await Wait.UntilAsync(() => log.Any(l => l.Contains("is started again", StringComparison.Ordinal)), "the start tried again", TimeSpan.FromSeconds(30));
+
+        Assert.Equal(2, processes.Started.Count);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Empty(host.Sent(HostOps.Restart));
+    }
+
+    // The slot switch still waits for the quiet moment: a turn running holds it.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task With_slots_on_a_running_turn_still_holds_the_switch()
+    {
+        updater.KeepsHostRunning = true;
+        await StartOldHostAsync(sessions: Make.Session("s1", SessionStatus.Working));
+
+        await QuietTicksAsync(4);
+
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Empty(host.Sent(HostOps.Restart));
+    }
+
     async Task StartAsync(HostStatus? status = null, params Session[] sessions)
     {
         host.Status = status ?? FakeHost.StatusOf();
         host.Sessions.AddRange(sessions);
         host.Start();
         connection = linkConnect is { } connect
-            ? new HostConnection(connect, new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) }
+            ? new HostConnection(connect, linkUi ?? new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) }
             : host.Connect(new LockedDispatcher(), start: false);
         connection.Start();
         manager = new HostManager(new InstallLayout(app, host.Folder, "test"), tasks, processes,
@@ -670,6 +757,54 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.NotEmpty(host.Sent(HostOps.ProbeHold));
         Assert.Empty(host.Sent(HostOps.Stop));
         Assert.Empty(processes.Killed);
+    }
+
+    // U9 (#6842): a slot install with too little disk is deferred, recorded as low-disk, without a failure's backoff.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_slot_install_without_disk_space_is_deferred_as_low_disk()
+    {
+        updater.KeepsHostRunning = true;
+        await StartAsync();
+        await auto.TickAsync();
+        updater.ApplyFails = new LowDiskException("Not enough disk space to install the update (needs 1.2 GB, has 300 MB).");
+
+        Assert.Contains("Not enough disk space", await auto.RestartToUpdateAsync());
+        Assert.False(updater.Applied);
+        Assert.Equal((UpdateOutcome.Refused, SlotDiskBudget.LowDisk), (auto.State.Last!.Outcome, auto.State.Last.Code));
+        Assert.Null(prefs.UpdateRetryAt);
+        Assert.Equal("0.2.0", auto.Pending);
+        Assert.Contains(log, l => l.Contains("reason=low-disk", StringComparison.Ordinal));
+    }
+
+    // U9 (#6842): an automatic install deferred for low disk waits, doubling, before it tries again, not at every poll.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_low_disk_deferral_is_not_tried_again_at_every_poll()
+    {
+        InstallBetweenTurns();
+        updater.KeepsHostRunning = true;
+        var attempts = 0;
+        updater.OnApply = () => attempts++;
+        updater.ApplyFails = new LowDiskException("Not enough disk space to install the update (needs 1.2 GB, has 300 MB).");
+        await StartAsync(null, Make.Session("s1", SessionStatus.Idle));
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.SettleFor);
+        await Wait.UntilAsync(() => attempts == 1, "the first low-disk deferral", TimeSpan.FromSeconds(10));
+
+        for (var i = 0; i < 9; i++)
+        {
+            time.Advance(TimeSpan.FromMinutes(1));
+            await auto.TickAsync();
+        }
+        Assert.Equal(1, attempts);
+        Assert.Null(prefs.UpdateRetryAt);
+
+        updater.ApplyFails = null;
+        time.Advance(UpdateBackoff.First);
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.SettleFor);
+        await Wait.UntilAsync(() => updater.Applied, "the install tried again once the wait is over", TimeSpan.FromSeconds(10));
     }
 
     [Fact]
@@ -1207,7 +1342,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     [Theory]
     [InlineData("mcp", false, true)]
     [InlineData("mcp", true, false)]
-    [InlineData("mcp --profile work", true, true)]
+    [InlineData("keeper --profile work", true, true)]
     [InlineData("\"mcp\"", true, true)]
     [InlineData("serve --profile work", true, true)]
     public void The_update_host_inventory_keeps_unreadable_or_noncanonical_clients(string args, bool image, bool started)
@@ -2823,7 +2958,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         held.SetResult("another profile's host (pid 77) runs from this installation");
         await press;
 
-        Assert.Equal("The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation", banner.Message);
+        Assert.Equal("The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation. " + AppUpdateViewModel.SlotInstallsHint, banner.Message);
         Assert.Equal(("Try again", "", true), (banner.ActionLabel, banner.ActionStatus, banner.Failed));
     }
 
@@ -2838,7 +2973,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
         Assert.Equal(refusal, await banner.RestartAsync(null));
 
-        Assert.Equal($"The update didn't install because {refusal}.", banner.Message);
+        Assert.Equal($"The update didn't install because {refusal}. {AppUpdateViewModel.SlotInstallsHint}", banner.Message);
         Assert.True(banner.Failed);
         Assert.Equal("Try again", banner.ActionLabel);
     }
@@ -2872,7 +3007,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
-        Assert.Equal("The update didn't install because bridge profile 'work' host (pid 4242) runs from this installation.", banner.Message);
+        Assert.Equal("The update didn't install because bridge profile 'work' host (pid 4242) runs from this installation. " + AppUpdateViewModel.SlotInstallsHint, banner.Message);
         Assert.Equal("Try again", banner.ActionLabel);
     }
 
@@ -2889,7 +3024,9 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     public void A_failed_install_keeps_its_summary_and_shows_the_exact_refusal(string why, string kind)
     {
         var said = AppUpdateViewModel.DidNotInstall(why, again: true);
-        Assert.Equal($"The update didn't install because {kind}. Details: {why}", said);
+        // Only a process running from the package (which only the legacy install refuses for) is told of slot installs.
+        var hint = why.Contains("runs from this installation", StringComparison.Ordinal) ? $". {AppUpdateViewModel.SlotInstallsHint}" : "";
+        Assert.Equal($"The update didn't install because {kind}. Details: {why}{hint}", said);
     }
     // Copilot on #709 (r4487867309), folded into #719: a check answered from the machine's shared
     // copy of GitHub's list, overlapping one that fetched it afresh, was given the fresh fetch's
@@ -3623,11 +3760,171 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         host.Start();
         await Wait.UntilAsync(() => connection.State != LinkState.Connected && Volatile.Read(ref hang) == 0, "the link's attempt hung", TimeSpan.FromSeconds(30));
 
+        // Left its grace first, then made again.
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.ConnectingGrace);
         await auto.TickAsync();
 
         Assert.Contains(log, l => l.Contains("the host answers on its pipe", StringComparison.Ordinal) && l.Contains("ended the link's attempt under way and started a new one", StringComparison.Ordinal));
         await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the link made again", TimeSpan.FromSeconds(30));
         Assert.Empty(processes.Started);
+    }
+
+    // A dev machine, Dec 14: the app's own start found its link still being made and ended it at once, cutting the start
+    // short (its update report's reply with it). A link still being made is left its grace; past it, a stuck one is made again.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_link_still_being_made_is_left_its_grace_before_it_is_made_again()
+    {
+        var hang = 0;
+        linkConnect = async ct =>
+        {
+            if (Interlocked.Exchange(ref hang, 0) == 1) { await Task.Delay(Timeout.Infinite, ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        };
+        await StartAsync();
+        // Its link dropped and its next attempt still under way, as at the app's own start.
+        Volatile.Write(ref hang, 1);
+        await host.StopAsync();
+        host.Start();
+        await Wait.UntilAsync(() => connection.State == LinkState.Connecting && Volatile.Read(ref hang) == 0, "the link's attempt under way", TimeSpan.FromSeconds(30));
+
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.ConnectingGrace - TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+
+        Assert.DoesNotContain(log, l => l.Contains("ended the link's attempt under way", StringComparison.Ordinal));
+        Assert.Contains(log, l => l.Contains("still being made; left to finish", StringComparison.Ordinal));
+        Assert.Equal(LinkState.Connecting, connection.State);
+        Assert.Contains(log, l => l.Contains(AutoUpdater.HostGone, StringComparison.Ordinal) && !l.Contains("not running, so", StringComparison.Ordinal));
+
+        time.Advance(TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+        Assert.Contains(log, l => l.Contains("ended the link's attempt under way", StringComparison.Ordinal));
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the stuck link made again", TimeSpan.FromSeconds(30));
+    }
+
+    // A grace ends with its attempt: a link that connected and later dropped gets a fresh grace, not the first one's leftover.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_later_attempt_gets_its_own_grace()
+    {
+        TaskCompletionSource? gate = null;
+        linkConnect = async ct =>
+        {
+            if (Volatile.Read(ref gate) is { } g) { await g.Task.WaitAsync(ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        };
+        await StartAsync();
+        async Task DropAsync()
+        {
+            Volatile.Write(ref gate, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            await host.StopAsync();
+            host.Start();
+            await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the link's attempt under way", TimeSpan.FromSeconds(30));
+        }
+        await DropAsync();
+        await auto.TickAsync();
+        Volatile.Read(ref gate)!.TrySetResult();
+        Volatile.Write(ref gate, null);
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the link made", TimeSpan.FromSeconds(30));
+
+        time.Advance(AutoUpdater.ConnectingGrace + TimeSpan.FromSeconds(1));
+        await DropAsync();
+        await auto.TickAsync();
+
+        Assert.DoesNotContain(log, l => l.Contains("ended the link's attempt under way", StringComparison.Ordinal));
+        Volatile.Read(ref gate)?.TrySetResult();
+    }
+
+    // The link may move on while the host is being asked: an attempt made since then gets its own grace, never the old one's.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_attempt_made_while_the_host_was_asked_gets_its_own_grace()
+    {
+        TaskCompletionSource? gate = null, probe = null;
+        linkConnect = async ct =>
+        {
+            if (Volatile.Read(ref gate) is { } g) { await g.Task.WaitAsync(ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        };
+        await StartAsync();
+        async Task DropAsync()
+        {
+            Volatile.Write(ref gate, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            await host.StopAsync();
+            host.Start();
+            await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the link's attempt under way", TimeSpan.FromSeconds(30));
+        }
+        await DropAsync();
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.ConnectingGrace + TimeSpan.FromSeconds(1));
+        Volatile.Write(ref probe, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var probeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        managerConnect = async ct =>
+        {
+            probeStarted.TrySetResult();
+            if (Volatile.Read(ref probe) is { } p) { await p.Task.WaitAsync(ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        };
+
+        var tick = auto.TickAsync();
+        await probeStarted.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        // While the host is asked: the old attempt connects, then the link drops into a new one.
+        Volatile.Read(ref gate)!.TrySetResult();
+        Volatile.Write(ref gate, null);
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the link made", TimeSpan.FromSeconds(30));
+        await DropAsync();
+        Volatile.Read(ref probe)!.TrySetResult();
+        await tick;
+
+        Assert.DoesNotContain(log, l => l.Contains("ended the link's attempt under way", StringComparison.Ordinal));
+        Volatile.Read(ref gate)?.TrySetResult();
+    }
+
+    // The same from a link that was not being made when the host was asked (its host said not running): an attempt started
+    // meanwhile gets its own grace.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_attempt_started_while_a_down_link_s_host_was_asked_gets_its_own_grace()
+    {
+        TaskCompletionSource? gate = null, probe = null;
+        var down = 0;
+        linkConnect = async ct =>
+        {
+            if (Volatile.Read(ref down) == 1) { throw new HostNotRunningException("not running"); }
+            if (Volatile.Read(ref gate) is { } g) { await g.Task.WaitAsync(ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        };
+        await StartAsync();
+        Volatile.Write(ref down, 1);
+        await host.StopAsync();
+        host.Start();
+        await Wait.UntilAsync(() => connection.State == LinkState.NotRunning, "the link down", TimeSpan.FromSeconds(30));
+        Volatile.Write(ref probe, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var probeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        managerConnect = async ct =>
+        {
+            probeStarted.TrySetResult();
+            if (Volatile.Read(ref probe) is { } p) { await p.Task.WaitAsync(ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        };
+
+        var tick = auto.TickAsync();
+        await probeStarted.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        // While the host is asked, the link comes back, then drops into a new attempt.
+        Volatile.Write(ref down, 0);
+        connection.Reconnect();
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the link made", TimeSpan.FromSeconds(30));
+        Volatile.Write(ref gate, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        await host.StopAsync();
+        host.Start();
+        await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the link's attempt under way", TimeSpan.FromSeconds(30));
+        Volatile.Read(ref probe)!.TrySetResult();
+        await tick;
+
+        Assert.DoesNotContain(log, l => l.Contains("ended the link's attempt under way", StringComparison.Ordinal));
+        Volatile.Read(ref gate)?.TrySetResult();
     }
 
     sealed class TpmChannel : IClientChannel
@@ -5642,6 +5939,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await NowAsync(accept: OneTurn);
 
         Assert.True(updater.Applied);
+        // Still a slot install, its host stopped: the mode is the attempt's, not whether the host stays.
+        Assert.Equal(true, updater.ApplyKeep);
         Assert.Single(host.Sent(HostOps.Stop));
     }
 
@@ -5663,6 +5962,32 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(Departed());
     }
 
+    // IUpdater's own check, for an updater that does not pin the mode itself: a mode that changed refuses, nothing applied.
+    [Fact]
+    public void An_updater_refuses_an_install_prepared_in_another_mode()
+    {
+        IUpdater shared = new SharedList();
+        Assert.Throws<InvalidOperationException>(() => shared.ApplyAndRestart("0.2.0", null, keepsHostRunning: true));
+        shared.ApplyAndRestart("0.2.0", null, keepsHostRunning: false);
+    }
+
+    // The setting switched off between the host's answer and the apply: the install's mode no longer holds, so nothing is
+    // installed (no slot install falls back to the legacy hand-over with its host left running).
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_slot_install_whose_mode_changes_before_the_apply_installs_nothing()
+    {
+        prefs = prefs with { AutoUpdate = false };
+        updater.KeepsHostRunning = true;
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        host.On(HostOps.UpdateDepart, _ => { updater.KeepsHostRunning = false; return new UpdateDepartResult(UpdateDepartOutcome.Cleared); });
+
+        await NowAsync(accept: OneTurn);
+
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
     List<bool> KeptRunning() => [.. host.Sent(HostOps.UpdateDepart).Select(d => d.Deserialize<UpdateDepartRequest>(ProtocolJson.Options)!.KeepRunning)];
 
     // D3c (#7234): a slot install asks the host for the departure's checks without leaving, and installs on Cleared without
@@ -5681,6 +6006,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await NowAsync(accept: OneTurn);
 
         Assert.Equal(slot, updater.Applied);
+        Assert.Equal(slot ? true : null, updater.ApplyKeep);
         Assert.Equal([Press], Departed());
         Assert.Equal([slot], KeptRunning());
         Assert.Empty(host.Sent(HostOps.Stop));
@@ -7427,7 +7753,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
         Assert.Equal(1, restarts);
         Assert.Equal((true, true), (banner.Shown, banner.CanRestart));
-        Assert.Equal("The update didn't install because another bridge profile is running from this installation. Details: " + why, banner.Message);
+        Assert.Equal("The update didn't install because another bridge profile is running from this installation. Details: " + why + ". " + AppUpdateViewModel.SlotInstallsHint, banner.Message);
 
         // Another release ready since: that failure is old news.
         ready = "0.3.0";
@@ -7471,7 +7797,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         banner.Changed();
 
         Assert.Equal(["Version 0.2.0 is ready. Restart to update.", "Restarting to update\u2026", "during: Restarting to update\u2026",
-            "The update didn't install because another bridge profile is running from this installation. Details: " + why], said);
+            "The update didn't install because another bridge profile is running from this installation. Details: " + why + ". " + AppUpdateViewModel.SlotInstallsHint], said);
     }
 
     [Fact]

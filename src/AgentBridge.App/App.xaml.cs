@@ -49,7 +49,11 @@ public partial class App : Application
         {
             CrashLog.Write(e.Exception);
             // A layout cycle is raised by the XAML layout pass with no managed frames, so record where the UI was instead.
-            if (LayoutReset.IsLayoutCycle(e.Exception)) { LogLayoutCycleState(); }
+            if (LayoutReset.IsLayoutCycle(e.Exception))
+            {
+                LogLayoutCycleState();
+                if (options.SelfTest is null) { window?.LayoutCycled(); }
+            }
             if (options.SelfTest is not null) { ExitCode = 2; }
             else if (uiGuard.Allow())
             {
@@ -140,12 +144,18 @@ public partial class App : Application
         IAppAtSignIn atSignIn = installed ? new RunKey(Paths.Exe) : new NoRunKey();
         var settings = new SettingsViewModel(connection, manager, updater, atSignIn, Prefs, SavePrefs, version, HostDefaults.Relay, relayEditable: !installed) { LogTo = AppLog.Write, OpenGuideAtFirstLaunch = installed && !options.Demo && options.SelfTest is null && !options.Background && !options.ToastActivated };
 
+        Action? setUp = null;
         if (installed)
         {
-            FirstRun(Prefs, SavePrefs, atSignIn);
-            // After a first commit, sign-in starts go through the root aliases (U3); before it, nothing changes.
-            try { StableEntryRoutes.Route(manager!, atSignIn, AppLog.Write); }
-            catch (Exception e) when (e is not OutOfMemoryException) { AppLog.Write($"stable-entry routes not changed: {e.Message}"); }
+            // Task Scheduler COM and slot reads, run off the UI thread once the window is under way (StartupChores).
+            var setUpBefore = prefs.SetUp;
+            setUp = () =>
+            {
+                FirstRun(setUpBefore, atSignIn, () => ui.Post(() => SavePrefs(prefs with { SetUp = true })));
+                // After a first commit, sign-in starts go through the root aliases (U3); before it, nothing changes.
+                try { StableEntryRoutes.Route(manager!, atSignIn, AppLog.Write); }
+                catch (Exception e) when (e is not OutOfMemoryException) { AppLog.Write($"stable-entry routes not changed: {e.Message}"); }
+            };
             try { ToastActivator.Register(Paths.Exe, Path.Combine(AppContext.BaseDirectory, AppAssets.Logo)); }
             catch (Exception e) when (e is UnauthorizedAccessException or IOException or System.Security.SecurityException) { AppLog.Write($"toasts not registered: {e.Message}"); }
         }
@@ -168,6 +178,7 @@ public partial class App : Application
                 Capabilities = () => conn.Capabilities,
                 MachineName = () => m?.Name,
                 ShowMachine = () => self?.ShowMachines == true,
+                MachineNameOf = id => self?.MachineNameOf(id),
                 ReadOnlyWhy = readOnlyWhy,
                 ShowDetail = () => prefs.ShowDetail,
                 ReturnSends = () => prefs.ReturnSends,
@@ -231,14 +242,30 @@ public partial class App : Application
         var launch = this.launch = new LaunchViewModel(main, ui);
         // Where the window was left, kept beside the settings (#180).
         window = new MainWindow(main, launch, options.SelfTest is not null, Path.Combine(appData, $"{options.Profile}-window.json"));
+        if (options.SelfTest is null) { UiCallbacks.LayoutCycled = () => window?.LayoutCycled(); }
         var feedbackMain = main;
         var feedbackFactory = new FeedbackSenderFactory(Prefs, () => (link as RelayFleetLink)?.Relay, feedbackHttp);
+        // #742: marks the host crash offered once its dialog has opened (whether or not it can send), never while its
+        // offer waits, so one never seen comes again.
+        Action? hostCrashOffered = null;
         FeedbackDialog CreateFeedbackDialog(PreviousRun? recovery = null)
         {
+            var dialog = NewFeedbackDialog(recovery);
+            if (HostCrashOffer.IsComponent(recovery) && hostCrashOffered is { } offered) { dialog.Opened += (_, _) => offered(); }
+            return dialog;
+        }
+        FeedbackDialog NewFeedbackDialog(PreviousRun? recovery)
+        {
             if (options.SelfTest is not null || options.Demo || feedbackFactory.TryCreate() is not { } sender) { return new FeedbackDialog(recovery: recovery, availability: feedbackFactory.Availability); }
+            // #742: a host or hook crash's report is built from its run, not read from the app's own custody store.
+            if (HostCrashOffer.IsComponent(recovery))
+            {
+                return new FeedbackDialog(new RunRecoverySource(recovery!), sender, recovery: recovery, autoSend: prefs.AutoSendCrashReports);
+            }
             if (recovery is not null)
             {
-                return Program.Marker is { } marker ? new FeedbackDialog(marker.Reports, marker.Reports.Wrap(sender), recovery: recovery)
+                return Program.Marker is { } marker ? new FeedbackDialog(marker.Reports, marker.Reports.Wrap(sender), recovery: recovery,
+                    autoSend: prefs.AutoSendCrashReports, declined: report => marker.Reports.Discard(report))
                     : new FeedbackDialog(recovery: recovery);
             }
             var selected = feedbackMain.Selected;
@@ -248,16 +275,52 @@ public partial class App : Application
                     feedbackMain.AllMachines.Select(m => m.Host.Hello?.Machine.HostVersion).OfType<string>().ToArray()),
                 appData, prefsFile, _ => Task.FromResult(connection.Status?.Agents),
                 (id, limit, ct) => sessionHost is null ? Task.FromResult<HistoryResult?>(null)
-                    : ReadFeedbackHistoryAsync(sessionHost, id, limit, ct)) { Diagnostics = () => CrashLog.Journal.Value };
+                    : ReadFeedbackHistoryAsync(sessionHost, id, limit, ct)) { Diagnostics = () => CrashLog.Journal.Value, WerFolders = WerFolders() };
             return new FeedbackDialog(new FeedbackBundleSource(sources), sender, selected?.Id, selected?.Title, PickFeedbackScreenshotAsync, recovery);
         }
+        // Where Windows Error Reporting keeps reports: the person's, then the machine's.
+        static string[] WerFolders() => [.. new[] { System.Environment.SpecialFolder.LocalApplicationData, System.Environment.SpecialFolder.CommonApplicationData }
+            .SelectMany(f => new[] { "ReportArchive", "ReportQueue" }.Select(k => Path.Combine(System.Environment.GetFolderPath(f), "Microsoft", "Windows", "WER", k)))];
         window.CreateFeedbackDialog = () => CreateFeedbackDialog();
         if (options.SelfTest is null && !options.Demo)
         {
+            // #2756: an installed copy of the other architecture's build says so once a version (only from this
+            // interactive app; the host, updates and headless starts never see it).
+            var noticeFile = Path.Combine(appData, "architecture-notice.txt");
+            if (Lifecycle.Installed && MachineArchitecture.Read() is { } machine
+                && ArchitectureCheck.Check(System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture, machine, version) is { } wrong
+                && !ArchitectureCheck.Remembered(noticeFile, version))
+            {
+                window.OfferArchitectureNotice(wrong, () => ArchitectureCheck.Remember(noticeFile, version));
+            }
             var previous = Program.Marker?.Previous;
-            if (previous is not { Unclean: true } && Program.Marker?.Reports.HasReports == true
+            if (previous is not { Unclean: true } && Program.Marker?.RetryKeptReports == true
                 && feedbackFactory.Availability is not (FeedbackAvailability.UploadOff or FeedbackAvailability.NoRecipientKey)) { previous = new(true); }
             window.OfferRecovery(previous, run => CreateFeedbackDialog(run), () => feedbackFactory.Availability);
+            // #742: the host's newest crash not offered before, read once the host answers, unless the app's own run
+            // is offered now (that one first; the host's waits for a later start).
+            if (previous is not { Unclean: true })
+            {
+                var offeredFile = Path.Combine(appData, "runs", options.Profile, "host-crash-offered.txt");
+                var asked = 0;
+                async void AskHostCrashes()
+                {
+                    if (connection.State != LinkState.Connected || Interlocked.Exchange(ref asked, 1) == 1) { return; }
+                    connection.Changed -= AskHostCrashes;
+                    try
+                    {
+                        var crashes = await connection.CallAsync<HostCrashesResult>(HostOps.Crashes, timeout: TimeSpan.FromSeconds(10));
+                        if (HostCrashOffer.Newest(crashes, HostCrashOffer.OfferedIds(offeredFile)) is { } newest)
+                        {
+                            hostCrashOffered = () => HostCrashOffer.Offered(offeredFile, newest.Incident);
+                            window.OfferRecovery(newest.Run, run => CreateFeedbackDialog(run), () => feedbackFactory.Availability);
+                        }
+                    }
+                    catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { AppLog.Write($"host crashes not read: {e.GetType().Name}"); }
+                }
+                connection.Changed += AskHostCrashes;
+                AskHostCrashes();
+            }
         }
         // The panes' widths as their dividers were left, beside them too (#297); the self-test's are its own.
         window.Sessions.Widths = new PaneWidths(options.SelfTest is null ? Path.Combine(appData, $"{options.Profile}-panes.json") : null);
@@ -266,6 +329,7 @@ public partial class App : Application
 
         if (options.SelfTest is not null)
         {
+            _ = StartupChores.RunAsync(setUp, null, AppLog.Write);
             window.Activate();
             Action<int> finished = code => { ExitCode = code; Quit(); };
             if (options.BadSelfTestShard is { } bad)
@@ -290,7 +354,7 @@ public partial class App : Application
             () => main.AllCards.Select(c => c.Window).OfType<SessionWindowViewModel>().ToArray(),
             async session => tray?.ShowInfo(await session.PressAsync()));
         timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        timer.Tick += (_, _) =>
+        timer.Tick += UiCallbacks.TimerTicks((_, _) =>
         {
             main.Tick();
             window.TryShowRecovery();
@@ -299,21 +363,24 @@ public partial class App : Application
                 _ = relay.ReportTimingsAsync(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray());
             }
             tray?.SetTip(MainViewModel.TrayTip(main.Waiting));
-        };
+        });
         timer.Start();
 
         // A toast click: open its session, or answer it without opening anything.
-        ToastActivator.Attach((arguments, inputs) => queue.TryEnqueue(() => _ = responder.HandleAsync(arguments, inputs)));
-        showWait = ThreadPool.RegisterWaitForSingleObject(single.Show, (_, _) => queue.TryEnqueue(() => ShowWindow(null, null)), null, Timeout.Infinite, executeOnlyOnce: false);
+        ToastActivator.Attach((arguments, inputs) => queue.TryEnqueueGuarded(() => _ = responder.HandleAsync(arguments, inputs)));
+        showWait = ThreadPool.RegisterWaitForSingleObject(single.Show, (_, _) => queue.TryEnqueueGuarded(() => ShowWindow(null, null)), null, Timeout.Infinite, executeOnlyOnce: false);
         // Another same-account profile's update asks this app to quit (#7004): answered on the UI thread.
         if (manager.ProfileApps is not null)
         {
             updateQuit = new EventWaitHandle(false, EventResetMode.AutoReset, ProfileApps.QuitEventName(options.Profile));
+            // Unguarded on purpose, as the quit's close: a quit for an update that fails midway must end the process, never strand it.
             updateQuitWait = ThreadPool.RegisterWaitForSingleObject(updateQuit, (_, _) => queue.TryEnqueue(AnswerUpdateQuit), null, Timeout.Infinite, executeOnlyOnce: false);
         }
 
         if (!options.Background && !options.ToastActivated) { window.Activate(); }
-        if (!options.Demo) { _ = StartHostAsync(); }
+        // Asked for now, though it runs after the setup: a Stop pressed meanwhile cancels it (StartAsync(stopsSeen)).
+        var stopsSeen = manager.Stops;
+        _ = StartupChores.RunAsync(setUp, options.Demo ? null : () => StartHostAsync(stopsSeen), AppLog.Write);
 
         // Updates without being asked (AutoUpdater): any installed copy of the real app, whatever
         // its profile, never the demo or a development copy. The first start after one says what
@@ -325,6 +392,7 @@ public partial class App : Application
             autoUpdater = new AutoUpdater(updater, connection, manager, Prefs, SavePrefs, AppLog.Write, pid => PackageProcesses.Others(options.Profile, pid, manager.Participants, appsJoin: manager.ProfileApps is not null), ui: ui, preflight: InstallBlockers.Find)
             {
                 WindowOpen = () => shownIn.IsOpen,
+                ClientsEnded = most => PackageProcesses.ClientsEndedAsync(most),
                 Journal = CrashLog.Journal.Value,
                 SaveTaken = next => { next.Save(prefsFile); prefs = next; },
                 // After an update that took, the new host is watched for ten minutes (#1308).
@@ -335,8 +403,22 @@ public partial class App : Application
             };
             _ = autoUpdater.WatchHostAsync();
             // The banner's Restart to update, and Settings' (#516): the updater's changes come on
-            // whichever thread made them.
-            var appUpdate = AppUpdateViewModel.For(autoUpdater);
+            // whichever thread made them. #7990: an installation running from a slot whose startup files predate the
+            // updater is looked at once in the background, and again after the person's Update startup files.
+            SlotMigration? startup = null;
+            string? slotRoot = null;
+            try { if (SlotInstall.RunsFromSlot(Environment.ProcessPath) && SlotEntry.RootForPayload(AppContext.BaseDirectory) is { } r) { slotRoot = r; startup = new(r, CoordinatorHandoff.RuntimeTarget); } }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { AppLog.Write($"startup files not looked at: {e.Message}"); }
+            var installedHostw = Path.Combine(AppContext.BaseDirectory, "agent-bridge-hostw.exe");
+            var olderBootstrap = false;
+            var appUpdate = AppUpdateViewModel.For(autoUpdater, () => olderBootstrap, startup is null ? null : async () =>
+            {
+                var why = await Task.Run(() => startup.Rebootstrap(() => PackageProcesses.StateHolder(slotRoot!)));
+                olderBootstrap = await Task.Run(() => startup.Older(installedHostw));
+                AppLog.Write(why is null ? "startup files updated from the active slot" : $"startup files not updated: {why}");
+                return why;
+            });
+            if (startup is not null) { _ = Task.Run(() => { olderBootstrap = startup.Older(installedHostw); ui.Post(appUpdate.Changed); }); }
             autoUpdater.StateChanged += () => ui.Post(appUpdate.Changed);
             updater.Changed += () => ui.Post(settings.UpdatesChanged);
             main.AppUpdate = appUpdate;
@@ -353,7 +435,7 @@ public partial class App : Application
             var updates = autoUpdater;
             settings.PreferencesChanged += () => _ = updates.TickAsync();
             updateTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
-            updateTimer.Tick += (_, _) => _ = autoUpdater.TickAsync();
+            updateTimer.Tick += UiCallbacks.TimerTicks((_, _) => _ = autoUpdater.TickAsync());
             updateTimer.Start();
             _ = autoUpdater.TickAsync();
         }
@@ -374,10 +456,10 @@ public partial class App : Application
     // The app starts the host when it is not running: at first run, after an update, or after
     // someone stopped it and opened the app again. Also while agent-ha-bridge runs: the host
     // then only watches, and says why.
-    async Task StartHostAsync()
+    async Task StartHostAsync(int stopsSeen)
     {
         if (manager is null || !manager.HostInstalled) { return; }
-        try { await manager.StartAsync(); }
+        try { await manager.StartAsync(stopsSeen); }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             AppLog.Write($"the host did not start: {e.Message}");
@@ -402,17 +484,18 @@ public partial class App : Application
 
     // The installed app's first run: start at sign-in, both the host and the app, which is what
     // makes it a background service at all. Once; turning either off afterwards sticks.
-    void FirstRun(Func<AppPreferences> prefs, Action<AppPreferences> save, IAppAtSignIn atSignIn)
+    // Off the UI thread: saved is posted back to it.
+    void FirstRun(bool setUp, IAppAtSignIn atSignIn, Action saved)
     {
-        if (prefs().SetUp) { return; }
+        if (setUp) { return; }
         try
         {
             if (manager!.HostInstalled && !manager.StartsAtSignIn) { manager.SetStartAtSignIn(true); }
             atSignIn.Set(true);
-            save(prefs() with { SetUp = true });
+            saved();
         }
-        // Any failure: COM maps HRESULTs onto many exception types, and this runs during launch,
-        // where an escape ends the app before its window opens.
+        // Any failure: COM maps HRESULTs onto many exception types, and an escape would skip the
+        // stable-entry routes after it.
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             AppLog.Write($"first run: start at sign-in not set up: {e.Message}");
@@ -534,7 +617,7 @@ public partial class App : Application
         // What was sent: an acceptance its asker can no longer see is a refusal, and nothing quits.
         why = ProfileApps.Answer(folder, request, why);
         AppLog.Write(why is null ? "update: closing for another profile's update of this installation" : $"update: not closing for another profile's update: {why}");
-        if (why is null) { Quit(); }
+        if (why is null) { Program.EndingForUpdate(); Quit(); }
     }
 
     void Quit()
@@ -573,6 +656,7 @@ public partial class App : Application
         // left waiting to be delivered mid-close.
         var closing = window;
         closing.AppWindow.Hide();
+        // Unguarded on purpose: a Close that throws while quitting must still end the process, never leave it running unseen.
         if (!closing.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { closing.Close(); CompleteRun(); Exit(); }))
         {
             closing.Close();

@@ -321,6 +321,21 @@ public sealed class HostSettingsTests : IDisposable
     }
 
     [Fact]
+    // Off unless exactly true (Eng's release gate for #7559: the shim ships off until it is proven on a fleet machine).
+    public void The_mcp_shim_is_off_by_default_set_by_config_and_refuses_anything_but_a_boolean()
+    {
+        Assert.False(With("{}").Settings.McpShim);
+        Assert.Contains("mcp.shim is not true or false", With("""{"mcp":{"shim":"off"}}""").Problem);
+        With("{}");
+        Assert.Equal(1, Run("config", "set", "mcp.shim", "yes"));
+        Assert.False(HostSettings.Load(folder).Settings.McpShim);
+        Assert.Equal(0, Run("config", "set", "mcp.shim", "true"));
+        Assert.True(HostSettings.Load(folder).Settings.McpShim);
+        Assert.Equal(0, Run("config", "set", "mcp.shim", "false"));
+        Assert.False(HostSettings.Load(folder).Settings.McpShim);
+    }
+
+    [Fact]
     public void A_person_can_turn_relay_load_off_and_unset_it_without_changing_other_settings()
     {
         With("""{"push":{"enabled":false}}""");
@@ -376,15 +391,15 @@ public sealed class HostSettingsTests : IDisposable
 
         Assert.Equal(0, Run("config", "set", "launch.queue.waitSeconds", "120"));
         Assert.Equal(TimeSpan.FromMinutes(2), HostSettings.Load(folder).Settings.Launch.QueueWait);
-        Assert.Equal(0, Run("config", "set", "launch.permissions", "allowAll"));
+        Assert.Equal(0, Run("config", "set", "launch.permissions", "ask"));
         Assert.Equal(0, Run("config", "set", "launch.agents.copilot.models", "[\"gpt-6.1-sol\",\"claude-opus-5.5\"]"));
         Assert.Equal(0, Run("config", "set", "launch.worktrees.limit", "3"));
         var settings = HostSettings.Load(folder).Settings;
-        Assert.Equal(("allowAll", 3, false), (settings.Launch.Permissions, settings.Launch.WorktreeLimit, settings.RemoteApproval));
+        Assert.Equal(("ask", 3, false), (settings.Launch.Permissions, settings.Launch.WorktreeLimit, settings.RemoteApproval));
         Assert.Equal(["gpt-6.1-sol", "claude-opus-5.5"], settings.Launch.Agent("copilot").Models);
 
         Assert.Equal(0, Run("config", "unset", "launch.permissions"));
-        Assert.Equal("ask", HostSettings.Load(folder).Settings.Launch.Permissions);
+        Assert.Equal("allowAll", HostSettings.Load(folder).Settings.Launch.Permissions);
 
         // Notifications are turned off at the machine the same way, and only with true or false.
         Assert.Equal(1, Run("config", "set", "push.enabled", "no"));
@@ -456,24 +471,22 @@ public sealed class HostSettingsTests : IDisposable
         Assert.False(settings.HomeAssistant.Enabled);
         Assert.Contains(settings.HomeAssistantProblems, p => p.Contains("baseUrl", StringComparison.Ordinal));
 
-        // The generic setter cannot bypass the audited connection control.
-        File.Delete(Path.Combine(folder, HostSettings.FileName));
-        Assert.Equal(2, Run("config", "set", "homeAssistant.enabled", "true"));
-        Assert.Contains("ha on", Said);
-        Assert.Equal(0, Run("config", "set", "homeAssistant.baseUrl", "http://ha.test:8123"));
-        Assert.Equal(0, Run("config", "set", "homeAssistant.disposable", "true"));
-        HaTokenStore.Save(folder, "fixture-ha-token");
-        Assert.Equal(0, HaCommands.Run(["ha", "on"], folder, () => null, new StringWriter(), new StringWriter(), true, () => null));
-        var ha = HostSettings.Load(folder).Settings.HomeAssistant;
-        Assert.True(ha is { Enabled: true, Disposable: true });
-        Assert.Equal(new Uri("http://ha.test:8123"), ha.BaseUrl);
+    }
 
-        // The accounts whose presses are agents': a list of ids, and nothing else.
-        Assert.Equal(0, Run("config", "set", "homeAssistant.agentUserIds", """["agent-user"]"""));
-        Assert.Equal(["agent-user"], HostSettings.Load(folder).Settings.HomeAssistant.AgentUserIds);
-        Assert.Equal(1, Run("config", "set", "homeAssistant.agentUserIds", "agent-user"));
-        Assert.Equal(0, Run("config", "unset", "homeAssistant.agentUserIds"));
-        Assert.Empty(HostSettings.Load(folder).Settings.HomeAssistant.AgentUserIds);
+    // Retired (#7685): no Home Assistant setting can be set or unset, and refusing one leaves the file as it was.
+    [Theory]
+    [InlineData("set", "enabled", "true"), InlineData("set", "baseUrl", "http://ha.test:8123"), InlineData("set", "disposable", "true")]
+    [InlineData("set", "agentUserIds", """["agent-user"]"""), InlineData("unset", "agentUserIds", null), InlineData("set", "machineName", "box")]
+    [InlineData("set", "dashboardUrlPath", "x"), InlineData("set", "detailedActivity", "true")]
+    public void No_home_assistant_setting_can_be_changed(string verb, string key, string? value)
+    {
+        var text = """{ "homeAssistant": { "enabled": false } }""";
+        File.WriteAllText(Path.Combine(folder, HostSettings.FileName), text);
+        Assert.Equal(2, value is null ? Run("config", verb, "homeAssistant." + key) : Run("config", verb, "homeAssistant." + key, value));
+        Assert.Contains("is not a setting", Said);
+        Assert.DoesNotContain("homeAssistant", Said[Said.IndexOf("Settings:", StringComparison.Ordinal)..], StringComparison.Ordinal);
+        Assert.DoesNotContain("ha token", Said, StringComparison.Ordinal);
+        Assert.Equal(text, File.ReadAllText(Path.Combine(folder, HostSettings.FileName)));
     }
 
     [Fact]

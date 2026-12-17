@@ -48,7 +48,9 @@ static class ArmCheckCommand
         """;
 
     // A new pull request's WHOLE cap; a fix round (a receipt on an earlier head) may reach the hard
-    // cap, which nothing passes. A sensitive pull request over the soft cap still arms, with a warning.
+    // cap, which nothing passes. Either is lowered to merge-rule's size_cap hard limit for the class,
+    // which dropped below 600 for sensitive changes on Dec 15. A sensitive pull request over the soft
+    // cap still arms, with a warning.
     const long NewCap = 460, HardCap = 600, SensitiveSoft = 400;
 
     [QualityCommand("arm-check", Usage, 12)]
@@ -165,9 +167,17 @@ static class ArmCheckCommand
                 : suites.GetProperty("nodes").EnumerateArray()
                     .Where(s => s.TryGetProperty("app", out var a) && a.ValueKind == JsonValueKind.Object
                         && a.TryGetProperty("databaseId", out var id) && id.GetInt64() == app)
-                    .SelectMany(s => s.GetProperty("checkRuns").GetProperty("nodes").EnumerateArray())
-                    .Where(r => r.GetProperty("name").GetString() == context)
-                    .OrderByDescending(r => r.GetProperty("databaseId").GetInt64()).FirstOrDefault() is { ValueKind: JsonValueKind.Object } run
+                    .Select(s => (Suite: s, Runs: s.GetProperty("checkRuns").GetProperty("nodes").EnumerateArray()
+                        .Where(r => r.GetProperty("name").GetString() == context).ToList()))
+                    .Where(s => s.Runs.Count > 0)
+                    // Between runs, as merge-rule reads the head's: the newest whose run didn't finish cancelled (Dec 15: a
+                    // cancelled duplicate hid the older run's green one), the newest when every one was. Within the run its
+                    // latest attempt, so a cancelled retry is never passed over for an earlier green one.
+                    .OrderBy(s => s.Suite.GetProperty("status").GetString() == "COMPLETED" && s.Suite.GetProperty("conclusion").GetString() == "CANCELLED" ? 1 : 0)
+                    .ThenByDescending(s => s.Suite.TryGetProperty("workflowRun", out var w) && w.ValueKind == JsonValueKind.Object
+                        ? w.GetProperty("databaseId").GetInt64() : s.Runs.Max(r => r.GetProperty("databaseId").GetInt64()))
+                    .Select(s => s.Runs.MaxBy(r => r.GetProperty("databaseId").GetInt64()))
+                    .FirstOrDefault() is { ValueKind: JsonValueKind.Object } run
                     && run.GetProperty("status").GetString() == "COMPLETED" && run.GetProperty("conclusion").GetString() == "SUCCESS";
             if (!green)
                 no.Add($"{(context == MergeRule.StatusContext ? context : "required-check")} {context} is not success on {head}");
@@ -233,11 +243,13 @@ static class ArmCheckCommand
                         && x.GetProperty("creator") is { ValueKind: JsonValueKind.Object } who
                         && config.IndependentReview.Posters.Contains(who.GetProperty("login").GetString() ?? "", StringComparer.OrdinalIgnoreCase)));
         }
-        var cap = fixRound ? HardCap : NewCap;
+        var band = config.SizeCap is { } sizeCap ? (sensitive ? sizeCap.Sensitive : sizeCap.NonSensitive) : null;
+        var cap = Math.Min(fixRound ? HardCap : NewCap, band?.Hard ?? HardCap);
+        var soft = sensitive ? config.SizeCap?.Sensitive.Soft ?? SensitiveSoft : long.MaxValue;
         if (whole > cap)
             no.Add($"size WHOLE={whole} over {cap}{(sensitive ? " (sensitive)" : "")}");
-        else if (sensitive && whole > SensitiveSoft)
-            warning = $"sensitive WHOLE={whole} is over the soft {SensitiveSoft}";
+        else if (whole > soft)
+            warning = $"sensitive WHOLE={whole} is over the soft {soft}";
 
         // Guard 7: a sensitive change needs both receipts clean, each with its context's model prefix.
         if (sensitive && !receipts.All(config.AutoArm.Clean))

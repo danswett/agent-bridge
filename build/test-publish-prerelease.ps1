@@ -311,7 +311,7 @@ function global:dotnet {
     $machine = if ($global:PpBuildsFor) { $global:PpBuildsFor } else { @{ 'win-x64' = 'x64'; 'win-arm64' = 'arm64' }[$rid] }
     # And the bundled monospace and its licence, as the app's project copies them (Design/DesignKeys.cs).
     $fonts = [regex]::Matches((Get-Content (Join-Path $PSScriptRoot '..' 'src' 'AgentBridge.App' 'Design' 'DesignKeys.cs') -Raw), '"(Assets/Fonts/[^"]+)"') | ForEach-Object { $_.Groups[1].Value -replace '/', '\' }
-    foreach ($f in @('AgentBridge.exe', 'AgentBridge.pri', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', 'Assets\AgentBridge.ico', 'Assets\AgentBridge.png') + $fonts) {
+    foreach ($f in @('AgentBridge.exe', 'AgentBridge.pri', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', 'agent-bridge-mcp.exe', 'Assets\AgentBridge.ico', 'Assets\AgentBridge.png') + $fonts) {
         $path = Join-Path $out $f
         New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
         if ($f -like '*.exe') { New-PpExe $path $machine } else { Set-Content $path 'stand-in' }
@@ -353,7 +353,7 @@ function New-Package([string]$path, [string]$kind, [string]$machine) {
     $app = Join-Path $stage 'lib' 'app'
     New-Item -ItemType Directory -Force $app | Out-Null
     Copy-Item $global:PpHost[$kind] (Join-Path $app 'agent-bridge-host.dll')
-    foreach ($exe in 'AgentBridge.exe', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', 'Squirrel.exe', 'Slipgates_ExecutionStub.exe', 'Microsoft.Runtime.dll') {
+    foreach ($exe in 'AgentBridge.exe', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', 'agent-bridge-mcp.exe', 'Squirrel.exe', 'Slipgates_ExecutionStub.exe', 'Microsoft.Runtime.dll') {
         New-PpExe (Join-Path $app $exe) $machine
     }
     [IO.Compression.ZipFile]::CreateFromDirectory($stage, $path)
@@ -366,7 +366,7 @@ function New-PpPortable([string]$path, [string]$machine) {
     if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
     New-Item -ItemType Directory -Force (Join-Path $stage 'current') | Out-Null
     foreach ($exe in 'Update.exe', 'Slipgates.exe') { New-PpExe (Join-Path $stage $exe) $machine }
-    foreach ($exe in 'AgentBridge.exe', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe') {
+    foreach ($exe in 'AgentBridge.exe', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', 'agent-bridge-mcp.exe') {
         New-PpExe (Join-Path $stage 'current' $exe) $machine
     }
     [IO.Compression.ZipFile]::CreateFromDirectory($stage, $path)

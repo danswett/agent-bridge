@@ -18,8 +18,8 @@ public sealed record LaunchConfig
     public string? DefaultWorkspace { get; init; }
     // "auto" (the first installed, in Launchers.All's order) or a launcher id.
     public string DefaultAgent { get; init; } = "auto";
-    // What a launch that does not say gets: "ask" (permission prompts) or "allowAll".
-    public string Permissions { get; init; } = LaunchProtocol.Ask;
+    // What a launch that does not say gets: "allowAll" (no permission prompts; Phase 1, ui.md 6.15 rule 4, #7711) or "ask".
+    public string Permissions { get; init; } = LaunchProtocol.AllowAll;
     public string WorktreeRoot { get; init; } = "~/repos/wt";
     // Managed worktrees per repository; 0 is no cap.
     public int WorktreeLimit { get; init; } = 10;
@@ -45,7 +45,7 @@ public sealed record LaunchConfig
     public SessionJobCaps SessionCaps { get; init; } = new();
     // launch.workerMcp: for each role a coordinator may launch a worker as, the MCP servers (by
     // name, as in the person's own mcp-config.json) that worker keeps (#1525). A role not here
-    // keeps none. Matched exactly, never by pattern.
+    // keeps none but the slipgates messaging server (WorkerMcp). Matched exactly, never by pattern.
     public IReadOnlyDictionary<string, IReadOnlyList<string>> WorkerMcp { get; init; } = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
     // launch.queue (Q5, #5551): agent launches kept waiting for their start turn, and how long one waits before it fails
     // queue-timeout; within LaunchStartQueue's caps of 32 and 10 minutes.
@@ -56,11 +56,15 @@ public sealed record LaunchConfig
 
     // Reads the "launch" object. Problems are said, never thrown: an entry that is wrong is
     // left out, and a section that cannot be read turns launching off rather than guessing.
+    // Such a section's problem, and only it, ends in SectionOff (SectionUnread).
+    public const string SectionOff = "; launching is off";
+    public static bool SectionUnread(IReadOnlyList<string> problems) => problems.Any(p => p.EndsWith(SectionOff, StringComparison.Ordinal));
+
     public static (LaunchConfig Config, IReadOnlyList<string> Problems) Read(JsonElement? launch)
     {
         var problems = new List<string>();
         if (launch is not { } l || l.ValueKind == JsonValueKind.Null) { return (Default, problems); }
-        if (l.ValueKind != JsonValueKind.Object) { return (Default with { Enabled = false }, ["launch is not an object; launching is off"]); }
+        if (l.ValueKind != JsonValueKind.Object) { return (Default with { Enabled = false }, ["launch is not an object" + SectionOff]); }
         try
         {
             var config = Default;
@@ -76,7 +80,7 @@ public sealed record LaunchConfig
             }
             if (Get(l, "permissions") is { } p)
             {
-                var permissions = Text(p, "launch.permissions") ?? LaunchProtocol.Ask;
+                var permissions = Text(p, "launch.permissions") ?? LaunchProtocol.AllowAll;
                 if (permissions is not (LaunchProtocol.Ask or LaunchProtocol.AllowAll)) { throw new FormatException($"launch.permissions is not '{LaunchProtocol.Ask}' or '{LaunchProtocol.AllowAll}'"); }
                 config = config with { Permissions = permissions };
             }
@@ -139,7 +143,7 @@ public sealed record LaunchConfig
         }
         catch (FormatException e)
         {
-            problems.Add($"{e.Message}; launching is off");
+            problems.Add(e.Message + SectionOff);
             return (Default with { Enabled = false }, problems);
         }
     }

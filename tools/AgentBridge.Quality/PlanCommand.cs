@@ -10,15 +10,20 @@ static class PlanCommand
     const string Usage = """
           plan --base REF --head REF --jobs JOB[,JOB...] [--repo DIR] [--ring 0..4]
                [--fast-ring] [--pull-request] [--main-push] [--compare-ring1]
-               [--narrow JOB[,JOB...]] [--exclude-platform PLATFORM...]
+               [--narrow JOB[,JOB...]] [--exclude-platform PLATFORM...] [--release-train]
                [--github-output FILE] [--summary FILE]
               Plans CI jobs; appends GitHub outputs and the Markdown summary.
               Without paths or GITHUB_OUTPUT/GITHUB_STEP_SUMMARY, prints both locally.
+              --release-train (with --main-push): app-installer runs only when an installer input changed.
         """;
     static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     static readonly string[] Platforms = ["linux-x64", "win-x64", "win-arm64"];
     static readonly string[] Runners = ["ubuntu-latest", "windows-latest", "windows-11-arm"];
     static readonly string[] AppInputs = ["AgentBridge.slnx", "nuget.config", "global.json", "**/Directory.Build.*", "**/Directory.Packages.props"];
+    // What the installers run beyond the app itself, which app (win-x64) self-tests on every push: their workflow steps, the pack,
+    // channel, notice, identity and self-test scripts, and Velopack's version.
+    static readonly Regex InstallerInput = new(@"^(\.github/workflows/ci\.yml|\.github/actions/arm64-foreground/.+|build/(pack-app|host-identity|app-[^/]+)\.ps1|build/notices/.+|Directory\.Packages\.props|src/AgentBridge\.App/[^/]+\.csproj)$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     static string Serialize<T>(T value) => JsonSerializer.Serialize(value, Json);
     static string[] Split(IEnumerable<string> values) => values.SelectMany(v => Regex.Split(v, @"[,\s]+")).Where(v => v.Length > 0).ToArray();
     static bool Has(IEnumerable<string> values, string value) => values.Contains(value, StringComparer.OrdinalIgnoreCase);
@@ -45,6 +50,8 @@ static class PlanCommand
         if (fast && compare) throw new ArgumentException("--compare-ring1 is for a ring-2 run, not --fast-ring.");
         if (fast) ring = 0;
         if (compare && ring <= 1) throw new ArgumentException("--compare-ring1 needs a ring-2 or later run.");
+        var train = Flag("--release-train");
+        if (train && !Flag("--main-push")) throw new ArgumentException("--release-train is for a --main-push plan.");
         var root = options.GetValueOrDefault("--repo")?.Single() ?? ChangedFiles.RepoRoot(Directory.GetCurrentDirectory());
         var catalog = Catalog.Load(Path.Combine(root, "quality", "catalog.yml"));
         var graph = ProjectGraph.Load(root);
@@ -75,6 +82,7 @@ static class PlanCommand
             var runs = Has(narrow, job) && ring1 is not null ? Own(job) : ci.ContainsKey(job);
             if (Flag("--main-push") && job.Equals("product", StringComparison.OrdinalIgnoreCase) && !whole && selection.NonProductOnly) runs = false;
             if (docsOnly && Has(["product", "app-pack", "app", "app-installer"], job)) runs = false;
+            if (train && job.Equals("app-installer", StringComparison.OrdinalIgnoreCase) && !files.Any(InstallerInput.IsMatch)) runs = false;
             outputs[job] = runs ? "true" : "false";
         }
         var tiers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -91,6 +99,7 @@ static class PlanCommand
         var md = new List<string> { "## What runs and why", "" };
         if (fast) md.AddRange([$"> **A draft: this run is partial.** Only the fast ring runs: ring 0's suites on Linux, in-process tests only (`{outputs["test-filter"]}`), the catalog check, and actionlint when a workflow changes. Nothing on Windows, no browsers, no CodeQL or dependency review. Marking the pull request ready for review runs ring 1: everything it selects, on every system.", ""]);
         md.Add($"Ring {ring} over {files.Count} changed file(s) from {Text($"{baseRef}..{head} (merge base {mergeBase[..Math.Min(10, mergeBase.Length)]})")}. Mode: **{selection.Mode}**.");
+        if (train) md.Add("Release train: the Arm64 app legs, " + (outputs.GetValueOrDefault("app-installer") == "true" ? "" : "the installers, ") + "and publishing wait for the release dispatch" + (outputs.GetValueOrDefault("app-installer") == "true" ? "; an installer input changed, so the installers and their Arm64 packages run here." : "."));
         if (docsOnly) md.Add("Documentation-only PR: product and app shards are skipped; their existing aggregate gates still report success. Shipped project inputs and selection roots are never documentation-only.");
         md.Add($"Validation plans (reporting only): native={selection.Suites.Count(s => s.Suite.ValidationPlan == "native")}, ha-compatibility={selection.Suites.Count(s => s.Suite.ValidationPlan == "ha-compatibility")}.");
         foreach (var g in selection.Suites.SelectMany(s => s.Reasons).Where(r => WholeReason(r.Rule)).GroupBy(r => r.Rule).OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase))
@@ -146,7 +155,7 @@ static class PlanCommand
     }
     static IEnumerable<KeyValuePair<string, string[]>> Parse(IReadOnlyList<string> args)
     {
-        string[] flags = ["--fast-ring", "--pull-request", "--main-push", "--compare-ring1"];
+        string[] flags = ["--fast-ring", "--pull-request", "--main-push", "--compare-ring1", "--release-train"];
         string[] lists = ["--jobs", "--narrow", "--exclude-platform"];
         string[] valued = ["--base", "--head", "--repo", "--ring", "--github-output", "--summary"];
         for (var i = 0; i < args.Count; i++)

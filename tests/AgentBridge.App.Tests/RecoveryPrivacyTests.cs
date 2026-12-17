@@ -73,6 +73,14 @@ public sealed class RecoveryPrivacyTests
         public Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string id, int n, CancellationToken ct) => throw Read();
     }
 
+    [Fact]
+    public async Task A_layout_cycle_crash_keeps_its_exception_type()
+    {
+        var run = new PreviousRun(true, "1.2.3", DateTimeOffset.UnixEpoch, "Microsoft.UI.Xaml.LayoutCycleException 0x802B0014\n   at AgentBridge.App.SessionView.Measure()");
+        using var doc = JsonDocument.Parse((await Gather(run)).Text);
+        Assert.Equal("Microsoft.UI.Xaml.LayoutCycleException", doc.RootElement.GetProperty("recovery").GetProperty("ExceptionType").GetString());
+    }
+
     static async Task<FeedbackBundle> Gather(PreviousRun run, string[]? lines = null)
     {
         var sources = new NoReads();

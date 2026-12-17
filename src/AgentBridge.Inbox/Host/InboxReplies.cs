@@ -14,27 +14,32 @@ namespace AgentBridge.Inbox.Host;
 // - the request key is the operation id and its own sender stream (epoch 1, sequence 1), so a retry finds the same operation and reports
 //   its receipt instead of admitting again; ordering across replies is the store's admission order, which the keeper drains in;
 // - the destination is the logical session, successor allowed, so a relaunched or adopted incarnation still receives it;
-// - ACP has no steer, so every reply is a next-turn append; a console box clear and attachments are unsupported here;
+// - ACP has no steer, so every reply is a next-turn append; a console box clear is unsupported here. Attachments come only as files the host
+//   already staged (HostInboxDelivery): the payload is then an InboxPrompt body naming them, and a request with attachments but none is refused;
 // - delivered means the runtime ingested it (runtime-ingested or later, inbox-contract §1); provider admission (the runtime API took the
-//   write) is still queued, "provider-admitted"; custody not yet admitted is queued; reconciling is unconfirmed.
+//   write) is still queued, "provider-admitted"; custody not yet admitted is queued; reconciling is unconfirmed. A queued reason starts
+//   with ReplyResult.InboxQueued, so the app and PWA say it is in the session's inbox rather than waiting to be typed.
 public sealed class InboxReplies(string account, Func<InboxStore?> store, Action<string> wake, Func<DateTimeOffset> clock)
 {
-    public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct) => Task.FromResult(Reply(request, peer));
+    // files: the request's attachments as staged, in its order; null for a text-only reply.
+    public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct, IReadOnlyList<InboxPromptFile>? files = null) =>
+        Task.FromResult(Reply(request, peer, files));
 
-    ReplyResult Reply(ReplyRequest request, string? peer)
+    ReplyResult Reply(ReplyRequest request, string? peer, IReadOnlyList<InboxPromptFile>? files)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Refused("request must be a UUID"); }
         if (request.Clear is not null) { return Refused("unsupported:clear"); }
-        if (request.Attachments is { Count: > 0 }) { return Refused("unsupported:attachments"); }
-        if (string.IsNullOrEmpty(request.Text)) { return Refused("unsupported:empty"); }
+        var attached = request.Attachments?.Count ?? 0;
+        if (attached != (files?.Count ?? 0)) { return Refused("unsupported:attachments"); }
+        if (string.IsNullOrEmpty(request.Text) && attached == 0) { return Refused("unsupported:empty"); }
         // inputOwner is inbox but this host cannot open its store right now: no custody, retry; never typed.
         if (store() is not { } inbox) { return new(AnswerOutcome.Busy, "inbox:unavailable"); }
-        var bytes = Encoding.UTF8.GetBytes(request.Text);
+        var bytes = attached == 0 ? Encoding.UTF8.GetBytes(request.Text!) : InboxPrompt.Encode(request.Text ?? "", files!);
         var origin = request.Sender is { Owner: false } agent
             ? new Origin(OriginKind.Agent, peer ?? "local", agent.Id) : new Origin(OriginKind.Person, peer ?? "local", null);
         var now = clock();
         var envelope = Envelope.Create(new(1, key, account, new(request.Id, AddressMode.SuccessorAllowed, null), key, 1, 1, Verb.Append,
-            MessageClass.Normal, Schedule.NextTurn, null, null, null, "text/plain", bytes.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)),
+            MessageClass.Normal, Schedule.NextTurn, null, null, null, attached == 0 ? "text/plain" : InboxPrompt.ContentType, bytes.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)),
             bytes, now, null, key.ToString("D"), null, null), origin);
         if (Envelope.Validate(envelope, account, now) is { } invalid) { return Refused(invalid); }
         var (receipt, refused) = inbox.Admit(envelope);
@@ -55,8 +60,8 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
     {
         { Reconciling: true } r => new(AnswerOutcome.Unconfirmed, r.Reason),
         { State: RuntimeIngested or Applied or Processed } => new(AnswerOutcome.Delivered),
-        { State: ProviderAdmitted } => new(AnswerOutcome.Queued, "provider-admitted"),
-        { State: Queued } r => new(AnswerOutcome.Queued, r.Reason),
+        { State: ProviderAdmitted } => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + "provider-admitted"),
+        { State: Queued } r => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + (r.Reason ?? "queued")),
         { State: TargetEnded or RejectedStale } r => new(AnswerOutcome.Stale, r.Reason ?? r.State.ToString()),
         var r => Refused(r.Reason ?? r.State.ToString()),
     };

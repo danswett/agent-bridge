@@ -53,6 +53,7 @@ sealed class MergeRuleConfig
         config.MainGreen.Jobs ??= [];
         config.MainGreen.LegFamilies ??= [];
         config.MainGreen.InfraSteps ??= [];
+        config.MainGreen.TrainMayOmit ??= [];
         config.CopilotWaiver ??= new();
         config.CopilotWaiver.Labels ??= [];
         config.CopilotWaiver.OneReviewPaths ??= [];
@@ -73,6 +74,8 @@ sealed class MergeRuleConfig
         if (config.MainGreen.InfraSteps.Any(p => string.IsNullOrWhiteSpace(p.Key)
             || p.Value is null || p.Value.Count == 0 || p.Value.Any(string.IsNullOrWhiteSpace)))
             missing.Add("valid main_green.infra_steps");
+        if (config.MainGreen.TrainMayOmit.Any(n => n is null || !n.Contains(" (", StringComparison.Ordinal) || !config.MainGreen.Jobs.Contains(n, StringComparer.Ordinal)))
+            missing.Add("valid main_green.train_may_omit");
         if (config.MainGreen.RelianceRecordFrom is { } recordFrom && !DateTimeOffset.TryParse(recordFrom, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out _))
             missing.Add("valid main_green.reliance_record_from");
         if (config.SensitivePaths.Count == 0) missing.Add("sensitive_paths");
@@ -126,6 +129,8 @@ sealed class MainGreenConfig
     public List<string> Jobs { get; set; } = [];
     public List<List<string>> LegFamilies { get; set; } = [];
     public Dictionary<string, List<string>> InfraSteps { get; set; } = [];
+    /// <summary>Pinned matrix legs a push run may leave out while the AB_CI_RELEASE_TRAIN variable is "true", when another leg of their family ran (design §3.10). Present, they count as before.</summary>
+    public List<string> TrainMayOmit { get; set; } = [];
     /// <summary>When main's plan job began recording what each run relied on (#2454): a run created from then on with no record holds main, never "relied on nothing". Unset: relied on nothing.</summary>
     public string? RelianceRecordFrom { get; set; }
 }
@@ -316,11 +321,10 @@ static class MergeRule
         var receipt = LatestReceipt(config, pr, config.IndependentReview.Context);
 
         var sensitive = pr.FullyRead ? SensitiveFiles(config, pr.Files) : [];
-        var size = pr.FullyRead && config.SizeCap is { } cap
-            ? cap.Evaluate(pr, sensitive.Count > 0) : default;
+        var (size, outcome) = pr.FullyRead ? StaticRules(config, pr, sensitive) : default;
         if (size.Failure is not null)
             failures.Add(size.Failure);
-        if (pr.FullyRead && config.OutcomeGuard?.Evaluate(pr) is { } outcome)
+        if (outcome is not null)
             failures.Add(outcome);
         var marked = MarkedSecurity(config, pr);
         var needsReceipt = marked || (pr.FullyRead && (sensitive.Count > 0 || !pr.FilesComplete));
@@ -450,6 +454,10 @@ static class MergeRule
             .Distinct(StringComparer.Ordinal).ToList();
     }
 
+    /// <summary>The rules that need only the file list and WHOLE (and outcome_guard, the description), shared with merge-rule-static.</summary>
+    internal static ((string? Failure, string? Note) Size, string? Outcome) StaticRules(MergeRuleConfig config, PullRequestFacts pr, IReadOnlyList<string> sensitive) =>
+        (config.SizeCap?.Evaluate(pr, sensitive.Count > 0) ?? default, config.OutcomeGuard?.Evaluate(pr));
+
     internal static bool MarkedSecurity(MergeRuleConfig config, PullRequestFacts pr) =>
         (config.SecurityMarks.TitlePrefix.Length > 0 && pr.Title.TrimStart().StartsWith(config.SecurityMarks.TitlePrefix, StringComparison.OrdinalIgnoreCase))
         || pr.Labels.Any(l => config.SecurityMarks.Labels.Contains(l, StringComparer.OrdinalIgnoreCase));
@@ -519,7 +527,7 @@ static class MergeRule
 
     static string More(int count) => count > 1 ? $" (+{count - 1} more)" : "";
 
-    static string Capitalize(string s) => s.Length == 0 ? s : char.ToUpperInvariant(s[0]) + s[1..];
+    internal static string Capitalize(string s) => s.Length == 0 ? s : char.ToUpperInvariant(s[0]) + s[1..];
 
     static string Truncate(string s) => s.Length <= MaxDescription ? s : s[..(MaxDescription - 1)] + "…";
 

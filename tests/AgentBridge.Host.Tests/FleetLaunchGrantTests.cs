@@ -134,6 +134,28 @@ public sealed class FleetLaunchGrantTests : IDisposable
         Assert.Equal("policy", FleetGrantLaunch.Reason(new(LaunchOutcome.Refused, "some gate said no")));
     }
 
+    [Theory]
+    [InlineData(LaunchOutcome.Refused, "start-failed")]
+    [InlineData(LaunchOutcome.Refused, "credential")]
+    [InlineData(LaunchOutcome.Refused, "kill-switch")]
+    [InlineData(LaunchOutcome.Refused, "workspace")]
+    [InlineData(LaunchOutcome.Refused, "bad-argument")]
+    public void A_launch_service_refusal_carries_its_own_fixed_code_not_its_text(LaunchOutcome outcome, string code) =>
+        Assert.Equal(code, FleetGrantLaunch.Reason(new(outcome, "free text a receipt cannot carry") { Code = code }));
+
+    [Fact]
+    public void A_busy_result_is_busy_and_a_code_outside_the_service_codes_is_not_passed_on()
+    {
+        Assert.Equal("busy", FleetGrantLaunch.Reason(new(LaunchOutcome.Busy, "Held: a launch in Audit is waiting on its question")));
+        Assert.Equal("queue-full", FleetGrantLaunch.Reason(new(LaunchOutcome.Busy, "queue-full")));
+        Assert.Equal("policy", FleetGrantLaunch.Reason(new(LaunchOutcome.Refused, "some gate said no") { Code = "made-up-code" }));
+        Assert.Equal("policy", FleetGrantLaunch.Reason(new(LaunchOutcome.Refused, "some gate said no") { Code = "busy" }));
+        Assert.Equal("audit-unavailable", FleetGrantLaunch.Reason(new(LaunchOutcome.Refused, "the launch audit could not be written durably")));
+        Assert.Equal("start-failed", FleetGrantLaunch.Reason(new(LaunchOutcome.Failed, "Access is denied.") { Code = "accessDenied" }));
+        Assert.Equal("start-failed", FleetGrantLaunch.Reason(new(LaunchOutcome.Failed, "Copilot in Audit closed before it started")));
+        Assert.Equal("queue-timeout", FleetGrantLaunch.Reason(new(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" }));
+    }
+
     [Fact]
     public void The_active_dispatch_workspace_must_match_current_approval()
     {

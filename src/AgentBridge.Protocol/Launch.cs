@@ -119,7 +119,7 @@ public static partial class LaunchProtocol
         };
     }
 
-    // endWhenIdle: the host's EndWhenIdleService acts on it when agents.endWhenIdle.enabled is on (#5650 parity slice; the full policy is S13,
+    // endWhenIdle: the host's EndWhenIdleService acts on it unless agents.endWhenIdle.enabled is stated false (#5650 parity slice; the full policy is S13,
     // docs/design/native-launcher.md 4.6). It never ends a lead or a resumed session. Kept out of Check so request records stored before this rule still load.
     public static string? CheckEndWhenIdle(LaunchRequest launch)
     {
@@ -186,7 +186,7 @@ public sealed record LaunchRequest
     public string? Permissions { get; init; }
     // The job a coordinator starts this worker for (letters, digits and hyphens). Only a launch
     // with a role has its MCP servers narrowed, to those launch.workerMcp lists for that role
-    // (none when it lists none); a launch without one is a person's and keeps their own.
+    // (none when it lists none, except the slipgates messaging server, always kept); a launch without one is a person's and keeps their own.
     public string? Role { get; init; }
     // The role a PERSON gives a coordinator session they launch (the app's Role box; leads, Quality, SRE, the Chief). Not the worker role above:
     // it narrows no MCP servers. The host records it in the launch record, and only a person's launch can (an agent's or a script's is refused);

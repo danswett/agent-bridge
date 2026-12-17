@@ -9,9 +9,20 @@ public sealed record PreviousRun(bool Unclean, string? Version = null, DateTimeO
     string? Crash = null, HangRecord? Hang = null)
 {
     public int? CrashHResult { get; init; }
+    // #7765: the app's own methods the crash passed through, by identity (CrashFrames.Of); never parsed out of Crash.
+    public IReadOnlyList<string>? Frames { get; init; }
     public bool ShutdownCompleted { get; init; }
+    // Kept once seen: a later crash replaces Crash and CrashHResult, and the run that ends in a layout cycle usually
+    // ends with a different error (0x88000FA8 from a queued callback, then a CoreMessaging fail-fast), HOME P0 Dec 14.
+    public bool LayoutCycle { get; init; }
+    // #5847: the page the app was showing (a nav tag, CrashPage.Of), for a layout cycle that has no frames of ours.
+    public string? Page { get; init; }
     // Set only by RunMarker when it recovers this run (UncleanExitCount); never read from or written to a marker.
     [JsonIgnore] public int? UncleanExits { get; init; }
+    // The run was still going when an update began (RunMarker.MarkLiveRunsForUpdate, EndingForUpdate); read from its sibling file.
+    [JsonIgnore] public bool UpdateBegan { get; init; }
+    // #742: "host" for a host crash the app offers (HostCrashOffer); null for the app's own run. Never in a marker.
+    [JsonIgnore] public string? Component { get; init; }
 }
 
 // Local evidence only. Callers supply diagnostics, never conversation/transcript text.
@@ -24,11 +35,20 @@ public sealed class RunMarker : IDisposable
     readonly FileStream ownership;
     PreviousRun current;
     bool completed, disposed;
+    volatile string? page;
 
     public PreviousRun Previous { get; }
     // The version of a previous run an update ended (see the constructor); null otherwise.
     public string? EndedForUpdate { get; }
     public RecoveryReportStore Reports { get; }
+    // Reports kept from an earlier launch are retried behind the recovery dialog (#6766), but not on the start after an
+    // update ended the app: that dialog says the app did not close cleanly. A later ordinary start retries them.
+    public bool RetryKeptReports => !StartedAfterUpdate && Reports.HasReports;
+    // This start follows an update that ended the app: abandoned (EndedForUpdate), or completed while ending for it (the app's
+    // own update hand-over, closing for another profile's update), which leaves AfterUpdate for this one start.
+    public bool StartedAfterUpdate => EndedForUpdate is not null || afterUpdate;
+    readonly bool afterUpdate;
+    const string AfterUpdate = "ended-for-update";
     public IReadOnlyList<string> RecoveryWarnings { get; } = [];
 
     RunMarker(string dir, string version, TimeProvider clock)
@@ -64,11 +84,18 @@ public sealed class RunMarker : IDisposable
             var retained = recovered is null || EndedForUpdate is not null
                 || Reports.Capture(Previous, recovered) != RecoveryCustodyOutcome.Unavailable;
             Save();
+            var note = Path.Combine(dir, AfterUpdate);
+            if (File.Exists(note))
+            {
+                // Taken only once removed, so a note that cannot be removed never holds kept reports back from later starts.
+                try { File.Delete(note); afterUpdate = true; }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { warnings.Add($"Update note not removed: {error.GetType().Name}"); }
+            }
             if (recovered is not null && retained)
             {
                 foreach (var lease in recoveredLeases)
                 {
-                    try { File.Delete(lease.Path); }
+                    try { File.Delete(lease.Path); File.Delete(lease.Path + Updating); }
                     catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                     {
                         warnings.Add($"Recovered run marker not removed: {error.GetType().Name}");
@@ -84,7 +111,44 @@ public sealed class RunMarker : IDisposable
         }
     }
 
-    static bool EndedByUpdate(PreviousRun run, string? now) => run is { Unclean: true, Crash: null, Hang: null, Version: { } was } && IsOlder(was, now);
+    // A run still going when an update began was ended by it even when the next start is the same version: Update.exe ends
+    // every process of the installation, also for an update this app did not start (its host's, another profile's), and one
+    // that then fails restarts the version it ended.
+    static bool EndedByUpdate(PreviousRun run, string? now) => run is { Unclean: true, Crash: null, Hang: null }
+        && (run.UpdateBegan || run.Version is { } was && IsOlder(was, now));
+
+    // Beside a run's record, while that run is ending for an update.
+    const string Updating = ".update";
+
+    // Velopack's before-update hook, before Update.exe ends the installation's processes: every run still going (its
+    // record's lock held) under root (one folder per profile) is ending for this update. Returns how many were marked.
+    public static int MarkLiveRunsForUpdate(string root)
+    {
+        if (!Directory.Exists(root)) { return 0; }
+        var marked = 0;
+        foreach (var file in Directory.EnumerateFiles(root, "run-marker*.json", SearchOption.AllDirectories))
+        {
+            try
+            {
+                using var owner = UserLock.TryTake(file + ".lock", deleteOnClose: true);
+                if (owner is not null) { continue; }
+                File.WriteAllBytes(file + Updating, []);
+                marked++;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        return marked;
+    }
+
+    // This run is ending for an update (another profile's, which asked it to close): ended before it completes, it is not a crash.
+    public void EndingForUpdate()
+    {
+        lock (gate)
+        {
+            if (completed || disposed) { return; }
+            File.WriteAllBytes(path + Updating, []);
+        }
+    }
 
     static bool IsOlder(string was, string? now) =>
         Release(was) is { } before && Release(now) is { } after && before < after;
@@ -118,6 +182,7 @@ public sealed class RunMarker : IDisposable
                 try { candidate = (JsonSerializer.Deserialize<PreviousRun>(File.ReadAllText(file)) ?? new(true)) with { Unclean = true }; }
                 catch (FileNotFoundException) { continue; }
                 catch (JsonException) { candidate = new(true); }
+                if (File.Exists(file + Updating)) { candidate = candidate with { UpdateBegan = true }; }
                 runs?.Add((file, candidate));
                 if (!previous.Unclean || candidate.StartedAt.GetValueOrDefault() >= previous.StartedAt.GetValueOrDefault()) { previous = candidate; record = file; }
             }
@@ -138,10 +203,13 @@ public sealed class RunMarker : IDisposable
             if (completed || disposed) { return; }
             var lines = FeedbackRedactor.RedactLogLines(string.Join('\n', lastLogLines))
                 .Split('\n').TakeLast(40).Select(line => Limit(line, 2048)).ToArray();
-            current = current with { Hang = new(clock.GetUtcNow(), threadId, stalled.TotalSeconds, lines) };
+            current = current with { Hang = new(clock.GetUtcNow(), threadId, stalled.TotalSeconds, lines), Page = page };
             Save();
         }
     }
+
+    // The UI notes each page it shows, so a crash or hang handler (on any thread) never reads UI objects.
+    public void NotePage(string? tag) => page = CrashPage.Of(tag);
 
     public void RecordCrash(Exception? error)
     {
@@ -150,7 +218,17 @@ public sealed class RunMarker : IDisposable
             ObjectDisposedException.ThrowIf(disposed, this);
             completed = false;
             // Exception messages can contain transcript text; only type and frames belong here.
-            current = current with { Crash = DescribeCrash(error), CrashHResult = error?.HResult, ShutdownCompleted = false };
+            // The frames are extra: reading a stack must never be why the crash itself goes unrecorded (#7981 review, P3-1).
+            IReadOnlyList<string>? frames = null;
+            try { frames = CrashFrames.Of(error) is { Count: > 0 } named ? named : null; }
+            catch (Exception) { }
+            current = current with
+            {
+                Crash = DescribeCrash(error), CrashHResult = error?.HResult, ShutdownCompleted = false,
+                Frames = frames,
+                LayoutCycle = current.LayoutCycle || LayoutReset.IsLayoutCycle(error),
+                Page = page,
+            };
             Save();
         }
     }
@@ -180,7 +258,11 @@ public sealed class RunMarker : IDisposable
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             if (completed) { return; }
-            if (current.Crash is null) { File.Delete(path); }
+            if (current.Crash is null)
+            {
+                if (File.Exists(path + Updating)) { File.WriteAllBytes(Path.Combine(Path.GetDirectoryName(path)!, AfterUpdate), []); }
+                File.Delete(path); File.Delete(path + Updating);
+            }
             else
             {
                 current = current with { ShutdownCompleted = true };

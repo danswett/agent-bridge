@@ -9,6 +9,11 @@ static class RecoveryFeedback
     public static FeedbackGatherResult Build(PreviousRun run, DateTimeOffset createdAt)
     {
         var id = RandomNumberGenerator.GetBytes(16);
+        var component = HostCrashOffer.IsComponent(run) ? run.Component : null;
+        // #7765: read from the marker, so checked again before it is sent; none for a hang or an unclean exit.
+        var frames = run.Crash is null ? null : CrashFrames.Kept(run.Frames);
+        // #5847: the page the app showed, checked again as it is read from the marker; none for a host or hook crash.
+        var page = component is null && (run.Crash is not null || run.Hang is not null) ? CrashPage.Of(run.Page) : null;
         using var buffer = new MemoryStream();
         using (var w = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = true, NewLine = "\n" }))
         {
@@ -28,15 +33,29 @@ static class RecoveryFeedback
             else { w.WriteNull("HResult"); }
             if (run.UncleanExits is >= 1 and <= UncleanExitCount.Max) { w.WriteNumber("UncleanExits", run.UncleanExits.Value); }
             else { w.WriteNull("UncleanExits"); }
+            // #742: a host or hook crash names its component; an app report has none, as before.
+            if (component is not null) { w.WriteString("Component", component); }
+            if (frames is not null)
+            {
+                w.WriteStartArray("Frames");
+                foreach (var frame in frames) { w.WriteStringValue(frame); }
+                w.WriteEndArray();
+            }
+            if (page is not null) { w.WriteString("Page", page); }
             w.WriteEndObject();
             w.WriteEndObject();
         }
         if (buffer.Length > FeedbackLimits.MaxBundleBytes) { return new FeedbackGatherResult.Refused(FeedbackRefusalReason.BundleTooLarge); }
-        return new FeedbackGatherResult.Ready(Restore(buffer.ToArray(), id, createdAt));
+        return new FeedbackGatherResult.Ready(Restore(buffer.ToArray(), id, createdAt, component, frames is not null));
     }
 
-    internal static FeedbackBundle Restore(byte[] bytes, byte[] id, DateTimeOffset createdAt) => new(bytes, id, createdAt,
-        [new("recovery", "Previous app run", "Structured metadata only. Diagnostic text, names, machine/session identifiers, notes, images and turns are excluded.", bytes.Length, false)]);
+    public const string HostComponent = HostCrashOffer.Component;
+
+    // The row a person reads under "What's included" says so when the report names methods (#7765).
+    internal static FeedbackBundle Restore(byte[] bytes, byte[] id, DateTimeOffset createdAt, string? component = null, bool frames = false) => new(bytes, id, createdAt,
+        [new("recovery", component switch { HostComponent => "Host crash", HostCrashOffer.HookComponent => "Hook crash", _ => "Previous app run" },
+            (frames ? "Structured metadata and the names of the app's own methods the error passed through." : "Structured metadata only.")
+                + " Diagnostic text, names, machine/session identifiers, notes, images and turns are excluded.", bytes.Length, false)]);
 
     public static bool IsAllowed(JsonElement root)
     {
@@ -47,9 +66,20 @@ static class RecoveryFeedback
         var r = root.GetProperty("recovery");
         // UncleanExits (#6741) is optional, so a report stored before it existed stays valid.
         var exits = r.TryGetProperty("UncleanExits", out var count);
-        if (!Fields(r, ["Version", "Stage", "StartedAt", "HangAt", "SecondsStalled", "ExceptionType", "HResult", .. exits ? ["UncleanExits"] : Array.Empty<string>()])
+        // Component (#742) is optional too, and only ever the host or the hook.
+        var component = r.TryGetProperty("Component", out var named);
+        // Frames (#7765) is optional too, and exactly what CrashFrames.Kept writes.
+        var frames = r.TryGetProperty("Frames", out var listed);
+        // Page (#5847) is optional too, and only ever a nav tag or "other".
+        var page = r.TryGetProperty("Page", out var shown);
+        if (!Fields(r, ["Version", "Stage", "StartedAt", "HangAt", "SecondsStalled", "ExceptionType", "HResult",
+                .. exits ? ["UncleanExits"] : Array.Empty<string>(), .. component ? ["Component"] : Array.Empty<string>(),
+                .. frames ? ["Frames"] : Array.Empty<string>(), .. page ? ["Page"] : Array.Empty<string>()])
+            || frames && !CrashFrames.IsAllowed(listed)
+            || page && !(shown.ValueKind == JsonValueKind.String && CrashPage.IsAllowed(shown.GetString()))
             || exits && count.ValueKind != JsonValueKind.Null
-                && !(count.ValueKind == JsonValueKind.Number && count.TryGetInt32(out var n) && n is >= 1 and <= UncleanExitCount.Max)) { return false; }
+                && !(count.ValueKind == JsonValueKind.Number && count.TryGetInt32(out var n) && n is >= 1 and <= UncleanExitCount.Max)
+            || component && !(named.ValueKind == JsonValueKind.String && named.GetString() is HostComponent or HostCrashOffer.HookComponent)) { return false; }
         var duration = r.GetProperty("SecondsStalled");
         var hresult = r.GetProperty("HResult");
         return Text(r.GetProperty("Version"), VersionOf) && Text(r.GetProperty("ExceptionType"), ExceptionType)
@@ -97,7 +127,7 @@ static class RecoveryFeedback
                 or "System.ObjectDisposedException" or "System.TimeoutException" or "System.OutOfMemoryException"
                 or "System.StackOverflowException" or "System.AccessViolationException" or "System.IO.IOException"
                 or "System.OperationCanceledException" or "System.Threading.Tasks.TaskCanceledException"
-                or "System.Runtime.InteropServices.COMException" => type,
+                or "System.Runtime.InteropServices.COMException" or "Microsoft.UI.Xaml.LayoutCycleException" => type,
             _ => null,
         };
     }
