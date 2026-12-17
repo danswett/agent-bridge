@@ -149,9 +149,10 @@ private func peer(_ relay: Relay) async -> (order: SessionOrder, roam: OrderRoam
     await one.roam.tick()
     await two.roam.tick()
     #expect(one.roam.state == .synced && two.roam.state == .synced)
+    // The PWA places c after grouping it; Swift's place keeps an unpinned row in its group, so c moves first.
     let id = try one.order.createGroup("Builds")
-    try one.order.setGroup(key("c"), id)
     #expect(one.order.place(key("c"), near: key("a")))
+    try one.order.setGroup(key("c"), id)
     #expect(one.timers.queue.count == 1, "three edits, one push waiting")
     let before = await relay.orderVersion() ?? 0
     await one.timers.flush()
