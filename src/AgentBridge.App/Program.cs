@@ -55,6 +55,7 @@ public static class Program
             .Run();
 
         var options = AppOptions.Parse(args);
+        CrashLog.Profile = options.Demo ? "demo" : options.Profile;
         if (options.HistoryScrollPreserve) { Paths.DiagnosticRoot = Path.Combine(Path.GetDirectoryName(options.SelfTest!)!, "scroll-preserve-logs"); }
         if (options.LiveListReplay) { Paths.DiagnosticRoot = Path.Combine(Path.GetDirectoryName(options.SelfTest!)!, "live-list-logs"); }
         if (options.WheelNotch) { Paths.DiagnosticRoot = Path.Combine(Path.GetDirectoryName(options.SelfTest!)!, "wheel-notch-logs"); }
@@ -200,7 +201,7 @@ static class Lifecycle
             {
                 throw new InvalidOperationException("The installation root is unavailable.");
             }
-            InstalledHostPath.SetForUser(Path.Combine(root, "current"), installed, VelopackLocator.Current.IsPortable);
+            InstalledHostPath.SetForUser(root, installed, VelopackLocator.Current.IsPortable, AppLog.Write);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException
             or ArgumentException or System.Security.SecurityException or System.ComponentModel.Win32Exception

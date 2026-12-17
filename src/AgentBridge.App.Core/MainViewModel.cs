@@ -286,6 +286,19 @@ public sealed partial class MainViewModel : Observable
     // minutes (#1064); there is no banner. The row is drawn again when the hold starts or ends.
     public Machine? MachineOf(string? key) => machines.FirstOrDefault(m => m.Key == (key ?? Machine.LocalKey));
 
+    // The name shown for a machine by its relay device id, or by a start of it of at least 8 characters that only one
+    // machine's id has (an agent's message label cuts the id short); null for one this app does not list.
+    // Each machine's device id and name, as cards last drew agents' messages with them.
+    string? machineNames;
+
+    public string? MachineNameOf(string id)
+    {
+        if (id.Length < 8) { return null; }
+        var named = machines.Select(m => (Id: m.IsLocal ? LocalMachineId : m.Key, m.Name))
+            .Where(m => m.Id is { } i && i.StartsWith(id, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(m.Name)).Take(2).ToList();
+        return named.Count == 1 ? named[0].Name : null;
+    }
+
     // Adds a machine and its cards; on the UI thread.
     public void Add(Machine m)
     {
@@ -403,6 +416,12 @@ public sealed partial class MainViewModel : Observable
 
     void RefreshLabels()
     {
+        var names = string.Join('\n', machines.Select(m => $"{(m.IsLocal ? LocalMachineId : m.Key)}\t{m.Name}"));
+        if (names != machineNames)
+        {
+            machineNames = names;
+            foreach (var c in byId.Values) { c.MachineNamesChanged(); }
+        }
         foreach (var choice in Machines)
         {
             if (choice.Key is null) { choice.Label = "All machines"; choice.Short = "All"; continue; }
@@ -584,6 +603,8 @@ public sealed partial class MainViewModel : Observable
                 Hook(card);
                 RefreshLabels();
                 fresh = live;
+                // A session new here may have taken a role's seat from the one before it.
+                if (m.Host.Sessions.Complete) { fleet?.ReadSeatsSoon(); }
             }
             if (known) { if (!Unmoved(m, card!, was!)) { RearrangeSoon(); } }
             else
@@ -616,6 +637,7 @@ public sealed partial class MainViewModel : Observable
         Sessions.Remove(card);
         Order.Ended(m.Key, card.Session);
         Rearrange();
+        fleet?.ReadSeatsSoon();
         m.Toasts?.Remove(id);
         RefreshLabels();
         SyncNeedsYou();
@@ -641,6 +663,7 @@ public sealed partial class MainViewModel : Observable
         focusOpens.RemoveWhere(p => p.Machine == m.Key && !byId.ContainsKey(CardKey(p.Machine, p.Session)) && !launchOpens.Contains(p));
         Order.Synced(m.Key, owner.Where(p => p.Value == m).Select(p => p.Key.Id).ToHashSet(StringComparer.Ordinal));
         Rearrange();
+        fleet?.ReadSeatsSoon();
         RestoreSelection(m);
         RefreshLabels();
         Restale(m);
@@ -666,6 +689,8 @@ public sealed partial class MainViewModel : Observable
         foreach (var o in OfflineMachines) { o.Tick(); }
         SyncBanner();
         if (restarting.Count > 0) { SyncMachineRows(); }
+        // The Fleet page reads the roster while it is shown (F2, #7651).
+        if (fleetShown && ticks % RosterEvery == RosterEvery - 1) { _ = ReadRosterAsync(); }
         if (++ticks % 5 == 0)
         {
             foreach (var c in byId.Values) { c.RefreshTimes(); }
