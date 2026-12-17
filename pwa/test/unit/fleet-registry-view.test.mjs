@@ -149,6 +149,20 @@ test('a time without an offset is UTC as in the C#, extra fraction digits are cu
   assert.equal(only().record.seq, 2);
 });
 
+test('a time needs an uppercase T and Z, a real hour and a day that exists in its month', () => {
+  const seen = (lastSeen) => {
+    const view = new FleetRegistryView({ now: () => T0, mono: () => 0 });
+    view.applyGet([{ t: 'registry', known: [{ machine: M, name: 'k', online: false, lastSeen }] }]);
+    return view.snapshot()[0].lastSeen;
+  };
+  assert.equal(seen('2026-11-22T12:00:00Z'), T0);
+  assert.equal(seen('2028-02-29T00:00:00Z'), Date.UTC(2028, 1, 29));
+  for (const bad of ['2026-11-22T24:00:00Z', '2026-11-22t12:00:00Z', '2026-11-22T12:00:00z',
+    '2026-02-30T00:00:00Z', '2026-02-29T00:00:00Z', '2026-13-01T00:00:00Z', '2026-02-30']) {
+    assert.equal(seen(bad), null, bad);
+  }
+});
+
 test('a record whose sessions are missing or not a list is refused, so no row reads a count from it', () => {
   const { view, record, part, known } = setup();
   for (const sessions of [undefined, null, {}]) { view.applyGet([part({ ...record(), sessions }), known()]); assert.equal(view.snapshot()[0].record, null); }
