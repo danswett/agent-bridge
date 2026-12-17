@@ -200,7 +200,9 @@ once the new run is green.
 - D3 (strict): a time bound on the tested base (C3: 24 hours to start, a variable, chosen from a
   day of shadow data), measured at judgement, no overlap exemption, fail closed, a day in shadow
   mode; commits behind are logged, not enforced. Fable: proposed this form (09:37) in place of
-  "at most 3 behind". Eng Lead: agreed (09:38); the limit chosen after shadow is reported to the Chief. It replaces the
+  "at most 3 behind". Eng Lead: agreed (09:38); the limit chosen after shadow is reported to the Chief. The
+  shadow day reports pass rates at 3, 5, 10 and 20 commits and at 4, 8 and 24 hours, so the owner
+  chooses on measurements. It replaces the
   Nov 15 clause, so it goes to the owner, with the trade stated: "tested on exactly the main it
   lands on" needs either a serial lane (one pull request tested and merged at a time, about 37 min
   each, some 40 merges a day against about 115 now) or an organization-owned repository with a
