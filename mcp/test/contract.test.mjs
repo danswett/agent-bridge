@@ -24,6 +24,8 @@ function matchesTools(actual, spec, shared = Boolean(process.env.SLIPGATES_MCP_C
   const expected = [...(!shared && spec.nodeTools ? spec.nodeTools : spec.tools)];
   const authenticated = !spec.hostless && spec.host && spec.host.token !== false && !spec.host.helloError && Boolean(spec.host.principal ?? 'agent:test/1');
   if (shared && authenticated && actual.includes('send_to_agent_session')) expected.push('send_to_agent_session');
+  if (shared && authenticated && spec.host.caps?.includes('sessions.launch'))
+    expected.push(...['resume_agent_session', 'wait_for_launch'].filter((name) => actual.includes(name)));
   assert.deepEqual([...actual].sort(), expected.sort());
 }
 
@@ -156,7 +158,7 @@ async function fakeHost(spec) {
       capabilities: spec.caps ?? [],
     }],
     ['agent.hello', { principal: spec.principal ?? 'agent:test/1' }],
-    ...Object.entries(spec.replies ?? {}),
+    ...Object.entries({ ...spec.replies, ...(process.env.SLIPGATES_MCP_COMMAND ? spec.nativeReplies : {}) }),
   ]);
   const server = net.createServer((socket) => {
     sockets.add(socket);
@@ -176,7 +178,8 @@ async function fakeHost(spec) {
           ? { $error: 'refused' } : answer.get(request.op);
         if (reply === undefined) socket.write(frame({ re: request.id, ok: false, error: 'unknown op' }));
         else if (reply?.$error) socket.write(frame({ re: request.id, ok: false, error: reply.$error }));
-        else socket.write(frame({ re: request.id, ok: true, result: reply }));
+        else socket.write(frame({ re: request.id, ok: true, result: request.op === 'session.launch' && reply?.result
+          ? { ...reply, request: request.data.request } : reply }));
       }
     });
   });
@@ -335,7 +338,7 @@ function matchesStep(result, want, ops, where) {
 }
 
 function stepExpectation(step, shared = Boolean(process.env.SLIPGATES_MCP_COMMAND)) {
-  return !shared && step.nodeExpect ? step.nodeExpect : step.expect;
+  return shared && step.nativeExpect ? step.nativeExpect : !shared && step.nodeExpect ? step.nodeExpect : step.expect;
 }
 
 test('shared reply calls require an unknown-tool error and no host operations', () => {
@@ -388,7 +391,8 @@ for (const spec of contract.cases) {
       for (const [i, step] of (spec.steps ?? []).entries()) {
         const where = `step ${i + 1} (${step.tool})`;
         const before = run.host?.seen.length ?? 0;
-        const result = await callTool(run.client, { name: step.tool, arguments: ids(step.args) });
+        const result = await callTool(run.client, { name: step.tool,
+          arguments: ids(process.env.SLIPGATES_MCP_COMMAND && step.nativeArgs ? step.nativeArgs : step.args) });
         const want = ids(stepExpectation(step));
         const ops = run.host?.seen.slice(before) ?? [];
         matchesStep(result, want, ops, where);

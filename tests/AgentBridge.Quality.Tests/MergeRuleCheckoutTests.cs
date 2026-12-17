@@ -5,10 +5,11 @@ namespace AgentBridge.Quality.Tests;
 [Collection("Reply confirm process state")]
 public sealed class MergeRuleCheckoutTests : GitRepoTestBase
 {
-    [Fact]
-    public void A_locally_modified_linked_profile_source_makes_the_evaluator_dirty()
+    [Theory]
+    [InlineData("src/AgentBridge.Transport/ProfileFolders.cs")]
+    [InlineData("src/AgentBridge.App.Core/SelfTestShard.cs")]
+    public void A_locally_modified_linked_source_makes_the_evaluator_dirty(string linked)
     {
-        const string linked = "src/AgentBridge.Transport/ProfileFolders.cs";
         Commit("evaluator inputs", ("quality/merge-rule.yml", "base: main"), (linked, "original"));
         Git("update-ref", "refs/remotes/origin/main", "HEAD");
         var saved = Directory.GetCurrentDirectory();

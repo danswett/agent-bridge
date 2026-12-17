@@ -9,12 +9,12 @@ public sealed partial class DeliveryLaneSchedulerTests
     static readonly DeliverySender Quality = new("m/quality", "Quality"), Sre = new("m/sre", "SRE");
 
     [Fact]
-    public async Task A_queued_fyi_notice_expires_at_its_ttl_even_while_the_target_is_busy_and_owner_words_never_do()
+    public async Task A_queued_fyi_notice_expires_at_its_ttl_even_while_the_target_is_busy_and_owner_and_system_words_never_do()
     {
         using var f = new Fake(dispatch: true);
         var id = Guid.NewGuid();
         f.Scheduler.Offer(id, "target", Quality, "body", () => true, priority: new("fyi"));
-        f.Add("owner-1", DeliveryClass.Owner);
+        f.Add("owner-1", DeliveryClass.Owner); f.Add("system-1", DeliveryClass.System, "fyi");
         f.Screen = (false, false);
         f.Clock.Advance(TimeSpan.FromMinutes(30) - TimeSpan.FromSeconds(1));
         await f.Next();
@@ -25,6 +25,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal((DeliveryOfferState.Dropped, "ttl"), (status.State, status.Reason));
         Assert.Equal((id.ToString("D"), DeliveryNoticeCause.Expired), Assert.Single(f.Causes));
         Assert.NotEqual(DeliveryState.Dropped, f.Journal.State("target", "owner-1"));
+        Assert.NotEqual(DeliveryState.Dropped, f.Journal.State("target", "system-1"));
     }
 
     // #6415: reliable accepted work never silently expires; only an explicit fyi notice does.
@@ -60,7 +61,8 @@ public sealed partial class DeliveryLaneSchedulerTests
         f.Scheduler.Offer(Guid.NewGuid(), "target", Quality, "live 1", () => true, verifiedPrincipal: Peer);
         f.Scheduler.Offer(Guid.NewGuid(), "target", Quality, "live 2", () => true, verifiedPrincipal: Peer);
         f.Scheduler.Offer(Guid.NewGuid(), "target", Sre, "live 3", () => true, verifiedPrincipal: Peer with { Session = "sess-10" });
-        Assert.Equal(LaneResult.Unconfirmed, await f.Next());
+        // #7798: no key went, so the batch is offered again under fresh ids, behind the live item still queued.
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
         Assert.Equal((1, "live 1  live 2"), (f.Dispatches, f.LastFrame));
         Assert.Equal("q=1 Quality 0 expired 126, SRE 1 expired 64", f.LastSummary);
         Assert.Equal(190, f.Causes.Count(c => c.Cause == DeliveryNoticeCause.Expired));
@@ -69,7 +71,9 @@ public sealed partial class DeliveryLaneSchedulerTests
         // No key went, so the counts are still owed; once keys go they retire.
         f.DispatchResult = new(AnswerOutcome.Delivered);
         Assert.Equal(LaneResult.HandedOff, await f.Next());
-        Assert.Equal(("live 3", "q=0 Quality 0 expired 126, SRE 0 expired 64"), (f.LastFrame, f.LastSummary));
+        Assert.Equal(("live 3", "q=2 Quality 2 expired 126, SRE 0 expired 64"), (f.LastFrame, f.LastSummary));
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(("live 1  live 2", null), (f.LastFrame, f.LastSummary));
         f.Scheduler.Offer(Guid.NewGuid(), "target", Quality, "live 4", () => true, verifiedPrincipal: Peer);
         Assert.Equal(LaneResult.HandedOff, await f.Next());
         Assert.Equal(("live 4", null), (f.LastFrame, f.LastSummary));

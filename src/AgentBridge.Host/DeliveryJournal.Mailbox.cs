@@ -77,7 +77,7 @@ public sealed partial class DeliveryJournal
     }
 
     // Flushed at acceptance, after the payload blob and before `queued` is answered.
-    internal void Mailboxed(DeliveryQueueItem item, string senderClass, string priority, long size)
+    internal bool Mailboxed(DeliveryQueueItem item, string senderClass, string priority, long size, Func<bool>? current = null)
     {
         lock (gate)
         {
@@ -88,7 +88,10 @@ public sealed partial class DeliveryJournal
             var record = Sealed(item.Target, header, "mailboxed", body, new("mailbox", m, senderClass, item.Sender.Id,
                 item.Account, item.Process.Id, item.Process.StartedAt?.UtcTicks, size, Damage: mailboxDamaged ? damage : null));
             if (!Applies(record)) { throw new InvalidOperationException("Mailbox acceptance lacks durable evidence."); }
-            Apply(AppendMailbox(record));
+            if (current?.Invoke() == false) { return false; }
+            Apply(record = AppendMailbox(record));
+            Diagnose(record);
+            return true;
         }
     }
 
@@ -115,6 +118,7 @@ public sealed partial class DeliveryJournal
         var written = members.Select(AppendMailbox).ToArray();
         AppendMailbox(Sealed(session, marker, "batch-commit", "", new("mailbox", Batch: batch)));
         foreach (var r in written) { Apply(r); }
+        foreach (var r in written) { Diagnose(r); }
     }
 
     // Replay applies only authentic records and committed batches. A rejected record holds its UUID and
@@ -308,7 +312,7 @@ public sealed partial class DeliveryJournal
         // The record may have landed: latch like a typed write, so neither route admits until recovery.
         try { append(bytes); }
         catch (Exception x) when (x is IOException or UnauthorizedAccessException or InvalidDataException)
-        { Uncertain = true; log($"delivery journal mailbox write failed ({x.GetType().Name}); no success acknowledgement"); throw; }
+        { Uncertain = true; log($"delivery journal mailbox write failed ({x.GetType().Name}); no success acknowledgement"); DiagnoseFailed(record); throw; }
         return JsonSerializer.Deserialize<DeliveryJournalRecord>(bytes, ProtocolJson.Options)!;
     }
 }

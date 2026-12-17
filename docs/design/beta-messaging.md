@@ -134,8 +134,9 @@ slice after parity is shown, not in the same one.
 
 **Authenticated discovery (#6100).** Plain `hello` deliberately limits an agent process to read/usage capabilities; it is not the
 agent tool inventory. The .NET MCP connection also uses the accepted `agent.hello` session principal and scope: `read`, `read+reply`
-and `read+reply+launch` expose `read_inbox` and `get_launch_options`; only `read+reply+launch` additionally exposes
-`launch_agent_session`, `end_agent_session` and `read_launch_result`. An absent, unknown or `none` scope, a script principal or a
+and `read+reply+launch` expose `read_inbox`, `get_launch_options`, `launch_agent_session` and `read_launch_result`.
+Launch-only discovery uses `session.launch`; it does not add `sessions.launch`, which still requires `read+reply+launch`
+for `end_agent_session`, `resume_agent_session` and `wait_for_launch`. An absent, unknown or `none` scope, a script principal or a
 malformed principal adds none of these tools. This does not advertise `session.reply` or change the plain hello response. Discovery
 is not authorization: the host still checks live credentials, ancestry, grants, policy and capacity at each applicable operation;
 mailbox acknowledgement still waits for the MCP result to flush.
@@ -147,11 +148,12 @@ mailbox acknowledgement still waits for the MCP result to flush.
 | `list_agent_sessions` | `sessions.list` | cwd hidden by default; `scope: "fleet"` is PR5 |
 | `read_agent_session` | `session.get` | |
 | `reply_to_agent_session` | `session.reply` | retired from the .NET server (#6401); agents use `send_to_agent_session` |
-| `launch_agent_session` | `session.launch` | omitted role sends `default` (README) |
-| `read_launch_result` | `launch.status` | |
+| `launch_agent_session` | `session.launch` | .NET sends the native Phase 1 envelope with empty grant, required agent/workspace and optional name; preserves native outcome/registration and exposes `launch_request` for `wait_for_launch`. Held for the host's answer as `fleet launch` is, then an `unconfirmed` result is followed by request id for up to 90 s (`fleet.launch.watch`, which never launches), and a launch its target still calls `starting` (#7799) is said so in `reason`, to follow by the same id. No HA fallback; role is a catalog class. `resume` (a stored session id, with no workspace) reopens that session in its own folder (owner, Dec 15), refused only while it is live. Legacy Node still sends `default` when role is omitted (README). |
+| `read_launch_result` | MCP-local result ledger | Returns only a launch made through this server; no host call. |
 | `get_launch_options` | `launch.options` | |
 | `read_agent_usage` | `usage.get` | only with the exact `usage` capability |
-| `end_agent_session` | `fleet.end`, sending `{version: 1, request, grant: all-zero UUID, session}`; never `session.stop` | **Proposed in agent-bridge PR 4286 (C4-LaunchStop, open when this was written; today Node has seven tools and a test that the surface has no stop tool, #4063); the .NET server must carry it too once it merges. PR7 does not start until PR 4286 has merged.** Input `{session_id: full UUID, request?: UUID}`; a fresh random UUID `request` by default. Needs the `sessions.launch` capability and an agent principal; not listed without a principal. Local refusals, with no pipe call: `session_id` missing or not a full UUID (16-hex short ids refused), a `request` that is not a UUID. Output `{id, request, outcome, reason?}`, `outcome` one of `ended`, `refused`, `unknown`. `unknown` (pipe unavailable, or the host reports unconfirmed) means resend the SAME `request`, never a new one. Host reasons, as `refused` plus `reason`: scope, policy (dirty or unpushed git), kill-switch, bad-argument, duplicate-id, audit-unavailable. All rules are the host's. PR6 to PR8 take its contract cases from PR 4286 |
+| `read_machine_load` | `load.read` | `{machine?}`, an exact device id; this machine's load, or another host's over the end-to-end channel only ([v1-machine-load.md](../protocol/v1-machine-load.md#loadread-the-users-agents-read_machine_load)); needs an accepted principal |
+| `end_agent_session` | `fleet.end`, sending `{version: 1, request, grant: all-zero UUID, session}`; never `session.stop` | **Proposed in agent-bridge PR 4286 (C4-LaunchStop, open when this was written; today Node has seven tools and a test that the surface has no stop tool, #4063); the .NET server must carry it too once it merges. PR7 does not start until PR 4286 has merged.** Input `{session_id: full UUID, request?: UUID, machine?: device id, force?: boolean}` (owner, Dec 15: any session, on this or another of the account's machines; a working one only with `force`); a fresh random UUID `request` by default. Needs the `sessions.launch` capability and an agent principal; not listed without a principal. Local refusals, with no pipe call: `session_id` missing or not a full UUID (16-hex short ids refused), a `request` that is not a UUID. Output `{id, request, outcome, reason?}`, `outcome` one of `ended`, `refused`, `unknown`. `unknown` (pipe unavailable, or the host reports unconfirmed) means resend the SAME `request`, never a new one. Host reasons, as `refused` plus `reason`: working, scope, policy, kill-switch, bad-argument, duplicate-id, audit-unavailable, target-offline, peer-not-trusted. All rules are the host's. PR6 to PR8 take its contract cases from PR 4286 |
 
 Port size: see section 6. Its PRs come before PR3's registration step and are sent to the Engineering Lead as their own estimate.
 
@@ -177,7 +179,7 @@ Each slice ships off or behind its gate and is under the 400-line cap against it
 into the tool surface and the stdio server. PR4 can start once this design merges. **PR3 registers a server in the agent CLIs' own
 configuration**, which changes what every agent session can do and edits files those CLIs own, so it waits for the Chief's or owner's
 approval as well as for the .NET server. It writes no token or credential into the registration (the token stays the session's
-`AGENT_BRIDGE_TOKEN`), and it respects `launch.workerMcp` (launched workers keep no MCP server unless listed). PR4's control only chooses
+`AGENT_BRIDGE_TOKEN`), and it respects `launch.workerMcp` (launched workers keep no MCP server unless listed, except `slipgates` itself, which every worker keeps). PR4's control only chooses
 between `same-person` and `off`; it needs the app's `host.settings` path extended to this key, which PR4 names.
 
 ## 7. Tests first (what each slice proves)

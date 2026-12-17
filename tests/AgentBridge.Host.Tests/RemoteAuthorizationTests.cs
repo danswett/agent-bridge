@@ -436,7 +436,7 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
             LaunchProtocol.Options, LaunchProtocol.Launch, TransferProtocol.Op, TrustProtocol.Answer,
             UsageProtocol.Get, UpdateProtocol.Install, "host.peers.reset", "future.operation",
             // The HA connector's reads are the latest exchange; a session's history is a person's (#292).
-            HistoryProtocol.Op,
+            HistoryProtocol.Op, ThumbnailProtocol.Op,
         })
         {
             await DeniedAsync(channel, op);

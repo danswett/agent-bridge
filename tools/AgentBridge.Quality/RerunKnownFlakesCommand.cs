@@ -13,9 +13,10 @@ static class RerunKnownFlakesCommand
         """;
     internal sealed record Match(string Job, string Test, int Issue);
     internal sealed record Decision(bool Rerun, string? Reason, IReadOnlyList<Match> Matched);
+    const int IssueLimit = 1000;
     static bool Same(string? left, string right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
     static bool Red(string conclusion) => Same(conclusion, "failure") || Same(conclusion, "timed_out");
-    // The typed-delivery contract stays red even with a flake issue (#4791); product-test-retry.ps1 holds the same list.
+    // The typed-delivery contract stays red even with a flake issue (#4791); ProductTestRetry.cs holds the same list.
     static readonly Regex NeverRerun = new(@"(?:^|[.+])TypedDeliveryContract(?:Guard)?Tests\.[^.]+$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
@@ -52,14 +53,16 @@ static class RerunKnownFlakesCommand
             ? $"job '{job}' has an unparsed typed-delivery contract failure line" : null;
     }
 
-    internal static OpenIssue? FindIssue(string test, IReadOnlyList<OpenIssue> issues)
-    {
-        var trust = new FlakeContext("", "", DateTimeOffset.UtcNow, "danswett");
-        var pattern = @"(?<![\w.:/])(?<!\w-)" + Regex.Escape(test) + @"(?!\w|[-/]\w|\.\w)";
-        return issues.FirstOrDefault(issue => (trust.Trusts(issue.Author.ToLowerInvariant()) ||
-            string.Equals(issue.Author, "github-actions", StringComparison.OrdinalIgnoreCase)) &&
-            Regex.IsMatch(issue.Title + "\n" + issue.Body, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
-    }
+    internal static OpenIssue? FindIssue(string test, IReadOnlyList<OpenIssue> issues) =>
+        issues.FirstOrDefault(issue => Trusted(issue.Author) && Names(test, issue.Title + "\n" + issue.Body));
+
+    internal static bool Trusted(string author) =>
+        new FlakeContext("", "", DateTimeOffset.UtcNow, "danswett").Trusts(author.ToLowerInvariant()) ||
+        string.Equals(author, "github-actions", StringComparison.OrdinalIgnoreCase);
+
+    // Whether the text names the test on its own, not as part of a longer name, file or path.
+    internal static bool Names(string test, string text) =>
+        Regex.IsMatch(text, @"(?<![\w.:/])(?<!\w-)" + Regex.Escape(test) + @"(?!\w|[-/]\w|\.\w)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     internal static Decision Decide(IReadOnlyDictionary<string, string[]> failed, IReadOnlyList<OpenIssue> issues)
     {
@@ -135,8 +138,12 @@ static class RerunKnownFlakesCommand
                     if (ContractHold(gh(["api", $"{prefix}/actions/jobs/{job.GetProperty("id")}/logs", "--allow-escape-sequences"]),
                         Text(job, "name")) is { } held) return Leave(held);
                 var issues = OpenIssue.Parse(gh(["issue", "list", "--repo", repository, "--label", FlakeReport.FlakyLabel,
-                    "--state", "open", "--limit", "200", "--json", "number,title,body,author"]));
-                var decision = timeouts.Length > 0 && failed.Count == 0 ? new(true, null, Array.Empty<Match>()) : Decide(failed, issues);
+                    "--state", "open", "--limit", IssueLimit.ToString(CultureInfo.InvariantCulture), "--json", "number,title,body,author"]));
+                var timeoutsOnly = timeouts.Length > 0 && failed.Count == 0;
+                // gh pages the list up to the limit; a list that reaches it may be cut short, so its failures stay red.
+                if (!timeoutsOnly && issues.Count >= IssueLimit)
+                    return Leave($"{issues.Count} open flaky issues reach the list's limit of {IssueLimit}, so the list may be cut short");
+                var decision = timeoutsOnly ? new(true, null, Array.Empty<Match>()) : Decide(failed, issues);
                 if (!decision.Rerun || dryRun) return decision;
                 gh(["run", "rerun", runId.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--failed"]);
                 var evidence = new List<string> { $"Re-ran failed jobs of run {runId} once from attempt=1; GitHub records the next attempt. A repeated failure stays red." };
@@ -174,7 +181,7 @@ static class RerunKnownFlakesCommand
         { output.WriteLine($"rerun-known-flakes: {e.Message}"); return 2; }
     }
 
-    static string ExecuteGh(IReadOnlyList<string> args)
+    internal static string ExecuteGh(IReadOnlyList<string> args)
     {
         var result = GhCli.RunProcess(args, null);
         if (result.Exit != 0) throw new InvalidOperationException($"gh {args[0]} failed ({result.Exit}); no retry was attempted.");

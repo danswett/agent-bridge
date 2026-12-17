@@ -516,12 +516,15 @@ internal static class QuestionMapper
     // listed under the message, each question's under its own text (never one merged list: a
     // description read under the wrong question answers the wrong thing).
     //
-    // Claude's prompt also takes free text ("Type something"), but no field offers it:
-    // agent-ha-bridge's only walk to it overshoots the list by two rows and was never run
-    // against a real question, and a wrong walk answers in the person's name. A prompt
-    // the keys cannot drive at all (no questions, more than the tool's four, or an option
-    // past the ninth that a multi-select can only tick by its digit) is answered at the
-    // machine, as agent-ha-bridge leaves it to the terminal.
+    // Claude's prompt also takes free text ("Type something else", the row after its last option).
+    // A question asked by itself with one choice offers it (#7947, owner Dec 16): that walk was
+    // captured against a live Claude Code 2.1.340 prompt and every key of it is held to the screen
+    // (Delivery's ClaudeOther). No other shape offers it yet: agent-ha-bridge's own walk overshot
+    // the list by two rows and was never run against a real question, a wrong walk answers in the
+    // person's name, and several questions (a tab row and a review screen) and a list of several
+    // choices have not been planned. A prompt the keys cannot drive at all (no questions, more
+    // than the tool's four, or an option past the ninth that a multi-select can only tick by its
+    // digit) is answered at the machine, as agent-ha-bridge leaves it to the terminal.
     public static Question FromClaudeAskUserQuestion(string id, JsonElement input, DateTimeOffset askedAt)
     {
         var fields = new List<Field>();
@@ -564,6 +567,7 @@ internal static class QuestionMapper
             }
         }
         if (fields.Count is 0 or > 4 || Json.IsLossy(input)) { drivable = false; }
+        if (drivable && fields is [{ Type: FieldType.Choice } alone]) { fields[0] = alone with { AllowOther = true }; }
         var message = questions.Count == 0 ? "Claude needs an answer." : string.Join("\n\n", questions);
         return new Question
         {

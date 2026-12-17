@@ -21,7 +21,7 @@ internal sealed partial class MailboxStore
             // exact: mail already due expires first, and the move waits for the next millisecond.
             if (Expire(session, () => new HashSet<Guid>(), out deferred) > 0 || deferred || TtlBatchedNow(session))
             { deferred = true; log("mailbox migration refused: reason=ttlBatch"); return []; }
-            var cutoff = Cutoff();
+            var now = Now();
             var sized = items.Select(x => (x.Item, Name: MailboxSenderClass.Name(x.Class), Size: Charge(x.Item))).ToArray();
             // Only an eligible item may claim room: one that stays typed never trims retained mail.
             var valid = sized.Select(x => OwnerMatches(x.Name, x.Item.Sender) && journal.Migratable(session, x.Item, x.Name) && save(x.Item)).ToArray();
@@ -38,7 +38,7 @@ internal sealed partial class MailboxStore
             }
             log($"mailbox migration: session={session}, moved={moving.Count}, kept={sized.Length - moving.Count}");
             if (moving.Count == 0) { return []; }
-            journal.Migrate(session, moving, cutoff);
+            journal.Migrate(session, moving, (cls, priority, at) => Due(cls, priority, at, now));
             WriteIndex(session);
             return moving.Select(x => x.Item1.Request).ToArray();
         }

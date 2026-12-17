@@ -54,6 +54,9 @@ public sealed partial class SessionView
     // than the view): brought in, the block's start leaving the edge, until B rules on #829.
     static readonly TabLanding Landing = TabLanding.FocusVisible;
 
+    // The reply as it streams: each update reads only what it added past the blocks already closed.
+    readonly MarkdownModel.Growing reply = new();
+
     void ShowResponse(bool reset)
     {
         var card = Card;
@@ -61,7 +64,7 @@ public sealed partial class SessionView
         if (!reset && card == blocksOf && from == blocksFrom) { return; }
         blocksOf = card;
         blocksFrom = from;
-        IReadOnlyList<MdBlock> next = from is null ? [] : MarkdownModel.Parse(from);
+        IReadOnlyList<MdBlock> next = from is null ? [] : reply.Read(from);
         var atEnd = !reset && HistoryAtEnd();
         var offset = ConversationScroll?.VerticalOffset ?? 0;
         var reading = reset || atEnd ? null : ReadingHistory();
@@ -85,7 +88,7 @@ public sealed partial class SessionView
         // Indexes have moved: the anchor taken again once the list has laid them out.
         if (!reset && retained && !ReferenceEquals(leading, blocks.FirstOrDefault()) && !atEnd && !pinEnd && reading is null) { responseAnchors++; }
         anchor = null;
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, TakeAnchor);
+        DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, TakeAnchor);
         // A reply arriving or growing under a view still at the end (#1646); a view a key or focus moved away is left.
         // Retained blocks keep the list's own item anchoring when no stored turn is in view: restoring the
         // pre-trim offset would move the reader on in the response, even if queued before this update (#3576).
@@ -111,7 +114,7 @@ public sealed partial class SessionView
             if (!e.IsIntermediate)
             {
                 anchoring = null; keyTarget = null; CompleteNavigation();
-                if (pinEnd || endLost) { DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FollowPinnedEnd); }
+                if (pinEnd || endLost) { DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FollowPinnedEnd); }
             }
             HistoryScrolled(e.IsIntermediate);
             if (!e.IsIntermediate) { SaveReading(); }
@@ -123,7 +126,7 @@ public sealed partial class SessionView
             panning = false;
             follow.PanEnded();
             // The grip's end follows a pinned end (HoldEnded); a landing short of the end is put back here too, once it is laid out.
-            if (endLost) { DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FollowPinnedEnd); }
+            if (endLost) { DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FollowPinnedEnd); }
         };
         HookConversationInput(scroll);
         ConversationList.LayoutUpdated += OnConversationLaidOut;
@@ -231,7 +234,7 @@ public sealed partial class SessionView
             if (ConversationList.ContainerFromIndex(i) is not null) { laidOut.Add(i); }
         }
         laidOutAtTab = laidOut;
-        DispatcherQueue.TryEnqueue(() => { if (laidOutAtTab == laidOut) { laidOutAtTab = null; } });
+        DispatcherQueue.TryEnqueueGuarded(() => { if (laidOutAtTab == laidOut) { laidOutAtTab = null; } });
     }
 
     // Every focus move in the app, as the focus manager reports it: a link is a text element, not a
@@ -325,7 +328,7 @@ public sealed partial class SessionView
         var direction = forward ? FocusNavigationDirection.Next : FocusNavigationDirection.Previous;
         var waited = 0;
         ConversationBlock? brought = null;
-        DispatcherQueue.TryEnqueue(Bring);
+        DispatcherQueue.TryEnqueue(UiCallbacks.Guarded(Bring));
 
         // The response may change while this waits, even to a new list of blocks, so the block is
         // found again each time; one replaced as the reply streams in gives way to the block Tab now
@@ -348,7 +351,7 @@ public sealed partial class SessionView
             if (ConversationList.ContainerFromIndex(at) is not { } container)
             {
                 // Not laid out yet: again at the next layout, a few times at most.
-                if (++waited < 5 && DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Bring)) { return; }
+                if (++waited < 5 && DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(Bring))) { return; }
                 PassOn();
                 return;
             }
@@ -388,7 +391,7 @@ public sealed partial class SessionView
         var (release, leaving) = HoldFocusScroll(container, source);
         FocusManager.TryFocusAsync(stop, FocusState.Keyboard).Completed = (op, status) =>
         {
-            if (status != AsyncStatus.Completed || !op.GetResults().Succeeded) { DispatcherQueue.TryEnqueue(() => release()); }
+            if (status != AsyncStatus.Completed || !op.GetResults().Succeeded) { DispatcherQueue.TryEnqueueGuarded(() => release()); }
         };
         // Only once focus has moved: the move itself may raise LosingFocus here.
         leaving();
