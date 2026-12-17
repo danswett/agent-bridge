@@ -31,7 +31,7 @@ public sealed partial class FleetList
         return names;
     }
 
-    async Task<object> RolesAsync(JsonElement data, AgentCredential caller, CancellationToken ct)
+    async Task<object> RolesAsync(JsonElement data, Reader caller, CancellationToken ct)
     {
         var roles = RoleView(data);
         if (Seats is null) { throw new InvalidOperationException("refused: fleet.list view roles: this host reads no role seats"); }
