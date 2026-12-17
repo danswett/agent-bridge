@@ -24,6 +24,7 @@ public sealed class LaunchSlotResponderTests : IDisposable
     GrantProcessObservation observation = new(GrantProcessStatus.Live, new(100, Started));
     static readonly DateTimeOffset Started = new(2026, 12, 12, 14, 0, 0, TimeSpan.Zero);
     Action? duringSign;
+    readonly List<string> logs = [];
     string Target => Wire.DeviceId(targetStatic);
 
     public void Dispose() { sourceKey.Dispose(); targetKey.Dispose(); Directory.Delete(folder, true); }
@@ -79,6 +80,8 @@ public sealed class LaunchSlotResponderTests : IDisposable
         if (change == "pid-reused") { observation = new(GrantProcessStatus.Live, new(100, Started.AddMilliseconds(500))); }
         if (change == "unobserved") { observation = new(GrantProcessStatus.Unknown); }
         Assert.Equal(result, Answer(responder, challenge).Result);
+        var why = change switch { "unknown" => "caller-unconfirmed", "pid-reused" or "unobserved" => "caller-process-unobserved", _ => null };
+        Assert.Equal(why is null ? [] : [$"fleet launch {challenge.Binding.RequestId.ToString("N")[..8]}: slot revalidation answers unavailable (cause={why})"], logs);
     }
 
     [Theory]
@@ -92,11 +95,11 @@ public sealed class LaunchSlotResponderTests : IDisposable
     }
 
     [Theory]
-    [InlineData("peer")]
-    [InlineData("binding")]
-    [InlineData("expired")]
-    [InlineData("key")]
-    public async Task A_challenge_from_another_peer_or_for_another_binding_or_late_or_misigned_is_refused(string wrong)
+    [InlineData("peer", "untrusted-peer")]
+    [InlineData("binding", "challenge-target")]
+    [InlineData("expired", "challenge-lifetime")]
+    [InlineData("key", "challenge-signature")]
+    public async Task A_challenge_from_another_peer_or_for_another_binding_or_late_or_misigned_is_refused(string wrong, string cause)
     {
         var (responder, _, challenge, _) = await ForwardedAsync();
         var channel = Channel();
@@ -106,6 +109,8 @@ public sealed class LaunchSlotResponderTests : IDisposable
         using var other = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var signed = LaunchSlotRevalidation.SealChallenge(challenge, new EcdsaEnvelopeSigner(wrong == "key" ? other : targetKey));
         Assert.Equal(Unavailable, Assert.Throws<InvalidOperationException>(() => responder.Answer(channel, Data(signed))).Message);
+        // The wire carries only the fixed code; this host's log names the check.
+        Assert.EndsWith($"refused unavailable (cause={cause})", Assert.Single(logs), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -128,7 +133,8 @@ public sealed class LaunchSlotResponderTests : IDisposable
         var started = Started;
         var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, started, AgentProtocol.ScopeReadReplyLaunch);
         var caller = credentials.Check(token, new ProcessAncestry([new PeerProcess(100, started, "fixture")], true)).Accepted!;
-        var responder = new LaunchSlotResponder(credentials, mode, () => { duringSign?.Invoke(); return Signer(sourceKey); }, clock, _ => observation);
+        var responder = new LaunchSlotResponder(credentials, mode, () => { duringSign?.Invoke(); return Signer(sourceKey); }, clock, _ => observation)
+        { Log = logs.Add };
         var link = new Link(Target);
         var sender = new FleetRemoteLaunchSender(link, credentials, mode, () => Signer(sourceKey), clock) { SlotResponder = responder };
         var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.Empty, "Fixture", "App", "claude", Target: Target, Permissions: "ask", Prompt: "fixture");

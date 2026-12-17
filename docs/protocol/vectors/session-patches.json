@@ -4967,6 +4967,7 @@
                         "value": "gamma"
                       }
                     ],
+                    "allowOther": true,
                     "required": true
                   }
                 ],
@@ -5019,6 +5020,7 @@
                       "value": "gamma"
                     }
                   ],
+                  "allowOther": true,
                   "required": true
                 }
               ],

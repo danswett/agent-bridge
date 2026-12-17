@@ -226,6 +226,25 @@ test('a patch is applied to a copy, never to the session it is on, and a key "__
   assert.throws(() => applyPatch(held, 2, patch), { message: PatchReasons.notOnHeld });
 });
 
+test('a patch copies only what it changes (#7846): held stays as it was, even when the patch fails part way, and the rest is shared', () => {
+  const held = session('s1', {
+    activity: { response: 'a', tools: { last: 'x' } }, question: { id: 'q1', text: 'Go?' },
+    subagents: [{ id: 'd1', status: 'working', detail: { n: 1 } }, { id: 'd2', status: 'idle' }],
+  });
+  const before = structuredClone(held);
+  const patch = readPatch({ id: 's1', base: 1, set: { activity: { tools: { last: 'y' } } }, append: { activity: { response: 'b' } },
+    subagents: { set: [{ id: 'd1', detail: { n: 2 } }] } });
+
+  const applied = applyPatch(held, 1, patch);
+
+  assert.deepEqual(held, before);
+  assert.deepEqual([applied.activity.response, applied.activity.tools.last, applied.subagents[0].detail.n, applied.subagents[0].status], ['ab', 'y', 2, 'working']);
+  assert.equal(applied.question, held.question);
+  assert.equal(applied.subagents[1], held.subagents[1]);
+  assert.throws(() => applyPatch(held, 1, readPatch({ id: 's1', base: 1, set: { activity: { response: 'c' } }, append: { title: 'more' } })), { message: PatchReasons.notAMerge });
+  assert.deepEqual(held, before);
+});
+
 test('a full snapshot with a session the client could not read is not the whole list, and is never resumed from', async () => {
   const store = new SessionsStore();
   const t = fakeTransport();

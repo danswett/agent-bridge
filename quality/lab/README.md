@@ -46,8 +46,7 @@ Where this file and those comments disagree, the comments win and this file is f
 | Admission of lab evidence | Quality alone | Quality |
 | Audio-endpoint acceptance (§12) | **Unbuilt**: future, separate and non-gating; no lab machine has a proven audio endpoint | Engineering |
 
-The catalog's `lab-e2e-simulated` stays `planned` and `lab-e2e-agents` stays `partial` (the
-shadow soak, not this lab) until a scenario runs here.
+The catalog's `lab-e2e-simulated` and `lab-e2e-agents` stay `planned` until a scenario runs here.
 
 Beta step 4 requires a published host supporting `AGENT_BRIDGE_PROFILE_ROOT`; older
 hosts fail before sign-in rather than touching the normal identity. The source archive,
