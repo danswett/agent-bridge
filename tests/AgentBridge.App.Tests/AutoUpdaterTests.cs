@@ -531,10 +531,20 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         updater.KeepsHostRunning = true;
         await StartOldHostAsync();
         processes.OnStart = () => throw new InvalidOperationException("the launch failed");
+        // As on a starved runner (#8229): the stopped host is still going after the failed start, and the manager's looks
+        // at it timed out until then, so a look after the failure finds it answering. The start is owed all the same.
+        var going = new TaskCompletionSource();
+        host.HoldStop = going;
+        managerConnect = ct => host.Sent(HostOps.Stop).Count == 1 && processes.Started.Count == 0
+            ? Task.FromException<LocalChannel>(new TimeoutException("the look timed out"))
+            : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
 
         await QuietTicksAsync();
-        await Wait.UntilAsync(() => processes.Started.Count == 1, "the first start", TimeSpan.FromSeconds(30));
+        Assert.Single(processes.Started);
         Assert.Single(host.Sent(HostOps.Stop));
+        going.SetResult();
+        await host.GoneAsync();
+        await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the stopped host seen gone", TimeSpan.FromSeconds(30));
 
         processes.OnStart = () => host.Start();
         if (stoppedSince) { await manager.StopAsync(); }
@@ -546,11 +556,11 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             Assert.Single(processes.Started);
             return;
         }
-        await Wait.UntilAsync(() => processes.Started.Count == 2, "the start tried again", TimeSpan.FromSeconds(30));
+        await Wait.UntilAsync(() => log.Any(l => l.Contains("is started again", StringComparison.Ordinal)), "the start tried again", TimeSpan.FromSeconds(30));
 
+        Assert.Equal(2, processes.Started.Count);
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.Empty(host.Sent(HostOps.Restart));
-        Assert.Contains(log, l => l.Contains("is started again", StringComparison.Ordinal));
     }
 
     // The slot switch still waits for the quiet moment: a turn running holds it.
@@ -747,6 +757,54 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.NotEmpty(host.Sent(HostOps.ProbeHold));
         Assert.Empty(host.Sent(HostOps.Stop));
         Assert.Empty(processes.Killed);
+    }
+
+    // U9 (#6842): a slot install with too little disk is deferred, recorded as low-disk, without a failure's backoff.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_slot_install_without_disk_space_is_deferred_as_low_disk()
+    {
+        updater.KeepsHostRunning = true;
+        await StartAsync();
+        await auto.TickAsync();
+        updater.ApplyFails = new LowDiskException("Not enough disk space to install the update (needs 1.2 GB, has 300 MB).");
+
+        Assert.Contains("Not enough disk space", await auto.RestartToUpdateAsync());
+        Assert.False(updater.Applied);
+        Assert.Equal((UpdateOutcome.Refused, SlotDiskBudget.LowDisk), (auto.State.Last!.Outcome, auto.State.Last.Code));
+        Assert.Null(prefs.UpdateRetryAt);
+        Assert.Equal("0.2.0", auto.Pending);
+        Assert.Contains(log, l => l.Contains("reason=low-disk", StringComparison.Ordinal));
+    }
+
+    // U9 (#6842): an automatic install deferred for low disk waits, doubling, before it tries again, not at every poll.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_low_disk_deferral_is_not_tried_again_at_every_poll()
+    {
+        InstallBetweenTurns();
+        updater.KeepsHostRunning = true;
+        var attempts = 0;
+        updater.OnApply = () => attempts++;
+        updater.ApplyFails = new LowDiskException("Not enough disk space to install the update (needs 1.2 GB, has 300 MB).");
+        await StartAsync(null, Make.Session("s1", SessionStatus.Idle));
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.SettleFor);
+        await Wait.UntilAsync(() => attempts == 1, "the first low-disk deferral", TimeSpan.FromSeconds(10));
+
+        for (var i = 0; i < 9; i++)
+        {
+            time.Advance(TimeSpan.FromMinutes(1));
+            await auto.TickAsync();
+        }
+        Assert.Equal(1, attempts);
+        Assert.Null(prefs.UpdateRetryAt);
+
+        updater.ApplyFails = null;
+        time.Advance(UpdateBackoff.First);
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.SettleFor);
+        await Wait.UntilAsync(() => updater.Applied, "the install tried again once the wait is over", TimeSpan.FromSeconds(10));
     }
 
     [Fact]
