@@ -784,8 +784,11 @@ async Task<int> ServeAsync(HostHandover handover)
         // #7509 gpt P1: a headless session's credential is rooted at its keeper; its replies are claimed against its discovered Copilot runtime.
         Incarnation = caller => AgentBridge.Host.Lite.ReplyMarkers.ProvenIncarnation(caller, source.ProcessOf, ProcessChain.Read),
     };
+    // The doorbell names its senders from the fleet roster, which is built later; until then it reads the count.
+    AgentBridge.Host.Fleet.RelayFleetRoster? mailboxNames = null;
     var liteDeliver = AgentBridge.Host.Lite.LiteComposition.Create(source, replies, Fenced(OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens()), () => HostSettings.CurrentAgentMessaging(identity.Folder), () => liteMode.On, () => identity.Account?.AccountId, launcher, identity.Folder, identity.Key, Log, drivers, deliveryGate, ServeReadOnly,
-        options.CopilotHome, OperatingSystem.IsWindows() ? new TargetGuard() : null, processes, inputOwnership, inboxDelivery.ReplyAsync, diagnosticsJournal);
+        options.CopilotHome, OperatingSystem.IsWindows() ? new TargetGuard() : null, processes, inputOwnership, inboxDelivery.ReplyAsync, diagnosticsJournal,
+        senderNames: (sender, session) => mailboxNames?.PublishedName(sender, session));
     // S6: the lane pump stops draining once a stop holds the delivery fence (or a restart commits), never before: a refused stop
     // leaves the host running and the pump must go on. It and its composition end with the host run, the pump first.
     plannedStops.StopHeld = () => liteDeliver.Pump?.BeginStop();
@@ -1262,6 +1265,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var fleetRoster = new AgentBridge.Host.Fleet.RelayFleetRoster(fleetTrust.Membership, accountGate: samePcPin.AccountGate, currentAccount: () => identity.Account?.AccountId) { ReadMetrics = rosterReads };
     var liteRegistry = new AgentBridge.Host.Fleet.RelayFleetRoster(accountGate: samePcPin.AccountGate, currentAccount: () => identity.Account?.AccountId,
         verifiedHealth: fleetTrust.VerifiedRoster, checkpointPath: Path.Combine(identity.Folder, "fleet-reader-checkpoint.json")) { ReadMetrics = rosterReads };
+    mailboxNames = liteRegistry;
     rosterStatsView = () => rosterStats.Read(rosterReads, liteRegistry.PublishedMachines);
     rosterBand = now => new(AgentBridge.Host.Fleet.RosterStats.Band(rosterStats.Read(rosterReads, liteRegistry.PublishedMachines)), now);
     diagnostics.BindRoster(() => AgentBridge.Host.Fleet.RosterStats.Diagnostics(rosterStats.Read(rosterReads, liteRegistry.PublishedMachines)));
