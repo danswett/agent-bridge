@@ -29,6 +29,8 @@ public sealed class HostControlOptions
     public Func<IReadOnlyList<JsonElement>>? Crashes { get; init; }
     // host.roster.stats: RosterStats as read now; null where this host keeps none.
     public Func<object?>? RosterStats { get; init; }
+    // host.audit.acknowledge (#7041 A3): forgive the audit's known gap; null where this host keeps no audit.
+    public Func<object>? AcknowledgeAudit { get; init; }
     // Who can sign an agent in here from their device (#972), given the app's device id: read-only,
     // for the app's Settings. Null where nothing says.
     public Func<string?, SignInDevices>? SignInDevices { get; init; }
@@ -383,6 +385,8 @@ public sealed class HostControl
                 return options.RosterStats?.Invoke() ?? throw new InvalidOperationException("this host keeps no roster stats yet");
             case HostOps.Crashes:
                 return new HostCrashesResult(options.Crashes?.Invoke() ?? []);
+            case HostOps.AuditAcknowledge when options.AcknowledgeAudit is not null:
+                return options.AcknowledgeAudit();
             case HostOps.EnrollDescribe when options.EnrollDescribe is not null:
                 var (descriptor, refusal) = options.EnrollDescribe();
                 return new { device = descriptor is null ? (JsonElement?)null : JsonSerializer.Deserialize<JsonElement>(descriptor), refusal };
