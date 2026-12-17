@@ -37,7 +37,7 @@ public static class ConfigCommands
         "usage.publish", "usage.intervalSeconds", "usage.idleIntervalSeconds", "usage.copilotAccounts",
         "devBox.keepAwake", "devBox.intervalMinutes", "mcp.shim",
         "agentMessaging.remote", "agentMessaging.scope", "agentMessaging.allowAllTargets", "agentMessaging.allowAllTargetSessions", "agentMessaging.allowAllLaunchedTargets", "agentMessaging.laneDelivery", "agentMessaging.claudeBusyQueue", "agentMessaging.copilotBusyQueue", "security.roster", "messageDelivery.mailbox", "messageDelivery.ttlMinutes",
-        "review.consumer", "review.families", "review.models",
+        "review.consumer", "review.families", "review.models", "review.workspace",
     ];
 
     static readonly string[] AgentKeys = ["path", "model", "effort", "context", "models", "efforts", "contexts", "extraArgs"];

@@ -175,4 +175,18 @@ public sealed class ReviewSettingsTests
             Assert.NotEmpty(problems);
         }
     }
+
+    [Fact]
+    public void The_reader_workspace_is_an_optional_label_and_a_bad_one_turns_the_consumer_off()
+    {
+        Assert.Null(Read("""{"consumer":true,"models":{"gpt":"g","claude":"c"}}""").Settings.Workspace);
+        Assert.Equal("reviews", Read("""{"consumer":true,"models":{"gpt":"g","claude":"c"},"workspace":"reviews"}""").Settings.Workspace);
+        foreach (var bad in new[] { "\"\"", "\" reviews\"", "7", "\"a\\u0001b\"", $"\"{new string('w', 129)}\"" })
+        {
+            var (settings, problems) = Read($$"""{"consumer":true,"models":{"gpt":"g","claude":"c"},"workspace":{{bad}}}""");
+            Assert.False(settings.Consumer, bad);
+            Assert.Null(settings.Workspace);
+            Assert.Contains(problems, p => p.StartsWith("review.workspace", StringComparison.Ordinal));
+        }
+    }
 }
