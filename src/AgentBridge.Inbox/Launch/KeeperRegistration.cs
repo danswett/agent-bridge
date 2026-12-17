@@ -50,7 +50,10 @@ public sealed class KeeperRegistration(HeadlessLaunch launch, KeeperSpawner spaw
     public async Task<string?> RegisterAsync(Guid requestId, Guid nonce, KeeperProcess? client, CancellationToken ct = default)
     {
         if (client is null) { return NotSpawned; }
-        var replay = store.Launch(requestId) is { Keeper: { } committed } && committed == client.Identity;
+        var row = store.Launch(requestId);
+        // A given-up row (inbox-contract §7.6) admits no keeper; its late original, refused for what it is, exits.
+        if (row is { GivenUp: true }) { return LaunchRow.GiveUpCode; }
+        var replay = row is { Keeper: { } committed } && committed == client.Identity;
         if (!replay && !await spawner.SpawnedAsync(requestId, nonce, client, ct)) { return NotSpawned; }
         return launch.Register(requestId, nonce, client.Identity);
     }

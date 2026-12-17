@@ -520,6 +520,9 @@ public sealed partial class FleetPublisherTests
         public IReadOnlyList<Session> Snapshot() { BeforeSnapshot?.Invoke(); Snapshots++; return Sessions.ToArray(); }
         public SessionList List(string? cursor = null) => new(Snapshot(), 0);
         public Session? Get(string id) => Sessions.Find(s => s.Id == id);
+        // The form before the client budget, where a test needs it to differ from Get's.
+        public Func<string, Session?>? Unbudgeted { get; set; }
+        public Session? GetUnbudgeted(string id) => Unbudgeted is { } full ? full(id) : Get(id);
         public SessionSubscription Subscribe()
         {
             var subscription = new SessionSubscription(new SubscribeResult(0, Sessions.Count), s => Subscriptions.Remove(s));

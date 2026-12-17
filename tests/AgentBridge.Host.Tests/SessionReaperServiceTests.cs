@@ -152,6 +152,32 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Assert.DoesNotContain(log, line => line.Contains("private"));
     }
 
+    // A cycle whose evidence read fails still prunes by the settings it read, so failed cycles never fill the receipt budget,
+    // and only the reaper's own fixed fault messages are named.
+    [Theory]
+    [InlineData("native discovery changed", true)]
+    [InlineData("private fixture detail", false)]
+    public async Task A_failed_evidence_read_still_prunes_receipts_and_names_only_fixed_faults(string message, bool named)
+    {
+        var receipts = Directory.CreateDirectory(Path.Combine(folder, "reaper", "receipts")).FullName;
+        for (var i = 0; i < 256; i++)
+        {
+            var file = Path.Combine(receipts, Guid.NewGuid().ToString("N") + ".json");
+            File.WriteAllText(file, "{}");
+            File.SetLastWriteTimeUtc(file, clock.GetUtcNow().UtcDateTime.AddMinutes(i - 300));
+        }
+        await using var service = Service(_ => throw new InvalidDataException(message));
+        for (var cycle = 0; cycle < 3; cycle++)
+        {
+            var result = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+            Assert.Equal(named ? $"evidence unavailable (InvalidDataException: {message}); all sessions kept"
+                : "evidence unavailable (InvalidDataException); all sessions kept", result.Problem);
+            Assert.True(File.Exists(Path.Combine(receipts, result.Id + ".json")));
+        }
+        Assert.Equal(256, Directory.GetFiles(receipts, "*.json").Length);
+        Assert.DoesNotContain(log, line => line.Contains("private", StringComparison.Ordinal) || line.Contains("retention full", StringComparison.Ordinal));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
