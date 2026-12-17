@@ -74,6 +74,32 @@ public sealed class FeedbackInboxRunOnceTests
         Assert.Empty(store.Unclassified);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(404)]
+    [InlineData(429)]
+    [InlineData(503)]
+    public async Task A_missing_key_or_a_throttled_or_unreachable_vault_retries(int status)
+    {
+        Sealed("bundle-1");
+        Assert.Equal(FeedbackInboxRunOnce.Retry, await Failing(new Azure.RequestFailedException(status, "vault said no")));
+        Assert.Empty(store.Unclassified);
+    }
+
+    [Fact]
+    public async Task A_vault_that_denies_the_worker_the_key_is_a_configuration_error_named_without_vault_details()
+    {
+        Sealed("bundle-1");
+        var denied = new Azure.RequestFailedException(403, $"Forbidden: {Vault}secrets/{Secret} tenant 11111111-2222-3333-4444-555555555555");
+        Assert.Equal(FeedbackInboxRunOnce.Denied, await Failing(denied));
+        Assert.Empty(store.Unclassified);
+        Assert.Equal("feedback inbox: denied, this worker's identity may not read the recipient key; grant it access (not retried)",
+            output.ToString().Trim());
+    }
+
+    Task<int> Failing(Exception error) =>
+        FeedbackInboxRunOnce.RunAsync(Settings(), blobs, (_, _, _) => Task.FromException<FeedbackInboxRunOnce.VaultSecret?>(error), store, output);
+
     [Fact]
     public void Only_https_endpoints_and_the_custody_names_parse()
     {

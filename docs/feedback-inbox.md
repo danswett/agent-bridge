@@ -123,8 +123,10 @@ recorded public key. The secret must carry content type `x25519-raw-base64url` a
 stops the run before anything is filed. Every bundle is filed as a private issue through `FeedbackGitHubPrivateStore`;
 there is no public issue store and no receipt store, so each run reads every stored bundle again and the private store
 files each one once. The workflow's concurrency group keeps one writer. It prints one fixed line and exits 0 (done),
-1 (failed: names the exception type only), 2 (usage), 3 (paused: the repository is public) or 4 (unavailable for now:
-pending bundles retry at the next run). It never prints decrypted content, a key or an exception message.
+1 (failed: names the exception type only), 2 (usage), 3 (paused: the repository is public), 4 (unavailable for now:
+pending bundles retry at the next run; a missing secret, Key Vault throttling, 5xx or an unreachable vault) or 5 (denied:
+Key Vault returned 403 for the recipient key, so the worker's identity lacks permission on it; a configuration error that
+no retry fixes, printed as a fixed line without the vault, key URL or tenant). It never prints decrypted content, a key or an exception message.
 
 When `FEEDBACK_SCREENSHOTS_DIR` is set and the run's `GITHUB_SERVER_URL`, `GITHUB_REPOSITORY` and `GITHUB_RUN_ID` are
 present, each report it files with a top-level `screenshotPng` (a valid PNG of at most 1 MiB) is written there as
