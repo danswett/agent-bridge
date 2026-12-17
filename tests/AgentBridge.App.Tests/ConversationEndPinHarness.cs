@@ -54,6 +54,15 @@ namespace Microsoft.UI.Xaml
     }
 }
 
+namespace AgentBridge.App
+{
+    // The app's guard for timer ticks (UiCallbacks.Ticks): in the harness, the tick itself.
+    static class UiCallbacks
+    {
+        public static EventHandler<object> Ticks(EventHandler<object> tick) => tick;
+    }
+}
+
 namespace Microsoft.UI.Dispatching
 {
     public enum DispatcherQueuePriority { Low }
@@ -63,6 +72,9 @@ namespace Microsoft.UI.Dispatching
         readonly Queue<Action> pending = [];
         public bool TryEnqueue(Action action) { pending.Enqueue(action); return true; }
         public bool TryEnqueue(DispatcherQueuePriority priority, Action action) => TryEnqueue(action);
+        // The app's guarded posts (UiCallbacks): the harness runs them as posted.
+        public bool TryEnqueueGuarded(Action action) => TryEnqueue(action);
+        public bool TryEnqueueGuarded(DispatcherQueuePriority priority, Action action) => TryEnqueue(action);
         public List<DispatcherQueueTimer> Timers { get; } = [];
         public DispatcherQueueTimer CreateTimer() { var timer = new DispatcherQueueTimer(); Timers.Add(timer); return timer; }
         public void Drain() { while (pending.TryDequeue(out var action)) { action(); } }
@@ -277,6 +289,8 @@ namespace AgentBridge.App
             public Protocol.Session Session { get; set; } = Make.Session(Id);
             public string? LiveTurn => Session.Activity.Turn;
             public bool ResponseTruncated => Session.Activity.ResponseTruncated == true;
+            public string? MachineNameOf(string id) => null;
+            public int MachineNames => 0;
         }
         sealed record ProbeRow(string Key);
         sealed class ProbeList : Microsoft.UI.Xaml.FrameworkElement

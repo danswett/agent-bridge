@@ -20,12 +20,17 @@ param relayPrincipalId string
 @description('Create the role seat table (roleSeatsV1) and give the relay read and write on it alone.')
 param roleSeats bool = false
 
+@description('Create the review record table (reviewRecordsV1) and give the relay read and write on it alone.')
+param reviewRecords bool = false
+
 @description('Tags for every resource.')
 param tags object
 
 var container = 'roster'
 var devicesContainer = 'devices'
 var seatTable = 'roleseats'
+var reviewTable = 'reviewrecords'
+var tablesOn = roleSeats || reviewRecords
 
 var roles = {
   // Read, write and delete blobs: given on the one container only.
@@ -135,7 +140,7 @@ resource devicesAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
 
 // Role seats (src/AgentBridge.Relay/TableRoleSeatStore.cs): one small row per seat plus a fence row per account, under a
 // partition that is an HMAC of the account id, rewritten in entity-group transactions. The relay never creates the table.
-resource tableService 'Microsoft.Storage/storageAccounts/tableServices@2023-05-01' = if (roleSeats) {
+resource tableService 'Microsoft.Storage/storageAccounts/tableServices@2023-05-01' = if (tablesOn) {
   parent: account
   name: 'default'
   properties: {
@@ -158,7 +163,25 @@ resource seatsAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (
   }
 }
 
+// Review records (src/AgentBridge.Relay/TableReviewRecordStore.cs): a row per repository, pull request, head and family, plus
+// webhook delivery and review-needed rows, under the same HMAC partition and fence as the seats. The relay never creates it.
+resource reviews 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-05-01' = if (reviewRecords) {
+  parent: tableService
+  name: reviewTable
+}
+
+resource reviewsAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (reviewRecords) {
+  name: guid(reviews.id, relayPrincipalId, roles.tableDataContributor)
+  scope: reviews
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.tableDataContributor)
+    principalId: relayPrincipalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
 output accountUrl string = account.properties.primaryEndpoints.blob
 output container string = container
-output tableEndpoint string = roleSeats ? account.properties.primaryEndpoints.table : ''
+output tableEndpoint string = tablesOn ? account.properties.primaryEndpoints.table : ''
 output seatTable string = roleSeats ? seatTable : ''
+output reviewTable string = reviewRecords ? reviewTable : ''

@@ -12,14 +12,13 @@
           "json": {
             "token": "abat1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
           }
+        },
+        {
+          "name": "by-ancestry",
+          "json": {}
         }
       ],
       "refused": [
-        {
-          "name": "missing-token",
-          "json": {},
-          "refusedBy": "parse"
-        },
         {
           "name": "wrong-type-token",
           "json": {
@@ -28,6 +27,30 @@
           "refusedBy": "parse"
         }
       ]
+    },
+    "AgentHelloPending": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "not-discovered-yet",
+          "json": {
+            "retryAfterMs": 500,
+            "pending": true
+          }
+        },
+        {
+          "name": "wrong-type-retryAfterMs",
+          "json": {
+            "retryAfterMs": "many",
+            "pending": true
+          },
+          "reads": {
+            "retryAfterMs": 0,
+            "pending": true
+          }
+        }
+      ],
+      "refused": []
     },
     "AgentHelloResult": {
       "direction": "host",
