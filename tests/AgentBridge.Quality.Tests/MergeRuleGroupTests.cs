@@ -96,7 +96,19 @@ public sealed class MergeRuleGroupTests
         { Repository(null, Entry(1, 7, Group1)), "no entry in main's merge queue is built on" },
         { Repository(null, Entry(1, 8, Group1), Entry(2, 7, Group2)), "the queue ref names #8, but" },
         { Repository(101, Entry(1, 7, Group1), Entry(2, 8, Group2)), "lists 101 entries" },
+        // Fails closed: an empty queue, or a PR head pushed to a queue-named branch (no entry is built on it).
+        { Repository(null), "no entry in main's merge queue is built on" },
+        { Repository(1), "lists 1 entries" },
     };
+
+    [Fact]
+    public void A_pr_head_pushed_to_a_queue_named_branch_fails_the_group()
+    {
+        // #8 is queued, but the CI run is on #8's own head, not the group commit GitHub built for it.
+        var (success, verdict) = Judge(Repository(null, Entry(1, 8, Group2)), sha: new string('a', 39) + "8");
+        Assert.False(success);
+        Assert.StartsWith("no entry in main's merge queue is built on ", verdict, StringComparison.Ordinal);
+    }
 
     [Theory]
     [MemberData(nameof(NotGreen))]
