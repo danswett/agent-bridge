@@ -371,7 +371,7 @@ manual rehearsal to the automated tests.
 
 Every suite requires `validation_plan: native` or `ha-compatibility`; missing or unknown values fail the catalog check.
 This reports scope only (`validationPlan` in selected/skipped suite JSON): no selection, ring, command, job or gate changes.
-The six HA-only suites are `homeassistant`, `ha-integration`, `ha-contract-drift`, `ha-contract-fixtures`, `migrate-rollback` and `shadow-soak`; shared rehearsal and native checks remain `native`.
+The five HA-only suites are `homeassistant`, `ha-integration`, `ha-contract-drift`, `ha-contract-fixtures` and `migrate-rollback`; shared rehearsal and native checks remain `native`.
 
 One selector, `tools/AgentBridge.Quality` (`agent-bridge-quality select`), serves both ring 0 on a
 laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a change needs. Its
@@ -670,13 +670,15 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      repeating the same mirror. Downloads get three attempts on Azure and six on Canonical, with 5/20/30-second backoff, and from the second attempt on Canonical apt is given the next listed mirror (the list is rotated).
      Updates get an initial attempt plus three retries with 15/30/60-second backoff for
      classified network errors and HTTP 429; this also admits transient errors from the
-     runner's existing `https://packages.microsoft.com/` feed, only during updates.
+     runner's existing `https://packages.microsoft.com/` feed, only during updates. On GitHub-hosted
+     runners the action moves the image's `microsoft-prod` source aside for its download and puts it back
+     after it (main run 49821222700: its index answered 403); none of the packages comes from it.
      Exhausted throttling or Microsoft-feed errors fail closed, even with cached debs,
      without switching Ubuntu mirrors. Mixed signature, hash, lock or other fatal errors
      still fail immediately. Canonical gets the same bounded network
      retries, then fails loudly with the attempt log; it never switches back to Azure.
      Archives only: cached apt lists are never restored. Every run requires live signed
-     `apt-get update` with runner keys, including Microsoft's feed; failed updates never install.
+     `apt-get update` with runner keys, including Microsoft's feed where it stays (self-hosted); failed updates never install.
      On non-forced hits, apt `--print-uris` with SHA256 and an empty archive directory supplies
      authenticated sizes/hashes. Verify ALL required debs, then copy ONLY those for `apt-get install --no-download`.
      Missing/invalid archives, weak hashes or planning failure discard the cache for authenticated downloads.
@@ -805,7 +807,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    an owner or Chief call, may dispatch `critical-release` with a reason. A `release=dev` or `release=train` dispatch
    of `ci.yml` on main is the release dispatch (validation-rings design §3.10): before any build, the plan job's
    guard refuses it unless that commit's `ci.yml` push run and its `Full <sha>` run (not skipped or cancelled) are
-   green, the latest finished daily `schedule` run isn't red, and the commit isn't already the latest release; `dev`
+   green, the latest finished daily `schedule` run isn't red (one red only on the waived win-arm64 legs, #2454, isn't), and the commit isn't already the latest release; `dev`
    is also refused once 4 `dev` or `critical` releases are running, succeeded or published (a red run whose `publish`
    job succeeded) in the last 24 hours (`critical` counts but is never refused; `train` doesn't count). Under the
    publish lock, `publish` checks again: main's head must be the commit or one whose R0 and R1 passed, and the commit
@@ -848,7 +850,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    Green evaluator/bot credit is insufficient; missing proof holds the PR.
    Reader requirements below describe policy, not complete technical enforcement.
    - **PR size cap (machine-enforced):** `size_cap` in [`merge-rule.yml`](merge-rule.yml)
-     sets sensitive soft/hard 400/460 and non-sensitive 800/920 WHOLE (trial to Dec 8).
+     sets sensitive soft/hard 400/520 and non-sensitive 800/920 WHOLE (owner Dec 15: sensitive
+     builders target 460 and aim for 250-400; do not split below 200; grants only for
+     deletion-heavy or mechanical changes).
      WHOLE is additions plus deletions against the merge base, including tests/docs/carried
      unmerged work, not per-push totals. Main-merge lines are excluded by the three-dot
      comparison; the body must separate them and readers read the own delta.
@@ -1563,9 +1567,13 @@ unset or non-`true` keeps all Ubuntu shards hosted without changing Windows rout
 No variable or provisioning is changed here. Windows on Arm and the entire `app` job stay hosted.
 
 **Main control-plane priority** ([issue 6146](https://github.com/danswett/agent-bridge/issues/6146)):
-main push `plan` and Merge rule's `backstop` require
+main push `plan`, `quality-gate` and Merge rule's `backstop` require
 `[self-hosted, windows, x64, ab-ci, ab-ci-main]` when `AB_CI_SELF_HOSTED=true`.
-They do not wait for hosted PR capacity or the hosted inventory job. PR planning stays hosted;
+They do not wait for hosted PR capacity or the hosted inventory job. `quality-gate` holds only `github.token`
+(Eng, Dec 14: a self-hosted job holds no secret and runs only for a push to main); before that move it queued
+about 27 min behind a merge burst's hosted jobs while `main_green` waited on it. Its steps are pwsh, which both
+pools have. On main's pool a failure builds the waiver in a clean workspace through the runner's NuGet mirror.
+PR gates and `app-gate` stay hosted. PR planning stays hosted;
 the App-key-bearing `evaluate` job also stays on a fresh GitHub-hosted `ubuntu-latest` machine.
 Runner labels do not prevent same-repository PR workflows from selecting persistent runners.
 Main-only checkout, workspace cleaning and the protected environment do not remove earlier job state.
@@ -1592,6 +1600,7 @@ shell settings in `CachePolicy.PlanningScripts`. Those scripts disable servers o
 entrypoint and invoke only the prebuilt Quality DLL afterwards. New or modified scripts, including
 variable-held executables without literal `dotnet` text, require cleanup until the whole script is
 reviewed and its fingerprint deliberately updated. Line endings and outer whitespace are normalized.
+`quality-gate` (a push to main) follows the same contract, with its scripts fingerprinted beside planning's.
 Other reused jobs still require final cleanup.
 
 * **The routing guard is required** (the repository is public and the runners persist). A job takes `ab-ci` only for a
@@ -1677,6 +1686,10 @@ start within about a minute; a queue that grows is the signal to add runners or 
   whole solution's test step comes too close to its 20 minute limit. Nothing has to be set on a machine;
   `AB_TEST_THREADS` (1 to 999) overrides N, and any other value fails the step. Hosted runs are unchanged, and no other
   step of the job is capped by this.
+  A self-hosted Linux runner (`ab-ci-linux`, #7594) can't read physical cores or those folders, and three projects
+  at full width per runner timed out real-time test backstops there. Its shard runs one project at a time, and each
+  test host gets `DOTNET_PROCESSOR_COUNT` = the CPUs .NET sees (cgroup quota and affinity applied) divided by the
+  `Runner.Listener` processes on the host, never under 1 or over 4. `AB_TEST_THREADS` overrides it as on Windows.
 
 `ProductTrx.Read` in `tools/AgentBridge.Quality` is the reusable native reader/classifier
 for `product-test-retry`, now called directly by `ci.yml`'s hosted ARM leg. Sharded legs
@@ -1875,7 +1888,7 @@ sets review depth by risk, effective 2026-11-05 12:27 PT:
 
 | What the PR touches | Required review |
 |---|---|
-| A `sensitive_paths` match in [`merge-rule.yml`](merge-rule.yml), a security title or label, or production auth, delivery or lifecycle code | **ENTIRE:** every resulting file, read to EOF after CI is green |
+| A `sensitive_paths` match in [`merge-rule.yml`](merge-rule.yml), a security title or label, or production auth, delivery or lifecycle code | **ENTIRE:** every resulting file, read to EOF |
 | Other production code, at first review | **FULL:** the diff plus every changed file in full |
 | A re-push after a CLEAN review | **Delta:** the diff since the last CLEAN head, plus a whole read of only the files touched since |
 | A test-only or docs-only re-push | Delta only |
@@ -1889,6 +1902,11 @@ Reduced depth alone carries neither CI nor a commit status. Copilot and Codex
 are optional everywhere; never request, wait for or depend on them.
 Every head needs the required CI/checks, finding dispositions, resolved threads and
 its own posted independent receipts. Retained evidence belongs in those receipts.
+A reader may post an exact-head receipt while that head's CI is still pending (Chief
+override, 2026-12-15 20:49 PT); only the "after CI is green" ordering is gone. The
+receipt names that exact head, and a new push voids it; retained evidence can only
+support a new receipt naming the new head. Merge still needs every required check
+green plus merge-rule; a receipt never substitutes for CI.
 Quality classifies sensitivity with the evaluator: one ordinary family, two sensitive
 families; both read security-subject docs in full and verdicts name the exact head.
 
@@ -1970,6 +1988,17 @@ post-receipt --pr <N> --head <40-lowercase-hex> --comment-url <PR-comment-URL>
 network access. It records approved evidence, not review or merge authorization.
 Effects are never retried automatically; a transport failure is unconfirmed.
 Failed token revocation fails the command even when posting succeeded.
+
+After a stack rebase (GitHub's "Rebase stack" or an auto-retarget), `post-receipt --pr <N>
+--head <new-head> --carry-from <old-head> --old-base <old-parent-head> --new-base <new-base>
+[--git-dir <clone>]` carries a layer's receipts when its own diff is byte-identical: the
+verbatim `git patch-id` of old-base..old-head must equal new-base..new-head, both bases
+must be ancestors of their heads, and the PR's base must be the new base now. It then
+re-posts the newest poster receipt in each context from the old head on the new head,
+with the same comment link and " (carried from <old8>)" appended. It refuses, and posts
+nothing, when any carried receipt is not success, links another PR, or the new head
+already has a poster's receipt. Any change to the layer's own diff needs fresh reads.
+Merge-rule and arm-check stay exact-head: they read the carried statuses like any other.
 The PowerShell publisher and its script tests are retired. CI's `post-receipt`
 suite runs `ReceiptCommandTests` and `ReceiptWorkflowTests` with fake HTTP and a
 throwaway key; it never publishes receipts or reads an authorized host's key.
@@ -2024,7 +2053,8 @@ but no `auto_arm.last_slice_label` (`last-slice`); when either receipt present (
 `independent-review-2`) isn't clean, or an unresolved review thread's first comment
 contains `P1`; for a new, copied or renamed-in `.ps1`, or a `.ps1` edit that adds lines; over 460
 WHOLE (additions plus deletions), or 600 for a fix round (an allowed poster's receipt on an earlier
-commit of `history`), never more; on a hold label; and, for a sensitive change (a
+commit of `history`), each lowered to merge-rule's `size_cap` hard limit for the change's class
+(520 for a sensitive change), never more; on a hold label; and, for a sensitive change (a
 `sensitive_paths` match on a current or previous path, or merge-rule's security marks), unless
 both receipts are clean. Clean is matched positively (fail closed): state success, a description
 starting with the context's `auto_arm.receipt_prefixes` entry (only ever `gpt-` and `claude-sonnet-`),
@@ -2477,9 +2507,9 @@ so the name reads `unknown`.
 
 ## 6. The lab: disposable machines
 
-Today `build/rehearsal-azure-vmw.ps1` and `build/shadow-soak-vm.ps1` build and drive two
+Today `build/rehearsal-azure-vmw.ps1` builds and drives two
 Windows VMs well: idempotent, `az vm run-command` instead of SSH, snapshots, auto-shutdown,
-one secret DPAPI-protected. The lab generalizes them rather than replacing them.
+one secret DPAPI-protected. The lab generalizes it rather than replacing it.
 
 The contract agreed on #357 and #736 (ownership, v1 and v2 coverage, `result.json`, outcomes,
 lifecycle, evidence) and what of it exists are in [lab/README.md](lab/README.md), which wins
@@ -2604,14 +2634,14 @@ State (2026-11-04): the lab's contract is agreed and written down
 2 and 4. SRE owns the fleet, images, lab environment, PPE, cut and promotion they feed
 (#590, #451). Built: the nightly flake hunt (item 6, #509). Partial: a
 draft of item 1's provisioning step that refuses to apply, checked against a stand-in `az`
-(`lab-scripts`); `lab-e2e-agents` only as the shadow soak. Unbuilt: the rest of items 1–5.
+(`lab-scripts`). Unbuilt: the rest of items 1–5.
 What blocks the first run is listed in [lab/README.md §10](lab/README.md#10-before-anything-runs).
 
 1. `quality/lab/`: fleet, `run.ps1` and the `lab` OIDC environment, starting from the
    rehearsal scripts. Add Linux, Arm64 and Windows 10.
 2. Simulated agents (`tests/AgentBridge.AgentSim`) and `lab-e2e-simulated` on every OS.
 3. `agent-drift` nightly.
-4. `lab-e2e-agents`: the soak driver as a scenario runner on test accounts.
+4. `lab-e2e-agents`: a scenario runner for the real agents on test accounts.
 5. `perf-host` corpus replay and `perf-relay-load` on staging; `relay-dast`; fuzz targets.
 6. The flake record (the nightly flake hunt, done in #509, read each Monday in the weekly
    report on #357) and the selection-miss report.

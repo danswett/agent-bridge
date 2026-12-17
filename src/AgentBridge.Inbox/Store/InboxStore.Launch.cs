@@ -153,6 +153,32 @@ public sealed partial class InboxStore
         return true;
     });
 
+    // An app update's stop: every given keeper still registered to its named session is suspended in one transaction, or none is. Busy: the
+    // first of those sessions with a turn in flight (a live dispatch claim, or an operation admitted to its runtime and not yet processed);
+    // the update then waits. Once suspended no claim is made for the session (Transition), so no turn starts before its keeper ends.
+    public (string? Busy, IReadOnlyList<Guid> Suspended) SuspendAll(IReadOnlyCollection<(Guid Request, string Keeper)> keepers) => Progress(() =>
+    {
+        using var t = Begin();
+        var named = keepers.Select(k => Launch(k.Request) is { Registered: true, Session: { } session } row && row.Keeper == k.Keeper
+            ? (k.Request, k.Keeper, session) : default).Where(k => k.session is not null).ToList();
+        if (named.FirstOrDefault(k => InFlight(k.session)) is { session: { } busy }) { return (busy, (IReadOnlyList<Guid>)[]); }
+        foreach (var (request, keeper, session) in named)
+        {
+            Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", request, $"{LaunchRow.SuspendedMark} {session}", Guid.NewGuid(),
+                $"{keeper} {session}");
+        }
+        Commit();
+        return ((string?)null, (IReadOnlyList<Guid>)[.. named.Select(k => k.Request)]);
+    });
+
+    bool InFlight(string session) => Scalar<long>("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND" +
+        " (r.state IN ($1, $2, $3) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))", session, (int)Contract.ReceiptState.ProviderAdmitted,
+        (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied, (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching) > 0;
+
+    // Transition: a dispatch claim (queued, made reconciling) on a session whose launch is suspended or failed to resume.
+    bool ClaimHeld(Guid operationId) => Scalar<long>("SELECT count(*) FROM operations o JOIN launches l ON l.keeper IN ($1 || ' ' || o.session, $2 || ' ' || o.session)" +
+        " WHERE o.id = $0", operationId, LaunchRow.SuspendedMark, LaunchRow.FailedMark) > 0;
+
     public IReadOnlyList<(Guid Request, string Session)> SuspendedLaunches() => Rows($"SELECT request, keeper FROM launches WHERE keeper LIKE '{LaunchRow.SuspendedMark} %'",
         r => (r.GetGuid(0), r.GetString(1)[(LaunchRow.SuspendedMark.Length + 1)..]));
 

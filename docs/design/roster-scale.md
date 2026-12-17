@@ -152,6 +152,26 @@ a linear oracle over 1,500 sessions on ten machines, including incomplete/offlin
 neighbors and both name gates. Twenty bounded authenticated/audited discovery
 samples assert p95 <300 ms; they exclude transport and live hosts.
 
+### Roster performance and reliability stats (owner, Dec 15)
+
+Every roster read and every `fleet.list` and `fleet.find` call is counted with its outcome, so a
+miss is a rate (85 misses of N reads), not a bare count. The host keeps, since it started: reads,
+successes, misses by the fixed causes below, and read latency p50/p95; `fleet.list` calls, OK
+calls, slow calls (250 ms or more) and latency; `fleet.find` calls by outcome (`found`,
+`notFound`, `registryIncomplete`, `cancelled`, `unavailable`, ...) and latency; launches the
+roster refused, by `roster-<cause>`; publications and their delay from a change to its put
+(p50/p95); and, from the roster as last published (not counted as a read), machines, online,
+machines with a record, and record staleness (median and maximum, seconds). Percentiles cover
+the last 1,024 values of each. Nothing names an account, machine, session or message.
+
+`agent-bridge-host roster stats [--json] [--profile <name>]` reads them from the running host
+(`host.roster.stats`, any local caller). Every 10 minutes the host writes one fixed-key line for
+the fleet telemetry collector: `roster stats: reads= read_ok= read_miss= miss_<cause>=…
+read_p50_ms= read_p95_ms= list= list_ok= list_slow= list_p50_ms= list_p95_ms= find=
+find_<outcome>=… find_p50_ms= find_p95_ms= refused= refused_<cause>=… published=
+publish_p50_ms= publish_p95_ms= machines= online= records= stale_p50_s= stale_max_s=`, with `-`
+for a value not yet known. Counts are cumulative since the host started.
+
 ### Relay-local read miss accounting (first slice of 5563)
 
 The relay-local `RelayFleetRoster` now counts whole-view and exact-ID reads,
