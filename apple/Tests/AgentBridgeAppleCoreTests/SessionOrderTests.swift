@@ -357,3 +357,15 @@ func aFailedLoadNeverOverwritesTheSavedOrderOnceStorageRecovers(change: String) 
     let goneShown = order.neighbours(key("gone")) != nil
     #expect(!goneShown)
 }
+
+@Test func permuteReordersOnlyTheShownRowsAndKeepsHiddenSlots() {
+    let order = SessionOrder()
+    let all = [entry("a", 5), entry("b", 4), entry("c", 3), entry("d", 2)]
+    _ = order.arrange(all)
+    _ = order.arrange([all[0], all[2]])
+    #expect(!order.permute([key("a"), key("b")], to: [key("b"), key("a")]))
+    #expect(order.permute([key("a"), key("c")], to: [key("c"), key("a")]))
+    #expect(ids(order.arrange(all).sessions) == ["c", "b", "a", "d"])
+    order.sort = .recent
+    #expect(!order.permute([key("a"), key("b")], to: [key("b"), key("a")]))
+}
