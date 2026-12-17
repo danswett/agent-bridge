@@ -432,6 +432,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // ---- launch.options ----
 
+    bool CodexHeadless(Launcher launcher, string executable) =>
+        launcher.Id == "codex" && options.HeadlessCodexOn?.Invoke() == true && !HeadlessStart.Shim(executable);
+
     public async Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => (await OptionsResolvedAsync(cancellationToken)).Options;
 
     public async Task<LaunchOptions> NewLaunchOptionsAsync(CancellationToken cancellationToken = default) =>
@@ -498,8 +501,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 NeedsPrompt = l.NeedsPrompt ? true : null,
                 OneShot = l.Id == "copilot" && Config.Agent(l.Id).ExtraArgs.Count == 0 ? true : null,
                 // X4: which agents this host would start headless now, each by its own switch, and that a headless Codex may plan.
-                Headless = options.Headless is { Composed: true } && (l.Id == "copilot" ? options.HeadlessOn?.Invoke() == true : l.Id == "codex" && options.HeadlessCodexOn?.Invoke() == true) ? true : null,
-                Plan = l.Id == "codex" && options.Headless is { Composed: true } && options.HeadlessCodexOn?.Invoke() == true ? true : null,
+                // Codex only where the launcher would run it: a script shim is refused at dispatch, so it is not offered (review of #8078).
+                Headless = options.Headless is { Composed: true } && (l.Id == "copilot" ? options.HeadlessOn?.Invoke() == true : CodexHeadless(l, executables[l.Id])) ? true : null,
+                Plan = options.Headless is { Composed: true } && CodexHeadless(l, executables[l.Id]) ? true : null,
             });
         }
 
@@ -1227,7 +1231,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             locator.ChildPath(), ReplyUrl());
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
-        if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
+        // Copilot's token is Copilot's. A Codex launch is not put to the account check, so it has no override to set, and without
+        // one a token the host process itself inherited went on to the keeper and to Codex: taken out by name (review of #8078).
+        if (codex) { environment[CopilotLaunchAccount.Variable] = null; }
+        else if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
         if (dispatch is not null && Unsettled(plan) is { } unsettled) { return Refused(unsettled); }
         if (ct.IsCancellationRequested) { return Refused(Withdrawn); }
         Action<string>? auditRegistered = null;

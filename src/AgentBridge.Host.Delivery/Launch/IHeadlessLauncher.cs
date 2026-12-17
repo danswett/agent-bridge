@@ -43,6 +43,8 @@ public sealed record HeadlessSuspended(Guid Key, string Session, string Director
 public sealed record HeadlessStart(LaunchRequest Request, Guid Key, string Peer, string Directory, string Copilot, string? Model,
     bool AllowAll, IReadOnlyDictionary<string, string?> Environment)
 {
+    // A script shim (.cmd, .bat) is not something a keeper can run as its runtime. One check, for what is offered and what is dispatched.
+    public static bool Shim(string path) => Path.GetExtension(path) is var e && (e.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || e.Equals(".bat", StringComparison.OrdinalIgnoreCase));
     // The keeper named its session (its first keeper.session ack, a late one too): LaunchService follows the session's registration.
     public Action<string>? Committed { get; init; }
     // The keeper is gone without naming a session: nothing was started, and what the launch prepared is given up.

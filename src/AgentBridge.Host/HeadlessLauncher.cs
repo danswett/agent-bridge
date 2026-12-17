@@ -182,14 +182,15 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public KeeperRegistration? Registration() => Compose()?.Registration;
 
     // What a registered keeper is told (none of it secret), known after a host restart so a keeper that outlived it registers again.
-    // The codex path is named only when it is one a keeper can run (CodexRunnable): never a shim, never a guess.
+    // The codex path is named only when it is one a keeper can run (CodexRunnable): never a shim, never a guess. And only while the
+    // person's switch is on: off, Codex is not looked for and a keeper is told nothing of it (review of #8072).
     public KeeperHostDetails? Details() =>
-        account() is { Length: > 0 } signedIn && copilot() is { Length: > 0 } cli ? new(signedIn, root, cli, CodexRunnable(codex())) : null;
+        account() is { Length: > 0 } signedIn && copilot() is { Length: > 0 } cli ? new(signedIn, root, cli, codexEnabled() ? CodexRunnable(codex()) : null) : null;
 
     // The Codex executable, when it is one: a full path to something that is not a script shim.
     internal static string? CodexRunnable(string? path) =>
         path is { Length: > 0 } && Path.IsPathFullyQualified(path) && !IsShim(path) ? path : null;
-    static bool IsShim(string path) => Path.GetExtension(path) is var e && (e.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || e.Equals(".bat", StringComparison.OrdinalIgnoreCase));
+    static bool IsShim(string path) => HeadlessStart.Shim(path);
 
     // Why a headless Codex launch cannot be started on this host now; null when it can.
     string? CodexRefusal(HeadlessStart start) =>

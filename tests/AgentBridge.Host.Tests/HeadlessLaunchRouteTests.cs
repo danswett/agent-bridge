@@ -106,8 +106,22 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var start = Assert.Single(taken.Seen);
         Assert.Equal(("codex", planning, true, Config().Workspaces[0].Path), (start.Agent, start.Plan, start.AllowAll, start.Directory));
         Assert.EndsWith("codex.exe", start.Copilot, StringComparison.OrdinalIgnoreCase);
-        Assert.False(start.Environment.ContainsKey("COPILOT_GITHUB_TOKEN"));
+        // Taken out by name, not merely left unset: the keeper's environment is the host's own plus these, so a token the host
+        // process inherited would otherwise reach the keeper and Codex (review of #8078).
+        Assert.True(start.Environment.TryGetValue("COPILOT_GITHUB_TOKEN", out var token) && token is null);
         Assert.Empty(starter.Specs);
+    }
+
+    // The launcher always refuses a script shim, so a host whose Codex is one must not offer headless or Plan for it (review of #8078).
+    [Theory]
+    [InlineData(@"C:\fake\codex.cmd")]
+    [InlineData(@"C:\fake\codex.BAT")]
+    public async Task Headless_and_plan_are_not_offered_for_a_codex_that_is_a_script_shim(string shim)
+    {
+        locator.Installed["codex"] = shim;
+        var options = await Launcher(Config(), headless: new Taken(), headlessOn: () => true, headlessCodexOn: () => true).OptionsAsync();
+        var codex = options.Agents.Single(a => a.Id == "codex");
+        Assert.Equal(((bool?)null, (bool?)null, true), (codex.Headless, codex.Plan, options.Agents.Single(a => a.Id == "copilot").Headless));
     }
 
     public static TheoryData<string, string> CodexRefused => new()

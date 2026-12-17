@@ -79,6 +79,9 @@ public sealed class HeadlessLauncherTests : IDisposable
         // A Copilot launch beside them is spawned exactly as it always was: no agent, no mode on its command line.
         Assert.DoesNotContain(spawned[2].Arguments, a => a is "--agent" or "--mode");
         Assert.Equal(new KeeperHostDetails("acct", root, @"C:\fake\copilot.exe", @"C:\fake\codex.exe"), headless.Details());
+        // With the person's switch off, Codex is installed all the same and a keeper is told nothing of it (review of #8072).
+        codexOn = false;
+        Assert.Equal(new KeeperHostDetails("acct", root, @"C:\fake\copilot.exe"), headless.Details());
     }
 
     public static TheoryData<string, string> CodexNotStarted => new()
