@@ -592,6 +592,7 @@ public sealed partial class MainWindow : Window
 
     internal void LayoutCycled()
     {
+        RelayoutAfterCycle();
         if (placedAfterCycle || placementFile is null) { return; }
         placedAfterCycle = true;
         DispatcherQueue.TryEnqueueGuarded(DispatcherQueuePriority.Low, () =>
@@ -609,6 +610,25 @@ public sealed partial class MainWindow : Window
     }
 
     void Place() => Place(WindowPlacement.Load(placementFile));
+
+    // MITIGATION (#7529): a cycle abandons the layout pass it was raised in, and may leave nothing to ask for another, so a
+    // window resized in that pass could keep drawing only the part laid out before it (the rest black). Once the failed
+    // pass has gone, the whole window is measured and arranged again.
+    bool relayoutQueued;
+
+    void RelayoutAfterCycle()
+    {
+        if (relayoutQueued) { return; }
+        relayoutQueued = true;
+        DispatcherQueue.TryEnqueueGuarded(DispatcherQueuePriority.Low, () =>
+        {
+            relayoutQueued = false;
+            if (Content is not UIElement root) { return; }
+            root.InvalidateMeasure();
+            root.InvalidateArrange();
+            AppLog.Write("layout cycle: the window is laid out again");
+        });
+    }
 
     void Place(WindowPlacement? saved)
     {

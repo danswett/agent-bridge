@@ -115,7 +115,8 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
     private protected LaunchService Launcher(LaunchConfig config, TimeSpan? wait = null, IWorktreeUsage? usage = null, Func<DateTime>? now = null, SessionTransfers? transfers = null, ISessionFetcher? fetcher = null, AttachmentStore? attachments = null, TimeSpan? readyWait = null, IAgentHaBridgeProbe? gate = null, TimeSpan? trustConfirm = null, TimeSpan? follow = null, IntakeState.AgentHomes? homes = null, ILaunchCredentials? credentials = null, ILaunchAccount? account = null, IDiagnosticsJournal? journal = null,
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
         string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null,
-        Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null, Func<bool>? headlessOn = null, Func<bool>? agentsOn = null)
+        Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null, Func<bool>? headlessOn = null, Func<bool>? agentsOn = null,
+        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<string, bool>? agentExcludedWorkspace = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
@@ -123,6 +124,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         {
             MachineName = machineName,
             CoordinatorRoles = coordinatorRoles is null ? null : () => coordinatorRoles,
+            AgentExcludedWorkspace = agentExcludedWorkspace,
             AgentLaunchOn = agentLaunchCheck ?? (agentLaunchOn is null ? null : () => agentLaunchOn.Value),
             AgentsOn = agentsOn,
             Time = time ?? clock,
@@ -160,6 +162,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             Headless = headless,
             HeadlessOn = headlessOn,
             InputOwnership = inputOwnership,
+            CurrentWorkspaces = currentWorkspaces,
         }, log: Log, attachments: attachments, credentials: credentials, account: account);
     }
 
@@ -378,6 +381,18 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var args = Assert.Single(starter.Specs).Arguments;
         Assert.Equal(["alpha"], Denied(args));
         Assert.Contains("--disable-builtin-mcps", args);
+    }
+
+    [Fact]
+    public async Task A_worker_for_any_role_keeps_the_slipgates_messaging_server_so_it_can_send_and_reply()
+    {
+        OwnerMcp("alpha", "slipgates");
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App", Role = "default" };
+
+        await Launcher(Config(c => c with { WorkerMcp = new Dictionary<string, IReadOnlyList<string>> { ["default"] = [] } })).LaunchAsync(request, "phone");
+
+        var args = Assert.Single(starter.Specs).Arguments;
+        Assert.Equal(["alpha"], Denied(args));
     }
 
     [Fact]
@@ -1513,6 +1528,83 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         // Live now: not on the list, and not resumed on top of itself.
         Assert.Equal(("refused", "that session is already running; two agents on one session would corrupt it"), Pair(await LaunchAsync(ch, new { resume = Id })));
         Assert.Single(starter.Specs);
+    }
+
+    // Owner (Dec 15, Phase 1): an agent's ungranted fleet launch reopens a stored session in its own folder, as a person's resume does (no fresh
+    // worktree is asked for); one that is live is refused, saying so.
+    [Fact]
+    public async Task An_agents_fleet_launch_resumes_a_stored_session_in_place_and_never_a_live_one()
+    {
+        const string Id = "57575757-5757-4575-8575-575757575757";
+        Resumable(Id, app, "Ship the release");
+        var launcher = Launcher(Config());
+        LaunchRequest Resume() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" };
+        var started = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Started, Id), (started.Outcome, started.Session));
+        Assert.Equal((app, Id), (starter.Specs[0].WorkingDirectory, starter.Specs[0].Arguments[1]));
+        var again = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Refused, "that session is already running; two agents on one session would corrupt it"), (again.Outcome, again.Reason));
+        Assert.Single(starter.Specs);
+    }
+
+    // Self-review (Dec 15): an agent's resume still honours the person's agent workspace exclusions, for the workspace its folder is in.
+    [Fact]
+    public async Task An_agents_resume_into_a_workspace_excluded_for_agents_is_refused_scope()
+    {
+        const string Id = "58585858-5858-4585-8585-585858585858";
+        Resumable(Id, app, "Ship the release");
+        var launcher = Launcher(Config(), agentExcludedWorkspace: _ => true);
+        var refused = await launcher.LaunchWorkerAuditedAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" },
+            "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Refused, "scope"), (refused.Outcome, refused.Reason));
+        Assert.Empty(starter.Specs);
+    }
+
+    // Self-review (Dec 15): a resume names no workspace, so its folder's approval is asked again at dispatch; one removed while it waited starts nothing.
+    [Fact]
+    public async Task An_agents_resume_whose_workspace_is_removed_before_dispatch_is_refused()
+    {
+        const string Id = "59595959-5959-4595-8595-595959595959";
+        Resumable(Id, app, "Ship the release");
+        var workspaces = Config().Workspaces;
+        var removed = false;
+        var launcher = Launcher(Config(), currentWorkspaces: () => removed ? [] : workspaces);
+        var refused = await launcher.LaunchWorkerAuditedAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" },
+            "agent:worker", _ => _ => { }, () => { removed = true; return null; });
+        Assert.Equal((LaunchOutcome.Refused, "workspace"), (refused.Outcome, refused.Reason));
+        Assert.Empty(starter.Specs);
+    }
+
+    // Self-review (Dec 15): an agent's resume is audited (intent before start, terminal on registration) and fails closed as its new launch does.
+    [Fact]
+    public async Task An_agents_resume_is_audited_and_an_unwritable_audit_starts_nothing()
+    {
+        const string Id = "60606060-6060-4606-8606-606060606060";
+        Resumable(Id, app, "Ship the release");
+        var launcher = Launcher(Config());
+        LaunchRequest Resume() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" };
+        var refused = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => null, () => null);
+        Assert.Equal((LaunchOutcome.Refused, "the launch audit could not be written durably"), (refused.Outcome, refused.Reason));
+        Assert.Empty(starter.Specs);
+        var intents = 0;
+        var started = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => { intents++; return _ => { }; }, () => null);
+        Assert.Equal((LaunchOutcome.Started, 1), (started.Outcome, intents));
+    }
+
+    // Self-review (Dec 15): a fleet worker an agent resumes in place stays a fleet worker (its earlier records superseded); a session a person
+    // ever launched keeps that history and is never taken over.
+    [Theory]
+    [InlineData("fleet", true)]
+    [InlineData(null, false)]
+    public async Task An_agents_resume_of_a_fleet_worker_keeps_it_a_fleet_worker_and_never_takes_over_a_persons(string? earlier, bool fleetWorker)
+    {
+        Resumable(FleetId, app, "A builder");
+        Earlier(earlier);
+        var launcher = Launcher(Config());
+        var started = await launcher.LaunchWorkerAuditedAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = FleetId, Permissions = "ask" },
+            "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Started, FleetId), (started.Outcome, started.Session));
+        Assert.Equal(fleetWorker, launcher.IsFleetWorker(FleetId, source.ProcessOf(FleetId)));
     }
 
     [Fact]

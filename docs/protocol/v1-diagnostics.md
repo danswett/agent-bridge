@@ -58,6 +58,7 @@ Result: a `DiagnosticsSnapshot`, written in camelCase with enum names in camelCa
 | `holds` | `readOnly` is one of `none`, `configReadOnly`, `configProblem`, `agentHaBridge` or `other`. `discoveryHeld` lists the agent kinds whose sessions are being held. Reason text stays on the machine. Whether agent-ha-bridge is running comes from the last check something else made (a hello, the hello watch every 10 seconds, or an action). A read never makes a check of its own and never waits on one. With no check in the last 30 seconds, and no read-only setting, `readOnly` is `null` with `readOnlyMissing: "notStarted"`, never `none`. When the last check could not tell, it is `null` with `readOnlyMissing: "failed"`, never `agentHaBridge` |
 | `readiness` | `checkedAt`, and up to 8 `agents`. Each has an `id` (`copilot`, `claude`, `codex` or `other`), a validated `version`, the states of `installation`, `versionCheck`, `hooks`, `authentication` and `activation`, and `lastHookHandledAt`. `omitted` counts any agents beyond 8. Labels, folders, executables and details are never included |
 | `journal` | See below |
+| `roster` | Optional; absent from an older host and until the roster's figures are bound. The roster's own figures since `since` (host start), which the roster itself never carries (it carries the band word only): `reads` and `readMisses`, `listCalls`, `listFailed` and `listSlow`, `findCalls`, `refused` (launch refusals the roster caused), `published`, each with its p95 in milliseconds (`readP95Ms`, `listP95Ms`, `findP95Ms`, `publishP95Ms`), and `machines`, `online` and `staleMaxS` (seconds) from the roster as last published. Every member is sent; a figure with nothing measured, or no roster yet, is `null`. Counts only: miss causes, find outcomes and refusal causes are summed, and no machine, session or account is included |
 
 `host.pathState` is optional (absent on older hosts): `clear`, `overflow`,
 `unavailable` or `unknown`. It reports the startup PATH check, not a new environment
@@ -133,6 +134,33 @@ launcher list (agency 1, copilot 2, claude 3, codex 4), or none for an unknown a
 duration. A repeat of a request answered from the remembered outcome adds nothing, and neither does
 a request that is invalid or blocked before it runs. The journal never records the workspace, the
 prompt, the reason or an exception.
+
+The host also records each live message delivery step its delivery journal makes durable (#737 S3):
+`DeliveryStage` for progress and `DeliveryRefused` when a message stops. The code is the lane times
+100 plus a closed reason: lane 1 is typed into the session, 2 is a mailbox, 3 is a mailbox's doorbell.
+
+| Recorded | Kind, stage | Outcome |
+| --- | --- | --- |
+| Queued (typed queue or mailbox) | `DeliveryStage`, `Queued` | `Ok` |
+| Typed into the session | `DeliveryStage`, `Typed` | `Ok` |
+| Delivered, or the mailbox read | `DeliveryStage`, `Confirmed` | `Ok` |
+| Not confirmed in time | `DeliveryStage`, `Confirmed` | `TimedOut` |
+| Refused when offered (lane 2 when the mailbox store refused it, otherwise lane 1) | `DeliveryRefused` | `Refused` |
+| Given up (dropped) | `DeliveryRefused` | `Cancelled` |
+| Delivery journal could not write, on any lane | `DeliveryRefused` | `Failed` (reason 2); a typed message already handed to the session is instead `Confirmed`, `TimedOut` with reason 2 |
+| Doorbell rung, settled | `DeliveryStage`, `Typed`, `Confirmed` | `Ok` (a re-ring for still-unread mail an earlier ring announced is reason 18, stale retry) |
+| Doorbell retired | `DeliveryStage`, `Handled` (lane clear, reason 19), or `DeliveryRefused` | `Ok` or `Cancelled` |
+
+Reasons: 0 none, 1 unconfirmed, 2 journal unavailable, 3 expired, 4 superseded, 5 target ended,
+6 revoked, 7 payload unavailable, 8 invalid body, 9 no dispatcher, 10 authority changed, 11 lane
+stopped, 12 invalid durable binding, 13 queue unavailable, 14 priority refused, 15 too large to
+verify, 16 purged, 17 account changed, 18 stale retry, 19 lane clear, 20 not typed, 21 low disk,
+22 store full, 23 mailbox unavailable, 99 other. Typed
+and mailbox records have the time since the message was accepted; doorbell records have none.
+Replay after a restart records nothing. Repeats are capped: at most 3 of the same kind, outcome,
+code and stage, 12 `Ok` records and 12 others in any 10 minutes, so routine progress never crowds
+out a failure; the rest are dropped. The
+journal never records the session, the sender, the request, the reason's wording or the message.
 
 The Windows app's crash records go to the app's own journal file, which is not part of this snapshot.
 The same file holds `UpdateStep` records from the app's updater (#737 S5), one for each step:

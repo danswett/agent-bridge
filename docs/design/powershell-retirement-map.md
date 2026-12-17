@@ -241,10 +241,8 @@ The [inventory's task/payload rows][tasks] are the canonical detailed evidence.
 | Source / task family | Replacement boundary or disposition |
 |---|---|
 | `build/shadow-week.ps1`: `AgentBridgeShadowHost_<sid>`, `AgentBridgeShadowRun_<sid>` | Native isolated job lifecycle; preserve backup, failure rollback and prior task state. |
-| `build/shadow-soak-vm.ps1`: `AgentBridgeSoakTunnel`, `AgentBridgeSoakDriver` | Native owned tunnel/driver jobs, then retire generated PS payloads. |
 | `build/rehearsal-azure-vmw.ps1`: `Rehearsal job <id>`, `Rehearsal Hyperloop Server` | Native bounded rehearsal process/jobs, with expiry, outcomes and cleanup ownership. |
 | Same file: `Rehearsal WSL Docker` | Keep needed non-PS payload; replace PS registration orchestration, not blanket deletion. |
-| `tools/AgentBridge.Rehearsal/SoakDriver.cs` | Remove embedded pwsh task restart through a native scheduler boundary; a C# driver alone is not PS-free. |
 | `tools/lab/forms-soak/README.md`: `FormsSoak` | Historical recipe; existing tasks are not inspected or removed and need separate authorized cleanup. |
 | `host-transport-evidence-runbook.md`: `SG-relay-drop-revert` | Native fail-safe rollback before removing the elevated firewall dead-man recipe. |
 | `src/AgentBridge.Local/ScriptTaskPlan.cs`: user-named task in `\Slipgates\` | Open product-scope question: remove fleet dependence without silently deleting the person's optional script-credential feature. |

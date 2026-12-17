@@ -177,6 +177,7 @@ public class FeedbackSenderTests
         {
             System.Text.Json.JsonSerializer.Serialize(new { journal = new[] { "safe", text, "continuation" } }),
             System.Text.Json.JsonSerializer.Serialize(new { crashes = new[] { "safe", text } }),
+            System.Text.Json.JsonSerializer.Serialize(new { additionalLog = new[] { "safe", text, "continuation" } }),
         })
         {
             var fake = new Fake();
@@ -195,6 +196,7 @@ public class FeedbackSenderTests
         {
             "{\"journal\":[\"pass\",\"word=hidden\"]}",
             "{\"crashes\":[\"pass\",\"word=hidden\"]}",
+            "{\"additionalLog\":[\"pass\",\"word=hidden\"]}",
             "{\"sessionTurns\":{\"turns\":[{\"text\":\"pass\"},{\"text\":\"word=hidden\"}]}}",
         })
         {
