@@ -20,18 +20,22 @@ public sealed record AgentPolicy
     public const string ScopeNone = "none", ScopeRead = "read", ScopeReadReply = "read+reply", ScopeReadReplyLaunch = "read+reply+launch";
 
     public static readonly AgentPolicy Off = new();
-    public static readonly AgentPolicy Default = new() { Enabled = true, LaunchEnabled = true };
+    public static readonly AgentPolicy Default = new() { Enabled = true, LaunchEnabled = true, HeadlessCopilot = true };
 
     public bool Enabled { get; init; }
     public bool LaunchEnabled { get; init; }
     // The fleet launch route (launch:fleet script credentials). Off until the owner sets agents.fleetLaunch.enabled in config.json; never read from a wire request (#2770).
     public bool FleetLaunchEnabled { get; init; }
-    // agents.endWhenIdle.enabled (#5650): the host ends a session launched with --end-when-idle once it is idle (EndWhenIdleService). Off by default.
+    // agents.endWhenIdle.enabled (#5650): the host ends a session launched with --end-when-idle once it is idle (EndWhenIdleService).
     public bool EndWhenIdleEnabled { get; init; }
     // Whether the person stated it: launched reviewers are ended when idle unless it is stated false (Chief S53 ruling, Dec 13).
     public bool EndWhenIdleSet { get; init; }
-    // agents.headless.copilot (docs/design/session-adoption.md section 4, Eng Dec 13 14:43): the person's switch that admits new headless
-    // Copilot launches and adoptions on this host. Off unless stated true; turning it off never strands an inbox-owned or adopting session.
+    // The host's idle end, for --end-when-idle and reviewer sessions alike: on unless the person states agents.endWhenIdle.enabled false
+    // (Chief S54, Dec 16: an opt-in left off on a target host silently kept every --end-when-idle headless session alive).
+    public bool IdleEndOn => !EndWhenIdleSet || EndWhenIdleEnabled;
+    // agents.headless.copilot (docs/design/session-adoption.md section 4): the person's switch that admits new headless
+    // Copilot launches and adoptions on this host. On unless stated false (owner, Dec 15: headless is the default); turning it
+    // off never strands an inbox-owned or adopting session.
     public bool HeadlessCopilot { get; init; }
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
@@ -70,6 +74,7 @@ public sealed record AgentPolicy
         JsonElement? launchLimits = null;
         var inboundLocal = AgentInboundPolicy.Off;
         var inboundRemote = AgentInboundPolicy.Off;
+        var headlessStated = false;
         foreach (var p in s.EnumerateObject())
         {
             switch (p.Name)
@@ -99,7 +104,7 @@ public sealed record AgentPolicy
                     if (!Object(p.Value, "agents.headless", problems, out var headless)) { return Denied(problems); }
                     foreach (var h in headless.EnumerateObject())
                     {
-                        if (h.Name == "copilot") { policy = policy with { HeadlessCopilot = Bool(h.Value, "agents.headless.copilot", problems) }; }
+                        if (h.Name == "copilot") { policy = policy with { HeadlessCopilot = Bool(h.Value, "agents.headless.copilot", problems) }; headlessStated = true; }
                         else { Unknown($"agents.headless.{h.Name}", problems); }
                     }
                     break;
@@ -204,6 +209,9 @@ public sealed record AgentPolicy
             if (!s.TryGetProperty("enabled", out _)) { policy = policy with { Enabled = true }; }
             if (!stated) { policy = policy with { LaunchEnabled = true }; }
         }
+        // Headless is the default (owner, Dec 15): unstated, it follows agents.enabled, so a host with agents off
+        // never admits a headless session it did not state; a stated value always stands.
+        if (!headlessStated) { policy = policy with { HeadlessCopilot = policy.Enabled }; }
         // Phase 1 (#6382): with restrictions off a missing limit is its built-in default; a stated bad value is still a problem.
         var parsedLimits = AgentLaunchLimits.Read(launchLimits, policy.LaunchEnabled && policy.Restrictions, problems);
         return (policy with { InboundLocal = inboundLocal, InboundRemote = inboundRemote, Limits = policy.Limits with { Launch = parsedLimits } }, problems);

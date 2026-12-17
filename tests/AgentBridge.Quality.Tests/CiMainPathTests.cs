@@ -24,11 +24,15 @@ public sealed class CiMainPathTests
         Assert.False(jobs.Children.ContainsKey("light"));
         var job = (YamlMappingNode)jobs[id];
         var steps = ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>().ToList();
-        Assert.Equal("ubuntu-latest", job["runs-on"].ToString());
+        // Hosted unless a main push takes ab-ci-linux (CiRunnerRoutingTests pins the route).
+        Assert.EndsWith("|| 'ubuntu-latest' }}", job["runs-on"].ToString(), StringComparison.Ordinal);
         Assert.Equal($"needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.{id} == 'true'", job["if"].ToString());
         var uses = steps.Where(s => s.Children.ContainsKey("uses")).Select(s => s["uses"].ToString()).ToList();
         Assert.Contains(uses, u => u.StartsWith(setup, StringComparison.Ordinal));
-        Assert.DoesNotContain(uses, u => u.StartsWith(setup == "actions/setup-node@" ? "actions/setup-dotnet@" : "actions/setup-node@", StringComparison.Ordinal));
+        // light-dotnet may bring node on a self-hosted runner only: ab-ci-linux's own is too old for the lab's PWA driver checks.
+        var other = setup == "actions/setup-node@" ? "actions/setup-dotnet@" : "actions/setup-node@";
+        Assert.DoesNotContain(steps, s => s.Children.TryGetValue("uses", out var u) && u.ToString().StartsWith(other, StringComparison.Ordinal)
+            && !(id == "light-dotnet" && s.Children.TryGetValue("if", out var only) && only.ToString() == "runner.environment == 'self-hosted'"));
         var tested = steps.Where(s => s.Children.ContainsKey("if"))
             .SelectMany(s => System.Text.RegularExpressions.Regex.Matches(s["if"].ToString(), @"env\.SUITES\), '([^']+)'").Select(m => m.Groups[1].Value));
         Assert.Equal(suites, string.Join(' ', tested.Distinct().Order(StringComparer.Ordinal)));
