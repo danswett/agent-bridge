@@ -83,7 +83,8 @@ departure edits the canonical document in the same pull request.
 CHANGES for the owner's approval (none is approved by the relayed "Finish it"):
 - **C1** the hostw artifact becomes one single-file bundle for every machine, carrying the
   `[slot-apply-v1] [slot-entry-v1] [coordinator-v1]` FileDescription marker. The marker alone must
-  change nothing on the legacy path (see the wiring row).
+  change nothing on the legacy path (see the wiring row). Images with the stable entry's repair and
+  fallback (#7822) also lead with `[slot-repair-v1]` (#7990), which only the re-bootstrap (D3a) reads.
 - **C2** with the setting on, the app applies through the coordinator and slots, not `InPlaceHandoff`.
 - **C3** with the setting on, D3c preserves the hosts (no stop) and bypasses the legacy file-replacement and departure gates.
 - **C4** with the setting on, a running slot reports its own version, so app and host may differ until the host restarts onto the installed files.
@@ -101,7 +102,15 @@ CHANGES for the owner's approval (none is approved by the relayed "Finish it"):
   The logon tasks and the Run entry already go through the root aliases, so nothing is
   re-registered. The ledger and the aliases stay, so turning it on again needs no new bootstrap.
   A host that cannot be restarted is reported and moves at its next restart. The app itself moves
-  at its next restart; the person-facing switch calls this and then restarts the app.
+  at its next restart.
+- **Turning it on** is `HostManager.ActivateSlotsAsync`, behind the same person-only guard, and
+  Settings' "Install updates beside running sessions" switch calls it (off, the switch calls
+  `DeactivateSlotsAsync` and reports a host it could not restart; it does not restart the app
+  itself). It holds the install lock and is refused while an install is under way or an update
+  transaction is recorded or unreadable. It restarts nothing: the next update installs into a
+  slot beside the running hosts, keepers and headless sessions, which keep running and move at
+  their next start. Set again while on, it stays on. A legacy install refused because another
+  process runs from the installation says to turn it on.
 
 Convergence of a running host onto newer installed files is `VersionSkewHeal`, not section E (E
 is the retry only): detection #2888, the pure decision #3981, the banner #4078 (merged Nov 23),
