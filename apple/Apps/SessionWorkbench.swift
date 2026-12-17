@@ -82,6 +82,10 @@ struct SessionWorkbench: View {
                     ContentUnavailableView.search(text: search)
                 }
             }
+            // The PWA's list holds (#recentHolds): a roamed order waits while the pointer is over the
+            // list or a touch moves it, and draws when the last lets go.
+            .onHover { store.holdList("pointer", $0) }
+            .onScrollPhaseChange { _, phase in store.holdList("touch", phase != .idle) }
             .navigationTitle("Sessions")
             .navigationSplitViewColumnWidth(min: 260, ideal: 330, max: 440)
             #if os(macOS)
