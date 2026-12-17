@@ -362,7 +362,8 @@ timing for now, not its design. With the variable unset, nothing changes.
   `dev` or `critical`) runs the whole ring, both architectures and the installers included, and publishes through the
   same publish-gate, sign and publish jobs. It publishes only the commit it validated, re-reads main's head at publish
   and publishes nothing if main moved to an unvalidated tip, refuses a commit already released, and refuses one whose
-  x64 R0 or R1 (`full.yml`) isn't green or after a red daily whole ring. `dev` and `critical` count against 4 a day;
+  x64 R0 or R1 (`full.yml`) isn't green or after a red daily whole ring (a daily ring red only on the waived win-arm64
+  legs, #2454, isn't red: Dec 15 one app-installer (win-arm64) failure held the train 20 hours). `dev` and `critical` count against 4 a day;
   `train`, dispatched by `publish-pending` once the newest release is 4 hours old, doesn't. `publish-pending
   --release-train true` (the variable's value) dispatches it at main's head only when that head would pass the guard,
   no release run is going and no train for that head got past the guard (a

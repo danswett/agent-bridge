@@ -1345,6 +1345,15 @@ public sealed partial class AgentAnswerFlowTests : IAsyncLifetime
         // Run for every call, whatever it comes to.
         public Action? Before;
         public InjectionResult Result = new(InjectionStatus.Typed, "ok");
+        // The session's screen as the CLI draws it; null for a host that cannot read it.
+        public IReadOnlyList<string>? Screen;
+        public int Reads;
+
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
+        {
+            Reads++;
+            return Task.FromResult(new ConsoleScreen(Screen, Screen is null ? "this host cannot read the session's screen" : null));
+        }
 
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
