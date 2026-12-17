@@ -1,3 +1,4 @@
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.AgentReplies;
 using AgentBridge.Protocol;
 using Xunit;
@@ -30,6 +31,30 @@ public partial class ClaudeAndCodexPlannerTests
     {
         var box = ClaudeComposer.Find(Box(Labeled("fix the login bug"), "> half a thought"));
         Assert.Equal((false, "half a thought", true), (box!.Empty, box.Content, box.Labeled));
+    }
+
+    // #8003 cursor (Fable's measurements, Claude Code 2.1.340): on the box's first cell the box is empty whatever it shows;
+    // anywhere else in it something is typed, even a lone space; outside the box, or in a box of two rows, it decides nothing.
+    [Theory]
+    [InlineData("> Try \"fix lint errors\"", 2, 3, true, "")]
+    [InlineData("> Try \"fix lint errors\"", 27, 3, false, "Try \"fix lint errors\"")]
+    [InlineData(">  ", 3, 3, false, "")]
+    [InlineData(">  ", 2, 3, true, "")]
+    [InlineData("> words", 2, 0, false, "words")]
+    [InlineData(">", 5, 5, true, "")]
+    public void The_cursor_tells_Claudes_suggestion_from_typed_words(string input, int column, int row, bool empty, string content)
+    {
+        var box = ClaudeComposer.Find(Box(Plain, input), cursor: new ScreenCell(column, row))!;
+        Assert.Equal((empty, content), (box.Empty, box.Content));
+        var checks = box.ForHandoff(AgentKind.Claude, Box(Plain, input), requireIdle: true).Checks!;
+        Assert.Equal(empty && input.Length > 1, checks.Any(c => c.Kind == ScreenCheck.CursorAt));
+    }
+
+    [Fact]
+    public void A_cursor_home_in_a_box_of_two_rows_is_not_read_as_empty()
+    {
+        string[] rows = ["● Done.", "", Plain, "> first line", "  second line", Plain, Status];
+        Assert.False(ClaudeComposer.Find(rows, cursor: new ScreenCell(2, 3))!.Empty);
     }
 
     [Theory]

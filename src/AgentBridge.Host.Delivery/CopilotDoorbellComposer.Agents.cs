@@ -23,8 +23,8 @@ internal sealed partial class CopilotDoorbellComposer
     Func<bool> AgentHeld(string session, SessionProcess p, Func<bool> fence, bool paste) =>
         () => fence() && AgentIdle(session, p) && (effect?.Invoke(session, p, paste) ?? true);
 
-    static Composer? AgentFind(AgentKind agent, IReadOnlyList<string> rows, int? max = null, string? reserved = null) =>
-        agent == AgentKind.Claude ? ClaudeComposer.Find(rows, max, reserved) : CodexComposer.Find(rows, max, reserved);
+    static Composer? AgentFind(AgentKind agent, IReadOnlyList<string> rows, int? max = null, string? reserved = null, ScreenCell? cursor = null) =>
+        agent == AgentKind.Claude ? ClaudeComposer.Find(rows, max, reserved, cursor) : CodexComposer.Find(rows, max, reserved);
 
     // Enter needs an exact one-row readback (AgentExact), so the words and the cursor must fit the first input row, not merely the box.
     static bool AgentOneRow(AgentKind agent, IReadOnlyList<string> rows, Composer box, string text) =>
@@ -34,10 +34,10 @@ internal sealed partial class CopilotDoorbellComposer
     (SessionProcess, Composer)? AgentReady(string session, string text)
     {
         if (text.Length == 0 || text.IndexOfAny(['\n', '\r']) >= 0 || AgentBound(session) is not ({ } p, var agent) || !AgentIdle(session, p)
-            || ReadRows(p.Id) is not { } rows || AgentFind(agent, rows) is not { Empty: true } box || !SubmitGuard.ComposerReady(agent, box, strictClaude: true)
+            || ReadScreen(p.Id) is not { Rows: { } rows } screen || AgentFind(agent, rows, cursor: screen.Cursor) is not { Empty: true } box || !SubmitGuard.ComposerReady(agent, box, strictClaude: true)
             || !AgentOneRow(agent, rows, box, text)) { return null; }
         var pinned = box.ForHandoff(agent, rows, requireIdle: true);
-        return pinned.Checks!.All(c => c.Passes(rows)) ? (p, pinned) : null;
+        return pinned.Checks!.All(c => c.Passes(rows, screen.Cursor)) ? (p, pinned) : null;
     }
 
     bool? AgentFits(string session, string text) =>
@@ -85,9 +85,11 @@ internal sealed partial class CopilotDoorbellComposer
         return Inject(p.Id, new KeySend("", SubmitKey.Enter, 0, 0, pinned.Rows, pinned.Checks), AgentHeld(session, p, enter, paste: false));
     }
 
-    IReadOnlyList<string>? ReadRows(int id)
+    IReadOnlyList<string>? ReadRows(int id) => ReadScreen(id)?.Rows;
+
+    ConsoleScreen? ReadScreen(int id)
     {
-        try { return Task.Run(() => injector.ReadScreenAsync(id)).GetAwaiter().GetResult().Rows; }
+        try { return Task.Run(() => injector.ReadScreenAsync(id)).GetAwaiter().GetResult(); }
         catch (Exception) { return null; }
     }
 }

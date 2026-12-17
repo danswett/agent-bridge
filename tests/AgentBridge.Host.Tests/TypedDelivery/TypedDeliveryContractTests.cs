@@ -177,6 +177,24 @@ public sealed class TypedDeliveryContractTests
         Assert.False(end.MeetsContract, $"now meets the full contract; move it from Red to Meets: {end}");
     }
 
+    // Fable's strand causes 2 and 3 (#8003 cursor): with the worker's cursor, a suggestion in an adopted Claude box is read
+    // empty (the caret is on the box's first cell) and delivered; a lone space the trim hid is read as typed and kept, so the
+    // agent message is never typed after it. Without a cursor both keep main's reading, strand included.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_Claude_cursor_tells_a_suggestion_from_typed_words(bool cursor)
+    {
+        var hint = await DeliverAsync(AgentKind.Claude, ComposerFault.AdoptedDimSuggestion, setup: c => c.ReportsCursor = cursor);
+        hint.AssertFloor();
+        Assert.Equal(cursor, hint.MeetsContract);
+
+        var space = await DeliverAsync(AgentKind.Claude, ComposerFault.None, setup: c => { c.ReportsCursor = cursor; c.Draft(" "); });
+        space.AssertFloor();
+        Assert.Equal(cursor, space.NothingTyped);
+        // Main's strand: typed after the space, the message is left in the box unrecorded.
+        Assert.Equal(cursor, space.Box == " ");
+        Assert.Equal(cursor, !space.Box.Contains("[ab:", StringComparison.Ordinal));
+    }
+
     // #5895: damaged mailbox history refuses a typed agent message by name before anything is typed, queued or latched,
     // and owner words still deliver. Main refused both as a journal failure that latched the lane uncertain.
     [Theory]
