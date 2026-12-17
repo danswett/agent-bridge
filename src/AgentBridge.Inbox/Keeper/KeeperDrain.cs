@@ -21,8 +21,8 @@ public sealed class KeeperDrain : IDisposable
     readonly InboxStore store;
     readonly string session;
     readonly FileStream held;
-    readonly SemaphoreSlim pass = new(1, 1);
-    int again;
+    readonly SemaphoreSlim pass = new(1, 1), reconciling = new(1, 1), answering = new(1, 1);
+    int again, answersAgain;
 
     KeeperDrain(InboxHost host, InboxStore store, string session, FileStream held) => (this.host, this.store, this.session, this.held) = (host, store, session, held);
 
@@ -42,25 +42,39 @@ public sealed class KeeperDrain : IDisposable
     // Test-only: runs at the start of each pass; internal, visible only to AgentBridge.Inbox.Tests.
     internal Action? Fault { get; set; }
 
-    // §7.5 reattach for this session only, then a first drain. The scoped host only reconciles at start; its first dispatch is this ordered pass.
+    // §7.5 reattach for this session only, then a first drain. The scoped host reconciles at start, and each pass retries that until it completes;
+    // its first dispatch is this ordered pass.
     public async Task StartAsync(CancellationToken ct = default)
     {
-        await host.StartAsync(ct);
+        await OpenAsync(ct);
         await DrainAsync(ct);
     }
+
+    // The start without its first pass: KeeperServe runs that pass itself, so a pass waiting on an admission never holds back its wakes and timer.
+    public Task OpenAsync(CancellationToken ct = default) => host.StartAsync(ct);
 
     // Dispatches the session's queued operations in admission order. A call while a pass runs only marks it: the running pass, on release,
     // sees the mark and takes the pass again, so a wake that lands mid-pass always gets one more pass.
     public async Task DrainAsync(CancellationToken ct = default)
     {
         Volatile.Write(ref again, 1);
+        // #7218 F1: a running pass can wait long on one admission (ACP holds a prompt until the running turn ends), so a call meanwhile persists
+        // the progress of work already handed off now; the pass's own claim is live and skipped. Headless ask_user Q2: that call also dispatches
+        // queued answers, since the turn holding the prompt may be waiting on one of them (contract §2: answers go ahead of blocked next-turn appends).
+        // Answers never wait on reconciliation: each is fenced to its own open question, and a retained uncertain claim is never queued.
+        if (pass.CurrentCount == 0) { await ReconcileAsync(ct); await AnswersAsync(ct); }
         while (Volatile.Read(ref again) == 1 && await pass.WaitAsync(0, ct))
         {
             try
             {
                 Volatile.Write(ref again, 0);
                 Fault?.Invoke();
-                foreach (var id in Queued())
+                // Retained claims the start could not reconcile (its negotiation or a query failed) are retried first; an unreachable runtime
+                // hands nothing off this pass, so a later pass retries both.
+                var reconciled = await ReconcileAsync(ct);
+                await AnswersAsync(ct);
+                if (!reconciled) { continue; }
+                foreach (var id in Queued(controls: false))
                 {
                     ct.ThrowIfCancellationRequested();
                     if (Waiting((await host.DispatchAsync(id, ct)).Receipt)) { break; }
@@ -70,24 +84,66 @@ public sealed class KeeperDrain : IDisposable
         }
     }
 
+    // One reconciliation at a time; one already running answers for this call (its own negotiation decides that pass).
+    async Task<bool> ReconcileAsync(CancellationToken ct)
+    {
+        if (!await reconciling.WaitAsync(0, ct)) { return true; }
+        try { return await host.ReconcileAsync(ct); }
+        finally { reconciling.Release(); }
+    }
+
+    // The session's queued answers, outside the ordered pass: none waits behind mail or another answer's retry, and each is fenced to its own
+    // question. One sweep at a time; a call meanwhile marks it, so an answer admitted mid-sweep is still taken.
+    async Task AnswersAsync(CancellationToken ct)
+    {
+        Volatile.Write(ref answersAgain, 1);
+        while (Volatile.Read(ref answersAgain) == 1 && await answering.WaitAsync(0, ct))
+        {
+            try
+            {
+                Volatile.Write(ref answersAgain, 0);
+                foreach (var id in Queued(controls: true))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await host.DispatchAsync(id, ct);
+                }
+            }
+            finally { answering.Release(); }
+        }
+    }
+
     // Mail still queued for a retry (a failed negotiation, a no-effect refusal, a sequence gap) holds back everything after it, so nothing
     // overtakes it; mail held for good (retries exhausted, unsupported) is skipped, so it never strands the rest of the session's mail.
     static bool Waiting(Receipt? r) => r is { State: ReceiptState.Queued, Reconciling: false }
         && r.Reason?.StartsWith(InboxHost.Held, StringComparison.Ordinal) != true && r.Reason?.StartsWith("unsupported:", StringComparison.Ordinal) != true;
 
     // The keeper's timer: a drain every interval until cancelled, beside the host's wakes. A failed pass (the store under backpressure, say) is
-    // retried at the next tick: its claims are already durable or reconciling, so a retry resends nothing.
+    // retried at the next tick: its claims are already durable or reconciling, so a retry resends nothing. #7218 F1: a tick never waits for the
+    // last one, whose pass may wait long on an admission (ACP holds a prompt until the running turn ends); a tick that finds a pass running
+    // persists progress instead. Every tick still running is joined before this returns.
     public async Task RunAsync(TimeSpan interval, CancellationToken ct, Action<Exception>? failed = null)
     {
-        while (!ct.IsCancellationRequested)
+        var ticks = new List<Task>();
+        try
         {
-            try { await DrainAsync(ct); }
-            catch (Exception error) when (error is not OutOfMemoryException && !ct.IsCancellationRequested) { failed?.Invoke(error); }
-            await Task.Delay(interval, ct);
+            while (!ct.IsCancellationRequested)
+            {
+                ticks.RemoveAll(tick => tick.IsCompleted);
+                ticks.Add(Tick(ct, failed));
+                await Task.Delay(interval, ct);
+            }
         }
+        finally { foreach (var tick in ticks) { try { await tick; } catch (Exception) { } } }
     }
 
-    IEnumerable<Guid> Queued()
+    async Task Tick(CancellationToken ct, Action<Exception>? failed)
+    {
+        try { await DrainAsync(ct); }
+        catch (Exception error) when (error is not OutOfMemoryException && !ct.IsCancellationRequested) { failed?.Invoke(error); }
+    }
+
+    // Controls are answers at queued and turn cancels at cancel-requested (FABLE step 7): both must reach a turn the ordered pass waits behind.
+    IEnumerable<Guid> Queued(bool controls)
     {
         var latest = new Dictionary<Guid, ReceiptState>();
         var order = new List<Guid>();
@@ -96,7 +152,9 @@ public sealed class KeeperDrain : IDisposable
             if (!latest.ContainsKey(op)) { order.Add(op); }
             latest[op] = state;
         }
-        return order.Where(op => latest[op] == ReceiptState.Queued && store.Load(op)?.Fields.Destination.LogicalSessionId == session).ToList();
+        return order.Where(op => (latest[op] == ReceiptState.Queued || controls && latest[op] == ReceiptState.CancelRequested)
+            && store.Load(op) is { } env && env.Fields.Destination.LogicalSessionId == session
+            && (controls ? env.Fields.Verb == (latest[op] == ReceiptState.Queued ? Verb.Answer : Verb.CancelTurn) : env.Fields.Verb != Verb.Answer)).ToList();
     }
 
     public void Dispose()
@@ -104,5 +162,7 @@ public sealed class KeeperDrain : IDisposable
         host.Dispose();
         held.Dispose();
         pass.Dispose();
+        reconciling.Dispose();
+        answering.Dispose();
     }
 }

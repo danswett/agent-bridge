@@ -189,9 +189,10 @@ export class DelegateStrip {
   // few seconds, counts nothing again.
   #counted = { list: null, counts: new Map() };
 
-  // onSelect(id): an item pressed: its delegate, or null to let the one open go.
-  constructor({ onSelect = () => {} } = {}) {
-    this.onSelect = onSelect;
+  // onSelect(id): an item pressed: its delegate, or null to let the one open go. shown(): whether
+  // the strip's view is on screen; a hidden one has nothing drawn to ease from, so nothing is measured.
+  constructor({ onSelect = () => {}, shown = () => true } = {}) {
+    Object.assign(this, { onSelect, shown });
     this.fold = h('button', { type: 'button', class: 'strip-item strip-fold', 'aria-expanded': 'false', onclick: () => { this.#open = !this.#open; this.update(this.#session); } },
       glyph('done', { size: 14 }), h('span', { class: 'strip-name' }));
     this.more = h('span', { class: 'strip-more' });
@@ -199,7 +200,7 @@ export class DelegateStrip {
   }
 
   update(session, now = Date.now(), selected = this.#selected) {
-    if (!this.#drawn) { this.#update(session, now, selected); this.#drawn = true; return; }
+    if (!this.#drawn || !this.shown()) { this.#update(session, now, selected); this.#drawn = true; return; }
     flip(this.element, () => this.#update(session, now, selected));
   }
 

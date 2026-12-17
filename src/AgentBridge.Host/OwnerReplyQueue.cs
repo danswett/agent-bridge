@@ -1,5 +1,6 @@
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Copilot;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -92,12 +93,14 @@ internal sealed class OwnerReplyQueue
             && screen?.Rows is { } rows && SubmitGuard.ReadCopilot(rows) is { Seen: true, Problem: not null })
         { return await replier.ReplyAsync(request, authority.Peer); }
         BeforeAdmission?.Invoke();
+        // #6215: sized against the composer this offer read, so a reply it cannot show is filed or refused now, never queued to fail.
+        var fit = screen?.Rows is { } read && SubmitGuard.ReadCopilot(read).Box is { } box ? CopilotInputBoxReader.Fit(box) : null;
         var saved = new DeliveryQueueItem(id, request.Id, request.Id, sender, DeliveryEnvelope.NormalizeBody(request.Text ?? ""),
             acceptedAccount, process, lane.Time.GetUtcNow()) { Owner = authority };
         var fence = Recovery(saved);
         var accepting = true;
         bool Current() => fence.Current() && (!accepting || ingress());
-        Task<ReplyResult> Admit() => Task.FromResult(Result(lane.Offer(id, request.Id, sender, saved.Body, Current, fence.Revoked, durable: saved)));
+        Task<ReplyResult> Admit() => Task.FromResult(Result(lane.Offer(id, request.Id, sender, saved.Body, Current, fence.Revoked, durable: saved, composerFit: fit)));
         try { return replier is ReplyService { History: { } history }
             ? await history.DeliverAsync(request, authority.Peer, Admit, queued: true) : await Admit(); }
         finally { accepting = false; }

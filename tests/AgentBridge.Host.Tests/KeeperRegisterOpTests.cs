@@ -55,6 +55,24 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(InputOwner.Inbox, store.OwnerOf(Session));
     }
 
+    // H2 (Eng ruling, Dec 14): a keeper naming a second, different session is refused, and its launch's agent credential is revoked.
+    [Fact]
+    public async Task A_keeper_naming_another_session_is_refused_and_its_launch_loses_its_credential()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        var revoked = new List<(Guid, string)>();
+        var op = new KeeperSessionOp(() => true, () => launch, _ => Keeper, refusedNaming: (r, why) => revoked.Add((r, why)));
+
+        Assert.Equal("committed", Of(op.Handle(new Chan(), Named(request)), "result"));
+        Assert.Equal("committed", Of(op.Handle(new Chan(), Named(request)), "result"));
+        Assert.Empty(revoked);
+        var second = op.Handle(new Chan(), Named(request, "0e7a2b1c-3d4f-4a5b-8c6d-7e8f9a0b1c2d"));
+        Assert.Equal(("refused", KeeperSessionOp.SessionNamed), (Of(second, "result"), Of(second, "reason")));
+        Assert.Equal([(request, KeeperSessionOp.SessionNamed)], revoked);
+    }
+
     [Fact]
     public async Task Keeper_session_takes_exactly_a_request_and_a_session_and_refuses_naming_the_setting_before_it_is_composed()
     {
@@ -91,6 +109,28 @@ public sealed class KeeperRegisterOpTests : IDisposable
         var ack = JsonSerializer.SerializeToElement(await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce)));
         Assert.Equal(("registered", "acct", @"C:\store", @"C:\tools\copilot.exe"), (ack.GetProperty("result").GetString(),
             ack.GetProperty("account").GetString(), ack.GetProperty("store").GetString(), ack.GetProperty("copilot").GetString()));
+    }
+
+    // #7424 (#7313 P3): a keeper from before the version field (a request and a nonce only) is another version, refused as one.
+    [Fact]
+    public async Task A_keeper_without_a_version_is_refused_as_another_version()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var old = await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(),
+            JsonSerializer.SerializeToElement(new { request = request.ToString("D"), nonce = nonce.ToString("D") }));
+        Assert.Equal(("refused", "version"), (Of(old, "result"), Of(old, "reason")));
+        Assert.Null(store!.Launch(request)!.Keeper);
+    }
+
+    // #7424 (#7313 P3): a client the host cannot read is refused as one before the host says anything about its own availability.
+    [Fact]
+    public async Task An_unreadable_client_is_refused_before_the_host_answers_unavailable()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var reply = await new KeeperRegisterOp(() => true, () => registration, _ => null, () => null).HandleAsync(new Chan(), Body(request, nonce));
+        Assert.Equal(("refused", KeeperRegistration.NotSpawned), (Of(reply, "result"), Of(reply, "reason")));
     }
 
     // session-adoption.md section 4: the switch admits new launches only. An admitted keeper names its session while it is off, and renames it
@@ -236,7 +276,6 @@ public sealed class KeeperRegisterOpTests : IDisposable
         """{"request":"not-a-guid","nonce":"0f3c8a51-2e64-4a8f-a2f1-6b7e9c4d2a90"}""",
         """{"request":"6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e11"}""",
         """{"request":"6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e11","nonce":"0f3c8a51-2e64-4a8f-a2f1-6b7e9c4d2a90","version":1,"keeper":"4242:1"}""",
-        """{"request":"6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e11","nonce":"0f3c8a51-2e64-4a8f-a2f1-6b7e9c4d2a90"}""",
         "[]",
     };
 
@@ -253,14 +292,47 @@ public sealed class KeeperRegisterOpTests : IDisposable
     [Theory]
     [InlineData("""{"agents":{"headless":{"copilot":true}}}""", true)]
     [InlineData("""{"agents":{"headless":{"copilot":false}}}""", false)]
-    [InlineData("""{"agents":{}}""", false)]
-    public void The_setting_is_off_unless_stated_true(string config, bool on)
+    [InlineData("""{"agents":{}}""", true)]
+    [InlineData("""{"agents":{"restrictions":"on"}}""", false)]
+    [InlineData("""{"agents":{"restrictions":"on","enabled":true}}""", true)]
+    [InlineData("""{"agents":{"enabled":false}}""", false)]
+    [InlineData("""{"agents":{"enabled":false,"headless":{"copilot":true}}}""", true)]
+    [InlineData("""{"version":1}""", true)]
+    [InlineData("""{"agents":null}""", false)]
+    public void The_setting_follows_agents_enabled_unless_stated(string config, bool on)
     {
         Directory.CreateDirectory(root);
         File.WriteAllText(Path.Combine(root, HostSettings.FileName), config);
         var (policy, problem) = HostSettings.CurrentAgents(root);
         Assert.Null(problem);
         Assert.Equal(on, policy.HeadlessCopilot);
+    }
+
+    [Fact]
+    public void A_person_turns_headless_off_and_on_with_config_set_and_it_applies_with_no_restart()
+    {
+        Directory.CreateDirectory(root);
+        var output = new StringWriter();
+        Assert.Equal(0, ConfigCommands.Run(["config", "set", "agents.headless.copilot", "false"], root, output, TextWriter.Null));
+        Assert.Contains("no restart is needed", output.ToString());
+        Assert.False(HostSettings.CurrentAgents(root).Policy.HeadlessCopilot);
+        Assert.True(HostSettings.CurrentAgents(root).Policy.Enabled);
+        Assert.Equal(0, ConfigCommands.Run(["config", "unset", "agents.headless.copilot"], root, TextWriter.Null, TextWriter.Null));
+        Assert.True(HostSettings.CurrentAgents(root) is { Problem: null, Policy.HeadlessCopilot: true });
+        Assert.Equal(1, ConfigCommands.Run(["config", "set", "agents.headless.copilot", "yes"], root, TextWriter.Null, TextWriter.Null));
+    }
+
+    // agents: null is a person turning agents off; setting the headless key under it must not quietly turn them back on.
+    [Fact]
+    public void A_config_set_under_agents_stated_null_is_refused_and_agents_stay_off()
+    {
+        Directory.CreateDirectory(root);
+        var file = Path.Combine(root, HostSettings.FileName);
+        File.WriteAllText(file, """{"version":1,"agents":null}""");
+        Assert.NotEqual(0, ConfigCommands.Run(["config", "set", "agents.headless.copilot", "false"], root, TextWriter.Null, TextWriter.Null));
+        Assert.NotEqual(0, ConfigCommands.Run(["config", "unset", "agents.headless.copilot"], root, TextWriter.Null, TextWriter.Null));
+        Assert.Equal("""{"version":1,"agents":null}""", File.ReadAllText(file));
+        Assert.False(HostSettings.CurrentAgents(root).Policy.Enabled);
     }
 
     // A malformed headless section is a problem, so the host's gate (Problem: null and true) keeps headless off.

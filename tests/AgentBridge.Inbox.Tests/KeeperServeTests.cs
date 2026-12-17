@@ -129,7 +129,7 @@ public sealed class KeeperServeTests
         Assert.Equal(["negotiate", $"name {Session}", $"drain {Session}", "start", "dispose"], steps);
     }
 
-    // Dry run on VM4, Dec 14: the host appends the first prompt and wakes the keeper as soon as keeper.session commits, ~0.1 s before the
+    // Pilot dry run, Dec 14: the host appends the first prompt and wakes the keeper as soon as keeper.session commits, ~0.1 s before the
     // keeper's drain is open, so that wake is dropped; and the drain's start only marks and reconciles (#7236), dispatching nothing. The
     // first prompt then waited for the 30 s timer. One pass right after a start that succeeded dispatches whatever is already queued.
     [Fact]
@@ -145,6 +145,25 @@ public sealed class KeeperServeTests
         await WaitFor(() => Volatile.Read(ref drains) == 1);
         exited.SetResult(0);
         Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    // #7218 gpt F1: the runtime's progress for an operation (ingested, its turn's end) wakes the drain, which persists it, rather than waiting
+    // for the timer; events with no operation or no state wake nothing.
+    [Fact]
+    public async Task Runtime_progress_for_an_operation_wakes_the_drain()
+    {
+        var wakes = Channel.CreateUnbounded<string>();
+        var op = Guid.NewGuid();
+        await KeeperServe.WakeOnProgressAsync(Events(
+            new(1, "negotiated", null, null, null, null),
+            new(2, "turn-start", op, "t1", null, AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted),
+            new(3, "question", op, "t1", Guid.NewGuid(), null),
+            new(4, "turn-end:end_turn", op, "t1", null, AgentBridge.Inbox.Contract.ReceiptState.Processed)), wakes.Writer, default);
+        wakes.Writer.Complete();
+        Assert.Equal([KeeperServe.Wake, KeeperServe.Wake], await wakes.Reader.ReadAllAsync().ToListAsync());
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
     }
 
     [Fact]

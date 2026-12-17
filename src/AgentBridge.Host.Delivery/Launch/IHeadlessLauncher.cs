@@ -1,4 +1,5 @@
 using AgentBridge.Protocol;
+using AgentBridge.Host.Core;
 
 namespace AgentBridge.Host.Delivery.Launch;
 
@@ -9,11 +10,47 @@ public interface IHeadlessLauncher
 {
     Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct);
 
+    // The session this launch's keeper already named (a replay after a host restart), else null: nothing is prepared again for it.
+    string? Named(Guid key) => null;
+
+    // Whether a registered process is the one this launch's keeper runs: under that keeper in the process tree (no console starter
+    // proves it, as for a console launch). False when it cannot be told.
+    bool Owns(Guid key, SessionProcess process) => false;
+
+    // Whether the keeper this launch's row registered still runs (after a host restart, one not yet named may still name its session).
+    bool KeeperAlive(Guid key) => false;
+
     // Whether the inbox side that delivers a first prompt is bound; until then a new headless launch is refused and not advertised.
     bool Composed { get; }
+
+    // After an app update (inbox-contract §7.6): the launches whose keepers it suspended, with what each was spawned with.
+    IReadOnlyList<HeadlessSuspended> Suspended() => [];
+    // Spawns a keeper that loads the suspended session (start: its settled spawn, the account and credential made again, never persisted).
+    // Null once the keeper named the session again; otherwise why not, and the launch was given up (GiveUpResume).
+    Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) => Task.FromResult<string?>("unsupported");
+    // A suspended launch that is not resumed: marked resume-failed, logged with a fixed code, and the session raises an error.
+    void GiveUpResume(Guid key, string session, string reason) { }
+    // Convert to headless: a typed session whose console has exited, made a launch born suspended with these spawn settings, its input the
+    // inbox's. Null, or why not (then nothing is kept).
+    string? Adopt(HeadlessSuspended s) => "unsupported";
 }
+
+// A suspended launch: what its first keeper was spawned with (persisted at that spawn: nothing secret), and its session.
+public sealed record HeadlessSuspended(Guid Key, string Session, string Directory, string? Model, bool AllowAll, int Depth);
 
 // What a keeper is started with: the settled launch. Environment is the session's (the account's token included, never logged); Copilot is
 // the CLI the keeper runs over ACP.
 public sealed record HeadlessStart(LaunchRequest Request, Guid Key, string Peer, string Directory, string Copilot, string? Model,
-    bool AllowAll, IReadOnlyDictionary<string, string?> Environment);
+    bool AllowAll, IReadOnlyDictionary<string, string?> Environment)
+{
+    // The keeper named its session (its first keeper.session ack, a late one too): LaunchService follows the session's registration.
+    public Action<string>? Committed { get; init; }
+    // The keeper is gone without naming a session: nothing was started, and what the launch prepared is given up.
+    public Action? Ended { get; init; }
+    // The keeper process started (pid and start time): the launch's agent credential is bound to it (H2).
+    public Action<int, DateTimeOffset>? Spawned { get; init; }
+    // A remote launch's slot proof (#7338 follow-up), asked again just before the keeper is spawned: a refusal there starts no keeper.
+    public Func<string?>? StillFresh { get; init; }
+    // The session's agent depth (an agent's launch 1, a person's 0), kept with the spawn so a resume issues its credential at the same depth.
+    public int Depth { get; init; }
+}

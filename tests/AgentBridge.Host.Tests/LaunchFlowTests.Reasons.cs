@@ -64,7 +64,7 @@ public sealed partial class LaunchFlowTests
         else { starter.ConsoleRuntime = () => SessionConsoleImage.Describe(package, Path.Combine(f.Root, "cache")).Executable; }
         var credentials = new RecordedCredentials();
         var result = await Launcher(Config(), credentials: credentials).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "phone");
-        Assert.Equal((LaunchOutcome.Refused, "the session console runtime is unavailable; repair the host installation before retrying"), (result.Outcome, result.Reason));
+        Assert.Equal((LaunchOutcome.Refused, "the session console runtime is unavailable; repair the host installation before retrying", "start-failed"), (result.Outcome, result.Reason, result.Code));
         Assert.Contains(error, LoggedAbout(": session console runtime is unavailable"));
         Assert.DoesNotContain(package, string.Join('\n', logged));
         Assert.DoesNotContain(Recognisable, string.Join('\n', logged));
@@ -80,7 +80,7 @@ public sealed partial class LaunchFlowTests
 
         var result = await launcher.LaunchAsync(Transferring(), "phone");
 
-        Assert.Equal((LaunchOutcome.Refused, "the machine couldn't start the session"), (result.Outcome, result.Reason));
+        Assert.Equal((LaunchOutcome.Refused, "the machine couldn't start the session", "start-failed"), (result.Outcome, result.Reason, result.Code));
         Assert.Contains(Recognisable, LoggedAbout("failed before the agent was started"));
     }
 

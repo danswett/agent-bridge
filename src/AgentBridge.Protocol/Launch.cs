@@ -119,7 +119,7 @@ public static partial class LaunchProtocol
         };
     }
 
-    // endWhenIdle: the host's EndWhenIdleService acts on it when agents.endWhenIdle.enabled is on (#5650 parity slice; the full policy is S13,
+    // endWhenIdle: the host's EndWhenIdleService acts on it unless agents.endWhenIdle.enabled is stated false (#5650 parity slice; the full policy is S13,
     // docs/design/native-launcher.md 4.6). It never ends a lead or a resumed session. Kept out of Check so request records stored before this rule still load.
     public static string? CheckEndWhenIdle(LaunchRequest launch)
     {
@@ -186,7 +186,7 @@ public sealed record LaunchRequest
     public string? Permissions { get; init; }
     // The job a coordinator starts this worker for (letters, digits and hyphens). Only a launch
     // with a role has its MCP servers narrowed, to those launch.workerMcp lists for that role
-    // (none when it lists none); a launch without one is a person's and keeps their own.
+    // (none when it lists none, except the slipgates messaging server, always kept); a launch without one is a person's and keeps their own.
     public string? Role { get; init; }
     // The role a PERSON gives a coordinator session they launch (the app's Role box; leads, Quality, SRE, the Chief). Not the worker role above:
     // it narrows no MCP servers. The host records it in the launch record, and only a person's launch can (an agent's or a script's is refused);
@@ -285,6 +285,9 @@ public sealed record LaunchOptions
     public ResumableIncomplete? ResumableIncomplete { get; init; }
     // Set when the host's agent launch switch is on (agents.enabled and agents.launch.enabled): a client may then offer the "May start agents" tick.
     public bool? AgentLaunch { get; init; }
+    // Set when the host admits a headless Copilot launch now (its headless path is composed and agents.headless.copilot is on): a client may
+    // then offer the Headless tick (headless on the launch).
+    public bool? Headless { get; init; }
 }
 
 // Resumable sessions the host did not check in time. Reason is "deadline", the only value v1

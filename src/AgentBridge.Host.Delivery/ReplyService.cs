@@ -283,11 +283,16 @@ public sealed partial class ReplyService : ISessionReplier
                 return (new(AnswerOutcome.Unconfirmed, $"{store} history could not be checked ({e.GetType().Name}); retry the same UUID to recheck history, not a new reply") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }, false);
             }
         }
-        var result = await requests.Once(request.ClaimGeneration ?? key, watch, () => new DeliveryTimeline(options.Time, "reply", key, log),
+        DeliveryTimeline? timeline = null;
+        var result = await requests.Once(request.ClaimGeneration ?? key, watch, () => timeline = new DeliveryTimeline(options.Time, "reply", key, log),
             t => options.History is { } history && person && !ReplyMailboxRouter.Internal(request)
                 ? history.DeliverAsync(request, peer ?? "", () => DeliverAsync(request, key, peer ?? "", t, person))
                 : DeliverAsync(request, key, peer ?? "", t, person), settled =>
-            log($"reply {key.ToString()[..8]} to {Short(request.Id)}: {settled.Outcome.ToString().ToLowerInvariant()}{(settled.Reason is null ? "" : $" ({ReplyReasons.Shared(settled.Reason)})")}"),
+            {
+                var streak = StaleStreak(request.Id, key, settled.Outcome == AnswerOutcome.Stale);
+                if (streak.Quiet) { if (timeline is not null) { timeline.Quiet = true; } return; }
+                log($"reply {key.ToString()[..8]} to {Short(request.Id)}: {settled.Outcome.ToString().ToLowerInvariant()}{(settled.Reason is null ? "" : $" ({ReplyReasons.Shared(settled.Reason)})")}{streak.Note}");
+            },
             recheck: prior => Task.FromResult(prior is { Outcome: AnswerOutcome.Unconfirmed, KeyDisposition: ReplyKeyDisposition.NoKeysSent } &&
                 Mailbox?.Find(request, person, peer ?? "") is { Outcome: AnswerOutcome.Delivered } delivered ? delivered : null),
             owner: (key, owner), foreign: () => Task.FromResult(
@@ -299,6 +304,28 @@ public sealed partial class ReplyService : ISessionReplier
                 && (request.Intent != ReplyIntent.Steer || confirmation(EscapedApproval.Shown(cleared.Text)) is not null);
         return revoked
             ? Refused(Revoked) with { KeyDisposition = result.KeyDisposition } : result;
+    }
+
+    // A lane retries a stale handoff about every 2 s with a new attempt UUID. Per target: the first StaleLogged in a row
+    // are logged, the last of them naming the quiet; then one line per StaleEvery, each naming the first and latest attempt;
+    // the run's end says how long it was. A stale run is a symptom to see once, not a log flood (tester log 2026-12-14).
+    internal const int StaleLogged = 3, StaleEvery = 30;
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, (int Count, Guid First)> staleRuns = new(StringComparer.Ordinal);
+
+    (bool Quiet, string Note) StaleStreak(string target, Guid attempt, bool stale)
+    {
+        if (!stale)
+        {
+            return staleRuns.TryRemove(target, out var ended) && ended.Count > StaleLogged
+                ? (false, FormattableString.Invariant($"; after {ended.Count} stale attempts in a row from {ended.First.ToString()[..8]}")) : (false, "");
+        }
+        // Ended sessions never end their run here; a bounded map loses only some log marks.
+        if (staleRuns.Count >= 256 && !staleRuns.ContainsKey(target)) { staleRuns.Clear(); }
+        var run = staleRuns.AddOrUpdate(target, _ => (1, attempt), (_, r) => (r.Count + 1, r.First));
+        return run.Count < StaleLogged ? (false, "")
+            : run.Count == StaleLogged ? (false, FormattableString.Invariant($"; {StaleLogged} in a row, later ones logged every {StaleEvery}th until one is not stale"))
+            : run.Count % StaleEvery == 0 ? (false, FormattableString.Invariant($"; {run.Count} stale attempts in a row from {run.First.ToString()[..8]}"))
+            : (true, "");
     }
 
     // Whether any key could have reached the session while a reply is delivered (docs/design/reply-deduplication.md "Preserve delivery outcomes").
@@ -365,7 +392,7 @@ public sealed partial class ReplyService : ISessionReplier
                 var outcome = session.Agent == AgentKind.Copilot
                     ? await CopilotAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent,
                         request with { KeysGoing = track.Watch(request.KeysGoing) }, value => { cleared = value; track.MayHaveBeenSent = true; }, NothingTyped)
-                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request, NothingTyped, request.LimitHandoff);
+                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request, NothingTyped, request.LimitHandoff, request.RefreshStillCurrent);
                 track.ReplyMayHaveBeenSent = outcome.KeysWent;
                 track.MayHaveBeenSent = outcome.KeysWent || cleared is not null;
                 if (outcome.Result is { } result) { return result with { Cleared = cleared }; }
@@ -488,6 +515,16 @@ public sealed partial class ReplyService : ISessionReplier
     // KeysWent: some or all of the reply may have reached the session, whatever the result.
     sealed record Attempt(ReplyResult? Result, Typed? Typed, bool KeysWent = false);
 
+    // The lane's fence reads a screen snapshot only a few seconds old, and the checks before the typing turn can outlast it
+    // (live, Dec 15: 4-6 s), which read every retry of an owner's reply as stale until someone typed in the window.
+    // A refresh that fails leaves the snapshot to age out, so the fence fails closed as before.
+    async Task RefreshFenceAsync(Func<Task>? refresh)
+    {
+        if (refresh is null) { return; }
+        try { await refresh(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"lane fence refresh failed ({e.GetType().Name})"); }
+    }
+
     async Task<Attempt> CopilotAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle, Func<bool>? stillCurrent,
         ReplyRequest request, Action<ClearedComposer> rememberClear, Action? nothingTyped = null)
     {
@@ -567,6 +604,7 @@ public sealed partial class ReplyService : ISessionReplier
         JsonlMark? boundary = null;
         try
         {
+            await RefreshFenceAsync(request.RefreshStillCurrent);
             if (Freshness() is { } stale) { return Done(Stale(stale)); }
             if (probe.Active() is { } active) { return Done(Refused(active)); }
             var now = source.GetForDelivery(session.Id);
@@ -656,7 +694,7 @@ public sealed partial class ReplyService : ISessionReplier
             keys = new KeyPlan(
             [
                 line with { Submit = SubmitKey.None, EnterDelayMs = 0, PauseAfterMs = line.EnterDelayMs, Expect = box.Rows, Checks = [.. mode, .. idle] },
-                new KeySend("", request.QueueSubmit ? QueueSubmitPolicy.Inputs[session.Agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : line.Submit, 0, line.PauseAfterMs, [box.Rows[^1]], [.. mode, .. heldIdle, new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]),
+                new KeySend("", request.QueueSubmit ? QueueSubmitPolicy.Inputs[session.Agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : line.Submit, 0, line.PauseAfterMs, [box.Rows[^1]], [.. mode, .. heldIdle, .. CopilotInputBoxReader.HintGone(box), new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]),
             ]);
             if (stillCurrent is not null)
             {
@@ -671,7 +709,9 @@ public sealed partial class ReplyService : ISessionReplier
                         || !processes.GetAgentProcesses(AgentKind.Copilot).Any(p => p.Id == pid && p.StartedAt == process.StartedAt))
                         return Changed();
                     var latest = input.Read();
-                    if (!latest.Readable || latest.Asking || latest.Resumed) return Changed();
+                    // A session launched with no prompt has no transcript until its first one: the same not-yet-written proof the
+                    // first-reply hold above accepted, not a changed target (a lane retry to it was stale until a person typed there).
+                    if (latest.Readable ? latest.Asking || latest.Resumed : !(noTranscriptYet && from == 0 && NotYetWritten(transcript, live))) return Changed();
                     return Freshness();
                     string Changed() { retryChanged = true; return retryChangedReason; }
                 }
@@ -781,10 +821,13 @@ public sealed partial class ReplyService : ISessionReplier
         };
 
         // Enter went but the transcript never advanced: the lane may press one more fenced Enter on its own whole text (owner Q2, Dec 6).
-        ReplyResult Resumable(ReplyResult confirmed, Seen seen) => request.HandoffText is null || finalEffect is null || sent == SubmitKey.Queue
-            || confirmed.Outcome != AnswerOutcome.Unconfirmed || seen.Ended || seen.Advanced
+        ReplyResult Resumable(ReplyResult confirmed, Seen seen) => request.HandoffText is null || confirmed.Outcome != AnswerOutcome.Unconfirmed || seen.Ended
+            ? confirmed
+            : finalEffect is null || sent == SubmitKey.Queue || seen.Advanced
             // A busy session queues what it is sent and clears the box: only an idle session can have kept the text.
-            || source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle, Question: null } || !Unrecorded() ? confirmed
+            || source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle, Question: null } || !Unrecorded()
+            // #6858: no recovery Enter here, but the agent may yet submit what it queued: the lane reads the transcript, keyless.
+            ? confirmed with { Recorded = Keyless() }
             : confirmed with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect, () => Recorded(seen), () => Unrecorded() && !seen.Advanced) };
         // #6110: the lane's own words recorded since `from`, whichever Enter sent them: a parked send the agent took is delivered.
         // Prompts are recorded in order, so another prompt first, the session's end or an unreadable transcript means never.
@@ -794,8 +837,29 @@ public sealed partial class ReplyService : ISessionReplier
             // MSGREL-4A: whatever this scan saw past `from` gives up the whole handoff's Enter before Unrecorded() measures,
             // so a file put back between the two still relinquishes (r4831281962); ScannedTo stops before an unfinished line.
             if (!since.Readable || since.ScannedTo > from || since.Prompts.Count > 0 || (latch is not null && Jsonl.Length(transcript) != from)) { latch?.Advance(); }
-            return FirstOf(since.Prompts, Took, p => p.At).Found
-                ? true : since.Prompts.Count > 0 || since.SessionEnded || !since.Readable ? false : null;
+            return Verdict(since);
+        }
+        // Only the first prompt past `from` can be ours: a later identical one (a person's copy) never delivers it.
+        bool? Verdict(CopilotPromptsSince since) =>
+            since.Prompts.Count > 0 ? Took(since.Prompts[0]) : since.SessionEnded || !since.Readable ? false : null;
+        // #6858: the lane's keyless probe resumes each read where the last found no prompt, so a day's watch rereads no tail;
+        // its first answer is final, so a later read never turns a "never" into delivered.
+        Func<bool?> Keyless()
+        {
+            var start = from;
+            bool? final = null;
+            var gate = new object();
+            return () =>
+            {
+                lock (gate)
+                {
+                    if (final is not null) { return final; }
+                    var since = CopilotPrompts.Since(transcript, start);
+                    final = Verdict(since);
+                    if (final is null) { start = since.ScannedTo; }
+                    return final;
+                }
+            };
         }
         // Any advance or replacement since `from` relinquishes that Enter, as for a failed reply's cleanup (#3153).
         // Measured on the stream it validated, so an append between the two cannot pass; any read error fails closed.
@@ -914,7 +978,7 @@ public sealed partial class ReplyService : ISessionReplier
     // (Composer). Then, as Confirm-DaemonClaudeSubmit did, an Enter the agent took as part of a
     // paste (Claude absorbs it; Codex makes it a new line, seen live) is pressed again, at most
     // twice, and only while the box on screen still holds exactly this reply.
-    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false, string? requestId = null, Action? nothingTyped = null, Func<Func<string, bool>?, bool>? limitHandoff = null)
+    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false, string? requestId = null, Action? nothingTyped = null, Func<Func<string, bool>?, bool>? limitHandoff = null, Func<Task>? refreshCurrent = null)
     {
         var agent = session.Agent;
         var submit = queueSubmit ? QueueSubmitPolicy.Inputs[agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : SubmitKey.Enter;
@@ -958,6 +1022,7 @@ public sealed partial class ReplyService : ISessionReplier
         bool working;
         try
         {
+            await RefreshFenceAsync(refreshCurrent);
             if (probe.Active() is { } active) { return Done(Refused(active)); }
             // #5301 review: a lane-parked overlay shows Errored in Get; the lane's own send reads the session as delivery sees it.
             var now = source.GetForDelivery(session.Id);
@@ -1032,7 +1097,7 @@ public sealed partial class ReplyService : ISessionReplier
                 var send = sends[next];
                 if (send.After is { } after)
                 {
-                    try { box = await AwaitBoxAsync(agent, pid, after, handoff is not null, requireIdle, box.Rows[0].Row); }
+                    try { box = await AwaitBoxAsync(agent, pid, after, handoff is not null, requireIdle, box.Rows); }
                     catch (Exception e)
                     {
                         // Keys have gone: the staged files must stay for the agent.
@@ -1122,15 +1187,21 @@ public sealed partial class ReplyService : ISessionReplier
     }
 
     // The input box once it shows exactly what the sends so far put in it, or null if it does
-    // not within ImageWait.
-    async Task<Composer?> AwaitBoxAsync(AgentKind agent, int pid, string shows, bool handoff = false, bool requireIdle = false, int? firstRow = null)
+    // not within ImageWait. A handoff's box stays where the last one was: Codex's on its first
+    // row; Claude's, rule to rule, may only grow over the rows it held. On a full screen Claude
+    // grows its box upward as the words wrap (the bottom rule stays, seen live with 2.1.334), so
+    // a top rule pinned to its row stopped every wrapped send part way, leaving its start typed.
+    async Task<Composer?> AwaitBoxAsync(AgentKind agent, int pid, string shows, bool handoff = false, bool requireIdle = false, IReadOnlyList<ScreenRow>? was = null)
     {
         var started = options.Time.GetTimestamp();
+        bool Stays(Composer box) => was is { Count: > 0 } && (agent == AgentKind.Claude
+            ? box.Rows[0].Row <= was[0].Row && box.Rows[^1].Row >= was[^1].Row
+            : box.Rows[0].Row == was[0].Row);
         while (true)
         {
             var screen = await injector.ReadScreenAsync(pid);
             if (screen.Rows is { } rows && Find(agent, rows, handoff ? rows.Count : null, handoff ? shows : null) is { } box && box.Holds(shows)
-                && (!handoff || box.Rows[0].Row == firstRow && box.HoldsExactly(agent, shows)))
+                && (!handoff || Stays(box) && box.HoldsExactly(agent, shows)))
             { return handoff ? box.ForHandoff(agent, rows, requireIdle) : box; }
             if (options.Time.GetElapsedTime(started) >= options.ImageWait) { return null; }
             await Task.Delay(options.PollInterval, options.Time);

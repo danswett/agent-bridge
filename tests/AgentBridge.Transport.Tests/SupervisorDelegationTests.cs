@@ -8,7 +8,7 @@ using Xunit;
 
 namespace AgentBridge.Transport.Tests;
 
-public class SupervisorDelegationTests : IDisposable
+public partial class SupervisorDelegationTests : IDisposable
 {
     static readonly DateTimeOffset Now = DateTimeOffset.FromUnixTimeSeconds(1_800_000_000);
     readonly World world = new() { AccountId = "7" };
