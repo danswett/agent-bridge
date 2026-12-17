@@ -1094,6 +1094,28 @@ public sealed class AgentPipeLaunchTests : IDisposable
             result.Json.GetProperty("uncertain").GetBoolean(), result.Json.GetProperty("reason").GetString()));
     }
 
+    // #7799: a watch says starting only while this host still follows the launch, so a caller follows that id instead of launching again;
+    // a record nothing here is following stays unconfirmed.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Phase1_a_watch_says_starting_only_while_this_host_still_follows_the_launch(bool following)
+    {
+        using var key = P256KeyPair.Generate();
+        launcher.RegisteredSession = Guid.NewGuid().ToString("D");
+        launcher.LateRegistration = true;
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(grantKey: key, grantOnly: true, source: source);
+        RegistrationEvidence(pipe, source);
+        var launched = Ungranted().Deserialize<FleetLaunchInput>(ProtocolJson.Options)!;
+        if (following) { Assert.Equal(LaunchOutcome.Unconfirmed, (await GrantedLaunch(pipe, Ungranted())).Result.Outcome); }
+        else { pipe.Launch.Requests!.Enqueue(AgentPipeLaunch.Key(pipe.Credentials.PrincipalOf(pipe.Credentials.Of(pipe.Channel)!), request), FleetGrantLaunch.Bind(launched)); }
+        var watched = Assert.IsType<FleetLaunchReceipt>(await pipe.Handle(pipe.Channel, FleetLaunchCommands.WatchOp,
+            JsonSerializer.SerializeToElement(launched with { WatchUntil = DateTimeOffset.UtcNow }, ProtocolJson.Options)));
+        Assert.Equal((LaunchOutcome.Unconfirmed, following ? "starting" : "unconfirmed", following ? 1 : 0),
+            (watched.Result.Outcome, watched.Reason, launcher.Launches));
+    }
+
     [Theory]
     [InlineData("other", false, false)]
     [InlineData("allowed", false, true)]

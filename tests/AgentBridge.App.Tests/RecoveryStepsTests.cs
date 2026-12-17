@@ -9,7 +9,8 @@ public sealed partial class SlotPreparationTests
     readonly FakeTimeProvider recoveryTime = new(DateTimeOffset.UtcNow);
 
     // The old slot was live at generation 1; the candidate was published at 2 and failed, so recovery rolls back at 3.
-    (SlotPointer.Target Old, SlotPointer.Target Next, UpdateTransaction.Record Record) FailedSwitch(bool legacy = false)
+    (SlotPointer.Target Old, SlotPointer.Target Next, UpdateTransaction.Record Record) FailedSwitch(bool legacy = false,
+        Func<UpdateTransaction.Record, UpdateTransaction.Record>? recoveringAs = null)
     {
         var old = PointerTarget("old");
         if (!legacy) { new SlotPointer(Root).Publish(old); }
@@ -19,6 +20,7 @@ public sealed partial class SlotPreparationTests
         var pending = new UpdateTransaction.Record(RecoveryTxn, 2, UpdateTransaction.Phase.PendingHealth, Version, next,
             legacy ? null : old, new(100, 200, 101, 201), intent.UpdateDeadline);
         var recovering = pending with { Phase = UpdateTransaction.Phase.Recovering, RecoveryGeneration = 3 };
+        recovering = recoveringAs?.Invoke(recovering) ?? recovering;
         using (var held = new WriterIntent(Root, recoveryTime).Lock(TimeSpan.FromSeconds(5))!)
         {
             var transactions = new UpdateTransaction(Root, recoveryTime);
@@ -140,6 +142,77 @@ public sealed partial class SlotPreparationTests
 
         Assert.Equal((0, 0, 1), (hosts.Stops, hosts.Starts, hosts.Accounts));
         Assert.Equal(0, RecoveryRecord.RecoverySteps);
+    }
+
+    [Fact]
+    public void A_recovery_begun_after_an_interruption_runs_every_step_by_its_own_deadline_uncharged()
+    {
+        // As BeginRecovery records a switch cut off by sleep, power loss or a reboot past its whole deadline (#7824).
+        var (old, _, _) = FailedSwitch(recoveringAs: r => r with
+        {
+            RecoveryDeadline = r.UpdateDeadline + TimeSpan.FromHours(1) + TimeSpan.FromSeconds(20), Interrupted = true,
+        });
+        recoveryTime.Advance(WriterIntent.UpdateBudget + TimeSpan.FromHours(1));
+        var hosts = new Hosts();
+
+        Assert.Equal("recovered", Continue(hosts));
+
+        Assert.Equal((old, (long?)3), Active());
+        // Every step ran; the cut-off candidate was never judged, so nothing counts against its release.
+        Assert.Equal((1, 1, 0), (hosts.Stops, hosts.Starts, hosts.Accounts));
+        Assert.Null(RecoveryLocked(held => new UpdateTransaction(Root, recoveryTime).Clear(held, RecoveryRecord)));
+    }
+
+    string Retry() => RecoveryLocked(held => new UpdateReconciler(Root, recoveryTime).RetryRecovery(held, TimeSpan.FromSeconds(20)));
+
+    T RecoveryLocked<T>(Func<WriterIntent.PackageLock, T> action)
+    {
+        using var held = new WriterIntent(Root, recoveryTime).Lock(TimeSpan.FromSeconds(5))!;
+        return action(held);
+    }
+
+    [Fact]
+    public void A_failed_recovery_is_retried_from_its_step_and_then_cleared()
+    {
+        var (old, _, _) = FailedSwitch();
+        var hosts = new Hosts { Started = false };
+        Assert.Equal("step-pending", Continue(hosts));
+        recoveryTime.Advance(WriterIntent.UpdateBudget);
+        Assert.Equal("failed-recovery", Continue(hosts));
+        Assert.Equal("transaction-failed-recovery", RecoveryLocked(held => new UpdateTransaction(Root, recoveryTime).Clear(held, RecoveryRecord)));
+
+        // Startup re-probe or owner retry (#7824): back to recovering at the step reached, with a fresh reserve.
+        Assert.Equal("recovering", Retry());
+        var retried = RecoveryRecord;
+        Assert.Equal((UpdateTransaction.Phase.Recovering, 2, null, recoveryTime.GetUtcNow() + TimeSpan.FromSeconds(20)),
+            (retried.Phase, retried.RecoverySteps, retried.Reason, retried.RecoveryDeadline));
+        Assert.Equal("not-failed-recovery", Retry());
+        hosts.Started = true;
+
+        Assert.Equal("recovered", Continue(hosts));
+
+        Assert.Equal((old, (long?)3), Active());
+        Assert.Equal((1, 2), (hosts.Stops, hosts.Starts));
+        Assert.Null(RecoveryLocked(held => new UpdateTransaction(Root, recoveryTime).Clear(held, RecoveryRecord)));
+        Assert.Equal("idle", Retry());
+    }
+
+    [Fact]
+    public void A_retry_that_also_runs_out_fails_again_and_can_be_retried_again()
+    {
+        FailedSwitch();
+        recoveryTime.Advance(WriterIntent.UpdateBudget);
+        var hosts = new Hosts { Stopped = false };
+        Assert.Equal("failed-recovery", Continue(hosts));
+        Assert.Equal("recovering", Retry());
+        Assert.Equal("step-pending", Continue(hosts));
+        recoveryTime.Advance(TimeSpan.FromSeconds(20));
+
+        Assert.Equal("failed-recovery", Continue(hosts));
+        var failed = RecoveryRecord;
+
+        Assert.Equal("recovering", Retry());
+        Assert.True(RecoveryRecord.RecoveryDeadline > failed.RecoveryDeadline);
     }
 
     [Fact]

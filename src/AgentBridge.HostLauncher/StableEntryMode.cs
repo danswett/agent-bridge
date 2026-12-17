@@ -12,7 +12,7 @@ public static class StableEntryMode
         try
         {
             return await RunAsync(image ?? throw new InvalidOperationException("Missing launcher image path."),
-                args, run, resumed).ConfigureAwait(false);
+                args, run, resumed, log).ConfigureAwait(false);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException
             or InvalidDataException or System.Text.Json.JsonException or System.ComponentModel.Win32Exception)
@@ -24,7 +24,8 @@ public static class StableEntryMode
 
     // resumed: this root was itself started for a switch (LegacySwitch, the first one on a legacy machine), so its first
     // slot launcher too leaves a stop marker standing rather than clearing a Stop asked for since as an earlier one.
-    public static async Task<int?> RunAsync(string image, string[] args, Func<ProcessStartInfo, Task<int>>? run = null, bool resumed = false)
+    public static async Task<int?> RunAsync(string image, string[] args, Func<ProcessStartInfo, Task<int>>? run = null, bool resumed = false,
+        Action<string>? log = null)
     {
         image = Path.GetFullPath(image);
         var root = Path.GetDirectoryName(image)!;
@@ -32,6 +33,10 @@ public static class StableEntryMode
         if (entry is not ("AgentBridge.exe" or "agent-bridge-hostw.exe")
             || !File.Exists(Path.Combine(root, "Update.exe"))
             || SlotEntry.RootForPayload(root) is not null) { return null; }
+        // #7990: an alias an interrupted Update startup files left missing, put back before anything starts.
+        try { SlotMigration.RestoreAliases(root, image, log); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+        { log?.Invoke($"stable-entry restore skipped: {e.Message}"); }
         // Only the root copies bootstrap. A payload's ordinary hostw retains its supervisor role.
         // A slot launcher hands host.restart back as Switch (HostLauncherContract): the pointer is
         // read again and the active slot's launcher started, exactly once for each Switch, after
@@ -39,7 +44,7 @@ public static class StableEntryMode
         while (true)
         {
             int code;
-            using (var launch = SlotEntry.Resolve(root, entry))
+            using (var launch = SlotEntry.Resolve(root, entry, log))
             {
                 var info = new ProcessStartInfo(launch.Executable)
                 {

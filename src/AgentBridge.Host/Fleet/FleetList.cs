@@ -101,7 +101,10 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
     readonly Func<string?>? currentAccount;
     readonly TimeProvider clock;
     readonly object accountGate;
-    internal RosterReadMetrics ReadMetrics { get; }
+    // One accumulator may be shared by the host's readers (init), so RosterStats counts every read once.
+    internal RosterReadMetrics ReadMetrics { get; init; }
+    // The roster as last published, for RosterStats (not a read, so not counted); null while there is none.
+    internal IReadOnlyList<FleetMachine>? PublishedMachines => Volatile.Read(ref published)?.Machines;
     long connectionEpoch;
     readonly Dictionary<string, (FleetMachine Machine, long Seen)> cache = new(StringComparer.Ordinal);
 
@@ -113,7 +116,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         this.currentAccount = currentAccount;
         clock = time ?? TimeProvider.System;
         this.accountGate = accountGate ?? new();
-        ReadMetrics = new(log ?? HostLog.Write);
+        ReadMetrics = new(log ?? HostLog.Write, clock);
         this.checkpointPath = checkpointPath;
         retentionLog = log ?? HostLog.Write;
         RestoreCheckpoint();
@@ -492,6 +495,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
 
     // Notification only: the required audit append succeeds before this hook or any roster read.
     public Action<string>? AuditFleetList { get; set; }
+    // Counts every fleet.list and fleet.find call with its outcome and latency (owner, Dec 15).
+    internal RosterStats? Stats { get; set; }
 
     // Who reads: an agent connection's credential, or the person in the local app (Chief ruling (A), Dec 15: read-only, the same projection,
     // include, paging and audit; no write or launch rights). LocalApi decides person; a person read has no credential to complete or keep live.
@@ -519,13 +524,15 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             object? result;
             if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("launchOptions", out var target))
             { mode = "launchOptions"; result = await LaunchOptionsAsync(data, target, caller, ct); }
+            else if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("canRun", out _))
+            { mode = "canRun"; result = await CanRunAsync(data, caller, ct); }
             else if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("page", out var page))
             { mode = "page"; result = await PageAsync(channel, page, withNames, caller, laps, ct); }
             else { result = await ListAsync(withNames, caller, laps, ct); }
             ok = true;
             return result;
         }
-        finally { SaySlow(laps, mode, ok, auditLog ?? audit); }
+        finally { SaySlow(laps, mode, ok, auditLog ?? audit); Stats?.FleetList(ok, laps.Total); }
     }
 
     // A slow call gets one host.log line of stage times: stage names and milliseconds only, never a caller, session,
@@ -574,11 +581,23 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
 
     // Only the exact-ID branch routes. An own-account lite match is
     // routing metadata, never roster verification; its distinct trust is for messaging only.
+    // RosterStats: every call is counted, from before authorization, with the outcome FindCoreAsync reached (refused when it stopped
+    // before a lookup ran).
     public async Task<object?> FindAsync(IProtocolChannel channel, JsonElement data, CancellationToken ct = default, AgentAuditLog? auditLog = null,
         bool person = false)
     {
-        var caller = Authorize(channel, FindOp, auditLog ?? audit, person);
-        var discovery = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("displayRole", out _) ? ReadDiscovery(data) : null;
+        var clock = time ?? TimeProvider.System;
+        var started = clock.GetTimestamp();
+        var counted = new System.Runtime.CompilerServices.StrongBox<string>("refused");
+        try { return await FindCoreAsync(channel, data, counted, ct, auditLog, person); }
+        catch (OperationCanceledException) when (counted.Value == "refused") { counted.Value = "cancelled"; throw; }
+        finally { Stats?.FleetFind(counted.Value ?? "refused", clock.GetElapsedTime(started)); }
+    }
+
+    async Task<object?> FindCoreAsync(IProtocolChannel channel, JsonElement data, System.Runtime.CompilerServices.StrongBox<string> counted, CancellationToken ct, AgentAuditLog? auditLog,
+        bool person)
+    {
+        var caller = Authorize(channel, FindOp, auditLog ?? audit, person);        var discovery = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("displayRole", out _) ? ReadDiscovery(data) : null;
         var sessionId = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("sessionId", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
         // A role is checked here with the other selectors; its seat is read only once every other input has passed.
         var role = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("role", out var named) ? RoleSelector(data, named) : null;
@@ -635,7 +654,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                     var found = discovery is null ? Find(snapshot, sessionId!, machine, clock.GetUtcNow(), out pending) : Discover(snapshot, discovery);
                     var result = snapshot.CompleteRead(() => Complete(caller, found));
                     if (result is FindRefusal refused) { throw new InvalidOperationException(refused.Reason); }
-                    outcome = pending;
+                    outcome = discovery is null ? pending : "candidates";
                     // By role, the seat it was resolved through (R2b): a send carries it so the relay admits the put only for that seat.
                     if (seat is not null && JsonSerializer.SerializeToNode(result, ProtocolJson.Options) is System.Text.Json.Nodes.JsonObject answer)
                     {
@@ -680,8 +699,11 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             }
         }
         catch (OperationCanceledException) when (gone.IsCancellationRequested) { outcome = "cancelled"; throw; }
-        finally { if (sessionId is not null && LookupChangedSince(sessionId, machine, outcome)) { LogLookup("fleet.find outcome=" + outcome); } }
-    }
+        finally
+        {
+            if (sessionId is not null && LookupChangedSince(sessionId, machine, outcome)) { LogLookup("fleet.find outcome=" + outcome); }
+            counted.Value = outcome;
+        }    }
 
     const string PublicationPending = "refused: local fleet registry update is still being published";
 

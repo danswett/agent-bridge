@@ -26,7 +26,7 @@ public class RelayMessageSocketTests
         var app = RelayApp.Build([], options =>
         {
             options.TokenKey = Convert.ToBase64String(new byte[32]);
-            options.Messages.Enabled = true; options.Messages.Store = store;
+            options.Messages.Enabled = true; options.Messages.Store = store; MessagePolicy.Set(options.Messages);
         }, builder => builder.Logging.ClearProviders());
         var roster = app.Services.GetRequiredService<DeviceRoster>();
         await roster.AppendAsync("7", new[] { "G", "H", "T" }.Select(name => Roster.Entry(name).Canonical()).ToArray());
