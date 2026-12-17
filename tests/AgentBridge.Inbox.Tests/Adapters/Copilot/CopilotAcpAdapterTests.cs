@@ -233,6 +233,12 @@ public sealed class CopilotAcpAdapterTests
             Assert.Equal<string>(["negotiated", "turn-start", "steered", "turn-end:end_turn"], await Events(4));
             Assert.Equal(S.ProviderAdmitted, (await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default)).State);
             Assert.True(await agent.Silent());
+            await adapter.SendAsync(Env("second"), default);
+            var second = await Prompted("second");
+            var again = adapter.SendAsync(Urgent("again"), default); // within a minute of the last steer: waits for the next prompt
+            Assert.True(await agent.Silent() && !again.IsCompleted);
+            agent.Reply(second, """{"stopReason":"end_turn"}""");
+            await Prompted("again");
             return;
         }
         Assert.True(await agent.Silent() && !sent.IsCompleted);

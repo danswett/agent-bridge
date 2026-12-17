@@ -15,7 +15,7 @@ namespace AgentBridge.Inbox.Adapters.Copilot;
 // forms: offer elicitation forms (clientCapabilities.elicitation.form), which is what makes Copilot give its model ask_user; each
 // elicitation/create is then an open question, answered with its fields. Off, the agent has no ask_user and never sends one.
 public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = CopilotAcpAdapter.Capacity, string? resume = null, bool forms = false,
-    Func<TimeSpan, CancellationToken, Task>? wait = null) : IInboxAdapter
+    Func<TimeSpan, CancellationToken, Task>? wait = null, TimeProvider? time = null) : IInboxAdapter
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     // Prompt errors in a row that fault the session, and how long a written prompt may show no turn content before it is stalled.
@@ -24,6 +24,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // 2 s, doubling, at most 5 min between attempts.
     internal static TimeSpan Backoff(int failures) => TimeSpan.FromSeconds(Math.Min(300, 2 << Math.Min(failures - 1, 8)));
     readonly Func<TimeSpan, CancellationToken, Task> after = wait ?? Task.Delay;
+    readonly TimeProvider clock = time ?? TimeProvider.System;
+    // At most one urgent steer a minute per session, as the typed path limits urgent steers: an injected message lands mid-work.
+    public static readonly TimeSpan SteerEvery = TimeSpan.FromMinutes(1);
+    long? steeredAt;
     const string OnePrompt = "acp:one-prompt-per-turn";
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
     {
@@ -169,8 +173,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
             ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, body);
-            if (f.Class == MessageClass.Urgent && Steers && current is { } running && cancelling != running.Id)
+            if (f.Class == MessageClass.Urgent && Steers && current is { } running && cancelling != running.Id
+                && (steeredAt is not { } at || clock.GetElapsedTime(at) >= SteerEvery))
             {
+                steeredAt = clock.GetTimestamp();
                 _ = SteerUrgent(op, running);
                 return op.Admission.Task;
             }
