@@ -940,6 +940,9 @@ public sealed record ReplyRequest
     // Host-only final-effect fence; never supplied by a protocol caller.
     [JsonIgnore]
     public Func<bool>? StillCurrent { get; init; }
+    // Host-only: renews the evidence StillCurrent reads, awaited once the typing turn has come and before StillCurrent is asked.
+    [JsonIgnore]
+    public Func<Task>? RefreshStillCurrent { get; init; }
     // Host-only: a current owner message may reclaim a proven-unsent bridge paste, never a person's draft.
     [JsonIgnore]
     public Func<bool>? OwnerWaiting { get; init; }

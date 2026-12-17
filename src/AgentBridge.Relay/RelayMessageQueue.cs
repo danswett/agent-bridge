@@ -16,10 +16,10 @@ public sealed class RelayQueueException(string code) : Exception("Relay message 
 // Storage foundation: callers must authenticate admission and durable host acknowledgements.
 // Defaults-off message ingress owns custody; no background delivery worker is activated.
 // One account document makes cross-mailbox admission atomic, including on different replicas.
-// Permanent request bindings still consume document space after receipt retention expires.
+// Request bindings consume document space after receipt retention expires, until requestBindingLifetime deletes them (#7847).
 public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQueue> log,
     TimeProvider? time = null, TimeSpan? messageTtl = null, RelayMessageBounds? bounds = null,
-    TimeSpan? receiptRetention = null)
+    TimeSpan? receiptRetention = null, TimeSpan? requestBindingLifetime = null)
 {
     public const int MaxDocumentBytes = 192 * 1024, MaxMessages = 1024, MaxCapsuleBytes = 16 * 1024;
     public const string Queued = "queued", DeliveredToHost = "delivered-to-host";

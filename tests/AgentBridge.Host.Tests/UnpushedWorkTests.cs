@@ -51,6 +51,24 @@ public sealed class UnpushedWorkTests : IDisposable
 
     [Fact] public void A_clean_pushed_repository_is_not_pending() => Assert.False(Pending());
     [Fact]
+    public void Each_kind_of_pending_work_is_named()
+    {
+        string? Why() => UnpushedWork.Why(Work, null, Timeout.InfiniteTimeSpan);
+        Assert.Null(Why());
+        File.WriteAllText(Path.Combine(Work, "a.txt"), "changed");
+        Assert.Equal("uncommitted", Why());
+        Git(Work, "stash");
+        Assert.Equal("stash", Why());
+        Git(Work, "stash", "drop");
+        Git(Work, "commit", "--allow-empty", "-m", "b");
+        Assert.Equal("unpushed", Why());
+        Git(Work, "push");
+        Git(Work, "branch", "side");
+        Assert.Equal("no-upstream", Why());
+        File.WriteAllText(Path.Combine(Work, ".git", "index"), "not an index");
+        Assert.Equal("git-unreadable", Why());
+    }
+    [Fact]
     public async Task A_repository_state_check_waits_for_a_held_git_filter_without_a_wall_clock_deadline()
     {
         File.WriteAllText(Path.Combine(Work, ".gitattributes"), "a.txt filter=held\n");

@@ -70,9 +70,11 @@ export function checkLaunch(l) {
   if (l.agentScope != null && l.agentScope !== AGENT_SCOPE_LAUNCH) { return `'${cut(l.agentScope)}' is not an agent scope a launch can ask for; the only one is "${AGENT_SCOPE_LAUNCH}"`; }
   if (l.agentScope != null && (l.resume != null || l.transfer != null)) { return 'an agent scope is for a new session'; }
   if (l.agent != null && !LAUNCHERS.includes(l.agent)) { return `unknown agent '${cut(l.agent)}'; this protocol launches ${LAUNCHERS.join(', ')}`; }
-  if (l.headless === true && (l.agent !== 'copilot' || l.resume != null || l.transfer != null || l.oneShot === true || (l.attachments?.length ?? 0) > 0)) {
-    return 'headless is only for an explicit new copilot session, without oneShot or attachments';
+  if (l.headless === true && (!['copilot', 'codex'].includes(l.agent) || l.resume != null || l.transfer != null || l.oneShot === true || (l.attachments?.length ?? 0) > 0)) {
+    return 'headless is only for an explicit new copilot or codex session, without oneShot or attachments';
   }
+  // Plan mode is a headless Codex session's alone: only there does the host start the turns.
+  if (l.plan === true && (l.agent !== 'codex' || l.headless !== true)) { return 'plan is only for a headless codex session'; }
   for (const name of ['workspace', 'resume', 'profile', 'model', 'effort', 'context']) {
     const v = l[name];
     if (v == null) { continue; }
@@ -137,6 +139,9 @@ export function readLaunchOptions(raw) {
       defaults: { model: str(d.model), effort: str(d.effort), context: str(d.context), profile: str(d.profile) },
       attachments: x.attachments === true,
       needsPrompt: x.needsPrompt === true,
+      // The host would admit a headless launch of it now, and may be asked for Plan mode with one (v1-launch.md).
+      headless: x.headless === true,
+      plan: x.plan === true,
     };
   }).filter(Boolean);
   const workspaces = (Array.isArray(o.workspaces) ? o.workspaces : []).map((w) => {
@@ -162,8 +167,9 @@ export function readLaunchOptions(raw) {
       permissions: d.permissions === ALLOW_ALL ? ALLOW_ALL : ASK,
     },
     busy: str(o.busy),
-    // The host admits a headless Copilot launch now (agents.headless.copilot on): the form may offer its Headless tick.
-    headless: o.headless === true,
+    // The host admits a headless Copilot launch now (agents.headless.copilot on): the form may offer its Headless tick. Null when it
+    // does not say, so agents[copilot].headless may; a stated false wins.
+    headless: typeof o.headless === 'boolean' ? o.headless : null,
     // The host's agent launch switch is on: the form may offer May start agents.
     agentLaunch: o.agentLaunch === true,
     trust: (Array.isArray(o.trust) ? o.trust : []).map(readTrustQuestion).filter(Boolean),
