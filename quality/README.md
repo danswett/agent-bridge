@@ -1563,6 +1563,8 @@ only as many shards as the no-checkout `runner-pool` job saw idle; the rest run 
 ([ci-runners.md](../docs/design/ci-runners.md)). A main push with `AB_CI_MAIN_PUSH_SHARDS` (and `AB_CI_MAIN_PUSH_LINUX_SHARDS`)
 set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. With `AB_CI_MAIN_SPILL_AHEAD`,
 a main push that finds that many earlier main-push runs unfinished runs those shards and `product-complete` hosted instead. Fork PRs use hosted runners for all shards.
+With `AB_CI_MAIN_LINUX=true`, a push to main (and nothing else) runs its light jobs and its listed Ubuntu shards (never `coalesce`, whose token can write) on
+`ab-ci-linux` whatever `AB_CI_LINUX_PRODUCT` says ([ci-runners.md](../docs/design/ci-runners.md#mains-linux-jobs-on-ab-ci-linux-ab_ci_main_linux)).
 Only with `AB_CI_LINUX_PRODUCT=true` do Ubuntu product shards use idle `[self-hosted, linux, x64, ab-ci-linux]` capacity from that
 same isolated inventory, up to three shards (2-4), independently of the Windows pool switches.
 Shard 1 stays hosted so its named relay Docker container and port binding cannot leak across jobs.
@@ -2091,8 +2093,9 @@ this workflow's step): it never arms, it disarms any armed pull request (GitHub'
 main has since left), and it merges itself (`mergePullRequest`, SQUASH, `expectedHeadOid` the verdict's head) only on
 `arm: yes` (so a success tagged with main's current generation), `mergeStateStatus` `CLEAN` or `UNSTABLE`, and main's
 head and its `merge-rule-generation` checkpoint, read again in one query just before the merge, still the commit and
-generation the snapshot judged (`repository.main`). Its runs share one group (`merge-step`), so its merges never race
-each other. Anything else merges nothing until the next Merge rule run or sweep; an unreadable main fails the step.
+generation the snapshot judged (`repository.main`) and still posted by the `status_poster` (another writer's
+checkpoint under that name merges nothing and is named in the summary). Its runs share one group (`merge-step`), so
+its merges never race each other. Anything else merges nothing until the next Merge rule run or sweep; an unreadable main fails the step.
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
@@ -2125,7 +2128,12 @@ which evaluate names) never contains the merge key: an environment's secrets rea
 creates `merge-step` deploying from main only, as `merge-rule` does, before putting the automation App's key there and
 before this lands (GitHub creates a missing environment unprotected); the job's first step refuses any other. It checks out main's `quality/` only, restores (never saves) the evaluator evaluate caches per main
 commit, building main on a miss, and mints the automation App's token after that; this workflow's job names the same
-environment and reads the same key, and no other job does. Its timeout is 5 minutes, and `merge-rule-sweep` force-cancels a run whose merge job it has
+environment and reads the same key, and no other job does. Engineering allowed that (Dec 17) on two conditions, both
+pinned by tests: auto-arm.yml never checks out, fetches or runs a pull request's code (it checks out main only and
+reads the pull request through the API; `AutoArmWorkflowTests`), and exactly these two jobs name `merge-step`, neither
+referring to the merge-rule App's key. Before `MERGE_STEP` is turned on, CI's `runner-pool` job must stop using the
+automation App's key (the static-shard change) and the repository's copy of that key must be deleted: while it
+exists, the key resolves outside the environment and the split protects nothing. Its timeout is 5 minutes, and `merge-rule-sweep` force-cancels a run whose merge job it has
 seen queued for a runner on sweeps 10 minutes apart (a merge is atomic; the next run reads everything again).
 `MergeStepTests` and `MergeJobWorkflowTests` pin this.
 
@@ -2454,7 +2462,11 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   its run. `agent-bridge-quality arm64-waiver --needs FILE --jobs FILE --out FILE --summary FILE` reads the run's jobs fetched by `ci.yml`, because a matrix is
   one result in `needs`. Any API error, any other failed job (x64, `relay-image-sarif`, `pwa-e2e`,
   any `product (ubuntu-latest, N/4)` shard), and a cancelled, timed-out or skipped Arm64 leg waive nothing, in the
-  merge rule and in `main_green` alike. The Arm64 jobs still run and stay red. Since `full.yml` (R1) runs beside each main push rather than after its FAST run, a waived Arm64 flake never holds R1. This change does not touch
+  merge rule and in `main_green` alike. The Arm64 jobs still run and stay red. On a release dispatch only, `product (windows-11-arm)`
+  is also `continue-on-error`, so a release that shipped isn't a red run for the one leg both gates waive: the job stays red, a
+  `waived leg failed` warning and summary line name it, and `product-shard-gate` (told by `PRODUCT_ARM_NONFATAL`) accepts that
+  failed leg whether GitHub then calls `product` a failure or a success, and nothing else. The daily ring's leg and both Arm64
+  app legs still turn their run red. Since `full.yml` (R1) runs beside each main push rather than after its FAST run, a waived Arm64 flake never holds R1. This change does not touch
   release inputs: `publish-gate` requires the waiver-adjusted `app-gate` output, both gates'
   successes, both architectures' package artifacts and the Arm64 SBOM. A waived red Arm64 leg
   never substitutes for those artifacts. This is not proof of Arm64 runtime correctness or landing authorization.

@@ -195,7 +195,8 @@ Slice 4 (Engineering, Dec 14: yes, after the (C) measurement showed global-lock 
 `MERGE_STEP` on, is our own merge step. GitHub's auto-merge is never used (it merges on whatever success stands, stale
 or not); the step merges through the API pinned to the verdict's head, only on arm-check's yes (a success tagged with
 the generation main's head checkpoint names) and only while main's head and that checkpoint, read again just before the
-merge, are still the commit and generation the snapshot judged, and otherwise merges nothing (fail closed). Its runs
+merge, are still the commit and generation the snapshot judged and the checkpoint is still the status poster's own
+(review, Dec 17: another status writer could post a superseded generation back under the same name), and otherwise merges nothing (fail closed). Its runs
 are serialized in one group, so main moves under it only by a merge outside the step, in the second between that read
 and the merge (GitHub offers no base-sha fence). Main's CI evidence can also change (a run finishing red) before the sweep
 it starts records the new generation; until then the checkpoint still names the old one. Engineering accepted both
