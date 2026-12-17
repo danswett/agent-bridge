@@ -170,7 +170,7 @@ CI run is complete (so nothing is cancelled). Letting main's merge-rule do R1 it
    `CiWorkflowTests` pin the trigger and the ring choice. (Part A)
 2. Merge-rule: the `freshness` section, the evaluator check and arm-check's reuse of it, with
    fixtures: 0, 3 and 4 behind; 4 behind with no overlap (still stale); older than the age
-   limit; an unreadable run; a run with no base sha (falls back to `created_at`); a re-run of a
+   limit; an unreadable run; a run whose `pull_requests[].base.sha` disagrees with `created_at` (ignored); a re-run of a
    stale run (still stale); a `fixes-main` head; #6141's real shape (green, a week old). Ships OFF behind `FRESHNESS_RULE=on` with a
    shadow log line (would-refuse) for one day, then Quality decides. (Part C)
 3. Docs: quality/README.md section 4.9 and AGENTS.md "Pull requests" record the rule;
