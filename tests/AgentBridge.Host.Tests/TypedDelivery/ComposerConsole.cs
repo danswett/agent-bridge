@@ -59,6 +59,7 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     string[] Draw(string? drawn)
     {
         var lines = (drawn ?? Box).Split('\n');
+        var frame = environment?.GetValueOrDefault("COPILOT_PROMPT_FRAME") != "0";
         if (agent == AgentKind.Claude)
         {
             var first = Box.Length > 0 ? "> " + lines[0] : Suggests ? "> Try \"fix lint errors\"" : ">";
@@ -71,9 +72,9 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
                 "  GPT-6.1-Sol default · ~\\repo · Fix it", working ? "  • Working (1s • esc to interrupt)" : Box.Length == 0
                     ? "  ? for shortcuts                                1 warning · f2 to view" : "                                                1 warning · f2 to view"];
         }
-        var columns = width - 4;
+        // CLI 1.0.127's plain box cuts a word longer than a row one cell short of the rule's columns (seen live at 80 columns).
+        var columns = width - (frame ? 4 : 5);
         var wrapped = lines.SelectMany(line => Wrap(line + " ", columns)).ToList();
-        var frame = environment?.GetValueOrDefault("COPILOT_PROMPT_FRAME") != "0";
         string[] rows = [.. Enumerable.Repeat("", 8), frame ? "\u257B" + new string('\u2584', width - 1) : new string('\u2500', width), .. wrapped.Skip(wrapped.Count - Math.Max(3, (30 - 4) / 2)).Select((s, i) => (frame ? "\u2503 " : i == 0 ? "\u276F " : "  ") + s),
             frame ? "\u2579" + new string('\u2580', width - 1) : new string('\u2500', width), .. picker ? ["  #5301 Lane handoff for Claude and Codex", "  #5302 Lane recovery"] : Array.Empty<string>(),
             working ? " Working \u00B7 esc interrupt" : Box.Length == 0 ? " Interactive \u00B7 / commands \u00B7 ? help" : " Interactive \u00B7 @ files \u00B7 # issues"];

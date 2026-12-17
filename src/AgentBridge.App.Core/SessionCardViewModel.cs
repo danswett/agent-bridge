@@ -247,7 +247,17 @@ public sealed partial class SessionCardViewModel : Observable
     // carries the main agent's, and own's stands in when the top-level text is absent
     // (docs/design/subagents.md, "New clients"; Attribution.MainVoiceOf, the PWA's rule). A
     // delegate's words are only ever on its own row, strip item or inspector (Delegates).
-    MainVoice Voice => Attribution.MainVoiceOf(session);
+    // Read by most of the pane's properties, so once for each record, as Rules (#7703 P8).
+    MainVoice Voice
+    {
+        get
+        {
+            if (!ReferenceEquals(voiceFor, session)) { voice = Attribution.MainVoiceOf(session); voiceFor = session; }
+            return voice!;
+        }
+    }
+    Session? voiceFor;
+    MainVoice? voice;
     bool ResponseByDelegate => !string.IsNullOrEmpty(session.Activity.Source?.Response) || string.IsNullOrEmpty(session.Activity.Response);
     // Whether the host says whose the words are (pwa/js/attribution.js): source, own or a delegate
     // list. A host that doesn't (Claude and Codex until #84's later slices, an older host on another

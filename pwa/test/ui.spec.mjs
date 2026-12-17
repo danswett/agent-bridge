@@ -338,10 +338,14 @@ test('a driven session that needs sign-in or is not responding is named for the 
 
 test('the latest response is rendered as Markdown', async ({ page }) => {
   await openDemo(page);
+  // A reply is drawn while its session is open (#7703 P12).
+  await row(page, COPILOT).locator('.row-main').click();
   const response = card(page, COPILOT).locator('.response');
   await expect(response.locator('li')).toHaveCount(2);
   await expect(response.locator('li strong').first()).toHaveText('Safe to read:');
+  await row(page, CLAUDE).locator('.row-main').click();
   await expect(card(page, CLAUDE).locator('.response code')).toHaveText('RelayClient');
+  await row(page, CODEX).locator('.row-main').click();
   await upsert(page, CODEX, { updatedAt: later(), activity: { response: '## Result\n\n| run | ok |\n|---|---|\n| 1 | yes |\n\n```\nnpm test\n```\nSee [the PR](https://github.com/danswett/agent-bridge/pull/1).' } });
   const codex = card(page, CODEX).locator('.response');
   await expect(codex.locator('h5')).toHaveText('Result');
@@ -404,6 +408,7 @@ test('an unknown status shows as idle, an unknown agent generically, and unknown
   await expect(c).toHaveAttribute('data-agent', 'unknown');
   await expect(c.locator('.agent-name')).toHaveText('Agent');
   await expect(c.locator('.tool-line')).toHaveAttribute('data-status', 'done');
+  await row(page, 'from-the-future').locator('.row-main').click();
   await expect(c.locator('.response')).toHaveText('Hi');
 });
 
@@ -479,13 +484,14 @@ test('a session not chosen keeps its row through ordinary updates, and one tap o
   await openDemo(page);
   const codex = card(page, CODEX);
   await upsert(page, CODEX, { updatedAt: later(), activity: { turn: 'plain-reply', response: 'A plain update.', responseTurn: 'plain-reply' } });
-  await expect(codex.locator('.response')).toHaveText('A plain update.');
   await expect(codex).toBeHidden();
+  // Not drawn while hidden (#7703 P12): its reply is drawn as the row opens it.
+  await expect(codex.locator('.response')).toBeEmpty();
   await expect(row(page, CODEX).locator('.row-main .glyph')).toHaveAttribute('data-glyph', 'idle');
   await expect(row(page, CODEX)).toHaveClass(/\bunread\b/);
   await row(page, CODEX).locator('.row-main').click();
   await expect(codex).toBeVisible();
-  await expect(codex.locator('.response')).toBeVisible();
+  await expect(codex.locator('.response')).toHaveText('A plain update.');
   // Seen now: its row loses the dot.
   await expect(row(page, CODEX)).not.toHaveClass(/\bunread\b/);
 });
