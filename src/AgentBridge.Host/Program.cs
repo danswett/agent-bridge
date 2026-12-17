@@ -1023,7 +1023,8 @@ async Task<int> ServeAsync(HostHandover handover)
         // Allow all only as this host launched the session with it; a session started by hand asks.
         ToHeadless = OperatingSystem.IsWindows() && stops is StopService exits
             ? id => launcher.ToHeadlessAsync(id, restore.RecordedLaunch(id)?.Permissions == LaunchProtocol.AllowAll,
-                (key, adopt) => exits.ExitToHeadlessAsync(id, key, adopt, StopService.HeadlessExitWait), CancellationToken.None)
+                (key, adopt) => exits.ExitToHeadlessAsync(id, key, adopt, StopService.HeadlessExitWait), CancellationToken.None,
+                laneComposition is null ? null : laneComposition.HoldForHeadless)
             : null,
         PendingQueue = laneComposition is null ? null : laneComposition.ReadQueue,
         OwnerReplies = ownerReplies,

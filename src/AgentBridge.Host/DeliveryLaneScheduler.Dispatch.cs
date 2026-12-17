@@ -84,6 +84,9 @@ internal sealed partial class DeliveryLaneScheduler
                     journal.SameOffer(durable, MailboxSenderClass.Name(MailboxSenderClass.Of(sender)), evenHeld: true) == true) ? Query(request, target, sender)
                     : new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body.", "requestReused");
             }
+            // Converting to headless: refused before any record, so a retry with this UUID is admitted afresh once it has finished.
+            if (Converting(target))
+            { return new(DeliveryOfferState.Refused, $"Target {target}: the session is converting to headless; try again shortly.", "busy"); }
             // #5979 F5 and #5895: damage quarantine (a held UUID, or an agent or system offer to an unrepaired session) refuses here by
             // name, before any typed admission or refusal record: its own Refused record would be refused too. Owner words pass.
             var header = new DeliveryHeader(sender.From, id, null, time.GetUtcNow(), "normal", 0);

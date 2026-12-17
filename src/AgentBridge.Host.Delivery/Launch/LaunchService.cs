@@ -1398,8 +1398,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // started by hand asks), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
     // (StopService.ExitToHeadlessAsync); nothing is typed unless the account check passes first. Null once the keeper loaded the session;
     // otherwise why not. Refused before /exit, the session is untouched; its console gone but not adopted, it is simply ended, resumable at
-    // the machine; adopted, a resume that fails is given up as an update's is (the session's error raised).
-    public async Task<string?> ToHeadlessAsync(string sessionId, bool allowAll, Func<Guid, Func<string?>, Task<HeadlessExit>> exit, CancellationToken ct)
+    // the machine; adopted, a resume that fails is given up as an update's is (the session's error raised). hold, when given, refuses while
+    // mail accepted for the console still waits (it would be dropped as target-ended once the console exits) and otherwise holds new
+    // console mail off from just before /exit until the adopt has settled.
+    public async Task<string?> ToHeadlessAsync(string sessionId, bool allowAll, Func<Guid, Func<string?>, Task<HeadlessExit>> exit, CancellationToken ct,
+        Func<string, (string? Refusal, IDisposable? Hold)>? hold = null)
     {
         if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return "headless-unavailable"; }
         // Checked before /exit, as a launch is: launching turned off, or no reply path, leaves the console as it is.
@@ -1410,7 +1413,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var key = Guid.NewGuid();
         if ((await CheckAccount(key, ct)).Refusal is { } refused) { return refused; }
         var settings = new HeadlessSuspended(key, sessionId, cwd, session.Model is { Length: > 0 } model ? model : null, allowAll, provenance.DepthKept(sessionId));
-        var exited = await exit(key, () => headless.Adopt(settings));
+        var (waiting, held) = hold?.Invoke(sessionId) ?? (null, null);
+        if (waiting is not null) { return waiting; }
+        HeadlessExit exited;
+        using (held) { exited = await exit(key, () => headless.Adopt(settings)); }
         if (!exited.Exited) { return exited.Refusal ?? "console-did-not-exit"; }
         if (exited.Refusal is { } notAdopted) { return $"its console exited but it was not adopted ({notAdopted}); resume it at the machine"; }
         var console = new HashSet<SessionProcess>(exited.Console ?? new HashSet<SessionProcess>());

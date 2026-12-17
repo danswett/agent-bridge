@@ -378,12 +378,12 @@ internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, 
     }
 
     // Whether the request is remembered now, pending or settled. Reads only: nothing is started.
-    public bool Knows(Guid key)
+    public bool Knows(Guid key, string? scope = null)
     {
         lock (gate)
         {
             Forget();
-            return requests.ContainsKey((key, null));
+            return requests.ContainsKey((key, scope));
         }
     }
 
