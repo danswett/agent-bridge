@@ -56,23 +56,57 @@ red layer shows red in the stack.
 What A saves: an upper layer's compile and test failures are found when it is pushed, not at
 landing. It does not shorten the landing run by itself.
 
-## 4. Part B: the landing run (what actually costs the 50 minutes)
+A4. Load (Fable's point D). R0 is the draft ring: Linux, one or two hosted jobs, about 15
+job-minutes (Fable's 36-hour window: 19 draft runs, 278 job-minutes). A push that moves k ready
+layers (a stack's cascading rebase) adds k R0 runs, k to 2k hosted Linux jobs: the largest
+cluster measured, 13 pull requests, would hold at most 26 of the 40 hosted slots for a few
+minutes, on the pool with the shortest wait (hosted Linux, median 1.6 minutes). Over the window,
+116 pull requests had a base other than main; at two ready pushes each that is about 230 runs,
+about 3,500 job-minutes, 4% of the window's 91,300. The existing per-PR concurrency group cancels
+a layer's run overtaken by its own newer push, as for any pull request. Drafts and forks add
+nothing.
 
-The 50-minute landing run is the PR ring's queue and shard time (audit sections 3 and 5). It
-shrinks with Fable's 1.x and 2.x items (one build of the Quality tool per run, shards no longer
-rebuilding the solution, the shard throttle). It cannot be skipped by carrying a stacked
-run's result to the retargeted head: by the time a layer is retargeted, main has moved, so the
-tested tree and the landing tree differ. `quality/pr-result-reuse.md` refuses that by design,
-and this design does not change that.
+## 4. Part B: the landing run, and which tree a result belongs to
 
-B1. To shorten the path instead, the landing run starts as early as possible: when the layer below
-merges, GitHub's server-side rebase pushes the upper layer, which starts its full run at once
-(`synchronize` with base main). Nothing waits on a person. This already happens today; B1 only
-records it as the intended route, so no slice adds a hop.
+B1. Which tree is tested (Fable's point A). A `pull_request` run tests GitHub's merge of the head
+H into its base B as of the event, not H. The result belongs to tree(merge(H, B)). When B is an
+ancestor of H (the head already contains its base, true for a layer on its parent's head and for
+any pull request brought up to date), the merge is a fast-forward and the tested tree is exactly
+tree(H). Otherwise the gate cannot recompute the merge's tree from the API afterwards, and a
+merge sha the run reports about itself is pull request output, which the gate does not trust.
 
-B2. Optional, decision D2: run the full PR ring on the LOWEST open layer only. When that
-layer's base is main it already does; this only matters for stacks whose bottom has merged.
-No extra cost.
+B2. The reuse rule, if reuse is ever adopted: a full-ring result on (H, B) counts for (H', main)
+only when B is an ancestor of H, main's head is an ancestor of H', and tree(H) equals tree(H').
+Then the tested tree equals the tree that would be tested now. Every fact comes from the API
+(two compare calls, two commit reads), none from pull request output. Equal head trees are not
+enough on their own: after the layer below squashes, H' keeps H's tree only if main gained
+nothing else. Any gate honouring B2 moves a result to a new head, so it needs Quality's written
+agreement first (`quality/pr-result-reuse.md`).
+
+B3. What to buy (Fable's point B). Per stacked layer, from Fable's medians (full PR ring 102
+job-minutes green first time; R0 about 15):
+
+| Option | Per ready push of a layer | At landing | Early signal |
+|---|---|---|---|
+| 0. Today | 0 | full ring, 102 | none |
+| 1. R0 on every ready layer (proposed, D1) | about 15, hosted Linux | full ring, 102 | build and Linux tests |
+| 2. R0 everywhere, the full ring on the next layer to land, reuse at landing (B2) | about 15, plus 102 once its lower layer has merge-rule success | 0 if B2 holds, else 102 | Windows too, for the next layer |
+
+Option 2 saves only when B2 holds at landing, which needs main to gain no commit between the next
+layer's full run and the lower layer's merge. Main gained 175 commits in 36 hours (median gap
+3.8 minutes, up to 27 in an hour) and the full run's wall is 37 minutes median, so in working
+hours B2 almost never holds: Option 2 adds 102 job-minutes per layer and still runs the landing
+ring. It would pay if main's push gap exceeded the full run's wall, or with a landing that merges
+several layers against one tested main (another design). Proposed: Option 1 now; revisit Option
+2 when M1 shows main's push gap above the full run's wall. Only full-ring results are ever
+reusable; R0 never satisfies a full-ring requirement.
+
+B4. The landing run starts as early as possible: when the layer below merges, GitHub's
+server-side rebase pushes the upper layer, whose full run starts at once (`synchronize`, base
+main). That already happens; nothing waits on a person. Shortening it is Fable's 1.x and 2.x
+items.
+
+B5. D2: the full ring runs on a layer only once its base is main (as now). No extra cost.
 
 ## 5. Part C: the freshness rule (finding 8.4)
 
@@ -81,12 +115,17 @@ C1. Where it lives: in merge-rule (`quality/merge-rule.yml` plus the evaluator),
 but it cannot edit main's merge-rule. arm-check reads the same section, so an arm and a
 merge agree.
 
-C2. The fact used: the CI run that produced the head's `quality-gate` is a `pull_request`
-run on GitHub's synthetic merge of the head with main, so main's tip when the run was created
-bounds the base it tested. The run's `created_at` is set by GitHub, not by the pull request.
-"Main commits since" is the number of commits on main after that time (one compare call). The
-exact tested base (the merge commit's first parent) is stronger evidence; slice 2 checks whether
-the run's API exposes it before choosing, and falls back to `created_at`.
+C2. The fact used is the base the tested merge was built on (Fable's point C), bounded by a time
+GitHub sets. The run's `created_at` is set by GitHub, not the pull request, and GitHub builds the
+merge for a `pull_request` run from main's head at that event. At judgement: behind = commits on
+main's first-parent history merged after `created_at`; age = hours since `created_at`. A re-run
+(`gh run rerun`) keeps the run, its merge and its `created_at`, so it refreshes nothing and the
+rule still refuses it. Unreadable evidence is stale (C4).
+Not used, measured Dec 17: the run's `pull_requests[].base.sha` and `.head.sha` are not the
+event's. They follow the pull request's stored base and current head: a run created at 16:25Z
+reported base fa85a3d7 while main's head was b9cee9d5 (16:08Z), and the run on #8304's df554d7b
+reported head 93e2c8c0. The merge commit's own sha reaches only the run's own output, which is
+pull request output (B1).
 
 C3. Proposed rule (strict, per the Chief's 09:24 ruling that D3 closes the #6141/#6602 hole):
 - `freshness.max_behind: 3`: the head's CI ran on a main at most 3 commits behind main's head
@@ -98,8 +137,8 @@ C3. Proposed rule (strict, per the Chief's 09:24 ruling that D3 closes the #6141
   tests written against behaviour main no longer had (#8291); a file-overlap check need not
   catch that. This replaces the Nov 15 policy's "more than 3 behind only with no overlap"
   clause, so it is an owner-policy change if Fable and Eng Lead agree (section 7).
-- Otherwise merge-rule fails with "CI is stale: ran on main@<sha8>, <n> pushes and <h> hours
-  behind; push a merge from main or ask LANE-CI for a refresh". It never starts a run itself.
+- Otherwise merge-rule fails with "CI is stale: tested on main@<sha8>, <n> commits and <h> hours
+  behind; ask LANE-CI R4 for a refresh (section C6)". It never starts a run itself.
 
 C4. Fail closed: an unreadable run, an unreadable compare or a missing `created_at` reads as
 stale. `fixes-main` pull requests get no exemption: a fix is judged on a fresh base like
@@ -108,26 +147,49 @@ anything else, and a fresh run is what proves it fixes the current main.
 C5. Cost: one compare call per stale-candidate head (main's tip versus the tested main),
 cached per run for the evaluator's pass. No new workflow, no new token, no new required check.
 
+C6. Refreshing a stale, green head without a new head. "Update branch" makes a new head and voids
+every exact-head receipt; a re-run re-tests the old merge. A refresh must be a new run of the
+same head against today's main:
+- R1, close and reopen the pull request (proposed). `reopened` is already a ci.yml trigger;
+  GitHub builds a fresh merge with main's head, check runs land on the same head, receipts stay.
+  No code. Costs: it drops auto-merge (auto-arm re-arms on its next sweep) and notifies watchers.
+  Its effect on native stack membership is checked on a throwaway pull request first; it is never
+  needed on a stacked layer, because freshness judges only pull requests into main.
+- R2, a `workflow_dispatch` input naming the pull request, checking out `refs/pull/N/merge`.
+  Rejected for now: code in the sensitive plan job, dispatch token rules instead of
+  `pull_request` ones, and the tested base would come from the run's own output (B1).
+- R3, a refresh label (`labeled` type). Rejected: any label would start a run in the pull
+  request's concurrency group and cancel its in-progress run, and a run whose jobs skip posts a
+  skipped `quality-gate`, which GitHub counts as passing.
+Owner: LANE-CI R4, the one re-run owner, on merge-rule's stale refusal, only for a head whose last
+CI run is complete (so nothing is cancelled). Letting main's merge-rule do R1 itself is D6.
+
 ## 6. Slices (each under 520 lines, each with both reviewer families: CI and quality paths are sensitive)
 
 1. `ci.yml`: drop the `branches` filter; the plan job picks R0 for a ready stacked layer; tests in
    `CiWorkflowTests` pin the trigger and the ring choice. (Part A)
 2. Merge-rule: the `freshness` section, the evaluator check and arm-check's reuse of it, with
    fixtures: 0, 3 and 4 behind; 4 behind with no overlap (still stale); older than the age
-   limit; an unreadable run; a `fixes-main` head; #6141's real shape (green, a week old). Ships OFF behind `FRESHNESS_RULE=on` with a
+   limit; an unreadable run; a run with no base sha (falls back to `created_at`); a re-run of a
+   stale run (still stale); a `fixes-main` head; #6141's real shape (green, a week old). Ships OFF behind `FRESHNESS_RULE=on` with a
    shadow log line (would-refuse) for one day, then Quality decides. (Part C)
 3. Docs: quality/README.md section 4.9 and AGENTS.md "Pull requests" record the rule;
-   the reviewer-only wording of the Nov 15 freshness policy points to the evaluator.
+   the reviewer-only wording of the Nov 15 freshness policy points to the evaluator; the
+   refresh (C6 R1) and its owner go in LANE-CI's runbook.
 
 ## 7. Decisions needed (Fable and Eng Lead, per the Chief; the owner only if they escalate)
 
-- D1: ready stacked layers run R0 only. Eng Lead: agreed, provided the full ring runs on the
-  layer's exact head once it is retargeted to main, before any read or arm counts. Fable: pending.
+- D1: Option 1 of B3, ready stacked layers run R0 only, no reuse. Eng Lead: agreed, provided the
+  full ring runs on the layer's exact head once it is retargeted to main, before any read or arm
+  counts. Fable: proposed Option 2; B3 shows why Option 1 for now. Fable: pending.
 - D2: no full ring on the lowest layer before it is retargeted. Eng Lead: agreed. Fable: pending.
 - D3 (strict): at most 3 behind and at most 24 hours old, measured at judgement, no overlap
   exemption, fail closed, a day in shadow mode. Eng Lead: agreed; replaces the Nov 15 clause,
   so it goes to the owner once Fable also agrees. Fable: pending.
 - D4: no freshness exemption for `fixes-main`. Eng Lead: agreed. Fable: pending.
+- D5: refresh by close and reopen (C6 R1), by LANE-CI R4 only. Fable, Eng Lead and Quality.
+- D6: may main's merge-rule do R1 itself on a stale refusal? It starts a new run, not a re-run,
+  but the standing rule says no script starts runs by itself. For the Chief.
 
 ## 8. Metrics, reported each Chief tick in Fable's one line
 
