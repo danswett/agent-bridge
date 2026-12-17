@@ -35,6 +35,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // Steering calls not yet answered. _session/steering names no turn, so no prompt is written meanwhile: a late injection must never
     // land in a turn that the same message, sent again as a prompt, then also starts (steering contract V2).
     int steering;
+    // A steer unanswered this long stops holding prompts back: it is outcome-unknown (it may still land, so it is never sent again), and its
+    // answer, if one ever comes, is ignored. Without a bound one silent steer would block every prompt until the transport closed.
+    internal static readonly TimeSpan SteerAnswerBound = TimeSpan.FromSeconds(30);
     const string OnePrompt = "acp:one-prompt-per-turn";
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
     {
@@ -328,15 +331,22 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         string? outcome;
         try
         {
-            var answer = await acp.RequestAsync("_session/steering", new AcpSteering(session, Content(body, TakesImages), new(new("promptRequired"))),
+            var reply = await acp.SendRequestAsync("_session/steering", new AcpSteering(session, Content(body, TakesImages), new(new("promptRequired"))),
                 AcpJson.Default.AcpSteering, default);
-            outcome = Text(answer, "outcome");
+            using var bound = new CancellationTokenSource();
+            if (await Task.WhenAny(reply, after(SteerAnswerBound, bound.Token)) != reply)
+            {
+                _ = reply.ContinueWith(static t => t.Exception, TaskScheduler.Default); // a late answer is ignored
+                throw new TimeoutException();
+            }
+            bound.Cancel();
+            outcome = Text(await reply, "outcome");
         }
         catch (AcpException e) when (e.Message != AcpClient.MalformedResponse) { outcome = null; }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             lock (gate) { (op.Prompt, op.Now) = (null, (ProviderAdmitted, true, false, turn.Id)); steering--; }
-            op.Admission.TrySetResult(new(Outcome.Unknown, turn.Id, "outcome-unknown:steer-" + e.GetType().Name));
+            op.Admission.TrySetResult(new(Outcome.Unknown, turn.Id, "outcome-unknown:steer-" + (e is TimeoutException ? "unanswered" : e.GetType().Name)));
             _ = PumpAsync();
             return;
         }

@@ -229,6 +229,28 @@ public sealed class CopilotAcpAdapterTests
         await Prompted("second");
         Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
     }
+    // A steer never answered holds prompts back only for SteerAnswerBound: then it is outcome-unknown (never sent again), the held prompt
+    // goes, and a late answer changes nothing.
+    [Fact]
+    public async Task An_unanswered_steer_holds_prompts_back_only_until_its_answer_bound()
+    {
+        Clocked();
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var held = adapter.SendAsync(Env("second"), default);
+        var urgent = adapter.SendAsync(Urgent("now"), default);
+        var steer = await agent.Next();
+        Assert.Equal("_session/steering", steer.GetProperty("method").GetString());
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        (await clock.Pending(CopilotAcpAdapter.SteerAnswerBound)).SetResult();
+        Assert.Equal((Outcome.Unknown, "outcome-unknown:steer-unanswered"), await urgent.WaitAsync(HangGuard) is var r ? (r.Outcome, r.Reason) : default);
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(steer, """{"outcome":"promptRequired"}""");
+        Assert.True(await agent.Silent());
+    }
     // Urgent mail during a turn goes into it with _session/steering when the agent advertises steering: provider-admitted on that turn, never
     // cancelling it and never claimed ingested. promptRequired (the turn just ended) or an error answer sends it the usual way, as the next prompt.
     [Theory]
