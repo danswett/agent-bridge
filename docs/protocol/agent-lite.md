@@ -34,7 +34,7 @@ The signed roster does not gate own-account lite messaging or its local `fleet.f
 ### Product send command
 
 `agent-bridge-host send --machine <device-id> --session <session-node> --text <text>
-[--request-id <id>] [--urgent --reason <text>] [--topic <word>] [--profile <name>]` uses the caller's existing
+[--request-id <id>] [--urgent --reason <text>] [--topic <word>] [--attach <path>]... [--profile <name>]` uses the caller's existing
 `AGENT_BRIDGE_TOKEN` in memory to authenticate to the running host's pipe.
 It never issues credentials, and retries only a `busy` refusal the host vouches typed nothing (below).
 Its JSON uses the [four CLI outcomes](../host-replies.md#native-send-outcomes):
@@ -312,8 +312,8 @@ own `issuedAt`; otherwise it is ignored and the header says `send time not given
 
 ### Attachments (additive, slice S1; no version change)
 
-An agent can send files with a message, as the person's own uploads go with a reply: pipe `agent.send` `attachments` (full paths;
-the CLI and MCP surfaces follow). The same limits apply: at most 10 files, each 1 byte to 100 MiB,
+An agent can send files with a message, as the person's own uploads go with a reply: CLI `send --attach <path>` (repeatable),
+MCP `attachments`, pipe `agent.send` `attachments` (full paths). The same limits apply: at most 10 files, each 1 byte to 100 MiB,
 a name of at most 255 UTF-8 bytes with no control characters.
 
 - **Where they go.** For now only to a headless (inbox-owned) session on this same machine. A send with files to another machine, from a

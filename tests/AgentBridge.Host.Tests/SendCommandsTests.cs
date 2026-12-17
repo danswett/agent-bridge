@@ -700,6 +700,28 @@ public sealed class SendCommandsTests
         Assert.Equal("refused", SingleReply(output).GetProperty("outcome").GetString());
     }
 
+    // Agent attachments (S1): --attach names a file, resolved against the caller's directory, and is repeatable up to the reply limit.
+    [Fact]
+    public async Task Attach_sends_each_file_as_a_full_path_and_more_than_ten_are_refused()
+    {
+        JsonElement? body = null;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, await SendCommands.RunAsync([.. Normal, "--attach", "notes.txt", "--attach", Path.Combine(Path.GetTempPath(), "b.png")], "unused", output, error, "fixture-only", (op, data) =>
+        {
+            if (op == LiteAgentSend.Op) { body = JsonSerializer.SerializeToElement(data); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }));
+        Assert.Equal([Path.GetFullPath("notes.txt"), Path.Combine(Path.GetTempPath(), "b.png")],
+            body!.Value.GetProperty("attachments").EnumerateArray().Select(a => a.GetString()));
+
+        using var tooMany = new StringWriter();
+        var eleven = Enumerable.Range(0, 11).SelectMany(i => new[] { "--attach", $"f{i}.txt" });
+        Assert.Equal(1, await SendCommands.RunAsync([.. Normal, .. eleven], "unused", tooMany, error, "fixture-only",
+            (_, _) => throw new Xunit.Sdk.XunitException("must not send")));
+        Assert.Equal("invalidArgument", SingleReply(tooMany).GetProperty("code").GetString());
+    }
+
     static JsonElement SingleReply(StringWriter output)
     {
         var lines = output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
