@@ -875,6 +875,12 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Lite lanes, replies, submit guard) unless it also changes a test under
      `tests/AgentBridge.Host.Tests/TypedDelivery/` or its description says `no outcome change`.
      An incomplete file list fails closed. Those files are also in `sensitive_paths` and CODEOWNERS.
+   - **Stale-base gate:** a fully read pull request into main fails while the base its head's latest
+     `CI` pull_request run tested (that run's `pull_requests[].base.sha`) is more than
+     `stale_base.max_behind` commits behind main's tip (compare base...tip `ahead_by`; default 10,
+     also when the key is absent or 0). `fixes-main` doesn't lift it; rerun CI on current main
+     (close/reopen or push). A base it can't read is only noted, never a failure, so a read can't
+     deadlock a landing. Stacked layers (a base other than main) aren't judged by it.
    - `merge-rule` is a commit status that main's copy of `.github/workflows/merge-rule.yml` posts
      on each open pull request's head, from `agent-bridge-quality merge-rule` (`MergeRule.cs`) and
      the rules in [`merge-rule.yml`](merge-rule.yml): main green, that is its newest completed

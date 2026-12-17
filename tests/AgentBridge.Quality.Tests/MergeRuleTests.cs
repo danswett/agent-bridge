@@ -525,6 +525,59 @@ public partial class MergeRuleTests
         Assert.Equal("Copilot reviewed abcdef0; every check passed; independent review on file", verdict.Description);
     }
 
+    [Theory]
+    [InlineData(10, null, "success")]
+    [InlineData(11, null, "failure")]
+    [InlineData(4, 3, "failure")]
+    [InlineData(12, 12, "success")]
+    public void A_CI_result_counts_only_against_a_base_main_has_not_moved_too_far_past_even_with_fixes_main(int behind, int? maxBehind, string state)
+    {
+        var config = maxBehind is { } max ? MergeRuleConfig.Parse(ConfigYaml + $"\nstale_base: {{ max_behind: {max} }}\n") : Config;
+        var pr = Pr(statuses: [First()], labels: ["fixes-main"]) with { CiRunId = 21, CiBase = new(new string('b', 40), new string('c', 40), behind) };
+
+        var verdict = MergeRule.Evaluate(config, MainGreen, pr)!;
+
+        Assert.Equal(state, verdict.State);
+        if (state == "failure")
+            Assert.Equal([$"stale base: CI ran on main@bbbbbbb, {behind} commits behind main@ccccccc (max {maxBehind ?? 10}); rerun CI on current main (close/reopen or push)"], verdict.Reasons);
+    }
+
+    [Fact]
+    public void An_unknown_CI_base_never_fails_the_rule_and_is_only_noted()
+    {
+        var verdict = MergeRule.Evaluate(Config, MainGreen, Pr(statuses: [First()]) with { CiRunId = 21, CiBase = new(null, null, null) })!;
+
+        Assert.Equal(("success", "Copilot reviewed abcdef0; every check passed; independent review on file"), (verdict.State, verdict.Description));
+        Assert.Equal(["warning: couldn't tell which main CI run 21 tested against, so stale_base wasn't checked"], verdict.Reasons);
+        Assert.Throws<FormatException>(() => MergeRuleConfig.Parse(ConfigYaml + "\nstale_base: { max_behind: -1 }\n"));
+    }
+
+    [Theory]
+    [InlineData(3, false, null)]
+    [InlineData(12, true, "stale base: CI ran on main@bbbbbbb, 12 commits behind main@c100000 (max 10)")]
+    [InlineData(null, false, "warning: couldn't tell which main CI run 21 tested against")]
+    public void The_command_reads_the_base_the_heads_CI_run_tested_and_compares_it_with_mains_tip(int? behind, bool stale, string? reason)
+    {
+        var ciBase = new string('b', 40);
+        var github = new FakeGitHub(GraphQLPullRequest(Head, extraSuites: [Suite("github-actions", Workflow(21, "CI"), "COMPLETED", "SUCCESS")]))
+        {
+            RestFor = path => path.EndsWith("/actions/runs/21", StringComparison.Ordinal)
+                ? JsonSerializer.Serialize(new { pull_requests = behind is null ? Array.Empty<object>() : new object[] { new { number = 42, @base = new { @ref = "main", sha = ciBase } } } })
+                : path.Contains($"/compare/{ciBase}...{Sha(1)}", StringComparison.Ordinal) ? JsonSerializer.Serialize(new { ahead_by = behind }) : null,
+        };
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post"], output, github, OnMain));
+            Assert.Equal(stale, Assert.Single(github.Posted).StartsWith($"{Head} failure merge-rule Stale base: ", StringComparison.Ordinal));
+            if (reason is not null)
+                Assert.Contains(reason, output.ToString(), StringComparison.Ordinal);
+            Assert.Equal(behind is null ? 0 : 1, github.RestPaths.Count(p => p.Contains($"/compare/{ciBase}...", StringComparison.Ordinal)));
+        }
+        finally { File.Delete(config); }
+    }
+
     [Fact]
     public void A_completed_Copilot_review_alone_never_replaces_the_receipt()
     {
@@ -6227,6 +6280,8 @@ public partial class MergeRuleTests
     sealed class FakeGitHub(string one, string[]? listed = null, string statuses = "[]", IReadOnlyDictionary<int, string>? byNumber = null, string? files = null, bool failChecks = false, bool listFailsAfterFirstPage = false, bool failStatuses = false, string? mainRuns = null, bool failMain = false, string? mainJobs = null, string? mainHead = null, string[]? mainJobPages = null, IReadOnlyDictionary<long, string>? jobsByRun = null, string[]? mainRunPages = null, string annotations = "[]", IReadOnlyDictionary<long, string>? unreadableRuns = null, IReadOnlyDictionary<long, int>? unreadableTimes = null, int restDelayMs = 0, Func<string, int>? restDelayFor = null, int overlapOf = 0, Func<string, bool>? overlapOn = null, IReadOnlyDictionary<long, string>? planRecords = null, (string Sha, string Runs)? changeAfterLookup = null, Action<string>? beforeRest = null, Action<string>? onPost = null, string? mainCommits = null) : IGitHub
     {
         public Func<string, string>? CommitHistoryFor { get; init; }
+        /// <summary>A REST answer the test gives for a path; null: the fake's usual one.</summary>
+        public Func<string, string?>? RestFor { get; init; }
         /// <summary>quality/merge-rule.yml at a commit (the ref asked for); null, or unset, fails the read; "!base64 " sends the rest as the content.</summary>
         public Func<string, string?>? MergeRuleAt { get; init; }
         public bool RespectLightQueries { get; init; } = true;
@@ -6361,6 +6416,8 @@ public partial class MergeRuleTests
         JsonDocument RestCore(string path)
         {
             restPaths.Add(path);
+            if (RestFor?.Invoke(path) is { } given)
+                return JsonDocument.Parse(given);
             if (path.Contains("/contents/quality/merge-rule.yml?ref=", StringComparison.Ordinal))
                 return MergeRuleAt?.Invoke(path[(path.LastIndexOf('=') + 1)..]) is { } yaml
                     ? JsonDocument.Parse(JsonSerializer.Serialize(new { encoding = "base64", content = yaml.StartsWith("!base64 ", StringComparison.Ordinal) ? yaml[8..] : Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(yaml)) }))

@@ -1806,7 +1806,39 @@ static partial class MergeRuleCommand
     {
         var facts = FetchOne(session, number, checks: true, history: true);
         var (files, complete, whole) = FilesOf(session, facts.HeadSha);
-        return facts with { Files = files, FilesComplete = complete, Whole = whole };
+        return facts with { Files = files, FilesComplete = complete, Whole = whole, CiBase = CiBaseOf(session, facts) };
+    }
+
+    /// <summary>
+    /// stale_base: the base the head's CI run tested (a pull_request run tests refs/pull/N/merge, and the run
+    /// records the base it merged onto as pull_requests[].base.sha), and how far main's tip is past it
+    /// (compare base...tip, ahead_by). Each read is kept for the evaluation, so a base shared by several
+    /// pull requests is compared once. Null fields when it can't tell: the rule then only notes it.
+    /// </summary>
+    static CiBaseFact? CiBaseOf(Session session, PullRequestFacts pr)
+    {
+        var config = session.Config;
+        if (pr.CiRunId is not { } runId || pr.BaseRef != config.Base)
+            return null;
+        try
+        {
+            var run = session.RestOnce($"repos/{session.Slug}/actions/runs/{runId}", _ => true);
+            string? baseSha = null;
+            if (run.TryGetProperty("pull_requests", out var prs) && prs.ValueKind == JsonValueKind.Array)
+                baseSha = prs.EnumerateArray()
+                    .Where(p => p.GetProperty("number").GetInt32() == pr.Number && p.GetProperty("base").GetProperty("ref").GetString() == config.Base)
+                    .Select(p => p.GetProperty("base").GetProperty("sha").GetString()).FirstOrDefault();
+            var tip = session.RestOnce($"repos/{session.Slug}/git/ref/heads/{Uri.EscapeDataString(config.Base)}", _ => true)
+                .GetProperty("object").GetProperty("sha").GetString();
+            if (!IsCommitSha(baseSha) || !IsCommitSha(tip))
+                return new CiBaseFact(baseSha, tip, null);
+            var compare = session.RestOnce($"repos/{session.Slug}/compare/{baseSha}...{tip}?per_page=1", _ => true);
+            return new CiBaseFact(baseSha, tip, compare.GetProperty("ahead_by").GetInt32());
+        }
+        catch (Exception e) when (IsReadFailure(e))
+        {
+            return new CiBaseFact(null, null, null);
+        }
     }
 
     /// <summary>
@@ -2016,6 +2048,7 @@ static partial class MergeRuleCommand
         var checks = new List<CheckFact>();
         RunFact? run = null, codeScanning = null;
         var checksRead = false;
+        long? ciRunId = null;
         var commits = pr.GetProperty("commits").GetProperty("nodes").EnumerateArray().ToList();
         // The last commit is the head, unless the head moved between GraphQL's reads; then judge
         // nothing on it rather than another commit's statuses and checks.
@@ -2033,7 +2066,7 @@ static partial class MergeRuleCommand
                     .ToList();
             checksRead = commit.TryGetProperty("checkSuites", out var suites);
             if (checksRead)
-                (run, codeScanning, checks) = ReadChecks(suites, config, arm64Waiver, postMerge);
+                (run, codeScanning, checks, ciRunId) = ReadChecks(suites, config, arm64Waiver, postMerge);
             // Every other status counts like a check; merge-rule is this verdict, and the receipts
             // are judged on their own terms above.
             var receiptContexts = ReceiptContexts(config);
@@ -2060,6 +2093,7 @@ static partial class MergeRuleCommand
             Title = pr.TryGetProperty("title", out var title) ? title.GetString() ?? "" : "",
             Body = pr.TryGetProperty("body", out var prBody) && prBody.ValueKind == JsonValueKind.String ? prBody.GetString() ?? "" : "",
             Checks = checks,
+            CiRunId = ciRunId,
             FullyRead = checksRead,
             LabelsComplete = !Truncated(pr.GetProperty("labels"), labels.Count),
         };
@@ -2084,7 +2118,7 @@ static partial class MergeRuleCommand
     /// rule's own workflows are left out (they're running while it judges), and CodeQL's workflow
     /// and code scanning's check are read apart, for their own messages.
     /// </summary>
-    static (RunFact? CodeQlRun, RunFact? CodeQlCheck, List<CheckFact> Checks) ReadChecks(JsonElement connection, MergeRuleConfig config, bool arm64Waiver, IReadOnlySet<string>? postMerge)
+    static (RunFact? CodeQlRun, RunFact? CodeQlCheck, List<CheckFact> Checks, long? CiRunId) ReadChecks(JsonElement connection, MergeRuleConfig config, bool arm64Waiver, IReadOnlySet<string>? postMerge)
     {
         var suites = connection.GetProperty("nodes");
         RunFact? codeqlRun = null, codeqlCheck = null;
@@ -2185,7 +2219,9 @@ static partial class MergeRuleCommand
                 checks.Add(new CheckFact(workflow, "failure", conclusion.ToLowerInvariant()));
         }
         checks.AddRange(otherApps.Values.Select(v => v.Check));
-        return (codeqlRun, codeqlCheck, checks);
+        long? ciRunId = latestRun.TryGetValue("CI", out var ci)
+            && ci.Suite.GetProperty("workflowRun").GetProperty("event").GetString() == "pull_request" ? ci.Id : null;
+        return (codeqlRun, codeqlCheck, checks, ciRunId);
     }
 
     // A connection cut short (more nodes than the query asked for) could hide a failure.

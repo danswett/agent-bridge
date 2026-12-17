@@ -29,6 +29,7 @@ sealed class MergeRuleConfig
     public SizeCapConfig? SizeCap { get; set; }
     public OutcomeGuardConfig? OutcomeGuard { get; set; }
     public AutoArmConfig AutoArm { get; set; } = new();
+    public StaleBaseConfig? StaleBase { get; set; }
 
     public static MergeRuleConfig Parse(string yaml)
     {
@@ -94,12 +95,29 @@ sealed class MergeRuleConfig
             throw new FormatException("codex_waiver needs CODEX_WAIVER and a description with no surrounding spaces.");
         config.SizeCap?.Validate();
         config.OutcomeGuard?.Validate();
+        if (config.StaleBase is { MaxBehind: < 0 })
+            throw new FormatException("stale_base.max_behind can't be negative.");
         (config.AutoArm ??= new()).Validate(config);
         return config;
     }
 
     public static MergeRuleConfig Load(string path) => Parse(File.ReadAllText(path));
 }
+
+/// <summary>
+/// stale_base: how many commits main may have moved past the base a pull request's CI ran on (its run's
+/// pull_requests[].base.sha) before that result no longer stands for a merge into main. 0 or absent: the default.
+/// </summary>
+sealed class StaleBaseConfig
+{
+    public const int DefaultMaxBehind = 10;
+    public int MaxBehind { get; set; }
+
+    public static int Limit(MergeRuleConfig config) => config.StaleBase is { MaxBehind: > 0 } s ? s.MaxBehind : DefaultMaxBehind;
+}
+
+/// <summary>The base the head's CI run tested against, and how many commits main's tip is past it; Behind null: not known.</summary>
+sealed record CiBaseFact(string? BaseSha, string? MainTip, int? Behind);
 
 sealed class IndependentReviewConfig
 {
@@ -242,6 +260,12 @@ sealed record PullRequestFacts(
 
     /// <summary>Whether the CODEX_WAIVER variable is "on" (codex_waiver): off unless set.</summary>
     public bool CodexWaiverOn { get; init; }
+
+    /// <summary>The head's latest pull_request run of CI (the workflow the arm64 waiver and post-merge tier read too), if any.</summary>
+    public long? CiRunId { get; init; }
+
+    /// <summary>The base that run tested against (stale_base); null: not read.</summary>
+    public CiBaseFact? CiBase { get; init; }
 }
 
 /// <summary>The `merge-rule` status to post: success, pending, failure or error, and why.</summary>
@@ -415,11 +439,26 @@ static class MergeRule
         if (running.Count > 0)
             pending.Add($"waiting for {running[0].Name}{More(running.Count)}");
 
+        // stale_base: a CI result counts only against a base main hasn't moved far past since (owner, Dec 17:
+        // old pull requests on stale bases broke main). An unknown base never fails it, so a read that
+        // can't say never deadlocks a landing; it is only noted.
+        string? staleNote = null;
+        var maxBehind = StaleBaseConfig.Limit(config);
+        if (pr.FullyRead && pr.CiBase is { Behind: { } behind, BaseSha: { } ciBase, MainTip: { } tip })
+        {
+            if (behind > maxBehind)
+                failures.Add($"stale base: CI ran on {config.Base}@{Short(ciBase)}, {behind} commits behind {config.Base}@{Short(tip)} (max {maxBehind}); rerun CI on current {config.Base} (close/reopen or push)");
+        }
+        else if (pr.FullyRead && pr.CiRunId is { } ciRun)
+            staleNote = $"warning: couldn't tell which {config.Base} CI run {ciRun} tested against, so stale_base wasn't checked";
+
         var reasons = failures.Concat(pending).ToList();
+        if (staleNote is not null)
+            reasons.Add(staleNote);
         var state = failures.Count > 0 ? (mainBlocks && main.State == "error" ? "error" : "failure") : pending.Count > 0 ? "pending" : "success";
         var description = state == "success"
             ? $"{(copilot ? $"Copilot reviewed {sha}" : needsSecond ? (ownerWaived ? $"One model family's review and the owner waiver ({config.CodexWaiver!.Description})" : "Two model families' reviews on file") : "Independent review on file")}; every check passed{(copilot ? "; independent review on file" : "")}{(main.State != "success" ? $"; fixes-main bypass used" : "")}"
-            : Capitalize(string.Join("; ", reasons));
+            : Capitalize(string.Join("; ", failures.Concat(pending)));
         if (size.Failure is not null)
             description = $"{(mainBlocks ? $"{config.Base} {main.State}; " : "")}{(pr.IsDraft ? "draft; " : "")}"
                 + $"{(!pr.LabelsComplete || pr.Labels.Any(l => config.HoldLabels.Contains(l, StringComparer.OrdinalIgnoreCase)) ? "held; " : "")}"

@@ -9,6 +9,10 @@
 # Only pull requests into this branch are judged; main's ruleset protects only it.
 base: main
 
+# A PR into main fails while its CI ran on a main more than max_behind commits behind main's tip
+# (README §4.9, "Stale-base gate"). Unset, or 0: 10. Left unset: an older evaluator can't parse the key.
+# stale_base: { max_behind: 10 }
+
 # WHOLE is additions + deletions in the merge-base...head comparison, not commit totals.
 # Non-sensitive trial to Dec 8; Quality's decision changes only these values.
 size_cap:
