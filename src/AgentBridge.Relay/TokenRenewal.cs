@@ -35,10 +35,15 @@ public sealed class TokenRenewal(RelayOptions options, Tokens tokens, TimeProvid
         var due = true;
         renewed.AddOrUpdate(device, now, (_, last) => (due = now - last >= o.MinInterval) ? now : last);
         if (!due) { return null; }
-        var (token, expires) = tokens.Issue(account);
+        var (token, expires) = tokens.Issue(account, renewed: true);
         log.LogInformation("token renewed: account {Account} device {Device} until {Expires:yyyy-MM-dd}", Digest(account.Id), Digest(deviceId), expires);
         return (token, expires);
     }
+
+    // How the account's machine list marks a host new to the account (Eng m201, residual (i)): one whose first connection came with a
+    // renewed token, or one with under Window left, is what a token taken from another machine looks like. Null for any other.
+    public string? FirstTokenMark(bool renewedToken, DateTimeOffset tokenExpires) =>
+        renewedToken ? FirstTokens.Renewed : tokenExpires - time.GetUtcNow() < options.TokenRenewal.Window ? FirstTokens.NearExpiry : null;
 
     string Digest(string value) => Convert.ToHexString(HMACSHA256.HashData(auditKey, Encoding.UTF8.GetBytes(value)), 0, 4).ToLowerInvariant();
 }

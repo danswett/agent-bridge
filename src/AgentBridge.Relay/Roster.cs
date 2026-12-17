@@ -61,7 +61,11 @@ public sealed class RosterOptions
 
 // A machine the account has had: always a host, the only kind recorded.
 // Start: how the host said it starts ("boot" or "logon"); null when it never said.
-public sealed record RosterMachine(string Id, string Name, string Kind, DateTimeOffset LastSeen, string? Start = null);
+// FirstToken: FirstTokens.Renewed or NearExpiry when the machine was new to the account and its first connection came with such a
+// token (TokenRenewal.FirstTokenMark); kept until it is forgotten. Rejoined: when it was forgotten before it came back, if it was:
+// copies merge FirstToken by it, so the newer of the two decides, and the mark of a machine before a forget never returns.
+public sealed record RosterMachine(string Id, string Name, string Kind, DateTimeOffset LastSeen, string? Start = null, string? FirstToken = null,
+    DateTimeOffset? Rejoined = null);
 
 // What is stored for an account: its machines, and the ones forgotten lately, each with when.
 // A machine shows while it was seen after it was last forgotten, so copies merge whichever
@@ -238,6 +242,9 @@ public sealed class MachineRoster
         // When a loaded roster is next read again for what another relay wrote meanwhile.
         public DateTimeOffset ReadAgainAt;
         public bool Evicted;
+        // Marks for machines that connected before the stored roster was read (RosterMachine.FirstToken): applied by the read that
+        // shows the machine was new, dropped by one that has it; kept over a failed read.
+        public readonly Dictionary<string, string> PendingMarks = new(StringComparer.Ordinal);
     }
 
     public MachineRoster(RelayOptions options, RelayMetrics metrics, ILogger<MachineRoster> log, IRosterStore? store)
@@ -287,7 +294,7 @@ public sealed class MachineRoster
 
     // An admitted device; a host is recorded as itself. Waits (briefly) for the stored roster,
     // so the first presence an account's device sees already lists its offline machines.
-    public async Task ConnectedAsync(string accountId, string device, string name, string kind, string? start = null)
+    public async Task ConnectedAsync(string accountId, string device, string name, string kind, string? start = null, string? firstToken = null)
     {
         if (!Enabled) { return; }
         var a = Hold(accountId, r =>
@@ -295,9 +302,13 @@ public sealed class MachineRoster
             r.Connections++;
             if (kind != "host") { return; }
             r.Online[device] = r.Online.GetValueOrDefault(device) + 1;
-            r.Machines[device] = new RosterMachine(device, name, kind, Now, start);
-            // A machine that comes back after being forgotten is the account's again.
+            var had = r.Machines.TryGetValue(device, out var was);
+            var mark = had ? null : FirstTokens.Clean(firstToken);
+            if (mark is not null && !r.Loaded) { r.PendingMarks[device] = mark; mark = null; }
+            // A machine that comes back after being forgotten is the account's again, a generation on.
+            var rejoined = had ? was!.Rejoined : r.Forgotten.TryGetValue(device, out var forgot) ? forgot : null;
             r.Forgotten.Remove(device);
+            r.Machines[device] = new RosterMachine(device, name, kind, Now, start, had ? was!.FirstToken : mark, rejoined);
             r.Dirty = true;
             Cap(r);
         });
@@ -315,6 +326,13 @@ public sealed class MachineRoster
             metrics.Roster("load", e is OperationCanceledException ? "timeout" : "error");
             log.LogWarning("roster load failed: {Type}", e.GetType().Name);
         }
+    }
+
+    // The mark on one of the account's machines (RosterMachine.FirstToken), for presence.
+    public string? FirstToken(string accountId, string device)
+    {
+        if (!Enabled || !accounts.TryGetValue(accountId, out var a)) { return null; }
+        lock (a) { return a.Machines.TryGetValue(device, out var m) ? m.FirstToken : null; }
     }
 
     public void Disconnected(string accountId, string device, string kind)
@@ -589,17 +607,29 @@ public sealed class MachineRoster
                 if (!Wire.IsDeviceId(id)) { continue; }
                 if (!a.Forgotten.TryGetValue(id, out var mine) || at > mine) { a.Forgotten[id] = at; }
             }
+            // One seen here since a forget this relay learns of only now (it came back before the first read) is a generation on.
+            foreach (var (id, at) in a.Forgotten)
+            {
+                if (a.Machines.TryGetValue(id, out var back) && back.LastSeen > at && (back.Rejoined ?? DateTimeOffset.MinValue) < at) { a.Machines[id] = back with { Rejoined = at }; }
+            }
             foreach (var (id, m) in theirs)
             {
-                // An online host's own record is newer than any stored one.
-                if (a.Online.ContainsKey(id)) { continue; }
+                // An online host's own record is newer than any stored one, but for its mark, which merges by generation (Mark).
+                if (a.Online.ContainsKey(id))
+                {
+                    if (a.Machines.TryGetValue(id, out var on)) { a.Machines[id] = on with { FirstToken = Mark(on, m), Rejoined = Later(on.Rejoined, m.Rejoined) }; }
+                    continue;
+                }
                 if (a.Machines.TryGetValue(id, out var mine))
                 {
-                    if (m.LastSeen > mine.LastSeen) { a.Machines[id] = new RosterMachine(id, Clean(m.Name), "host", m.LastSeen, m.Start); }
+                    // The mark merges apart from the sighting: a later one without it never takes away an earlier first connection's.
+                    var merged = (m.LastSeen > mine.LastSeen ? new RosterMachine(id, Clean(m.Name), "host", m.LastSeen, m.Start) : mine)
+                        with { FirstToken = Mark(mine, m), Rejoined = Later(mine.Rejoined, m.Rejoined) };
+                    if (merged != mine) { a.Machines[id] = merged; }
                 }
                 else if (!a.Base.TryGetValue(id, out var based) || m.LastSeen > based)
                 {
-                    a.Machines[id] = new RosterMachine(id, Clean(m.Name), "host", m.LastSeen, m.Start);
+                    a.Machines[id] = new RosterMachine(id, Clean(m.Name), "host", m.LastSeen, m.Start, FirstTokens.Clean(m.FirstToken), m.Rejoined);
                 }
             }
             foreach (var (id, m) in a.Machines.ToList())
@@ -611,6 +641,12 @@ public sealed class MachineRoster
             {
                 if (!a.Online.ContainsKey(id) && a.Machines.TryGetValue(id, out var m) && m.LastSeen <= at) { a.Machines.Remove(id); }
             }
+            // A machine that connected before this read was new to the account if storage does not have it.
+            foreach (var (id, mark) in a.PendingMarks)
+            {
+                if (!theirs.ContainsKey(id) && a.Machines.TryGetValue(id, out var pm) && pm.FirstToken is null) { a.Machines[id] = pm with { FirstToken = mark }; }
+            }
+            a.PendingMarks.Clear();
             Prune(a);
             a.Base = theirs.ToDictionary(t => t.Key, t => t.Value.LastSeen, StringComparer.Ordinal);
             // What this relay held that storage did not have has to reach it; a device that only
@@ -622,9 +658,21 @@ public sealed class MachineRoster
         return changed;
     }
 
-    // What the account's devices are told: its offline machines, as known.
+    // The mark of two copies of one machine: the later generation's (Rejoined), mark or none; within one, either's.
+    static string? Mark(RosterMachine mine, RosterMachine stored) =>
+        (stored.Rejoined ?? DateTimeOffset.MinValue).CompareTo(mine.Rejoined ?? DateTimeOffset.MinValue) switch
+        {
+            > 0 => FirstTokens.Clean(stored.FirstToken),
+            < 0 => mine.FirstToken,
+            _ => mine.FirstToken ?? FirstTokens.Clean(stored.FirstToken),
+        };
+
+    static DateTimeOffset? Later(DateTimeOffset? a, DateTimeOffset? b) => a is null ? b : b is null ? a : a > b ? a : b;
+
+    // What the account's devices are told: its offline machines, as known, and the marks of those online.
     static string Shown(AccountRoster a) => string.Join('|',
-        a.Machines.Values.Where(m => !a.Online.ContainsKey(m.Id)).OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => $"{m.Id} {m.Name} {m.LastSeen.UtcTicks}"));
+        a.Machines.Values.Where(m => !a.Online.ContainsKey(m.Id)).OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => $"{m.Id} {m.Name} {m.LastSeen.UtcTicks} {m.FirstToken}")
+            .Concat(a.Machines.Values.Where(m => a.Online.ContainsKey(m.Id) && m.FirstToken is not null).OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => $"+{m.Id} {m.FirstToken}")));
 
     // Under the lock: a forget superseded by a later sighting, or older than ForgottenFor, goes;
     // then the caps.
@@ -657,11 +705,11 @@ public sealed class MachineRoster
     }
 
     static string Signature(AccountRoster a) => string.Join('|',
-        a.Machines.Values.OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => $"{m.Id} {m.Name} {m.LastSeen.UtcTicks}")
+        a.Machines.Values.OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => $"{m.Id} {m.Name} {m.LastSeen.UtcTicks} {m.FirstToken} {m.Rejoined?.UtcTicks}")
             .Concat(a.Forgotten.OrderBy(f => f.Key, StringComparer.Ordinal).Select(f => $"-{f.Key} {f.Value.UtcTicks}")));
 
     static string StoredSignature(RosterDocument? doc) => doc is null ? "" : string.Join('|',
-        doc.Machines.Where(m => Wire.IsDeviceId(m.Id) && m.Name is not null).OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => $"{m.Id} {Clean(m.Name)} {m.LastSeen.UtcTicks}")
+        doc.Machines.Where(m => Wire.IsDeviceId(m.Id) && m.Name is not null).OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => $"{m.Id} {Clean(m.Name)} {m.LastSeen.UtcTicks} {FirstTokens.Clean(m.FirstToken)} {m.Rejoined?.UtcTicks}")
             .Concat(doc.Forgotten.Where(f => Wire.IsDeviceId(f.Key)).OrderBy(f => f.Key, StringComparer.Ordinal).Select(f => $"-{f.Key} {f.Value.UtcTicks}")));
 
     static string Clean(string name)

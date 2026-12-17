@@ -64,6 +64,13 @@ are **not** connected now, most recently seen first.
 | `lastSeen` | When it was last connected (ISO 8601, UTC) |
 | `start` | Optional. How the host said it starts, in `hello`: `boot` (a VM that starts with no one signed in) or `logon` (a laptop that starts only when a person signs in). Absent when it never said. Any other value is dropped by the relay |
 
+`firstToken` (optional, on a host in `devices` and in `known`): `renewed` or `near-expiry` when the
+machine was new to the account and its first connection came with a token renewed by the relay, or
+one with under 10 days left: what a token taken from another machine looks like ([design.md](../design.md),
+"Token renewal", the residual). Absent otherwise; any other value is no mark. The relay keeps it with
+the machine until it is forgotten, and a machine its stored roster already had is never marked. The
+Windows app shows it on the machine's row in words; a client that doesn't know it ignores it.
+
 A client reads `start` only to word an offline machine plainly: `boot` is "Signed out: waiting
 for sign-in", `logon` is "Logon only: starts when you sign in", and absent is "Offline". The
 Windows app, the PWA and the alert text use the same words. `start` is not a promise that the
