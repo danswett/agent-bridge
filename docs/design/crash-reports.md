@@ -180,7 +180,10 @@ offered first; the host's waits for a later start.
 
 **Shipped for the hook (#742):** a hook run that fails unexpectedly still gives the agent its fixed reply and exits 0,
 and leaves the host a note in the runtime's `agent-bridge-hook-failures` folder ([host-hooks.md](../host-hooks.md)):
-the hook's release and the exception's type name, nothing else, in one of three fixed slots. The host's hook intake reads
+the hook's release and the exception's type name, nothing else, in one of three fixed slots. A note older than seven days
+frees its slot for a new one and is never journaled; a failure that finds every slot waiting, or cannot write its note
+twice, is counted in the hook log as `failure note dropped`. The host's hook intake renames a note to its `.claimed`
+name and removes it before journaling it, so a pass stopped midway never journals a note twice. The host's hook intake reads
 each note (strictly, at most 1 KiB, never through a link or a linked folder), removes it, fit or not, and journals it as `HookFailed`,
 whose release and type the journal keeps only from its closed sets. `host.crashes` carries it like a host crash, and
 the app offers it the same way, as "The Slipgates agent hook failed" with `Component: "hook"`. No hook uploads.

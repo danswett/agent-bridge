@@ -282,26 +282,37 @@ public static class SpoolContract
     public static string Utf8(ReadOnlySpan<byte> bytes) => Encoding.UTF8.GetString(bytes);
 
     // #742: the hook's own failures, for the host to journal and the app to offer. A note is { v, version?, type }: the
-    // hook's release and the exception's type name, never its message, a path or the event. At most MaxFailures wait.
+    // hook's release and the exception's type name, never its message, a path or the event. At most MaxFailures wait,
+    // each for at most MaxFailureAge (by the note's write time): an older one is dropped, never journaled.
     public const string FailureFolder = "agent-bridge-hook-failures";
     public const int MaxFailures = 3;
     public const int MaxFailureBytes = 1024;
+    public static readonly TimeSpan MaxFailureAge = TimeSpan.FromDays(7);
 
     public static string FailureDirectory(string runtimeRoot) => Path.Combine(runtimeRoot, FailureFolder);
 
     // The only names a note has: a hook claims a free slot by a move that never replaces, so hooks failing at once
-    // still leave at most MaxFailures, and the host touches nothing else in the folder.
+    // still leave at most MaxFailures, and the host touches nothing else in the folder but its claims of them.
     public static string FailureSlot(string directory, int slot) => Path.Combine(directory, $"failure-{slot}.json");
 
-    // Best effort and never throws: a hook never fails the agent for want of a note.
-    public static void RecordFailure(string runtimeRoot, string? version, string? exceptionType, DateTimeOffset now, int pid)
+    // The host's name for a slot's note while it hands it to the journal, so a note taken twice is journaled once.
+    public static string FailureClaim(string directory, int slot) => Path.Combine(directory, $"failure-{slot}.claimed");
+
+    public static bool FailureExpired(DateTime writtenUtc, DateTimeOffset now) => now.UtcDateTime - writtenUtc > MaxFailureAge;
+
+    // Best effort and never throws: a hook never fails the agent for want of a note. False when no note was left.
+    public static bool RecordFailure(string runtimeRoot, string? version, string? exceptionType, DateTimeOffset now, int pid)
     {
         try
         {
             var directory = FailureDirectory(runtimeRoot);
             if (OperatingSystem.IsWindows()) { Directory.CreateDirectory(directory); }
             else { Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
-            if (Enumerable.Range(0, MaxFailures).All(slot => File.Exists(FailureSlot(directory, slot)))) { return; }
+            for (var slot = 0; slot < MaxFailures; slot++)
+            {
+                if (new FileInfo(FailureSlot(directory, slot)) is { Exists: true } old && FailureExpired(old.LastWriteTimeUtc, now)) { old.Delete(); }
+            }
+            if (Enumerable.Range(0, MaxFailures).All(slot => File.Exists(FailureSlot(directory, slot)))) { return false; }
             var buffer = new ArrayBufferWriter<byte>(256);
             using (var writer = new Utf8JsonWriter(buffer))
             {
@@ -314,12 +325,15 @@ public static class SpoolContract
             Span<byte> suffix = stackalloc byte[4];
             RandomNumberGenerator.Fill(suffix);
             var temp = Path.Combine(directory, FileName(now, pid, suffix) + ".tmp");
-            WritePrivate(temp, buffer.WrittenSpan);
+            // Once more on a failed write: a transient sharing or disk error should not lose the only record of the crash.
+            try { WritePrivate(temp, buffer.WrittenSpan); }
+            catch (IOException) { WritePrivate(temp, buffer.WrittenSpan); }
             try
             {
+                File.SetLastWriteTimeUtc(temp, now.UtcDateTime);
                 for (var slot = 0; slot < MaxFailures; slot++)
                 {
-                    try { File.Move(temp, FailureSlot(directory, slot), overwrite: false); return; }
+                    try { File.Move(temp, FailureSlot(directory, slot), overwrite: false); return true; }
                     // Taken, or taken and already removed by the intake: try the next slot while the note is still ours to move.
                     catch (IOException) when (File.Exists(temp)) { }
                 }
@@ -327,6 +341,7 @@ public static class SpoolContract
             finally { File.Delete(temp); }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+        return false;
     }
 
     // A note as RecordFailure writes it, or null: anything else (another field, a repeated one, a wrong kind) is refused.

@@ -424,34 +424,53 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
 
     // #742: the hook's own failures (SpoolContract.RecordFailure), journaled as HookFailed with the hook's release and
     // exception type only, which the journal keeps only from its closed sets. Every note is removed, fit or not; a link,
-    // an oversized or a malformed one is never read as a note. Only the note slots are touched, never through a linked
-    // folder. Left alone with no journal to keep them in.
+    // an oversized, a malformed or an expired one is never read as a note. Only the note slots and their claims are
+    // touched, never through a linked folder. Left alone with no journal to keep them in.
+    // A note is first renamed to its claim, and the claim removed before it is journaled: a pass stopped after the
+    // rename hands the claim over next time, and one whose removal failed leaves it unjournaled, so none is journaled
+    // twice (one stopped between removal and journaling is lost instead).
     void ConsumeHookFailures()
     {
         if (_options.Journal is not { } journal) { return; }
         var folder = SpoolContract.FailureDirectory(_options.RuntimeRoot);
         try { if ((File.GetAttributes(folder) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != FileAttributes.Directory) { return; } }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return; }
+        static bool Present(string path) => File.Exists(path) || new FileInfo(path).LinkTarget is not null;
         for (var slot = 0; slot < SpoolContract.MaxFailures; slot++)
         {
             var note = SpoolContract.FailureSlot(folder, slot);
+            var claim = SpoolContract.FailureClaim(folder, slot);
             try
             {
-                if (!File.Exists(note) && new FileInfo(note).LinkTarget is null) { continue; }
-                if ((File.GetAttributes(note) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) == 0)
-                {
-                    using var stream = new FileStream(note, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    var bytes = new byte[SpoolContract.MaxFailureBytes + 1];
-                    var read = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
-                    if (SpoolContract.ParseFailure(bytes.AsSpan(0, read)) is { } failure)
-                    {
-                        journal.Record(JournalContract.Draft(JournalKind.HookFailed, JournalOutcome.Failed, version: failure.Version,
-                            exception: new JournalException(failure.Type, [])));
-                    }
-                }
-                File.Delete(note);
+                if (Present(claim)) { HandOver(journal, claim); }
+                if (!Present(note)) { continue; }
+                File.Move(note, claim, overwrite: false);
+                HandOver(journal, claim);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    void HandOver(IDiagnosticsJournal journal, string claim)
+    {
+        (string? Version, string Type)? failure = null;
+        var expired = false;
+        if ((File.GetAttributes(claim) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) == 0)
+        {
+            using (var stream = new FileStream(claim, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                var bytes = new byte[SpoolContract.MaxFailureBytes + 1];
+                var read = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+                failure = SpoolContract.ParseFailure(bytes.AsSpan(0, read));
+            }
+            expired = SpoolContract.FailureExpired(File.GetLastWriteTimeUtc(claim), _time.GetUtcNow());
+        }
+        File.Delete(claim);
+        if (expired) { _log("dropped an expired hook failure note"); }
+        else if (failure is { } f)
+        {
+            journal.Record(JournalContract.Draft(JournalKind.HookFailed, JournalOutcome.Failed, version: f.Version,
+                exception: new JournalException(f.Type, [])));
         }
     }
 

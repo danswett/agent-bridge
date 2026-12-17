@@ -2069,6 +2069,41 @@ public sealed class IntakeTests : IDisposable
         Assert.Equal([other], Directory.GetFiles(folder));
     }
 
+    // #5847: a note is journaled once however its handoff is interrupted, and one past its age is dropped unjournaled.
+    [Fact]
+    public void Hook_failure_notes_are_journaled_once_across_interrupted_handoffs_and_expire()
+    {
+        var journal = new AgentBridge.Host.Core.Diagnostics.DiagnosticsJournal(_f.Time);
+        var intake = new HookIntake(new HookIntakeOptions { RuntimeRoot = _f.Runtime, ClaudeHome = _f.ClaudeHome, UseFileSystemWatcher = false, Journal = journal }, _f.Processes, _f.Time);
+        _intakes.Add(intake);
+        int Journaled() => journal.Read(JournalContract.MaxEntries, JournalContract.MaxTotalBytes).Entries.Count(e => e.Kind == JournalKind.HookFailed);
+        var folder = SpoolContract.FailureDirectory(_f.Runtime);
+        // A scanner may briefly hold a removed note, which delays the next handoff of its slot to a later pass.
+        void Settle() { for (var i = 0; i < 200 && Directory.GetFiles(folder).Length > 0; i++) { intake.Pass(); Thread.Sleep(10); } }
+
+        // A pass stopped after taking slot 0 left its claim; slot 0 has a new note since.
+        Assert.True(SpoolContract.RecordFailure(_f.Runtime, "0.1.42", "System.Exception", Fixture.T0, 1));
+        File.Move(SpoolContract.FailureSlot(folder, 0), SpoolContract.FailureClaim(folder, 0));
+        Assert.True(SpoolContract.RecordFailure(_f.Runtime, "0.1.42", "System.Exception", Fixture.T0, 2));
+        // A note that cannot be taken yet is not journaled until it is, and then once.
+        Assert.True(SpoolContract.RecordFailure(_f.Runtime, "0.1.42", "System.Exception", Fixture.T0, 3));
+        var held = SpoolContract.FailureSlot(folder, 1);
+        using (new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            intake.Pass();
+            if (OperatingSystem.IsWindows()) { Assert.True(File.Exists(held) && Journaled() <= 2); }
+        }
+        Settle();
+        Assert.Equal(3, Journaled());
+        Assert.Empty(Directory.GetFiles(folder));
+
+        Assert.True(SpoolContract.RecordFailure(_f.Runtime, "0.1.42", "System.Exception", Fixture.T0, 4));
+        File.SetLastWriteTimeUtc(SpoolContract.FailureSlot(folder, 0), (_f.Time.GetUtcNow() - SpoolContract.MaxFailureAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        Settle();
+        Assert.Equal(3, Journaled());
+        Assert.Empty(Directory.GetFiles(folder));
+    }
+
     sealed class Blind : AgentBridge.Host.Core.Processes.IProcessInspector
     {
         public IReadOnlyList<AgentBridge.Host.Core.Processes.AgentProcess> GetAgentProcesses(AgentKind agent) => [];
