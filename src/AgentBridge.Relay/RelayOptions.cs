@@ -1,5 +1,14 @@
 namespace AgentBridge.Relay;
 
+public sealed class TokenRenewalOptions
+{
+    public bool Enabled { get; set; } = true;
+    // A token with less than this left, still valid, is renewed.
+    public TimeSpan Window { get; set; } = TimeSpan.FromDays(10);
+    // At most one renewal per device in this long.
+    public TimeSpan MinInterval { get; set; } = TimeSpan.FromHours(24);
+}
+
 public sealed class RelayOptions
 {
     public string GitHubClientId { get; set; } = "";
@@ -12,6 +21,8 @@ public sealed class RelayOptions
     // restart signs everyone out.
     public string? TokenKey { get; set; }
     public TimeSpan TokenLifetime { get; set; } = TimeSpan.FromDays(30);
+    // Token renewal (TokenRenewal; owner decision Dec 15, Eng m196/m197). Enabled is its kill switch.
+    public TokenRenewalOptions TokenRenewal { get; set; } = new();
     public int MaxFramesPerSecond { get; set; } = 200;
     public int MaxDevicesPerAccount { get; set; } = 32;
     // Per replica. Sized for the lean stamp (0.5 GiB); raise it with the replica's memory.
