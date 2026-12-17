@@ -86,6 +86,8 @@ struct SessionWorkbench: View {
             // list or a touch moves it, and draws when the last lets go.
             .onHover { store.holdList("pointer", $0) }
             .onScrollPhaseChange { _, phase in store.holdList("touch", phase != .idle) }
+            // Gone mid-hover or mid-scroll, the exit never comes: let every hold go with the list.
+            .onDisappear { store.releaseListHolds() }
             .navigationTitle("Sessions")
             .navigationSplitViewColumnWidth(min: 260, ideal: 330, max: 440)
             #if os(macOS)
@@ -175,13 +177,18 @@ struct SessionWorkbench: View {
             }
         }
         .contextMenu {
-            Button(store.isPinned(entry) ? "Unpin" : "Pin", systemImage: "pin") { store.togglePin(entry) }
-            if permitsMove, !entry.ended, filtered.contains(where: { $0.id == entry.id }) {
-                let shown = filtered
-                Button("Move Up", systemImage: "arrow.up") { _ = store.move(entry, by: -1, visible: shown) }
-                Button("Move Down", systemImage: "arrow.down") { _ = store.move(entry, by: 1, visible: shown) }
+            // An open row menu (and the row it lifts) holds the list like a grab: a roamed order waits.
+            Group {
+                Button(store.isPinned(entry) ? "Unpin" : "Pin", systemImage: "pin") { store.togglePin(entry) }
+                if permitsMove, !entry.ended, filtered.contains(where: { $0.id == entry.id }) {
+                    let shown = filtered
+                    Button("Move Up", systemImage: "arrow.up") { _ = store.move(entry, by: -1, visible: shown) }
+                    Button("Move Down", systemImage: "arrow.down") { _ = store.move(entry, by: 1, visible: shown) }
+                }
+                Button("Mark Read") { store.markRead(entry) }
             }
-            Button("Mark Read") { store.markRead(entry) }
+            .onAppear { store.holdList("menu", true) }
+            .onDisappear { store.holdList("menu", false) }
         }
     }
 

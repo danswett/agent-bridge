@@ -399,6 +399,12 @@ public final class SessionOrder {
         return crossing(key, by: delta) != nil
     }
 
+    /// Whether a row has a place in the order (as kept); a row forgotten as ended has none. Changes nothing.
+    public func isPlaced(_ key: String) -> Bool {
+        let key = kept(key)
+        return state.pinned.contains(key) || state.order.contains(key)
+    }
+
     public func isPending(_ key: String) -> Bool {
         pending.contains(key)
     }

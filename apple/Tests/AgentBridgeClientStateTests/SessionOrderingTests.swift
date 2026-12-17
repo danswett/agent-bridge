@@ -77,3 +77,26 @@ import Testing
     store.setRoleHolders([:])
     #expect(!store.order.setHolders([:]))
 }
+
+@MainActor @Test func aDragOverRowsSinceEndedMovesNothingAndPlacesNoneAgain() throws {
+    let store = BridgeStore()
+    let all = try placed(store)
+    let visible = store.sorted(all.filter { ["a", "b", "c"].contains($0.session.id) })
+    // "b" ended: the machine's full list no longer has it, so it is forgotten.
+    store.order.synced(machine: all[2].machineID, liveIDs: ["a", "hidden", "c", "away"])
+    #expect(!store.move(IndexSet(integer: 1), to: 0, visible: visible))
+    #expect(!store.order.isPlaced(all[2].orderKey))
+    #expect(store.order.isPlaced(all[0].orderKey))
+}
+
+@MainActor @Test func listHoldsLetGoWhenTheListGoesOrRoamingStops() {
+    let store = BridgeStore()
+    store.holdList("pointer", true)
+    store.holdList("menu", true)
+    #expect(store.listHeld)
+    store.releaseListHolds()
+    #expect(!store.listHeld)
+    store.holdList("touch", true)
+    store.disconnect()
+    #expect(!store.listHeld)
+}
