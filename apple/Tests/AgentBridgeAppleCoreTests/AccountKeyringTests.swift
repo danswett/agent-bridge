@@ -168,7 +168,7 @@ private struct PutRefused: AccountRecords {
 /// A key store that keeps nothing: every put throws.
 private actor FullStore: AccountKeyStore {
     struct Full: Error {}
-    func get(_ name: String) -> Data? { nil }
-    func put(_ value: Data, name: String) throws { throw Full() }
-    func delete(_ name: String) {}
+    func get(_: String) -> Data? { nil }
+    func put(_: Data, name _: String) throws { throw Full() }
+    func delete(_: String) {}
 }
