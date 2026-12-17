@@ -19,10 +19,10 @@ public sealed class GrantListView : UserControl
     Button? parked;
     bool working;
     public event Action? NewGrantRequested {
-        add { newGrantRequested += value; DispatcherQueue.TryEnqueue(Draw); } remove { newGrantRequested -= value; DispatcherQueue.TryEnqueue(Draw); }
+        add { newGrantRequested += value; DispatcherQueue.TryEnqueueGuarded(Draw); } remove { newGrantRequested -= value; DispatcherQueue.TryEnqueueGuarded(Draw); }
     }
     public event Action? BackRequested {
-        add { backRequested += value; DispatcherQueue.TryEnqueue(Draw); } remove { backRequested -= value; DispatcherQueue.TryEnqueue(Draw); }
+        add { backRequested += value; DispatcherQueue.TryEnqueueGuarded(Draw); } remove { backRequested -= value; DispatcherQueue.TryEnqueueGuarded(Draw); }
     }
     public GrantListView() {
         var panel = new StackPanel { MaxWidth = 920, Padding = new Thickness(24, 20, 24, 24), Spacing = 12 };
@@ -39,9 +39,9 @@ public sealed class GrantListView : UserControl
     }
     public GrantListViewModel? ViewModel {
         get => viewModel;
-        set { if (viewModel is { } old) { old.PropertyChanged -= Changed; } viewModel = value; if (IsLoaded && viewModel is { } vm) { vm.PropertyChanged += Changed; } DispatcherQueue.TryEnqueue(Draw); }
+        set { if (viewModel is { } old) { old.PropertyChanged -= Changed; } viewModel = value; if (IsLoaded && viewModel is { } vm) { vm.PropertyChanged += Changed; } DispatcherQueue.TryEnqueueGuarded(Draw); }
     }
-    void Changed(object? sender, PropertyChangedEventArgs e) => DispatcherQueue.TryEnqueue(Draw);
+    void Changed(object? sender, PropertyChangedEventArgs e) => DispatcherQueue.TryEnqueueGuarded(Draw);
     public async void Opened() { back.Focus(FocusState.Programmatic); await RefreshAsync(); }
     async Task RefreshAsync() { if (viewModel is { } vm) { await RunAsync(vm.RefreshAsync); } }
     async Task RunAsync(Func<Task> action) {

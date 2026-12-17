@@ -8,7 +8,7 @@ namespace AgentBridge.Host;
 
 public static class SessionsFindCommands
 {
-    public const string Usage = "agent-bridge-host sessions find (--session-id <ID> | --name <exact>) [--machine <device-ID>] [--json] [--profile <name>]";
+    public const string Usage = "agent-bridge-host sessions find (--session-id <ID> | --name <exact> | --role <catalog role>) [--machine <device-ID>] [--json] [--profile <name>]";
     internal sealed record Match(string Node, string Machine, string State);
 
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
@@ -18,7 +18,7 @@ public static class SessionsFindCommands
         var p = -1;
         for (var i = 0; i < rest.Count; i++)
         {
-            if (rest[i] is "--session-id" or "--name" or "--machine") { i++; continue; }
+            if (rest[i] is "--session-id" or "--name" or "--role" or "--machine") { i++; continue; }
             if (rest[i] != "--profile") { continue; }
             if (p >= 0) { error.WriteLine("usage: " + Usage); return 2; }
             p = i++;
@@ -34,7 +34,7 @@ public static class SessionsFindCommands
             await using var channel = await (connect is null ? LocalClient.ConnectAsync(endpoint) : connect(endpoint));
             return await ExecuteAsync(rest, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"),
                 async (op, data) => op == Ops.Hello ? JsonSerializer.SerializeToElement(await channel.HelloAsync())
-                    : await channel.CallAsync(op, data));
+                    : await channel.CallAsync(op, data, timeout: op == FleetList.FindOp ? FleetList.ClientFindReplyTimeout : null));
         }
         catch (Exception e) when (Failure(e))
         { return Report("connect", e, parsed.Json, output, error); }
@@ -45,7 +45,7 @@ public static class SessionsFindCommands
     {
         if (Parse(args) is not { } parsed)
         { return InvalidSelector(args, error); }
-        var (sessionId, name, machine, json) = parsed;
+        var (sessionId, name, machine, json, role) = parsed;
         var stage = "hello";
         try
         {
@@ -56,14 +56,7 @@ public static class SessionsFindCommands
             if (name is not null)
             {
                 stage = FleetList.Op;
-                var snapshot = await FleetListCommands.ReadAsync(request);
-                if (snapshot.Machines.Any(m => (machine is null || Text(m, "machine") == machine)
-                    && Text(m, "state") == "online" && !m.GetProperty("complete").GetBoolean()))
-                { throw new HostErrorException("refused: name lookup needs a complete online registry"); }
-                var candidates = snapshot.Names.Find(name).Where(s =>
-                    (machine is null || Text(s, "machine") == machine) && s.GetProperty("machineOnline").GetBoolean()
-                    && FleetSessionMatch.Active(Text(s, "state"))
-                    && !(s.TryGetProperty("stale", out var stale) && stale.ValueKind == JsonValueKind.True)).ToList();
+                var candidates = await FindNameAsync(request, name, machine);
                 var nameResult = candidates.Count switch { 0 => "notFound", 1 => "found", _ => "ambiguous" };
                 if (json)
                 {
@@ -80,7 +73,17 @@ public static class SessionsFindCommands
                 return candidates.Count switch { 0 => 3, 1 => 0, _ => 4 };
             }
             stage = FleetList.FindOp;
-            var reply = await request(FleetList.FindOp, new { sessionId, machine });
+            // By role the host reads the seat holder and finds it as by its ID (#6866, R2); the row's published ID is the one matched.
+            // Either way the lookup waits out a relay or host outage of up to 30 s (#6877) rather than failing after the short backoff.
+            var reply = await request(FleetList.FindOp, role is null ? new { sessionId, machine, waitMs = FleetList.ClientFindWaitMs }
+                : new { role, machine, waitMs = FleetList.ClientFindWaitMs });
+            if (role is not null && Text(reply, "result") is "found" or "ambiguous")
+            {
+                // One holder: every row (or candidate) found for it names the same published ID, which each is then matched against.
+                var first = Text(reply, "result") == "found" ? reply.GetProperty("session") : reply.GetProperty("candidates").EnumerateArray().FirstOrDefault();
+                sessionId = first.ValueKind == JsonValueKind.Object && first.TryGetProperty("sessionId", out var held) && held.ValueKind == JsonValueKind.String
+                    && FleetSessionMatch.IsId(held.GetString()) ? held.GetString() : throw new InvalidDataException("the role holder's row publishes no session ID");
+            }
             stage = "fleet.find response";
             var result = Text(reply, "result");
             Text(reply, "fleetScope");
@@ -107,9 +110,9 @@ public static class SessionsFindCommands
         catch (Exception e) when (Failure(e)) { return Report(stage, e, json, output, error); }
     }
 
-    static (string? SessionId, string? Name, string? Machine, bool Json)? Parse(IReadOnlyList<string> args)
+    static (string? SessionId, string? Name, string? Machine, bool Json, string? Role)? Parse(IReadOnlyList<string> args)
     {
-        string? sessionId = null, name = null, machine = null;
+        string? sessionId = null, name = null, machine = null, role = null;
         var json = false;
         if (args.ElementAtOrDefault(0) != "sessions" || args.ElementAtOrDefault(1) != "find") { return null; }
         for (var i = 2; i < args.Count; i++)
@@ -118,17 +121,33 @@ public static class SessionsFindCommands
             else if (args[i] == "--session-id" && sessionId is null && i + 1 < args.Count) { sessionId = args[++i]; }
             else if (args[i] == "--name" && name is null && i + 1 < args.Count) { name = args[++i]; }
             else if (args[i] == "--machine" && machine is null && i + 1 < args.Count) { machine = args[++i]; }
+            else if (args[i] == "--role" && role is null && i + 1 < args.Count) { role = args[++i]; }
             else { return null; }
         }
-        return (name is null ? !FleetSessionMatch.IsId(sessionId) : sessionId is not null || !FleetNames.IsValidName(name))
-            || machine is not null && !Wire.IsDeviceId(machine) ? null : (sessionId, name, machine, json);
+        return (role is not null ? sessionId is not null || name is not null || !LaunchProtocol.IsRole(role)
+                : name is null ? !FleetSessionMatch.IsId(sessionId) : sessionId is not null || !FleetNames.IsValidName(name))
+            || machine is not null && !Wire.IsDeviceId(machine) ? null : (sessionId, name, machine, json, role);
+    }
+
+    // An exact native fleet name, over every page of one fleet.list snapshot: its live, current rows, optionally on one exact device.
+    // Names are untrusted display text, so an incomplete online registry refuses rather than answer from part of it.
+    internal static async Task<List<JsonElement>> FindNameAsync(Func<string, object?, Task<JsonElement>> request, string name, string? machine)
+    {
+        var snapshot = await FleetListCommands.ReadAsync(request);
+        if (snapshot.Machines.Any(m => (machine is null || Text(m, "machine") == machine)
+            && Text(m, "state") == "online" && !m.GetProperty("complete").GetBoolean()))
+        { throw new HostErrorException("refused: name lookup needs a complete online registry"); }
+        return snapshot.Names.Find(name).Where(s =>
+            (machine is null || Text(s, "machine") == machine) && s.GetProperty("machineOnline").GetBoolean()
+            && FleetSessionMatch.Active(Text(s, "state"))
+            && !(s.TryGetProperty("stale", out var stale) && stale.ValueKind == JsonValueKind.True)).ToList();
     }
 
     static int InvalidSelector(IReadOnlyList<string> args, TextWriter error)
     {
-        var selector = args.ToList().FindIndex(x => x is "--session-id" or "--name");
+        var selector = args.ToList().FindIndex(x => x is "--session-id" or "--name" or "--role");
         var id = selector >= 0 ? args.ElementAtOrDefault(selector + 1) : null;
-        error.WriteLine($"refused: sessions find selector {JsonSerializer.Serialize(id ?? "<missing>")} requires one exact session ID or native fleet name and an exact device-ID pin");
+        error.WriteLine($"refused: sessions find selector {JsonSerializer.Serialize(id ?? "<missing>")} requires one exact session ID, native fleet name or catalog role and an exact device-ID pin");
         error.WriteLine("usage: " + Usage);
         return 2;
     }
@@ -154,7 +173,8 @@ public static class SessionsFindCommands
         var machineId = machine;
         var state = Text(row, "state");
         if (node.Length != 29 || !FleetSessionMatch.IsId(node)
-            || !FleetSessionMatch.Active(state) || row.GetProperty("online").ValueKind != JsonValueKind.True)
+            || !FleetSessionMatch.Routable(state, row.TryGetProperty("activity", out var activity) && activity.ValueKind == JsonValueKind.Object)
+            || row.GetProperty("online").ValueKind != JsonValueKind.True)
         { throw new InvalidDataException("candidate has an invalid node or is not live"); }
         if (Text(row, "trust") != LiteFleetRoster.Trust) { throw new HostErrorException("refused: candidate is not own-account"); }
         var fullId = row.TryGetProperty("sessionId", out var published) && published.ValueKind == JsonValueKind.String ? published.GetString() : null;

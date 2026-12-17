@@ -14,6 +14,8 @@ public static class ManageProtocol
     public const string StopCapability = "manage.stop";
     public const string ConfigCapability = "manage.config";
     public const string HaTokenCapability = "manage.haToken";
+    // Phase 1 (#6382): the person's agent switches, set from a phone or browser on every host in one tap.
+    public const string AgentsCapability = "manage.agents";
 
     public const string Get = "manage.get";
     // The state now, then a manage.state event whenever it changes.
@@ -25,10 +27,11 @@ public static class ManageProtocol
     public const string ConfigGet = "manage.config.get";
     public const string ConfigSet = "manage.config.set";
     public const string HaTokenSet = "manage.haToken.set";
+    public const string AgentsSet = "manage.agents.set";
 
     // Every manage op: the local pipe refuses each of them, whoever asks (#67 stays as it is).
     public static readonly IReadOnlySet<string> Ops = new HashSet<string>(StringComparer.Ordinal)
-        { Get, Subscribe, Restart, HooksRepair, Stop, ConfigGet, ConfigSet, HaTokenSet };
+        { Get, Subscribe, Restart, HooksRepair, Stop, ConfigGet, ConfigSet, HaTokenSet, AgentsSet };
 
     // The ops held until #55. They are refused before their data is read at all, so a token sent
     // to manage.haToken.set anyway is never parsed into anything.
