@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 struct SessionEntry: Identifiable {
     nonisolated let id: String
+    nonisolated let machineID: String
     let session: BridgeSession
     let host: HostStore?
     var ended = false
@@ -13,8 +14,13 @@ struct SessionEntry: Identifiable {
         host?.name ?? "Sample workspace"
     }
 
+    var orderKey: String {
+        SessionOrder.key(machine: machineID, session: session.id)
+    }
+
     init(session: BridgeSession, host: HostStore?, ended: Bool = false) {
-        id = "\(host?.hello?["machine"]?["id"]?.string ?? host?.id ?? "sample"):\(session.id)"
+        machineID = host?.hello?["machine"]?["id"]?.string ?? host?.id ?? "sample"
+        id = "\(machineID):\(session.id)"
         self.session = session
         self.host = host
         self.ended = ended
@@ -53,12 +59,24 @@ final class BridgeStore {
     var launchDrafts: [String: BridgeLaunchDraft] = [:]
     private var hasStarted = false
     @ObservationIgnored private var mobileLifecycle = MobileConnectionLifecycle()
-    var sortOrder = UserDefaults.standard.string(forKey: "bridgeSort") ?? "manual" {
-        didSet { UserDefaults.standard.set(sortOrder, forKey: "bridgeSort") }
+    /// "manual" (Your order), "recent" or "machine": the scope's SessionOrder sort. bridgeSort is still
+    /// written so an older build keeps the choice.
+    var sortOrder: String {
+        get {
+            _ = orderRevision
+            return order.sort == .yours ? "manual" : order.sort.rawValue
+        }
+        set {
+            order.sort = SessionSort(rawValue: newValue == "manual" ? "yours" : newValue) ?? .yours
+            UserDefaults.standard.set(newValue, forKey: "bridgeSort")
+            orderRevision += 1
+        }
     }
 
-    private(set) var pinned: Set<String> = []
-    private(set) var manualOrder: [String] = []
+    /// The list's order, pins and groups, kept per preference scope (AppleCore SessionOrder). Not
+    /// observable itself: every change bumps orderRevision.
+    @ObservationIgnored private(set) var order = SessionOrder()
+    private var orderRevision = 0
     private(set) var readVersions: [String: String] = [:]
 
     @ObservationIgnored private var relay: RelayBridge?
@@ -78,12 +96,16 @@ final class BridgeStore {
         }
         let made = RoleSeatReads(
             read: { [weak self] () async throws -> [String: String]? in try await self?.relay?.seatRead() },
-            apply: { [weak self] (holders: [String: String]) in
-                if self?.roleHolders != holders { self?.roleHolders = holders }
-            }
+            apply: { [weak self] (holders: [String: String]) in self?.setRoleHolders(holders) }
         )
         seatReadsMade = made
         return made
+    }
+
+    /// Role-keyed rows follow the seats: a successor takes its predecessor's place, pin and group.
+    func setRoleHolders(_ holders: [String: String]) {
+        if roleHolders != holders { roleHolders = holders }
+        if order.setHolders(holders) { orderRevision += 1 }
     }
 
     var isLive: Bool {
@@ -379,8 +401,6 @@ final class BridgeStore {
         hosts = []
         readVersions = [:]
         launchDrafts = [:]
-        pinned = []
-        manualOrder = []
         roleHolders = [:]
         selectedMachine = nil
         remoteStatus = "Signed out"
@@ -478,6 +498,11 @@ final class BridgeStore {
         cacheSession = nil
         pendingSelection = nil
         disconnect(); hosts = []; isSample = true; selectedMachine = nil
+        // Samples are arranged in memory, never into the scope's saved order.
+        let sort = order.sort
+        order = SessionOrder()
+        order.sort = sort
+        orderRevision += 1
     }
 
     func closeSamples() {
@@ -681,13 +706,14 @@ final class BridgeStore {
         }
     }
 
-    func togglePin(_ id: String) {
-        if pinned.contains(id) {
-            pinned.remove(id)
-        } else {
-            pinned.insert(id)
-        }
-        UserDefaults.standard.set(Array(pinned), forKey: preferenceScope + ".pins")
+    func isPinned(_ entry: SessionEntry) -> Bool {
+        _ = orderRevision
+        return order.isPinned(entry.orderKey)
+    }
+
+    func togglePin(_ entry: SessionEntry) {
+        order.setPinned(entry.orderKey, !order.isPinned(entry.orderKey))
+        orderRevision += 1
     }
 
     func markRead(_ entry: SessionEntry) {
@@ -714,42 +740,53 @@ final class BridgeStore {
 
     private func registerSessions(_ sessions: [BridgeSession], host: HostStore) {
         let machineID = host.hello?["machine"]?["id"]?.string ?? host.id
-        let newSessions = sessions.filter { !manualOrder.contains(machineID + ":" + $0.id) }.sorted { ($0.updatedAt ?? "") > ($1.updatedAt ?? "") }
-        guard !newSessions.isEmpty else { return }
-        let newIDs = newSessions.map { machineID + ":" + $0.id }
-        manualOrder = Array((newIDs + manualOrder).prefix(300))
-        for session in newSessions {
-            let id = machineID + ":" + session.id
-            if readVersions[id] == nil {
-                readVersions[id] = session.updatedAt ?? ""
-            }
+        // The host's whole synchronized list: rows it no longer has are forgotten, as in the PWA.
+        order.synced(machine: machineID, liveIDs: Set(sessions.map(\.id)))
+        orderRevision += 1
+        let prefix = machineID + ":"
+        let live = Set(sessions.map { prefix + $0.id })
+        readVersions = readVersions.filter { !$0.key.hasPrefix(prefix) || $0.key.dropFirst(prefix.count).contains(":") || live.contains($0.key) }
+        for session in sessions where readVersions[prefix + session.id] == nil {
+            readVersions[prefix + session.id] = session.updatedAt ?? ""
         }
-        let kept = Set(manualOrder)
-        readVersions = readVersions.filter { kept.contains($0.key) }
-        pinned.formIntersection(kept)
-        UserDefaults.standard.set(manualOrder, forKey: preferenceScope + ".order")
         UserDefaults.standard.set(readVersions, forKey: preferenceScope + ".read")
-        UserDefaults.standard.set(Array(pinned), forKey: preferenceScope + ".pins")
     }
 
-    func move(_ id: String, by distance: Int) {
-        var order = sorted(entries).map(\.id)
-        guard let index = order.firstIndex(of: id) else { return }
-        let target = min(max(0, index + distance), order.count - 1)
-        order.remove(at: index)
-        order.insert(id, at: target)
-        manualOrder = order
-        sortOrder = "manual"
-        UserDefaults.standard.set(order, forKey: preferenceScope + ".order")
+    /// A drag among the rows on screen, in Your order. visible: the rows as the list last drew them;
+    /// a stale list (rows since moved, gone or re-sorted) moves nothing.
+    @discardableResult
+    func move(_ offsets: IndexSet, to destination: Int, visible: [SessionEntry]) -> Bool {
+        let keys = visible.map(\.orderKey)
+        guard sortOrder == "manual", sorted(visible).map(\.id) == visible.map(\.id),
+              let next = SessionOrdering.moving(offsets, to: destination, visible: keys, pinned: Set(keys.filter { order.isPinned($0) })),
+              order.permute(keys, to: next) else { return false }
+        orderRevision += 1
+        return true
+    }
+
+    /// Move Up (-1) or Move Down (1) among the rows on screen, within the row's pin group.
+    @discardableResult
+    func move(_ entry: SessionEntry, by distance: Int, visible: [SessionEntry]) -> Bool {
+        guard let index = visible.firstIndex(where: { $0.id == entry.id }), distance == -1 || distance == 1 else { return false }
+        return move(IndexSet(integer: index), to: distance < 0 ? index - 1 : index + 2, visible: visible)
     }
 
     func sorted(_ entries: [SessionEntry]) -> [SessionEntry] {
-        SessionOrdering.sorted(entries, pinned: pinned, manualOrder: manualOrder, sortOrder: sortOrder)
+        _ = orderRevision
+        let byKey = Dictionary(entries.map { ($0.orderKey, $0) }, uniquingKeysWith: { (first: SessionEntry, _: SessionEntry) in first })
+        let names = Dictionary(entries.map { ($0.machineID, $0.machineName) }, uniquingKeysWith: { (first: String, _: String) in first })
+        func rows(_ list: [SessionEntry]) -> [SessionOrderEntry] {
+            list.map { SessionOrderEntry(machine: $0.machineID, session: $0.session) }
+        }
+        let arranged = order.arrange(rows(entries), nameOf: { names[$0] }, knownLive: rows(self.entries))
+        return (arranged.pinned + arranged.sessions).compactMap { byKey[$0.key] }
     }
 
     private func loadPreferences() {
-        pinned = Set(UserDefaults.standard.stringArray(forKey: preferenceScope + ".pins") ?? [])
-        manualOrder = UserDefaults.standard.stringArray(forKey: preferenceScope + ".order") ?? []
+        SessionOrdering.migrate(.standard, scope: preferenceScope)
+        order = SessionOrder(storage: ScopedOrderStorage(defaults: .standard, scope: preferenceScope))
+        order.setHolders(roleHolders)
+        orderRevision += 1
         readVersions = UserDefaults.standard.dictionary(forKey: preferenceScope + ".read") as? [String: String] ?? [:]
     }
 }

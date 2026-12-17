@@ -48,6 +48,18 @@ struct SessionWorkbench: View {
         return store.sorted(matched)
     }
 
+    /// Rows move only in Your order, among the rows shown, and not while searching or a sheet is
+    /// up (welshofer's #7921 rules, on #7871).
+    private var permitsMove: Bool {
+        store.sortOrder == "manual" && search.isEmpty && !showingConnection && !showingMachines && !showingLaunch
+    }
+
+    private var moveRows: ((IndexSet, Int) -> Void)? {
+        guard permitsMove else { return nil }
+        let shown = filtered
+        return { offsets, destination in _ = store.move(offsets, to: destination, visible: shown) }
+    }
+
     var body: some View {
         NavigationSplitView {
             List(selection: $store.selectedSessionID) {
@@ -55,7 +67,7 @@ struct SessionWorkbench: View {
                     Section("Needs you · \(needsYou.count)") { ForEach(needsYou) { entry in row(entry) } }
                 }
                 Section(needsOnly ? "Needs you" : search.isEmpty ? "Sessions" : "Search results") {
-                    ForEach(filtered) { entry in row(entry) }
+                    ForEach(filtered) { entry in row(entry) }.onMove(perform: moveRows)
                 }
                 if search.isEmpty, !needsOnly, !store.endedEntries.isEmpty {
                     Section("Recently ended") {
@@ -143,7 +155,7 @@ struct SessionWorkbench: View {
             VStack(alignment: .leading, spacing: 4) {
                 SessionRow(session: entry.session)
                 HStack(spacing: 6) {
-                    if store.pinned.contains(entry.id) {
+                    if store.isPinned(entry) {
                         Image(systemName: "pin.fill")
                     }
                     if store.isUnread(entry) {
@@ -159,9 +171,12 @@ struct SessionWorkbench: View {
             }
         }
         .contextMenu {
-            Button(store.pinned.contains(entry.id) ? "Unpin" : "Pin", systemImage: "pin") { store.togglePin(entry.id) }
-            Button("Move Up", systemImage: "arrow.up") { store.move(entry.id, by: -1) }
-            Button("Move Down", systemImage: "arrow.down") { store.move(entry.id, by: 1) }
+            Button(store.isPinned(entry) ? "Unpin" : "Pin", systemImage: "pin") { store.togglePin(entry) }
+            if permitsMove, !entry.ended, filtered.contains(where: { $0.id == entry.id }) {
+                let shown = filtered
+                Button("Move Up", systemImage: "arrow.up") { _ = store.move(entry, by: -1, visible: shown) }
+                Button("Move Down", systemImage: "arrow.down") { _ = store.move(entry, by: 1, visible: shown) }
+            }
             Button("Mark Read") { store.markRead(entry) }
         }
     }
