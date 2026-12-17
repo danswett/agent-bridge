@@ -13,10 +13,10 @@ namespace AgentBridge.Inbox.Adapters.Codex;
 // request_user_input reaches a client however the model called it (seen live Dec 16: a TUI session wrote the call to its rollout
 // only as code-mode JavaScript), is an open question bound to its turn, with its questions and options as data. It is
 // answered by AnswerAsync with the request's own response.
-// X6 approvals, first part (INERT: no launch starts a Codex keeper that asks, CodexPermissions): the server's requests to approve one
+// X6 approvals (INERT: no launch starts a Codex keeper that asks, CodexPermissions): the server's requests to approve one
 // command (item/commandExecution/requestApproval) or one file change (item/fileChange/requestApproval) are open questions too, each
 // with exactly two answers, Allow and Deny, and the call's input as data. Shapes read from the installed Codex's generated schema
-// (cli 0.178.0, Dec 16); no approval has been seen live yet. Nothing here answers one: not by default, not by rule, not after a wait.
+// (cli 0.178.0, Dec 16); no approval has been seen live yet. Only a person's answer answers one (AnswerAsync): never a default, a rule or a wait.
 // sandbox: thread/start's own (read-only | workspace-write | danger-full-access); null leaves the person's Codex configuration as it is.
 public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string version = "1", int capacity = CodexAppServerAdapter.Capacity, string? model = null, bool plan = false, string? approvalPolicy = null, string? sandbox = null) : IInboxAdapter
 {
@@ -32,7 +32,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         [Cap.SafePoints] = new(Support.Unsupported, "codex:not-yet-observed"), [Cap.ConcurrentOwnerInput] = new(Support.Unsupported, "codex:not-observed"),
         [Cap.BackgroundPhase] = new(Support.Unsupported, "codex:no-background-phase"),
         [Cap.DurableIngestionQuery] = new(Support.Unsupported, "adapter-lifetime-only"), [Cap.StateEvents] = new(Support.Qualified, "codex:turn-started-completed"),
-        [Cap.Answer] = new(Support.Qualified, "codex:request-user-input-one-string-a-question"), [Cap.Questions] = new(Support.Qualified, "codex:request-user-input-and-command-or-file-change-approval"), [Cap.AnswerResolution] = new(Support.Qualified, "codex:server-request-resolved"),
+        [Cap.Answer] = new(Support.Qualified, "codex:request-user-input-one-string-a-question;approval-allow-or-deny-one-call"), [Cap.Questions] = new(Support.Qualified, "codex:request-user-input-and-command-or-file-change-approval"), [Cap.AnswerResolution] = new(Support.Qualified, "codex:server-request-resolved"),
     }, MaxInputBytes);
     sealed class Op(Guid id, string fingerprint, ReadOnlyMemory<byte> payload)
     {
@@ -333,6 +333,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     // secret one goes back with no answer, and a question-secret-skipped event says so, for the host's notice. Writing the
     // response is provider admission only; resolution is the server's later serverRequest/resolved for that request id. The operation and
     // its question are claimed together under the gate, so a retry shares the one attempt and no second answer reaches the same request.
+    // X6: an approval is answered by the same door under the same rules, with { "<the question's text>": "Allow" | "Deny" } (Response).
     public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope envelope, CancellationToken ct)
     {
         var op = envelope.Fields.OperationId;
@@ -395,8 +396,16 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         catch (JsonException) { return null; }
         using (doc)
         {
-            // X6, first part: an approval is not answered yet (next slice), and never as user input is: nothing is written.
-            if (question.Input is not null) { return null; }
+            // X6, second part: an approval. The payload names its one question and says "Allow" or "Deny", and nothing else at all. What
+            // is written is one of two fixed responses, the schema's plain decision for this one call: accept, or decline (the turn
+            // goes on). Nothing of the payload reaches the line, so no payload can write acceptForSession, an execpolicy or network
+            // amendment, or cancel (which interrupts the turn: cancelling is CancelAsync's door, with its own rules).
+            if (question.Input is not null)
+            {
+                return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.EnumerateObject().Count() == 1
+                    && doc.RootElement.TryGetProperty(question.Questions[0].Id, out var said) && said.ValueKind == JsonValueKind.String
+                    ? said.GetString() switch { "Allow" => """{"decision":"accept"}""", "Deny" => """{"decision":"decline"}""", _ => null } : null;
+            }
             if (doc.RootElement.ValueKind != JsonValueKind.Object || doc.RootElement.EnumerateObject().Count() != question.Questions.Count(q => !q.Secret)) { return null; }
             using var buffer = new MemoryStream();
             using (var w = new Utf8JsonWriter(buffer))

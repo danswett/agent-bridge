@@ -253,29 +253,12 @@ public sealed class CodexApprovalQuestionTests
         Assert.Equal(("size", "Size", "Which size?"), (input.Questions[0].Id, input.Questions[0].Header, input.Questions[0].Text));
     }
 
-    // Until the next slice an approval has no answer at all. It must not be answered as user input is: that would write a response
-    // of the wrong shape to an approval request.
-    [Fact]
-    public async Task An_approval_is_not_answered_yet_so_an_answer_is_refused_with_nothing_written_and_the_question_still_open()
-    {
-        await InTurn();
-        AskCommand();
-        var id = Assert.Single(await Open());
-
-        var result = await adapter.AnswerAsync(id, Env("""{"Run a command: needs the network":"Allow"}""", Verb.Answer, id), default).WaitAsync(Within);
-
-        Assert.Equal((Outcome.Refused, "answer:not-the-questions-answers", true), (result.Outcome, result.Reason, result.ProvenNoEffect));
-        Assert.True(await server.Silent());
-        Assert.Equal(id, Assert.Single(await Open()));
-    }
-
     [Fact]
     public async Task The_thread_is_started_with_the_approval_policy_and_sandbox_it_was_given_and_with_neither_by_default()
     {
         Assert.Equal("""{"cwd":"C:\\work"}""", (await Negotiated()).GetProperty("params").GetRawText());
         var declared = (await adapter.NegotiateAsync(default).WaitAsync(Within)).Capabilities.Declared;
         Assert.Equal(new Capability(Support.Qualified, "codex:request-user-input-and-command-or-file-change-approval"), declared[Cap.Questions]);
-        Assert.Equal(new Capability(Support.Qualified, "codex:request-user-input-one-string-a-question"), declared[Cap.Answer]);   // approvals: next slice
         var asking = new FakeServer();
         var other = new CodexAppServerAdapter(new CodexClient(asking), @"C:\work", approvalPolicy: "untrusted", sandbox: "read-only");
         var negotiate = other.NegotiateAsync(default);
