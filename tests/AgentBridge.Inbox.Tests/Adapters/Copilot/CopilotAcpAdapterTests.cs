@@ -755,6 +755,22 @@ public sealed class CopilotAcpAdapterTests
         }
     }
 
+    // #8288 row 1 (N1c): a loaded session's schedules are re-armed by keeper prompts, which go ahead of held mail and behind each other.
+    [Fact]
+    public async Task Keeper_prompts_go_ahead_of_held_mail_in_their_own_order()
+    {
+        Assert.Equal("acp:not-negotiated", adapter.Arm("/every 1h report"));
+        var prompt = await Working("mine");
+        var mail = adapter.SendAsync(Env("mail"), default);
+        Assert.Null(adapter.Arm("/every 1h report"));
+        Assert.Null(adapter.Arm("/after 5m tidy"));
+        Assert.True(await agent.Silent() && !mail.IsCompleted);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        agent.Reply(await Prompted("/every 1h report"), """{"stopReason":"end_turn"}""");
+        agent.Reply(await Prompted("/after 5m tidy"), """{"stopReason":"end_turn"}""");
+        await Prompted("mail");
+        Assert.Equal(Outcome.Admitted, (await mail.WaitAsync(HangGuard)).Outcome);
+    }
     [Fact]
     public async Task A_question_asked_in_a_runtime_turn_is_answerable_in_it_and_closed_when_it_settles()
     {

@@ -93,7 +93,15 @@ public static class KeeperCommand
                     _ = KeeperTurnReport.RunAsync(() => adapter.TurnReport, () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
                         async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, Turn(t), ct: c), "reported"),
                         () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
-                    var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
+                    var code = await KeeperServe.RunAsync(async c =>
+                        {
+                            await adapter.NegotiateAsync(c);
+                            // N1c (§11.3): a loaded session's schedules are made again in this runtime before any held mail is released.
+                            if (launch.Resume is not null && adapter.SessionId is { } loaded)
+                            {
+                                await schedules.RearmAsync(loaded, adapter.RuntimeEpoch, DateTimeOffset.UtcNow, adapter.Arm).WaitAsync(c);
+                            }
+                        }, () => adapter.SessionId, runtime.Exited,
                         // Each connection the session is named on (reconnects too) is told the forms still open.
                         (session, c) => link.NameAsync(async (over, c2) =>
                         {

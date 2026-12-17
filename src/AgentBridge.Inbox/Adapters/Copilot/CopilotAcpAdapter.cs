@@ -41,7 +41,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public InboxPromptBody? Prompt = prompt;
         // The caller's withdrawal while held; released (never waited on, as its callback takes the gate) once the op leaves the FIFO.
         public CancellationTokenRegistration Withdrawal;
-        public bool Urgent;
+        public bool Urgent, Keeper; // Keeper: the keeper's own prompt (a schedule re-armed), never a receipt's
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
     }
@@ -184,6 +184,20 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         _ = PumpAsync();
         return op.Admission.Task;
+    }
+    // #8288 row 1 (N1c): the keeper's own prompt, a schedule re-armed after a load (KeeperSchedules.RearmAsync). It is queued ahead of any held
+    // mail, behind earlier keeper prompts, and is no receipt's: nothing queries or withdraws it. Null once queued, or why it was not.
+    public string? Arm(string text)
+    {
+        lock (gate)
+        {
+            if (lost || sessionId is null) { return lost ? "acp:transport-closed" : "acp:not-negotiated"; }
+            if (held.Count(o => o.Keeper) >= capacity) { return "backpressure:adapter-capacity"; }
+            var at = held.FindIndex(o => !o.Keeper);
+            held.Insert(at < 0 ? held.Count : at, new(Guid.NewGuid(), "keeper-arm", new InboxPromptBody(text, [])) { Keeper = true });
+        }
+        _ = PumpAsync();
+        return null;
     }
     // At most this much of a prompt's images goes inline, each at most InlineImageBytes (under common model image limits); the rest are linked.
     internal const long InlineImageBytes = 3 * 1024 * 1024, InlineBytes = 15 * 1024 * 1024;
