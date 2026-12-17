@@ -96,6 +96,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, since, held.Count, held.Count(o => o.Urgent))
         : runtime is { } r ? new(r.Id, r.Since, held.Count, held.Count(o => o.Urgent)) : null; } } }
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
+    Guid? reloaded; // N1d: the schedule epoch since the last ReloadAsync (RuntimeEpoch before any)
+    bool reloading;
     // #8288 row 1 (N1b): the runtime's schedules as it reports them (created, fired), for the keeper's ledger (KeeperSchedules). The runtime
     // keeps them in memory only, so the ledger is what outlives it. Raised on the reader, outside the gate: a handler must not block.
     public event Action<ScheduleNotice>? Scheduled;
@@ -134,9 +136,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // https://agentclientprotocol.com/protocol/v1/initialization (version 1) then /session-setup (session/new; cwd is required).
     async Task<Negotiation> NegotiateOnceAsync()
     {
-        acp.Notified += OnNotified; acp.Closed += OnClosed; acp.Requested += OnRequested;
-        _ = acp.RunAsync();
-        var init = await acp.RequestAsync("initialize", new(1, new(new(false, false), false, forms ? new(new()) : null, Subscribed), new("agent-bridge", "1")), AcpJson.Default.AcpInitialize, default);
+        var init = await StartAsync(default);
         if (init.GetProperty("protocolVersion").GetInt32() != 1) { throw new NotSupportedException("acp:protocol-version"); }
         CanLoadSession = init.TryGetProperty("agentCapabilities", out var caps) && caps.TryGetProperty("loadSession", out var load) && load.ValueKind == JsonValueKind.True;
         TakesImages = caps.ValueKind == JsonValueKind.Object && caps.TryGetProperty("promptCapabilities", out var prompts) && prompts.ValueKind == JsonValueKind.Object
@@ -157,6 +157,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
         lock (gate) { sessionId = session.GetProperty("sessionId").GetString(); Emit("negotiated", null, null); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
+    }
+    Task<JsonElement> StartAsync(CancellationToken ct)
+    {
+        acp.Notified += OnNotified; acp.Closed += OnClosed; acp.Requested += OnRequested;
+        _ = acp.RunAsync();
+        return acp.RequestAsync("initialize", new(1, new(new(false, false), false, forms ? new(new()) : null, Subscribed), new("agent-bridge", "1")), AcpJson.Default.AcpInitialize, ct);
     }
     // Admitted only once session/prompt is written; until then the envelope waits in the FIFO and a caller cancel withdraws it without effect.
     public Task<AdapterResult> SendAsync(Envelope envelope, CancellationToken ct)
@@ -198,6 +204,34 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         _ = PumpAsync();
         return null;
+    }
+    // #8288 row 1 (N1d, §11.3): restarts the runtime (respawn) and loads the session in the new one, which holds none of the old one's
+    // schedules; the keeper then re-arms the ledger's rest under the fresh schedule epoch this returns. A load in the same runtime is refused
+    // (Copilot 1.0.128: -32602 "already loaded") and its schedules keep firing. Null while a turn runs or a prompt is being written, to retry
+    // once idle; no prompt is written meanwhile, the load's replay is read as neither a turn nor a schedule, and a failure loses the transport.
+    public async Task<Guid?> ReloadAsync(Func<CancellationToken, Task<AcpClient>> respawn, CancellationToken ct)
+    {
+        string session;
+        lock (gate)
+        {
+            if (lost || sessionId is null || writing is not null || current is not null || runtime is not null || holdPrompts > 0) { return null; }
+            (session, reloading) = (sessionId, true);
+            holdPrompts++;
+        }
+        try
+        {
+            acp.Notified -= OnNotified; acp.Closed -= OnClosed; acp.Requested -= OnRequested;
+            acp = await respawn(ct);
+            await StartAsync(ct);
+            await acp.RequestAsync("session/load", new(session, cwd, []), AcpJson.Default.AcpLoadSession, ct);
+            lock (gate) { return reloaded = Guid.NewGuid(); }
+        }
+        catch { OnClosed(); throw; }
+        finally
+        {
+            lock (gate) { (reloading, holdPrompts) = (false, holdPrompts - 1); }
+            _ = PumpAsync();
+        }
     }
     // At most this much of a prompt's images goes inline, each at most InlineImageBytes (under common model image limits); the rest are linked.
     internal const long InlineImageBytes = 3 * 1024 * 1024, InlineBytes = 15 * 1024 * 1024;
@@ -490,11 +524,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     {
         "session.schedule_created" when Long(data, "id") is { } id && Text(data, "prompt") is { Length: > 0 } prompt
             && (Long(data, "intervalMs") is not null || True(data, "selfPaced")) =>
-            new(session, RuntimeEpoch, id, false, prompt, True(data, "selfPaced") ? null : Long(data, "intervalMs"),
+            new(session, reloaded ?? RuntimeEpoch, id, false, prompt, True(data, "selfPaced") ? null : Long(data, "intervalMs"),
                 True(data, "recurring") || True(data, "selfPaced"), Clock()),
         "user.message" when Text(data, "source") is { } source && source.StartsWith("schedule-", StringComparison.Ordinal)
             && long.TryParse(source.AsSpan("schedule-".Length), NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id > 0 =>
-            new(session, RuntimeEpoch, id, true, null, null, false, Clock()),
+            new(session, reloaded ?? RuntimeEpoch, id, true, null, null, false, Clock()),
         _ => null,
     };
     // #8288 row 1: a turn the runtime started, not us (a scheduled prompt). While our own prompt is writing or running, its events are that
@@ -510,12 +544,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         {
             // Before the turn checks: a schedule is the session's whatever turn is running. Load's replay comes before sessionId is set, so
             // a replayed history never records a schedule again.
-            notice = sessionId is null || Text(p, "sessionId") != sessionId ? null : ScheduleOf(sessionId, Text(p, "type"), data);
+            notice = sessionId is null || reloading || Text(p, "sessionId") != sessionId ? null : ScheduleOf(sessionId, Text(p, "type"), data);
         }
         if (notice is not null) { Scheduled?.Invoke(notice); return; }
         lock (gate)
         {
-            if (sessionId is null || Text(p, "sessionId") != sessionId || lost || writing is not null || current is not null) { return; }
+            if (sessionId is null || reloading || Text(p, "sessionId") != sessionId || lost || writing is not null || current is not null) { return; }
             switch (Text(p, "type"))
             {
                 case "assistant.turn_start" when runtime is null:

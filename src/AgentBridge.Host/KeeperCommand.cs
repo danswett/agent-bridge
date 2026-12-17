@@ -72,7 +72,10 @@ public static class KeeperCommand
                 },
                 async (info, ct) =>
                 {
-                    runtime = AcpRuntime.Start(info);
+                    // N1d: the runtime a reload starts replaces this one; only the current runtime's exit ends the keeper.
+                    var exited = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    AcpRuntime Follow(AcpRuntime r) { _ = r.Exited.ContinueWith(t => { if (r == runtime) { exited.TrySetResult(t.Result); } }, TaskScheduler.Default); return r; }
+                    runtime = Follow(AcpRuntime.Start(info));
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
                     var acp = new AcpClient(runtime);
                     var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume) { NegotiateWithin = NegotiateWithin };
@@ -101,7 +104,7 @@ public static class KeeperCommand
                             {
                                 await schedules.RearmAsync(loaded, adapter.RuntimeEpoch, DateTimeOffset.UtcNow, adapter.Arm).WaitAsync(c);
                             }
-                        }, () => adapter.SessionId, runtime.Exited,
+                        }, () => adapter.SessionId, exited.Task,
                         // Each connection the session is named on (reconnects too) is told the forms still open.
                         (session, c) => link.NameAsync(async (over, c2) =>
                         {
@@ -109,9 +112,28 @@ public static class KeeperCommand
                             await forms.ReportAllAsync(over, c2);
                             return null;
                         }, c),
-                        session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
+                        session => Drain(host!, session, adapter, schedules, Reload, error), link.Events, async () => { if (runtime is { } r) { await r.DisposeAsync(); } }, ct,
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
                     if (code != KeeperServe.NoSession || adapter.ResumeFailure is not { } why) { return code; }
+                    async Task<Guid?> Reload(CancellationToken c)
+                    {
+                        try
+                        {
+                            return await adapter.ReloadAsync(async c2 =>
+                            {
+                                var old = runtime!;
+                                runtime = null;
+                                await old.DisposeAsync();
+                                return new AcpClient(runtime = Follow(AcpRuntime.Start(info)));
+                            }, c);
+                        }
+                        catch (Exception e)
+                        {
+                            error.WriteLine($"keeper: reloading the session failed: {e.GetType().Name}");
+                            exited.TrySetResult(-1);
+                            throw;
+                        }
+                    }
                     error.WriteLine($"{KeeperServe.ResumeFailedCode} keeper: session {launch.Resume} was not loaded: {why}");
                     return KeeperServe.ResumeFailed;
                 });
@@ -156,12 +178,22 @@ public static class KeeperCommand
     static string? Text(JsonElement reply, string name) =>
         reply.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
-    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, CopilotAcpAdapter adapter, TextWriter error)
+    static readonly TimeSpan ReloadPoll = TimeSpan.FromSeconds(1);
+
+    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, CopilotAcpAdapter adapter, KeeperSchedules schedules,
+        Func<CancellationToken, Task<Guid?>> reload, TextWriter error)
     {
         var store = InboxStore.Open(host.Store, host.Account, () => DateTimeOffset.UtcNow);
         var drain = KeeperDrain.TryOpen(Path.Combine(host.Store, "drain-locks"), store, host.Account, session, adapter, () => DateTimeOffset.UtcNow);
         if (drain is null) { store.Dispose(); return null; }
-        return KeeperDrainHandle.Of(drain, DrainEvery, e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
+        var handle = KeeperDrainHandle.Of(drain, DrainEvery, e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
+        // N1d (§11.3): a wake also restarts the runtime and reloads the session for a schedule cancelled in the store, once no turn runs,
+        // and re-arms the rest.
+        return handle with { Drain = async c =>
+        {
+            await handle.Drain(c);
+            _ = schedules.ReloadIfPendingAsync(session, reload, adapter.Arm, () => DateTimeOffset.UtcNow, ReloadPoll, c);
+        } };
     }
 
 }
