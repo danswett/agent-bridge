@@ -57,6 +57,8 @@ public sealed class SessionService
     public Fleet.FleetNames? FleetNames { get; init; }
     public Fleet.SessionTitles? SessionTitles { get; init; }
     internal Func<string, string?, string?, SessionQueue>? PendingQueue { get; init; }
+    // #8288 row 16: a headless session's history, read from its keeper's transcript; null for a session no keeper owns.
+    internal Func<string, string?, int, HistoryResult?>? HeadlessHistory { get; init; }
     internal OwnerReplyQueue? OwnerReplies { get; init; }
     internal Func<IProtocolChannel, ReplyIntent, OwnerReplyAuthority?>? OwnerAuthority { get; init; }
     // Shared by hello and the relay load handlers; only the composition reads host settings.
@@ -492,7 +494,8 @@ public sealed class SessionService
         if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("session.history needs a session id"); }
         var request = data.Deserialize<HistoryRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.history needs a session id");
         if (HistoryProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
-        return await source.HistoryAsync(request.Id, request.Before, request.Limit ?? HistoryLimits.DefaultTurns);
+        var limit = request.Limit ?? HistoryLimits.DefaultTurns;
+        return HeadlessHistory?.Invoke(request.Id, request.Before, limit) ?? await source.HistoryAsync(request.Id, request.Before, limit);
     }
 
     async Task<ThumbnailResult> ThumbnailAsync(JsonElement data)

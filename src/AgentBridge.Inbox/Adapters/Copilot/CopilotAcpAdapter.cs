@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Keeper;
+using TurnKind = AgentBridge.Protocol.TurnKind;
 using static AgentBridge.Inbox.Contract.ReceiptState;
 
 namespace AgentBridge.Inbox.Adapters.Copilot;
@@ -107,6 +108,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // F25 #7807: initialize and session/new (or session/load) must be answered within this, or negotiation fails with a TimeoutException
     // (its owner then ends the runtime, which fails the requests still waiting). Null: no bound, as long as the runtime runs.
     public TimeSpan? NegotiateWithin { get; init; }
+    // #8288 row 16: the session's turns kept for session.history (written per completed turn; a load's replay replaces them).
+    public KeeperTranscript? Transcript { get; init; }
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
     {
         lock (gate) { negotiation ??= Bounded(NegotiateOnceAsync()); }
@@ -143,10 +146,16 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             string? failure = !CanLoadSession ? "acp:load-unsupported" : null;
             if (failure is null)
             {
+                lock (gate) { Transcript?.BeginReplay(); }
                 try { await acp.RequestAsync("session/load", new(resume, cwd, []), AcpJson.Default.AcpLoadSession, default); }
                 catch (Exception e) when (e is not OutOfMemoryException) { failure = $"acp:load-failed: {e.GetType().Name}: {e.Message}"; }
             }
-            lock (gate) { if (failure is null) { sessionId = resume; } else { resumeFailure = failure; } Emit("negotiated", null, null); }
+            lock (gate)
+            {
+                if (failure is null) { sessionId = resume; Transcript?.CommitReplay(resume); } else { resumeFailure = failure; Transcript?.AbortReplay(); }
+                Emit("negotiated", null, null);
+            }
+            Transcript?.Flush();
             return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
         }
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
@@ -299,6 +308,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             held[0].Withdrawal.Unregister();
             held.RemoveAt(0);
             (turn.Op.Now.Turn, body, session, turn.Op.Prompt) = (turn.Id, turn.Op.Prompt!, sessionId!, null);
+            Transcript?.Begin(TurnKind.User, body.Text);
             var old = $"acp-turn-{turns - capacity}"; // bounded per-turn history
             ended.Remove(old); cancels.Remove(old);
         }
@@ -325,8 +335,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             turn.Op.Now = turn.Op.Now with { State = stop == "cancelled" ? RuntimeIngested : Processed, Settled = true };
             (ended[turn.Id], current) = (stop, null);
             orphaned = EndUnderGate(turn.Id);
+            Transcript?.End(session);
             Emit("turn-end:" + stop, turn, stop == "cancelled" ? null : Processed);
         }
+        Transcript?.Flush();
         await CloseOrphansAsync(orphaned);
         turn.End.TrySetResult(stop);
         _ = PumpAsync();
@@ -444,6 +456,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         lock (gate)
         {
             var update = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("update", out var up) ? up : default;
+            // Kept for session.history; a load's replay (before sessionId is set) only rebuilds the transcript, never turn evidence.
+            if (method == "session/update" && Transcript is { } kept && Text(p, "sessionId") is { } of)
+            {
+                if (sessionId is null && of == resume) { kept.ApplyReplay(update); } else if (of == sessionId) { kept.Apply(update); }
+            }
             if (method == "session/update" && Text(p, "sessionId") == sessionId && Text(update, "sessionUpdate") is "tool_call" or "tool_call_update"
                 && Text(update, "toolCallId") is { } tool && Live is { } toolTurn)
             {
@@ -476,10 +493,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             {
                 case "assistant.turn_start" when runtime is null:
                     runtime = new($"acp-run-{++runs}", Clock());
+                    Transcript?.Begin(TurnKind.Scheduled);
                     Emit("turn-start", null, null, turnId: runtime.Id);
                     return;
                 case "assistant.idle" when runtime is { } r:
                     orphaned = EndUnderGate(r.Id);
+                    Transcript?.End(sessionId);
                     var aborted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("aborted", out var a) && a.ValueKind == JsonValueKind.True;
                     Emit("turn-end:" + (aborted ? "aborted" : "idle"), null, null, turnId: r.Id);
                     runtime = null;
@@ -487,6 +506,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 default: return;
             }
         }
+        Transcript?.Flush();
         _ = Task.Run(async () => { await CloseOrphansAsync(orphaned); await PumpAsync(); });
     }
     // session/request_permission for our session becomes one open question, bound to the turn it was asked in. Its id is derived from this

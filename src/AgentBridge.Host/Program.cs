@@ -609,7 +609,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var inputOwnership = new InboxInputOwnership(hostInbox.Owns, Log);
     // Before the source starts, so a headless session listed at start already reads as its fleet name. Only a title: a store that
     // can't be read leaves it the agent's own, where typing fails closed (InboxInputOwnership).
-    source.FleetTitle = fleetNames.HeadlessTitle(id => { try { return hostInbox.Owns(id); } catch (Exception) { return false; } });
+    bool fleetOwns(string id) { try { return hostInbox.Owns(id); } catch (Exception) { return false; } }
+    source.FleetTitle = fleetNames.HeadlessTitle(fleetOwns);
     // A process is held by every session discovery binds to it, by recorded pid or tracked process, so either binding refuses.
     IEnumerable<string> InboxHolders(int pid) => source.Snapshot().Where(s => s.ProcessId == pid || source.ProcessOf(s.Id)?.Id == pid).Select(s => s.Id);
     IConsoleInjector Fenced(IConsoleInjector inner) => new InboxOwnedConsoleFence(inner, InboxHolders, inputOwnership, Log);
@@ -1018,6 +1019,9 @@ async Task<int> ServeAsync(HostHandover handover)
         ShowSessionWindow = OperatingSystem.IsWindows() ? new SessionWindowControl(Log).ShowAsync : null,
         ClearInput = OperatingSystem.IsWindows() ? InputClearer() : null,
         PendingQueue = laneComposition is null ? null : laneComposition.ReadQueue,
+        // A session not yet kept (its keeper predates its transcript) falls back to the session's own history.
+        HeadlessHistory = (id, before, limit) => fleetOwns(id)
+            && AgentBridge.Inbox.Keeper.KeeperTranscript.Read(Path.Combine(identity.Folder, "inbox", AgentBridge.Inbox.Keeper.KeeperTranscript.Folder), id, before, limit) is { Missing: not true } kept ? kept : null,
         OwnerReplies = ownerReplies,
         OwnerAuthority = (channel, intent) => OwnerReplyAuthority.Capture(channel, intent, trustedPeers),
         Drivers = drivers,

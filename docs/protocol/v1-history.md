@@ -430,6 +430,8 @@ turn was the latest, with the same `from`.
 | `delegate` `reported` | `subagent.completed` (`done`), `subagent.failed` (`failed`), or an `agent_idle` notification (`done`) | a task notification Claude marked as one | a `subagent_notification` that says it completed (`done`), errored or was interrupted (`failed`), or the session's own multi-agent call (a wait) returning that state |
 | The start | the first record's time | the first record's time | `session_meta`'s time |
 
+**A headless session** (one a keeper runs over ACP, inbox-contract §11.4a, #8288 row 16) is read from its keeper's transcript, `inbox/transcripts/<id>.json` beside the store, not the table above: `user_message_chunk` starts a turn (`scheduled` when the keeper itself started it), `agent_message_chunk` is `response`, `agent_thought_chunk` is `reasoning`, and a `tool_call` with its `tool_call_update`s is one `tool` part by `toolCallId`. The keeper writes it whole at each turn's end, keeping the newest turns these limits allow, and a load's replay rebuilds it rather than adding to it, so a turn's id changes across a resume (a stale cursor). A headless session with no transcript yet reads as above.
+
 A delegate is reported **once per run within a turn**, as the live list counts runs: a message to
 it (Copilot's stamped `user.message`, Codex's `send_input`, `resume_agent`, `send_message` or
 `followup_task`) starts another run. Claude says a run's end only by its notice, so a turn reports
