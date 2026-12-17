@@ -52,7 +52,7 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
         {
             Snapshot snapshot;
             try { snapshot = await ReadAsync(partition, prefixes, ct); }
-            catch (Exception e) when (e is RequestFailedException or TimeoutException) { return (Status.Unavailable, default); }
+            catch (Exception e) when (Outage(e, ct)) { return (Status.Unavailable, default); }
             if (admitted is not null && !await admitted(ct)) { return (Status.NotAllowed, default); }
             var decision = decide(snapshot);
             // This table's own kill state, read with F in this very attempt (RefuseKilled, review records): a kill mirrored here
@@ -63,7 +63,7 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
                 // A read-only answer stands only as one view: F unchanged after every row (every page) was read, so no mutation
                 // committed in between. Absence in it is then evidence (a no-match); else decide again, once, then busy.
                 try { if ((await table.GetAsync(partition, FenceRow, ct)).Row?.ETag == snapshot.Fence.ETag) { return (Status.ReadOnly, decision.Result); } }
-                catch (Exception e) when (e is RequestFailedException or TimeoutException) { return (Status.Unavailable, default); }
+                catch (Exception e) when (Outage(e, ct)) { return (Status.Unavailable, default); }
                 continue;
             }
             var fence = (decision.NextFence ?? snapshot.Fence) with { SeenAt = snapshot.Now };
@@ -79,7 +79,7 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
             catch (RequestFailedException e) when (e.Status is 409 or 412) { }
             catch (RequestFailedException e) when (e.Status is 400 or 404) { return (Status.Unavailable, default); }
             // The write may or may not have applied: the caller must re-read before acting on it.
-            catch (Exception e) when (e is RequestFailedException or TimeoutException) { return (Status.Unknown, default); }
+            catch (Exception e) when (Outage(e, ct)) { return (Status.Unknown, default); }
         }
         return (Status.Busy, default);
     }
@@ -88,7 +88,7 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
     internal async Task<bool> KilledAsync(string account, CancellationToken ct)
     {
         try { return (await table.GetAsync(Partition(account), FenceRow, ct)).Row?.GetBoolean("killed") ?? false; }
-        catch (Exception e) when (e is RequestFailedException or TimeoutException) { return true; }
+        catch (Exception e) when (Outage(e, ct)) { return true; }
     }
 
     // This table's kill state and version as F holds them; null when F cannot be read (the caller fails closed).
@@ -99,7 +99,7 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
             var f = (await table.GetAsync(Partition(account), FenceRow, ct)).Row;
             return f is null ? (false, 0) : (f.GetBoolean("killed") ?? false, f.GetInt64("killVersion") ?? 0);
         }
-        catch (Exception e) when (e is RequestFailedException or TimeoutException) { return null; }
+        catch (Exception e) when (Outage(e, ct)) { return null; }
     }
 
     // Mirrors another fence's kill state onto this one, on F: only a newer version is taken, so mirrors that cross in flight
@@ -111,6 +111,13 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
             : new Decision<bool>(true, []), ct);
         return status is Status.Committed or Status.ReadOnly;
     }
+
+    // A store failure or timeout, including Azure.Core's network timeout, which surfaces as an OperationCanceledException the caller
+    // did not ask for (Eng, Dec 14; found by NATIVE R6). Before any write it answers unavailable; once the transaction may have been
+    // sent, unknown, never unavailable. The caller's own cancellation still propagates.
+    internal static bool Outage(Exception e, CancellationToken ct) =>
+        e is RequestFailedException or TimeoutException || e is OperationCanceledException && !ct.IsCancellationRequested;
+
     async Task<Snapshot> ReadAsync(string partition, IReadOnlyList<string> prefixes, CancellationToken ct)
     {
         // F first, with the store's own time; every row the decision writes is then bound to its own ETag as well.

@@ -159,6 +159,9 @@ public sealed record HostSettings(bool RemoteApproval)
     public bool FleetRosterSnapshot { get; init; }
     public string FleetLaunchRule { get; init; } = "on";
     public bool LoadEnabled { get; init; } = true;
+    // mcp.shim (#7455): true registers every agent's MCP server as the shim (McpShimStage); otherwise the host itself. Off unless exactly
+    // true: the shim ships off until it is proven on a fleet machine (Eng's release gate for #7559), and pre-releases reach outside testers.
+    public bool McpShim { get; init; }
     // relayMessages.enabled (#5671, X2): composes the relay message sender route, lane and socket. Off unless exactly true.
     public bool RelayMessages { get; init; }
     public string LoadStatus => $"relay load sharing is {(LoadEnabled ? "on" : "off")} (load.enabled); machine totals and per-session numbers only";
@@ -279,6 +282,22 @@ public sealed record HostSettings(bool RemoteApproval)
                             JsonValueKind.True => true,
                             JsonValueKind.False => false,
                             _ => throw new JsonException("load.enabled is not true or false"),
+                        },
+                    };
+                }
+            }
+            if (root.TryGetProperty("mcp", out var mcp) && mcp.ValueKind != JsonValueKind.Null)
+            {
+                if (mcp.ValueKind != JsonValueKind.Object) { throw new JsonException("mcp is not an object"); }
+                if (mcp.TryGetProperty("shim", out var shim) && shim.ValueKind != JsonValueKind.Null)
+                {
+                    settings = settings with
+                    {
+                        McpShim = shim.ValueKind switch
+                        {
+                            JsonValueKind.True => true,
+                            JsonValueKind.False => false,
+                            _ => throw new JsonException("mcp.shim is not true or false"),
                         },
                     };
                 }

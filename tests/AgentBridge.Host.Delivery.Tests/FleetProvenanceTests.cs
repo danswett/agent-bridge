@@ -90,8 +90,11 @@ public sealed class FleetProvenanceTests : IDisposable
         Assert.False(Open().WasFleetLaunched(Session));
         Assert.True(Open().HasFleetLaunchProvenance(Session));
         store.Preparing(Guid.NewGuid(), "");
-        Assert.Throws<InvalidOperationException>(() => Open().WasFleetLaunched(Session));
-        Assert.Throws<InvalidOperationException>(() => Open().HasFleetLaunchProvenance(Session));
+        Assert.Throws<InvalidOperationException>(() => store.WasFleetLaunched(Session));
+        Assert.Throws<InvalidOperationException>(() => store.HasFleetLaunchProvenance(Session));
+        // Left by an earlier host run, it can never name a session: reads by session read through it.
+        Assert.False(Open().WasFleetLaunched(Session));
+        Assert.True(Open().HasFleetLaunchProvenance(Session));
         File.WriteAllText(Path, "{ not json");
         Assert.Throws<InvalidOperationException>(() => Open().WasFleetLaunched(Session));
         Assert.Throws<InvalidOperationException>(() => Open().HasFleetLaunchProvenance(Session));
@@ -187,7 +190,88 @@ public sealed class FleetProvenanceTests : IDisposable
         store.Preparing(fleet, Session, "fleet");
         store.Bound(fleet, Session, Process);
         store.Preparing(Guid.NewGuid(), pendingSession);
-        Assert.Throws<InvalidOperationException>(() => Open().IsFleetWorker(Session, Process));
+        Assert.Throws<InvalidOperationException>(() => store.IsFleetWorker(Session, Process));
+        // Named for this session, it blocks the proof whichever host run reads it.
+        if (pendingSession.Length > 0) { Assert.Throws<InvalidOperationException>(() => Open().IsFleetWorker(Session, Process)); }
+    }
+
+    // Chief S54, Dec 15: a launch an earlier host run prepared and never bound (one VM's, from Nov 22) silenced every --end-when-idle end on its
+    // host. Nothing resumes it, so it can never bind: it no longer blocks a process another record holds, and still blocks every one none holds.
+    [Fact]
+    public void A_sessionless_launch_no_follow_can_bind_blocks_only_processes_no_record_holds()
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        var store = new LaunchProvenance(Path, _ => { }, time: time);
+        var fleet = Guid.NewGuid();
+        store.Preparing(fleet, Session, "fleet");
+        store.Bound(fleet, Session, Process);
+        store.Preparing(Guid.NewGuid(), "");
+        Assert.Throws<InvalidOperationException>(() => store.IsFleetWorker(Session, Process));
+        time.Advance(LaunchProvenance.FleetReservationLifetime - TimeSpan.FromSeconds(1));
+        Assert.Throws<InvalidOperationException>(() => store.LaunchedBy(fleet, Session, Process));
+        Assert.Throws<InvalidOperationException>(() => store.WasFleetLaunched(Session));
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(store.LaunchedBy(fleet, Session, Process));
+        Assert.True(store.WasFleetLaunched(Session));
+        Assert.True(store.HasFleetLaunchProvenance(Session));
+        Assert.Null(store.RoleOf(Session));
+        Assert.Null(store.ScopeOf(Session));
+        var reopened = Open();
+        Assert.True(reopened.IsFleetWorker(Session, Process));
+        Assert.True(reopened.LaunchedBy(fleet, Session, Process));
+        Assert.True(reopened.WasFleetLaunched(Session));
+        Assert.Throws<InvalidOperationException>(() => reopened.Contains("88888888-8888-4888-8888-888888888888", Process with { Id = 703 }));
+        Assert.Throws<InvalidOperationException>(() => reopened.IsFleetWorker(Session, Process with { Id = 701 }));
+    }
+
+    [Fact]
+    public void A_headless_launch_yet_to_name_its_session_blocks_only_processes_no_record_holds()
+    {
+        var store = Open();
+        var fleet = Guid.NewGuid();
+        store.Preparing(fleet, Session, "fleet");
+        store.Bound(fleet, Session, Process);
+        var headless = Guid.NewGuid();
+        store.Preparing(headless, "", "fleet", headless: true);
+        var reopened = Open();
+        Assert.True(reopened.IsFleetWorker(Session, Process));
+        Assert.True(reopened.IsAgentLaunched(Session, Process));
+        Assert.True(reopened.LaunchedBy(fleet, Session, Process));
+        Assert.Throws<InvalidOperationException>(() => reopened.WasFleetLaunched(Session));
+        // A process no record holds may be the keeper's own Copilot, registered but not yet bound: never adoptable, never a worker.
+        const string named = "88888888-8888-4888-8888-888888888888";
+        var keepers = Process with { Id = 703 };
+        Assert.Throws<InvalidOperationException>(() => reopened.Contains(named, keepers));
+        Assert.Throws<InvalidOperationException>(() => reopened.IsFleetWorker(Session, Process with { Id = 701 }));
+        Assert.True(store.BindUnfinished(headless, named, keepers));
+        Assert.True(Open().LaunchedBy(headless, named, keepers));
+    }
+
+    // #7801: one write refused for a moment latched the record, and every launch was refused until the host restarted.
+    [Fact]
+    public void A_record_write_refused_for_a_moment_is_tried_again_and_later_launches_are_not_refused()
+    {
+        var waits = 0;
+        var store = new LaunchProvenance(Path, _ => { }, wait: _ => { waits++; Directory.Delete(Path); });
+        Directory.CreateDirectory(Path); // in the way of the rename, as a file another process holds is
+        var request = Guid.NewGuid();
+        store.Preparing(request, Session, "fleet");
+        Assert.Equal(1, waits);
+        store.Bound(request, Session, Process);
+        store.Preparing(Guid.NewGuid(), Guid.NewGuid().ToString());
+        Assert.True(Open().IsFleetWorker(Session, Process));
+    }
+
+    [Fact]
+    public void A_record_write_refused_past_the_bounded_wait_still_refuses_every_later_launch()
+    {
+        var waits = 0;
+        var store = new LaunchProvenance(Path, _ => { }, wait: _ => waits++);
+        Directory.CreateDirectory(Path);
+        Assert.Contains("could not be saved", Assert.Throws<InvalidOperationException>(() => store.Preparing(Guid.NewGuid(), Session)).Message);
+        Assert.True(waits > 0);
+        Directory.Delete(Path);
+        Assert.Contains("unavailable", Assert.Throws<InvalidOperationException>(() => store.Preparing(Guid.NewGuid(), Session)).Message);
     }
 
     [Fact]
@@ -248,5 +332,41 @@ public sealed class FleetProvenanceTests : IDisposable
         Assert.True(Open().IsAgentLaunched(Session, Process));
         Assert.Equal("read+reply+launch", Open().ScopeOf(Session));
         Assert.Throws<InvalidOperationException>(() => Open().Preparing(request, Session));
+    }
+
+    [Fact]
+    public void Past_its_prune_size_a_save_drops_only_whole_ended_sessions_the_oldest_first()
+    {
+        // Processes from 900 up are ended; below 900 still run.
+        var store = new LaunchProvenance(Path, _ => { }, ended: (_, p) => p.Id >= 900) { PruneAbove = 6000 };
+        var at = Process.StartedAt!.Value;
+        void Launch(string session, SessionProcess process, bool hold = false)
+        {
+            var request = Guid.NewGuid();
+            store.Preparing(request, session, "fleet");
+            store.Bound(request, session, process);
+            if (hold) { Assert.True(store.HoldRecoveryTree(session, process, true)); }
+        }
+        const string Live = "11111111-1111-4111-8111-111111111111", Mixed = "22222222-2222-4222-8222-222222222222", Held = "33333333-3333-4333-8333-333333333333";
+        Launch(Live, new(10, at.AddDays(-30)));
+        Launch(Mixed, new(901, at.AddDays(-29)));
+        var resumed = Guid.NewGuid();
+        store.Preparing(resumed, Mixed, "fleet");
+        store.Bound(resumed, Mixed, new(11, at.AddDays(-28)));
+        Launch(Held, new(902, at.AddDays(-27)), hold: true);
+        var unbound = Guid.NewGuid();
+        store.Preparing(unbound, "44444444-4444-4444-8444-444444444444", "fleet");
+        var ended = Enumerable.Range(0, 60).Select(i => Guid.NewGuid().ToString()).ToArray();
+        for (var i = 0; i < ended.Length; i++) { Launch(ended[i], new(1000 + i, at.AddMinutes(i))); }
+
+        Assert.True(new FileInfo(Path).Length <= 6000);
+        var reopened = Open();
+        Assert.False(reopened.WasFleetLaunched(ended[0]));
+        Assert.True(reopened.WasFleetLaunched(ended[^1]));
+        Assert.True(reopened.IsFleetWorker(Live, new(10, at.AddDays(-30))));
+        Assert.True(reopened.WasFleetLaunched(Mixed));
+        Assert.False(reopened.IsFleetWorker(Mixed, new(11, at.AddDays(-28))));    // its ended row stays, so it never reads as all-fleet
+        Assert.True(reopened.RecoveryHeld(Held, new(902, at.AddDays(-27))));
+        Assert.True(reopened.Unfinished(unbound));
     }
 }

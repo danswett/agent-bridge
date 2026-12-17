@@ -47,7 +47,7 @@ public sealed partial class LaunchView : UserControl
     void OnCardChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
         if (e.PropertyName != nameof(TrustCard.StatusText) || sender is not TrustCard { ShowStatus: true } card) { return; }
-        DispatcherQueue.TryEnqueue(() =>
+        DispatcherQueue.TryEnqueueGuarded(() =>
         {
             if (TrustList.ContainerFromItem(card) is DependencyObject container && Find(container, "TrustStatus") is { } line) { Announce(line); }
         });
@@ -65,7 +65,7 @@ public sealed partial class LaunchView : UserControl
     }
 
     void Announce(FrameworkElement line) =>
-        DispatcherQueue.TryEnqueue(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(line)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
+        DispatcherQueue.TryEnqueueGuarded(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(line)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
 
     public static Brush ProblemBrush() => Ui.ToneBrush(Tone.Bad);
     public static Brush NoteBrush(bool warns) => warns ? Ui.Brush("AbNeedsText") : Ui.Brush("AbText2");

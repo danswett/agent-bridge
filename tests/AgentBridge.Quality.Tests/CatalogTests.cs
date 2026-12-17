@@ -136,7 +136,8 @@ public class CatalogTests
             Assert.Matches(new Regex(roots, RegexOptions.IgnoreCase), file);
             Assert.Contains(file, catalog.GlobalTriggers);
             Assert.Contains(owners, line => Regex.IsMatch(line, $"^/{Regex.Escape(file)}\\s+@danswett\\s*$"));
-            Assert.Contains($"'{file}'", evaluatorKey, StringComparison.Ordinal);
+            // The evaluator is cached per main's exact commit, which pins every source it links (#7462).
+            Assert.Contains("${{ steps.main.outputs.sha }}", evaluatorKey, StringComparison.Ordinal);
         }
     }
 

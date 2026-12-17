@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ReceiptClock, ReceiptTiming, answeredValue, describeInFlight, receiptText, stopReceipts } from '../../js/ui/receipt.js';
+import { describeReply } from '../../js/ui/reply-view.js';
 
 // The receipt's timing (ui.md §6.5, decided on #617: quiet unless something's wrong), on a mocked
 // clock: nothing in the quiet window, the normal path heard and not seen, a line only for an
@@ -434,4 +435,14 @@ test('an outcome drawn again recently is not said again, however long ago it was
   for (let i = 0; i < 30; i++) { drawDelivered(`newer-2b-${i}`).clock.destroy(); }
   const again = drawDelivered('kept-2');
   assert.deepEqual(again.said, []);
+});
+
+test('a reply queued in a headless session\'s inbox says so, and one queued to be typed still says it will type', () => {
+  const queued = (reason) => describeReply({ state: 'done', outcome: 'queued', reason });
+  for (const reason of ['inbox:queued', 'inbox:provider-admitted']) {
+    assert.deepEqual([queued(reason).text, queued(reason).tone], ['queued, delivered to its inbox', 'progress'], reason);
+  }
+  for (const reason of [undefined, 'unreadable composer']) {
+    assert.equal(queued(reason).text, 'queued, will type when the session is ready', String(reason));
+  }
 });
