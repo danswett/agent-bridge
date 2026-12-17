@@ -42,6 +42,10 @@ public sealed partial class InboxStore : IDisposable
     // Test-only fault injection; internal, visible only to AgentBridge.Inbox.Tests.
     internal Action<string>? Fault { get; set; }
 
+    // Host alarm: settled tombstones stay charged to host metadata until GC, so say so once each time metadata crosses 3/4 of its cap.
+    public Action<string>? Alarm { get; set; }
+    int alarmed;
+
     public static InboxStore Open(string root, string account, Func<DateTimeOffset> clock, StoreLimits? limits = null) => OperatingSystem.IsWindows()
         ? Open(root, account, clock, Dpapi, limits) : throw new PlatformNotSupportedException("The inbox store requires DPAPI.");
 
