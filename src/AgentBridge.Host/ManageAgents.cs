@@ -123,11 +123,7 @@ internal static class ManageAgents
             if (added.Count != 0) { return (ManageOutcome.Refused, ManageReason.InvalidValue, "not written: " + string.Join("; ", added)); }
             if (change.Roles is not null && FleetRoleCatalog.Parse(text).Problem is { } unread) { return (ManageOutcome.Refused, ManageReason.InvalidValue, "not written: " + unread); }
             var temp = Path.Combine(folder, $".{HostSettings.FileName}.{Guid.NewGuid():N}.tmp");
-            try
-            {
-                File.WriteAllText(temp, text);
-                File.Move(temp, path, overwrite: true);
-            }
+            try { DurableText.Replace(temp, path, text); }
             finally { File.Delete(temp); }
             return (ManageOutcome.Done, null, Summary(change));
         }

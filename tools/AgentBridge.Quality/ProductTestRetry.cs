@@ -179,6 +179,34 @@ internal static class ProductTestRetry
         output.WriteLine($"Self-hosted share: {cores} physical cores, {runners} runners on this machine, cap {cap}.");
         return cap;
     }
+    // A Linux runner's shard runs one project at a time; this is each test host's processor count (#7594). Physical cores and the
+    // Windows runner folders can't be read there, and three projects at full width per runner timed out real-time test backstops on one VM.
+    internal static int LinuxCap(Func<string, string?> env, Func<(int Cpus, int Runners)> share, TextWriter output)
+    {
+        if (env("RUNNER_ENVIRONMENT") != "self-hosted") return 0;
+        if (env("AB_TEST_THREADS") is { Length: > 0 }) return Cap(env, () => 0, output);
+        var (cpus, runners) = share();
+        var cap = Math.Clamp(cpus / Math.Max(runners, 1), 1, 4);
+        output.WriteLine($"Self-hosted Linux share: {cpus} CPUs for this runner, {runners} runners on this host, {cap} per test host, one project at a time.");
+        return cap;
+    }
+    // The CPUs .NET sees (cgroup quota and affinity applied) and the runner listeners running on this host.
+    internal static (int Cpus, int Runners) LinuxShare()
+    {
+        var runners = 0;
+        try
+        {
+            foreach (var process in Directory.EnumerateDirectories("/proc"))
+                try
+                {
+                    if (Path.GetFileName(process).All(char.IsAsciiDigit) && File.ReadAllText(Path.Combine(process, "comm")).TrimEnd('\n') == "Runner.Listener")
+                        runners++;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        return (Environment.ProcessorCount, runners);
+    }
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool GetLogicalProcessorInformationEx(int relationship, IntPtr buffer, ref uint length);

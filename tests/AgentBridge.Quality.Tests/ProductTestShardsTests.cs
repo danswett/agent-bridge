@@ -177,6 +177,7 @@ public sealed class ProductTestShardsTests : IDisposable
     [InlineData(true, 1, 1)]
     [InlineData(true, 2, 2)]
     [InlineData(false, 2, 2)]
+    [InlineData(false, -1, 1)]
     public async Task Workers_obey_the_bound_and_dispatch_waiting_projects_when_any_worker_finishes(bool windows, int cap, int expected)
     {
         var names = Enumerable.Range(0, 24).Select(i => $"Project{i:00}.Tests").ToArray();
@@ -191,7 +192,7 @@ public sealed class ProductTestShardsTests : IDisposable
         var executing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var active = 0;
         var peak = 0;
-        string? Env(string name) => name == "GITHUB_STEP_SUMMARY" ? Summary : name == "RUNNER_ENVIRONMENT" && cap > 0 ? "self-hosted" :
+        string? Env(string name) => name == "GITHUB_STEP_SUMMARY" ? Summary : name == "RUNNER_ENVIRONMENT" && cap != 0 ? "self-hosted" :
             name == "AB_TEST_THREADS" && cap > 0 ? cap.ToString() : null;
         var run = Task.Factory.StartNew(() => ProductTestShards.Run(
             ["--target", solution, "--plan", plan, "--shard", "1", "--of", "4", "--results", Results],
@@ -204,6 +205,8 @@ public sealed class ProductTestShardsTests : IDisposable
                     return (0, "");
                 }
                 var command = Regex.Matches(start.ArgumentList[^1], "\"([^\"]*)\"").Select(m => m.Groups[1].Value).ToArray();
+                // A Linux runner without AB_TEST_THREADS: 8 CPUs over 2 runners gives each test host 4.
+                if (cap < 0) Assert.Equal("4", start.Environment["DOTNET_PROCESSOR_COUNT"]);
                 var assembly = names[int.Parse(Path.GetFileNameWithoutExtension(command[1]), System.Globalization.CultureInfo.InvariantCulture)];
                 lock (gates) { active++; peak = Math.Max(peak, active); }
                 started.Add(assembly);
@@ -214,7 +217,7 @@ public sealed class ProductTestShardsTests : IDisposable
                 File.WriteAllText(Path.Combine(directory, "coverage.cobertura.xml"), "<coverage />");
                 File.WriteAllText(start.Environment["GITHUB_STEP_SUMMARY"]!, assembly + "\n");
                 return (0, "");
-            }, windows, () => 32), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            }, windows, () => 32, linuxShare: () => (8, 2)), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         string Next()
         {
             Assert.True(started.TryTake(out var name, TimeSpan.FromSeconds(5)), "A free worker did not start a waiting project.");

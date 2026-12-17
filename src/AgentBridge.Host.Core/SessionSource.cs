@@ -171,6 +171,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     void Log(string message) => _options.Log?.Invoke(message);
 
     public DiscoveryHeld? Held { get { lock (_gate) { return _held; } } }
+    // When the current hold began, whatever its reasons since; null while none is held (the roster's discoveryHeld).
+    public DateTimeOffset? HeldSince { get { lock (_gate) { return _heldSince; } } }
+    DateTimeOffset? _heldSince;
 
     // The current user's sessions on the real machine, with default roots.
     public static SessionSource ForCurrentUser() => new(SessionSourceOptions.ForCurrentUser());
@@ -289,6 +292,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             return _entries.TryGetValue(id, out var e) && e.Tracker.Discovered is { ProcessId: { } pid } d ? new SessionProcess(pid, d.ProcessStartedAt) : null;
         }
     }
+
+    public string? OtherHolder(string id, ISet<SessionProcess> console) =>
+        CopilotDiscovery.OtherHolder(_options.CopilotHome, id, _processes.Observe(AgentKind.Copilot), console);
 
     public SessionFiles? Files(string id)
     {
@@ -1042,6 +1048,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         lock (_gate)
         {
             if (Same(_held, held)) { return; }
+            _heldSince = held is null ? null : _held is null ? now : _heldSince ?? now;
             _held = held;
             foreach (var s in _subscribers) { s.Channel.Writer.TryWrite(new SessionEvent(Events.DiscoveryChanged, new DiscoveryChanged(held))); }
         }
