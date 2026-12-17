@@ -87,8 +87,7 @@ public sealed class RoleSeatRelayTests
         await Wait.UntilAsync(() => HolderEpochAsync(phone).GetAwaiter().GetResult() == 2, "the reconciled revocation");
     }
 
-    // A roster change is acknowledged only once every removed host's revocation, its review fence mirror included, is confirmed
-    // (gpt #7288 P1): while the mirror fails, the append and enforce answer unavailable; the retry, a duplicate, mirrors again.
+    // gpt #7288 P1: while a removed host's review fence mirror fails, append and enforce answer unavailable; the retry mirrors again.
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_roster_change_whose_review_fence_mirror_failed_is_not_acknowledged()
@@ -105,7 +104,6 @@ public sealed class RoleSeatRelayTests
         await host.Relay.Completion.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.False(await phone.Relay.EnforceRosterAsync());
         Assert.True(Volatile.Read(ref mirrors) >= 2);
-
         Volatile.Write(ref mirrored, true);
         var reply = await AppendResultAsync(phone.Relay, 12, removal);
         Assert.False(reply.TryGetProperty("error", out _));
@@ -116,10 +114,7 @@ public sealed class RoleSeatRelayTests
     static async Task<JsonElement> AppendResultAsync(RelayClient client, long id, string entry)
     {
         var reply = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
-        void On(JsonElement f)
-        {
-            if (f.TryGetProperty("t", out var t) && t.GetString() == "roster-append-result" && f.GetProperty("id").GetInt64() == id) { reply.TrySetResult(f); }
-        }
+        void On(JsonElement f) { if (f.TryGetProperty("t", out var t) && t.GetString() == "roster-append-result" && f.GetProperty("id").GetInt64() == id) { reply.TrySetResult(f); } }
         client.Unhandled += On;
         try
         {

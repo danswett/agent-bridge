@@ -449,8 +449,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 {
                     var eid = m.TryGetProperty("id", out var eip) && eip.TryGetInt64(out var en) ? en : 0;
                     var done = PersonKinds.Contains(conn.Kind) && await deviceRoster.EnforceAsync(conn.Account.Id, conn.DeviceId);
-                    // Reconciled before the answer: enforce is not acknowledged until every removed host's revocation (its review
-                    // fence mirror included) is confirmed; otherwise unavailable, and the retry (enforce again) reconciles again.
+                    // Not acknowledged until every removed host's revocation (and mirror) is confirmed; else unavailable, retry reconciles.
                     var reconciled = false;
                     if (done) { await ReclassifyAsync(conn.Account.Id); reconciled = await RevokeSeatsAsync(conn.Account.Id); }
                     await conn.SendJsonAsync(reconciled ? new { t = "roster-enforce-result", id = eid, mode = (string?)DeviceRoster.Enforce, error = (string?)null }
@@ -838,9 +837,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         var results = await deviceRoster.AppendAsync(c.Account.Id, [.. arr.EnumerateArray().Select(e => e.GetString()!)]);
         // An approval or a removal changes who is pending or removed (a no-op while the account is in observe).
         if (results is not null && results.Any(r => r.Verdict is "accepted" or "quarantined")) { await ReclassifyAsync(c.Account.Id); }
-        // Every persisted append (a retried duplicate too) reconciles seats with the roster's removed hosts. One whose revocations
-        // (review fence mirror included) are not all confirmed is not acknowledged: it answers unavailable, and the retry, a
-        // duplicate, reconciles again.
+        // Every persisted append (a retried duplicate too) reconciles seats; unconfirmed revocations answer unavailable, retry reconciles.
         return results is null || !await RevokeSeatsAsync(c.Account.Id)
             ? new { t = "roster-append-result", id, error = "unavailable" }
             : DeviceRoster.AppendReply(id, results);
@@ -881,9 +878,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     // After a roster append (a retried duplicate too) or the switch to enforce is persisted: every removed host (connected here,
     // elsewhere or not at all) has its seats vacated and F advanced, so a claim racing the removal re-verifies and is refused
     // (roster-seats-phase1.md, "Host revoked"). Revoking every removed host each time also retries one that failed; a removed
-    // host cannot renew, so a binding a failed revocation leaves lapses by its lease meanwhile. True only when every removed host's
-    // revocation, its review fence mirror included, is confirmed (or there are no seats); false when the removed hosts could not be
-    // read or any revocation failed, so the roster change is not acknowledged.
+    // host cannot renew, so a binding a failed revocation leaves lapses by its lease meanwhile. False unless every revocation and mirror is confirmed.
     async Task<bool> RevokeSeatsAsync(string account)
     {
         if (seatBackend.Store is not { } seats) { return true; }
