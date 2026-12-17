@@ -22,6 +22,11 @@ public sealed partial class SentMessageView : StackPanel
     public bool Reading { get; set; } = true;
     int generation;
     string? shown;
+    // Images still to decode, and what their last decode added: drawn once the view is loaded.
+    List<Attachment> decode = [];
+    StackPanel? attachments;
+    readonly List<UIElement> decoded = [];
+    bool drawnImages = true;
 
     [GeneratedRegex(@"^@((?:[a-z]:[\\/]|/|\\\\)[^\s]*[\\/]attachments[\\/][0-9a-f]{32}-([0-9a-z._-]+))$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex Reference();
@@ -32,12 +37,13 @@ public sealed partial class SentMessageView : StackPanel
     public SentMessageView()
     {
         Spacing = 8;
-        Loaded += (_, _) => { shown = null; Draw(); };
-        Unloaded += (_, _) =>
-        {
-            generation++; shown = null;
-            foreach (var child in Children.Where(c => c is not TextBlock).ToArray()) { Children.Remove(child); }
-        };
+        // MITIGATION (#7529): Loaded is raised within the layout tick. Rebuilding the bubble there, after
+        // Unloaded had emptied it, changed its height in that pass; in a virtualised history the change
+        // realised and recycled rows again, and the pass could never settle (LayoutCycleException). What is
+        // known without reading a file is drawn with the message; Loaded only starts decoding images,
+        // whose boxes are sized from their headers a turn later, and Unloaded only stops that.
+        Loaded += (_, _) => DrawImages();
+        Unloaded += (_, _) => { if (!drawnImages) { generation++; } };
     }
 
     void Draw()
@@ -45,7 +51,7 @@ public sealed partial class SentMessageView : StackPanel
         // Text must take part in the header's first measure, before the conversation is pinned.
         if (shown == Message) { return; }
         shown = Message;
-        var version = ++generation;
+        generation++;
         Children.Clear();
         var files = new List<Attachment>();
         var parts = Regex.Split(Message ?? "", @"(\s+)");
@@ -61,8 +67,14 @@ public sealed partial class SentMessageView : StackPanel
             parts[i] = "";
             if (i + 1 < parts.Length) { parts[i + 1] = ""; }
         }
-        var attachments = new StackPanel { Spacing = 4 };
-        if (files.Count > 0) { Children.Add(attachments); }
+        attachments = files.Count > 0 ? new StackPanel { Spacing = 4 } : null;
+        if (attachments is not null) { Children.Add(attachments); }
+        decoded.Clear();
+        decode = [.. files.Where(Readable)];
+        var chips = files.Where(f => !decode.Contains(f)).ToList();
+        if (chips.Count > 0) { AppLog.Write($"sent files shown as chips: {chips.Count}"); }
+        if (attachments is not null) { AddChips(attachments, chips, null); }
+        drawnImages = decode.Count == 0;
         var text = files.Count > 0 ? string.Concat(parts).Trim() : Message;
         if (!string.IsNullOrEmpty(text))
         {
@@ -72,7 +84,34 @@ public sealed partial class SentMessageView : StackPanel
                 TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, Margin = new Thickness(8, 2, 8, 2),
             });
         }
-        if (files.Count > 0 && IsLoaded) { _ = DrawAttachments(files, attachments, version); }
+        if (IsLoaded) { DrawImages(); }
+    }
+
+    void DrawImages()
+    {
+        if (drawnImages || attachments is null) { return; }
+        _ = DrawAttachments(decode, attachments, ++generation);
+    }
+
+    // An image on a local disk that is there now; anything else is a chip from the start.
+    static bool Readable(Attachment file)
+    {
+        try { return file.Image && Local(file.Path) && File.Exists(file.Path); }
+        catch (Exception e) when (Unavailable(e)) { return false; }
+    }
+
+    static void AddChips(StackPanel panel, List<Attachment> chips, List<UIElement>? added)
+    {
+        var made = new List<UIElement>();
+        foreach (var file in chips.Take(3)) { made.Add(Chip(file)); }
+        if (chips.Count > 3)
+        {
+            var all = new StackPanel { Spacing = 4 };
+            foreach (var file in chips.Skip(3)) { all.Children.Add(Chip(file)); }
+            made.Add(new Button { Content = $"+{chips.Count - 3} more files", MinHeight = 44, Flyout = new Flyout { Content = new ScrollViewer { Content = all, MaxHeight = 400 } } });
+        }
+        foreach (var element in made) { panel.Children.Add(element); }
+        added?.AddRange(made);
     }
 
     static bool Local(string path) => path.Length > 3 && char.IsAsciiLetter(path[0]) && path[1] == ':'
@@ -112,6 +151,9 @@ public sealed partial class SentMessageView : StackPanel
 
     async Task DrawAttachments(List<Attachment> files, StackPanel panel, int version)
     {
+        // Never inside the layout tick that raised Loaded: what is added waits for a later turn.
+        await Task.Yield();
+        if (version != generation) { return; }
         var pictures = new List<Picture>();
         var chips = new List<Attachment>();
         foreach (var file in files)
@@ -152,14 +194,11 @@ public sealed partial class SentMessageView : StackPanel
             grid.Children.Add(button);
             if (!more) { previews.Add((p, button, busy)); }
         }
-        if (count > 0) { panel.Children.Add(grid); }
-        foreach (var file in chips.Take(3)) { panel.Children.Add(Chip(file)); }
-        if (chips.Count > 3)
-        {
-            var all = new StackPanel { Spacing = 4 };
-            foreach (var file in chips.Skip(3)) { all.Children.Add(Chip(file)); }
-            panel.Children.Add(new Button { Content = $"+{chips.Count - 3} more files", MinHeight = 44, Flyout = new Flyout { Content = new ScrollViewer { Content = all, MaxHeight = 400 } } });
-        }
+        // An earlier decode, stopped by Unloaded, is replaced only now, by boxes of the same sizes.
+        foreach (var element in decoded) { panel.Children.Remove(element); }
+        decoded.Clear();
+        if (count > 0) { panel.Children.Insert(0, grid); decoded.Add(grid); }
+        AddChips(panel, chips, decoded);
         // Reserve each box from its header before decoding pixels, so loading cannot reflow the bubble.
         foreach (var (picture, button, busy) in previews)
         {
@@ -182,6 +221,7 @@ public sealed partial class SentMessageView : StackPanel
             }
             finally { busy.IsActive = false; busy.Visibility = Visibility.Collapsed; }
         }
+        if (version == generation) { drawnImages = true; }
     }
 
     async Task Enlarge(List<Picture> pictures, int index)

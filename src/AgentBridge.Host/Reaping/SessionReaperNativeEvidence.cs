@@ -45,9 +45,9 @@ internal static class SessionReaperNativeEvidence
         void CheckDiscovery()
         {
             ct.ThrowIfCancellationRequested();
-            if (snapshot.Held is not null || source.Held is not null || source.Revision != revision
-                || source.StopSafetyGeneration != snapshot.Generation)
-                throw new InvalidDataException("native discovery incomplete or changed");
+            if (snapshot.Held is not null || source.Held is not null) { throw new InvalidDataException("native discovery held"); }
+            if (source.Revision != revision || source.StopSafetyGeneration != snapshot.Generation)
+                throw new InvalidDataException("native discovery changed");
         }
     }
 

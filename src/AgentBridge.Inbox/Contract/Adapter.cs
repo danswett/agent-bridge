@@ -9,16 +9,27 @@ public enum Cap
     Append, Steer, CancelTurn, Answer, LaunchInstruction, NextEligibleBoundary, NextTurn, SafePoints, SourceAttribution, KeyedIdempotence,
     DurableIngestionQuery, AppliedReceipt, EffectTimeFencing, CancelScope, ConcurrentOwnerInput, ResumeCursor, CrashDomain, Questions,
     AnswerResolution, StateEvents, NoEffectRefusal,
+    // Steering (§5a): the adapter can say a turn is open only because background agents run, and can start a turn then. Last, so the
+    // values above keep their numbers (Capabilities.Missing counts from them).
+    BackgroundPhase,
 }
+
+// §5a, steering: where a session is, read at the moment of dispatch. Working: the main agent is in a turn. Background: a turn is still
+// open only because background agents (sub-agents, delegates) run, and the main agent has finished; a person at a console would simply
+// type now. An adapter that cannot tell Working from Background says Working, never Background: a message delivered "as a new turn"
+// into a main agent still at work is the harm to avoid.
+public enum TurnPhase { Idle, Working, Background }
 
 public sealed record Capabilities(IReadOnlyDictionary<Cap, Capability> Declared, int MaxInputBytes)
 {
     public bool Allows(Cap name) => Declared.GetValueOrDefault(name) is { Level: not Support.Unsupported };
-    // The first capability this work needs but the adapter did not declare; the core never falls back. Answers also need resolution evidence (§3).
+    // The first capability this work needs but the adapter did not declare; the core never falls back. Answers also need resolution evidence (§3);
+    // a schedule picks a prompt boundary, so it binds appends and steers, never an answer to a question already open (headless ask_user Q2).
     public string? Missing(Envelope e)
     {
         var verb = (Cap)(int)e.Fields.Verb;
-        var cap = new[] { verb, verb == Cap.Answer ? Cap.AnswerResolution : verb, Cap.NextEligibleBoundary + (int)e.Fields.Schedule }.FirstOrDefault(c => !Allows(c), (Cap)(-1));
+        var schedule = verb == Cap.Answer ? verb : Cap.NextEligibleBoundary + (int)e.Fields.Schedule;
+        var cap = new[] { verb, verb == Cap.Answer ? Cap.AnswerResolution : verb, schedule }.FirstOrDefault(c => !Allows(c), (Cap)(-1));
         return cap >= 0 ? Unsupported(cap) : e.Fields.Payload.Length > MaxInputBytes ? "unsupported:max-input-bytes" : null;
     }
     public static string Unsupported(Cap cap) => "unsupported:" + string.Concat(cap.ToString().Select((c, i) => (i > 0 && char.IsUpper(c) ? "-" : "") + char.ToLowerInvariant(c)));
@@ -28,7 +39,12 @@ public enum Outcome { Admitted, Refused, Stale, Unsupported, Answered, Cancelled
 public enum CancelScope { Turn, Session }
 // ProvenNoEffect qualifies Refused/Stale/Unsupported; without it the attempt may have had an effect.
 public sealed record AdapterResult(Outcome Outcome, string? NativeId = null, string? Reason = null, bool ProvenNoEffect = false, ReceiptState? State = null);
-public sealed record RuntimeSnapshot(string? TurnId, IReadOnlySet<Guid> OpenQuestions);
+// Stated: the adapter's own word for the phase. Left unsaid (every adapter before steering), an open turn is Working and none is Idle,
+// so nothing reads as Background unless an adapter that can tell says so.
+public sealed record RuntimeSnapshot(string? TurnId, IReadOnlySet<Guid> OpenQuestions, TurnPhase? Stated = null)
+{
+    public TurnPhase Phase => Stated ?? (TurnId is null ? TurnPhase.Idle : TurnPhase.Working);
+}
 public sealed record Negotiation(Capabilities Capabilities, Guid RuntimeEpoch, RuntimeSnapshot Snapshot);
 public sealed record RuntimeEvent(long Cursor, string Kind, Guid? OperationId, string? TurnId, Guid? QuestionId, ReceiptState? State);
 

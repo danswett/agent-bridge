@@ -7,10 +7,11 @@ namespace AgentBridge.App.Core;
 // slot flow, one per installation (slot-activation.json in the install root that the app, host and launcher share).
 // Off when absent, unreadable or damaged. Only a person turns it on or off, by a deliberate action: agents are refused
 // exactly as for the host's lifecycle (LifecycleGuard), and no installer, updater, migration, package or release writes
-// it. Nothing reads it yet; each gated slice reads IsOn and keeps the legacy path when it is off.
+// it. The host's native-install refusal (C5, AgentBridge.Local.SlotLayout) reads it; each gated slice reads IsOn and
+// keeps the legacy path when it is off.
 public static class SlotActivation
 {
-    public const string FileName = "slot-activation.json";
+    public const string FileName = AgentBridge.Local.SlotLayout.ActivationFile;
 
     sealed record State(bool On, DateTimeOffset ChangedAt);
 
@@ -20,20 +21,8 @@ public static class SlotActivation
         RespectRequiredConstructorParameters = true,
     };
 
-    public static bool IsOn(string root)
-    {
-        var path = Path.Combine(Path.GetFullPath(root), FileName);
-        try
-        {
-            SlotPointer.NoLinks(path);
-            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-            if (file.Length is <= 0 or > 1024) { return false; }
-            var bytes = new byte[file.Length];
-            file.ReadExactly(bytes);
-            return JsonSerializer.Deserialize<State>(bytes, Json) is { On: true } state && state.ChangedAt.Offset == TimeSpan.Zero;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException) { return false; }
-    }
+    // Read by the shared reader, which the host uses too (AgentBridge.Local.SlotLayout).
+    public static bool IsOn(string root) => AgentBridge.Local.SlotLayout.ActivationOn(root);
 
     // Null once set; otherwise why it was refused, and nothing changed. guard defaults to the host-lifecycle refusal
     // (a session the host launched, an agent CLI in the ancestry, or ancestry that cannot be read in full).

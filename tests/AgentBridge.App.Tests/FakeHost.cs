@@ -99,15 +99,35 @@ sealed class FakeHost : IAsyncDisposable
 
     // The same, for a test that also notes what the host had seen when it was asked (the probe holds so far, say): `asked` runs as the
     // request arrives, before the answer is built, and the stop still waits for the answer to have gone.
+    // It stops the run that was asked, never a replacement started since; and a replacement started before that run's pipe has gone
+    // (its disposal waits for the pool) finishes it first. Otherwise, on a starved runner, a failed update's restart found the old
+    // pipe still listening (EndpointInUseException), and recovery's retry then waited on a fake clock nothing advanced, or the old
+    // run's late stop took the replacement down with it.
     public void StopsWhenAsked(Action<JsonElement> asked, Action? stopped = null) => On(HostOps.Stop, data =>
     {
+        var run = Volatile.Read(ref server);
         asked(data);
         return new ChannelReply(new { stopping = true }, ch =>
         {
-            _ = Task.Run(async () => { await StopAsync(); stopped?.Invoke(); });
+            var gone = Task.CompletedTask;
+            if (run is not null)
+            {
+                lock (handoff)
+                {
+                    if (server == run) { server = null; }
+                    // On the pool, never on the caller's context: Start may block on it from the test's UI thread.
+                    gone = Task.Run(() => run.DisposeAsync().AsTask());
+                    leaving = leaving is { IsCompleted: false } earlier ? Task.WhenAll(earlier, gone) : gone;
+                }
+            }
+            _ = Task.Run(async () => { await gone; stopped?.Invoke(); });
             return Task.CompletedTask;
         }, RunsIfUnsent: true);
     });
+
+    // Runs asked to stop, until their pipes have gone; under handoff, with server.
+    readonly object handoff = new();
+    Task? leaving;
 
     // A request the host takes its time over, held by awaiting. Held by blocking (.Wait, .Result,
     // SpinWait) each one kept a pool thread for up to Patience, and the tests side by side then
@@ -124,7 +144,11 @@ sealed class FakeHost : IAsyncDisposable
 
     public FakeHost Start()
     {
-        server = LocalServer.Start(Endpoint, HandleAsync);
+        Task? gone;
+        lock (handoff) { (gone, leaving) = (leaving, null); }
+        gone?.GetAwaiter().GetResult();
+        var started = LocalServer.Start(Endpoint, HandleAsync);
+        lock (handoff) { server = started; }
         return this;
     }
 
@@ -135,7 +159,12 @@ sealed class FakeHost : IAsyncDisposable
     {
         // Taken before stopping it: a host started while this one stops (a failed update's
         // restart) must not be forgotten when this one has gone, and left running.
-        if (Interlocked.Exchange(ref server, null) is { } s) { await s.DisposeAsync(); }
+        // And any run asked to stop whose pipe has not gone yet.
+        LocalServer? s;
+        Task? gone;
+        lock (handoff) { (s, server, gone, leaving) = (server, null, leaving, null); }
+        if (s is not null) { await s.DisposeAsync(); }
+        if (gone is not null) { await gone; }
     }
 
     Task<object?> HandleAsync(IProtocolChannel ch, string op, JsonElement data)
