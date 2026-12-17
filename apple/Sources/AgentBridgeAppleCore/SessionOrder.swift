@@ -106,6 +106,9 @@ public final class SessionOrder {
     private var state = State()
     private var groupRegisters = RegisterMap()
     private var memberRegisters = RegisterMap()
+    /// Listing times changed since the last save; they are saved at most daily on their own.
+    private var listingDirty = false
+    private var listingSavedAt: Date
     private var activity: [String: (session: BridgeSession, at: String)] = [:]
     /// What the last arrange showed: moves are among the rows on screen, not rows remembered.
     private var shownPinned: [String] = []
@@ -118,6 +121,7 @@ public final class SessionOrder {
     public init(storage: (any SessionOrderStorage)? = nil, now: @escaping () -> Date = Date.init) {
         self.storage = storage
         self.now = now
+        listingSavedAt = now()
         do {
             (state, groupRegisters, memberRegisters) = try Self.read(storage?.load(Self.storageKey))
         } catch {
@@ -160,6 +164,8 @@ public final class SessionOrder {
     }
 
     private func save() {
+        // As SessionGroups.Saved(): the daily listing clock restarts whether or not the write lands.
+        (listingDirty, listingSavedAt) = (false, now())
         // A failed read left fallback state, not the person's saved order. Never overwrite it.
         guard failure != .loadFailed, let storage else { return }
         let live = Set(groups.map(\.id))
@@ -228,16 +234,19 @@ public final class SessionOrder {
 
     /// entries: every live session shown. nameOf(machine): a machine's name, for the Machine sort.
     /// settled(machine): whether a machine has sent its whole list. Its sessions are placed only
-    /// then, all together, newest first; until then they show at the top, newest first.
+    /// then, all together, newest first; until then they show at the top, newest first. knownLive:
+    /// every live row before any filter, for the 30-day group retention; entries when nil.
     public func arrange(
         _ entries: [SessionOrderEntry],
         nameOf: (String) -> String? = { _ in nil },
-        settled: (String) -> Bool = { _ in true }
+        settled: (String) -> Bool = { _ in true },
+        knownLive: [SessionOrderEntry]? = nil
     ) -> SessionArrangement {
         for entry in entries {
             observe(entry, snapshot: !settled(entry.machine))
         }
-        placeNew(entries.filter { settled($0.machine) }, all: entries)
+        let changed = remember(knownLive ?? entries, settled: settled)
+        placeNew(entries.filter { settled($0.machine) }, all: entries, changed: changed)
         let placed = Set(state.pinned + state.order)
         let unplaced = entries.filter { !placed.contains($0.key) }.sorted(by: Self.newer).map(\.key)
         pending = Set(unplaced)
@@ -272,13 +281,13 @@ public final class SessionOrder {
     }
 
     /// Sessions never placed go to the top of the unpinned rows, once. all: every session shown,
-    /// which the trim never forgets.
-    private func placeNew(_ entries: [SessionOrderEntry], all: [SessionOrderEntry]) {
+    /// which the trim never forgets. changed: group retention asks for a save anyway.
+    private func placeNew(_ entries: [SessionOrderEntry], all: [SessionOrderEntry], changed: Bool) {
         let placed = Set(state.pinned + state.order)
         var seen = Set<String>()
         let fresh = entries.filter { !placed.contains($0.key) }.sorted(by: Self.newer).map(\.key)
             .filter { seen.insert($0).inserted }
-        guard !fresh.isEmpty else { return }
+        guard changed || !fresh.isEmpty else { return }
         state.order.insert(contentsOf: fresh, at: 0)
         let live = Set(all.map(\.key))
         for index in state.order.indices.reversed() where state.order.count + state.pinned.count > Self.maxKeys && !live.contains(state.order[index]) {
@@ -296,12 +305,15 @@ public final class SessionOrder {
         return shownSessions.contains(key) ? shownSessions.filter { groupOf($0) == id } : nil
     }
 
-    /// Whether a row on screen can move by one (-1 up, 1 down) within its group: not a row its
-    /// machine hasn't finished sending, nor past one. Crossing a group's edge is #767's A2b.
+    /// Whether a row on screen can move by one (-1 up, 1 down): within its group, or across its
+    /// group's edge; not a row its machine hasn't finished sending, nor past one.
     public func canMove(_ key: String, by delta: Int) -> Bool {
         guard sort == .yours, !pending.contains(key), let group = shownGroup(key),
               let index = group.firstIndex(of: key) else { return false }
-        return group.indices.contains(index + delta) && !pending.contains(group[index + delta])
+        if group.indices.contains(index + delta) {
+            return !pending.contains(group[index + delta])
+        }
+        return crossing(key, by: delta) != nil
     }
 
     public func isPending(_ key: String) -> Bool {
@@ -322,15 +334,42 @@ public final class SessionOrder {
         return (previous, group.indices.contains(index + 1) ? group[index + 1] : nil)
     }
 
-    /// Moves a row past its neighbour on screen. Rows remembered for sessions not shown keep
-    /// their places relative to each other.
+    /// Moves a row past its neighbour on screen, or across its group's edge. Rows remembered for
+    /// sessions not shown keep their places relative to each other.
     @discardableResult
     public func move(_ key: String, by delta: Int) -> Bool {
         guard canMove(key, by: delta), let group = shownGroup(key), let index = group.firstIndex(of: key) else {
             return false
         }
-        insert(key, near: group[index + delta], after: delta > 0)
+        if group.indices.contains(index + delta) {
+            insert(key, near: group[index + delta], after: delta > 0)
+        } else if let cross = crossing(key, by: delta) {
+            try? setGroup(key, cross.group)
+            if let anchor = cross.anchor {
+                insert(key, near: anchor, after: cross.after)
+            }
+        }
         return true
+    }
+
+    /// Where an unpinned row goes past its group's edge: the sections run each group in turn, then
+    /// Sessions (nil), never Pinned. Down lands at the top of the next open section, up at the foot
+    /// of the previous one; a collapsed group is passed over. Nil at the first and last places, for
+    /// a pinned row, or when the row it would land beside is pending.
+    private func crossing(_ key: String, by delta: Int) -> (group: String?, anchor: String?, after: Bool)? {
+        guard !isPinned(key) else { return nil }
+        let sections: [String?] = groups.map(\.id) + [nil]
+        guard let from = sections.firstIndex(of: groupOf(key)) else { return nil }
+        for index in stride(from: from + delta, to: delta > 0 ? sections.count : -1, by: delta) {
+            let section = sections[index]
+            if let section, isGroupCollapsed(section) {
+                continue
+            }
+            let members = shownSessions.filter { groupOf($0) == section }
+            guard let anchor = delta > 0 ? members.first : members.last else { return (section, nil, false) }
+            return pending.contains(anchor) ? nil : (section, anchor, delta < 0)
+        }
+        return nil
     }
 
     /// A drag: the row goes before (or after) the target row, and into the target's group, so a
@@ -504,6 +543,13 @@ public extension SessionOrder {
         save()
     }
 
+    /// Saves listing times not saved yet, as the app goes away.
+    public func flush() {
+        if listingDirty {
+            save()
+        }
+    }
+
     private func requireGroup(_ id: String) throws {
         guard groups.contains(where: { $0.id == id }) else { throw SessionGroupError.noSuchGroup }
     }
@@ -526,5 +572,27 @@ public extension SessionOrder {
         } else {
             groupRegisters[key] = register
         }
+    }
+
+    /// Keeps exact listing times in memory and forgets a membership 30 days after its row was
+    /// last listed, unless its machine hasn't sent its whole list. Whether to save: on a change,
+    /// or when listing times have waited a day.
+    private func remember(_ entries: [SessionOrderEntry], settled: (String) -> Bool) -> Bool {
+        let live = Set(entries.map(\.key))
+        let stamp = nowMs
+        var changed = false
+        for key in memberRegisters.keys where groupOf(key) != nil {
+            let last = state.groupListed[key]
+            if live.contains(key) || last == nil {
+                listingDirty = listingDirty || last != stamp
+                state.groupListed[key] = stamp
+                changed = changed || last == nil
+            } else if let last, stamp - last > 30 * 86_400_000, settled(String(key.prefix { $0 != "\n" })) {
+                write(member: true, key, nil)
+                state.groupListed[key] = nil
+                changed = true
+            }
+        }
+        return changed || (listingDirty && now().timeIntervalSince(listingSavedAt) >= Self.day)
     }
 }
