@@ -2,6 +2,25 @@ import Foundation
 
 /// Shared presentation rules; none of these helpers reads a host or changes a session.
 public enum SessionPresentation {
+    public struct AgentPrompt: Sendable, Equatable {
+        public let label: String
+        public let text: String
+    }
+
+    public static func agentPrompt(session: BridgeSession) -> AgentPrompt? {
+        // A pasted header never establishes provenance; only the host's prompt metadata does.
+        guard session.activity?["userMessageFrom"]?.string == "agent",
+              let text = session.activity?["userMessage"]?.string, !text.isEmpty else { return nil }
+        let sender = BridgeDelegateLabel.clean(session.activity?["userMessageLabel"]?.string, maximum: BridgeDelegateLabel.maximumLength)
+            .replacingOccurrences(of: "·", with: "-")
+        let body = text.replacingOccurrences(
+            of: #"^\[Slipgates · from an agent on [^\]·]+(?: · session [^\]·]+)?(?: · request [^\]·]+)? · not typed by your user\] ?"#,
+            with: "",
+            options: .regularExpression
+        )
+        return AgentPrompt(label: sender.isEmpty ? "Show prompt" : "From: \(sender)", text: body)
+    }
+
     public static func backgroundSummary(session: BridgeSession) -> String? {
         var parts: [String] = []
         if session.backgroundAgents > 0 {

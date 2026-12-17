@@ -12,7 +12,7 @@ public static class OrderMerge
     static JsonNode? Field(JsonNode? node, string key) => (node as JsonObject)?[key];
     static bool IsTrue(JsonNode? node) => node?.GetValueKind() == JsonValueKind.True;
     static string? Text(JsonNode? node) => node?.GetValueKind() == JsonValueKind.String ? node.GetValue<string>() : null;
-    static double Number(JsonNode node) => node is JsonValue value && value.TryGetValue<double>(out var n)
+    internal static double Number(JsonNode node) => node is JsonValue value && value.TryGetValue<double>(out var n)
         ? n : double.Parse(node.ToJsonString(), CultureInfo.InvariantCulture);
     static bool SafeInteger(JsonNode? node) => node?.GetValueKind() == JsonValueKind.Number
         && Number(node) is var n && n >= 0 && n <= MaxSafeInteger && Math.Truncate(n) == n;
@@ -114,7 +114,7 @@ public static class OrderMerge
     }
 
     // JSON.stringify uses literal Unicode, JS number spelling and integer property keys first.
-    static string Quote(string value)
+    internal static string Quote(string value)
     {
         var result = new StringBuilder("\"");
         for (var i = 0; i < value.Length; i++)
@@ -138,7 +138,7 @@ public static class OrderMerge
         return result.Append('"').ToString();
     }
 
-    static string NumberText(JsonNode node)
+    internal static string NumberText(JsonNode node)
     {
         var n = Number(node);
         if (!double.IsFinite(n)) return n.ToString(CultureInfo.InvariantCulture);

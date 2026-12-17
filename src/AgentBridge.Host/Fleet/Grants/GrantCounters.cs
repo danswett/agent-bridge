@@ -7,7 +7,7 @@ public enum GrantProcessStatus { Unknown, Live, Exited }
 public sealed record GrantUsage(int Hourly, int Daily, int Live);
 public sealed record GrantReservation(Guid Request, Guid Grant, long Generation, GrantSubject Subject, string Binding,
     DateTimeOffset AdmittedAt, GrantReservationState State, StopTarget? Target = null, string? Reason = null,
-    DateTimeOffset? FinishedAt = null, string? Permissions = null, GrantCaps? Caps = null)
+    DateTimeOffset? FinishedAt = null, string? Permissions = null, GrantCaps? Caps = null, bool RecoveryPending = false)
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public GrantLaunchOutcome Outcome => State switch
@@ -25,7 +25,7 @@ public sealed record GrantCounterResult(GrantCounterProblem Problem, GrantStoreP
 {
     public bool Accepted => Problem == GrantCounterProblem.None;
 }
-internal sealed record GrantCounterState(DateTimeOffset ObservedAt, GrantReservation[] Reservations);
+internal sealed record GrantCounterState(DateTimeOffset ObservedAt, GrantReservation[] Reservations, StopTarget[]? RecoveryTargets = null);
 
 // Receiver-owned inputs and reconciliation evidence only; no launch or process inspection runs here.
 public sealed class GrantCounters(GrantStore store, TimeProvider? time = null)
@@ -117,7 +117,7 @@ public sealed class GrantCounters(GrantStore store, TimeProvider? time = null)
             var reservations = new List<GrantReservation>();
             foreach (var reservation in state.Reservations)
             {
-                if (reservation.Grant != grant || reservation.State is GrantReservationState.NotLaunched or GrantReservationState.Exited
+                if (reservation.RecoveryPending || reservation.Grant != grant || reservation.State is GrantReservationState.NotLaunched or GrantReservationState.Exited
                     or GrantReservationState.Refused or GrantReservationState.Failed)
                 { reservations.Add(reservation); continue; }
                 var evidence = reservation.Target is null ? lookup(reservation) : new(reservation.Target);
@@ -130,6 +130,12 @@ public sealed class GrantCounters(GrantStore store, TimeProvider? time = null)
                 { next = reservation with { State = GrantReservationState.NotLaunched, FinishedAt = now }; }
                 else if (evidence.Target is { } target)
                 {
+                    if (state.RecoveryTargets?.Contains(target) == true)
+                    {
+                        reservations.Add(reservation with { Target = target, State = GrantReservationState.Committed,
+                            Permissions = evidence.Permissions ?? reservation.Permissions, RecoveryPending = true });
+                        continue;
+                    }
                     var observed = inspect(target.ProcessInstance.Pid);
                     if (!Enum.IsDefined(observed.Status) || observed.Status == GrantProcessStatus.Live
                         && (observed.Instance is null || observed.Instance.Pid != target.ProcessInstance.Pid || observed.Instance.StartedAt == default))
@@ -145,6 +151,16 @@ public sealed class GrantCounters(GrantStore store, TimeProvider? time = null)
             return (state with { Reservations = reservations.ToArray() }, new(GrantCounterProblem.None));
         }, auditGrant: grant);
 
+    internal static GrantStore.State HoldTree(GrantStore.State state, StopTarget target, bool pending, DateTimeOffset now)
+    {
+        var counters = state.Counters ?? new GrantCounterState(now, []);
+        var targets = (counters.RecoveryTargets ?? []).Where(t => t != target).ToArray();
+        if (pending && targets.Length >= MaxRequests) { throw new InvalidOperationException("refused: recovery holds are full"); }
+        // A reservation may not bind until registration arrives after recovery or a restart.
+        return state with { Counters = counters with { RecoveryTargets = pending ? [.. targets, target] : targets,
+            Reservations = counters.Reservations.Select(r => r.Target == target ? r with { RecoveryPending = pending } : r).ToArray() } };
+    }
+
     GrantCounterResult Run(Guid grant, long generation, bool admission,
         Func<GrantCounterState, GrantDocument?, DateTimeOffset, (GrantCounterState State, GrantCounterResult Result)> change,
         Guid auditGrant = default, Guid duplicateRequest = default)
@@ -155,7 +171,7 @@ public sealed class GrantCounters(GrantStore store, TimeProvider? time = null)
             var now = clock.GetUtcNow();
             var counters = state.Counters ?? new GrantCounterState(now, []);
             if (now < counters.ObservedAt) { result = new(GrantCounterProblem.Clock); return (null, new(GrantStoreProblem.None)); }
-            var retained = counters.Reservations.Where(r => now - (r.FinishedAt ?? r.AdmittedAt) < Retention
+            var retained = counters.Reservations.Where(r => r.RecoveryPending || now - (r.FinishedAt ?? r.AdmittedAt) < Retention
                 || r.State is GrantReservationState.Pending or GrantReservationState.Committed or GrantReservationState.Abandoned).ToArray();
             if (retained.Length != counters.Reservations.Length) { counters = counters with { Reservations = retained }; }
             // A repeat reads its authenticated binding even after the issuing grant expires or is revoked; it never acts.
@@ -183,9 +199,11 @@ public sealed class GrantCounters(GrantStore store, TimeProvider? time = null)
         var spent = state.Reservations.Where(r => r.Grant == grant && r.State != GrantReservationState.NotLaunched).ToArray();
         return new(spent.Count(r => now - r.AdmittedAt < TimeSpan.FromHours(1)),
             spent.Count(r => now - r.AdmittedAt < TimeSpan.FromDays(1)),
-            spent.Count(r => r.State is GrantReservationState.Pending or GrantReservationState.Committed or GrantReservationState.Abandoned));
+            spent.Count(r => r.RecoveryPending || r.State is GrantReservationState.Pending or GrantReservationState.Committed or GrantReservationState.Abandoned));
     }
     internal static bool Valid(GrantCounterState? state) => state is null || state.ObservedAt != default
+        && (state.RecoveryTargets is null || state.RecoveryTargets.Length <= MaxRequests
+            && state.RecoveryTargets.All(GrantValidator.Target) && state.RecoveryTargets.Distinct().Count() == state.RecoveryTargets.Length)
         && state.Reservations is { Length: <= MaxRequests } reservations
         && reservations.Select(r => r?.Request).Distinct().Count() == reservations.Length
         && reservations.All(r => r is not null && r.Request != Guid.Empty && r.Grant != Guid.Empty && r.Generation > 0

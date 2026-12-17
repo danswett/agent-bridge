@@ -306,6 +306,7 @@ static partial class SelfTest
                 && timingRecords.EnumerateArray().Any(r => r.GetProperty("Kind").GetString() == "check"),
                 "latest: records Windows view check timings");
             await CheckHistoryBottomBounce(window, main, demo, Check, outFile);
+            await CheckWheelNotches(window, main, demo, Check, outFile);
             await CheckHistoryScrollPreserve(window, main, demo, Check);
             await CheckHistoryYourMessages(window, main, Check);
             await CheckMessageTimes(window, main, Check);
@@ -756,8 +757,7 @@ static partial class SelfTest
         else { check(false, "finds Needs you and a second session to scroll the list to"); }
     }
 
-    // Send feedback (#738), from Settings and from the tray's menu: both open the one dialog that
-    // says feedback isn't available yet, and nothing offers to send. The tray's menu is Win32's
+    // Send feedback (#738), from Settings and from the tray's menu. The tray's menu is Win32's
     // and can't be clicked here, so its choice goes through the same dispatch (TrayIcon.Run) and
     // the same action the app gives the tray, from a window hidden in the notification area.
     static async Task CheckFeedbackEntry(MainWindow window, Action<bool, string> check)
@@ -765,14 +765,18 @@ static partial class SelfTest
         ContentDialog? Dialog() => VisualTreeHelper.GetOpenPopupsForXamlRoot(window.RootElement.XamlRoot)
             .Select(p => p.Child).OfType<UIElement>()
             .SelectMany(c => c is ContentDialog d ? (IEnumerable<ContentDialog>)new[] { d } : Find<ContentDialog>(c))
-            .FirstOrDefault(d => AutomationProperties.GetAutomationId(d) == "FeedbackUnavailable");
+            .FirstOrDefault(d => AutomationProperties.GetAutomationId(d) == "FeedbackDialog");
         async Task Unavailable(string from)
         {
             var opened = await Until(() => Dialog() is not null, TimeSpan.FromSeconds(5));
             var dialog = Dialog();
-            check(opened && dialog is { Title: "Send feedback", Content: "Feedback isn't available in the Windows app yet.", CloseButtonText: "Close", PrimaryButtonText: "", SecondaryButtonText: "" },
+            check(opened && dialog is { Title: "Send feedback", CloseButtonText: "Close" }
+                && ById<TextBlock>(dialog, "FeedbackAvailability")?.Text == AgentBridge.App.Core.Feedback.FeedbackSenderFactory.UnavailableText
+                && ById<Button>(dialog, "FeedbackSend")?.Visibility == Visibility.Collapsed,
                 $"says feedback is unavailable without offering a send, from {from}");
-            dialog?.Hide();
+            if (dialog is not null && ById<Button>(dialog, "FeedbackClose") is { } close)
+            { ((IInvokeProvider)new ButtonAutomationPeer(close).GetPattern(PatternInterface.Invoke)).Invoke(); }
+            else { check(false, $"finds Close feedback from {from}"); dialog?.Hide(); }
             check(await Until(() => Dialog() is null && !window.FeedbackOpen, TimeSpan.FromSeconds(5)), $"closes the feedback dialog opened from {from}");
         }
 
@@ -902,7 +906,10 @@ static partial class SelfTest
         await Task.Delay(300);
         window.Search.Focus(FocusState.Keyboard);
         var hinted = await Until(() => Open().Any(t => t.Contains("Ctrl+K", StringComparison.Ordinal)), TimeSpan.FromSeconds(3));
-        check(hinted, $"names Ctrl+K in the search box's tooltip when Tab reaches it ({Said(Open())})");
+        // Said when it fails, for a runner where the tooltip never came (#4229/ARM64): is the window the foreground one, where is the keyboard focus, and
+        // does the search box have a tooltip at all. The wait and its bound are as they were.
+        var searchFocused = Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(xamlRoot) is DependencyObject now && Above<AutoSuggestBox>(now, b => b == window.Search) is not null;
+        check(hinted, $"names Ctrl+K in the search box's tooltip when Tab reaches it ({Said(Open())}{(hinted ? "" : $"; {ForegroundOwner()}; XAML focus: {FocusedName(window)}; focus in search: {searchFocused}; search tooltip set: {Microsoft.UI.Xaml.Controls.ToolTipService.GetToolTip(window.Search) is not null}")})");
         window.Search.Text = "";
         item?.Focus(FocusState.Programmatic);
     }

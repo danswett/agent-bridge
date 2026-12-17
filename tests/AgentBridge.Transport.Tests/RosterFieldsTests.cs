@@ -68,6 +68,37 @@ public sealed class RosterFieldsTests
     }
 
     [Fact]
+    public async Task The_relay_advertises_awaiting_answer_and_another_machine_reads_it_unchanged()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        await using var publisher = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "publisher", "host");
+        await using var reader = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "reader", "host");
+        Assert.Contains(AgentBridge.Protocol.RegistrySessionStates.RelayCapability, publisher.Relay.Capabilities);
+        var record = Record(publisher.Id);
+        record["sessions"]![0]!["state"] = "awaitingAnswer";
+        await publisher.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(record));
+        var published = Assert.Single(await reader.Relay.RegistryGetAsync());
+        Assert.Equal(publisher.Id, published.GetProperty("machine").GetString());
+        Assert.Equal("awaitingAnswer", published.GetProperty("record").GetProperty("sessions")[0].GetProperty("state").GetString());
+    }
+
+    [Fact]
+    public void Awaiting_answer_is_a_closed_registry_state_and_never_carries_question_text()
+    {
+        var record = Record("publisher");
+        record["sessions"]![0]!["state"] = "awaitingAnswer";
+        Assert.Null(RosterFields.Check(JsonSerializer.SerializeToElement(record), "publisher", out _, out _, out _));
+        foreach (var state in new[] { "AwaitingAnswer", "awaitinganswer", "awaitingAnswer ", "busy" })
+        {
+            record["sessions"]![0]!["state"] = state;
+            Assert.Equal("bad-record", RosterFields.Check(JsonSerializer.SerializeToElement(record), "publisher", out _, out _, out _));
+        }
+        record["sessions"]![0]!["state"] = "awaitingAnswer";
+        record["sessions"]![0]!["question"] = "private question";
+        Assert.Equal("bad-record", RosterFields.Check(JsonSerializer.SerializeToElement(record), "publisher", out _, out _, out _));
+    }
+
+    [Fact]
     public async Task Registry_replies_keep_sixty_four_maximum_plus_names_below_the_actual_reply_byte_budget()
     {
         await using var relay = await TestRelay.StartAsync();
@@ -243,7 +274,7 @@ public sealed class RosterFieldsTests
         var w = new Wirer(host);
 
         Assert.Equal("bad-record", await w.PutAsync(host, Record("bbbbbbbbbbbbbbbb")));
-        Assert.Equal("too-large", await w.PutAsync(host, Record(host.Id, name: new string('x', 20_000))));
+        Assert.Equal("too-large", await w.PutAsync(host, Record(host.Id, name: new string('x', 100_000))));
         Assert.Null(await w.PutAsync(host, Record(host.Id, seq: 5)));
         Assert.Equal("stale", await w.PutAsync(host, Record(host.Id, seq: 5)));
         Assert.Equal("stale", await w.PutAsync(host, Record(host.Id, seq: 2)));
@@ -356,6 +387,11 @@ public sealed class RosterFieldsTests
         var plainWire = new Wirer(plain);
         var strangerWire = await SubscribedAsync(stranger);
         var put = new Wirer(host);
+        var baseline = await watcher.Relay.RegistryGetAsync(includeKnown: true);
+        Assert.Contains("registryStreamV1", watcher.Relay.Capabilities);
+        var generation = Assert.Single(baseline).GetProperty("generation").GetString();
+        Assert.Matches("^[0-9a-f]{16}$", generation!);
+        Assert.Equal(0, baseline[0].GetProperty("revision").GetInt64());
 
         Assert.Null(await put.PutAsync(host, Record(host.Id, seq: 1, name: "first")));
         Assert.Equal("stale", await put.PutAsync(host, Record(host.Id, seq: 1, name: "refused")));
@@ -366,6 +402,10 @@ public sealed class RosterFieldsTests
         Assert.Equal(host.Id, first.GetProperty("machine").GetString());
         Assert.True(first.GetProperty("online").GetBoolean());
         Assert.Equal(["first", "second"], new[] { first, second }.Select(f => f.GetProperty("record").GetProperty("sessions")[0].GetProperty("name").GetString()));
+        Assert.Equal(new long[] { 1, 2 }, new[] { first, second }.Select(f => f.GetProperty("revision").GetInt64()));
+        Assert.All(new[] { first, second }, f => Assert.Equal(generation, f.GetProperty("generation").GetString()));
+        var unchanged = await stranger.Relay.RegistryGetAsync(includeKnown: true);
+        Assert.Equal(0, Assert.Single(unchanged).GetProperty("revision").GetInt64());
         await Task.Delay(300);
         Assert.Empty(plainWire.Drain());
         Assert.Empty(strangerWire.Drain());
@@ -397,6 +437,8 @@ public sealed class RosterFieldsTests
             Assert.False(f.GetProperty("online").GetBoolean());
             Assert.Equal(JsonValueKind.Null, f.GetProperty("record").ValueKind);
         });
+        Assert.Equal(new long[] { 3, 4 }, new[] { left, silent }.Select(f => f.GetProperty("revision").GetInt64()));
+        Assert.Equal(left.GetProperty("generation").GetString(), silent.GetProperty("generation").GetString());
     }
 
     // Counts the relay's one-second sweeper timers; every other call goes to the wrapped clock.
@@ -496,6 +538,8 @@ public sealed class RosterFieldsTests
         await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "dev-box", "host");
         Assert.Contains(AgentBridge.Protocol.SessionEvidence.RelayCapability, host.Relay.Capabilities);
         Assert.Contains(AgentBridge.Protocol.FleetSessionId.RelayCapability, host.Relay.Capabilities);
+        // Audit item 5: a host sends its lane-stopped health only to a relay that validates it.
+        Assert.Contains(AgentBridge.Protocol.MachineHealth.LaneDeliveryCapability, host.Relay.Capabilities);
     }
 
     // HA retirement row 30 (cross-machine session list), HA off (#1396): every host publishes its own sessions to the relay and one read on
@@ -533,6 +577,8 @@ public sealed class RosterFieldsTests
         Assert.Contains(hostA.Id, known);
         Assert.Contains(hostB.Id, known);
         Assert.Equal(4, machines.Values.Sum(m => m.GetProperty("record").GetProperty("sessions").GetArrayLength()));
+        Assert.Single(frames.Select(f => f.GetProperty("generation").GetString()).Distinct());
+        Assert.All(frames, f => Assert.Equal(2, f.GetProperty("revision").GetInt64()));
     }
 
     [Fact]
@@ -553,6 +599,7 @@ public sealed class RosterFieldsTests
         var removed = await heard.ChangedAsync(f => f.TryGetProperty("removed", out _));
         Assert.Equal(host.Id, removed.GetProperty("machine").GetString());
         Assert.True(removed.GetProperty("removed").GetBoolean());
+        Assert.Equal(3, removed.GetProperty("revision").GetInt64());
         await Task.Delay(300);
         Assert.Empty(strangerWire.Drain());
     }

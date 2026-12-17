@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Core.Launch;
 
@@ -11,12 +12,16 @@ public enum LaunchRequestState { Queued, Launching, Launched, Refused, Failed }
 // it is never launched again.
 public enum EnqueueStatus { Added, Existing, Conflict, InvalidId, Full, Used }
 
-// What the store keeps of a launch request: never its text (a prompt can hold anything), only a
-// hash of it to tell a true repeat from the same id reused for something else.
+// Never the prompt: only its binding hash and bounded launcher metadata.
 public sealed record LaunchRequestRecord(string Id, LaunchRequestState State, string TextHash, DateTimeOffset QueuedAt, DateTimeOffset ChangedAt)
 {
     public string? Session { get; init; }
     public string? Code { get; init; }
+    public string? Claim { get; init; }
+    public bool? EndWhenIdle { get; init; }
+    public string? DisplayRole { get; init; }
+    public DateTimeOffset? QueueDeadline { get; init; }
+    public DateTimeOffset? FollowingDeadline { get; init; }
     public bool Finished => State >= LaunchRequestState.Launched;
 }
 
@@ -47,6 +52,8 @@ public sealed class LaunchRequestStore
     readonly int _maxPending;
     Dictionary<string, LaunchRequestRecord> _records;
     readonly Dictionary<string, UsedId> _used;
+    TaskCompletionSource<bool> _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    static readonly JsonSerializerOptions MetadataJson = new() { Converters = { new LaunchDeadlineConverter() } };
 
     readonly record struct UsedId(string TextHash, DateTimeOffset FinishedAt);
 
@@ -87,9 +94,10 @@ public sealed class LaunchRequestStore
 
     public static bool IsValidId(string? id) => IsToken(id, MaxIdLength);
 
-    public EnqueueResult Enqueue(string id, string launchText)
+    public EnqueueResult Enqueue(string id, string launchText, LaunchRequest? metadata = null)
     {
         if (!IsValidId(id)) { return new(EnqueueStatus.InvalidId, null); }
+        if (metadata is not null && LaunchProtocol.Check(metadata) is not null) { throw new ArgumentException("invalid launch metadata", nameof(metadata)); }
         // The UTF-16 units as they are: UTF-8 would read two different lone surrogates as one U+FFFD.
         var hash = Convert.ToHexStringLower(SHA256.HashData(MemoryMarshal.AsBytes(launchText.AsSpan())));
         lock (_gate)
@@ -106,7 +114,11 @@ public sealed class LaunchRequestStore
             {
                 return new(EnqueueStatus.Full, null);
             }
-            var record = new LaunchRequestRecord(id, LaunchRequestState.Queued, hash, now, now);
+            var record = new LaunchRequestRecord(id, LaunchRequestState.Queued, hash, now, now)
+            {
+                Claim = metadata?.Claim, EndWhenIdle = metadata?.EndWhenIdle, DisplayRole = metadata?.DisplayRole,
+                QueueDeadline = metadata?.QueueDeadline, FollowingDeadline = metadata?.FollowingDeadline,
+            };
             Commit(() => _records[id] = record);
             return new(EnqueueStatus.Added, record);
         }
@@ -127,6 +139,21 @@ public sealed class LaunchRequestStore
         {
             Prune(_time.GetUtcNow());
             return Ordered();
+        }
+    }
+
+    public async Task WatchAsync(string id, DateTimeOffset deadline, CancellationToken ct = default)
+    {
+        while (true)
+        {
+            Task<bool> changed;
+            lock (_gate)
+            {
+                if (Get(id) is not { Finished: false } || _time.GetUtcNow() >= deadline) { return; }
+                changed = _changed.Task;
+            }
+            try { await LaunchWatch.UntilAsync(changed, deadline, _time, ct); }
+            catch (TimeoutException) { return; }
         }
     }
 
@@ -173,6 +200,9 @@ public sealed class LaunchRequestStore
         change();
         try { Save(); }
         catch { _records = before; throw; }
+        var changed = _changed;
+        _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        changed.TrySetResult(true);
     }
 
     List<LaunchRequestRecord> Ordered() => [.. _records.Values.OrderBy(r => r.QueuedAt).ThenBy(r => r.Id, StringComparer.Ordinal)];
@@ -194,6 +224,11 @@ public sealed class LaunchRequestStore
                 w.WriteString("textHash", r.TextHash);
                 if (r.Session is { } s) { w.WriteString("session", s); }
                 if (r.Code is { } c) { w.WriteString("code", c); }
+                if (r.Claim is { } claim) { w.WriteString("claim", claim); }
+                if (r.EndWhenIdle is { } end) { w.WriteBoolean("endWhenIdle", end); }
+                if (r.DisplayRole is { } role) { w.WriteString("displayRole", role); }
+                if (r.QueueDeadline is { } queue) { w.WriteString("queueDeadline", queue); }
+                if (r.FollowingDeadline is { } following) { w.WriteString("followingDeadline", following); }
                 w.WriteString("queuedAt", r.QueuedAt.ToString("o", CultureInfo.InvariantCulture));
                 w.WriteString("changedAt", r.ChangedAt.ToString("o", CultureInfo.InvariantCulture));
                 w.WriteEndObject();
@@ -234,13 +269,19 @@ public sealed class LaunchRequestStore
             var session = Json.Str(item, "session");
             var code = Json.Str(item, "code");
             var stateText = Json.Str(item, "state");
+            var metadata = new LaunchRequest { Request = id ?? "", Claim = Field<string?>(item, "claim"),
+                EndWhenIdle = Field<bool?>(item, "endWhenIdle"), DisplayRole = Field<string?>(item, "displayRole"),
+                QueueDeadline = Field<DateTimeOffset?>(item, "queueDeadline"), FollowingDeadline = Field<DateTimeOffset?>(item, "followingDeadline") };
             LaunchRequestState? state = Enum.GetValues<LaunchRequestState>().Where(s => Name(s) == stateText).Select(s => (LaunchRequestState?)s).FirstOrDefault();
             if (!IsValidId(id) || state is not { } known || !IsHash(hash)
-                || Json.Time(item, "queuedAt") is not { } queued || Json.Time(item, "changedAt") is not { } changed || changed < queued
+                || Time(item, "queuedAt") is not { } queued || Time(item, "changedAt") is not { } changed || changed < queued
                 || (session is not null && !IsToken(session, 128)) || (code is not null && !IsToken(code, 128))
                 || (known == LaunchRequestState.Launched) != (session is not null)
                 || (known is LaunchRequestState.Refused or LaunchRequestState.Failed) != (code is not null)
-                || !records.TryAdd(id!, new(id!, known, hash, queued, changed) { Session = session, Code = code }))
+                || LaunchProtocol.Check(metadata) is not null
+                || !records.TryAdd(id!, new(id!, known, hash, queued, changed) { Session = session, Code = code,
+                    Claim = metadata.Claim, EndWhenIdle = metadata.EndWhenIdle, DisplayRole = metadata.DisplayRole,
+                    QueueDeadline = metadata.QueueDeadline, FollowingDeadline = metadata.FollowingDeadline }))
             {
                 return null;
             }
@@ -255,7 +296,7 @@ public sealed class LaunchRequestStore
             {
                 var id = Json.Str(item, "id");
                 var hash = Json.Str(item, "textHash");
-                if (!IsValidId(id) || !IsHash(hash) || Json.Time(item, "finishedAt") is not { } at || records.ContainsKey(id!) || !used.TryAdd(id!, new(hash!, at)))
+                if (!IsValidId(id) || !IsHash(hash) || Time(item, "finishedAt") is not { } at || records.ContainsKey(id!) || !used.TryAdd(id!, new(hash!, at)))
                 {
                     return null;
                 }
@@ -264,7 +305,22 @@ public sealed class LaunchRequestStore
         return (records, used);
     }
 
+    // Unlike tolerant transcript timestamps, persisted dedupe evidence must name a complete instant.
+    static DateTimeOffset? Time(JsonElement item, string name)
+    {
+        var text = Json.Str(item, name);
+        return text is { Length: >= 20 }
+            && (text[19] != '.' || text.Length > 20 && char.IsAsciiDigit(text[20]))
+            && DateTimeOffset.TryParseExact(text,
+                ["yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'",
+                    "yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz"],
+                CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var time)
+            ? time : null;
+    }
+
     static bool IsHash([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] string? s) => s is { Length: 64 } && s.All(char.IsAsciiHexDigitLower);
+    static T? Field<T>(JsonElement item, string name) =>
+        item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) ? value.Deserialize<T>(MetadataJson) : default;
 
     // Ids, session ids and codes are short plain tokens, so nothing else a caller sends can ride
     // into the file or a log line.

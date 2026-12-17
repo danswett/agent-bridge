@@ -16,6 +16,8 @@ public sealed class Machine : IAsyncDisposable
         Host = host;
         Cards = cards;
         Toasts = toasts;
+        cards.EnrollmentOrigin = IsLocal ? EnrollmentOrigin.Local : EnrollmentOrigin.Remote;
+        cards.SnapshotCurrent = () => SnapshotCurrent;
         // Nor are rows a gap in its events may have left out of date (#427): the recovery's snapshot
         // begins only once it has read hello, status and usage again, and until then the list looked
         // whole, so answers, replies, End session and toasts' buttons went on against it. This
@@ -90,6 +92,7 @@ public sealed class Machine : IAsyncDisposable
     // No snapshot owed: none since it was last away or its events last had a gap, or one has begun
     // since. This machine too, which Current always counts as its host's word (#800's sign-ins).
     internal bool Confirmed => Host.Sessions.Snapshots >= confirmFrom;
+    internal bool SnapshotCurrent => Confirmed && Host.Sessions.Complete;
 
     // Whether its rows are its host's word now, and so can be acted on: this machine's always (an
     // answer there waits for the host over the pipe, as before #269); another's only while it is in

@@ -7,7 +7,8 @@ namespace AgentBridge.Host;
 
 internal static class HostSignCommands
 {
-    public static int Run(IReadOnlyList<string> args, string root, Func<Caller> caller, bool credential, TextWriter output, TextWriter error)
+    public static int Run(IReadOnlyList<string> args, string root, Func<Caller> caller, bool credential, TextWriter output, TextWriter error,
+        Func<string, HostSignKey>? create = null)
     {
         if (credential || caller().Kind != CallerKind.HostCli) { error.WriteLine("{\"state\":\"refused\"}"); return 4; }
         var profile = args switch
@@ -24,7 +25,7 @@ internal static class HostSignCommands
         HostSigningStatus status;
         try
         {
-            using (HostSignKey.LoadOrCreate(folder)) { }
+            using (create is null ? HostSignKey.LoadOrCreate(folder) : create(folder)) { }
             status = HostSignCustody.Read(folder);
         }
         catch (InvalidDataException)

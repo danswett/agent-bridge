@@ -1,0 +1,8 @@
+{"Order":5,"Args":[],"Code":null,"Text":"shard-verify needs --plan.","Usage":[
+  "  shard-verify --plan FILE --dll TESTS.dll [--dll ...] [--max-seconds N]",
+  "      The verify-only CI gate for the shards: reads each built test assembly's methods from",
+  "      metadata alone (no test code runs) and fails unless every one runs in exactly one shard",
+  "      under VSTest's containment rule; also fails on an unreadable plan or assembly, an assembly",
+  "      with no tests, or none given. Names the offending methods.",
+  ""
+]}

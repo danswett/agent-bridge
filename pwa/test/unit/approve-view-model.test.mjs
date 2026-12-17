@@ -53,6 +53,33 @@ test('a name is one to sixty-four characters with no control characters, and a r
   assert.equal(vm.setName('😀'.repeat(65)), false);
 });
 
+test('non-string name edits are refused without coercion or changing the old name', () => {
+  const { vm } = approve();
+  for (const bad of [null, undefined, 42, false, {}, [], Symbol('name'), { toString() { throw new Error('must not coerce'); } }]) {
+    assert.equal(vm.setName(bad), false);
+    assert.equal(vm.name, 'Kitchen laptop');
+  }
+});
+
+test('renaming after code confirmation is refused without changing the name handed to signing', () => {
+  for (const joinerOk of [false, true]) {
+    const { vm, ex, proof, signed } = approve();
+    assert.equal(vm.setName('Office PC'), true);
+    assert.equal(vm.enterCode1('123 456'), 'match');
+    if (joinerOk) vm.onJoinerOk();
+    const state = vm.state;
+    assert.equal(vm.setName('Another PC'), false);
+    assert.equal(vm.name, 'Office PC');
+    assert.equal(vm.state, state);
+    assert.equal(vm.setName(' Office PC '), true);
+    assert.equal(signed.length, 0);
+    if (!joinerOk) vm.onJoinerOk();
+    assert.equal(vm.approve(), 'approved');
+    assert.equal(signed.length, 1);
+    assert.deepEqual(signed[0], { transcript: ex.transcriptToSign, name: 'Office PC', proof });
+  }
+});
+
 test('the banner names the device, its kind, its id and how long ago it signed in, in fixed phrases', () => {
   assert.equal(approve().vm.banner, 'A new device wants to join: Kitchen laptop, says it is a Windows app, id 3f9a 2c71 b0de 4a5f, signed in 2 min ago');
   assert.equal(ApproveTexts.kindText('<script>', 'x'), 'a device of an unknown kind');
@@ -77,11 +104,27 @@ test('with no presence proof approving ends in cannot-approve and never signs or
   assert.equal(none.trySign(new Uint8Array([1])), null);
 });
 
+test('absent or changing presence is refused before checking state or reading the transcript', () => {
+  for (const ready of [false, true]) {
+    for (const missing of [null, undefined, 'changing']) {
+      let kindReads = 0;
+      const proof = missing === 'changing' ? { get kind() { return ++kindReads === 1 ? 'none' : 'webauthn'; } } : missing;
+      const ex = approver();
+      const vm = new ApproveViewModel(ex, pending(), proof, () => assert.fail('must not sign'), () => NOW);
+      if (ready) { vm.enterCode1('123 456'); vm.onJoinerOk(); }
+      Object.defineProperty(ex, 'transcriptToSign', { get() { assert.fail('must not read the transcript'); } });
+      assert.equal(vm.approve(), 'cannot-approve');
+      assert.deepEqual([vm.state, vm.statusText], ['cannot-approve', ApproveTexts.CANNOT_APPROVE]);
+      assert.equal(kindReads, missing === 'changing' ? 1 : 0);
+    }
+  }
+});
+
 test('with a presence proof approving waits for the joiner\'s ok, then hands this exchange\'s transcript and the edited name to the caller', () => {
   const { vm, ex, proof, signed } = approve('key');
   assert.equal(vm.approve(), 'not-ready');
-  vm.enterCode1('123 456');
   vm.setName('Office PC');
+  vm.enterCode1('123 456');
   assert.equal(vm.approve(), 'not-ready');
   assert.equal(signed.length, 0);
   vm.onJoinerOk();
@@ -100,8 +143,8 @@ test('a joiner ok before code 1 matched is ignored, and a failed signing can be 
   vm.onJoinerOk();
   assert.equal(vm.approve(), 'failed');
   assert.deepEqual([vm.state, vm.statusText], ['ready-to-approve', EnrollmentTexts.GENERIC]);
-  vm.setName('Office PC');
-  assert.equal(vm.name, 'Office PC');
+  assert.equal(vm.setName('Office PC'), false);
+  assert.equal(vm.name, 'Kitchen laptop');
 });
 
 test('an exchange with no transcript ends the attempt instead of signing', () => {
@@ -126,7 +169,10 @@ test('a device that lies about its id or sign-in time shows a placeholder or "ju
   assert.equal(mk({ id: '<img src=x onerror=1>' }).idShown, 'unknown');
   assert.equal(mk({ id: 'ab\ncdefghij' }).idShown, 'unknown');
   assert.equal(mk({ id: undefined }).idShown, 'unknown');
-  assert.match(mk({ signedInAt: undefined }).banner, /signed in just now$/);
+  for (const signedInAt of [undefined, null, '', false, true, '0', String(NOW), [], {}, NaN, Infinity, -Infinity, 0n, Symbol('time')]) {
+    assert.match(mk({ signedInAt }).banner, /signed in just now$/, String(signedInAt));
+  }
+  assert.match(mk({ signedInAt: 0 }).banner, new RegExp(`signed in ${Math.floor(NOW / 3_600_000)} h ago$`));
   assert.equal(ApproveTexts.ago(59 * 60_000), '59 min ago');
   assert.equal(ApproveTexts.ago(60 * 60_000), '1 h ago');
   assert.equal(vm.idShown, '3f9a 2c71 b0de 4a5f');
@@ -157,4 +203,34 @@ test('the device\'s own name is cleaned before it is shown or signed: no control
   assert.equal(vm.setName('a‮b'), false);
   assert.equal(vm.setName('a​b'), false);
   assert.equal(vm.name, 'ok');
+});
+
+test('initial and edited names use the shared hidden-character set, without rejecting visible Unicode', () => {
+  const hidden = ['\u00ad', '\u061c', '\ud800', '\udfff', '\u034f', '\u115f', '\u3164', '\u{e0041}', '\ue000', '\u2800', '\u00a0'];
+  for (const c of hidden) {
+    const signed = [];
+    const vm = new ApproveViewModel(approver(), pending({ name: `Office${c} PC` }), spyProof('key'), (r) => { signed.push(r); return true; }, () => NOW);
+    assert.equal(vm.name, 'Office PC', `initial name with ${JSON.stringify(c)}`);
+    assert.match(vm.banner, /^A new device wants to join: Office PC, says/);
+    assert.equal(vm.setName(`Other${c} PC`), false, `edit with ${JSON.stringify(c)}`);
+    assert.equal(vm.name, 'Office PC');
+    vm.enterCode1('123 456');
+    vm.onJoinerOk();
+    assert.equal(vm.approve(), 'approved');
+    assert.equal(signed[0].name, 'Office PC');
+  }
+  const { vm } = approve();
+  assert.equal(vm.setName('Café e\u0301 😀'), true);
+  assert.equal(vm.name, 'Café e\u0301 😀');
+  for (const bad of ['\tOffice PC', 'Office PC\n', '\u0301Office PC', 'Office \u0301PC']) {
+    assert.equal(vm.setName(bad), false);
+    assert.equal(vm.name, 'Café e\u0301 😀');
+  }
+});
+
+test('cleaning removes hidden marks on blank bases and keeps visible combining marks and emoji', () => {
+  const mk = (name) => new ApproveViewModel(approver(), pending({ name }), spyProof('key'), () => true, () => NOW);
+  assert.equal(mk('\u061c\u0301Office \u0301PC e\u0301 😀').name, 'Office PC e\u0301 😀');
+  assert.equal(mk('Office\u00a0\u0301 PC').name, 'Office PC');
+  assert.equal(mk('\u00ad\u061c\ud800\udfff\u{e0041}').name, 'unnamed device');
 });

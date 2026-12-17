@@ -7,12 +7,24 @@ a limit moved in one of them fails in the others. The specs ([v1-sessions.md](..
 and the other `v1-*.md` files) stay the contract. These files are its worked examples, and they
 are generated.
 
+`PendingMessage` and `SessionQueue` cover the opt-in host queue read. The PWA does
+not request or replay them yet; its Queue view remains deferred to
+https://github.com/danswett/agent-bridge/issues/4891.
+
+`QueueDeferral` covers coarse queue-blocking diagnostics, including a confirmed
+draft block within `Session`. Both C# and the PWA replay these vectors.
+
 **#2468 coverage gap:** `sessions.json` still has the legacy reply vectors. The
 new request/result `mode`, reply `stage` and interim `queued` progress are covered
 by C# `ReplyModeTests`, not new shared vectors or PWA replay coverage. Adding their
 shared cases requires changing `ProtocolVectors.cs`, regenerating and replaying both
 implementations; it remains a #2468 follow-up, outside the doc-only correction.
 Do not hand-edit `sessions.json`: the generator-equality test would reject it.
+
+`sessions.json` includes `AgentFailure` and `AutoRecovery` contract vectors, including
+fail-closed unknown values. C# replays them; the PWA explicitly does not yet, because
+the initial classification slice neither populates this attention metadata nor adds
+its client reader or rendering ([#2127](https://github.com/danswett/agent-bridge/issues/2127)).
 
 | File | Records |
 |---|---|
@@ -22,7 +34,7 @@ Do not hand-edit `sessions.json`: the generator-equality test would reject it.
 | `push.json` | `push.subscribe`, `push.unsubscribe`, `push.list` and the notice a push carries |
 | `launch.json` | `launch.options`, `session.launch`, folder-trust questions and `launch.trust.answer` |
 | `transfer.json` | A launch's `transfer`, the signed command's parts, `session.transfer` (host to host) |
-| `manage.json` | `manage.get`, `manage.state`, `manage.restart` and `manage.hooks.repair` (#801), and the held `manage.config.set` and `manage.haToken.set` |
+| `manage.json` | `manage.get`, `manage.state`, `manage.restart` and `manage.hooks.repair` (#801), the held `manage.config.set` and `manage.haToken.set`, and local parsed `RemoteConfigChange` / `RemoteConfigUndo` helpers ([contract only](../v1-sessions.md#remote-lane-delivery-configuration-contract-only)) |
 | `update.json` | `update.get`, `update.state`, `update.check` and `update.install`, Update now's press, `busy` and codes (#1159) included |
 | `usage.json` | `usage.get`, `usage.update` and shared readings |
 | `machine-load.json` | Numerical `MachineLoad`, `SessionLoad`, CPU, memory and unattributed readings, replayed by C# and the PWA's complete `load-feed.js` readers (#2158) |
@@ -31,11 +43,16 @@ Do not hand-edit `sessions.json`: the generator-equality test would reject it.
 | `signed-command.json` | Fixed keys, the commands they sign with the MAC each gives, and commands the machine must refuse; among them Update now's press at its longest, the one body past 2048 characters any action takes (up to 4096, for `update.install.now` only) |
 | `agent-envelope.json` | The signed agent-command envelope (#722, [agent-principals §4.3](../../design/agent-principals.md)): a `hostSign` public key, one valid envelope per action, and envelopes a verifier must refuse, each with its refusal code (a case may carry its own `hostSign`). Only the C# library replays this file so far; the PWA and other implementations do not. ECDSA signatures are not deterministic, so `EnvelopeTests.cs` in `tests/AgentBridge.AgentEnvelope.Tests` replays the committed file and rewrites it only with `UPDATE_PROTOCOL_VECTORS=1` |
 | `fleet-registry-signing.json` | Fixed canonical/framed bytes and public-only hostSign signatures, signed-field mutations and refusal cases (#2370). `FleetRecordSigningTests.cs` replays it in C#; host reader #2371 and PWA #2379 consume the same oracle. The old-sequence signature is authentic but stale, not a cryptographic failure |
+| `fleet-metadata-size.json` | Proposed R1 signed-size bounds, regenerated in memory and checked by `FleetMetadataSizeTests.cs`; not admitted wire records. Empty `records`/`knownDifferences` keep generic replayers compatible. The generator is authoritative; update these measured expectations deliberately when it changes. |
+| `registry-fields.json` | Hand-maintained S-N2c fixtures: optional strict UTC-second starts, count-relative totals, ended omission/empty/drop, expiry erasure and offline metadata/replay. `RegistryFieldsVectorTests.cs` replays all sections; the PWA signed reader replays `validation` only. PWA lifecycle/stream integration is follow-up under [2969](https://github.com/danswett/agent-bridge/issues/2969); Apple has no registry harness and remains parked under [1882](https://github.com/danswett/agent-bridge/issues/1882). |
 | `noise-ik-p256.json` | Not records: the channel's Noise IK handshake (#603) with fixed keys (spike S2's), each message and the transport messages after it, byte for byte. `NoiseTests.cs` in `tests/AgentBridge.Transport.Tests` writes it, and `pwa/test/unit/channels.test.mjs` replays it with WebCrypto |
 | `session-patches.json` | The recorded sessions in `tests/fixtures` as a subscriber that asked for patches is sent them: the snapshot's upsert, then each `session.patch` with the session the client must then hold |
+| `role-claim.json` | Not records: a role holder claim's canonical bytes, signing input and refusal codes ([role-ids.md](../../design/role-ids.md), slice 1). `RoleClaimVectorTests.cs` replays it. |
 | `roster.json` | Not records: the signed device roster's encoding ([devices.md](../devices.md), #55): framing, keys, ids, entries and the code each refused one gets, presence assertions, enrollment values, and the v3 (capSign) genesis bytes, T3 transcript and key collisions. `RosterVectorTests.cs` in `tests/AgentBridge.Roster.Tests` writes it, and `pwa/test/unit/roster-vectors.test.mjs` replays it |
 | `roster-state.json` | Not records: the roster's acceptance rule and state ([devices.md](../devices.md), #55): the §10 scenarios as entries offered in order, each verdict and refusal code, and the state a verifier then applies. `RosterStateVectorTests.cs` in `tests/AgentBridge.Roster.Tests` writes it, and `pwa/test/unit/roster-state.test.mjs` replays it through the PWA's port of the rule |
 | `roster-commands.json` | Not records: the roster's vetoes, person commands and head attestations ([devices.md](../devices.md), #55): each case's parser refusal or check code against one roster, and an attestation's key, message and MAC beside a signed command's under the same key. `RosterCommandTests.cs` in `tests/AgentBridge.Roster.Tests` writes it, and `pwa/test/unit/roster-commands.test.mjs` replays it |
+| `order-records.json` | Order plaintext and K2 sealed objects ([order-records.md](../order-records.md), #759 S2), replayed by `order-record.test.mjs` and `record-seal.test.mjs`; order writer aging/fit remains next. Marker codec/refusals, max-merge, ended-first fit and worst-case sealed sizing: `marker-record.test.mjs`. With `UPDATE_PROTOCOL_VECTORS=1`, only `record-seal.test.mjs` regenerates both sealed and marker sections in one atomic replacement, preserving the order fixture bytes. |
+| `account-key.json` | Not records: [account-key.md](../account-key.md), #759 K1: epoch manifest signature, record HKDF and ephemeral-static device wrap. WebCrypto reference `pwa/test/unit/account-key.test.mjs` replays the committed bytes; only `UPDATE_PROTOCOL_VECTORS=1` regenerates them. Fixed keys are public test-only values. |
 
 ## Shape
 
@@ -74,6 +91,15 @@ once. For example, the question an answer answers. A vector is named `<Record>/<
 
 `"direction": "local"` covers in-memory delivery helpers, read strictly by C# rather than as
 host channel records. Their JSON examples do not expose `ReplyRequest.Sender` on the wire.
+It also covers the dormant remote-config parser results in `manage.json`, not their signed
+wire arguments: `unset` omits the parsed nullable `value`, while signed arguments require an
+explicit `operation`. No receiver or PWA controls are enabled.
+
+`delivery.json` also covers the local `RelayMessageCorrelation` and typed receipt helpers
+([S1](../../design/relay-store-and-forward-slices.md)). These are parsed results, not
+the `message-result` wire shape. The abstract `RelayMessageReceipt` uses a concrete
+test-only replay carrier; production serialization is unchanged. The PWA does not yet
+consume these helpers and lists that disposition in its replay table.
 
 `knownDifferences` lists each place where an implementation does not yet do what a vector says,
 with the issue that decides which side moves:
@@ -120,7 +146,8 @@ replay until its entry goes.
 
 ## Payload size report
 
-Run `pwsh docs/protocol/vectors/report-payload-sizes.ps1` from the repository root.
+Run `dotnet run --project tools\AgentBridge.Quality -- payload-sizes` from the repository root
+(use `tools/AgentBridge.Quality` on Unix). The command is native .NET; it starts no PowerShell process.
 The read-only report prints each record type's minimum and maximum serialized UTF-8
 bytes and vector count as tab-separated columns, sorted by ordinal record name.
 It measures the compact `json` payloads in both `valid` and `refused`, not the
@@ -129,7 +156,7 @@ relaxed JSON escaping. Non-record fixtures (such as Noise and roster vectors) ar
 not message types and are excluded. Invalid JSON or malformed record vectors fail
 with the file name, before any report is printed.
 
-Use `-VectorPath <folder>` to measure another vector folder. This is measurement
+Use `--vector-path <folder>` to measure another vector folder. This is measurement
 only: there is no byte budget or CI gate.
 
 ## Regenerating

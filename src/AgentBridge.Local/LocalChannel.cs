@@ -38,6 +38,9 @@ public sealed class LocalChannel : IClientChannel
     public bool IsOpen => !closed.Task.IsCompleted;
     public Task Closed => closed.Task;
     public Exception? CloseReason => closeReason;
+    // Where a reply that could not be sent is said (the server's log); null on a client's own end.
+    internal Action<string>? Log { get; set; }
+    internal TimeProvider Time { get; set; } = TimeProvider.System;
     public ChannelReader<ChannelEvent> Events => events.Reader;
 
     internal LocalChannel(Stream stream, string peerId, string peerName, string peerKind,
@@ -65,6 +68,8 @@ public sealed class LocalChannel : IClientChannel
     public async Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
     {
         ThrowIfClosed();
+        var watch = op == LaunchWatch.Op && timeout is null
+            ? LaunchWatch.Read(JsonSerializer.SerializeToElement(data, json)).Deadline : (DateTimeOffset?)null;
         var id = Interlocked.Increment(ref nextRequest);
         var tcs = new TaskCompletionSource<(JsonElement, long)>(TaskCreationOptions.RunContinuationsAsynchronously);
         pending[id] = tcs;
@@ -77,7 +82,14 @@ public sealed class LocalChannel : IClientChannel
             // stream, while its own write is still completing: that write then fails though the host served the request and its answer is in.
             // The answer is the outcome; a failure with no answer in is the call's own, as ever.
             catch (Exception e) when (e is IOException or ObjectDisposedException && tcs.Task.IsCompletedSuccessfully) { }
-            return await tcs.Task.WaitAsync(timeout ?? TimeSpan.FromSeconds(15), ct);
+            if (watch is { } deadline)
+            {
+                var now = Time.GetUtcNow();
+                if (deadline < now) { deadline = now; }
+                return await LaunchWatch.UntilAsync(tcs.Task, deadline > DateTimeOffset.MaxValue - LaunchWatch.ReplyMargin
+                    ? DateTimeOffset.MaxValue : deadline + LaunchWatch.ReplyMargin, Time, ct);
+            }
+            return await tcs.Task.WaitAsync(timeout ?? TimeSpan.FromSeconds(15), Time, ct);
         }
         finally
         {
@@ -186,12 +198,13 @@ public sealed class LocalChannel : IClientChannel
     {
         byte[] reply;
         Func<IProtocolChannel, Task>? then = null;
+        var runsIfUnsent = false;
         var served = new ServedRequest(id, Serialize, b => SendAsync(b, default));
         ServedRequest.Enter(served);
         try
         {
             var result = await handler!(this, op, data);
-            if (result is ChannelReply r) { (result, then) = (r.Result, r.Then); }
+            if (result is ChannelReply r) { (result, then, runsIfUnsent) = (r.Result, r.Then, r.RunsIfUnsent); }
             reply = Serialize(result is null ? new { re = id, ok = false, error = $"unknown op {op}" } : new { re = id, ok = true, result });
             if (reply.Length > Frames.MaxMessageBytes)
             {
@@ -213,7 +226,13 @@ public sealed class LocalChannel : IClientChannel
             await SendAsync(reply, default);
             sent = true;
         }
-        catch (Exception e) when (e is IOException or MessageTooLargeException or ObjectDisposedException) { return; }
+        catch (Exception e) when (e is IOException or MessageTooLargeException or ObjectDisposedException)
+        {
+            // The client did not get its answer (it hung up first, or its pipe broke). What it asked for was accepted, though: an action (a Stop, a
+            // Restart, a Leave) still runs, and the failure is said (#4134). Any other follow-up needs its response on the wire first.
+            Log?.Invoke($"local pipe: the reply to {op} could not be sent ({e.GetType().Name}); {(then is not null && runsIfUnsent ? "its action runs anyway" : "nothing follows it")}");
+            if (!runsIfUnsent) { then = null; }
+        }
         finally { served.Responded(sent); }
         if (then is null) { return; }
         try { await then(this); }

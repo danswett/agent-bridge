@@ -1,0 +1,5 @@
+{"Order":0,"Args":["--origin"],"Code":null,"Text":"--origin needs a value.","Usage":[
+  "  smoke-app-domain [--origin URL] [--relay URL] [--relay-only]",
+  "      Read-only PWA domain checks: CORS, page, manifest, worker, spikes and redirect.",
+  ""
+]}

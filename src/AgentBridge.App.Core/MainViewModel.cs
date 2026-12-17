@@ -100,7 +100,7 @@ public sealed partial class MainViewModel : Observable
     HostConnection host => local.Host;
 
     public bool Connected => host.State == LinkState.Connected;
-    public bool Empty => Connected && Sessions.Count == 0;
+    public bool Empty => Connected && Sessions.Count == 0 && TrailingGroupHeaders.All(h => h.Count == 0);  // folded rows are still sessions
     public string EmptyText => SelectedMachine?.Key is { } key && key != Machine.LocalKey
         ? $"No agent sessions on {MachineOf(key)?.Name ?? "that machine"} right now."
         : machines.Count > 1 && SelectedMachine?.Key is null
@@ -297,9 +297,9 @@ public sealed partial class MainViewModel : Observable
 
     // Each machine's rows as last drawn: whether they can be acted on, and whether it is away
     // (offline, or its link down) and so says so.
-    readonly Dictionary<Machine, (bool Current, bool Offline, bool Connected)> currency = [];
+    readonly Dictionary<Machine, (bool Current, bool Offline, bool Connected, bool SnapshotCurrent)> currency = [];
 
-    static (bool Current, bool Offline, bool Connected) CurrencyOf(Machine m) => (m.Current, m.Offline, m.Host.State == LinkState.Connected);
+    static (bool Current, bool Offline, bool Connected, bool SnapshotCurrent) CurrencyOf(Machine m) => (m.Current, m.Offline, m.Host.State == LinkState.Connected, m.SnapshotCurrent);
 
     // A machine left the relay's presence or came back (Fleet), its link went or came, or a snapshot
     // began or confirmed its rows (#269): its cards say whether they can be acted on, Needs you and
@@ -619,6 +619,7 @@ public sealed partial class MainViewModel : Observable
     // Every second, on the UI thread.
     public void Tick()
     {
+        ReleaseRecent();
         foreach (var m in machines) { m.Toasts?.Tick(); }
         foreach (var o in OfflineMachines) { o.Tick(); }
         SyncBanner();

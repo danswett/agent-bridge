@@ -102,9 +102,12 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
     {
         Repository(configuration);
 
-        var result = await Service(isolated).LaunchAsync(Request(), peer);
+        var service = Service(isolated);
+        var result = await service.LaunchAsync(Request(), peer);
 
         Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        Assert.Equal(peer.StartsWith("agent:", StringComparison.Ordinal),
+            service.IsAgentLaunched(result.Session!, source.ProcessOf(result.Session!)));
         var directory = Assert.Single(starter.Specs).WorkingDirectory;
         if (isolated) { Assert.True(Worktrees.IsManaged(directory)); Assert.NotEqual(app, directory); }
         else { Assert.Equal(app, directory); }
