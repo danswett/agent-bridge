@@ -172,6 +172,104 @@ public sealed class RecordFramesTests
         Assert.Equal(!duplicate && size <= Wire.MaxRecordFrame, received);
     }
 
+    // A scripted relay: after the handshake, script talks to the client's socket directly.
+    static async Task<(WebApplication Relay, RelayClient Client)> Scripted(Func<WebSocket, Task> script)
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+        var relay = builder.Build();
+        relay.UseWebSockets();
+        relay.Map("/v1/ws", async (HttpContext ctx) =>
+        {
+            using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
+            using var hello = JsonDocument.Parse((await Wire.ReceiveAsync(ws, Wire.MaxControl, default))!.Value.Data);
+            using var eph = P256KeyPair.Generate();
+            await ws.SendAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "challenge", eph = Wire.Hex(eph.Public), nonce = Wire.Hex(new byte[32]), account = "1" }), WebSocketMessageType.Text, true, default);
+            await Wire.ReceiveAsync(ws, Wire.MaxControl, default);
+            var device = Wire.DeviceId(Wire.Unhex(hello.RootElement.GetProperty("pub").GetString()!));
+            await ws.SendAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "ready", device, account = "1", login = "x" }), WebSocketMessageType.Text, true, default);
+            await script(ws);
+        });
+        await relay.StartAsync();
+        using var key = P256KeyPair.Generate();
+        return (relay, await RelayClient.ConnectAsync(new Uri(relay.Urls.First()), "t", key, "client", "phone"));
+    }
+
+    static async Task<(byte[] Raw, JsonElement Frame)> Next(WebSocket ws)
+    {
+        var data = (await Wire.ReceiveAsync(ws, Wire.MaxRecordFrame, default))!.Value.Data;
+        return (data, JsonDocument.Parse(data).RootElement);
+    }
+
+    static Task Reply(WebSocket ws, object frame) => ws.SendAsync(JsonSerializer.SerializeToUtf8Bytes(frame), WebSocketMessageType.Text, true, default);
+
+    [Fact]
+    public async Task RecordGetAsync_returns_the_relays_version_and_body()
+    {
+        var (relay, client) = await Scripted(async ws =>
+        {
+            var (_, get) = await Next(ws);
+            Assert.Equal(("records.get", "order", "default"), (get.GetProperty("t").GetString(), get.GetProperty("kind").GetString(), get.GetProperty("id").GetString()));
+            await Reply(ws, new { t = "records.get-result", request = get.GetProperty("request").GetInt64(), error = (string?)null, version = 3, size = 4, body = "AAECAw==" });
+            await Wire.ReceiveAsync(ws, Wire.MaxControl, default);
+        });
+        await using var _ = relay;
+        await using var __ = client;
+        var r = await client.RecordGetAsync("order", "default");
+        Assert.Null(r.Error);
+        Assert.Equal(3, r.Version);
+        Assert.Equal(new byte[] { 0, 1, 2, 3 }, r.Body);
+    }
+
+    [Fact]
+    public async Task RecordPutAsync_leads_with_its_type_and_returns_a_conflicts_current_version()
+    {
+        var (relay, client) = await Scripted(async ws =>
+        {
+            var (raw, put) = await Next(ws);
+            Assert.StartsWith("{\"t\":\"records.put\",", Encoding.UTF8.GetString(raw));
+            Assert.Equal(2, put.GetProperty("expectedVersion").GetInt64());
+            Assert.Equal(new byte[] { 0, 255, 128 }, put.GetProperty("body").GetBytesFromBase64());
+            await Reply(ws, new { t = "records.put-result", request = put.GetProperty("request").GetInt64(), error = "conflict", version = 5, body = (string?)null });
+            await Wire.ReceiveAsync(ws, Wire.MaxControl, default);
+        });
+        await using var _ = relay;
+        await using var __ = client;
+        Assert.Equal(new RecordResult("conflict", 5, null), await client.RecordPutAsync("order", "default", 2, [0, 255, 128]));
+    }
+
+    [Fact]
+    public async Task A_record_reply_of_the_wrong_type_is_ignored_and_odd_fields_read_leniently()
+    {
+        var (relay, client) = await Scripted(async ws =>
+        {
+            var request = (await Next(ws)).Frame.GetProperty("request").GetInt64();
+            await Reply(ws, new { t = "records.put-result", request, error = (string?)null, version = 9 });
+            await Reply(ws, new { t = "records.get-result", request, error = 7, version = -4, body = "not-base64" });
+            await Wire.ReceiveAsync(ws, Wire.MaxControl, default);
+        });
+        await using var _ = relay;
+        await using var __ = client;
+        var stray = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Unhandled += j => stray.TrySetResult(j.GetProperty("t").GetString());
+        Assert.Equal(new RecordResult(null, 0, null), await client.RecordGetAsync("order", "default"));
+        Assert.Equal("records.put-result", await stray.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
+    public async Task Pending_record_requests_fail_when_the_connection_ends()
+    {
+        var (relay, client) = await Scripted(async ws =>
+        {
+            await Next(ws);
+            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, null, default);
+        });
+        await using var _ = relay;
+        await using var __ = client;
+        await Assert.ThrowsAsync<IOException>(() => client.RecordGetAsync("order", "default").WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
