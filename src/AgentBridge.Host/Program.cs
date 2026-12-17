@@ -844,6 +844,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // Clear and send (#804): the same approved devices, and off unless replies.clearAndSend is confirm.
     // #6866 step 4: a session launched into a catalog role claims its seat through this (the launch hook, LANE-NATIVE).
     using var roleSeats = new AgentBridge.Host.Fleet.RoleSeatClient(log: Log);
+    // The launch-request index (launchIndexV1): this host's remote launches, opened as caller and published as target.
+    using var launchIndex = new AgentBridge.Host.Fleet.LaunchIndexPublisher(() => launcher.LaunchStatuses(), () => Wire.DeviceId(identity.Key.Public), log: Log);
     var replyClear = new ReplyClearConfirmations(identity.Key, settings.ClearAndSend,
         EscapedApprovals.Devices(settings.EscapedApprovalDevices, () => launcher.RemoteFolderTrust, () => launcher.TrustDevices), Log) { Trust = trustedPeers };
     // Before the connector, which launches from the card through it.
@@ -1291,7 +1293,7 @@ async Task<int> ServeAsync(HostHandover handover)
         var slotResponder = new AgentBridge.Host.Lite.LaunchSlotResponder(grantCredentials, liteMode, hostSigner) { Log = Log };
         service.LaunchSlotResponder = slotResponder;
         remoteLaunch = new AgentBridge.Host.Lite.FleetRemoteLaunchSender(liteLink, grantCredentials, liteMode, hostSigner, audit: agentAudit)
-            { AvailabilityRoster = liteFleetRoster, SlotResponder = slotResponder, Log = Log, RosterRefused = rosterStats.RosterRefused };
+            { AvailabilityRoster = liteFleetRoster, SlotResponder = slotResponder, Log = Log, RosterRefused = rosterStats.RosterRefused, IndexOpen = launchIndex.OpenAsync };
         var (grantRequests, grantRequestsProblem) = homeAssistant is { } ha ? (ha.LaunchRequests, ha.LaunchRequestsProblem)
             : AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(identity.Folder, hostMeter.Time.For("LaunchRequestStore"), Log);
         grantPipe = new AgentPipeLaunch(identity.Folder, grantCredentials, service, agentAudit, grantRequests, grantRequestsProblem,
@@ -1510,6 +1512,7 @@ async Task<int> ServeAsync(HostHandover handover)
             escapedApprovals.Attach(relay);
             replyClear.Attach(relay);
             roleSeats.Attach(relay);
+            launchIndex.Attach(relay);
             updates.Attach(relay);
             manage.Attach(relay);
             Log($"connected as {relay.Login} on {relayUri.Host}{(reconnects > 0 ? $", reconnect {reconnects}" : "")}");
@@ -1611,6 +1614,7 @@ async Task<int> ServeAsync(HostHandover handover)
             escapedApprovals.Attach(null);
             replyClear.Attach(null);
             roleSeats.Attach(null);
+            launchIndex.Attach(null);
             updates.Attach(null);
             manage.Attach(null);
         }
