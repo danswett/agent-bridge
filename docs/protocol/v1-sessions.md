@@ -1523,6 +1523,11 @@ so every reply fits the 48 KiB message cap. Metadata is never carried over. Othe
 A malformed request (a bad session id, or a `ref` without `@` or too long) fails. A host
 keeps the last 64 pictures, keyed by file, size and time written.
 
+Only a Windows host offers it: the picture is made with the Windows Imaging Component, so it
+reads the formats the machine has codecs for (PNG, JPEG, GIF, BMP always; WebP or HEIC only
+with the system codec, else `not-found`). An image over 64 megapixels is `too-large` without
+being decoded. EXIF orientation is not applied, so a rotated phone photo shows as stored.
+
 ### `session.stop`
 
 Ends a session, as agent-ha-bridge's End session button does. Request `data`:
