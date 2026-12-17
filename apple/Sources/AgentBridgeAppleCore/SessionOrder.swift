@@ -77,23 +77,35 @@ public struct UserDefaultsSessionOrderStorage: SessionOrderStorage {
 ///     name, then your order. Each sorts within Pinned and within the rest.
 ///
 /// Kept on this device, saved on each change. Storage that can't be read or written falls back
-/// to Most recent: an order that can't be kept would be lost at the next start. Groups (#767),
-/// roaming (#759), Ended and unread are later slices.
+/// to Most recent: an order that can't be kept would be lost at the next start. Groups (#767)
+/// are src/AgentBridge.App.Core/SessionGroups.cs's; roaming (#759), Ended and unread are later slices.
 public final class SessionOrder {
     /// Rows remembered whose sessions aren't shown now, bounded so the record never grows without end.
     static let maxKeys = 300
     static let storageKey = "agent-bridge.app.order"
+    static let maxGroups = 32
+    static let day: TimeInterval = 86400
 
-    /// The record kept, in pwa/js/session-order.js's shape.
+    /// The record kept, in pwa/js/session-order.js's shape. groupRecords ({groups, membership})
+    /// is written beside it from the register maps, which keep the groups' order.
     private struct State: Codable {
         var sort: SessionSort = .yours
         var pinned: [String] = []
         var order: [String] = []
+        /// When each grouped row was last listed, in ms since 1970, to forget it 30 days on.
+        var groupListed: [String: Int64] = [:]
+        /// This device's tag on its register writes, made at the first.
+        var groupDeviceTag: String?
+        /// This device's collapsed groups (session-order-roaming.md §3): never in groupRecords.
+        var collapsedGroups: [String] = []
     }
 
     private let storage: (any SessionOrderStorage)?
+    private let now: () -> Date
     public private(set) var failure = SessionOrderFailure.none
     private var state = State()
+    private var groupRegisters = RegisterMap()
+    private var memberRegisters = RegisterMap()
     private var activity: [String: (session: BridgeSession, at: String)] = [:]
     /// What the last arrange showed: moves are among the rows on screen, not rows remembered.
     private var shownPinned: [String] = []
@@ -101,11 +113,13 @@ public final class SessionOrder {
     /// Rows shown whose machine hasn't sent its whole list: they have no place yet.
     private var pending: Set<String> = []
 
-    /// storage: where the order is kept, or nil to keep it only while the app runs.
-    public init(storage: (any SessionOrderStorage)? = nil) {
+    /// storage: where the order is kept, or nil to keep it only while the app runs. now: the clock
+    /// a deletion's tombstone and a row's listing time read.
+    public init(storage: (any SessionOrderStorage)? = nil, now: @escaping () -> Date = Date.init) {
         self.storage = storage
+        self.now = now
         do {
-            state = try Self.read(storage?.load(Self.storageKey))
+            (state, groupRegisters, memberRegisters) = try Self.read(storage?.load(Self.storageKey))
         } catch {
             failure = .loadFailed
             state.sort = .recent
@@ -114,9 +128,10 @@ public final class SessionOrder {
 
     /// A stored record, sanitised as pwa/js/session-order.js's read() does: what isn't readable
     /// is left out, fields it doesn't know are dropped, and a sort it doesn't know is Your order.
-    private static func read(_ raw: String?) -> State {
-        let json = try? JSONSerialization.jsonObject(with: Data((raw ?? "").utf8))
-        let record = json as? [String: Any] ?? [:]
+    /// Registers are cleaned as SessionGroups.cs's constructor cleans them.
+    private static func read(_ raw: String?) -> (State, RegisterMap, RegisterMap) {
+        let data = Data((raw ?? "").utf8)
+        let record = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         func strings(_ field: String) -> [String] {
             var seen = Set<String>()
             let list = (record[field] as? [Any] ?? []).compactMap { $0 as? String }
@@ -125,15 +140,34 @@ public final class SessionOrder {
         let pinned = strings("pinned")
         let pins = Set(pinned)
         let sort = (record["sort"] as? String).flatMap(SessionSort.init(rawValue:)) ?? .yours
-        return State(sort: sort, pinned: pinned, order: strings("order").filter { !pins.contains($0) })
+        var state = State(sort: sort, pinned: pinned, order: strings("order").filter { !pins.contains($0) })
+        let records = (try? JSONDecoder().decode(JSONValue.self, from: data))?["groupRecords"]
+        var groups = RegisterMap(records?["groups"], order: raw)
+        // A live group needs a usable name, as the PWA reads it.
+        for key in groups.keys where groups[key]?.tombstone == false && !Self.usable(groups[key]?.value) {
+            groups[key] = nil
+        }
+        let live = Set(groups.keys.filter { groups[$0]?.tombstone == false })
+        for (key, value) in record["groupListed"] as? [String: Any] ?? [:] {
+            if let ms = value as? Double, ms.isFinite, ms.rounded() == ms, abs(ms) < 9e15 {
+                state.groupListed[key] = Int64(ms)
+            }
+        }
+        let tag = record["groupDeviceTag"] as? String ?? ""
+        state.groupDeviceTag = tag.count == 32 && tag.allSatisfy { "0123456789abcdef".contains($0) } ? tag : nil
+        state.collapsedGroups = strings("collapsedGroups").filter(live.contains)
+        return (state, groups, RegisterMap(records?["membership"]))
     }
 
     private func save() {
         // A failed read left fallback state, not the person's saved order. Never overwrite it.
         guard failure != .loadFailed, let storage else { return }
+        let live = Set(groups.map(\.id))
+        state.collapsedGroups.removeAll { !live.contains($0) }
         do {
-            let data = try JSONEncoder().encode(state)
-            try storage.save(String(decoding: data, as: UTF8.self), forKey: Self.storageKey)
+            let text = try String(decoding: JSONEncoder().encode(state), as: UTF8.self)
+            let records = #"{"groups":\#(groupRegisters.json),"membership":\#(memberRegisters.json)}"#
+            try storage.save(#"{"groupRecords":\#(records),"# + text.dropFirst(), forKey: Self.storageKey)
             failure = .none
         } catch {
             // The list says Most recent rather than pretend. Recovery enables Your order
@@ -253,13 +287,17 @@ public final class SessionOrder {
         save()
     }
 
-    /// The shown rows a row moves among. Groups (#767) will narrow Sessions to the row's own group.
+    /// The shown rows a row moves among: Pinned, or the rows of its own group.
     private func shownGroup(_ key: String) -> [String]? {
-        shownPinned.contains(key) ? shownPinned : shownSessions.contains(key) ? shownSessions : nil
+        if shownPinned.contains(key) {
+            return shownPinned
+        }
+        let id = groupOf(key)
+        return shownSessions.contains(key) ? shownSessions.filter { groupOf($0) == id } : nil
     }
 
     /// Whether a row on screen can move by one (-1 up, 1 down) within its group: not a row its
-    /// machine hasn't finished sending, nor past one.
+    /// machine hasn't finished sending, nor past one. Crossing a group's edge is #767's A2b.
     public func canMove(_ key: String, by delta: Int) -> Bool {
         guard sort == .yours, !pending.contains(key), let group = shownGroup(key),
               let index = group.firstIndex(of: key) else { return false }
@@ -296,11 +334,14 @@ public final class SessionOrder {
     }
 
     /// A drag: the row goes before (or after) the target row, and into the target's group, so a
-    /// row dragged among the pinned ones is pinned.
+    /// row dragged among the pinned ones is pinned. Unpinned rows don't change group by a drag.
     @discardableResult
     public func place(_ key: String, near target: String, after: Bool = false) -> Bool {
         guard sort == .yours, key != target, shownGroup(key) != nil, shownGroup(target) != nil,
               !pending.contains(key), !pending.contains(target) else { return false }
+        if !isPinned(key), !isPinned(target), groupOf(key) != groupOf(target) {
+            return false
+        }
         insert(key, near: target, after: after)
         return true
     }
@@ -349,6 +390,141 @@ public final class SessionOrder {
         state.pinned.removeAll(where: gone)
         if state.order.count + state.pinned.count != before {
             save()
+        }
+    }
+}
+
+// MARK: - Groups (#767), rule for rule src/AgentBridge.App.Core/SessionGroups.cs
+
+extension SessionOrder {
+    /// The groups, in the order they were made.
+    public var groups: [SessionGroup] {
+        groupRegisters.keys.compactMap { id in
+            guard let group = groupRegisters[id], !group.tombstone, Self.usable(group.value),
+                  let name = group.value else { return nil }
+            return SessionGroup(id: id, name: name)
+        }
+    }
+
+    /// A row's group; nil (Sessions) when it has none, or its group was deleted.
+    public func groupOf(_ key: String) -> String? {
+        guard let member = memberRegisters[key], !member.tombstone, let id = member.value,
+              let group = groupRegisters[id], !group.tombstone, Self.usable(group.value) else { return nil }
+        return id
+    }
+
+    /// How many of the rows the last arrange showed unpinned are in each group.
+    public func groupCounts() -> [String: Int] {
+        var counts = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, 0) })
+        for key in shownSessions {
+            if let id = groupOf(key) {
+                counts[id, default: 0] += 1
+            }
+        }
+        return counts
+    }
+
+    static func usable(_ name: String?) -> Bool {
+        guard let name else { return false }
+        return !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && name.unicodeScalars.count <= 40
+    }
+
+    /// A name trimmed and checked: 1 to 40 characters, not a section's, and not another group's
+    /// ignoring case. except: the group being renamed.
+    @discardableResult
+    public func validateGroupName(_ name: String, except: String? = nil) throws -> String {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.unicodeScalars.count <= 40 else { throw SessionGroupError.nameLength }
+        let taken = ["Pinned", "Sessions", "Ended"] + groups.filter { $0.id != except }.map(\.name)
+        if taken.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+            throw SessionGroupError.nameTaken
+        }
+        return clean
+    }
+
+    /// A new group, listed after the others. Returns its id.
+    @discardableResult
+    public func createGroup(_ name: String) throws -> String {
+        let clean = try validateGroupName(name)
+        guard groups.count < Self.maxGroups else { throw SessionGroupError.tooManyGroups }
+        let id = UUID().uuidString.lowercased()
+        write(member: false, id, clean)
+        save()
+        return id
+    }
+
+    public func renameGroup(_ id: String, to name: String) throws {
+        try requireGroup(id)
+        try write(member: false, id, validateGroupName(name, except: id))
+        save()
+    }
+
+    /// Puts a row in a group, or in none (nil). A row that changes group goes to the top of the
+    /// unpinned rows, as a new one does.
+    public func setGroup(_ key: String, _ id: String?) throws {
+        guard !key.isEmpty else { throw SessionGroupError.emptyKey }
+        if let id {
+            try requireGroup(id)
+        }
+        guard groupOf(key) != id else { return }
+        write(member: true, key, id)
+        state.groupListed[key] = id == nil ? nil : nowMs
+        if !isPinned(key) {
+            state.order.removeAll { $0 == key }
+            state.order.insert(key, at: 0)
+        }
+        save()
+    }
+
+    /// Its unpinned members return together to the top of the rest, in their order.
+    public func deleteGroup(_ id: String) throws {
+        try requireGroup(id)
+        let members = memberRegisters.keys.filter { groupOf($0) == id }
+        let lifted = Set(members)
+        state.order = state.order.filter(lifted.contains) + state.order.filter { !lifted.contains($0) }
+        for key in members {
+            write(member: true, key, nil)
+            state.groupListed[key] = nil
+        }
+        write(member: false, id, nil, tombstone: true)
+        save()
+    }
+
+    /// Collapse is this device's (session-order-roaming.md §3), never in the group registers.
+    public func isGroupCollapsed(_ id: String) -> Bool {
+        state.collapsedGroups.contains(id) && groups.contains { $0.id == id }
+    }
+
+    public func setGroupCollapsed(_ id: String, _ collapsed: Bool) throws {
+        try requireGroup(id)
+        state.collapsedGroups.removeAll { $0 == id }
+        if collapsed {
+            state.collapsedGroups.append(id)
+        }
+        save()
+    }
+
+    private func requireGroup(_ id: String) throws {
+        guard groups.contains(where: { $0.id == id }) else { throw SessionGroupError.noSuchGroup }
+    }
+
+    private var nowMs: Int64 {
+        Int64((now().timeIntervalSince1970 * 1000).rounded(.down))
+    }
+
+    /// A register written by this device, with a counter above every one it has seen.
+    private func write(member: Bool, _ key: String, _ value: String?, tombstone: Bool = false) {
+        let counters = (groupRegisters.registers + memberRegisters.registers).map(\.counter)
+        if state.groupDeviceTag == nil {
+            state.groupDeviceTag = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        }
+        let day = tombstone ? Int64((now().timeIntervalSince1970 / Self.day).rounded(.down)) : nil
+        let register = GroupRegister(value: value, counter: (counters.max() ?? 0) + 1,
+                                     deviceTag: state.groupDeviceTag ?? "", tombstone: tombstone, day: day)
+        if member {
+            memberRegisters[key] = register
+        } else {
+            groupRegisters[key] = register
         }
     }
 }
