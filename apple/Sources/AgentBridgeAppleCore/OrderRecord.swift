@@ -1,12 +1,15 @@
 import Foundation
+
 /// OrderMerge.cs's merge form: registers by "host\nsession", or id for groups; a row's value is its key.
 struct OrderState: Equatable {
     var rows: [String: GroupRegister] = [:], membership: [String: GroupRegister] = [:]
     var groups: [String: GroupRegister] = [:]
 }
+
 struct OrderRecordError: Error, Equatable {
     let code: String
 }
+
 /// The order record plaintext (order-records.md) as OrderRecord.cs, and its merge as OrderMerge.cs.
 enum OrderRecord {
     /// OrderTransport.Id on Windows and the PWA's; the spec's table says `yours`.
@@ -15,6 +18,7 @@ enum OrderRecord {
     private static var maps: [(String, WritableKeyPath<OrderState, [String: GroupRegister]>)] {
         [("r", \.rows), ("m", \.membership), ("g", \.groups)]
     }
+
     static func ordinal(_ a: String, _ b: String) -> Bool { a.utf16.lexicographicallyPrecedes(b.utf16) }
     private static func refuse(_ code: String) -> OrderRecordError { OrderRecordError(code: code) }
     /// Reads a record into its merge form, refusing it with ParseOrder's code in ParseOrder's order.
@@ -70,11 +74,13 @@ enum OrderRecord {
         guard usedDevices.count == devices.count, usedHosts.count == hosts.count else { throw refuse("unused") }
         return state
     }
+
     private static func fields(_ node: JSONNode, _ names: Set<String>) throws {
         guard let pairs = node.pairs else { throw refuse("bad-shape") }
         if pairs.contains(where: { !names.contains($0.0) }) { throw refuse("unknown-field") }
         if names.contains(where: { name in !pairs.contains { $0.0 == name } }) { throw refuse("missing-field") }
     }
+
     private static func table(_ node: JSONNode?, _ valid: (String) -> Bool) throws -> [String] {
         guard case let .array(items)? = node else { throw refuse("bad-shape") }
         guard items.count <= 64 else { throw refuse("limit") }
@@ -85,6 +91,7 @@ enum OrderRecord {
         }
         return list
     }
+
     private static func rowHost(_ key: String, hosts: Int) throws -> (Int, String) {
         let units = Array(key.utf16)
         guard let at = units.firstIndex(of: 10), at > 0 else { throw refuse("bad-key") }
@@ -95,25 +102,30 @@ enum OrderRecord {
         guard let host = Int(index), host < hosts else { throw refuse("index") }
         return (host, session)
     }
+
     private static func isHex(_ byte: UInt8) -> Bool { (48 ... 57).contains(byte) || (97 ... 102).contains(byte) }
     private static func fractional(_ text: String?) -> Bool {
         guard let bytes = text?.utf8, (1 ... 32).contains(bytes.count) else { return false }
         return bytes.allSatisfy { (48 ... 57).contains($0) || (97 ... 122).contains($0) }
     }
+
     static func uuid(_ text: String?) -> Bool {
         guard let bytes = text.map({ Array($0.utf8) }), bytes.count == 36 else { return false }
         return bytes.indices.allSatisfy { [8, 13, 18, 23].contains($0) ? bytes[$0] == 45 : isHex(bytes[$0]) }
     }
+
     /// C0 and C1 controls; JSONReader reads a lone surrogate as U+0000, so it is refused here, as text.
     private static func badText(_ text: String) -> Bool {
         text.unicodeScalars.contains { $0.value < 32 || (127 ..< 160).contains($0.value) }
     }
+
     /// A group name: 1-40 code points, no controls, nothing trim would remove (Zs, tab, line terminators).
     private static let space = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))
     private static func name(_ text: String?) -> Bool {
         guard let text, (1 ... 40).contains(text.unicodeScalars.count), !badText(text) else { return false }
         return text.unicodeScalars.elementsEqual(text.trimmingCharacters(in: space).unicodeScalars)
     }
+
     /// The canonical record, as FromMergeForm: undated tombstones as of nowDay; with age, over 30 days dropped.
     static func encode(_ state: OrderState, nowDay: Int64, age: Bool = false) -> String {
         let entries = maps.flatMap { map, path in state[keyPath: path].map { (map, $0.key, $0.value) } }
@@ -139,6 +151,7 @@ enum OrderRecord {
         return #"{"d":\#(array(devices)),"g":\#(object("g")),"h":\#(array(hosts)),"m":\#(object("m")),"#
             + #""r":\#(object("r")),"v":1,"x":{"g":\#(object("xg")),"m":\#(object("xm")),"r":\#(object("xr"))}}"#
     }
+
     private static func host(of key: String) -> String { String(key.prefix { $0 != "\n" }) }
     /// JSON.stringify's spelling, as OrderMerge.Quote: short escapes, other controls as \u00xx, the rest as is.
     static func quote(_ text: String) -> String {
@@ -147,6 +160,7 @@ enum OrderRecord {
             short[s.value] ?? (s.value < 32 ? String(format: "\\u%04x", s.value) : String(s))
         }.joined() + "\""
     }
+
     /// Counter, then device tag as bytes, then a tombstone over a value, then the value's JSON text.
     static func compare(_ a: GroupRegister, _ b: GroupRegister, row: Bool) -> Int {
         if a.counter != b.counter { return a.counter < b.counter ? -1 : 1 }
@@ -159,6 +173,7 @@ enum OrderRecord {
         let (x, y) = (text(a), text(b))
         return x.utf16.elementsEqual(y.utf16) ? 0 : ordinal(x, y) ? -1 : 1
     }
+
     /// The winner of two copies, as MergeRegisters: equal tombstones keep the dated one; two days throw.
     static func merge(_ a: GroupRegister?, _ b: GroupRegister?, row: Bool) throws -> GroupRegister? {
         guard let a, let b else { return a ?? b }
@@ -169,6 +184,7 @@ enum OrderRecord {
         }
         return compared >= 0 ? a : b
     }
+
     static func merge(_ a: OrderState, _ b: OrderState) throws -> OrderState {
         var out = a
         for (map, path) in maps {
@@ -178,6 +194,7 @@ enum OrderRecord {
         }
         return out
     }
+
     static func nextCounter(_ state: OrderState) -> Int64 {
         (maps.flatMap { state[keyPath: $0.1].values.map(\.counter) }.max() ?? 0) + 1
     }
@@ -209,9 +226,11 @@ private struct JSONReader {
         skipSpace()
         if at == units.count { return node } else { throw Self.bad }
     }
+
     private mutating func skipSpace() {
         while let c = peek, [0x20, 0x09, 0x0A, 0x0D].contains(c) { (at, canonical) = (at + 1, false) }
     }
+
     private mutating func expect(_ c: UInt16) throws { if peek != c { throw Self.bad } else { at += 1 } }
     private mutating func word(_ text: String) throws { for unit in text.utf16 { try expect(unit) } }
     /// Opens a container: true when it is empty and already closed. `more`: true after a comma.
@@ -221,12 +240,14 @@ private struct JSONReader {
         if peek == close { at += 1 }
         return units[at - 1] == close
     }
+
     private mutating func more(_ close: UInt16) throws -> Bool {
         skipSpace()
         if peek == 0x2C { at += 1; return true }
         try expect(close)
         return false
     }
+
     /// Deeper than OrderRecord.cs reads is refused there as not canonical, before the rest is read.
     private mutating func value(depth: Int) throws -> JSONNode {
         guard depth <= 256 else { throw OrderRecordError(code: "not-canonical") }
@@ -242,26 +263,28 @@ private struct JSONReader {
                 last = raw
                 skipSpace()
                 try expect(0x3A)
-                pairs.append((key, try value(depth: depth + 1)))
+                try pairs.append((key, value(depth: depth + 1)))
             } while try more(0x7D)
             return .object(pairs)
         case 0x5B:
             var items: [JSONNode] = []
             if open(0x5D) { return .array(items) }
-            repeat { items.append(try value(depth: depth + 1)) } while try more(0x5D)
+            repeat { try items.append(value(depth: depth + 1)) } while try more(0x5D)
             return .array(items)
-        case 0x22: return .string(try string().0)
+        case 0x22: return try .string(string().0)
         case 0x74: try word("true"); return .bool(true)
         case 0x66: try word("false"); return .bool(false)
         case 0x6E: try word("null"); return .null
-        default: return .number(try number())
+        default: return try .number(number())
         }
     }
+
     private mutating func digits() -> Int {
         let start = at
         while let c = peek, (0x30 ... 0x39).contains(c) { at += 1 }
         return at - start
     }
+
     /// Canonical as JSON.stringify writes a number: a plain integer, or a fraction with no exponent.
     private mutating func number() throws -> Double {
         let start = at
@@ -278,10 +301,11 @@ private struct JSONReader {
         let text = String(decoding: units[start ..< at], as: UTF16.self)
         guard let value = Double(text) else { throw Self.bad }
         let exact = plain ? abs(value) < 9e18 && String(Int64(value)) == text
-            : value.rounded() != value && !text.contains { $0 == "e" || $0 == "E" } && "\(value)" == text
+            : value.rounded() != value && !text.contains { $0 == "e" || $0 == "E" } && text == "\(value)"
         if !exact { canonical = false }
         return value
     }
+
     /// The string, with lone surrogates as U+0000, and its UTF-16 as read, by which keys are ordered.
     private mutating func string() throws -> (String, [UInt16]) {
         try expect(0x22)
