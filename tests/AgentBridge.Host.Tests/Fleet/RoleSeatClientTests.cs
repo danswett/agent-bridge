@@ -71,7 +71,7 @@ public sealed class RoleSeatClientTests
         public readonly Queue<string?> Renewals = new(), Ends = new();
         public readonly List<string> Sent = [];
         public string? RenewDefault, FirstUnheld, EndReply;
-        public Task? HoldRenew;
+        public Task? HoldRenew, HoldReview;
         public bool RenewUnanswered;
         public int RenewsDone;
 
@@ -80,6 +80,7 @@ public sealed class RoleSeatClientTests
             var m = JsonSerializer.SerializeToElement(message(1));
             var t = m.GetProperty("t").GetString()!;
             Sent.Add(t);
+            if (t.StartsWith("review-", StringComparison.Ordinal) && HoldReview is { } review) { await review; }
             if (t == "seat-renew")
             {
                 if (HoldRenew is { } hold) { await hold; }
@@ -110,6 +111,51 @@ public sealed class RoleSeatClientTests
         var time = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         var relay = new FakeRelay();
         return (time, relay, new RoleSeatClient(time, null, relay.Send));
+    }
+
+    // S4a-2: the review consumer's coordinator is the session this host holds a seat for, and only while that binding is live.
+    [Fact]
+    public async Task The_held_session_is_the_live_binding_only()
+    {
+        var (time, relay, client) = Fake();
+        using var _ = client;
+        Assert.Null(client.HeldSession(Role));
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        Assert.Equal(Session, client.HeldSession(Role));
+        Assert.Null(client.HeldSession("SG Engineering Lead"));
+        // Unconfirmed end: the binding is kept (ending) but no longer held.
+        relay.Ends.Enqueue("unavailable");
+        Assert.Equal("unavailable", await client.EndAsync(Role, Session));
+        Assert.Null(client.HeldSession(Role));
+        Assert.Null(await client.EndAsync(Role, Session));
+        // A renewal stuck in flight keeps the binding, but a whole lease past it is not held.
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        var hold = new TaskCompletionSource();
+        relay.HoldRenew = hold.Task;
+        time.Advance(RoleSeatClient.RenewEvery);
+        await relay.Settle(0);
+        Assert.Equal(Session, client.HeldSession(Role));
+        time.Advance(RoleSeatClient.Lease + TimeSpan.FromSeconds(1));
+        Assert.Null(client.HeldSession(Role));
+        hold.SetResult();
+    }
+
+    // S4a-2: review requests in flight, however many or slow, never hold up a seat renewal.
+    [Fact]
+    public async Task Slow_review_requests_never_queue_a_seat_renewal()
+    {
+        var (_, relay, client) = Fake();
+        using var _ = client;
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        var hold = new TaskCompletionSource();
+        relay.HoldReview = hold.Task;
+        var reviews = Enumerable.Range(0, 3).Select(_ => client.ReviewRequestAsync(id => new { t = "review-read", id })).ToList();
+        var renew = client.RenewAllAsync();
+        Assert.Same(renew, await Task.WhenAny(renew, Task.Delay(TimeSpan.FromSeconds(10))));
+        Assert.Equal(1, relay.Sent.Count(t => t == "review-read"));          // one review request at a time
+        hold.SetResult();
+        await Task.WhenAll(reviews);
+        Assert.Equal(3, relay.Sent.Count(t => t == "review-read"));
     }
 
     // Readers (#7046 at 174cca7e): a renewal refused not-allowed (the registry not yet republished after a reconnect) keeps the
