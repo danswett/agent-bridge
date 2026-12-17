@@ -883,7 +883,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     }
     List<string> ScopeLines() { lock (logged) { return logged.Where(l => l.Contains("agent messaging scope")).ToList(); } }
 
-    // P1 (DSWETT-HOME): an Off the app's switch cannot undo (a config problem) is reported with the reason, so the switch is disabled instead of
+    // P1: an Off the app's switch cannot undo (a config problem) is reported with the reason, so the switch is disabled instead of
     // flipping back after the save is refused; an Off it can undo (remote "off" too, since owner ruling Dec 12) keeps it enabled, and does turn on.
     [Theory]
     [InlineData("""{"agentMessaging":{"remote":"off"}}""", null)]
