@@ -1,6 +1,8 @@
 # The Beta acceptance run (#1185, #736): the real published Beta installer on a fresh hosted
 # Windows runner, x64 and native Arm64. Dispatch only: no pull_request trigger, no cron, no secrets.
 # See quality/lab/beta-acceptance.ps1 for the steps.
+# accept-pwa.mjs now has a fake-host-only driver; steps 4/5 remain NOT RUN until
+# the installed-host handoff lands. It does not install browsers or run that fixture here.
 name: Beta acceptance
 
 on:

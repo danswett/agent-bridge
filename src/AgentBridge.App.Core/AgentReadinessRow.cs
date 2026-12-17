@@ -28,6 +28,7 @@ public sealed class AgentReadinessRow(AgentReadiness agent, bool canManage = fal
     public HookSetup Setup { get; } = setup ?? HookSetups.Of(agent);
     bool Installed => agent.Installation.State == ReadinessState.Working;
     public bool IsInstalled => Installed;
+    public ReadinessState HookState => agent.Hooks.State;
     // A hook from a session started since the bridge began, which is the host's only evidence that
     // the agent's hooks work (not a finished setup).
     public bool HooksWorking => agent.Hooks.State == ReadinessState.Working || agent.LastHookHandledAt is not null;

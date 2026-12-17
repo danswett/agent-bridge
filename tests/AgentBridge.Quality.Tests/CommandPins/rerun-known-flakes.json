@@ -1,0 +1,5 @@
+{"Order":100,"Args":[],"Code":2,"Text":"Give --run-id","Usage":[
+  "  rerun-known-flakes --run-id N [--repository OWNER/REPO] [--dry-run]",
+  "      Re-run failed jobs of main's first red CI attempt only for filed flakes",
+  "      or Windows timeouts; dry run makes no writes. Also accepts -RunId/-Repository/-DryRun."
+]}

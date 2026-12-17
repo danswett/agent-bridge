@@ -1,0 +1,7 @@
+{"Order":12,"Args":[],"Code":2,"Text":"lab-nightly-gate needs --root.","Usage":[
+  "  lab-nightly-gate --root DIR --relay staging|ppe --event-name schedule|workflow_dispatch",
+  "                  --ref refs/heads/main --repository danswett/agent-bridge",
+  "                  --github-run-id ID --run-attempt 1 [--cut vMAJOR.MINOR.PATCH]",
+  "      Offline validation/refusal only: the lab remains HELD by source-owned prerequisites.",
+  "      Observes dependency file presence under the explicit root; executes nothing."
+]}

@@ -1,13 +1,11 @@
-# Checks quality/lab/nightly-gate.ps1 and quality/lab/nightly-verdict.ps1, the gate and the cut
-# verdict of the held nightly clean-VM run (.github/workflows/lab-nightly.yml), offline: nothing
+# Checks quality/lab/nightly-verdict.ps1, the cut verdict and workflow fences
+# of the held nightly clean-VM run (.github/workflows/lab-nightly.yml), offline: nothing
 # here calls Azure or GitHub, and it writes only its own scratch folder, which it removes.
 #
 #   pwsh quality/lab/test-nightly.ps1
 #
-# What it guards: the gate refuses today's nightly, naming every unmet prerequisite, and nothing
-# a run is given can clear one; it refuses runs from anywhere but main's schedule or a dispatch,
-# re-runs, any relay but staging or ppe, and a cut that isn't a release tag; and every job after
-# it refuses a re-run attempt itself, since a re-run of failed jobs reuses gate's old outputs. The
+# What it guards: every job after gate refuses a re-run attempt itself, since a re-run of failed
+# jobs reuses gate's old outputs. LabNightlyGateCommandTests covers the native gate. The
 # verdict passes a cut only when both roles passed it against one unchanged relay, with a real
 # update, installing the installers and CI run the cut verified; anything that can't count is
 # invalid, never pass; and an audio report beside the results changes nothing.
@@ -15,14 +13,8 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$gate = Join-Path $PSScriptRoot 'nightly-gate.ps1'
 $verdict = Join-Path $PSScriptRoot 'nightly-verdict.ps1'
 $scratch = Join-Path ([IO.Path]::GetTempPath()) "lab-nightly-$([guid]::NewGuid().ToString('n'))"
-$empty = (New-Item -ItemType Directory (Join-Path $scratch 'empty')).FullName
-# A checkout where #849's provisioner and #736's runner have landed: stand-ins, never run.
-$withScripts = (New-Item -ItemType Directory (Join-Path $scratch 'with-scripts')).FullName
-New-Item -ItemType Directory (Join-Path $withScripts 'quality' 'lab') | Out-Null
-foreach ($name in 'provision.ps1', 'run.ps1') { Set-Content -LiteralPath (Join-Path $withScripts 'quality' 'lab' $name) -Value '# stand-in' }
 
 $failures = 0
 function Check([string]$name, [scriptblock]$body) {
@@ -30,71 +22,6 @@ function Check([string]$name, [scriptblock]$body) {
     catch { $script:failures++; Write-Output "FAIL $name`n     $($_.Exception.Message)" }
 }
 function Assert([bool]$condition, [string]$message) { if (-not $condition) { throw $message } }
-
-# --- The gate
-$nightly = @{ Relay = 'staging'; EventName = 'schedule'; Ref = 'refs/heads/main'; Repository = 'danswett/agent-bridge'; GitHubRunId = '41973345451'; RunAttempt = '1'; Root = $withScripts }
-function Get-Refusal([hashtable]$changes) {
-    $arguments = $nightly.Clone()
-    foreach ($key in $changes.Keys) { $arguments[$key] = $changes[$key] }
-    try { & $gate @arguments | Out-Null } catch { return $_.Exception.Message }
-    return $null
-}
-$prerequisites = 'contract-approval', 'owner-authorization', 'bootstrap', 's0-snapshot', 'arm64-feasibility', 'run-registration', 'expiry-sweeper', 'cost-alerts', 'owner-device-flow', 'v1-scenario'
-
-Check "Today the gate refuses a well-formed nightly, naming every unmet prerequisite and the missing provisioner and runner" {
-    $message = Get-Refusal @{ Root = $empty }
-    Assert ($null -ne $message) 'the gate let the run through'
-    Assert ($message -like '*refused before any sign-in, cut or Azure call*') "refused some other way: $message"
-    foreach ($id in $prerequisites) { Assert ($message -like "*- $id (*") "doesn't list ${id}: $message" }
-    foreach ($path in 'quality/lab/provision.ps1', 'quality/lab/run.ps1') { Assert ($message -like "*- $path is missing*") "doesn't say $path is missing: $message" }
-    Assert ($message -notlike '*ppe-relay*') "a staging run was held for PPE: $message"
-}
-
-Check "Once the provisioner and runner land, the prerequisites held in source still refuse, and the gate has no input that could clear them" {
-    foreach ($eventName in 'schedule', 'workflow_dispatch') {
-        $message = Get-Refusal @{ EventName = $eventName }
-        Assert ($null -ne $message) "a $eventName run went through"
-        foreach ($id in $prerequisites) { Assert ($message -like "*- $id (*") "$eventName doesn't list ${id}: $message" }
-        Assert ($message -notlike '*is missing*') "$eventName still reports a missing script: $message"
-    }
-    # A new parameter is where an approval, force or skip switch would come in.
-    $common = @([System.Management.Automation.Cmdlet]::CommonParameters) + @([System.Management.Automation.Cmdlet]::OptionalCommonParameters)
-    $inputs = @((Get-Command $gate).Parameters.Keys | Where-Object { $_ -notin $common })
-    $allowed = 'Relay', 'Cut', 'EventName', 'Ref', 'Repository', 'GitHubRunId', 'RunAttempt', 'Root'
-    Assert (@(Compare-Object $inputs $allowed).Count -eq 0) "the gate's inputs are now $($inputs -join ', '); none may stand in for a receipt"
-}
-
-Check 'A run from a fork, a branch, a pull request or a push, a re-run, or without a GitHub run id is refused' {
-    $cases = @(
-        @{ Change = @{ Repository = 'someone/agent-bridge' }; Says = '*runs only in danswett/agent-bridge, not someone/agent-bridge*' }
-        @{ Change = @{ Ref = 'refs/heads/platform/lab' }; Says = '*runs only from refs/heads/main, not refs/heads/platform/lab*' }
-        @{ Change = @{ Ref = 'refs/pull/849/merge' }; Says = '*runs only from refs/heads/main*' }
-        @{ Change = @{ EventName = 'pull_request' }; Says = '*by its schedule or a dispatch, not pull_request*' }
-        @{ Change = @{ EventName = 'push' }; Says = '*by its schedule or a dispatch, not push*' }
-        @{ Change = @{ RunAttempt = '2' }; Says = '*re-runs are refused (attempt 2)*' }
-        @{ Change = @{ GitHubRunId = '12a' }; Says = '*the GitHub run id must be a number*' }
-        @{ Change = @{ GitHubRunId = '012' }; Says = '*the GitHub run id must be a number*' }
-    )
-    foreach ($case in $cases) {
-        $message = Get-Refusal $case.Change
-        Assert ($null -ne $message -and $message -like $case.Says) "$($case.Change | ConvertTo-Json -Compress) wasn't refused as $($case.Says): $message"
-    }
-}
-
-Check 'Only staging or ppe is a relay, ppe waits for PPE, and a cut is empty or a release tag' {
-    foreach ($relay in 'production', 'Staging', 'https://relay.example', '') {
-        $message = Get-Refusal @{ Relay = $relay }
-        Assert ($message -like '*the relay must be staging or ppe*') "relay '$relay' wasn't refused as a relay: $message"
-    }
-    $message = Get-Refusal @{ Relay = 'ppe' }
-    Assert ($message -like '*- ppe-relay (*' -and $message -notlike '*the relay must be*') "ppe wasn't held for PPE alone: $message"
-    foreach ($cut in 'main', 'v0.1', 'v0.1.x', 'V0.1.600', 'refs/pull/849/head', '41973345451', 'v0.1.600;x') {
-        Assert ((Get-Refusal @{ Cut = $cut }) -like '*the cut must be*') "cut '$cut' wasn't refused as a cut"
-    }
-    foreach ($cut in '', 'v0.1.600') {
-        Assert ((Get-Refusal @{ Cut = $cut }) -notlike '*the cut must be*') "cut '$cut' was refused as a cut"
-    }
-}
 
 # --- The verdict
 $runId = 'n00000jaqd8b'

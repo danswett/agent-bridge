@@ -1,0 +1,7 @@
+{"Order":6,"Args":[],"Code":null,"Text":"shard-filter needs --plan.","Usage":[
+  "  shard-filter --plan FILE [--of M] (--check | --project NAME --shard N)",
+  "      What test shard N of a plan (quality/test-shards.json) runs of a project: prints none,",
+  "      all, or the dotnet test --filter to use. Shard N of N is the remainder: it runs what",
+  "      no other shard lists. --check only reads the plan, and fails if it is malformed,",
+  "      ambiguous (a class in two shards) or over the filter size budget."
+]}

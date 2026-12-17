@@ -29,6 +29,7 @@ public static class KnownDifferences
         "Question/missing-askedAt", "ResumableSession/missing-title", "Session/missing-statusSince", "Session/missing-updatedAt",
         "SessionsSynced/wrong-type-revision", "Subagent/missing-status", "ToolCall/missing-name", "ToolCall/missing-startedAt",
         "TrustQuestion/missing-askedAt", "TrustQuestion/missing-label", "UpdateResult/missing-at", "UsageWindow/missing-label",
+        "QueueDeferral/wrong-type-reason",
     ];
 
     // #447: checkLaunch does not run TransferProtocol.Check on a launch's transfer.

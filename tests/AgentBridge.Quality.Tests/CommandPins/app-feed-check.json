@@ -1,0 +1,12 @@
+{
+  "Order": 100,
+  "Args": ["--help"],
+  "Code": 0,
+  "Text": "app-feed-check",
+  "Usage": [
+    "  app-feed-check --feed FILE --channel win|win-arm64 --version SEMVER --dir DIR --types Full[,Delta]",
+    "      Validate release membership, metadata, size and SHA256 against local package bytes, offline.",
+    "      Read-only; callers and packaging remain unchanged.",
+    ""
+  ]
+}

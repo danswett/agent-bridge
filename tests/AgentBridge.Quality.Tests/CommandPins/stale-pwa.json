@@ -1,0 +1,5 @@
+{"Order":100,"Args":["--help"],"Code":0,"Text":"stale-pwa --config-path FILE","Usage":[
+  "  stale-pwa --config-path FILE --newest-path FILE [--max-age-hours 24]",
+  "      Check the served config.js against {sha,date} for main's newest PWA",
+  "      change, offline. Exit 1 for stale/unreadable inputs, 0 when fresh."
+]}

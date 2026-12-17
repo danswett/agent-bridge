@@ -332,6 +332,30 @@ public sealed class TrustTests : IAsyncLifetime
         Assert.Equal(("Session started.", ""), (page.StatusText, page.Prompt));
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("s-1")]
+    public async Task Trusting_a_previous_launch_keeps_the_tick_for_the_next_launch(string? session)
+    {
+        remoteHost.On(LaunchProtocol.Options, _ => Options("there", remoteTrust) with
+        {
+            AgentLaunch = true,
+            Agents = [new LaunchAgent { Id = "copilot", Label = "Copilot", Kind = AgentKind.Copilot }],
+            Defaults = new LaunchDefaults { Agent = "copilot", Workspace = "there", Permissions = LaunchProtocol.Ask },
+        });
+        var page = await LaunchAskedAgainAsync(session);
+        await Wait.UntilAsync(() => page.State == "unconfirmed", "the initial outcome");
+        ui.Post(() => page.MayStartAgents = true);
+        var card = page.TrustQuestions.Single();
+        remoteTrust = [];
+        ui.Post(card.Trust);
+        await Wait.UntilAsync(() => page.State == "started", "the previous launch started");
+        Assert.True(page.MayStartAgents);
+        ui.Post(() => { page.Prompt = "next"; page.Launch(); });
+        await Wait.UntilAsync(() => remoteHost.Sent(LaunchProtocol.Launch).Count == 2, "the next launch");
+        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, remoteHost.Sent(LaunchProtocol.Launch)[1].GetProperty("agentScope").GetString());
+    }
+
     // A launch whose outcome names q-1, by the time the machine is listed again asked as q-1b:
     // the same folder, agent and time asked.
     async Task<LaunchViewModel> LaunchAskedAgainAsync(string? session)
@@ -500,6 +524,31 @@ public sealed class TrustTests : IAsyncLifetime
 
         link.Set(FleetState.Connected, ("host-id", "Test PC"));
         await Wait.UntilAsync(() => page.TrustQuestions[0].CanAnswer, "Trust offered");
+    }
+
+    [Fact]
+    public async Task A_launch_waiting_at_a_question_names_the_machine_and_when_it_was_asking_and_offers_nothing_to_press()
+    {
+        var at = Make.T0.AddMinutes(30);
+        remoteTrust = [Question() with { WasAskingAt = at }];
+        var (_, card) = await OnRemoteAsync();
+        Assert.Equal("Codex is waiting at a question: answer at the machine Build server", card.Title);
+        Assert.Equal($"It was asking at {TimeZoneInfo.ConvertTime(at, main.Time.LocalTimeZone):t}. Its window is no longer read, so it can't be answered from here.", card.AtMachine);
+        Assert.False(card.CanAnswer);
+        Assert.False(card.ShowAllowHere);
+    }
+
+    [Fact]
+    public async Task A_launch_waiting_at_a_question_on_this_machine_does_not_offer_to_allow_answers_from_here()
+    {
+        var live = Question(answerable: false, atMachine: "Answer at the machine.") with { Workspace = "here" };
+        localTrust = [live, live with { Id = "q-2", WasAskingAt = Make.T0 }];
+        localHost.On(HostOps.Settings, _ => new SettingsResult(new HostSettingsView(true, RemoteFolderTrust: true), false));
+        var page = LaunchPage.Open(main, ui);
+
+        await Wait.UntilAsync(() => page.TrustQuestions.Count == 2 && page.TrustQuestions[0].ShowAllowHere, "Allow answering from this app");
+
+        Assert.False(page.TrustQuestions[1].ShowAllowHere);
     }
 
     [Fact]

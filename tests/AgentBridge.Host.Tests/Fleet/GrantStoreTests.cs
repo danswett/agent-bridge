@@ -139,6 +139,23 @@ public sealed class GrantStoreTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Long_lived_grants_survive_reopening_and_revoke_immediately(bool untilRevoked)
+    {
+        var grant = Grant() with { UntilRevoked = untilRevoked,
+            ExpiresAt = untilRevoked ? null : clock.GetUtcNow().AddYears(10) };
+        Assert.True(Open().Issue(grant).Usable);
+        clock.Advance(TimeSpan.FromDays(2));
+        var stored = Open().TryGetUsable(grant.Id, 1).Grant!;
+        Assert.Equal(grant.UntilRevoked, stored.UntilRevoked);
+        Assert.Equal(grant.ExpiresAt, stored.ExpiresAt);
+        Assert.True(Open().Revoke(grant.Id, 1).Usable);
+        Assert.Equal(GrantStoreProblem.Revoked, Open().TryGetUsable(grant.Id, 1).Problem);
+        Assert.Equal(GrantStoreProblem.Revoked, Open().Issue(grant).Problem);
+    }
+
+    [Theory]
     [InlineData("corrupt", GrantStoreProblem.BadMac)]
     [InlineData("foreign", GrantStoreProblem.BadMac)]
     [InlineData("oversize", GrantStoreProblem.Oversize)]

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using AgentBridge.Protocol;
 
@@ -21,10 +22,51 @@ public static class CopilotTurnErrors
     // #1846: eligibility only, not permission to type. Only the recorded empty-response
     // signature (#1843) is known transient; a new cause needs a captured sample first.
     // Structured failures/remediation win even if their message matches that signature.
-    public static bool CanRetry(JsonElement data) =>
-        Json.Get(data, "statusCode") is null && Json.Get(data, "remediation") is null
-        && Json.Str(data, "errorType") == "query"
-        && Json.Str(data, "message") == "No response was returned. Send your message again to retry.";
+    public static bool CanRetry(JsonElement data)
+    {
+        if (!UniqueFields(data) || Json.Str(data, "errorType") != "query"
+            || Json.Str(data, "message") != "No response was returned. Send your message again to retry.") { return false; }
+        foreach (var field in data.EnumerateObject())
+        {
+            if (field.Name is "errorType" or "message") { continue; }
+            if (field.Value.ValueKind != JsonValueKind.Null
+                || field.Name is not ("statusCode" or "remediation" or "code" or "status" or "error" or "retryable" or "retryAfter")) { return false; }
+        }
+        return true;
+    }
+
+    static bool UniqueFields(JsonElement value)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        return value.ValueKind == JsonValueKind.Object && value.EnumerateObject().All(field => names.Add(field.Name));
+    }
+
+    public static AgentFailure Classify(JsonElement data)
+    {
+        var status = Json.Int(data, "statusCode");
+        var cause = Json.Str(data, "errorType") == "authorization" || status is 401 or 403 || Json.Str(data, "remediation") == "sign_in"
+            ? AgentFailureCause.Auth : status == 402 ? AgentFailureCause.Quota
+            : AgentErrors.IsHostWedge(data) ? AgentFailureCause.HostWedge
+            : CanRetry(data) ? AgentFailureCause.EmptyResponse : AgentFailureCause.Unknown;
+        return new(cause);
+    }
+
+    public static SessionFailure? Observe(JsonElement record)
+    {
+        var data = Json.Obj(record, "data") ?? default;
+        if (Json.Str(record, "type") != "session.error" || Json.Get(record, "agentId") is not null || !EndsTurn(data)) { return null; }
+        if (!UniqueFields(record)) { return new(null, null, new(AgentFailureCause.Unknown)); }
+        var id = Guid.TryParseExact(Json.Str(record, "id"), "D", out var parsed) ? (Guid?)parsed : null;
+        var timestamp = Json.Str(record, "timestamp");
+        var at = timestamp is { Length: >= 20 }
+            && (timestamp[19] != '.' || timestamp.Length > 20 && char.IsAsciiDigit(timestamp[20]))
+            && DateTimeOffset.TryParseExact(timestamp,
+            ["yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'",
+                "yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz"],
+            CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var time)
+            ? (DateTimeOffset?)time : null;
+        return new(id, at, Classify(data));
+    }
 }
 
 internal static class AgentErrors

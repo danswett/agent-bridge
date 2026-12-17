@@ -39,6 +39,12 @@ The host serving the profile must be running for `migrate`. The migration proves
 by restarting it, and a rollback restarts it too. The Windows app's Settings page does not offer
 this yet; that is WinUI slice 2 (`docs/app-windows.md`).
 
+A leftover `~\.agent-ha-bridge` blocks fresh hook Set up (Settings > Agents). With
+`installation.json` in it, it is a full installation: run `migrate --dry-run`, then `migrate`, as
+above. Without one, and with nothing using it, Set up renames it aside to
+`.agent-ha-bridge.legacy-<timestamp>` and records how to undo that
+([host-hooks.md](host-hooks.md), #3644); a folder with no `installation.json` cannot be migrated.
+
 ## What migrate does
 
 In order. A failure at any step after the snapshot rolls back on its own, and the report ends
@@ -257,7 +263,7 @@ tells them apart by folder, as agent-ha-bridge did.
 #38's table lists `detailedActivity` and `homeAssistant.*` as having no equivalent. The HA
 connector (#60) has since given the first four rows above one, so they are carried. The
 connector is pointed at the same Home Assistant and **left off**. It needs a token of its own,
-given at the machine (`agent-bridge-host ha token set`), and then `homeAssistant.enabled`.
+given at the machine (`agent-bridge-host ha token set`), and then turned on at the machine with `agent-bridge-host ha on` (audited; generic `config set homeAssistant.enabled` is refused).
 
 Everything else is named in the report as not carried and stays in agent-ha-bridge's file:
 `codexStartPrompt`, `discoverWorkspaces`, `platform.*`, `usage.*`,

@@ -1,0 +1,57 @@
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Host.Reaping;
+using Xunit;
+
+public sealed class SessionReaperSettingsTests
+{
+    [Theory]
+    [InlineData("protectedId")]
+    [InlineData("ProtectedIds")]
+    [InlineData("protectedName")]
+    [InlineData("liv")]
+    [InlineData("private-fixture-property")]
+    public void An_unknown_setting_cannot_silently_discard_protection(string key)
+    {
+        var json = JsonSerializer.Serialize(new
+        {
+            reaper = new Dictionary<string, object>
+            {
+                ["live"] = true,
+                ["protectedIds"] = Array.Empty<string>(),
+                [key] = new[] { "private-fixture-value" },
+            },
+        });
+        using var document = JsonDocument.Parse(json);
+        var error = Assert.Throws<JsonException>(() => SessionReaperSettings.Read(document.RootElement));
+        Assert.Equal("reaper contains an unknown setting", error.Message);
+        var (settings, problem) = HostSettings.Parse(json, "fixture.json");
+        Assert.NotNull(problem);
+        Assert.Contains(error.Message, problem);
+        Assert.DoesNotContain(key, problem);
+        Assert.DoesNotContain("private-fixture-value", problem);
+        Assert.True(settings.ReadOnly);
+        Assert.False(settings.Reaper.Live);
+    }
+
+    [Fact]
+    public void Every_known_setting_still_parses_without_discarding_protection()
+    {
+        const string id = "12345678-1234-1234-1234-123456789abc";
+        var json = JsonSerializer.Serialize(new
+        {
+            unrelated = new { future = true },
+            reaper = new
+            {
+                live = true, machineId = "fixture-vm", isVm = true, ownerLaptop = false,
+                approvedReceipt = "fixture.json", approvedSha256 = new string('a', 64),
+                protectedIds = new[] { id }, protectedNames = new[] { "fixture-keep" },
+            },
+        });
+        var (settings, problem) = HostSettings.Parse(json, "fixture.json");
+        Assert.Null(problem);
+        Assert.True(settings.Reaper.Live);
+        Assert.Equal([id], settings.Reaper.ProtectedIds);
+        Assert.Equal(["fixture-keep"], settings.Reaper.ProtectedNames);
+    }
+}

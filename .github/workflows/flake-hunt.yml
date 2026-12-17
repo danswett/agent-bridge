@@ -209,7 +209,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-        run: ./quality/publish-flakes.ps1 -Plan "$env:RUNNER_TEMP/flake-plan/plan.json" -Repository $env:REPO -DryRun
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-flakes --plan "$env:RUNNER_TEMP/flake-plan/plan.json" --repository $env:REPO --dry-run
       - name: Keep the plan
         if: steps.classify.outputs.code != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -241,9 +241,14 @@ jobs:
         with:
           name: flake-plan
           path: ${{ runner.temp }}/flake-plan
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build the publisher
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Open or comment on the issues
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-        run: ./quality/publish-flakes.ps1 -Plan "$env:RUNNER_TEMP/flake-plan/plan.json" -Repository $env:REPO
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-flakes --plan "$env:RUNNER_TEMP/flake-plan/plan.json" --repository $env:REPO

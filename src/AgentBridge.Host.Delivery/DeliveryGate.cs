@@ -54,6 +54,9 @@ public sealed class DeliveryGate
 
     bool IsUncertain => WorkerUncertain() || uncertain;
 
+    public bool HasUncertainWorker { get { lock (state) { return WorkerUncertain(); } } }
+    public bool Uncertain { get { lock (state) { return IsUncertain; } } } // any lane's journal doubt, or a worker that may still type
+
     // Null once every injector worker that failed is proven gone; otherwise completes when they
     // are, or faults if one never can be. Unknown proof must never let a stop kill or say ended.
     internal Task? WorkerProof()
@@ -321,6 +324,21 @@ public sealed class DeliveryGate
     {
         lock (state) { isTyping = false; }
         typing.Release();
+    }
+
+    // #5968: the doorbell's non-blocking take of the one typing slot; false while anyone types, a departure is preparing,
+    // or a stop is preparing or holds its lease (a doorbell may run outside delivery admission, so the stop must fence it here).
+    // #5979: also false while a failed injector's worker may still be sending keys, or the journal is uncertain.
+    public bool TryTypeNow()
+    {
+        if (!typing.Wait(0)) { return false; }
+        lock (state)
+        {
+            Expire();
+            if (exclusion is not null || stopping is not null || IsUncertain) { typing.Release(); return false; }
+            isTyping = true;
+        }
+        return true;
     }
 }
 

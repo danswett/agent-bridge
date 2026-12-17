@@ -64,7 +64,7 @@ jobs:
     steps:
       - name: Whether to report, and to post
         id: when
-        shell: pwsh
+        shell: bash
         env:
           EVENT: ${{ github.event_name }}
           CRON: ${{ github.event.schedule }}
@@ -74,16 +74,21 @@ jobs:
         # A run from a branch or a pull request never posts; nor does a dispatch unless dry_run is
         # off. Of the two schedules, the one that isn't 08:00 Pacific today does nothing at all.
         run: |
-          $run = $true
-          if ($env:EVENT -eq 'schedule') {
-            $pacific = [TimeZoneInfo]::FindSystemTimeZoneById('America/Los_Angeles')
-            $daylight = $pacific.IsDaylightSavingTime([DateTimeOffset]::UtcNow)
-            $run = ($daylight -and $env:CRON -eq '0 15 * * 1') -or (-not $daylight -and $env:CRON -eq '0 16 * * 1')
-          }
-          $post = $run -and $env:REF -eq 'refs/heads/main' -and $env:REPO -eq 'danswett/agent-bridge' -and ($env:EVENT -eq 'schedule' -or $env:DRY_RUN -eq 'false')
-          Write-Host "Report: $run. Post: $post."
-          "run=$($run.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
-          "post=$($post.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          set -euo pipefail
+          run=true
+          if [[ "$EVENT" == schedule ]]; then
+            offset=$(TZ=America/Los_Angeles date +%z)
+            run=false
+            if [[ ( "$offset" == -0700 && "$CRON" == '0 15 * * 1' ) || ( "$offset" == -0800 && "$CRON" == '0 16 * * 1' ) ]]; then
+              run=true
+            fi
+          fi
+          post=false
+          if [[ "$run" == true && "$REF" == refs/heads/main && "$REPO" == danswett/agent-bridge && ( "$EVENT" == schedule || "$DRY_RUN" == false ) ]]; then
+            post=true
+          fi
+          printf 'Report: %s. Post: %s.\n' "$run" "$post"
+          printf 'run=%s\npost=%s\n' "$run" "$post" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.when.outputs.run == 'true'
         with:
@@ -97,20 +102,21 @@ jobs:
         run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q
       - name: Report
         if: steps.when.outputs.run == 'true'
-        shell: pwsh
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           POST: ${{ steps.when.outputs.post }}
         run: |
-          $out = Join-Path $env:RUNNER_TEMP weekly-report
-          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          set -euo pipefail
+          out="$RUNNER_TEMP/weekly-report"
+          mkdir -p "$out"
           # In the log as well as the summary, since the API can't read a job's summary back.
-          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll report --slug $env:REPO --run-url $env:RUN_URL --out "$out/report.md"
-          if ($LASTEXITCODE) { throw "agent-bridge-quality report failed ($LASTEXITCODE)" }
-          $note = if ($env:POST -eq 'true') { "_Posting on #$env:EPIC._" } else { '_Dry run: posted nowhere but here._' }
-          (Get-Content -Raw "$out/report.md") + "`n$note`n" >> $env:GITHUB_STEP_SUMMARY
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll report --slug "$REPO" --run-url "$RUN_URL" --out "$out/report.md"
+          note='_Dry run: posted nowhere but here._'
+          if [[ "$POST" == true ]]; then note="_Posting on #${EPIC}._"; fi
+          { cat "$out/report.md"; printf '\n%s\n' "$note"; } >> "$GITHUB_STEP_SUMMARY"
       - name: Keep the report
         if: steps.when.outputs.post == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

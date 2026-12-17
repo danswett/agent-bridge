@@ -557,6 +557,7 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
                     {
                         var content = MainText(data);
                         S.MainSaid(content, Text.NonBlank(Json.Str(data, "reasoningText")), at);
+                        if (content is not null && !TurnErrorNotice(data)) { PublishMainText(content); }
                         if (content is not null) { S.ResponseTurn = S.TurnId is null ? null : _replyTurn ?? S.TurnId; S.ResponseId = ReplyId(data); }
                     }
                     // The CLI's notice of the error that ended the turn is written after it, and

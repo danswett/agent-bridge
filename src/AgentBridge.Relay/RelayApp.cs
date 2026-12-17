@@ -48,6 +48,9 @@ public static class RelayApp
         builder.Services.AddSingleton(sp => new FeedbackService(options.Feedback, sp.GetRequiredService<RelayMetrics>(), sp.GetRequiredService<ILogger<FeedbackService>>(), feedbackSink, options.TokenKey));
         var rosterStore = MachineRoster.CreateStore(options.Roster);
         builder.Services.AddSingleton(sp => new MachineRoster(options, sp.GetRequiredService<RelayMetrics>(), sp.GetRequiredService<ILogger<MachineRoster>>(), rosterStore));
+        builder.Services.TryAddSingleton<IRecordAdmission>(sp => sp.GetRequiredService<DeviceRoster>());
+        builder.Services.AddSingleton(sp => new AccountRecordService(rosterStore, sp.GetRequiredService<IRecordAdmission>(),
+            sp.GetRequiredService<ILogger<AccountRecordService>>(), sp.GetRequiredService<TimeProvider>()));
         builder.Services.AddHostedService<RosterWriter>();
         builder.Services.AddSingleton<HourlyStats>();
         builder.Services.AddHostedService<StatsWriter>();
@@ -56,6 +59,9 @@ public static class RelayApp
         builder.Services.AddSingleton(sp => new RelayMetrics(sp.GetRequiredService<System.Diagnostics.Metrics.IMeterFactory>(), () => Volatile.Read(ref theHub)?.Online ?? 0, () => Volatile.Read(ref theHub)?.OnlineByKind() ?? [], () => Volatile.Read(ref theHub)?.Draining ?? false));
         var devicesStore = DeviceRoster.CreateStore(options.Roster);
         builder.Services.AddSingleton(sp => new DeviceRoster(options, sp.GetRequiredService<RelayMetrics>(), sp.GetRequiredService<ILogger<DeviceRoster>>(), devicesStore));
+        var messageStore = RelayMessageIngress.CreateStore(options.Messages);
+        builder.Services.AddSingleton(sp => new RelayMessageIngress(messageStore, sp.GetRequiredService<DeviceRoster>(),
+            sp.GetRequiredService<ILogger<RelayMessageIngress>>(), sp.GetRequiredService<ILogger<RelayMessageQueue>>()));
         // The slim builder's console logger stays on the simple formatter whatever the configuration
         // says, so a deployment that asks for JSON lines (infra/ does) got plain text, silently.
         if (string.Equals(builder.Configuration["Logging:Console:FormatterName"], ConsoleFormatterNames.Json, StringComparison.OrdinalIgnoreCase))
@@ -130,6 +136,7 @@ public static class RelayApp
         builderHook?.Invoke(builder);
 
         var app = builder.Build();
+        PublicFleetEndpoint.Map(app, options);
         app.UseForwardedHeaders();
         // Before the rate limiter, so a 429 counts. Only a fixed group name and status are kept.
         app.Use(async (ctx, next) =>

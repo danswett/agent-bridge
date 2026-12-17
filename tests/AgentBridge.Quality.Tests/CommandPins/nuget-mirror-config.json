@@ -1,0 +1,7 @@
+{"Order":12,"Args":[],"Code":2,"Text":"nuget-mirror-config: invalid options/source or unreadable input/unwritable new output.","Usage":[
+  "  nuget-mirror-config --out FILE [--mode generic|ab-ci] [--source-file FILE]",
+  "      Offline XML generation only: source text comes verbatim from stdin or a fixture",
+  "      file, never an argument. Requires an owned, new output file; applies no settings.",
+  "      Default generic mirrors packages AND audit. ab-ci also requires the pinned HTTPS",
+  "      host and nuget.org signatures, and clears fallback folders. Existing callers stay unchanged."
+]}

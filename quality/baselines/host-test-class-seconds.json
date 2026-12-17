@@ -1,5 +1,5 @@
 {
- "_about": "Seconds per AgentBridge.Host.Tests class, summed over a Linux and a Windows main run (45112104620). Balance only: quality/host-shards.ps1 puts every class not listed in the last shard, so a stale file never drops a test.",
+ "_about": "Seconds per AgentBridge.Host.Tests class, summed over a Linux and a Windows main run (45112104620). Balance only: agent-bridge-quality host-shards puts every class not listed in the last shard, so a stale file never drops a test.",
  "rest": 195,
  "classes": {
   "AnswerFlowTests": 506,

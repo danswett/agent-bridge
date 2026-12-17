@@ -35,7 +35,7 @@ public sealed partial class SessionView
     {
         if (ConversationList.ItemsPanelRoot is not ItemsStackPanel panel) { return; }
         // IsIntermediate also belongs to SDK layout, not just reader input.
-        var mode = pinEnd && !follow.Held && !panning && keyTarget is null
+        var mode = pinEnd && !follow.Gripped && !panning && keyTarget is null
             && scrollbarPointers.Count == 0 && navigationPending is null && ConversationList.IsLoaded
             ? ItemsUpdatingScrollMode.KeepLastItemInView : ItemsUpdatingScrollMode.KeepItemsInView;
         if (panel.ItemsUpdatingScrollMode != mode)
@@ -46,6 +46,8 @@ public sealed partial class SessionView
 
     internal void HoldConversationPointer(uint pointer) { follow.PointerOver(pointer); SyncConversationAnchoring(); }
     internal void ReleaseConversationPointer(uint pointer) => follow.PointerLeft(pointer);
+    internal void HoldConversationPress(uint pointer) { follow.Pressed(pointer); SyncConversationAnchoring(); }
+    internal void ReleaseConversationPress(uint pointer) => follow.Released(pointer);
 
     // Our own ScrollIntoView (a restore) raises the same bring request as question navigation;
     // it must not take the person's navigation custody, or nothing clears it after our anchor.
@@ -78,7 +80,8 @@ public sealed partial class SessionView
             ReleasePin();
             navigationPending = Pending;
         };
-        scroll.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler((_, _) => ReleasePin()), true);
+        scroll.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler((_, e) =>
+            WheelTurned(scroll, e.GetCurrentPoint(scroll).Properties.MouseWheelDelta)), true);
         // Scrollbar parts handle their presses; release before their first ViewChanged or layout.
         scroll.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, e) =>
         {
@@ -99,6 +102,72 @@ public sealed partial class SessionView
         scroll.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler((_, e) => EndScrollbarGesture(e.Pointer.PointerId)), true);
     }
 
+    // A wheel notch animates from its input, a frame or more before its first view change reaches us. Until one
+    // does, the view is the person's: a correction's ChangeView without animation would cancel the notch in
+    // flight, so identical notches moved different distances (#4243). A wheel that cannot move the view (at an
+    // edge) raises no view change, so the hold lapses on its own after WheelStart.
+    bool wheelStarting;
+    bool wheelAtEnd;
+    // Pinned, and layout moved the view back from the end: follow the end even under the pointer (#4243).
+    bool pinCoerced;
+    int wheelInputs;
+    Microsoft.UI.Dispatching.DispatcherQueueTimer? wheelLapse;
+    internal static readonly TimeSpan WheelStart = TimeSpan.FromMilliseconds(250);
+    bool ReaderScrolling => scrolling || wheelStarting;
+
+    // The self-test's control-level notch takes the same path as the wheel handler (SelfTest.WheelNotch).
+    internal void WheelForSelfTest(int delta) { if (ConversationScroll is { } scroll) { WheelTurned(scroll, delta); } }
+    // Every wheel event the transcript heard, the self-test's and the OS's, so a real wheel lost before it reached the app can be told apart.
+    internal int WheelsHeard { get; private set; }
+    internal int PinReleases => pinReleases;
+
+    // Turned toward the edge the view is already at, the wheel moves nothing: the pin and the view stay as they are,
+    // so a reply streaming in at the end is still followed (#4313). Positive is away from the person (up).
+    void WheelTurned(ScrollViewer scroll, int delta)
+    {
+        WheelsHeard++;
+        if (delta < 0 && scroll.VerticalOffset >= scroll.ScrollableHeight - 0.5)
+        {
+            // A later SDK view change can land back from this edge without changing the extent.
+            // This input asked to stay at the end, not to release it as a UIA retreat would.
+            if (pinEnd) { wheelAtEnd = true; StartWheelLapse(); }
+            return;
+        }
+        if (delta > 0 && scroll.VerticalOffset <= 0.5) { return; }
+        WheelInput(towardEnd: delta < 0);
+    }
+
+    // The layout, not the reader, left the view one viewport short of an end it had reached, while the wheel or a pan
+    // (which released the pin) was bringing it there: the end is still the destination until the reader turns away (#4243).
+    bool endLost;
+
+    void WheelInput(bool towardEnd)
+    {
+        wheelStarting = true;
+        // Keep the normal scrolling hold without forgetting an unsettled end destination.
+        var lost = (endLost || wheelAtEnd || pinCoerced) && towardEnd;
+        ReleasePin();
+        endLost = lost;
+        StartWheelLapse();
+    }
+
+    void StartWheelLapse()
+    {
+        var input = ++wheelInputs;
+        wheelLapse?.Stop();
+        wheelLapse = DispatcherQueue.CreateTimer();
+        wheelLapse.Interval = WheelStart;
+        wheelLapse.IsRepeating = false;
+        wheelLapse.Tick += (_, _) =>
+        {
+            if (input != wheelInputs) { return; }
+            wheelStarting = false;
+            wheelAtEnd = false;
+            if (endLost) { FollowPinnedEnd(); }
+        };
+        wheelLapse.Start();
+    }
+
     void EndScrollbarGesture(uint pointer)
     {
         if (scrollbarPointers.Remove(pointer)) { follow.Released(pointer); }
@@ -111,6 +180,8 @@ public sealed partial class SessionView
         scrollbarPointers.Clear();
         (stationaryRemeasure, stationaryChange) = (0, 0);
         stationaryFromEnd = false;
+        endLost = false;
+        wheelAtEnd = false;
     }
 
     (double Offset, double Extent)? seen;
@@ -137,10 +208,19 @@ public sealed partial class SessionView
     // UIA or a screen reader can move the view back from the end with no wheel or press: that is the
     // person's move too, or the final view change pulls it back. Growth or an anchored shrink above
     // can change both the offset and gap while the extent is remeasured or our end correction is pending.
-    void PinViewChanged(ScrollViewer scroll)
+    void PinViewChanged(ScrollViewer scroll, bool final)
     {
+        // The notch's own view changes have begun: `scrolling` holds the view from here until its final one.
+        wheelStarting = false;
         RememberStillExtent(scroll);
         var (offset, extent) = (scroll.VerticalOffset, scroll.ScrollableHeight);
+        // The view was at the end and the extent was remeasured, and the view lands one viewport short of the new end: the
+        // list's own landing, whatever the pin (a wheel or pan under way has released it). A reader's move back from the end
+        // that is not a remeasure's, or that is a key's or a scrollbar's, is not this. The first view change at the end clears it.
+        if (seen is { } at && (at.Offset >= at.Extent - ConversationFollow.EndFollowSlack || stationaryFromEnd) && offset < at.Offset - 8
+            && Math.Max(Math.Abs(extent - at.Extent), stationaryRemeasure) > 8 && Math.Abs(extent - offset - scroll.ViewportHeight) <= 8
+            && keyTarget is null && scrollbarPointers.Count == 0 && navigationPending is null) { endLost = true; }
+        if (offset >= extent - 0.5) { endLost = false; }
         // Native measure/arrange can coerce the offset before returning to the UI dispatcher.
         // Only that synchronous layout owns these moves; reader input still releases directly.
         if (conversationLayoutDepth == 0 && (pinEnd || anchoring is { } pending && Math.Abs(pending - extent) <= ConversationFollow.EndFollowSlack) && seen is { } was && offset < was.Offset - 0.5 && extent - offset > was.Extent - was.Offset + 0.5)
@@ -151,16 +231,25 @@ public sealed partial class SessionView
             // A shrink above moves the view by at most the extent delta, and a real remeasure (seen before or
             // with this move) can shift the virtualised anchor to one viewport short of the end. A drop under a
             // text line is layout rounding. Anything else, such as a reader stepping or paging back, is the person's move.
-            var layoutOnly = gap <= 1.5 || drop <= 8 || shrink >= 0.5 && drop <= shrink + 1.5
+            var layoutOnly = wheelAtEnd || gap <= 1.5 || drop <= 8 || shrink >= 0.5 && drop <= shrink + 1.5
                 || Math.Max(remeasure, was.Offset - was.Extent) > 8 && Math.Abs(gap - scroll.ViewportHeight) <= 8;
             if (!layoutOnly && (anchoring is not { } asked || Math.Abs(offset - asked) >= 0.5)) { ReleasePin(); }
         }
         if (anchoring is { } target && Math.Abs(target - extent) <= ConversationFollow.EndFollowSlack && Math.Abs(offset - extent) <= ConversationFollow.EndFollowSlack) { SetEndPin(true); }
+        // The person's own scroll (wheel, arrow, key) landing on the very end re-engages the pin (#4243; #1756 case 5),
+        // so the last rows realising as the end comes into view are followed, not left above it.
+        if (final && !pinEnd && conversationLayoutDepth == 0 && extent > 0 && offset >= extent - 0.5
+            && scrollbarPointers.Count == 0 && !panning && navigationPending is null) { SetEndPin(true); }
+        // Still pinned after a move back: layout's, not the person's (they would have released it). Undone even
+        // under the pointer, as the hover hold is for moving what is read, and this already moved it (#4243).
+        if (pinEnd && seen is { } before && offset < before.Offset - 0.5) { pinCoerced = true; }
+        if (Math.Abs(offset - extent) <= 0.5) { pinCoerced = false; }
         if (seen is { } moved && Math.Abs(offset - moved.Offset) >= 0.5)
         {
             (stationaryRemeasure, stationaryChange) = (0, 0); stationaryFromEnd = false;
         }
         seen = (offset, extent);
+        if (final) { wheelAtEnd = false; }
         SyncConversationAnchoring();
     }
     // A final event can belong to a correction queued before this navigation request.
@@ -169,13 +258,13 @@ public sealed partial class SessionView
     // The person is scrolling: the view is theirs from here, and stays where they leave it.
     internal void ReleasePin([System.Runtime.CompilerServices.CallerMemberName] string by = "", [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
     {
-        restoreReading = null; pinEnd = false; navigationPending = null; anchoring = null; stationaryRemeasure = stationaryChange = 0; stationaryFromEnd = false; pinReleases++;
+        restoreReading = null; pinEnd = false; pinCoerced = false; endLost = false; wheelAtEnd = false; navigationPending = null; anchoring = null; stationaryRemeasure = stationaryChange = 0; stationaryFromEnd = false; pinReleases++;
         RecordPin(pinReleased, $"{by}:{line} at ({ConversationScroll?.VerticalOffset}, {ConversationScroll?.ScrollableHeight}) seen={seen} layoutDepth={conversationLayoutDepth}");
         SyncConversationAnchoring();
         if (historyFirstFrame is null && history is { } stored && historyVisible < stored.Turns.Count) { historyDraw?.Start(); }
     }
 
-    bool HistoryAtEnd() => navigationPending is null && scrollbarPointers.Count == 0 && (pinEnd || !panning && !scrolling && keyTarget is null
+    bool HistoryAtEnd() => navigationPending is null && scrollbarPointers.Count == 0 && (pinEnd || !panning && !ReaderScrolling && keyTarget is null
         && ConversationScroll is { ScrollableHeight: > 0 } scroll && scroll.VerticalOffset >= scroll.ScrollableHeight - ConversationFollow.EndFollowSlack);
 
     // Older turns can finish measuring after KeepPlace restored an earlier end. Follow the
@@ -184,12 +273,31 @@ public sealed partial class SessionView
     {
         if (ConversationScroll is { } still) { RememberStillExtent(still); }
         SyncConversationAnchoring();
-        if (follow.Held || scrollbarPointers.Count > 0 || panning || scrolling && anchoring is null || keyTarget is not null || !ConversationList.IsLoaded || ConversationScroll is not { } scroll) { return; }
-        if (ConversationEndPin.Correction(pinEnd, scroll.VerticalOffset, scroll.ScrollableHeight, anchoring) is { } to) { Anchoring(scroll, to); }
+        if (follow.Gripped && !pinCoerced && !endLost || scrollbarPointers.Count > 0 || panning || ReaderScrolling && anchoring is null || keyTarget is not null || !ConversationList.IsLoaded || ConversationScroll is not { } scroll) { return; }
+        if (ConversationEndPin.Correction(pinEnd || endLost, scroll.VerticalOffset, scroll.ScrollableHeight, anchoring) is { } to) { Anchoring(scroll, to); }
     }
 
+    // After a layout under a still view, the block across the top edge back where it was (ui.md §6.4).
+    // Not while the person pans, holds a scrollbar part or a scroll is under way, nor while a correction of ours
+    // is on its way: a thumb drag's steps are final view changes, and a ChangeView under it bounced the bar (#1756).
+    void KeepAnchoredBlock()
+    {
+        if (anchoring is not null || anchor is not { } a || ConversationScroll is not { } scroll || !ConversationList.IsLoaded
+            || ConversationList.ContainerFromIndex(a.Index) is not FrameworkElement c) { return; }
+        // A layout skipped while held was drawn: the person saw the block move. After the release (which may raise no
+        // view change), start again from where it is, rather than pull the view back by it (#4243, trackpad).
+        // Only a pan or a pressed scrollbar part can end with no view change; a wheel notch or key scroll ends in its own,
+        // and a wheel event without one lapses, after which its realisation is still put back (CI 45325080892).
+        if (panning || scrollbarPointers.Count > 0) { anchorHeld = true; return; }
+        if (ReaderScrolling || keyTarget is not null) { return; }
+        if (anchorHeld) { anchorHeld = false; anchor = new(a.Index, Top(c, scroll)); anchorAt = scroll.VerticalOffset; return; }
+        if (a.Correction(anchorAt, scroll.VerticalOffset, Top(c, scroll), scroll.ScrollableHeight) is { } to) { Anchoring(scroll, to); }
+    }
+    // Set when the person held the view through a layout; a fresh anchor (TakeAnchor) clears it.
+    bool anchorHeld;
+
     // Every gate FollowPinnedEnd and KeepPlace consult, for a hosted failure to name the one that held.
-    internal string PinState() => $"pinEnd={pinEnd} anchoring={anchoring} scrolling={scrolling} panning={panning} held={follow.Held} keyTarget={keyTarget} bars={scrollbarPointers.Count} loaded={ConversationList.IsLoaded} navigating={navigationPending is not null} restoring={restoreReading is not null} releases={pinReleases} seen={seen} released=[{string.Join(" | ", pinReleased)}] requests=[{string.Join(" | ", pinRequests)}]";
+    internal string PinState() => $"pinEnd={pinEnd} anchoring={anchoring} scrolling={scrolling} wheelAtEnd={wheelAtEnd} panning={panning} held={follow.Held} keyTarget={keyTarget} bars={scrollbarPointers.Count} loaded={ConversationList.IsLoaded} navigating={navigationPending is not null} restoring={restoreReading is not null} releases={pinReleases} seen={seen} released=[{string.Join(" | ", pinReleased)}] requests=[{string.Join(" | ", pinRequests)}]";
 
     static void RecordPin(Queue<string> records, string record)
     {
