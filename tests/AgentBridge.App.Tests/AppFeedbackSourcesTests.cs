@@ -32,6 +32,27 @@ public sealed class AppFeedbackSourcesTests : IDisposable
     }
 
     [Fact]
+    public async Task Windows_error_reports_of_our_programs_are_read_newest_first()
+    {
+        var archive = Directory.CreateDirectory(Path.Combine(dir, "ReportArchive")).FullName;
+        void Report(string folder, string text) => File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(archive, folder)).FullName, "Report.wer"), text, System.Text.Encoding.Unicode);
+        Report("AppCrash_AgentBridge.exe_old", FeedbackBundleTests.WerText(eventTime: 134101188000000000));
+        Report("AppHang_agent-bridge-hos_new", FeedbackBundleTests.WerText("agent-bridge-host.exe", "AppHangB1", 134101189000000000));
+        Report("AppCrash_notepad.exe_other", FeedbackBundleTests.WerText("notepad.exe"));
+        Report("AppCrash_AgentBridge.exe_named", FeedbackBundleTests.WerText("AgentBridge.Imposter.exe"));
+        Report("AppCrash_AgentBridge.exe_huge", FeedbackBundleTests.WerText(eventTime: 134101190000000000) + new string('x', 300 * 1024));
+        var read = await new AppFeedbackSources(() => AppFeedbackSources.Describe("1.2.3", "prerelease", []), dir, Settings,
+            _ => Task.FromResult<AgentBridge.Local.AgentReadinessReport?>(null), (_, _, _) => Task.FromResult<HistoryResult?>(null))
+            { WerFolders = [archive, Path.Combine(dir, "missing")] }.WerRecordsAsync(10, default);
+
+        Assert.Equal(["agent-bridge-host.exe", "AgentBridge.exe"], read!.Select(r => WerReport.Program(WerReport.Parse(r))));
+        Assert.Null(await Sources().WerRecordsAsync(10, default));
+        Assert.Null(await new AppFeedbackSources(() => AppFeedbackSources.Describe("1.2.3", "prerelease", []), dir, Settings,
+            _ => Task.FromResult<AgentBridge.Local.AgentReadinessReport?>(null), (_, _, _) => Task.FromResult<HistoryResult?>(null))
+            { WerFolders = [Path.Combine(dir, "missing")] }.WerRecordsAsync(10, default));
+    }
+
+    [Fact]
     public async Task A_missing_journal_is_empty()
     {
         Assert.Empty(await Sources().JournalTailAsync(200, default));

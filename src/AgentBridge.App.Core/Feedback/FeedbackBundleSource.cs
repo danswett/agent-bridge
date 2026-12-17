@@ -127,6 +127,7 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
         progress?.Report(FeedbackGatherStage.Crashes);
         var crashes = (await Safe(c => sources.CrashRecordsAsync(FeedbackLimits.MaxCrashRecords, c), ct).ConfigureAwait(false))?.Select(c => c == CrashOmitted ? c : CrashFields(c)).ToList();
         var diagnostics = await Safe(c => sources.DiagnosticsAsync(FeedbackLimits.MaxDiagnosticsEntries, c), ct).ConfigureAwait(false);
+        var wer = request.IncludeAdditional ? await Safe(c => sources.WerRecordsAsync(FeedbackLimits.MaxWerRecords, c), ct).ConfigureAwait(false) : null;
 
         IReadOnlyList<FeedbackSessionTurn>? turns = null;
         if (request.SessionTurnsFor is { } session)
@@ -312,6 +313,19 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
                 var count = WriteLog(w, "additionalLog", additionalLog, FeedbackLimits.MaxAdditionalLogBytes);
                 items.Add(Item("additionalLog", "Additional activity log", additionalLog is null ? "Unavailable" : count < 0 ? JournalOmitted
                     : $"{count} of up to {FeedbackLimits.MaxAdditionalLogLines} lines and {FeedbackLimits.MaxAdditionalLogBytes / 1024} KB of the activity log before this report; {MaskedKinds}",
+                    w, buffer, ref mark, true));
+
+                w.WritePropertyName("werRecords");
+                var werRecords = wer?.Take(FeedbackLimits.MaxWerRecords).Select(r => CleanLog(WerReport.Fields(r), MaxCrashChars)).ToList();
+                if (werRecords is null) { w.WriteStringValue("unavailable"); }
+                else
+                {
+                    w.WriteStartArray();
+                    foreach (var record in werRecords) { w.WriteStringValue(record); }
+                    w.WriteEndArray();
+                }
+                items.Add(Item("werRecords", "Windows error reports", werRecords is null ? "Unavailable"
+                    : $"{werRecords.Count} recent Windows error reports of Slipgates' programs: when, the event, versions, module and code; nothing else from the report",
                     w, buffer, ref mark, true));
             }
 

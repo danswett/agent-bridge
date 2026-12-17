@@ -70,7 +70,10 @@ placeholders, a log entry naming a credential masked in place, and nothing
 sent if masking fails; crash records go as closed fields only (time, exception
 type and code, the app's own frames). The off-by-default "Include
 additional diagnostic data" choice adds a wider log, masked the same way (at
-most 2000 lines and 256 KB). Their limits above do not approve their raw
+most 2000 lines and 256 KB), and up to 10 Windows Error Reporting records of
+Slipgates' own programs as closed fields only (time, event type, program,
+versions, fault module, exception code and offset; no paths, modules or UI
+text). Their limits above do not approve their raw
 contents. Replace them with reviewed typed projections and pin their absence of
 private content, an open gap while real reports send for the beta; do not describe the current bundle
 as meeting this target solely because it has a preview or a redactor.

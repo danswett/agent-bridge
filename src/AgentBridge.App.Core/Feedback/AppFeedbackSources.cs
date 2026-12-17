@@ -54,6 +54,59 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
         return new(read.Entries, read.OmittedByLimit);
     }
 
+    // The folders Windows Error Reporting keeps reports in (ReportArchive and ReportQueue, the person's and the machine's).
+    // Empty leaves the item unavailable.
+    public IReadOnlyList<string> WerFolders { get; init; } = [];
+
+    // A report folder holds one Report.wer; folders and files past these bounds are not read.
+    const int MaxWerFolders = 4096;
+    const long MaxWerFileBytes = 512 * 1024;
+
+    public Task<IReadOnlyList<string>?> WerRecordsAsync(int max, CancellationToken cancellationToken)
+    {
+        if (WerFolders.Count == 0) { return Task.FromResult<IReadOnlyList<string>?>(null); }
+        var found = new List<(DateTime At, string Text)>();
+        var readable = false;
+        foreach (var root in WerFolders)
+        {
+            List<string> folders;
+            try { folders = [.. Directory.EnumerateDirectories(root).Take(MaxWerFolders)]; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
+            readable = true;
+            foreach (var folder in folders)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                // WER names a folder after the program (cut short), so most are skipped unread.
+                var name = Path.GetFileName(folder);
+                if (!name.Contains("agentbridge", StringComparison.OrdinalIgnoreCase) && !name.Contains("agent-bridge", StringComparison.OrdinalIgnoreCase)) { continue; }
+                if (ReadWer(Path.Combine(folder, "Report.wer")) is not { } text) { continue; }
+                var pairs = WerReport.Parse(text);
+                if (WerReport.Program(pairs) is { } program && WerReport.OwnPrograms.Contains(program))
+                {
+                    found.Add((WerReport.Time(pairs) ?? DateTime.MinValue, text));
+                }
+            }
+        }
+        if (!readable) { return Task.FromResult<IReadOnlyList<string>?>(null); }
+        return Task.FromResult<IReadOnlyList<string>?>([.. found.OrderByDescending(r => r.At).Take(Math.Max(0, max)).Select(r => r.Text)]);
+    }
+
+    // Report.wer is UTF-16 with a byte order mark. Read at most one byte past the bound, so a file still growing cannot pass it.
+    static string? ReadWer(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var buffer = new byte[MaxWerFileBytes + 1];
+            var read = 0;
+            for (int n; read < buffer.Length && (n = stream.Read(buffer, read, buffer.Length - read)) > 0;) { read += n; }
+            if (read > MaxWerFileBytes) { return null; }
+            using var reader = new StreamReader(new MemoryStream(buffer, 0, read), Encoding.Unicode, true);
+            return reader.ReadToEnd();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
     public FeedbackEnvironment Environment() => environment();
 
     public async Task<IReadOnlyList<FeedbackAgent>> DetectAgentsAsync(CancellationToken cancellationToken)
