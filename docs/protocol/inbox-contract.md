@@ -171,7 +171,7 @@ Each keeper owns runtime stdio, lock and cursor and journals to the account DB; 
 
 `--debug-console` is person-only viewing; no bridge input or screen reading. Optional app live view/transcript renders `Subscribe` events.
 
-A Copilot ACP prompt stays open while background agents the session started still work, after its main agent's own turn has ended. An inbox-owned session in that state is shown `working` (an interactive one reads idle there, since a person can still type), with `statusSince` and the fleet roster's `turn.startedAt` dating its turn; the fleet list's `compactions` counts every compaction in the session, background agents' included, so a looping agent shows as a long-running turn with a climbing count.
+A Copilot ACP prompt stays open while background agents the session started still work, after its main agent's own turn has ended. An inbox-owned session in that state is shown `working` (an interactive one reads idle there, since a person can still type), with `statusSince` and the fleet roster's `turn.startedAt` dating its turn; the fleet list's `compactions` counts every compaction in the session, background agents' included, so a looping agent shows as a long-running turn with a climbing count. Mail sent to such a session while its turn runs is queued with a reason of the form `inbox:queued; held behind a turn running N min`, so its sender knows why it waits; the `inbox:` prefix is unchanged.
 
 | State | Copilot | Claude | Codex |
 |---|---|---|---|

@@ -42,7 +42,22 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     readonly Dictionary<(string Session, Guid Request), Staged> staged = []; // under `staging`
     readonly SemaphoreSlim staging = new(1, 1);
 
-    public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct) => AppendAsync(account(), request, peer, ct, first: false);
+    // How long the session's current turn has run, or null when none is open; a queued reply then tells its sender it is held behind that
+    // turn (an ACP session takes one prompt per turn, so mail waits for the turn to end), not merely queued.
+    internal Func<string, TimeSpan?>? TurnAge { get; set; }
+
+    public async Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct)
+    {
+        var result = await AppendAsync(account(), request, peer, ct, first: false);
+        return result is { Outcome: AnswerOutcome.Queued, Reason: { } reason } && reason.StartsWith(ReplyResult.InboxQueued, StringComparison.Ordinal) &&
+            Held(request.Id) is { } age ? result with { Reason = $"{reason}; held behind a turn running {(int)age.TotalMinutes} min" } : result;
+    }
+
+    TimeSpan? Held(string session)
+    {
+        try { return TurnAge?.Invoke(session); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
 
     // The envelope names the account, and the store refuses another account's (busy), so a sign-in change never moves input across accounts.
     async Task<ReplyResult> AppendAsync(string? owner, ReplyRequest request, string? peer, CancellationToken ct, bool first)
