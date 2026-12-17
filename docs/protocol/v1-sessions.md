@@ -1651,7 +1651,15 @@ working with no console window ([inbox-contract §7.6](inbox-contract.md)). Requ
 is `{ "id": "<session id>" }` (`ToHeadlessRequest`); callers are those of
 `session.window.show`, and on the pipe also the person's own terminal
 (`agent-bridge-host fleet headless <session> [--profile <name>]`; JSON result, exit 0
-converted, 4 refused, 1 result unavailable, 2 invalid arguments). The host refuses unless headless launches are on, launching is on
+converted, 4 refused, 1 result unavailable, 2 invalid arguments). On the pipe an agent
+session with its credential may also convert (Phase 1, grantless): the same command with
+`AGENT_BRIDGE_TOKEN` set, or the MCP `convert_to_headless` tool. It may convert any of the
+person's sessions on this machine except its own (`own-session`); inside an agent session the
+command without the credential is refused. Every conversion writes `attempted`, then
+`converted` or `refused` (reason code only) to the agent audit log as op `session.to-headless`.
+It is never refused for that bookkeeping (owner, Dec 14, 2026): a row that cannot be written is
+logged as `agent to-headless unaudited` for an agent, or counted as for a person's End, and the
+conversion goes ahead. The host refuses unless headless launches are on, launching is on
 (`kill-switch`), Home Assistant's reply path is ready when it is on (`reply-path-not-ready`), the session's
 folder is known, the account check passes, and the session is idle and ready with nothing
 asking. It then types `/exit`, waits up to 30 s for the console to exit, adopts the session

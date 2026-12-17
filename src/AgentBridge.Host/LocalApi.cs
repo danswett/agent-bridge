@@ -16,7 +16,8 @@ public static class LocalApi
         [Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, Ops.AttachmentStart, Ops.AttachmentChunk, Ops.AttachmentDiscard, LaunchProtocol.Launch];
 
     // What an agent's hello offers: reading only.
-    static readonly HashSet<string> AgentCapabilities = [Capabilities.SessionsRead, UsageProtocol.Capability];
+    // and, Phase 1 (owner, Dec 15), converting another session to headless.
+    static readonly HashSet<string> AgentCapabilities = [Capabilities.SessionsRead, UsageProtocol.Capability, SessionHeadless.Capability];
 
     public static Func<IProtocolChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, HostControl control, ICallerGuard callers, Action<string>? log = null,
         RemoteAuthorization? authorization = null, AgentCredentials? credentials = null, AgentBridge.Host.Lite.ILiteSender? lite = null, AgentBridge.Host.Fleet.FleetList? fleet = null,
@@ -134,6 +135,13 @@ public static class LocalApi
         if (op is SessionWindows.Show or SessionInput.Clear or SessionHeadless.Op)
         {
             var caller = callers.Classify(channel, fresh: true);
+            // Phase 1 is grantless (owner, Dec 15): any of the owner's agent sessions may convert any other session on this machine, as
+            // fleet headless or the MCP tool; a session in a turn is refused by the conversion itself. Audited, or refused.
+            if (op == SessionHeadless.Op && channel is LocalChannel && caller.Kind == CallerKind.Agent && credentials?.Of(channel) is { Kind: "session" } converter)
+            {
+                return await sessions.ConvertToHeadlessAsync(SessionService.HeadlessId(data), audit, "local", credentials.PrincipalOf(converter),
+                    converter.Chain, converter.Session, agent: true);
+            }
             // Convert to headless also from the person's own terminal (agent-bridge-host fleet headless), as session.stop is.
             if (channel is not LocalChannel || credentials?.Of(channel) is not null
                 || !(caller.Kind == CallerKind.App || op == SessionHeadless.Op && caller.Kind == CallerKind.HostCli))
@@ -141,7 +149,7 @@ public static class LocalApi
                 throw Refuse(op, caller, op switch
                 {
                     SessionInput.Clear => "clearing an input box is for the person in the app",
-                    SessionHeadless.Op => "converting a session to headless is for the person in the app",
+                    SessionHeadless.Op => "converting a session to headless is for the person in the app or their terminal, or an agent session with its credential",
                     _ => "showing a session window is for the person in the app",
                 }, log);
             }
@@ -534,7 +542,7 @@ public static class LocalApi
             CallerKind.Agent => hello with { Capabilities = [.. hello.Capabilities.Where(AgentCapabilities.Contains),
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AncestryHelloCapability } : []] },
             _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability))] },
-        }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop)
+        }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop or SessionHeadless.Op)
             && callers.Classify(channel).Kind is (CallerKind.App or CallerKind.HostCli) ? audit : null,
             replyIntent: op == Ops.SessionReply ? ReplyIntentNow : null);
     };

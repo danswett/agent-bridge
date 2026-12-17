@@ -19,7 +19,7 @@ namespace AgentBridge.Host;
 // push.* ops, which register a device for notifications, go to the
 // PushNotifier, usage.* to the UsageService, and launch.options and session.launch to the
 // launcher (docs/protocol/v1-launch.md).
-public sealed class SessionService
+public sealed partial class SessionService
 {
     readonly ISessionSource source;
     readonly MachineInfo machine;
@@ -395,12 +395,8 @@ public sealed class SessionService
                 if (ClearInput is null) { return new ClearInputResult(ClearInputOutcome.Refused, "this host cannot clear input boxes"); }
                 return source.Get(clearRequest.Id) is null ? new ClearInputResult(ClearInputOutcome.Refused, "no such session") : await ClearInput(clearRequest);
             case SessionHeadless.Op:
-                if (data.ValueKind != JsonValueKind.Object || data.Deserialize<ToHeadlessRequest>(ProtocolJson.Options) is not { Id: { Length: > 0 and <= 256 } } headlessRequest)
-                { throw new ArgumentException("session.to-headless needs a session id"); }
-                if (ToHeadless is null) { return new ToHeadlessResult(ToHeadlessOutcome.Refused, "this host cannot convert sessions to headless"); }
-                if (source.Get(headlessRequest.Id) is null) { return new ToHeadlessResult(ToHeadlessOutcome.Refused, "no such session"); }
-                return await ToHeadless(headlessRequest.Id) is { } notConverted
-                    ? new ToHeadlessResult(ToHeadlessOutcome.Refused, notConverted) : new ToHeadlessResult(ToHeadlessOutcome.Converted);
+                return await ConvertToHeadlessAsync(HeadlessId(data), actionAudit, Direct(channel) ? "local" : "in",
+                    Direct(channel) ? "person:local" : $"person:{channel.PeerId}", [], self: null);
             case AgentSignIn.Start:
                 return SignInEntrypointApproved && SignIn is not null ? SignIn.Start(channel, data)
                     : new { outcome = "refused", reason = "agent sign-in is not enabled" };
@@ -973,6 +969,41 @@ public sealed class SessionService
     // Only this machine's own pipe is direct: anything through the relay keeps the 256 KiB cap
     // in chunks, which keeps the relay's bulk lane cheap (design §4.6).
     static bool Direct(IProtocolChannel channel) => channel is AgentBridge.Local.LocalChannel;
+
+    internal static string HeadlessId(JsonElement data) =>
+        data.ValueKind == JsonValueKind.Object && data.Deserialize<ToHeadlessRequest>(ProtocolJson.Options) is { Id: { Length: > 0 and <= 256 } id } ? id
+        : throw new ArgumentException("session.to-headless needs a session id");
+
+    // Convert to headless with an audit row before and after, as session.stop has. A person's conversion goes ahead when its row cannot
+    // be written (counted, as a person's End is); an agent's (auditRequired) is refused. self: the calling agent's own session, refused.
+    internal async Task<ToHeadlessResult> ConvertToHeadlessAsync(string id, AgentAuditLog? audit, string direction, string principal, string[] chain,
+        string? self, bool agent = false)
+    {
+        static ToHeadlessResult Refused(string reason) => new(ToHeadlessOutcome.Refused, reason);
+        if (ToHeadless is null) { return Refused("this host cannot convert sessions to headless"); }
+        if (source.Get(id) is not { } session) { return Refused("no such session"); }
+        if (self is not null && string.Equals(session.Id, self, StringComparison.OrdinalIgnoreCase)) { return Refused("own-session"); }
+        var request = Guid.NewGuid().ToString("D");
+        AgentAuditEntry Row(string outcome, string reason) => new(direction, request, principal, chain, SessionHeadless.Op, session.Id, outcome, reason);
+        // Owner (Dec 14): never refused for the host's own bookkeeping. A failed row is logged or counted and the conversion goes ahead.
+        void Unaudited()
+        {
+            if (agent) { audit?.Say($"agent to-headless unaudited: session={session.Id} request={request}; converted without its audit row"); }
+            else { audit?.RecordUnauditedPerson("to-headless", session.Id); }
+        }
+        var attempted = audit?.Append(Row("attempted", "")) == true;
+        if (!attempted) { Unaudited(); }
+        var notConverted = await ToHeadless(session.Id);
+        // Only a reason code goes in the row: free-text reasons can carry a folder or an error's words.
+        if (attempted && !audit!.Append(Row(notConverted is null ? "converted" : "refused", notConverted is null ? "" : ReasonCode().IsMatch(notConverted) ? notConverted : "refused")))
+        {
+            Unaudited();
+        }
+        return notConverted is null ? new(ToHeadlessOutcome.Converted) : Refused(notConverted);
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex("^[a-z][a-z-]{0,47}$")]
+    private static partial System.Text.RegularExpressions.Regex ReasonCode();
 
     // attachment.*: the files a reply will carry, held for the device that sends them. A check
     // that fails fails the request, with the reason.
