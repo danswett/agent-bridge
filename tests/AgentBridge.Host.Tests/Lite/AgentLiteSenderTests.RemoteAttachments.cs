@@ -107,6 +107,7 @@ public partial class AgentLiteSenderTests
 
         Assert.True(result.Kind == LiteKind.Delivered, result.Code);
         Assert.Equal(["log.txt", "b.png"], deliver.Files!.Select(f => f.Name));
+        Assert.Equal(deliver.Files, result.Files);
         Assert.Equal(2, relay.Puts);
         Assert.True(target.Asked >= 1);
         Assert.True(HeldThere(target, deliver.Files!, LiteAttachments.Peer(Self, Caller.Session)));

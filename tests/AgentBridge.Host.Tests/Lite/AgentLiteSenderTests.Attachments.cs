@@ -68,6 +68,7 @@ public partial class AgentLiteSenderTests
         Assert.Equal(["notes.txt", "shot.png"], deliver.Files!.Select(f => f.Name));
         Assert.Equal([bytes.Length, 3L], deliver.Files!.Select(f => f.Size));
         Assert.Equal(Attachments.Base64Url(System.Security.Cryptography.SHA256.HashData(bytes)), deliver.Files![0].Sha256);
+        Assert.Equal(deliver.Files, result.Files);
         Assert.True(Held(files, deliver.Files!, LiteAttachments.Peer(Self, Caller.Session)));
         Assert.False(Held(files, deliver.Files!, LiteAttachments.Peer(Self, "another-session")));
     }

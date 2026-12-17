@@ -312,18 +312,24 @@ public sealed class LiteAgentSendTests : IDisposable
     }
 
     [Fact]
-    public async Task A_send_with_files_audits_their_names_and_never_their_paths()
+    public async Task A_send_with_files_audits_their_names_sizes_and_hashes_and_never_their_paths()
     {
         var folder = Path.Combine(root, "private-folder");
+        var sha = new string('a', 64);
+        sender.Next = new LiteOutcome(LiteKind.Delivered, null, "r") { Files = [new LiteFile("f1", "notes.txt", 12, sha), new LiteFile("f2", "shot.png", 34, sha)] };
         var reply = Assert.IsType<LiteSendReply>(await Send(hello, JsonSerializer.Serialize(new
         {
             machine = Device, session = Sess, text = "see these", attachments = new[] { Path.Combine(folder, "notes.txt"), Path.Combine(folder, "shot.png") },
         })));
 
         Assert.Equal("delivered", reply.Outcome);
-        var entry = AuditLines()[0];
-        Assert.Equal(["notes.txt", "shot.png"], entry.GetProperty("files").EnumerateArray().Select(f => f.GetString()));
-        Assert.DoesNotContain("private-folder", entry.GetRawText());
+        var rows = AuditLines();
+        Assert.Equal(["notes.txt", "shot.png"], rows[0].GetProperty("files").EnumerateArray().Select(f => f.GetProperty("name").GetString()));
+        Assert.False(rows[0].GetProperty("files")[0].TryGetProperty("size", out _));
+        var read = rows[1].GetProperty("files").EnumerateArray().ToArray();
+        Assert.Equal(["notes.txt:12", "shot.png:34"], read.Select(f => $"{f.GetProperty("name").GetString()}:{f.GetProperty("size").GetInt64()}"));
+        Assert.All(read, f => Assert.Equal(sha, f.GetProperty("sha256").GetString()));
+        Assert.All(rows, r => Assert.DoesNotContain("private-folder", r.GetRawText()));
     }
 
     [Theory]
