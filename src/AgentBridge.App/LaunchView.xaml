@@ -160,6 +160,11 @@
                         AutomationProperties.AutomationId="LaunchHeadless"
                         Visibility="{x:Bind local:Ui.Show(ViewModel.ShowHeadless), Mode=OneWay}"
                         IsChecked="{x:Bind ViewModel.Headless, Mode=TwoWay}" />
+                    <CheckBox
+                        Content="Plan mode (Codex plans before it acts, and can ask you questions while it works)"
+                        AutomationProperties.AutomationId="LaunchPlan"
+                        Visibility="{x:Bind local:Ui.Show(ViewModel.ShowPlan), Mode=OneWay}"
+                        IsChecked="{x:Bind ViewModel.Plan, Mode=TwoWay}" />
                     <TextBox
                         Header="Role (coordinators only)"
                         AutomationProperties.AutomationId="LaunchCoordinatorRole"

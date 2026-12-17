@@ -179,6 +179,258 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.False(sent.TryGetProperty("agentScope", out var scope) && scope.ValueKind != System.Text.Json.JsonValueKind.Null);
     }
 
+    // What a host that would admit a headless Codex launch says (agents[].headless, with agents[].plan or not), beside a plain folder: the
+    // fixture's only workspace is a new worktree, where no headless session runs. Codex gets an effort and the host's agent launch switch
+    // is on, so a launch shows what a headless one leaves out.
+    LaunchOptions OfferingHeadlessCodex(bool? headless = true, bool? plan = true) => options with
+    {
+        AgentLaunch = true,
+        Agents = [.. Options().Agents.Select(a => a.Id == "codex" ? a with { Headless = headless, Plan = plan, Efforts = ["low", "high"] } : a)],
+        Workspaces = [.. Options().Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }],
+    };
+
+    // X4 (K4a): the top-level headless flag is Copilot's alone, so Codex is offered headless only by its own agents[].headless. Unticked by
+    // default (a headless Codex launch is new), while Copilot's tick keeps its own default beside it.
+    [Fact]
+    public async Task A_headless_codex_session_is_offered_only_when_the_host_says_so_for_codex_and_starts_unticked()
+    {
+        options = OfferingHeadlessCodex(headless: null, plan: null) with { Headless = true };
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "codex"); launch.Workspace = Pick(launch.Workspaces, "plain"); });
+        Assert.False(launch.ShowHeadless);
+        Assert.Null(launch.Settings().Headless);
+
+        options = OfferingHeadlessCodex(plan: null) with { Headless = true };
+        await launch.RefreshAsync();
+        Assert.True(launch.ShowHeadless);
+        Assert.False(launch.Headless);
+        Assert.Null(launch.Settings().Headless);
+
+        // The one tick on the page reads the agent picked: the view is told when that changes what it says.
+        var changed = new List<string?>();
+        launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        ui.Post(() => launch.Agent = Pick(launch.Agents, "copilot"));
+        Assert.Contains(nameof(launch.Headless), changed);
+        Assert.True(launch.ShowHeadless);
+        Assert.True(launch.Headless);
+        Assert.True(launch.Settings().Headless);
+
+        // Each agent keeps its own: unticking Copilot's leaves Codex's as it was, and ticking Codex's leaves Copilot's.
+        ui.Post(() => { launch.Headless = false; launch.Agent = Pick(launch.Agents, "codex"); });
+        Assert.False(launch.Headless);
+        ui.Post(() => launch.Headless = true);
+        Assert.True(launch.Settings().Headless);
+        ui.Post(() => launch.Agent = Pick(launch.Agents, "copilot"));
+        Assert.False(launch.Headless);
+    }
+
+    // A host may say Copilot's headless in either place (v1-launch.md, agents[].headless): the agent's own flag offers the tick when the
+    // top-level one is absent.
+    [Fact]
+    public async Task A_headless_copilot_session_is_offered_by_its_own_agent_flag_when_the_top_level_flag_is_absent()
+    {
+        options = options with { Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); });
+        Assert.False(launch.ShowHeadless);
+
+        options = options with { Agents = [.. options.Agents.Select(a => a.Id == "copilot" ? a with { Headless = true } : a)] };
+        await launch.RefreshAsync();
+        Assert.True(launch.ShowHeadless);
+        Assert.True(launch.Headless);
+        Assert.True(launch.Settings().Headless);
+    }
+
+    // Plan mode (owner, Dec 16: an explicit choice, never a default) shows only for Codex, with Headless offered and ticked, on a host that
+    // says agents[].plan. Whatever hides it unticks it, so it is never sent, or found ticked again later, without having been picked in sight.
+    [Fact]
+    public async Task Plan_mode_shows_only_for_a_ticked_headless_codex_the_host_offers_it_for_and_is_unticked_whenever_it_hides()
+    {
+        options = OfferingHeadlessCodex() with { Headless = true };
+        await launch.RefreshAsync();
+        var changed = new List<string?>();
+        launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "codex"); launch.Workspace = Pick(launch.Workspaces, "plain"); });
+        Assert.False(launch.ShowPlan); // Headless is not ticked yet
+        Assert.False(launch.Plan);
+
+        ui.Post(() => launch.Headless = true);
+        Assert.Contains(nameof(launch.ShowPlan), changed);
+        Assert.True(launch.ShowPlan);
+        Assert.False(launch.Plan);
+
+        // Headless unticked.
+        changed.Clear();
+        ui.Post(() => { launch.Plan = true; launch.Headless = false; });
+        Assert.False(launch.ShowPlan);
+        Assert.False(launch.Plan);
+        Assert.Contains(nameof(launch.Plan), changed);
+        ui.Post(() => launch.Headless = true);
+        Assert.True(launch.ShowPlan);
+        Assert.False(launch.Plan);
+
+        // Another agent, though its own Headless is offered and ticked.
+        ui.Post(() => { launch.Plan = true; launch.Agent = Pick(launch.Agents, "copilot"); });
+        Assert.True(launch.ShowHeadless);
+        Assert.True(launch.Headless);
+        Assert.False(launch.ShowPlan);
+        Assert.False(launch.Plan);
+        Assert.Null(launch.Settings().Plan);
+        ui.Post(() => launch.Agent = Pick(launch.Agents, "codex"));
+        Assert.True(launch.ShowPlan);
+        Assert.False(launch.Plan);
+
+        // The host's choices read again without the flag, then with it.
+        ui.Post(() => launch.Plan = true);
+        options = OfferingHeadlessCodex(plan: null) with { Headless = true };
+        await launch.RefreshAsync();
+        Assert.True(launch.ShowHeadless);
+        Assert.True(launch.Headless);
+        Assert.False(launch.ShowPlan);
+        Assert.False(launch.Plan);
+        Assert.Null(launch.Settings().Plan);
+        options = OfferingHeadlessCodex() with { Headless = true };
+        await launch.RefreshAsync();
+        Assert.True(launch.ShowPlan);
+        Assert.False(launch.Plan);
+
+        // A resumed session is never headless.
+        ui.Post(() => { launch.Plan = true; launch.Resume = Pick(launch.Resumes, "old-1"); });
+        Assert.False(launch.ShowPlan);
+        Assert.False(launch.Plan);
+    }
+
+    // A new worktree is a console launch for Codex as for Copilot: both ticks hide there and neither is sent.
+    [Fact]
+    public async Task A_new_worktree_hides_headless_and_plan_mode_for_codex_and_sends_neither()
+    {
+        options = OfferingHeadlessCodex();
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "codex"); launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Headless = true; launch.Plan = true; });
+        Assert.True(launch.ShowHeadless);
+        Assert.True(launch.ShowPlan);
+        Assert.Equal((true, true), (launch.Settings().Headless, launch.Settings().Plan));
+
+        var changed = new List<string?>();
+        launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        ui.Post(() => launch.Workspace = Pick(launch.Workspaces, "bridge"));
+        Assert.Contains(nameof(launch.ShowPlan), changed);
+        Assert.False(launch.ShowHeadless);
+        Assert.False(launch.ShowPlan);
+        Assert.False(launch.Plan);
+        Assert.Equal((null, null), (launch.Settings().Headless, launch.Settings().Plan));
+
+        // Back in a plain folder Headless is as it was left, and Plan mode is asked for again or not at all.
+        ui.Post(() => launch.Workspace = Pick(launch.Workspaces, "plain"));
+        Assert.True(launch.ShowHeadless);
+        Assert.True(launch.Headless);
+        Assert.True(launch.ShowPlan);
+        Assert.False(launch.Plan);
+    }
+
+    // The request of a headless Codex launch: headless and the agent, plan only when ticked (omitted otherwise, never false, so a host from
+    // before the field sees the request it always saw), and none of what a headless Copilot launch leaves out (effort, agentScope). Both
+    // ticks are Codex's own choice for each launch: a start leaves them unticked.
+    [Fact]
+    public async Task A_headless_codex_launch_sends_plan_only_when_ticked_and_leaves_out_what_a_headless_copilot_launch_does()
+    {
+        options = OfferingHeadlessCodex();
+        await launch.RefreshAsync();
+        ui.Post(() =>
+        {
+            launch.Agent = Pick(launch.Agents, "codex");
+            launch.Workspace = Pick(launch.Workspaces, "plain");
+            launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll);
+            launch.Effort = Pick(launch.Efforts, "high");
+        });
+        Assert.True(launch.ShowEffort);
+        Assert.Equal("high", launch.Settings().Effort);
+        Assert.Null(launch.Settings().Plan);
+
+        ui.Post(() => launch.Headless = true);
+        Assert.False(launch.ShowEffort);
+        Assert.False(launch.ShowMayStartAgents);
+        Assert.Null(launch.Settings().Plan);
+        ui.Post(() => { launch.Prompt = "go"; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        var plain = Assert.Single(Sent());
+        Assert.Equal(("codex", "plain", "allowAll"), (plain.GetProperty("agent").GetString(), plain.GetProperty("workspace").GetString(), plain.GetProperty("permissions").GetString()));
+        Assert.True(plain.GetProperty("headless").GetBoolean());
+        Assert.False(plain.TryGetProperty("plan", out _));
+        Assert.False(plain.TryGetProperty("effort", out _));
+        Assert.False(plain.TryGetProperty("agentScope", out _));
+        Assert.False(launch.Headless);
+
+        ui.Post(() => { launch.Headless = true; launch.Plan = true; launch.Prompt = "go on"; });
+        Assert.Equal((true, true), (launch.Settings().Headless, launch.Settings().Plan));
+        ui.Post(launch.Launch);
+        await Wait.UntilAsync(() => Sent().Length == 2 && launch.State == "started", "the second start");
+        var planned = Sent()[^1];
+        Assert.Equal("codex", planned.GetProperty("agent").GetString());
+        Assert.True(planned.GetProperty("headless").GetBoolean());
+        Assert.True(planned.GetProperty("plan").GetBoolean());
+        Assert.False(planned.TryGetProperty("effort", out _));
+        Assert.False(planned.TryGetProperty("agentScope", out _));
+        Assert.False(launch.Headless);
+        Assert.False(launch.Plan);
+        Assert.False(launch.ShowPlan);
+    }
+
+    // The host admits a headless Codex launch only with permissions allowAll (nothing answers its approval requests yet). The form says so
+    // before sending, rather than sending into that refusal, and leaves the person's permissions choice as picked.
+    [Fact]
+    public async Task A_headless_codex_launch_that_does_not_allow_all_is_not_sent_and_says_why()
+    {
+        options = OfferingHeadlessCodex();
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "codex"); launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Headless = true; launch.Plan = true; launch.Prompt = "go"; launch.Launch(); });
+        Assert.Equal("Not launched: a headless Codex session needs permissions “Allow all” for now: nothing answers its approval requests yet.", launch.Problem);
+        Assert.Equal("none", launch.State);
+        Assert.Empty(Sent());
+        Assert.Equal(LaunchProtocol.Ask, launch.Permissions!.Value);
+        Assert.True(launch.Headless);
+        Assert.True(launch.Plan);
+
+        // A console Codex session may ask: the rule is the headless one's alone.
+        ui.Post(() => { launch.Headless = false; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.Equal("", launch.Problem);
+        var typed = Assert.Single(Sent());
+        Assert.Equal("ask", typed.GetProperty("permissions").GetString());
+        Assert.False(typed.TryGetProperty("headless", out _));
+
+        ui.Post(() => { launch.Headless = true; launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll); launch.Prompt = "go"; launch.Launch(); });
+        await Wait.UntilAsync(() => Sent().Length == 2 && launch.State == "started", "the headless start");
+        Assert.Equal("", launch.Problem);
+        Assert.Equal("allowAll", Sent()[^1].GetProperty("permissions").GetString());
+        Assert.True(Sent()[^1].GetProperty("headless").GetBoolean());
+    }
+
+    // As Copilot's (#7636): a refused headless Codex launch leaves Headless unticked, and Plan mode with it.
+    [Fact]
+    public async Task A_refused_headless_codex_launch_unticks_headless_and_plan_mode()
+    {
+        options = OfferingHeadlessCodex();
+        await launch.RefreshAsync();
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "Codex on this machine is a script shim");
+        ui.Post(() =>
+        {
+            launch.Agent = Pick(launch.Agents, "codex");
+            launch.Workspace = Pick(launch.Workspaces, "plain");
+            launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll);
+            launch.Headless = true;
+            launch.Plan = true;
+            launch.Prompt = "go";
+            launch.Launch();
+        });
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        Assert.True(Assert.Single(Sent()).GetProperty("plan").GetBoolean());
+        Assert.True(launch.ShowHeadless);
+        Assert.False(launch.Headless);
+        Assert.False(launch.ShowPlan);
+        Assert.False(launch.Plan);
+    }
+
     // #2777: the "May start agents" tick: shown only when the host says its agent launch switch is on, sends the scope only when ticked on a new
     // session. Owner ruling (Dec 14): ticked by default, and ticked again after each launch; the person may untick it for one launch.
     [Fact]

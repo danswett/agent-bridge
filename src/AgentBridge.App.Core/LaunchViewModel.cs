@@ -77,6 +77,10 @@ public sealed partial class LaunchViewModel : Observable
     bool mayStartAgentsEdited;
     // Ticked by default (owner decision, Dec 15: headless by default).
     bool headless = true;
+    // Codex's own tick, unticked by default: a headless Codex launch is new and unproved (X4), so it is asked for, each launch.
+    bool codexHeadless;
+    // Plan mode (owner, Dec 16): an explicit choice for each launch, never a default.
+    bool plan;
     // What stops the form being launched now (no prompt for Codex, too long...): about the form,
     // not the last launch, so it is said apart from that launch's outcome and its Try again.
     string problem = "";
@@ -262,15 +266,51 @@ public sealed partial class LaunchViewModel : Observable
     // #7218 F2: a headless session takes no agent launch scope (the host refuses one), so the tick hides while Headless is ticked; it keeps the
     // person's choice for a console launch.
     public bool ShowMayStartAgents => options?.AgentLaunch == true && Resumed is null && Brought is null && AgentOf(agent?.Value) is { Kind: not AgentKind.Codex }
-        && !(ShowHeadless && headless);
+        && !HeadlessTicked;
     // The Headless tick (session-adoption.md section 4): the session runs under a keeper, its input its inbox, never a console. Shown only
     // while the host offers it, for a new Copilot session in a plain workspace (a new worktree is a console launch, so the tick hides there and
     // sends nothing). Ticked by default (owner decision, Dec 15) and ticked again after a launch starts; a failed send leaves it unticked, so
     // the next launch goes as a console session unless the person ticks it again.
-    public bool Headless { get => headless; set { if (Set(ref headless, value)) { RaiseHeadless(); } } }
-    void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); Raise(nameof(ShowEffort)); Raise(nameof(ShowContext)); }
-    public bool ShowHeadless => options?.Headless == true && Resumed is null && Brought is null && agent?.Value == "copilot"
-        && options.Workspaces.FirstOrDefault(w => w.Label == workspace?.Value)?.Isolate != true;
+    //
+    // Codex too (X4), where the host says so for it (agents[].headless): the top-level flag is Copilot's alone, and a host may say Copilot's
+    // in either place. The one tick on the page reads the agent picked, each keeping its own: Codex's is unticked by default, and unticked
+    // again after every launch.
+    public bool Headless
+    {
+        get => ForCodex ? codexHeadless : headless;
+        set { if (Set(ref ForCodex ? ref codexHeadless : ref headless, value)) { RaiseHeadless(); } }
+    }
+    bool ForCodex => agent?.Value == "codex";
+    void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); Raise(nameof(ShowEffort)); Raise(nameof(ShowContext)); HidePlan(); }
+    bool HeadlessOffered => agent?.Value switch
+    {
+        "copilot" => (options?.Headless ?? AgentOf("copilot")?.Headless) == true,
+        "codex" => AgentOf("codex")?.Headless == true,
+        _ => false,
+    };
+    public bool ShowHeadless => HeadlessOffered && Resumed is null && Brought is null
+        && options?.Workspaces.FirstOrDefault(w => w.Label == workspace?.Value)?.Isolate != true;
+    // The Plan mode tick (owner, Dec 16): every turn of a headless Codex session starts in Codex's Plan mode, the only place it asks its
+    // blocking questions. Shown only where it can be asked for: Codex, Headless ticked, and the host saying agents[].plan.
+    public bool Plan { get => plan; set => Set(ref plan, value); }
+    public bool ShowPlan => ForCodex && HeadlessTicked && AgentOf("codex")?.Plan == true;
+    // Unticked whenever it is out of sight (another agent, Headless unticked, a new worktree, a host no longer offering it): a tick left
+    // set there would come back ticked, and go with a launch, without the person having picked it for that launch.
+    void HidePlan()
+    {
+        if (!ShowPlan) { Set(ref plan, false, nameof(Plan)); }
+        Raise(nameof(ShowPlan));
+    }
+    // What a launch came to, for the next: Copilot's tick goes back to ticked after a start and is unticked by a failed send or a refusal,
+    // so the next press is typed; Codex's is unticked either way, being asked for each time.
+    void HeadlessAfter(bool started)
+    {
+        var was = Headless;
+        headless = started;
+        codexHeadless = false;
+        if (Headless != was) { Raise(nameof(Headless)); }
+        RaiseHeadless();
+    }
     public string CountText
     {
         get
@@ -294,7 +334,7 @@ public sealed partial class LaunchViewModel : Observable
     public bool ShowEffort => effortOffered && !HeadlessTicked;
     public bool ShowContext => contextOffered && !HeadlessTicked;
     bool effortOffered, contextOffered;
-    bool HeadlessTicked => ShowHeadless && headless;
+    bool HeadlessTicked => ShowHeadless && Headless;
     // Kept for a machine shown only for its questions too: nothing else lists them again there, so
     // one answered at the machine, or a listing that failed, would stay until the page was left.
     public bool ShowReload => options is not null || error is not null;
@@ -649,11 +689,12 @@ public sealed partial class LaunchViewModel : Observable
         finally { filling = false; }
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(Headless), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);
         }
+        HidePlan();
         Show();
     }
 
@@ -688,7 +729,9 @@ public sealed partial class LaunchViewModel : Observable
             CoordinatorRole = ShowCoordinatorRole && !string.IsNullOrWhiteSpace(coordinatorRole) ? coordinatorRole.Trim() : null,
             FleetName = ShowFleetName && !string.IsNullOrWhiteSpace(fleetName) ? fleetName.Trim() : null,
             AgentScope = ShowMayStartAgents && mayStartAgents ? AgentProtocol.ScopeReadReplyLaunch : null,
-            Headless = ShowHeadless && headless ? true : null,
+            Headless = HeadlessTicked ? true : null,
+            // Omitted unless ticked, never false: a host from before the field sees the request it always saw.
+            Plan = ShowPlan && plan ? true : null,
         };
     }
 
@@ -707,6 +750,10 @@ public sealed partial class LaunchViewModel : Observable
             ?? (launch.Transfer is not null && !TakesTransfers(m) ? "this machine does not take sessions from other machines now" : null)
             ?? (launch.Headless == true && o.Workspaces.FirstOrDefault(w => w.Label == launch.Workspace)?.Isolate == true
                 ? "a headless session runs in an approved folder itself, not a new worktree; pick another workspace or untick Headless" : null)
+            // The host refuses it (nothing answers a headless Codex session's approval requests yet): said here rather than sent into that
+            // refusal, and the permissions stay as the person picked them.
+            ?? (launch.Headless == true && launch.Agent == "codex" && launch.Permissions != LaunchProtocol.AllowAll
+                ? "a headless Codex session needs permissions “Allow all” for now: nothing answers its approval requests yet" : null)
             ?? (launch.FleetName is { } named && !ValidFleetName(named)
                 ? "a fleet name is 1 to 64 letters, digits, spaces or _.+()- characters" : null);
         if (problem is not null)
@@ -815,7 +862,7 @@ public sealed partial class LaunchViewModel : Observable
     {
         if (d.Key.StartsWith(TrustKey, StringComparison.Ordinal)) { OnTrustDelivery(m, d); return; }
         if (d.Key != Key) { return; }
-        if (d.State == DeliveryState.Failed) { Headless = false; }
+        if (d.State == DeliveryState.Failed) { HeadlessAfter(started: false); }
         if (m == lastMachine && (via ?? m) == lastVia && (last is null || d.Request == last.Request)) { last = d; Show(); }
         if (d.State != DeliveryState.Done || handled == d.Request) { return; }
         handled = d.Request;
@@ -826,9 +873,9 @@ public sealed partial class LaunchViewModel : Observable
         if (outcome == "unconfirmed" && Result(d)?.Trust is { } asking && d.Payload is LaunchRequest went) { askedBy[m.Key] = (asking, went.Prompt, went.FleetName, d.Request); }
         FollowLate(m, d);
         if (outcome is "started" or "unconfirmed" && !mayStartAgentsEdited) { Set(ref mayStartAgents, true, nameof(MayStartAgents)); }
-        if (outcome is "started" or "unconfirmed") { Headless = true; }
+        if (outcome is "started" or "unconfirmed") { HeadlessAfter(started: true); }
         // A refusal unticks it as a failed send does (a full headless store refuses until the host's options say so): the next press is typed.
-        if (outcome == "refused") { Headless = false; }
+        if (outcome == "refused") { HeadlessAfter(started: false); }
         if (outcome == "started")
         {
             // Only the prompt that went: one typed since for the next launch stays.
