@@ -78,6 +78,30 @@ public sealed class SessionScanCommandRunnerTests
         Assert.Equal(3, inner.Calls);
     }
 
+    // An Agency from before --limit refuses it (exit 2); that refusal must not back off the immediate full list.
+    [Fact]
+    public async Task A_refused_limit_is_decorated_and_falls_back_to_the_full_list_without_backoff()
+    {
+        var inner = new Runner();
+        var limitedDecorated = false;
+        inner.Next = () =>
+        {
+            if (!inner.Command!.Contains("--limit", StringComparison.Ordinal)) { return Task.FromResult(Sessions(1)); }
+            limitedDecorated = inner.Token.CanBeCanceled;
+            return Task.FromResult(new CommandResult(true, false, 2, ""));
+        };
+        var time = new FakeTimeProvider();
+        var catalog = new AgencyCatalog(new SessionScanCommandRunner(inner, time), time);
+
+        Assert.Single(await catalog.SessionsAsync("agency"));
+
+        Assert.Equal(2, inner.Calls);
+        Assert.Equal("agency hub list-local-sessions --json", inner.Command);
+        // Only the decorator's own budget token can be cancelled; the catalog scans with none.
+        Assert.True(limitedDecorated);
+        Assert.True(inner.Token.CanBeCanceled);
+    }
+
     [Theory]
     [InlineData(0, """{"error":"private scan output"}""")]
     [InlineData(1, "private scan output")]

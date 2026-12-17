@@ -17,7 +17,7 @@
 import { h, icon } from './dom.js';
 import { designIcon } from './glyph.js';
 import { utf8Bytes } from '../answers.js';
-import { ReplyLimits, checkReply, replyRequest } from '../replies.js';
+import { LongReply, ReplyLimits, checkReply, longReply, replyRequest } from '../replies.js';
 import { AttachmentLimits, describeSize, prepareAttachment } from '../attachments.js';
 import { CANCELLED } from '../reply-service.js';
 import { replyReturnSends, replyReturnHint } from './reply-return.js';
@@ -53,6 +53,7 @@ const ENDED_BY = {
   refused: ['edit', 'turn'],
   cancelled: ['edit', 'turn'],
   unconfirmed: ['turn'],
+  queued: ['turn'],
 };
 
 // The key a reply's outcome is by in ENDED_BY, or null while it is on its way or a line that stays.
@@ -65,6 +66,7 @@ function endingKey(entry) {
 
 const OUTCOME_TEXT = {
   delivered: () => 'Delivered',
+  queued: () => 'queued, will type when the session is ready',
   unconfirmed: () => 'Sent, but not confirmed. Check the conversation before sending it again.',
   stale: () => 'Not sent: the session has ended.',
   busy: () => 'Not sent: an answer or another reply to this session is being delivered. Try again in a moment.',
@@ -104,7 +106,9 @@ export function describeReply(entry, { machineName, stalled = false } = {}) {
       let text = OUTCOME_TEXT[outcome]();
       if (outcome === 'refused' && entry.reason) { text = `The machine refused this reply: ${entry.reason}.`; }
       if (outcome === 'unconfirmed' && entry.reason) { text += ` (${entry.reason})`; }
-      return said(outcome, text, outcome === 'refused' ? 'bad' : 'warn');
+      // A headless session's reply is never typed: it waits in its inbox (reason "inbox:…", ReplyResult.InboxQueued).
+      if (outcome === 'queued' && entry.reason?.startsWith('inbox:')) { text = 'queued, delivered to its inbox'; }
+      return said(outcome, text, outcome === 'queued' ? 'progress' : outcome === 'refused' ? 'bad' : 'warn');
     }
   }
 }
@@ -121,6 +125,8 @@ export class ReplyBox {
   // When the session's turn that was running at the last update began, to see the next one start.
   #turn;
   #sent = null;
+  // The hidden reply.md of the last long reply not yet accepted: a later send lets it go.
+  #longFile = null;
   #composing = false;
   #claiming = false;
   #session = null;
@@ -202,7 +208,7 @@ export class ReplyBox {
     const { service, hostId, sessionId } = replying;
     this.#unwatch = service.watch(hostId, sessionId, (e) => this.#show(e));
     const saved = this.entry;
-    if (saved && saved.outcome !== 'delivered') {
+    if (saved && !['delivered', 'queued'].includes(saved.outcome)) {
       this.els.input.value = saved.answer.text;
       this.#sent = { request: saved.request, text: saved.answer.text, files: [] };
       this.#show(saved);
@@ -411,9 +417,9 @@ export class ReplyBox {
     const text = e.input.value;
     const n = utf8Bytes(text);
     const over = n > ReplyLimits.text;
-    e.bytes.textContent = n > ReplyLimits.text * 0.75 ? `${over ? 'Too long: ' : ''}${kib(n)} of ${ReplyLimits.text / 1024} KiB` : '';
-    e.bytes.classList.toggle('over', over);
-    if (over) { e.input.setAttribute('aria-invalid', 'true'); } else { e.input.removeAttribute('aria-invalid'); }
+    e.bytes.textContent = over && this.#attach ? `${kib(n)}: goes whole as an attached ${LongReply.name}` : n > ReplyLimits.text * 0.75 ? `${over ? 'Too long: ' : ''}${kib(n)} of ${ReplyLimits.text / 1024} KiB` : '';
+    e.bytes.classList.toggle('over', over && !this.#attach);
+    if (over && !this.#attach) { e.input.setAttribute('aria-invalid', 'true'); } else { e.input.removeAttribute('aria-invalid'); }
     e.hint.hidden = !/[\r\n\u2028\u2029]/.test(text);
     const held = this.#held();
     const pending = this.#pending();
@@ -553,17 +559,33 @@ export class ReplyBox {
     const text = this.els.input.value;
     const files = [...this.#files];
     const { service, hostId, sessionId } = this.replying;
+    // Owner u69: text over the limit, to a session that takes files, goes whole as reply.md.
+    let body = text;
+    let hidden = null;
+    if (this.#attach && utf8Bytes(text) > ReplyLimits.text) {
+      let long;
+      try { long = await longReply(text, { files: files.length, uuid: this.uuid, largeMax: this.#largeMax }); }
+      catch (error) { this.#error(error.message); this.els.input.focus(); return; }
+      // The box or its files changed while it was read: send what it holds now, next press.
+      if (this.els.input.value !== text || this.#files.length !== files.length || this.#files.some((f, i) => f !== files[i]) || this.#held() || this.#pending() || this.#busyTimer || this.#preparing > 0) { return; }
+      body = long.text;
+      hidden = long.file;
+      if (hidden) { files.push(hidden); }
+    }
     // Checked as it will be sent, with a stand-in request the length of a real one.
-    const problem = checkReply(replyRequest({ sessionId, request: '00000000-0000-4000-8000-000000000000', text, attachments: files }));
+    const problem = checkReply(replyRequest({ sessionId, request: '00000000-0000-4000-8000-000000000000', text: body, attachments: files }));
     if (problem) {
       this.#error(`${capitalise(problem)}.`);
       this.els.input.focus();
       return;
     }
     this.#clearError();
+    const old = this.#longFile;
+    if (old && (old.offered || old.blob)) { service.discard?.(hostId, old.id, old.blob?.id ?? null); }
+    this.#longFile = hidden;
     for (const f of files) { f.offered = true; }
     let entry;
-    const sentText = replyRequest({ sessionId, request: '', text }).text;
+    const sentText = replyRequest({ sessionId, request: '', text: body }).text;
     this.#claiming = true;
     this.#sync();
     try { entry = await service.submit({ hostId, sessionId, text: sentText, attachments: files }); }
@@ -595,8 +617,9 @@ export class ReplyBox {
     const e = this.els;
     let cleared = false;
     if (entry?.state === 'done' && this.#sent?.request === entry.request) {
-      if (entry.outcome === 'delivered') {
-        // Delivered: what went comes out of the box, and only that. Anything typed while it was
+      const accepted = ['delivered', 'queued'].includes(entry.outcome);
+      if (accepted) {
+        // Accepted: what went comes out of the box, and only that. Anything typed while it was
         // on its way stays; a box no longer beginning with it has been rewritten, and is kept.
         const value = e.input.value;
         if (!this.#composing && value.startsWith(this.#sent.text)) {
@@ -605,6 +628,7 @@ export class ReplyBox {
         }
         for (const f of this.#sent.files) { if (f.url) { URL.revokeObjectURL(f.url); } }
         this.#files = this.#files.filter((f) => !this.#sent.files.includes(f));
+        if (this.#sent.files.includes(this.#longFile)) { this.#longFile = null; }
         this.#renderFiles();
       } else if (entry.outcome === 'unconfirmed') {
         // The files went with it, and the machine has let them go (and deleted any blob): sent
@@ -612,8 +636,8 @@ export class ReplyBox {
         for (const f of this.#sent.files) { f.id = this.uuid(); f.offered = false; f.blob = null; }
         this.#renderFiles();
       }
-      // compositionend finishes delivered text cleanup without interrupting the live editor.
-      if (entry.outcome !== 'delivered' || !this.#composing) { this.#sent = null; }
+      // compositionend finishes accepted text cleanup without interrupting the live editor.
+      if (!accepted || !this.#composing) { this.#sent = null; }
     }
     e.form.dataset.reply = entry ? (entry.state === 'done' ? (OUTCOME_TEXT[entry.outcome] ? entry.outcome : 'unconfirmed') : entry.state) : 'none';
     // Send acknowledged (ui.md §5.3): each new state of the reply rises into place (receipt.js).

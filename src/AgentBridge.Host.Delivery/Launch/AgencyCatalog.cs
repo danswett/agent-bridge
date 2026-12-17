@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Text.Json;
 using AgentBridge.Host.Core.Usage;
@@ -14,6 +15,15 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     // A resume scan must not hold launch.options' profile lookup behind its 20 s wait.
     readonly SemaphoreSlim profilesGate = new(1, 1), sessionsGate = new(1, 1);
     static readonly TimeSpan ScanTimeout = TimeSpan.FromSeconds(20);
+    // Agency rebuilds its whole catalog on every list, so a host with thousands of old session folders spent each
+    // scan near or past the 20 s cap (#7471). Only the newest are asked for, as many as Copilot's own store keeps,
+    // which trims the output but not the rebuild. What this mitigates is the rate: a background scan starts no sooner
+    // than RescanGap after the last one ended, so a burst of sessions registering and ending cannot keep Agency
+    // rebuilding back to back. Listing from Copilot's store instead of Agency is #7526.
+    internal const int SessionLimit = ResumableStore.ScanLimit;
+    internal static readonly TimeSpan RescanGap = TimeSpan.FromSeconds(30);
+    static readonly string[] Limited = ["hub", "list-local-sessions", "--json", "--limit", SessionLimit.ToString(CultureInfo.InvariantCulture)];
+    static readonly string[] Full = ["hub", "list-local-sessions", "--json"];
     readonly Action<string> log = log ?? (_ => { });
     // The newest-started scan that worked, and whether a background scan must run again.
     readonly object scanLock = new();
@@ -25,6 +35,12 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     readonly bool bounded = runner is SessionScanCommandRunner;
     // After a failed scan: when the runner's backoff ends and the held list should be scanned again.
     (string Exe, DateTimeOffset At)? retry;
+    long? backgroundEnded;
+    // Ends a background scan's RescanGap wait early when a foreground ask joins it; while one waits there is no gap.
+    TaskCompletionSource? hurry;
+    int waiting;
+    // An Agency from before --limit, which is then listed in full.
+    string? unlimited;
     (string Exe, DateTimeOffset At, IReadOnlyList<string>? Names)? profiles;
     // When a scan was last waited for with a list to answer with after it.
     (string Exe, DateTimeOffset At)? asked;
@@ -67,12 +83,14 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
             lock (scanLock) { if (asked is { } a && a.Exe == agency && time.GetUtcNow() - a.At < TimeSpan.FromMinutes(1) && Held(agency) is { } kept) { return kept; } }
             // Only the bounded runner joins the shared scan; a plain runner scans in the foreground as before.
             if (!bounded) { await ScanAsync(agency, ct); return Answer(agency); }
-            shared = StartScan(agency, refresh: false);
+            lock (scanLock) { waiting++; }
+            shared = StartScan(agency, refresh: false, foreground: true);
         }
         finally { sessionsGate.Release(); }
         // The gate is not held while waiting, so each caller waits its own 4 s, not the queue's.
         try { await shared.WaitAsync(TimeSpan.FromSeconds(4), time, ct); }
         catch (TimeoutException) { log("launch.options: foreground sessions wait reached 4000 ms; scan continues in background"); }
+        finally { lock (scanLock) { waiting--; } }
         return Answer(agency);
     }
 
@@ -84,6 +102,15 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
             asked = (agency, time.GetUtcNow());
             return entries;
         }
+    }
+
+    // A list that is only Agency's newest SessionLimit (it printed a next cursor), with the ids that page listed as not
+    // resumable. Agency ranks by its own updated_at, which can stay at a session's start, so the caller tops a cut list
+    // up from Copilot's store, ranked by transcript activity, leaving out what Agency said cannot be resumed. The cut
+    // rides on the list, so the two always come from one scan, and a page of only refused sessions is still cut.
+    public sealed class CutSessions(IList<ResumeEntry> entries, IReadOnlySet<string> refused) : ReadOnlyCollection<ResumeEntry>(entries)
+    {
+        public IReadOnlySet<string> Refused => refused;
     }
 
     IReadOnlyList<ResumeEntry>? Held(string agency)
@@ -115,28 +142,47 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     // registering), not a clock. One scan at a time; an event during one asks for another after.
     public void Refresh(string agency) => _ = StartScan(agency, refresh: true);
 
-    Task StartScan(string agency, bool refresh)
+    Task StartScan(string agency, bool refresh, bool foreground = false)
     {
         lock (scanLock)
         {
             if (scanning && scanningAgency != agency) { return AfterScanAsync(scanTask); }
-            if (scanning) { if (refresh) { again = true; } return scanTask; }
+            if (scanning)
+            {
+                if (refresh) { again = true; }
+                // RescanGap spaces background scans only; an ask waiting on the list ends the gap.
+                if (foreground) { hurry?.TrySetResult(); }
+                return scanTask;
+            }
             scanning = true;
             scanningAgency = agency;
             return scanTask = Task.Run(Run);
         }
-        async Task AfterScanAsync(Task prior) { await prior; await StartScan(agency, refresh); }
+        async Task AfterScanAsync(Task prior) { await prior; await StartScan(agency, refresh, foreground); }
         async Task Run()
         {
             while (true)
             {
+                var ran = true;
                 try
                 {
-                    await ScanAsync(agency, CancellationToken.None);
+                    Task? gap = null;
+                    lock (scanLock)
+                    {
+                        if (waiting == 0 && backgroundEnded is { } at && RescanGap - time.GetElapsedTime(at) is var left && left > TimeSpan.Zero)
+                        {
+                            hurry = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                            gap = Task.WhenAny(Task.Delay(left, time), hurry.Task);
+                        }
+                    }
+                    if (gap is not null) { await gap; lock (scanLock) { hurry = null; } }
+                    ran = await ScanAsync(agency, CancellationToken.None);
                 }
                 catch (Exception e) { log($"launch.options: sessions scan failed: {e.GetType().Name}"); }
                 lock (scanLock)
                 {
+                    // A scan the runner skipped (its backoff, another in flight) did not make Agency rebuild.
+                    if (ran) { backgroundEnded = time.GetTimestamp(); }
                     if (again) { again = false; continue; }
                     scanning = false;
                     return;
@@ -147,11 +193,23 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
 
     // Both scan paths publish here: a slower earlier scan must not resurrect dropped sessions.
     // Failed scans keep the last good list. Counts and milliseconds only in the log.
-    async Task ScanAsync(string agency, CancellationToken ct)
+    // True when Agency was actually run.
+    async Task<bool> ScanAsync(string agency, CancellationToken ct)
     {
         var scan = Interlocked.Increment(ref nextScan);
         var started = time.GetTimestamp();
-        var r = await runner.RunAsync(agency, ["hub", "list-local-sessions", "--json"], ScanTimeout, ct);
+        bool limited;
+        lock (scanLock) { limited = unlimited != agency; }
+        var r = await runner.RunAsync(agency, limited ? Limited : Full, ScanTimeout, ct);
+        var ran = r.Ran;
+        // A usage error (exit 2) is how an Agency that has no --limit refuses it. The full list gets only what is
+        // left of the one 20 s budget, so a slow refusal cannot stretch a scan a resume waits for past the cap.
+        if (limited && r.Ran && !r.TimedOut && r.ExitCode == 2)
+        {
+            var left = ScanTimeout - time.GetElapsedTime(started);
+            r = left > TimeSpan.Zero ? await runner.RunAsync(agency, Full, left, ct) : new CommandResult(true, true, -1, "");
+            if (r.Ran && !r.TimedOut && r.ExitCode == 0) { lock (scanLock) { unlimited = agency; } }
+        }
         var ms = (long)time.GetElapsedTime(started).TotalMilliseconds;
         IReadOnlyList<ResumeEntry>? entries = null;
         var failure = r.TimedOut ? "timed out" : "failed";
@@ -174,6 +232,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
             }
         }
         lock (scanLock) { var now = time.GetUtcNow(); retry = entries is not null ? null : retry is { } p && p.Exe == agency && now < p.At ? retry : (agency, now + SessionScanCommandRunner.Backoff); }
+        return ran;
     }
 
     // A "Profiles:" heading, then one indented name a line; anything with a colon is not a name
@@ -208,16 +267,18 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
         {
             throw new JsonException("Agency session list is missing or invalid.");
         }
+        var refused = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in items.EnumerateArray())
         {
             if (item.ValueKind != JsonValueKind.Object) { continue; }
-            if (!item.TryGetProperty("can_resume", out var can) || can.ValueKind != JsonValueKind.True) { continue; }
             var id = Str(item, "session_id");
             if (id is null || !Guid.TryParseExact(id, "D", out _)) { continue; }
+            if (!item.TryGetProperty("can_resume", out var can) || can.ValueKind != JsonValueKind.True) { refused.Add(id); continue; }
             DateTimeOffset? updated = Str(item, "updated_at") is { } u && DateTimeOffset.TryParse(u, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var t) ? t : null;
             list.Add(new ResumeEntry(id.ToLowerInvariant(), AgentKind.Copilot, "agency", Str(item, "summary") ?? "", Str(item, "folder"), updated));
         }
-        return list;
+        return doc.RootElement.TryGetProperty("next_cursor", out var next) && next.ValueKind == JsonValueKind.String && next.GetString() is { Length: > 0 }
+            ? new CutSessions(list, refused) : list;
     }
 
     static string? Str(JsonElement o, string name) => o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;

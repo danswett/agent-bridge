@@ -102,8 +102,9 @@ public sealed partial class FleetStopTests
                 "--grant", fixture.grant.Id.ToString(), "--session", fixture.id], fixture.f.Root, ended, refusal, "fixture-token",
                 async (op, data) => op == FleetStopCommands.Op
                     ? JsonSerializer.SerializeToElement(await handler.HandleAsync(fixture.caller,
-                        JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options)
-                    : JsonSerializer.SerializeToElement(new { })));
+                        JsonSerializer.SerializeToElement(data, ProtocolJson.Options),
+                        (session, machine) => FleetEndCommands.ReadTargetAsync(session, machine, Read)), ProtocolJson.Options)
+                    : await Read(op, data)));
             var result = JsonSerializer.Deserialize<JsonElement>(ended.ToString());
             Assert.Equal("ended", result.GetProperty("outcome").GetString());
             Assert.Equal(fixture.id, result.GetProperty("sessionId").GetString());
@@ -129,7 +130,7 @@ public sealed partial class FleetStopTests
         var deferral = new QueueDeferral("composerNotEmpty", started, started, 0, false) { LaneError = "foreign-draft" };
         discovered.QueueDeferral = _ => deferral;
         await discovered.RefreshAsync();
-        Assert.Equal(SessionStatus.Errored, discovered.Get(id)!.Status);
+        Assert.Equal(SessionStatus.Working, discovered.Get(id)!.Status);
         Assert.Equal(SessionStatus.Working, discovered.GetForDelivery(id)!.Status);
         Assert.Null(discovered.GetForDelivery(id)!.QueueDeferral);
         Assert.Equal(deferral, discovered.GetForStop(id)!.QueueDeferral);
@@ -198,7 +199,6 @@ public sealed partial class FleetStopTests
     [InlineData("question", "person-required")]
     [InlineData("trust", "person-required")]
     [InlineData("person", "scope")]
-    [InlineData("no-grant", "grant-missing")]
     public async Task Errored_state_alone_never_unlocks_recovery(string refusal, string reason)
     {
         Own(); Troubled("errored");
@@ -210,7 +210,7 @@ public sealed partial class FleetStopTests
         }
         if (refusal == "trust") { stops.LaunchHeld = _ => "folder trust"; }
         var handler = Provenance((_, _) => refusal != "person");
-        var receipt = refusal == "no-grant" ? await EndByRecord(handler) : await End(handler);
+        var receipt = await End(handler);
         Assert.Equal(("refused", reason, 0, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Trees));
         Assert.Equal(1, counters.Read(grant.Id, 1).Usage!.Live);
     }

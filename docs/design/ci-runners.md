@@ -1,41 +1,181 @@
-# CI Windows runner reservation
+# CI runner reservation and Linux overflow
 
-Until the owner sets repository variable `AB_CI_RUNNER_POOLS` to `true`, `ci.yml` keeps
-[#5177](https://github.com/danswett/agent-bridge/pull/5177)'s routing: main product pushes take
-`[self-hosted, windows, x64, ab-ci]`; same-repository PR shards 3-4 join them only while
-`AB_CI_PR_SHARDS` is `true`; PR shards 1-2, forks, manual runs, Linux, Arm64 and app jobs stay
-hosted; `AB_CI_SELF_HOSTED` not `true` sends everything hosted.
+Windows main product pushes require `[self-hosted, windows, x64, ab-ci, ab-ci-main]`;
+same-repository PR Windows shards require the disjoint `ab-ci-pr` label only while
+`AB_CI_PR_SHARDS` is `true`: with `AB_CI_RUNNER_POOLS` on, whichever shards the PR pool's idle runners
+admit, lightest first like a push; with it off, shards 8-9 (of nine). A release dispatch of main with `use_ab_ci`
+(on by default) takes the [release pool](#release-pool-ab-ci-release) instead. Other PR shards, forks, other manual runs, Arm64 and app jobs stay hosted;
+`AB_CI_SELF_HOSTED` not `true` sends everything hosted.
+
+Main push planning and Merge rule's main-sourced backstop also use `ab-ci-main`
+([control-plane priority](https://github.com/danswett/agent-bridge/issues/6146)), independently of
+`AB_CI_RUNNER_POOLS`, so hosted PR jobs cannot starve their admission. See
+[Quality's priority and trusted-main guard](../../quality/README.md#4-choosing-tests-from-what-changed).
+This does not preempt main product jobs or move Arm workloads. With `AB_CI_RUNNER_POOLS` on, a main push admits
+one shard fewer than `ab-ci-main` has idle runners, keeping one for the next push's planning (main pushes overlap, #7081);
+the shard that leaves runs hosted. This is a reservation by count, not a dedicated runner: two runs whose
+inventory snapshots land together can still fill the pool, and a by-hand `ab-ci-smoke.yml` run (generic `ab-ci` label) can take the kept runner.
+The privileged evaluator stays on fresh GitHub-hosted Ubuntu machines: pool labels are scheduling
+selectors, not access restrictions, so same-repository PR workflows can select the persistent runners.
+Main-only checkout and environment protection do not remove state left by an earlier job.
+Moving the evaluator requires enforced trusted-workflow runner access or fresh-machine isolation;
+its hosted-capacity starvation remains outside this reservation.
+Each reserved runner account must have GitHub CLI `gh` on PATH for planning/backstop API calls.
+The [smoke workflow](../../.github/workflows/ab-ci-smoke.yml) requires it; SRE qualifies the runners before enablement.
+Both control jobs isolate NuGet/.NET/MSBuild state under `RUNNER_TEMP` and bootstrap the
+existing strict self-hosted mirror before building. The native backstop keeps cleanup before
+the build, disables build servers, and exposes its read-only token only to the built command.
 
 With `AB_CI_RUNNER_POOLS` on ([the reservation issue](https://github.com/danswett/agent-bridge/issues/5034)),
-those same jobs also need a disjoint pool label: `ab-ci-main` for main, `ab-ci-pr` for PR shards 3-4.
-Never put both pool labels on one runner. Before turning it on, the owner/SRE must label the
-reserved runners `ab-ci-main` and the rest `ab-ci-pr`, and create repository secret
+product also checks idle capacity before admission. Never put both pool labels on one runner.
+Before enabling self-hosted routing, the owner/SRE must label the
+reserved runners `ab-ci-main` and the rest `ab-ci-pr`. Inventory admission additionally requires repository secret
 `AB_CI_AUTOMATION_APP_PRIVATE_KEY` with automation App 6005029's private key (its installation
 must grant administration read). This change does not alter runners, secrets or variables.
 
 The `runner-pool` job mints a repository-scoped, administration-read installation token from that
 secret and reads the runner inventory. It is its own hosted job with no checkout, no repository code
-and no `GITHUB_TOKEN` permissions: the token action keeps the token in its job until the post-job
-revoke, so it must never share a job with PR code. Only the shard list leaves the job.
+and no `GITHUB_TOKEN` permission but `actions: read`, used only on a push to read which runner this run's
+own `plan` job holds (run data the public repository already shows): the token action keeps the token in its job until the post-job
+revoke, so it must never share a job with PR code. Only shard lists leave the job.
+Only with repository variable `AB_CI_LINUX_PRODUCT=true` does the same isolated inventory admit Ubuntu product shards to idle
+`[self-hosted, linux, x64, ab-ci-linux]` runners (#6147), independently of the Windows
+pool switches. It uses the existing master switch, same-repository/non-draft PR admission,
+and at most three idle runners for shards 2-4; overflow and unavailable inventory use `ubuntu-latest`.
+Shard 1 stays hosted because its relay-container checks leave a named Docker container
+and port binding behind; that state must not survive on a reused Linux host.
+The Linux switch defaults off: unset or any value other than `true` keeps every Ubuntu
+product shard hosted, without changing Windows routing. PR #6703's first routed Linux
+jobs failed during workspace isolation, so Linux routing is deferred behind this switch
+until SRE qualifies the pool. This source change does not set the variable, repair
+runners, provision credentials or enable routing. To roll Linux back, unset the variable
+or set it to `false`; already queued jobs retain their selected runner.
+
+### Light jobs on ab-ci-linux
+
+On a push to main, with `AB_CI_SELF_HOSTED` and `AB_CI_LINUX_PRODUCT` both `true`, `light-node`, `light-dotnet` and
+`light-pwa` run on `[self-hosted, linux, x64, ab-ci-linux]` (Engineering ruling, Dec 14). They sat up to 26 minutes in
+the hosted queue during a merge burst, on R0's path. Every pull request, fork and dispatched run keeps them on
+`ubuntu-latest` (a release dispatch with `use_ab_ci` takes the release pool, below), and `ha-integration` always stays hosted: it runs Docker, which these runners don't offer.
+They hold no secret beyond the read-only `github.token` and run only main's code.
+Each sets npm's, NuGet's and .NET's folders under `RUNNER_TEMP` and cleans its workspace first, restores NuGet through
+the runner's mirror and stops its build servers last, as product's self-hosted legs do (`CachePolicy`).
+`light-dotnet` also sets up node 22 there: the runners' own node is Ubuntu's 18, which has no global Web Crypto, and the
+lab's PWA driver checks need it (main red on every push, Dec 15).
+
+Unlike product shards, they are not admitted from the idle inventory: that check is the hosted `runner pool` job, which
+waited in the same queue (27.5 minutes, Dec 14). So there is no automatic hosted fallback, and a dead or saturated
+Linux pool stalls every main push's gate. **Noticing:** nobody is paged. A light job that sits queued for more than
+15 minutes is visible in the run's job list, and `runner pool`'s summary line reads `ab-ci-linux=0` (or `unknown`);
+main_green stays pending, which the CI lane's merge-to-validated measurements show. **Kill switch:** the CI lane
+(CI-1 or CI-2) or the Chief sets `AB_CI_LINUX_PRODUCT` to `false` when main pushes' light jobs wait on ab-ci-linux longer
+than 15 minutes, or its runners are offline. That also returns the Ubuntu product shards to hosted. Queued jobs keep their
+runner, and so does a rerun: cancel the stuck run, and the next main push validates main on hosted.
 
 `RunnerPoolPolicyTests` lints this boundary offline through `RunnerPoolPolicy`: the entire
 four-step hosted job and its inherited workflow environment are pinned, including
-credential admission, read-only token scope, bounded fail-open inventory and shards-only
+credential admission, read-only token scope, bounded fail-open inventory and shard-list
 output. Changes to the pool job or workflow environment deliberately update the reviewed
 policy contract too; comments, mapping order and step display names
 are not part of it. Mutation cases reject extra code, privileges, key references outside
 the pool job, weakened admission and capacity/fallback changes. This is a regression
 guard, not live runner or credential qualification.
 
-The final step writes one summary line with eligible `ab-ci-main` and `ab-ci-pr` counts
-and a fixed hosted-fallback reason. Unavailable inventory is `unknown`, not zero;
-disabled pools explicitly retain legacy routing. The summary runs after skipped/failed
+The final step writes separate Windows and Linux summary lines with eligible runner counts
+and fixed hosted-fallback reasons. Unavailable inventory is `unknown`, not zero.
+Disabling Windows inventory admission retains its pool labels without the idle snapshot
+("legacy routing" in the summary); Linux still requires an idle snapshot. The summary runs after skipped/failed
 credential, token or inventory steps, without receiving a token or exporting new job outputs.
 
 Only online, idle runners with every required label count. Product takes no more self-hosted shards
-than that snapshot permits; the rest use `windows-latest`. A missing secret (Dependabot runs too),
+than that snapshot permits; the rest keep their hosted OS. A missing secret (Dependabot runs too),
 token/API errors, timed-out checks, overlapping pools and zero eligible runners all select hosted,
 with warnings for unavailable inventory.
+
+Each VM takes at most `AB_CI_PER_VM_CAP` (default 3, 1-16) CI jobs at once, Windows and Linux together. The check admits,
+per VM named in a Windows runner's name (`ab-ci-vmN-*`), at most the cap minus that VM's busy runners of any pool, Linux
+(`ab-ci-linux-vmN-*`) and release (`ab-ci-rel-vmN-*`, `ab-ci-rel-linux-vmN-*`) included; Linux shards then take only what the VM has left after those busy runners and the Windows
+shards just admitted (#7594: one VM's Linux runners timed out Host.Tests beside its Windows runners). A main push with static
+shard lists skips this check (#7498), so a pull request's Linux shards cannot shut a push out. Above about 3 jobs on
+one VM, a shard took about twice as long as hosted (Dec 14, 683 shards: `Chief\builder-status\CI-SPEED-20261213.txt`).
+GitHub picks which idle runner takes a job, so the cap per VM is approximate; the total admitted is exact. The
+summary's fallback reason is then `per-VM cap (N)`. A runner whose name names no VM is not capped. On a push, this
+run's own `plan` runner is not counted busy: plan runs beside the check and frees its runner before any shard starts
+(Dec 14: a main plan on a VM cut that VM's admission by one). If that read fails, the runner counts as before.
+
+**Release hold.** While a release of main (a `ci.yml` dispatch of `main` run-named `Release dev`, `Release train` or
+`Release critical`, started or re-run in the last 3 hours) is queued or running,
+a pull request's Windows shards all wait for `ab-ci-pr` instead of taking hosted runners the release needs (Pro's cap is 40
+hosted jobs). The check holds only with at least 3 `ab-ci-pr` runners online and only when the per-VM cap admitted every idle
+`ab-ci-pr` runner (one it held back would take a waiting shard at once and overload its VM), reads the 100 newest dispatches
+with the run token, and holds nothing when that read fails. A dispatch the plan job refuses (`Release none`) holds nothing. The summary's fallback reason is then `none (a release is in flight: every Windows shard waits
+for ab-ci-pr)`. Pushes are unchanged.
+
+**Pull-request product parallelism (`AB_CI_PR_MAX_PARALLEL`).** A pull request runs at most 7 product shards at once, self-hosted
+and hosted together; a push runs all 13. The repository variable `AB_CI_PR_MAX_PARALLEL` (a whole number, 1-13) replaces the 7
+for pull requests; unset, 7 holds, and every selected shard still runs. It sheds hosted load in a burst: on Dec 15, 41
+hosted jobs (Pro's cap is 40) from about eight overlapping pull-request runs held Merge rule's hosted evaluate queued.
+While a release of main is in flight (the release hold's test, read by the `plan` job's `Release of main in flight` step
+with the run token), `AB_CI_PR_RELEASE_MAX_PARALLEL` (1-13; unset, 3) replaces it, so the release's hosted jobs aren't
+queued behind a pull-request burst (Dec 16: release 49731133829's hosted Ubuntu shards waited 35+ minutes). A failed read
+changes nothing.
+
+**Main fixes (`fixes-main`).** A pull request that carries the `fixes-main` label when its run starts skips the queue: the
+`runner-pool` job's `shards` output is empty for it (release hold included), so every Windows shard runs hosted at once, and it has no
+`max-parallel` cap, like a push. On Dec 16 two main fixes waited over an hour behind other pull requests for `ab-ci-pr`. A re-run
+keeps the original event's labels, so add the label before the push it should cover.
+
+**Static main-push admission (`AB_CI_MAIN_PUSH_SHARDS`, Eng ruling Dec 14).** The check above runs hosted, because it
+holds the App key, so a main push's product waited for a hosted runner before any shard could start (Dec 14 burst: 17
+minutes queued for a 20-second job). With the repository variable `AB_CI_MAIN_PUSH_SHARDS` set to a comma-separated
+Windows shard list without spaces (for example `7,5,6,8`), a push to main skips `runner-pool` and sends exactly those
+shards to `ab-ci-main`; the rest run hosted. `AB_CI_MAIN_PUSH_LINUX_SHARDS` (for example `2,3`) does the same for
+Ubuntu shards 2-4 on `ab-ci-linux` (shard 1 stays hosted); unset, a static main push runs every Ubuntu shard hosted.
+There is no idle snapshot and no per-VM cap: a listed shard queues for its pool rather than going hosted, so size the
+Windows list to fewer than the `ab-ci-main` runners online (leave one for the next push's `plan`) and lead with shard 7,
+the self-hosted NuGet cache writer. The list bounds Windows admission only while `AB_CI_RUNNER_POOLS` is `true`;
+without it every main-push Windows shard goes to `ab-ci-main` as before, and the variable only drops the hosted check.
+Pull requests and other events are unchanged. `AB_CI_MAIN_PUSH_SHARDS` unset or empty is the one kill switch: `runner-pool`
+runs and admits from inventory as above, and the Linux list is ignored. A value that names no shard admits no Windows
+shard, so they run hosted; `quality-gate` accepts the skipped `runner-pool`, whole ring or not.
+
+**Burst spill (`AB_CI_MAIN_SPILL_AHEAD`, Dec 15).** A main push puts `plan`, its listed shards and `product-complete` on
+`ab-ci-main`, and GitHub hands a pool's queued jobs out in no promised order. In a merge burst every run's jobs
+interleave and none finishes: on Dec 15, 17 merges in two minutes put about 85 jobs on six runners, and the oldest
+run's `product-complete` queued 74 minutes while newer runs' shards ran. With the repository variable
+`AB_CI_MAIN_SPILL_AHEAD` set to a whole number (1-20), `plan` on a main push counts the earlier main-push `ci.yml`
+runs that still hold the pool (one page of 100 runs, read with `github.token`, then each unfinished run's latest jobs,
+newest first, stopping at the threshold). A run holds the pool until its `plan` finishes and while any job labelled
+`ab-ci-main` is unfinished. A run that didn't spill also holds it while its unfinished product shards have all started,
+since its `product-complete` runs there (`if: always()`, so a cancelled run's too) and isn't listed until the shards finish.
+A shard still waiting for a runner doesn't hold it: on Dec 16, with hosted runners saturated, such runs kept the count
+at the threshold, so every newer run spilled onto that same hosted queue while `ab-ci-main` sat idle. Plan's `Main spilled this run hosted` step, which runs only on a spill, is how a later run tells whether an earlier one spilled. A run whose plan
+ran hosted never counts. A run whose pool work is done doesn't count: a cancelled run draining its hosted
+`if: always()` jobs, or a run in its hosted tail. After one burst, 21 cancelled runs still read unfinished
+while their `quality-gate` jobs drained, and spilled the next run's shards to a 10-14 minute hosted queue while
+`ab-ci-main` sat idle. A jobs read that fails, and any candidate past the 40th (twice the largest threshold, inside the step's one-minute timeout), counts as holding. At the threshold or
+more it outputs `main-spill=true`,
+and this run's Windows shards and `product-complete` go hosted, whether the static list, `runner-pool`'s admission or an unset `AB_CI_RUNNER_POOLS` would have
+placed them (`plan` itself,
+already running, stays; `product-complete` takes the release pool instead while no release is in flight and `AB_CI_COMPLETE_ON_RELEASE` is `true`, below). Unset or empty is
+the kill switch. A failed or malformed runs-page read writes nothing, which keeps the run on the pool. The Linux list and pull
+requests are unchanged.
+
+**Burst coalescing (`AB_CI_COALESCE`, Dec 15).** Spilling still runs every burst commit's shards, though the newest
+run's diff covers them all. With the repository variable `AB_CI_COALESCE` set to `true`, two things change on a main
+push. First, `plan`'s whole-ring step relies on the first parent's run only once one of that run's product shards has
+left the queue (a jobs read; unreadable means not relied on), so a run whose parent hasn't started diffs from the
+passed base and tests the parent's change itself. Second, once the base is known, `plan`'s `main-coalesce` step lists
+the earlier runs this run covers: first-attempt main-push `ci.yml` runs, unfinished, with no product shard out of the
+queue, on a commit after this run's base (`git rev-list --parents base..HEAD`). A run relies on nothing or on its first
+parent's run, so a run stays off the list while any run on its child commit, finished or not, relied on it, even one
+that is listed too (it may start, or its cancel fail, first). A `plan-base` record that is missing, malformed or not yet
+written counts as relying on it, as does a child commit with no run on the page. Any failed read lists
+nothing. The separate `coalesce` job (`needs: plan`, hosted, `actions: write` only, so `plan`'s token stays read-only)
+reads each listed run again and cancels it only if it is still a first-attempt main push with no product shard
+started. It is outside `quality-gate`'s needs and only warns on failure. A cancelled run is ignored by the merge rule,
+and `main-red`, `full-red` and `revert-culprit` act only on failures. Unset is the kill switch. Pull requests,
+releases and re-runs are unchanged.
 
 GitHub lists at most 100 runners per page, so the check reads every page
 ([#5532](https://github.com/danswett/agent-bridge/issues/5532)). It counts the inventory only
@@ -48,10 +188,39 @@ after the check can still cause a queue. GitHub cannot change a queued job's `ru
 too. A new push/reopen checks again. After three days, the CI owner measures main queue p95
 (<2 minutes) and verifies no PR Windows leg waited >10 minutes while hosted capacity was idle.
 
-To take a runner out of rotation, the owner/SRE removes its `ab-ci` label with
+To take a Windows runner out of rotation, the owner/SRE removes its `ab-ci` label with
 `DELETE /repos/danswett/agent-bridge/actions/runners/{runner_id}/labels/ab-ci`.
 Both the capacity check and job labels require it. Keep the pool labels disjoint
-when returning a runner. No machine is hardcoded; the inventory is GitHub's.
+when returning a runner. For Linux, remove `ab-ci-linux` instead.
+No machine is hardcoded; the inventory is GitHub's.
+
+### Release pool (ab-ci-release)
+
+Release dispatches (`release=dev|train` or `critical-release`) queued for hosted runners behind PR and main CI, so the
+Chief and owner approved a pool only they use. Windows runners `ab-ci-rel-vmN-*` carry `[self-hosted, windows, x64,
+ab-ci-release]` and Linux runners `ab-ci-rel-linux-vmN-*` carry `[self-hosted, linux, x64, ab-ci-release]`, with no
+`ab-ci`, `ab-ci-main`, `ab-ci-pr` or `ab-ci-linux` label: `ab-ci-smoke.yml` (bare `ab-ci`) and every pull request
+never select them, and `runner-pool` never admits them. The one push job that does is `product-complete` on a main push
+while `plan`'s `release-in-flight` read found no release of main in flight (Chief interim, Dec 16: it queued 8-33 minutes
+behind `ab-ci-main`'s shards while this pool sat idle), spilled or not. That read runs on a main push only with the repository
+variable `AB_CI_COMPLETE_ON_RELEASE` `true`. Nothing checks that this pool has a runner online, so while it has none, clear
+the variable, or main pushes' `product-complete` (and `main_green`) waits. A release in flight, a failed read or the variable
+unset keeps its `ab-ci-main` route (hosted once spilled). Plan's `Product-complete on the release pool` step records the
+choice, so `main-spill` doesn't count such a run as holding `ab-ci-main` for its `product-complete`. `plan` stays on `ab-ci-main`: it is the first job, so nothing it could route on
+knows about a release yet. A release dispatched after that read can find `product-complete` (about a minute and a half) on one
+of its runners. A dispatch takes the pool only with the boolean input
+`use_ab_ci` ticked (the routing guard's one alternative; on by default, and `publish-pending`'s train sets it) and
+`AB_CI_SELF_HOSTED` `true`; otherwise the run is all hosted. Then `plan`, `product-complete` and every Windows product
+shard run on the Windows runners, with no idle check (the run skips `runner-pool` and `main-spill`) or per-VM cap (a shard
+queues for the pool, never falls back to hosted or `ab-ci-main`), and `light-node`, `light-dotnet` and `light-pwa` on the
+Linux runner, whatever `AB_CI_LINUX_PRODUCT` says. Ubuntu product shards listed in `AB_CI_RELEASE_LINUX_SHARDS` (for
+example `4`; never shard 1, whose relay container leaves state behind) queue for the Linux runners the same way. With it
+unset (the default) the Ubuntu product shards, Windows on Arm, `ha-integration`, the app
+jobs, the gates, `sign`, `publish`, `attest`, `relay-image-sarif` and `ring-drift` stay hosted: what ships, and the
+signing identity, are built and held only on fresh machines. The runners need what `ab-ci-main` and `ab-ci-linux` have
+(`gh`, Git's bash, `AGENT_BRIDGE_NUGET_SOURCE`). To take one out of rotation, remove its `ab-ci-release` label. With none
+online a ticked dispatch waits, the train's too: cancel it and dispatch `dev` without `use_ab_ci`. They run on the same
+VMs as the other pools, so a busy release runner counts against its VM's `AB_CI_PER_VM_CAP`.
 
 ## Owner enablement and rollback checklist
 
@@ -94,13 +263,13 @@ claimed here.
    to the exact value `true`. Self-hosted admission also requires
    `AB_CI_SELF_HOSTED=true`; do not silently enable it. Preserve the approved
    `AB_CI_PR_SHARDS` value: only `true` admits same-repository, non-draft PR
-   shards 3-4 to the PR pool. Forks, draft PRs and the other hosted jobs stay
+   Windows shards to the PR pool (the admitted ones, or 8-9 with this switch off). Forks, draft PRs and the other hosted jobs stay
    hosted. A missing prerequisite stops activation pending owner/SRE action.
 
 5. **Verify routing on ordinary qualifying runs.** The CI owner checks a new
    main product push and, if PR shards are enabled, a same-repository,
    non-draft PR product run. Inspect the `Runner pool:` summary, selected
-   shards and actual job labels: main uses `ab-ci-main`, PR shards 3-4 use
+   shards and actual job labels: main uses `ab-ci-main`, admitted PR shards use
    `ab-ci-pr`, and excess or unavailable capacity selects hosted Windows.
    `unknown` inventory is not zero or passing capacity evidence. Record any
    fallback reason; do not force a push or rerun merely to manufacture proof.
@@ -127,10 +296,9 @@ claimed here.
 
 8. **Roll back through the owner, then verify new routing.** The owner sets
    `AB_CI_RUNNER_POOLS` to `false`, or removes it if the baseline was unset.
-   This restores legacy routing, not all-hosted routing: main uses `ab-ci`,
-   and PR shards 3-4 may still join it if `AB_CI_PR_SHARDS=true`. If PR shards
-   crowded main, the owner explicitly decides whether to disable
-   `AB_CI_PR_SHARDS`; disabling pools does not restore main's reservation. If all-hosted
+   This disables product's idle-capacity snapshot, not the pool reservation:
+   main still requires `ab-ci-main`, and opted-in PR shards 8-9 require `ab-ci-pr` (no other PR shard).
+   Main planning and Merge rule's backstop keep their reserved control route; the evaluator stays hosted. If all-hosted
    operation is needed, the owner separately authorizes setting
    `AB_CI_SELF_HOSTED` to a value other than `true`. Leave other variables,
    labels and the secret unchanged unless separately authorized. Existing

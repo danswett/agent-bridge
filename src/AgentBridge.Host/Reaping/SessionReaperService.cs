@@ -13,16 +13,19 @@ public sealed record SessionReaperEvidence(ReaperSnapshot Snapshot, IReadOnlyLis
 internal sealed record SessionReaperHealthFact(SessionHealthIdentity Identity, SessionHealthObservation? Observation);
 public sealed record SessionReaperStaleIntent(string Session, string State, long Revision, DateTimeOffset EnteredAt,
     string Operation, string Reason);
+public sealed record SessionReaperHealth(string Session, string? State, string Evidence, DateTimeOffset? Since,
+    double? SecondsInState, string NextAction);
 public sealed record SessionReaperReceipt(int Schema, string Id, string Machine, DateTimeOffset At, string Mode,
     IReadOnlyList<ReaperDecision> Ended, IReadOnlyList<ReaperDecision> Kept, string? Problem = null,
     IReadOnlyList<string>? ObservedStopIntents = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<SessionReaperStaleIntent>? Stale = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StaleProblem = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StaleProblem = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<SessionReaperHealth>? Health = null);
 
 public sealed class SessionReaperService : IAsyncDisposable
 {
     readonly string folder, machine;
-    readonly Func<CancellationToken, Task<SessionReaperEvidence>> read;
+    readonly Func<SessionReaperSettings, CancellationToken, Task<SessionReaperEvidence>> read;
     readonly Func<SessionReaperSettings> settings;
     readonly Action<string> log;
     readonly TimeProvider clock;
@@ -38,10 +41,14 @@ public sealed class SessionReaperService : IAsyncDisposable
 
     public SessionReaperService(string folder, string machine, Func<CancellationToken, Task<SessionReaperEvidence>> read,
         Func<SessionReaperSettings> settings, Action<string> log, TimeProvider? time = null, CancellationToken stopping = default)
+        : this(folder, machine, (_, ct) => read(ct), settings, log, time, stopping) { }
+
+    internal SessionReaperService(string folder, string machine, Func<SessionReaperSettings, CancellationToken, Task<SessionReaperEvidence>> read,
+        Func<SessionReaperSettings> settings, Action<string> log, TimeProvider? time = null, CancellationToken stopping = default)
     {
         this.folder = folder; this.machine = machine; this.read = read; this.settings = settings; this.log = log;
         clock = time ?? TimeProvider.System;
-        // One threshold of the reaper's own cadence: no second timer.
+        // The policy threshold is independent of the shared evidence cadence.
         stalePlanner = new(TimeSpan.FromMinutes(15), clock);
         stop = CancellationTokenSource.CreateLinkedTokenSource(stopping);
     }
@@ -62,16 +69,16 @@ public sealed class SessionReaperService : IAsyncDisposable
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct, stop.Token, timeout.Token);
             var token = limit.Token;
             var receipt = new SessionReaperReceipt(1, Guid.NewGuid().ToString("N"), machine, clock.GetUtcNow(), "dry-run", [], []);
-            SessionReaperSettings? retentionSettings = null;
+            SessionReaperSettings? retentionSettings = null, loaded = null;
             Dictionary<SessionHealthIdentity, SessionHealthState>? nextStale = null;
             try
             {
                 if (pendingRead is { IsCompleted: false }) { throw new InvalidOperationException("previous read still pending"); }
                 pendingRead = Task.Run(async () =>
                 {
-                    var config = settings();
+                    var config = loaded = settings();
                     token.ThrowIfCancellationRequested();
-                    var evidence = await read(token);
+                    var evidence = await read(config, token);
                     token.ThrowIfCancellationRequested();
                     if (ReadStopIntents is { } intents)
                     {
@@ -110,9 +117,13 @@ public sealed class SessionReaperService : IAsyncDisposable
                 or InvalidOperationException or OperationCanceledException or TimeoutException
                 or System.ComponentModel.Win32Exception or System.Security.SecurityException or ArgumentException)
             {
-                receipt = receipt with { Problem = $"evidence unavailable ({e.GetType().Name}); all sessions kept" };
+                // Only the reaper's own fixed evidence faults are named; any other message could carry host detail.
+                var fault = e is InvalidDataException && Faults.Contains(e.Message) ? $"{e.GetType().Name}: {e.Message}" : e.GetType().Name;
+                receipt = receipt with { Problem = $"evidence unavailable ({fault}); all sessions kept" };
                 staleHealth.Clear();
                 log($"session reaper: {receipt.Problem}");
+                // Retention needs only the settings: a failed evidence read must not stop pruning, or failed cycles fill the budget.
+                retentionSettings ??= loaded;
             }
             ct.ThrowIfCancellationRequested();
             stop.Token.ThrowIfCancellationRequested();
@@ -151,13 +162,18 @@ public sealed class SessionReaperService : IAsyncDisposable
         {
             // Unknown or ambiguous evidence cannot carry an age forward.
             staleHealth.Clear();
-            return (receipt with { Stale = [], StaleProblem = "health evidence unavailable; no stale intents" }, next);
+            return (receipt with { Stale = [], Health = [], StaleProblem = "health evidence unavailable; no stale intents" }, next);
         }
         var intents = new List<SessionReaperStaleIntent>();
+        var health = new List<SessionReaperHealth>();
         string? problem = null;
         foreach (var (identity, observation) in facts)
         {
             var plan = stalePlanner.Plan(identity, staleHealth.GetValueOrDefault(identity), observation, enabled: true);
+            if (plan.Decision is { } projection)
+                health.Add(new(identity.Session, projection.Health.Kind?.ToString(), projection.Health.Evidence.ToString(),
+                    projection.Health.Age is null ? null : projection.Health.EnteredAt,
+                    projection.Health.Age?.TotalSeconds, projection.NextAction));
             if (plan.Decision?.BlockedReason is not null)
                 problem = "health evidence unavailable for some sessions; their stale intents omitted";
             // The reducer keeps a prior entry time through unverified facts; drop it so a gap restarts the age.
@@ -165,12 +181,12 @@ public sealed class SessionReaperService : IAsyncDisposable
             intents.AddRange(plan.Intents.Select(intent => new SessionReaperStaleIntent(identity.Session,
                 intent.State.ToString(), intent.Revision, intent.EnteredAt, intent.Operation, intent.Reason)));
         }
-        return (receipt with { Stale = intents, StaleProblem = problem }, next);
+        return (receipt with { Stale = intents, Health = health, StaleProblem = problem }, next);
     }
 
     async Task LoopAsync()
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(15), clock);
+        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1), clock);
         try
         {
             do
@@ -178,7 +194,7 @@ public sealed class SessionReaperService : IAsyncDisposable
                 try { await CycleAsync(stop.Token); }
                 catch (OperationCanceledException) when (stop.IsCancellationRequested) { throw; }
                 catch (Exception e) when (NonFatal(e))
-                { log($"session reaper cycle unavailable ({e.GetType().Name}); next attempt in fifteen minutes"); }
+                { log($"session reaper cycle unavailable ({e.GetType().Name}); next attempt in one minute"); }
             } while (await timer.WaitForNextTickAsync(stop.Token));
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
@@ -275,6 +291,9 @@ public sealed class SessionReaperService : IAsyncDisposable
         }
         finally { stop.Dispose(); }
     }
+
+    static readonly HashSet<string> Faults = ["host config unavailable", "native stop-safety snapshot unavailable",
+        "native discovery held", "native discovery changed", "wrong machine", "discovery incomplete or stale"];
 
     static bool NonFatal(Exception error) =>
         error is not (OutOfMemoryException or StackOverflowException or AccessViolationException)

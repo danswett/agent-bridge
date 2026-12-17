@@ -242,6 +242,19 @@ public sealed class DeliveryGate
             get { lock (owner.state) { owner.Expire(); return ReferenceEquals(owner.exclusion, this); } }
         }
 
+        // TryBeginCommit's checks without beginning a commit (D3c, a slot install's last look): whether this exclusion
+        // still holds, unexpired and uncommitted, and what is typed, delivered or uncertain now.
+        internal bool StillHeld(out Blocker? blocker)
+        {
+            lock (owner.state)
+            {
+                owner.Expire();
+                blocker = owner.IsUncertain ? Blocker.JournalUncertain : owner.isTyping ? Blocker.Typing
+                    : owner.deliveries > 0 || !owner.sessions.IsEmpty ? Blocker.DeliveryInFlight : null;
+                return ReferenceEquals(owner.exclusion, this) && !Committed && !Committing && owner.time.GetElapsedTime(Started) < Lifetime;
+            }
+        }
+
         internal bool TryBeginCommit(out Blocker? blocker)
         {
             lock (owner.state)
@@ -401,12 +414,14 @@ internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, 
     // must start a request of its own under another UUID) answers instead.
     // repeated: how a repeat's outcome is said, applied to every call that is not the one
     // admission, decided under the same lock as the admission.
+    // historical: read identity-bound history atomically on a cache miss, before delivery admission.
+    // A receipt bypasses delivery; Cache=false returns a refusal or lookup failure without retaining it.
     public Task<T> Once(Guid key, DeliveryWatch? watch, Func<DeliveryTimeline> timeline, Func<DeliveryTimeline, Task<T>> deliver, Action<T> settled,
-        Func<T, Task<T?>>? recheck = null, object? owner = null, Func<Task<T>>? foreign = null, Func<T, T>? repeated = null, string? scope = null) =>
-        Run(key, watch, timeline, t => deliver(t!), settled, recheck, owner, foreign, repeated, scope);
+        Func<T, Task<T?>>? recheck = null, object? owner = null, Func<Task<T>>? foreign = null, Func<T, T>? repeated = null, string? scope = null, Func<(T Value, bool Cache)?>? historical = null) =>
+        Run(key, watch, timeline, t => deliver(t!), settled, recheck, owner, foreign, repeated, scope, historical);
 
     Task<T> Run(Guid key, DeliveryWatch? watch, Func<DeliveryTimeline>? timeline, Func<DeliveryTimeline?, Task<T>> deliver, Action<T> settled,
-        Func<T, Task<T?>>? recheck = null, object? owner = null, Func<Task<T>>? foreign = null, Func<T, T>? repeated = null, string? scope = null)
+        Func<T, Task<T?>>? recheck = null, object? owner = null, Func<Task<T>>? foreign = null, Func<T, T>? repeated = null, string? scope = null, Func<(T Value, bool Cache)?>? historical = null)
     {
         if (scope is not null && (remembered is not null || remember is not null))
             throw new InvalidOperationException("Scoped outcome memory cannot use an unscoped persistence callback.");
@@ -418,6 +433,7 @@ internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, 
         Task<T>? rechecked = null;
         // An outcome remembered from before a restart (remembered), with nothing in memory for it.
         (bool Known, T Value) prior = default;
+        (T Value, bool Cache)? history = null;
         // A recheck started by this repeat waits for its watch: one that reads the late record
         // and confirms at once would otherwise confirm before the repeat's arrival is taken, and
         // its timings say confirmed 0 (#510 review).
@@ -432,7 +448,9 @@ internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, 
                 if (!repeat && remembered is not null) { prior = remembered(key); }
                 if (!prior.Known)
                 {
-                    if (!repeat && deliveryGate is not null && (delivery = deliveryGate.TryEnterDelivery(allowExclusion)) is null)
+                    if (!repeat) { history = historical?.Invoke(); }
+                    if (history is { Cache: false } rejected) { return Task.FromResult(rejected.Value); }
+                    if (!repeat && history is null && deliveryGate is not null && (delivery = deliveryGate.TryEnterDelivery(allowExclusion)) is null)
                     {
                         // Never remembered: nothing was admitted or typed, and a receipt would refuse the
                         // same request for RememberFor even after a stop that did not happen.
@@ -470,7 +488,7 @@ internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, 
         {
             try
             {
-                var result = await deliver(entry.Timeline);
+                var result = history is { } receipt ? receipt.Value : await deliver(entry.Timeline);
                 if (remember is not null) { result = remember(key, result, entry.Owner); }
                 lock (gate) { entry.Settled = time.GetUtcNow(); }
                 settled(result);

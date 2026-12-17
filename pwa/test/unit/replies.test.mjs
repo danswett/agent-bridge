@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ReplyLimits, checkReply, replyRequest, typedForm } from '../../js/replies.js';
+import { LongReply, ReplyLimits, checkReply, longReply, longReplyNote, replyRequest, typedForm } from '../../js/replies.js';
 import { ReplyService } from '../../js/reply-service.js';
 import { HostClient, HostError } from '../../js/host-client.js';
 
@@ -108,7 +108,7 @@ test('a reply goes as session.reply with a fresh request, one at a time per sess
 
 test('unlike an answer, any outcome leaves the session open to the next reply, as a new request', async () => {
   const { conn, service, submit } = setup();
-  for (const [k, outcome] of ['delivered', 'unconfirmed', 'stale', 'busy', 'refused'].entries()) {
+  for (const [k, outcome] of ['delivered', 'queued', 'unconfirmed', 'stale', 'busy', 'refused'].entries()) {
     submit(`reply ${k}`);
     assert.equal(conn.client.calls.length, k + 1);
     assert.deepEqual(conn.client.last().data, { id: 's1', request: `r${k + 1}`, text: `reply ${k}` });
@@ -161,6 +161,45 @@ test('the client sends session.reply, waits longer for it than for anything else
   const p = client.reply({ id: 's1', request: 'r1', text: 'go' });
   await new Promise((r) => setTimeout(r, 60));
   assert.deepEqual(sent[0], { id: 1, op: 'session.reply', data: { id: 's1', request: 'r1', text: 'go' } });
-  t.onmessage({ re: 1, ok: true, result: { outcome: 'queued' } });
+  t.onmessage({ re: 1, ok: true, result: { outcome: 'future' } });
   assert.deepEqual(await p, { outcome: 'unconfirmed', reason: null, stage: null });
+});
+
+test('a queued host reply reaches the service without becoming unconfirmed or a native queue stage', async () => {
+  const sent = [];
+  const t = { send(m) { sent.push(m); return Promise.resolve(); }, close() {}, onmessage: null, onclose: null };
+  const client = new HostClient(t);
+  const service = new ReplyService({ current: () => ({ client, hostId: 'h1' }), uuid: () => REQUEST });
+  const entry = service.submit({ hostId: 'h1', sessionId: 's1', text: 'carry on' });
+  await flush();
+  t.onmessage({ re: sent[0].id, ok: true, result: { outcome: 'queued', stage: 'queued' } });
+  await flush();
+  assert.equal(service.get('h1', 's1').outcome, 'queued');
+  assert.equal(service.get('h1', 's1').state, 'done');
+  assert.equal(service.get('h1', 's1').stage, null);
+  assert.equal(service.get('h1', 's1').request, entry.request);
+  service.ready();
+  await flush();
+  assert.equal(sent.length, 1);
+});
+
+// ---- longReply (owner u69): text over the limit goes whole as reply.md ----
+
+test('text within the limit goes as it is; over it, whole as reply.md with a note', async () => {
+  assert.deepEqual(await longReply('x'.repeat(ReplyLimits.text)), { text: 'x'.repeat(ReplyLimits.text), file: null });
+  const text = '/start ' + 'é'.repeat(20_000);
+  const long = await longReply(text, { uuid: () => REQUEST });
+  assert.equal(long.text, longReplyNote(40_007));
+  assert.equal(long.text, 'My reply is 39 KiB, too long to send as text, so it is attached whole as reply.md. Read it in full.');
+  assert.equal(checkReply(reply(long.text, { attachments: [{ id: long.file.id }] })), null);
+  assert.deepEqual([long.file.id, long.file.name, long.file.type, long.file.size, long.file.large], [REQUEST, LongReply.name, 'text/markdown', 40_007, false]);
+  assert.equal(new TextDecoder().decode(long.file.bytes), text);
+  const big = await longReply('y'.repeat(300_000), { largeMax: 1024 * 1024 });
+  assert.equal(big.file.large, true);
+});
+
+test('a long reply is refused where it cannot go as a file', async () => {
+  const over = 'x'.repeat(ReplyLimits.text + 1);
+  await assert.rejects(longReply(over, { files: 10 }), { message: 'This reply is over 16 KiB, so it goes as a file, and a reply carries at most 10 attachments. Remove one first.' });
+  await assert.rejects(longReply('x'.repeat(300_000)), { message: 'This reply is 293 KiB, over the 256 KiB limit for an attachment.' });
 });

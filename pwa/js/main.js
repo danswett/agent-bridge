@@ -36,7 +36,7 @@ import { ReturnGrace } from './return-grace.js';
 import { Reading } from './reading.js';
 import { HostClient } from './host-client.js';
 import { TRUST } from './launch.js';
-import { TRANSFER, collectRemote, collectingRemote, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
+import { TRANSFER, PRESS_LIFETIME_S, collectRemote, collectingRemote, signCommand, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
 import { pinnedIdsFor } from './push-filters.js';
 import { PushRegistrar, closeMachineNotices, closeNotices, closeReadNotices, closeStaleNotices, fetchVapidKey } from './push.js';
 import { Capabilities, PROTOCOL_VERSION } from './protocol.js';
@@ -48,6 +48,8 @@ import { FleetStatus } from './fleet.js';
 import { ForgetControl, CONFIRM_MS, vanished } from './forget.js';
 import { UpdateControl } from './update.js';
 import { DiagnoseControl } from './diagnostics.js';
+import { AGENT_SWITCHES, AgentSwitchesControl } from './agent-switches.js';
+import { mountAgentSwitches } from './ui/agent-switches-view.js';
 import { ReleaseWatch } from './release-watch.js';
 import { AppRelease } from './app-release.js';
 import { LastingBanner } from './banner-rule.js';
@@ -858,6 +860,12 @@ function begin(account) {
   });
   // Each machine's Diagnose (#802): read here, copied only after review.
   const diagnose = new DiagnoseControl({ fleet });
+  // Agents on every host (Phase 1, #6382): one press per online machine, each signed for that machine.
+  const agentSwitches = new AgentSwitchesControl({
+    connection, fleet, me: identity.deviceId, nameOf: (id) => hosts.nameOf(id),
+    sign: (machineKey, args) => signCommand({ key: identity.key, deviceId: identity.deviceId, machinePublic: machineKey, action: AGENT_SWITCHES.op, args, lifetimeS: PRESS_LIFETIME_S }),
+  });
+  mountAgentSwitches($('agent-switches'), agentSwitches, { onPresence: (draw) => connection.on('presence', draw) });
   const dropMachine = (id) => {
     void sentImages.clear();
     hosts.dropMachine(id);

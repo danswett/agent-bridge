@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using AgentBridge.Host.Core.Usage;
 
@@ -20,7 +21,7 @@ public sealed class SessionScanCommandRunner(ICommandRunner inner, TimeProvider?
     public Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, string workingDirectory, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!arguments.SequenceEqual(["hub", "list-local-sessions", "--json"]))
+        if (!IsScan(arguments))
         {
             return workingDirectory.Length == 0 ? inner.RunAsync(program, arguments, timeout, cancellationToken)
                 : inner.RunAsync(program, arguments, workingDirectory, timeout, cancellationToken);
@@ -39,6 +40,11 @@ public sealed class SessionScanCommandRunner(ICommandRunner inner, TimeProvider?
             return active.WaitAsync(cancellationToken);
         }
     }
+
+    // The full list, or AgencyCatalog's newest-N form (`--limit N`).
+    static bool IsScan(IReadOnlyList<string> a) =>
+        a.Count >= 3 && a[0] == "hub" && a[1] == "list-local-sessions" && a[2] == "--json"
+        && (a.Count == 3 || a.Count == 5 && a[3] == "--limit" && int.TryParse(a[4], NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n > 0);
 
     async Task<CommandResult> WaitAsync(Task<CommandResult> scan, TimeSpan budget, CancellationToken ct)
     {
@@ -66,6 +72,8 @@ public sealed class SessionScanCommandRunner(ICommandRunner inner, TimeProvider?
         var valid = result.Ran && !result.TimedOut && result.ExitCode == 0;
         try { if (valid) { AgencyCatalog.ParseSessions(result.Output); } }
         catch (JsonException) { valid = false; }
+        // An Agency without --limit refuses it with a usage error, and the catalog lists in full at once; a backoff would skip that.
+        if (arguments.Length > 3 && result.Ran && !result.TimedOut && result.ExitCode == 2) { return result; }
         lock (gate) { if (valid) { retryAfter.Remove(key); } else { retryAfter[key] = time.GetUtcNow() + Backoff; } }
         if (!valid) { log($"launch.options: sessions scan failure backoff for 300 s (command limit {budget.TotalMilliseconds:0} ms); retaining the last good catalog"); }
         return result;

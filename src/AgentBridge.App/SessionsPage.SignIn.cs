@@ -44,7 +44,7 @@ public sealed partial class SessionsPage
         {
             if (ReferenceEquals(up, container))
             {
-                DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => FocusSignInBanner(key));
+                DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() => FocusSignInBanner(key)));
                 return;
             }
         }
@@ -55,7 +55,7 @@ public sealed partial class SessionsPage
     void OnSignInSheetClosed(string key, bool signedIn)
     {
         if (signInDialog is not null) { signInFocusAfter = (key, signedIn); return; }
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => FocusSignInBanner(key, signedIn));
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() => FocusSignInBanner(key, signedIn)));
     }
 
     void OnSignInSheet(object? sender, PropertyChangedEventArgs e)
@@ -208,7 +208,7 @@ public sealed partial class SessionsPage
             if (signInDialog is null && signInFocusAfter is { } after)
             {
                 signInFocusAfter = null;
-                DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => FocusSignInBanner(after.Key, after.Line));
+                DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() => FocusSignInBanner(after.Key, after.Line)));
             }
         }
     }

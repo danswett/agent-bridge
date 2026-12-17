@@ -155,11 +155,11 @@ not state recovered from a role map.
 
 Existing host-owned names remain in their current protected per-host setting;
 signed registry records remain in relay memory and C1/C2 reader memory/cache
-under the owning retention/removal rules. The staged
+under the owning retention/removal rules. The
 [registry recovery design](../protocol/roster.md#session-registry-each-machines-sessions)
 also checkpoints records with the Azure backend; recovered rows are stale and
 cannot establish live holders before host confirmation. Memory/off backends
-rebuild from host heartbeats. This docs-only slice does not ship recovery;
+rebuild from host heartbeats;
 reader restart cannot manufacture freshness or verified holders.
 `Remove` purges immediately and clears ordering history; reconciliation purges
 unlisted machines, and known-only entries carry no sessions. The role view never
