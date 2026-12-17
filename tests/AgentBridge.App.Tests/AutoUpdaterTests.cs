@@ -207,6 +207,15 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         }
     }
 
+    // A tick with the host down: the app starts it (#7795), and the fake launcher's host never
+    // answers, so that start is run out on the manager's held clock.
+    async Task DownTickAsync()
+    {
+        var tick = auto.TickAsync();
+        await Wait.UntilAsync(() => { if (!tick.IsCompleted) { held.Advance(manager.StartTimeout); } return tick.IsCompleted; }, "the tick");
+        await tick;
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -377,8 +386,12 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await host.DisposeAsync();
         await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the host gone");
 
-        await QuietTicksAsync(4);
+        // The app starts a host it finds down (#7795); the fake launcher's never answers, so that start runs out.
+        await DownTickAsync();
+        time.Advance(AutoUpdater.SettleFor);
+        await QuietTicksAsync(3);
 
+        Assert.Single(processes.Started);
         Assert.Empty(host.Sent(HostOps.Restart));
         Assert.DoesNotContain(log, l => l.Contains("did not restart", StringComparison.Ordinal) || l.Contains("restarting the host onto", StringComparison.Ordinal));
     }
@@ -2217,7 +2230,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await host.StopAsync();
         await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the fake pipe closing");
         AdvanceTo(WindowOpens.AddHours(3));
-        await auto.TickAsync();
+        await DownTickAsync();
 
         Assert.DoesNotContain(log, l => l.Contains("Needs you", StringComparison.Ordinal));
         Assert.DoesNotContain("Needs you", auto.State.Waiting ?? "");
@@ -3722,11 +3735,12 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Null(auto.State.Waiting);
     }
 
-    // #800 review: a start from the updater raced Settings' Stop and updates, and undid hosts left
-    // down on purpose. Whether a host runs is the person's, and the app's own start's.
+    // #7795: a host down with no stop marker is started, but at most HostStartsAtMost times a day
+    // however long the link stays down; then it stays down (#800 review kept Stops: see
+    // UpdateHostRecoveryTests).
     [Fact]
     [Trait("Category", "Network")]
-    public async Task The_updater_never_starts_a_host_however_long_the_link_is_down()
+    public async Task The_updater_starts_a_lost_host_at_most_its_cap_however_long_the_link_is_down()
     {
         await StartAsync();
         await host.StopAsync();
@@ -3734,13 +3748,13 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
         for (var i = 0; i < 3 * 60; i++)
         {
-            await auto.TickAsync();
+            await DownTickAsync();
             time.Advance(TimeSpan.FromMinutes(1));
         }
 
-        Assert.Empty(processes.Started);
+        Assert.Equal(AutoUpdater.HostStartsAtMost, processes.Started.Count);
         Assert.Empty(tasks.Ran);
-        Assert.Contains(log, l => l.Contains("does not answer on its pipe", StringComparison.Ordinal) && l.Contains("not starting it", StringComparison.Ordinal));
+        Assert.Contains(log, l => l.Contains("does not answer on its pipe", StringComparison.Ordinal) && l.Contains("it stays down", StringComparison.Ordinal));
     }
 
     // node-b's case (#800): the host alive, the app's link to it stuck in an attempt that never ends.
@@ -4386,6 +4400,9 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await StartAsync();
         await host.StopAsync();
         await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the host gone", TimeSpan.FromSeconds(30));
+        // Stopped by someone, so the app does not start it (#7795) and the refusal lasts.
+        Directory.CreateDirectory(manager.Layout.ProfileFolder);
+        File.WriteAllText(Path.Combine(manager.Layout.ProfileFolder, HostLauncherContract.StopMarker), "");
 
         for (var i = 0; i < 121; i++)
         {
