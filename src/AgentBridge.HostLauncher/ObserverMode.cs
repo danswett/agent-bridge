@@ -125,9 +125,10 @@ internal static class ObserverMode
             // Whatever the files did, it is said and the exit is a failure; the durable records are the observer's to reconcile.
             var release = commit.Ask.Next.Slot.Version;
             var commitProfile = Path.Combine(ProfileFolders.DefaultRoot, commit.Profile);
-            // The release's gates again at publication (U5): its halt and its lockout.
+            // The release's gates again at publication (U5): its halt and its lockout; and no in-place install under way (U7e).
             try { refused = await new CommitHelper(commit.Root, InstallProcesses.ForThisMachine(commit.Root)).RunAsync(commit.Ask, me,
-                gates: () => HaltOf(commitProfile, release) ?? AdmissionGates.Lockout(commit.Root, release)); }
+                gates: () => HaltOf(commitProfile, release) ?? AdmissionGates.Lockout(commit.Root, release)
+                    ?? SwitchFence.InPlaceUnderWay(commit.Root)); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
             {
                 refused = $"{e.GetType().Name}: {e.Message}";

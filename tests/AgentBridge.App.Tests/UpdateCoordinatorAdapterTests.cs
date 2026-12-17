@@ -149,6 +149,19 @@ public sealed class UpdateCoordinatorAdapterTests : IDisposable
         Assert.Empty(starts);
     }
 
+    // U7e: a host-only switch under way (its update record standing, here unreadable: not knowing is no permission)
+    // starts neither the updater nor the app.
+    [Fact]
+    public async Task A_host_only_switch_under_way_starts_neither_updater_nor_app()
+    {
+        File.WriteAllText(Path.Combine(root, "update-txn.json"), "{damaged");
+
+        var result = await Adapter().RunAsync();
+
+        Assert.Equal(("apply-start", nameof(InvalidOperationException)), (result.Step, result.ErrorType));
+        Assert.Empty(starts);
+    }
+
     [Fact]
     public async Task A_new_attempt_cannot_report_the_previous_attempts_process_as_current()
     {
