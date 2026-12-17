@@ -658,6 +658,53 @@ public sealed class LaunchPieceTests : IDisposable
         }
     }
 
+    [Fact]
+    public void A_keeper_starts_from_the_copy_while_its_lease_is_held()
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        var lease = runtime.Image.Get().Folder + ".lease";
+        var log = new List<string>();
+
+        var started = SessionConsoleImage.Start("keeper", @"C:\installed\agent-bridge-host.exe", exe =>
+        {
+            if (OperatingSystem.IsWindows())
+            { Assert.Throws<IOException>(() => new FileStream(lease, FileMode.Open, FileAccess.ReadWrite, FileShare.Delete).Dispose()); }
+            return exe;
+        }, log.Add, runtime.Image.Prepare);
+
+        Assert.Equal(runtime.Image.Executable, started);
+        Assert.True(File.Exists(started));
+        Assert.Empty(log);
+        new FileStream(lease, FileMode.Open, FileAccess.ReadWrite, FileShare.Delete).Dispose();
+    }
+
+    [Fact]
+    public void A_keeper_without_a_copy_starts_from_the_installation_and_says_so()
+    {
+        var log = new List<string>();
+
+        var started = SessionConsoleImage.Start("keeper", @"C:\installed\agent-bridge-host.exe", exe => exe, log.Add,
+            () => throw new UnauthorizedAccessException("denied"));
+
+        Assert.Equal(@"C:\installed\agent-bridge-host.exe", started);
+        Assert.Equal("keeper runtime copy unavailable (denied); started from the installation, which blocks app updates while it runs", Assert.Single(log));
+    }
+
+    [Fact]
+    public void An_uncapped_session_console_runs_from_its_prepared_copy()
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        using var prepared = SessionConsoleImage.TryPrepare("session console", _ => Assert.Fail("prepared"), runtime.Image.Prepare);
+
+        var plan = ConsoleStartup.PreparedCommand(new(@"C:\bin\copilot.exe", [], root), "fixture-pipe", false, out var problem, null, prepared);
+
+        Assert.Null(problem);
+        var conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
+        Assert.Equal(WindowsCommandLine.For(conhost, ["-ForceNoHandoff", "--", runtime.Image.Executable, "--session-console", "fixture-pipe"], out _)!.Value.CommandLine,
+            plan!.Console.CommandLine);
+        Assert.Null(plan.Caps);
+    }
+
     sealed class CachedConsoleRuntime
     {
         public string Source { get; }
