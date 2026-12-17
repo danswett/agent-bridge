@@ -26,6 +26,8 @@ sealed unsafe partial class TrayIcon : IDisposable
     readonly Action quit;
     readonly Func<IReadOnlyList<SessionWindowViewModel>> sessions;
     readonly Action<SessionWindowViewModel> show;
+    // #7530: this is the app's top-level window, so it hears Windows end the session; the run is completed then.
+    readonly WindowsSessionEnd sessionEnd = new(Program.CompleteRun, AppLog.Write);
     string tip = MainViewModel.TrayTip(0);
     bool added;
 
@@ -84,6 +86,7 @@ sealed unsafe partial class TrayIcon : IDisposable
                 // Explorer restarted: the icon has to be added again.
                 self.Add();
             }
+            else { self.sessionEnd.Handle(msg, wParam); }
         }
         return DefSubclassProc(hwnd, msg, wParam, lParam);
     }

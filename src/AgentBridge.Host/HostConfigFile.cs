@@ -149,7 +149,6 @@ public static class HostConfigFile
         var text = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
         check?.Invoke(path, text);
         var temp = path + ".tmp";
-        File.WriteAllText(temp, text);
-        File.Move(temp, path, overwrite: true);
+        DurableText.Replace(temp, path, text);
     }
 }

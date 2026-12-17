@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "packageId": "SQLitePCLRaw.provider.e_sqlite3",
+  "packageVersion": "2.1.14",
+  "licenseExpression": "Apache-2.0",
+  "packageSha512": "104465773e527c2836bc97ffc9a1ecb6fb8648cf420f9ac7496ab7e1f9f7a320032cc227ae5439ab091e9a6cb60a9d1e106be99766b0605b1f5a13d2ecfb4b94",
+  "repositoryUrl": "https://github.com/ericsink/SQLitePCL.raw",
+  "repositoryCommit": "a89750630f7f00038489eb41952c6edd9d189f60",
+  "repositoryCommitEvidence": "https://github.com/ericsink/SQLitePCL.raw/commit/a89750630f7f00038489eb41952c6edd9d189f60",
+  "noticeFile": "LICENSE.TXT",
+  "noticeSourceUrl": "https://github.com/ericsink/SQLitePCL.raw/blob/a89750630f7f00038489eb41952c6edd9d189f60/LICENSE.TXT",
+  "noticeSha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+  "additionalNotices": [
+    {
+      "file": "NOTICE.TXT",
+      "sourceUrl": "https://github.com/ericsink/SQLitePCL.raw/blob/a89750630f7f00038489eb41952c6edd9d189f60/NOTICE.TXT",
+      "sha256": "485b276b3d2bfaa26df348e1e5c84df3648981e09b88531a6a53006f0705c24b"
+    }
+  ]
+}
