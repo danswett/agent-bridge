@@ -90,7 +90,9 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
         }
         // A report of ours that could not be read is not "no reports": with nothing read, the item is unavailable.
         if (!readable || (found.Count == 0 && unreadable)) { return Task.FromResult<IReadOnlyList<string>?>(null); }
-        return Task.FromResult<IReadOnlyList<string>?>([.. found.OrderByDescending(r => r.At).Take(Math.Max(0, max)).Select(r => r.Text)]);
+        // With some read and some not, the list ends with the notice, so the item reads as partial rather than complete.
+        IEnumerable<string> records = found.OrderByDescending(r => r.At).Take(Math.Max(0, max)).Select(r => r.Text);
+        return Task.FromResult<IReadOnlyList<string>?>([.. unreadable ? records.Append(FeedbackBundleSource.WerUnreadable) : records]);
     }
 
     // Report.wer is UTF-16 with a byte order mark. Read at most one byte past the bound, so a file still growing cannot pass it.
