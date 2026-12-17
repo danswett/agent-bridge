@@ -10,18 +10,21 @@ private final class SeatRelay {
     var applied: [[String: String]] = []
     var answer: () throws -> [String: String]? = { ["a": "r"] }
     var pause: Duration = .zero
+    private(set) var reader: RoleSeatReads!
 
-    lazy var reader = RoleSeatReads(
-        delay: .milliseconds(20),
-        read: { [unowned self] () async throws -> [String: String]? in
-            self.reads += 1
-            if self.pause > .zero {
-                try await Task.sleep(for: self.pause)
-            }
-            return try self.answer()
-        },
-        apply: { [unowned self] (holders: [String: String]) in applied.append(holders) }
-    )
+    init() {
+        reader = RoleSeatReads(
+            delay: .milliseconds(20),
+            read: { [unowned self] () async throws -> [String: String]? in
+                self.reads += 1
+                if self.pause > .zero {
+                    try await Task.sleep(for: self.pause)
+                }
+                return try self.answer()
+            },
+            apply: { [unowned self] (holders: [String: String]) in applied.append(holders) }
+        )
+    }
 
     func settle() async throws {
         try await Task.sleep(for: .milliseconds(600))
