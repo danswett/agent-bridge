@@ -373,9 +373,10 @@ The runtime runs the schedule; the keeper makes it survive a restart.
 
 - **Ledger.** The keeper journal records each `session.schedule_created` as `{runtimeId, intervalMs, prompt, recurring, origin, createdAt, lastFiredAt}`. A `user.message` carrying `[Scheduled prompt #id]` updates `lastFiredAt`. A one-off (`recurring:false`) entry is deleted after it fires.
 - **Re-arm.** After `session/load` on a keeper restart (crash, update suspend/resume, or #7782 resume), the keeper re-arms each entry in a keeper-origin turn before releasing held messages:
-  - If the entry is overdue, the keeper first sends its prompt once as a normal turn, then `/every <interval> <prompt>`.
-  - Otherwise it sends `/after <remaining> <prompt>`, followed after that fire by `/every`.
-  - The new runtime id replaces the old one in the same journal write. A restart can therefore cost at most one missed fire, never a double fire.
+  - If the entry is overdue, the keeper first stamps it (recurring) or deletes it (one-off), then sends its prompt once as a normal turn. An overdue one-off ends there.
+  - A recurring entry is then re-made as `/every <interval> <prompt>`, counted from now, so its phase may drift by up to one interval. A one-off is re-made as `/after <remaining> <prompt>`.
+  - Each re-made prompt is expected. The runtime's `session.schedule_created` for it moves the entry to the new incarnation and runtime id instead of adding one. An entry whose notice was never recorded stays in its old incarnation and is re-armed once on the next load, because the runtime that held it ended with the keeper. A restart can therefore cost at most one missed fire, never a double fire.
+  - A session that leaves the inbox (owner no longer Inbox) loses its entries.
 - **Cancel.** A probe against Copilot CLI 1.0.128 found that the runtime has no schedule cancel or list command and no event except `session.schedule_created`. `/every <word> ...` creates a schedule and does not manage one, and `/session` has no schedule subcommand. The ledger is therefore the only list of schedules. To cancel, the keeper deletes the ledger entry and reloads the session with `session/load`. The reload drops every runtime schedule, and the remaining entries are re-armed as above. Delete and reload happen in one journal transaction, so a crash between them still leaves the ledger correct.
 - **Self-paced schedules.** `/every <prompt>` with no interval creates a self-paced schedule (`selfPaced:true`, no `intervalMs`). The runtime chooses when to run it again. The ledger records it with `intervalMs` null and re-arms it as `/every <prompt>`. It is never treated as overdue.
 - **No host scheduler.** A schedule is session state. Copilot's own scheduler, made durable by the ledger, gives typed and headless sessions the same `/every` semantics. A host-side timer would be a second source of truth.
@@ -447,8 +448,9 @@ Status: **S** = supported today, **P** = planned slice, **O** = owned elsewhere.
   - may land in any order after its dependency.
 - N1a depends on nothing. It must land first because every other row assumes runtime-origin turns are seen and held messages are protected.
 - N1b depends on N1a, as do N2, N5, N9, N10 and N16a. N16b depends on N16a.
+- N1c (re-arm after load, #8305) depends on N1b. N1d (cancel by delete and reload) depends on N1c.
 - N14 depends on N1b.
-- The Fleet Reporter acceptance run happens after N1b, N5 and N14, on a disposable VM:
+- The Fleet Reporter acceptance run happens after N1c, N5 and N14, on a disposable VM:
   1. launch headless;
   2. install an update mid-schedule;
   3. confirm the next fire reports.
