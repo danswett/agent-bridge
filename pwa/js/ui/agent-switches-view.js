@@ -4,8 +4,10 @@
 import { h } from './dom.js';
 import { MAX_ROLES, switchLine } from '../agent-switches.js';
 
-// -2 (Dec 16): forms saved before the idle end defaulted on hold endWhenIdle false, which every later press would state on each host.
+// -2 (Dec 16): a form saved before the idle end defaulted on holds endWhenIdle false, which every later press would state on each
+// host. It is read once from the old key with only that choice dropped; every other saved choice is kept.
 const KEY = 'agent-switches-2';
+const OLD_KEY = 'agent-switches';
 const SWITCHES = [
   ['enabled', 'Agents on', 'agents.enabled'],
   ['launch', 'Agents may launch sessions', 'agents.launch.enabled'],
@@ -14,11 +16,18 @@ const SWITCHES = [
 ];
 const DEFAULTS = { enabled: true, launch: true, allowAllLaunch: true, endWhenIdle: true, chiefRole: 'chief', roles: '' };
 
-function remembered(storage) {
+function read(storage, key) {
   try {
-    const saved = JSON.parse(storage?.getItem(KEY) ?? 'null');
-    return saved && typeof saved === 'object' ? { ...DEFAULTS, ...saved } : { ...DEFAULTS };
-  } catch { return { ...DEFAULTS }; }
+    const saved = JSON.parse(storage?.getItem(key) ?? 'null');
+    return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : null;
+  } catch { return null; }
+}
+
+export function remembered(storage) {
+  const saved = read(storage, KEY);
+  if (saved) { return { ...DEFAULTS, ...saved }; }
+  const { endWhenIdle: _dropped, ...old } = read(storage, OLD_KEY) ?? {};
+  return { ...DEFAULTS, ...old };
 }
 
 export function mountAgentSwitches(root, control, { storage = globalThis.localStorage, onPresence = null } = {}) {
