@@ -1165,7 +1165,8 @@ The app and PWA show `queued, will type when the session is ready`, without a
 delivered check or an error. The host sends no word when a queued reply types, so the
 app and PWA ask again with the same `request` and words each time the session's status changes
 (for up to an hour from the first send, and only of the host process that queued it; the PWA,
-only on the channel it was sent on),
+only on the channel it was sent on, and also once on each reconnect while it still holds the
+request, which the host's journal answers without a second send),
 and show the later outcome in place of the queued line. A reply to an inbox-owned (headless) session is never
 typed: the host appends it to the session's inbox and answers `queued` with a
 `reason` starting `inbox:` (`inbox:queued`, `inbox:provider-admitted`), and the app
@@ -1526,6 +1527,13 @@ so every reply fits the 48 KiB message cap. Metadata is never carried over. Othe
 
 A malformed request (a bad session id, or a `ref` without `@` or too long) fails. A host
 keeps the last 64 pictures, keyed by file, size and time written.
+
+Only a Windows host offers it: the picture is made with the Windows Imaging Component, so it
+reads the formats the machine has codecs for (PNG, JPEG, GIF, BMP always; WebP or HEIC only
+with the system codec, else `not-found`). An image over 64 megapixels is `too-large` without
+being decoded. EXIF orientation is not applied, so a rotated phone photo shows as stored. The
+file is checked again on the opened handle: a link of any kind (symbolic, junction or a second
+hard link) is `not-found`.
 
 ### `session.stop`
 
