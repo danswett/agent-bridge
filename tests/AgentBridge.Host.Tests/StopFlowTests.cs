@@ -364,6 +364,50 @@ public sealed class StopFlowTests : IAsyncLifetime
         Assert.Equal((StopOutcome.Refused, "the stop request belongs to another operation"), (other.Outcome, other.Reason));
     }
 
+    // Eng's C3: the retention window is the stop idempotency window. Live rows decide first; a request whose day retention retired
+    // is refused as expired from the device-key stop index, on the audited path and on the fallback when the audit is incomplete.
+    [Fact]
+    public async Task A_replay_of_a_stop_request_whose_day_retention_retired_is_refused_as_expired_and_never_performed()
+    {
+        using var deviceKey = P256KeyPair.Generate();
+        var stopper = Stopper();
+        Task<StopResult> Stop(string request, string path = "local") => StopAudit.StopAsync(stopper, source,
+            new AgentAuditLog(StopAuditProfile, clock, logged.Enqueue) { DeviceKey = deviceKey },
+            new StopRequest { Id = Id, Request = request }, path, path == "legacy-ha" ? "ha:connector" : "person:local");
+        var request = Guid.NewGuid().ToString();
+        Assert.Equal(StopOutcome.Ended, (await Stop(request)).Outcome);
+        Assert.Equal(StopOutcome.Ended, (await Stop(request)).Outcome);
+        for (var day = 0; day < 2; day++)
+        {
+            clock.Advance(TimeSpan.FromDays(31));
+            Assert.True(new AgentAuditLog(StopAuditProfile, clock, logged.Enqueue) { DeviceKey = deviceKey }
+                .Append(new AgentAuditEntry("local", "r", "someone", [], "agent.note", "x", "ok")));
+        }
+        Assert.DoesNotContain(StopRows(), r => r.Request == request);
+        var plans = injector.Plans.Count;
+
+        foreach (var path in new[] { "local", "relay", "legacy-ha" })
+        {
+            var replay = await Stop(request, path);
+            Assert.Equal(StopOutcome.Refused, replay.Outcome);
+            Assert.Contains("has expired", replay.Reason!, StringComparison.Ordinal);
+        }
+        Assert.Equal(StopOutcome.Stale, (await Stop(Guid.NewGuid().ToString())).Outcome);
+
+        File.AppendAllText(Directory.GetFiles(Path.Combine(StopAuditProfile, AgentAuditLog.FolderName), "agents-*.jsonl").Max()!, "not a row\n");
+        Assert.False(GateAuditProjection.Load(StopAuditProfile).Complete);
+        Assert.Contains("has expired", (await Stop(request, "legacy-ha")).Reason!, StringComparison.Ordinal);
+        Assert.Contains("has expired", (await Stop(request)).Reason!, StringComparison.Ordinal);
+        Assert.Equal(StopOutcome.Stale, (await Stop(Guid.NewGuid().ToString())).Outcome);
+        Assert.Equal(plans, injector.Plans.Count);
+
+        Assert.DoesNotContain(logged, line => line.Contains("stops.index", StringComparison.Ordinal));
+        var index = Path.Combine(StopAuditProfile, AgentAuditLog.FolderName, AgentAuditLog.StopIndexName);
+        File.WriteAllText(index, File.ReadAllText(index).Replace(request, Guid.NewGuid().ToString(), StringComparison.Ordinal));
+        Assert.Equal(StopOutcome.Stale, (await Stop(request)).Outcome);
+        Assert.Contains(logged, line => line.Contains("stops.index failed verification", StringComparison.Ordinal));
+    }
+
     string StopAuditProfile => Path.Combine(f.Root, "gate");
     List<AuditCommands.Row> StopRows() => GateAuditProjection.Load(StopAuditProfile).Rows;
     Task<StopResult> AuditStopAsync(StopService stopper, string id = Id, string? request = null, string? confirm = null,

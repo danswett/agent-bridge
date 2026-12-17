@@ -43,6 +43,28 @@ public sealed partial class AgentAuditLog
     internal static StopIndex? RetiredStops(string folder, P256KeyPair key) =>
         ReadHead(folder, false) is { } head && ReadStopIndex(folder, key) is { Unusable: false } index && Bound(index, head) ? index : null;
 
+    // Eng's C3: whether retention retired stop request `id`. Membership needs only an authentic index, not its binding: a listed
+    // request was a stop row in a retired day whatever later retirements did. An index that cannot be read or verified answers
+    // false, so a person's or HA's stop still proceeds, as it does when its audit cannot be read (owner decisions A and b).
+    internal bool StopRetired(Guid id)
+    {
+        if (DeviceKey is not { } key) { return false; }
+        var folder = Path.Combine(profile, FolderName);
+        try
+        {
+            if (ReadStopIndex(folder, key) is { } index) { return index.Stops.Any(s => Guid.TryParse(s.Request, out var r) && r == id); }
+            // Eng's C3 condition: an index that is present but does not verify may be tampering, so it is said, never silent.
+            if (File.Exists(StopIndexFile(folder))) { log("agent audit stops.index failed verification; the stop proceeds without its expired-replay check"); }
+            return false;
+        }
+        catch (DirectoryNotFoundException) { return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException)
+        {
+            log($"agent audit stops.index could not be read: {e.GetType().Name}; the stop proceeds without its expired-replay check");
+            return false;
+        }
+    }
+
     static bool Bound(StopIndex index, Head head) =>
         index.Root == head.Root && index.RootSha256 == head.RootSha256 && index.RetainedThrough == head.RetainedThrough;
 
