@@ -19,10 +19,12 @@ public sealed class ClaudeClientTests
         // Returns once every line said so far was handled: the client is back asking for the one after them.
         public async Task Handled() { for (var i = 0; Volatile.Read(ref asked) <= Volatile.Read(ref said) && i < 1000; i++) { await Task.Delay(5); } }
         public bool FailWrites; // the stream stays open but writes fail
+        public readonly List<string> Written = []; // every line the client wrote, in order
         public async ValueTask WriteLineAsync(string line, CancellationToken ct)
         {
             if (FailWrites) { throw new IOException("write failed"); }
             while (toClient.Reader.Count > 0) { await Task.Delay(5, ct); } // a line is read only after earlier ones were taken
+            lock (Written) { Written.Add(line); }
             await fromClient.Writer.WriteAsync(line, ct);
             if (QueuesAtOnce && JsonDocument.Parse(line).RootElement is var m && m.GetProperty("type").GetString() == "user") { Lifecycle(m.GetProperty("uuid").GetString()!, "queued"); }
         }
