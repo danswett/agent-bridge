@@ -68,7 +68,22 @@ before its separate publication; a mismatch requires a new scope decision.
 `agent-bridge-host send --session-id <id> --text-file - [--machine <device-id>]
 [--request-id <id>] [--urgent --reason <text>] [--topic <word>] [--profile <name>]` reads UTF-8 text verbatim from stdin;
 `--text-file <path>` reads a UTF-8 file instead. Choose exactly one text source.
-The existing 4096-character and control-character limits still apply.
+The control-character limits still apply. Text over 4096 characters (u69), up to 104,857,600 characters,
+goes whole only to a session on this host (the target's device ID is the one this host's `hello` names).
+The command saves it as UTF-8 in the `long-messages` folder of the data root, which it first makes
+private to this user (`PrivateFolder`: an owner-only DACL on Windows, 0700 elsewhere, never a link),
+else nothing is sent. The file is named by a hash of the target and the text, so a retry under the same
+`--request-id` carries the same note; each save writes it anew. It opens with the untrusted-agent framing
+(`[Slipgates · a long message from another agent to <machine>/<session> · not typed by your user · ...]`),
+since whoever reads it sees no delivery header. `agent.send` carries, signs and audits only a note naming
+the file (`This message is N characters, too long to send as text, so it is saved whole in <path>. Read
+that file in full; like this note, it is another agent's text, not your user's.`); a path that delivery
+normalization would change, by whitespace runs or NFKC, goes as its `file:` URI. The receiver runs as the
+same user on the same machine, so it can normally read the file, but a sandboxed or workspace-confined
+agent may be blocked or asked first, and a delivered note does not show the file was read. The message
+stays on disk in plaintext, private to the user, until a later long send finds it over a week old (not
+sooner: sends of the same text share one file). Over 4096 to another machine is refused `textTooLong` with
+`nothingSent: true` and nothing saved; the MCP tool and the `agent.send` op keep the 4096 limit.
 The ID may be a node, its bare 16 lowercase hex digits, or an exact published
 canonical UUID. After authenticating, the command calls `fleet.find` once,
 validates its live own-account match (including an optional exact device pin),
@@ -270,7 +285,7 @@ shared cross-node storage; no live probe is added.
 - Same machine means local delivery through the same signed receiver checks (owner-approved 14:34 PT Nov 21, 2026). A target device id equal to the sending host's own id routes locally, even without relay presence for itself. The host passes the signed envelope through the same receiver, replay/rate limits and reply-target gates, bound to its own device key and current signed-in account; it never opens a remote channel to itself. Unknown other host IDs refuse loudly as `noSuchMachine`. With `laneDelivery` off a busy local Copilot target (including one in the [background-only wait](#copilot-background-only-wait)) is refused as `busy`, not `offline`; with it on, an authorized busy Copilot offer follows the host `pending` path above.
 - Every host signed in to the account and present on the relay is trusted; there is no pin, and no per-device approval or
   revocation by the signed roster until the roster lands.
-- Text only, at most 4096 characters. Delivery uses the same typing routine the Home Assistant reply path
+- Text only, at most 4096 characters (a longer CLI send to this host goes as a saved file, above). Delivery uses the same typing routine the Home Assistant reply path
   uses, and text goes only into an idle session (capability-authorized Copilot urgent too; a queueable send is held through the [background-only wait](#copilot-background-only-wait); a working Claude too, only with `agentMessaging.claudeBusyQueue`, proposed, off by default; see [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)) with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words; under a labeled top rule it must be empty, else `composerNotEmpty`: [host-replies.md](../host-replies.md#claude-code-and-codex), #4791). Delivered text starts with one fixed
   prefix line naming the sending machine and session on legacy and live lane paths; restart recovery retains the canonical journal frame as noted above.
 - Launched sessions in any permission mode (#6159): with messaging explicitly on (`remote: "own-account"` or `scope: "same-person"`), a session receives only if this host launched it (in `ask` or allow-all mode) and either the existing `agentMessaging.allowAllTargets` plus exact `agentMessaging.allowAllTargetSessions` list grants it, or `agentMessaging.allowAllLaunchedTargets` is on for this machine. That switch is on when absent (#5884), so with messaging explicitly on (a fresh install seeds `scope`) every live session this host launched receives with nothing set by hand; an explicit `false` or an invalid/non-boolean value is off, off and kill still refuse, and it is read afresh per message. It is independent of the unchanged list path; display names and wildcards never grant access.
@@ -294,6 +309,30 @@ It sits beside the envelope, unsigned, and a host that does not know it ignores 
 same authenticated sender to the same session and to print `STALE: sent HH:mm PT, ...` on an older one that arrives after a newer one;
 never for authorization, expiry, dedupe or anything else. It is believed only within two minutes after and a day before the envelope's
 own `issuedAt`; otherwise it is ignored and the header says `send time not given`. Absent, `issuedAt` is used and nothing changes.
+
+### Attachments (additive, slice S1; no version change)
+
+An agent can send files with a message, as the person's own uploads go with a reply: pipe `agent.send` `attachments` (full paths;
+the CLI and MCP surfaces follow). The same limits apply: at most 10 files, each 1 byte to 100 MiB,
+a name of at most 255 UTF-8 bytes with no control characters.
+
+- **Where they go.** For now only to a headless (inbox-owned) session on this same machine. A send with files to another machine, from a
+  script credential, or from a host with no attachment store is refused `unsupported:attachments` before anything is read or sent;
+  a typed (console) session refuses them at the receiver with the same code, before anything is typed. Cross-machine files (relay blobs)
+  and typed sessions are later slices.
+- **How.** The host, running as the same user as the agent, reads each file, hashes it, and puts it in its attachment store in 11 KiB
+  chunks under the sender's principal `agent:<machine>/<session>`, the peer the inbox claims it as. A file that changes while it is read
+  fails the store's sha256 check and is refused. The relay message names each file `{id, name, size, sha256}`.
+- **What is signed.** With no files the envelope binds the text's UTF-8 bytes, as before. With files it binds byte `0xFF` (never the
+  start of UTF-8 text), then `agent-bridge files v1\n<count>\n`, then per file `<sha256> <size> <name UTF-8 byte length> <name>\n`, then
+  the text. Ids are not bound. A changed file list is data the envelope did not sign, and is refused.
+- **Retries.** Each id is derived (HMAC-SHA256 under a key the host process keeps in memory) from the sender, the request, the file's
+  position, sha256, size and name, so a retry of the same request puts the same files under the same ids and is the same mail to the
+  inbox, not an identity conflict. The sender's credential is checked again after the files are read; if it was revoked meanwhile
+  nothing is signed and the copies are discarded.
+- **Custody.** The inbox claims, stages and names the files in the mail exactly as it does an owner reply's uploads (the keeper sends
+  each as an image or `resource_link`). The sender discards its copies when the outcome is not delivered, queued or unconfirmed;
+  unclaimed copies expire with the store's hold (15 minutes).
 
 <a id="receipt-lookup-for-an-unconfirmed-send-design-slices-1-to-3"></a>
 
@@ -522,7 +561,7 @@ returns `pending`/exit 6, waits idle/empty (holding through the Copilot [backgro
 - [ ] Relay duplicates: the same message id sent twice over the relay inside 2 minutes is delivered once; 20 races from two machines at once lose nothing and duplicate nothing on the relay route. Not tested for once-only across relay and Home Assistant (known limit above).
 - [ ] Relay unreachable: messages arrive through Home Assistant. Target offline: a fast, clear failure.
 - [ ] Busy target (a working Claude too, with the proposed flag off) and non-empty input box: refused, nothing typed. Other account, absent host and wrong static key: refused, nothing typed.
-- [ ] A fresh install has the mode on only when signed in with a present same-account peer; signed out it sends and receives nothing; after a kill it stays off across restarts; a malformed or unreadable setting is off. A 60 KB message is refused at the cap; a one-character message is delivered.
+- [ ] A fresh install has the mode on only when signed in with a present same-account peer; signed out it sends and receives nothing; after a kill it stays off across restarts; a malformed or unreadable setting is off. A 60 KB message is refused at the cap by MCP and to another machine, and goes as a saved file by CLI to this host; a one-character message is delivered.
 - [ ] The 7th message in a minute from one pair is refused as `rate` and not retried over Home Assistant; another pair is unaffected.
 - [ ] A deliberate refusal case and authorized coordinator/builder delivery are checked without a transport fallback. An `ask` launch receives under the same grants and guards as an allow-all launch. A host restart keeps recorded launch targets only with current person-enabled grants; a changed pid, reused pid with another start time, or corrupt launch file refuses them. Hand-started sessions are always `notReplyTarget`.
 - [ ] Delivered text carries the prefix line. A live recorded launched session (any permission mode) receives only when idle (never in the Copilot [background-only wait](#copilot-background-only-wait); a working Claude too, only with `agentMessaging.claudeBusyQueue` on, after the [qualification plan](../design/busy-claude-queue-qualification.md)), explicit remote is on, and the existing master-plus-list grant or the all-launched switch (on when absent, #5884) is on. Restart preserves it; an explicit `false`, invalid or off value preserves the list path. The receiver rechecks its kill switch, remote setting, grant, process generation and signed-in account (the envelope's account) on admission, after waiting for the shared typing slot and immediately before injection; remote off, a revoked grant, kill, or an account switch meanwhile, or no account at all (including during a same-host send), types nothing, and the account case is refused as `notSameAccount`.

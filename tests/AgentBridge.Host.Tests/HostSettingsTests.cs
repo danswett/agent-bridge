@@ -471,24 +471,22 @@ public sealed class HostSettingsTests : IDisposable
         Assert.False(settings.HomeAssistant.Enabled);
         Assert.Contains(settings.HomeAssistantProblems, p => p.Contains("baseUrl", StringComparison.Ordinal));
 
-        // The generic setter cannot bypass the audited connection control.
-        File.Delete(Path.Combine(folder, HostSettings.FileName));
-        Assert.Equal(2, Run("config", "set", "homeAssistant.enabled", "true"));
-        Assert.Contains("ha on", Said);
-        Assert.Equal(0, Run("config", "set", "homeAssistant.baseUrl", "http://ha.test:8123"));
-        Assert.Equal(0, Run("config", "set", "homeAssistant.disposable", "true"));
-        HaTokenStore.Save(folder, "fixture-ha-token");
-        Assert.Equal(0, HaCommands.Run(["ha", "on"], folder, () => null, new StringWriter(), new StringWriter(), true, () => null));
-        var ha = HostSettings.Load(folder).Settings.HomeAssistant;
-        Assert.True(ha is { Enabled: true, Disposable: true });
-        Assert.Equal(new Uri("http://ha.test:8123"), ha.BaseUrl);
+    }
 
-        // The accounts whose presses are agents': a list of ids, and nothing else.
-        Assert.Equal(0, Run("config", "set", "homeAssistant.agentUserIds", """["agent-user"]"""));
-        Assert.Equal(["agent-user"], HostSettings.Load(folder).Settings.HomeAssistant.AgentUserIds);
-        Assert.Equal(1, Run("config", "set", "homeAssistant.agentUserIds", "agent-user"));
-        Assert.Equal(0, Run("config", "unset", "homeAssistant.agentUserIds"));
-        Assert.Empty(HostSettings.Load(folder).Settings.HomeAssistant.AgentUserIds);
+    // Retired (#7685): no Home Assistant setting can be set or unset, and refusing one leaves the file as it was.
+    [Theory]
+    [InlineData("set", "enabled", "true"), InlineData("set", "baseUrl", "http://ha.test:8123"), InlineData("set", "disposable", "true")]
+    [InlineData("set", "agentUserIds", """["agent-user"]"""), InlineData("unset", "agentUserIds", null), InlineData("set", "machineName", "box")]
+    [InlineData("set", "dashboardUrlPath", "x"), InlineData("set", "detailedActivity", "true")]
+    public void No_home_assistant_setting_can_be_changed(string verb, string key, string? value)
+    {
+        var text = """{ "homeAssistant": { "enabled": false } }""";
+        File.WriteAllText(Path.Combine(folder, HostSettings.FileName), text);
+        Assert.Equal(2, value is null ? Run("config", verb, "homeAssistant." + key) : Run("config", verb, "homeAssistant." + key, value));
+        Assert.Contains("is not a setting", Said);
+        Assert.DoesNotContain("homeAssistant", Said[Said.IndexOf("Settings:", StringComparison.Ordinal)..], StringComparison.Ordinal);
+        Assert.DoesNotContain("ha token", Said, StringComparison.Ordinal);
+        Assert.Equal(text, File.ReadAllText(Path.Combine(folder, HostSettings.FileName)));
     }
 
     [Fact]
