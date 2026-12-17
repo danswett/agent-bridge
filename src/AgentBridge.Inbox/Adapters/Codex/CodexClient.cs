@@ -10,8 +10,8 @@ public sealed class CodexException(int code, string message) : Exception(message
 
 // `codex app-server` over stdio: one JSON-RPC 2.0 message per line with the "jsonrpc" member omitted on the wire
 // (codex-rs/app-server/README.md). The keeper owns the runtime's stdio and supplies the line seam. A request the server makes of
-// the client (a method with an id: item/tool/requestUserInput, the approvals) goes to Requested with its id as written; nothing
-// here answers one yet (X3).
+// the client (a method with an id: item/tool/requestUserInput, the approvals) goes to Requested with its id as written, and is
+// answered with RespondAsync.
 public sealed class CodexClient(IAcpLines lines)
 {
     readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> pending = new();
@@ -58,6 +58,8 @@ public sealed class CodexClient(IAcpLines lines)
         finally { pending.TryRemove(id, out _); }
     }
     public Task NotifyAsync(string method, CancellationToken ct) => WriteAsync($"{{\"method\":\"{method}\"}}", ct);
+    // Answers a request the server made, by its id exactly as the server wrote it. `result` is one JSON object, unindented.
+    public Task RespondAsync(JsonElement id, string result, CancellationToken ct) => WriteAsync("{\"id\":" + id.GetRawText() + ",\"result\":" + result + "}", ct);
     async Task WriteAsync(string line, CancellationToken ct)
     {
         // Method names are fixed ASCII literals and the source-generated params JSON is unindented, so the line has no embedded newline.
