@@ -75,7 +75,8 @@ public sealed partial class LaunchViewModel : Observable
     string fleetName = "";
     bool mayStartAgents = true;
     bool mayStartAgentsEdited;
-    bool headless;
+    // Ticked by default (owner decision, Dec 15: headless by default).
+    bool headless = true;
     // What stops the form being launched now (no prompt for Codex, too long...): about the form,
     // not the last launch, so it is said apart from that launch's outcome and its Try again.
     string problem = "";
@@ -220,7 +221,12 @@ public sealed partial class LaunchViewModel : Observable
     Choice? resume, agent, workspace, profile, model, effort, context, permissions;
     public Choice? Resume { get => resume; set => Pick(ref resume, value, redraw: true); }
     public Choice? Agent { get => agent; set => Pick(ref agent, value, redraw: true); }
-    public Choice? Workspace { get => workspace; set => Pick(ref workspace, value); }
+    public Choice? Workspace
+    {
+        get => workspace;
+        // The Headless tick hides for a new worktree, and May start agents follows it.
+        set { Pick(ref workspace, value); Raise(nameof(ShowHeadless)); RaiseHeadless(); }
+    }
     public Choice? Profile { get => profile; set => Pick(ref profile, value); }
     public Choice? Model { get => model; set => Pick(ref model, value); }
     public Choice? Effort { get => effort; set => Pick(ref effort, value); }
@@ -257,10 +263,14 @@ public sealed partial class LaunchViewModel : Observable
     // person's choice for a console launch.
     public bool ShowMayStartAgents => options?.AgentLaunch == true && Resumed is null && Brought is null && AgentOf(agent?.Value) is { Kind: not AgentKind.Codex }
         && !(ShowHeadless && headless);
-    // The Headless tick (ACP pilot, session-adoption.md section 4): the session runs under a keeper, its input its inbox, never a console.
-    // Shown only while the host offers it, for a new Copilot session; off again after a launch, as the May start agents tick is.
-    public bool Headless { get => headless; set { if (Set(ref headless, value)) { Raise(nameof(ShowMayStartAgents)); } } }
-    public bool ShowHeadless => options?.Headless == true && Resumed is null && Brought is null && agent?.Value == "copilot";
+    // The Headless tick (session-adoption.md section 4): the session runs under a keeper, its input its inbox, never a console. Shown only
+    // while the host offers it, for a new Copilot session in a plain workspace (a new worktree is a console launch, so the tick hides there and
+    // sends nothing). Ticked by default (owner decision, Dec 15) and ticked again after a launch starts; a failed send leaves it unticked, so
+    // the next launch goes as a console session unless the person ticks it again.
+    public bool Headless { get => headless; set { if (Set(ref headless, value)) { RaiseHeadless(); } } }
+    void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); Raise(nameof(ShowEffort)); Raise(nameof(ShowContext)); }
+    public bool ShowHeadless => options?.Headless == true && Resumed is null && Brought is null && agent?.Value == "copilot"
+        && options.Workspaces.FirstOrDefault(w => w.Label == workspace?.Value)?.Isolate != true;
     public string CountText
     {
         get
@@ -279,8 +289,12 @@ public sealed partial class LaunchViewModel : Observable
     public bool ShowWorkspace { get; private set; }
     public bool ShowProfile { get; private set; }
     public bool ShowModel { get; private set; }
-    public bool ShowEffort { get; private set; }
-    public bool ShowContext { get; private set; }
+    // Hidden, and not sent, while Headless is ticked: its runtime applies only the model (as fleet launch --headless refuses them), so the
+    // form shows what the session gets; unticking Headless shows them again with what was picked.
+    public bool ShowEffort => effortOffered && !HeadlessTicked;
+    public bool ShowContext => contextOffered && !HeadlessTicked;
+    bool effortOffered, contextOffered;
+    bool HeadlessTicked => ShowHeadless && headless;
     // Kept for a machine shown only for its questions too: nothing else lists them again there, so
     // one answered at the machine, or a listing that failed, would stay until the page was left.
     public bool ShowReload => options is not null || error is not null;
@@ -573,7 +587,7 @@ public sealed partial class LaunchViewModel : Observable
             if (InspectOnly)
             {
                 Resumes = Agents = Workspaces = Profiles = Models = Efforts = Contexts = [];
-                ShowResume = ShowWorkspace = ShowProfile = ShowModel = ShowEffort = ShowContext = false;
+                ShowResume = ShowWorkspace = ShowProfile = ShowModel = false; effortOffered = contextOffered = false;
                 Note = machine is { } m && ReadOnly(m) is { } why
                     ? $"Sessions can't be started on {Name} now: {Words.Sentence(Words.ReadOnlyReason(why))} {Words.ReadOnlyApprovals}"
                     : $"Sessions can't be started on {Name} now.";
@@ -582,7 +596,7 @@ public sealed partial class LaunchViewModel : Observable
             else if (o is null)
             {
                 Resumes = Agents = Workspaces = Profiles = Models = Efforts = Contexts = [];
-                ShowResume = ShowWorkspace = ShowProfile = ShowModel = ShowEffort = ShowContext = false;
+                ShowResume = ShowWorkspace = ShowProfile = ShowModel = false; effortOffered = contextOffered = false;
                 Note = machine is null ? "" : error is not null ? $"Couldn't get the choices from {Name}: {Sentence(error)}" : $"Getting the choices from {Name}…";
                 NoteWarns = error is not null;
             }
@@ -611,8 +625,8 @@ public sealed partial class LaunchViewModel : Observable
                 Profiles = a?.Profiles is { } ps ? [new Choice(AgentDefault, "Default profile"), .. ps.Select(p => new Choice(p, p))] : [];
                 profile = Keep(Profiles, same ? profile : null, a?.Defaults?.Profile ?? AgentDefault);
                 (Models, model, ShowModel) = Axis(a?.Models, a?.Defaults?.Model, same ? model : null);
-                (Efforts, effort, ShowEffort) = Axis(a?.Efforts, a?.Defaults?.Effort, same ? effort : null);
-                (Contexts, context, ShowContext) = Axis(a?.Contexts, a?.Defaults?.Context, same ? context : null);
+                (Efforts, effort, effortOffered) = Axis(a?.Efforts, a?.Defaults?.Effort, same ? effort : null);
+                (Contexts, context, contextOffered) = Axis(a?.Contexts, a?.Defaults?.Context, same ? context : null);
                 if (!permissionsSet || permissions is null)
                 {
                     permissions = PermissionChoices.First(p => p.Value == (o.Defaults.Permissions == LaunchProtocol.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask));
@@ -812,7 +826,9 @@ public sealed partial class LaunchViewModel : Observable
         if (outcome == "unconfirmed" && Result(d)?.Trust is { } asking && d.Payload is LaunchRequest went) { askedBy[m.Key] = (asking, went.Prompt, went.FleetName, d.Request); }
         FollowLate(m, d);
         if (outcome is "started" or "unconfirmed" && !mayStartAgentsEdited) { Set(ref mayStartAgents, true, nameof(MayStartAgents)); }
-        if (outcome is "started" or "unconfirmed") { Headless = false; }
+        if (outcome is "started" or "unconfirmed") { Headless = true; }
+        // A refusal unticks it as a failed send does (a full headless store refuses until the host's options say so): the next press is typed.
+        if (outcome == "refused") { Headless = false; }
         if (outcome == "started")
         {
             // Only the prompt that went: one typed since for the next launch stays.

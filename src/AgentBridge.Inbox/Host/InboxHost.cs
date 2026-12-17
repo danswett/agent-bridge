@@ -9,8 +9,9 @@ public enum HostPhase { Starting, Running, Quiescing, Stopped }
 // Pending is host status beside the receipt, never a receipt state: a reply carrying it with no receipt took no custody.
 public sealed record HostReply(Receipt? Receipt, long Revision = 0, string? Refused = null, string? Pending = null, TimeSpan? RetryAfter = null);
 
-// e custody/restart core (§3, §7.3, §7.5) over the a2 store and one adapter. INERT: nothing constructs it yet. Messages only: Append is the one
-// dispatched verb (steer/answer need the owner-revision fence of cut g, cancel its adapters); launch-once is cut f. Narrowest readings, open:
+// e custody/restart core (§3, §7.3, §7.5) over the a2 store and one adapter. INERT: nothing constructs it yet. Append and answer are the
+// dispatched verbs (headless ask_user Q2: an answer goes to the adapter's AnswerAsync; steer needs the owner-revision fence of cut g, cancel its
+// adapters); launch-once is cut f. Narrowest readings, open:
 // - the §3 dispatch intent is the a1 claim, Queued + reconciling + reason "dispatching", committed with its outbox row before the adapter call;
 //   StartAsync runs once and external dispatch waits for Running, so at start every persisted claim not in this incarnation's in-process live
 //   set belongs to a previous incarnation and becomes reason "reconciling:host-restart";
@@ -140,14 +141,18 @@ public sealed class InboxHost : IDisposable
     async Task<HostReply> DispatchOwned(Guid operationId, CancellationToken ct)
     {
         if (store.Outcome(operationId) is not { Receipt: { State: Queued, Reconciling: false } r, Revision: var revision }
-            || store.Load(operationId) is not { Fields.Verb: Verb.Append } env || !Mine(env)) { return Reply(operationId); }
+            || store.Load(operationId) is not { Fields.Verb: Verb.Append or Verb.Answer } env || !Mine(env)) { return Reply(operationId); }
         var f = env.Fields;
+        var answer = f.Verb == Verb.Answer;
         if (f.ExpiresAt <= clock()) { return Settle(operationId, revision, r.Move(Expired)); }
         if (r.Reason?.StartsWith(Held, StringComparison.Ordinal) == true) { return Reply(operationId); }
         // Keep claim, completion, a restart mark and a forward reconcile below the cap, so the terminal revision always remains.
         if (revision > InboxStore.MaxRevisions - 5) { return Settle(operationId, revision, r with { Reason = Held + "revision-limit" }) with { Refused = "revision-limit" }; }
         if (f.SenderSequence - 1 > store.Watermark(f.StreamId, f.StreamEpoch) || await Negotiate(ct) is not { } n) { return Reply(operationId); }
-        if (Fence.Check(env, new(n.RuntimeEpoch, n.Snapshot.TurnId, 0, n.Snapshot.OpenQuestions), null) is { } stale) { return Settle(operationId, revision, r.Move(RejectedStale, stale)); }
+        // Headless ask_user Q2: an answer is fenced by epoch, turn and open question here and again by the adapter under its own lock. The durable
+        // owner revision is cut g's, so until then an answer's expected revision is taken as current; Envelope.Validate keeps it person-only.
+        var state = new FenceState(n.RuntimeEpoch, n.Snapshot.TurnId, answer ? f.ExpectedOwnerRevision ?? 0 : 0, n.Snapshot.OpenQuestions);
+        if (Fence.Check(env, state, null) is { } stale) { return Settle(operationId, revision, r.Move(RejectedStale, stale)); }
         if (n.Capabilities.Missing(env) is { } unsupported) { return unsupported == r.Reason ? Reply(operationId) : Settle(operationId, revision, r with { Reason = unsupported }); }
         Fault?.Invoke("before-claim");
         // The claim commits under the gate, so Quiesce either follows it (an in-flight handoff to finish) or precedes it (no new handoff).
@@ -157,12 +162,14 @@ public sealed class InboxHost : IDisposable
         }
         Fault?.Invoke("after-claim");
         AdapterResult result;
-        try { result = await adapter.SendAsync(env, ct); }
+        try { result = answer ? await adapter.AnswerAsync(f.QuestionId!.Value, env, ct) : await adapter.SendAsync(env, ct); }
         catch (Exception error) when (error is not OutOfMemoryException) { result = new(Outcome.Unknown, Reason: "outcome-unknown:" + error.GetType().Name); }
         Fault?.Invoke("after-call");
         var next = result switch
         {
             { Outcome: Outcome.Admitted } => r.Move(ProviderAdmitted, result.NativeId),
+            // Writing an answer is provider admission; answer-resolved needs the runtime's correlated evidence, reached by reconciliation.
+            { Outcome: Outcome.Answered } when answer => r.Move(result.State is AnswerResolved ? AnswerResolved : ProviderAdmitted, result.NativeId),
             { Outcome: Outcome.Stale, ProvenNoEffect: true } => r.Move(RejectedStale, result.Reason),
             { Outcome: Outcome.Refused or Outcome.Unsupported, ProvenNoEffect: true } => NoEffect(r, result.Reason ?? "refused"),
             _ => r.Uncertain(result.Reason ?? "outcome-unknown:" + result.Outcome),

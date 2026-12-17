@@ -190,7 +190,8 @@ public sealed class SessionService
         string? Dispatch() => authorized() ?? (launcher.FleetConfig is not { } running ? "the launch settings are unavailable"
             : running.Agent(request.Agent ?? "").ExtraArgs.Count > 0 ? "extraArgs: this agent starts with extra arguments on this machine; agents may not launch it"
             // An ungranted fleet worker may also use an approved plain workspace (Phase 1, owner Dec 13 16:24).
-            : running.Workspaces.Any(w => (w.Isolate || grant == GateLaunchAudit.Ungranted) && w.Label == request.Workspace) ? null
+            // A resume (owner, Dec 15) names no workspace: the launch service holds its own folder to an approved one when it settles it.
+            : request.Resume is not null && grant == GateLaunchAudit.Ungranted || running.Workspaces.Any(w => (w.Isolate || grant == GateLaunchAudit.Ungranted) && w.Label == request.Workspace) ? null
             : "the workspace is not an isolated launch workspace on this machine");
         if (Dispatch() is { } problem) { return new(LaunchOutcome.Refused, problem); }
         // S3 row 3b: a remote launch's signed source revalidation, run once just before the process starts; on `live` the target's
@@ -300,6 +301,7 @@ public sealed class SessionService
     // G9: fleet.launch from another host of this account, through the relay only (never this machine's pipe).
     // Set once by FleetRemoteLaunch.Wire after the launch pipeline exists (the service is built before it).
     public FleetRemoteLaunch? FleetRemoteLaunch { get; internal set; }
+    public FleetRemoteEnd? FleetRemoteEnd { get; internal set; }
 
     public SessionService(ISessionSource source, MachineInfo machine, Action<string>? log = null, ISessionAnswerer? answers = null,
         ISessionReplier? replies = null, PushNotifier? push = null, AttachmentStore? attachments = null, ISessionStopper? stops = null,
@@ -415,6 +417,8 @@ public sealed class SessionService
                 return await LiteReceiver.ServeAsync(secure, data, CancellationToken.None);
             case FleetRemoteLaunch.Op when FleetRemoteLaunch is not null && channel is SecureChannel secure:
                 return await FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data, secure.Closed);
+            case FleetRemoteEnd.Op when FleetRemoteEnd is not null && channel is SecureChannel secure:
+                return await FleetRemoteEnd.ReceiveAsync(Lite.LiteChannel.Of(secure), data);
             case FleetAutoLaunch.Op when FleetAutoLaunch is not null && channel is SecureChannel secure:
                 return await FleetAutoLaunch.ProbeAsync(Lite.LiteChannel.Of(secure), data);
             case Lite.LiteKill.Op when LiteKill is not null && channel is SecureChannel secure:

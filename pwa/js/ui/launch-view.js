@@ -221,7 +221,7 @@ export class LaunchPanel {
     e.machineField = h('label', { class: 'launch-field launch-machine', hidden: true }, h('span', { class: 'launch-label' }, 'Machine'), e.machine);
     e.resume = h('select', { name: 'resume', onchange: () => this.#draw() });
     e.agent = h('select', { name: 'agent', onchange: () => this.#draw() });
-    e.workspace = h('select', { name: 'workspace' });
+    e.workspace = h('select', { name: 'workspace', onchange: () => this.#drawHeadless() });
     e.profile = h('select', { name: 'profile' });
     e.model = h('select', { name: 'model' });
     e.effort = h('select', { name: 'effort' });
@@ -229,8 +229,10 @@ export class LaunchPanel {
     e.permissions = h('select', { name: 'permissions' },
       h('option', { value: ASK }, 'Ask permission'),
       h('option', { value: ALLOW_ALL }, 'Allow all'));
-    // The Headless tick (ACP pilot, session-adoption.md section 4), as the desktop Launch form has it: no console, its input its inbox.
-    e.headless = h('input', { type: 'checkbox', name: 'headless' });
+    // The Headless tick (session-adoption.md section 4), as the desktop Launch form has it: no console, its input its inbox. Ticked by
+    // default (owner decision, Dec 15: headless by default).
+    e.headless = h('input', { type: 'checkbox', name: 'headless', onchange: () => this.#drawHeadless() });
+    e.headless.checked = true;
     e.prompt = h('textarea', { name: 'prompt', rows: 4, placeholder: 'What should the session do first? (optional)', oninput: () => this.#drawCount() });
     e.count = h('span', { class: 'launch-count note', 'aria-live': 'polite' });
     // The name agents find a new session by (fleet tools, messaging): a headless session has no other. Blank sends none.
@@ -517,6 +519,19 @@ export class LaunchPanel {
     });
   }
 
+  // The Headless tick: only while the machine offers it, for a new Copilot session in a plain workspace (a new worktree is a console
+  // launch, so the tick hides there and sends nothing).
+  #drawHeadless() {
+    const e = this.els;
+    const o = this.#options;
+    const worktree = o?.workspaces.find((w) => w.label === e.workspace.value)?.isolate === true;
+    e.fields.headless.hidden = !(o?.headless && !this.#resumable() && this.#agent(e.agent.value)?.id === 'copilot' && !worktree);
+    // Effort and context hide, and are not sent, while Headless is ticked: its runtime applies only the model (fleet launch --headless
+    // refuses them), so the form shows what the session gets; unticking shows them again with what was picked.
+    const ticked = !e.fields.headless.hidden && e.headless.checked;
+    for (const axis of ['effort', 'context']) { e.fields[axis].hidden = !e.fields[axis].dataset.offered || ticked; }
+  }
+
   #agent(id) { return this.#options?.agents.find((a) => a.id === id) ?? null; }
 
   #resumable() {
@@ -592,6 +607,7 @@ export class LaunchPanel {
       const values = tuning(agent?.[`${axis}s`] ?? [], agent?.defaults[axis]);
       LaunchPanel.#fill(e[axis], [[AGENT_DEFAULT, 'Agent default'], ...values.map((v) => [v, v])], agent?.defaults[axis] ?? AGENT_DEFAULT, agent?.id ?? '');
       e.fields[axis].hidden = values.length === 0;
+      e.fields[axis].dataset.offered = values.length > 0 ? 'yes' : '';
     }
     if (e.permissions.dataset.scope !== 'set') { e.permissions.value = o.defaults.permissions; e.permissions.dataset.scope = 'set'; }
 
@@ -601,8 +617,7 @@ export class LaunchPanel {
     e.fields.workspace.hidden = (!!resume && !resume.remote) || o.workspaces.length === 0;
     e.fields.profile.hidden = !agent?.profiles;
     e.fields.permissions.hidden = false;
-    // Only while the machine offers it, for a new Copilot session.
-    e.fields.headless.hidden = !(o.headless && !resume && agent?.id === 'copilot');
+    this.#drawHeadless();
     e.fields.prompt.hidden = false;
     e.fields.fleetName.hidden = !!resume;
     e.prompt.placeholder = agent?.needsPrompt && !resume ? `${agent.label} starts on a first message: what should it do?` : 'What should the session do first? (optional)';
@@ -996,9 +1011,10 @@ export class LaunchPanel {
     this.#track(hostId, entry);
     this.#show(entry);
     this.#drawTrust();
-    // Off again after a launch or a send that failed, as on the desktop: the next press is a console
-    // session unless ticked again (Try again resends the launch as it was).
-    if (entry?.state === 'failed' || (entry?.state === 'done' && ['started', 'unconfirmed'].includes(entry.outcome))) { this.els.headless.checked = false; }
+    // As on the desktop: off after a send that failed or a launch the machine refused, so the next press is a console session unless ticked again (Try again resends
+    // the launch as it was); ticked again after a launch starts.
+    if (entry?.state === 'failed' || (entry?.state === 'done' && entry.outcome === 'refused')) { this.els.headless.checked = false; this.#drawHeadless(); }
+    if (entry?.state === 'done' && ['started', 'unconfirmed'].includes(entry.outcome)) { this.els.headless.checked = true; this.#drawHeadless(); }
     if (entry?.state !== 'done') { return; }
     if (entry.outcome === 'started') { this.els.prompt.value = ''; this.#drawCount(); this.#clearName(entry.answer?.fleetName); this.#openSession(false); }
     // What it offers has changed: a resumed session is no longer resumable, a worktree counts. A

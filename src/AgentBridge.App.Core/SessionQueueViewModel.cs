@@ -7,10 +7,14 @@ namespace AgentBridge.App.Core;
 
 public sealed record QueueMessageRow(string Sender, string QueuedTime, string Metadata, string Preview)
 {
+    // The host marks the owner's own messages; every other sender is the envelope's display text only.
+    public string SenderLabel { get; init; } = "Sender (unverified)";
+
     public static QueueMessageRow From(PendingMessage message) => new(message.Sender,
         $"Queued {message.QueuedAt.ToLocalTime().ToString("G", CultureInfo.CurrentCulture)}",
         $"Age at snapshot: {message.AgeSeconds} seconds \u00b7 {message.Priority} \u00b7 {message.SizeBytes} bytes",
-        message.Preview.Split(['\r', '\n'], 2)[0]);
+        message.Preview.Split(['\r', '\n'], 2)[0])
+    { SenderLabel = message.Owner == true ? "Owner (verified by this host)" : "Sender (unverified)" };
 }
 
 public sealed class SessionQueueViewModel(
