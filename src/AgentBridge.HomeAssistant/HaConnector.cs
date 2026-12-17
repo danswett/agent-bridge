@@ -117,6 +117,9 @@ public sealed record HaConnectorOptions
     // outcome once the host is back (the hour its progress record would have lasted).
     public TimeSpan UpdateVerdict { get; init; } = TimeSpan.FromMinutes(10);
     public TimeSpan UpdateOutcomeShown { get; init; } = TimeSpan.FromHours(1);
+    // How long a host that handed its release over may keep running before the hand-over counts as failed: the host-only
+    // switch (U7c) leaves it running until the update observer restarts it, and recovery may keep it instead.
+    public TimeSpan UpdateRestartWait { get; init; } = TimeSpan.FromMinutes(10);
     // An outcome older than this is not announced (Invoke-DaemonUpdateOutcome's six hours).
     public TimeSpan UpdateOutcomeAge { get; init; } = TimeSpan.FromHours(6);
 
