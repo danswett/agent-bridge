@@ -14,6 +14,11 @@ static class ReceiptCommand
                        [--key-path FILE] [--app-id ID] [--repo owner/name] [--summary TEXT] [--dry-run]
               Explicit key pin or AGENT_BRIDGE_RECEIPTS_KEY_PATH required. Dry run signs offline.
               Records approved reviews only; never judges, arms or merges. No effect is retried.
+          post-receipt --pr N --head SHA --carry-from OLD-HEAD --old-base SHA --new-base SHA [--git-dir DIR]
+                       [--key-path FILE] [--app-id ID] [--repo owner/name] [--dry-run]
+              After a stack rebase: re-posts OLD-HEAD's clean receipts on SHA, marked carried, only
+              when the layer's own diff has the same verbatim patch-id. DIR (default .) holds all four
+              commits and quality/merge-rule.yml; the new base must be the PR's base now.
         """;
 
     [QualityCommand("post-receipt", Usage, 12)]
@@ -24,9 +29,14 @@ static class ReceiptCommand
     }
 
     internal static int Run(string[] args, TextWriter output, HttpClient http,
-        Func<string, string?>? environment = null, Func<string, string>? readKey = null)
+        Func<string, string?>? environment = null, Func<string, string>? readKey = null,
+        Func<string, ReceiptCarry.Git>? git = null, Func<string, IReadOnlyCollection<string>>? posters = null)
     {
-        try { return Publish(args, output, http, environment ?? Environment.GetEnvironmentVariable, readKey ?? ReadKey); }
+        try
+        {
+            return Publish(args, output, http, environment ?? Environment.GetEnvironmentVariable, readKey ?? ReadKey,
+                git ?? ReceiptCarry.Runner, posters ?? (dir => MergeRuleConfig.Load(Path.Combine(dir, "quality", "merge-rule.yml")).IndependentReview.Posters));
+        }
         catch (Refusal e) { output.WriteLine($"post-receipt: {e.Message}"); return 2; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException
             or ArgumentException or HttpRequestException or OperationCanceledException or JsonException
@@ -37,31 +47,47 @@ static class ReceiptCommand
         }
     }
 
-    static int Publish(string[] args, TextWriter output, HttpClient http, Func<string, string?> environment, Func<string, string> readKey)
+    static int Publish(string[] args, TextWriter output, HttpClient http, Func<string, string?> environment, Func<string, string> readKey,
+        Func<string, ReceiptCarry.Git> git, Func<string, IReadOnlyCollection<string>> posterList)
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < args.Length; i++)
         {
             var name = args[i];
             if (name == "--dry-run") { if (!options.TryAdd("dry-run", "")) throw new Refusal("Duplicate option."); continue; }
-            if (name is not ("--pr" or "--head" or "--comment-url" or "--receipt" or "--key-path" or "--app-id" or "--repo" or "--summary")
+            if (name is not ("--pr" or "--head" or "--comment-url" or "--receipt" or "--key-path" or "--app-id" or "--repo" or "--summary"
+                    or "--carry-from" or "--old-base" or "--new-base" or "--git-dir")
                 || ++i == args.Length) throw new Refusal("Unknown option or missing value.");
             if (!options.TryAdd(name[2..], args[i])) throw new Refusal("Duplicate option.");
         }
         string Need(string name) => options.GetValueOrDefault(name) ?? throw new Refusal($"Missing --{name}.");
         static bool Matches(string value, string pattern) => Regex.IsMatch(value, pattern, RegexOptions.CultureInvariant);
+        const string Sha = "\\A[0-9a-f]{40}\\z";
         var head = Need("head");
         var repo = options.GetValueOrDefault("repo") ?? "danswett/agent-bridge";
         var summary = options.GetValueOrDefault("summary") ?? "read in full, no findings";
         var appId = options.GetValueOrDefault("app-id") ?? "5676335";
-        var comment = Need("comment-url");
+        var carry = options.GetValueOrDefault("carry-from");
+        if (carry is null && new[] { "old-base", "new-base", "git-dir" }.Any(options.ContainsKey)
+            || carry is not null && new[] { "comment-url", "receipt", "summary" }.Any(options.ContainsKey))
+            throw new Refusal("--carry-from takes --old-base and --new-base instead of --comment-url, --receipt and --summary.");
+        var comment = carry is null ? Need("comment-url") : "";
         if (!int.TryParse(Need("pr"), NumberStyles.None, CultureInfo.InvariantCulture, out var pr) || pr <= 0
-            || !Matches(head, "\\A[0-9a-f]{40}\\z") || !Matches(repo, "\\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\\z")
+            || !Matches(head, Sha) || !Matches(repo, "\\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\\z")
             || !Matches(summary, "\\A[A-Za-z0-9 ,.;:()+/_-]{1,60}\\z") || !Matches(appId, "\\A[0-9]+\\z")
-            || !Matches(comment, "\\Ahttps://github\\.com/" + Regex.Escape(repo) + "/pull/" + pr + "#issuecomment-[0-9]+\\z"))
-            throw new Refusal("Invalid PR, full lowercase head, repository, summary, App ID or exact-PR comment URL.");
-        var posts = new List<(string Context, string Description)>();
-        foreach (var receipt in Need("receipt").Split(','))
+            || carry is null && !Matches(comment, "\\Ahttps://github\\.com/" + Regex.Escape(repo) + "/pull/" + pr + "#issuecomment-[0-9]+\\z")
+            || carry is not null && !new[] { carry, Need("old-base"), Need("new-base") }.All(s => Matches(s, Sha)))
+            throw new Refusal("Invalid PR, full lowercase head or base, repository, summary, App ID or exact-PR comment URL.");
+        var posts = new List<(string Context, string Description, string Url)>();
+        IReadOnlyCollection<string> posters = [];
+        if (carry is not null)
+        {
+            var dir = options.GetValueOrDefault("git-dir") ?? ".";
+            if (ReceiptCarry.CheckDiff(git(dir), Need("old-base"), carry, Need("new-base"), head) is { } why)
+                throw new Refusal($"nothing carried: {why}.");
+            posters = posterList(dir);
+        }
+        foreach (var receipt in carry is null ? Need("receipt").Split(',') : [])
         {
             var pair = receipt.Split('=');
             if (pair.Length != 2 || pair[0] is not ("independent-review" or "independent-review-2")
@@ -69,7 +95,7 @@ static class ReceiptCommand
                 throw new Refusal("Receipts must name each allowed context once with a valid model.");
             var description = $"Reviewed by {pair[1]}; {summary}";
             if (description.Length > 140) throw new Refusal("Receipt description exceeds 140 characters.");
-            posts.Add((pair[0], description));
+            posts.Add((pair[0], description, comment));
         }
         var key = options.GetValueOrDefault("key-path") ?? environment("AGENT_BRIDGE_RECEIPTS_KEY_PATH");
         if (string.IsNullOrWhiteSpace(key)) throw new Refusal("An App key must be pinned explicitly with --key-path or AGENT_BRIDGE_RECEIPTS_KEY_PATH.");
@@ -83,7 +109,8 @@ static class ReceiptCommand
         if (options.ContainsKey("dry-run"))
         {
             output.WriteLine($"jwt ok: 3 parts. Would post on {repo} @ {head[..8]} (PR {pr}):");
-            foreach (var post in posts) output.WriteLine($"  {post.Context} = success: {post.Description} -> {comment}");
+            if (carry is not null) output.WriteLine($"  the layer's own diff is unchanged; {carry[..8]}'s receipts are read and carried live");
+            foreach (var post in posts) output.WriteLine($"  {post.Context} = success: {post.Description} -> {post.Url}");
             return 0;
         }
 
@@ -115,10 +142,18 @@ static class ReceiptCommand
             var pull = Read(HttpMethod.Get, $"/repos/{repo}/pulls/{pr}", token, 200);
             if (pull.GetProperty("state").GetString() != "open" || pull.GetProperty("head").GetProperty("sha").GetString() != head)
                 throw new Refusal("PR is closed or head changed; no receipt posted.");
+            if (carry is not null)
+            {
+                if (pull.GetProperty("base").GetProperty("sha").GetString() != Need("new-base"))
+                    throw new Refusal("The PR's base is not --new-base; nothing carried.");
+                var plan = ReceiptCarry.Plan(Read(HttpMethod.Get, $"/repos/{repo}/commits/{carry}/statuses?per_page=100", token, 200),
+                    Read(HttpMethod.Get, $"/repos/{repo}/commits/{head}/statuses?per_page=100", token, 200), posters, repo, pr, carry);
+                posts = plan.Posts ?? throw new Refusal($"nothing carried: {plan.Refusal}.");
+            }
             foreach (var post in posts)
             {
                 using var response = Send(HttpMethod.Post, $"/repos/{repo}/statuses/{head}", token,
-                    new { state = "success", context = post.Context, description = post.Description, target_url = comment });
+                    new { state = "success", context = post.Context, description = post.Description, target_url = post.Url });
                 if ((int)response.StatusCode != 201)
                 {
                     failed = true;

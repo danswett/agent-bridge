@@ -1,0 +1,128 @@
+using System.Collections.ObjectModel;
+using System.Text.Json;
+using AgentBridge.App.Core.FleetView;
+using AgentBridge.Local;
+
+namespace AgentBridge.App.Core.FleetView
+{
+    // A Fleet page card (ui.md §6.6.1) as the page binds it: its words from the roster (FleetCard), the person's disclosure state, and the
+    // machine's actions (launch, updates, diagnose, forget) from its existing row, matched by machine id. Actions call host commands; no word
+    // on the card comes from them (owner rule, Dec 15).
+    public sealed class FleetCardViewModel(FleetCard card, bool narrow) : Observable
+    {
+        bool runningOpen = !narrow, showAll;
+        MachineRowViewModel? actions;
+
+        public FleetCard Card
+        {
+            get => card;
+            internal set { if (card != value) { card = value; RaiseAll(); } }
+        }
+
+        public string Id => card.Id;
+        public string Name => card.Name;
+        public string State => card.State;
+        public string? Line2 => card.Line2;
+        public bool Online => card.Online;
+        // Health is not in the roster yet (#4974, F3): its not-reported form, never a guess. Offline: when it was last seen (§6.6.1 rule 12).
+        public string HealthText => card.Online ? "Not measured yet" : card.OfflineLine ?? "Offline";
+        public bool HasRunning => card.Running is not null;
+        public string RunningLine => card.Running?.Line ?? "";
+
+        // A disclosure, closed by default under 760 px (rule 10); its state is kept while the page is shown, never saved.
+        public bool RunningOpen
+        {
+            get => runningOpen;
+            set { if (Set(ref runningOpen, value)) { Raise(nameof(RunningRows)); Raise(nameof(ShowAllText)); Raise(nameof(RunningName)); } }
+        }
+
+        public IReadOnlyList<FleetSessionRow> RunningRows => runningOpen && card.Running is { } r ? (showAll ? r.Rows : r.First) : [];
+        public string? ShowAllText => runningOpen && !showAll ? card.Running?.ShowAll : null;
+        public string RunningName => $"Running, {RunningLine}, {(runningOpen ? "expanded" : "collapsed")}";
+
+        public void ShowAll()
+        {
+            if (showAll) { return; }
+            showAll = true;
+            Raise(nameof(RunningRows));
+            Raise(nameof(ShowAllText));
+        }
+
+        public MachineRowViewModel? Actions { get => actions; internal set => Set(ref actions, value); }
+    }
+}
+
+namespace AgentBridge.App.Core
+{
+    public sealed partial class MainViewModel
+    {
+        public ObservableCollection<FleetCardViewModel> FleetCards { get; } = [];
+        public string FleetPageSummary { get; private set; } = "";
+
+        // The last roster read whole, and whether the latest read was. A failed read keeps the machines, every figure unconfirmed.
+        FleetRoster? fleetRoster;
+        bool rosterCurrent;
+        int rosterReading;
+        bool fleetShown;
+
+        // Set by the window while the Fleet page is on screen: the roster is read now, then every RosterEvery ticks.
+        public bool FleetShown
+        {
+            get => fleetShown;
+            set { if (Set(ref fleetShown, value) && value) { _ = ReadRosterAsync(); } }
+        }
+
+        // Narrower than 760 px: a new card's Running starts closed (ui.md §6.6.1 rule 10).
+        public bool FleetNarrow { get; set; }
+        internal const int RosterEvery = 15;
+        internal const int MaxRosterPages = 64;
+
+        // The page's only source (owner rule, Dec 15): fleet.list from this machine's host, every page of one snapshot.
+        public async Task ReadRosterAsync(CancellationToken ct = default)
+        {
+            if (Interlocked.Exchange(ref rosterReading, 1) == 1) { return; }
+            FleetRoster? read = null;
+            try
+            {
+                var pages = new List<JsonElement>();
+                object data = new { include = "content", page = new { } };
+                for (var i = 0; i < MaxRosterPages; i++)
+                {
+                    var reply = (await host.CallAsync("fleet.list", data, ct: ct)).Clone();
+                    pages.Add(reply);
+                    if (!reply.TryGetProperty("page", out var p) || !p.TryGetProperty("next", out var next) || next.ValueKind != JsonValueKind.String) { break; }
+                    data = new { page = new { cursor = next.GetString() } };
+                }
+                read = FleetRoster.Read([.. pages]);
+            }
+            catch (Exception e) when (e is HostErrorException or IOException or TimeoutException or InvalidOperationException or JsonException or OperationCanceledException) { }
+            finally { Volatile.Write(ref rosterReading, 0); }
+            if (read is not null) { fleetRoster = read; }
+            rosterCurrent = read is not null;
+            SyncFleetCards();
+        }
+
+        // The cards in the page's order; a card keeps its disclosure state, and takes its machine's actions from its row.
+        void SyncFleetCards()
+        {
+            var source = fleetRoster is null ? FleetRoster.Empty : rosterCurrent ? fleetRoster
+                : new FleetRoster([.. fleetRoster.Machines.Select(m => m.Online ? m with { Complete = false, HostVersion = null, SessionsByState = null } : m)], []);
+            var page = FleetViewModel.Build(source, Time.GetUtcNow(), LocalMachineId);
+            var want = page.Cards.Select(card =>
+            {
+                var vm = FleetCards.FirstOrDefault(c => c.Id == card.Id) ?? new FleetCardViewModel(card, FleetNarrow);
+                vm.Card = card;
+                vm.Actions = MachineRows.FirstOrDefault(r => r.Key == (card.Id == LocalMachineId ? Machine.LocalKey : card.Id) || r.Key == $"offline:{card.Id}");
+                return vm;
+            }).ToList();
+            foreach (var gone in FleetCards.Except(want).ToList()) { FleetCards.Remove(gone); }
+            for (var i = 0; i < want.Count; i++)
+            {
+                var at = FleetCards.IndexOf(want[i]);
+                if (at < 0) { FleetCards.Insert(i, want[i]); }
+                else if (at != i) { FleetCards.Move(at, i); }
+            }
+            if (FleetPageSummary != page.Summary) { FleetPageSummary = page.Summary; Raise(nameof(FleetPageSummary)); }
+        }
+    }
+}

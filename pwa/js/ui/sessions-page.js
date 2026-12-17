@@ -267,6 +267,7 @@ export class SessionsPage {
         return client ? client.getSubagent(id, agent) : Promise.reject(new Error('not connected'));
       },
       machine: (hostId) => ({ name: hosts.nameOf(hostId) ?? 'another machine', show: this.#several() }),
+      machineNameOf: (id) => hosts.nameOf(id),
       answering: (hostId) => this.answering(hostId),
       order: this.order,
       shows: (hostId) => hosts.shows(hostId),
@@ -806,7 +807,7 @@ export class SessionsPage {
     const was = body.dataset.sessionOpen;
     body.dataset.sessionOpen = this.#open && this.view?.selected ? 'true' : 'false';
     body.dataset.inspector = this.#inspectorHidden ? 'hidden' : 'shown';
-    this.dividers?.refresh();
+    this.dividers?.apply();
     const none = this.$('no-session');
     if (none) { none.hidden = !!this.view?.selected; }
     // Push and pop (ui.md §5.3): on a phone the screen that comes covers the other at once, and

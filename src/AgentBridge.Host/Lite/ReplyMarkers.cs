@@ -32,11 +32,12 @@ public sealed class ReplyMarkers(string profileFolder, Func<string?> account, Ti
 
     // The caller's session's discovered process when it is a proven descendant of the credential's root (pid and start time, within a
     // second, as discovery and the process table read them separately); otherwise the root itself, so nothing unproven is ever bound and
-    // the claim's exact-incarnation fence is unchanged: a restarted runtime or a process outside the root's tree still refuses.
+    // the claim's exact-incarnation fence is unchanged: a restarted runtime or a process outside the root's tree still refuses. Headless
+    // credentials only (their launch id is the provisional one): a console credential is rooted at the session's own process, and binds it.
     internal static SessionProcess ProvenIncarnation(AgentCredential caller, Func<string, SessionProcess?> discovered, Func<int, AgentBridge.Local.ProcessAncestry> ancestry)
     {
         var root = new SessionProcess(caller.RootPid, caller.RootStartUtc);
-        if (caller.RootPid <= 0 || discovered(caller.Session) is not { StartedAt: { } at } process || process.Id == caller.RootPid) { return root; }
+        if (caller.RootPid <= 0 || !AgentCredentials.Provisional(caller.LaunchId) || discovered(caller.Session) is not { StartedAt: { } at } process || process.Id == caller.RootPid) { return root; }
         static bool Near(DateTimeOffset a, DateTimeOffset b) => (a - b).Duration() <= TimeSpan.FromSeconds(1);
         try
         {
