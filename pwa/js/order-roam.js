@@ -73,13 +73,15 @@ export async function orderSealer({ key, account, deviceId, floors, now = Date.n
 // One person's roaming order: { state, reason, sync }. state is 'ready' with sync the
 // order-sync.js engine, 'waiting' for a device no holder has wrapped to yet, or 'unavailable'.
 export async function startOrderRoam({ records, identity, account, kept, floors, order, clock }) {
+  const keyring = new Keyring({ records, identity, account, store: kept });
   let got;
   try {
-    got = await new Keyring({ records, identity, account, store: kept }).pull();
+    got = await keyring.pull();
   } catch { return { state: 'unavailable', reason: 'keyring', sync: null }; }
   if (got.state !== 'ready') { return { state: got.state, reason: got.reason ?? null, sync: null }; }
   const sealer = await orderSealer({ key: got.key, account, deviceId: identity.deviceId, floors });
-  return { state: 'ready', reason: null, sync: createOrderSync({ transport: orderTransport(records), sealer, order, clock }) };
+  // serve(): another keyring pass, which wraps the key to devices that asked since.
+  return { state: 'ready', reason: null, sync: createOrderSync({ transport: orderTransport(records), sealer, order, clock }), serve: () => keyring.pull() };
 }
 
 // Turning roaming off forgets this device's key and floors; the record stays for other devices.

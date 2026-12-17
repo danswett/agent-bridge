@@ -40,10 +40,9 @@ function timers() {
 const settle = () => new Promise((r) => { setTimeout(r, 0); });
 const where = { records: {}, identity: { deviceId: 'd' }, account: '12345' };
 
-function device(relay, { on = true, ready = () => 'ready' } = {}) {
-  const storage = new MemoryStorage();
-  if (on) { storage.setItem('agent-bridge.order-roam', 'on'); }
-  const order = new SessionOrder({ storage: new MemoryStorage(), now: () => Date.UTC(2026, 11, 16) });
+function device(relay, { on = true, ready = () => 'ready', storage = new MemoryStorage(), account = 'alice' } = {}) {
+  if (on) { storage.setItem(`agent-bridge.order-roam:${JSON.stringify(account)}`, 'on'); }
+  const order = new SessionOrder({ storage, account, now: () => Date.UTC(2026, 11, 16) });
   order.arrange(list);
   const d = { order, quiet: true, draws: 0, lines: [], starts: 0, stops: [], timers: timers() };
   d.view = () => order.arrange(list).sessions.map((e) => e.session.id);
@@ -54,7 +53,7 @@ function device(relay, { on = true, ready = () => 'ready' } = {}) {
       d.starts += 1;
       assert.equal(account, '12345');
       const state = ready();
-      return state === 'ready' ? { state, sync: createOrderSync({ transport: relay, sealer, order: store, clock }) } : { state, sync: null };
+      return state === 'ready' ? { state, sync: createOrderSync({ transport: relay, sealer, order: store, clock }), serve: async () => { d.serves = (d.serves ?? 0) + 1; } } : { state, sync: null };
     },
     stop: async (stores) => { d.stops.push(stores); },
   });
@@ -138,4 +137,77 @@ test('turning it off or signing out forgets this account\'s key and floors, and 
   const stores = roamStores({ get: (k) => kv.get(k), put: (k, v) => kv.set(k, v), delete: (k) => kv.delete(k) }, '12345');
   stores.kept.put(1);
   assert.deepEqual([...kv.keys()], ['order-roam.keyring.12345']);
+});
+
+test('each account has its own order and switch: another signing in here uploads none of the first', async () => {
+  const relay = server();
+  const storage = new MemoryStorage();
+  storage.setItem('agent-bridge.app.order', JSON.stringify({ groupRecords: { groups: { g0: { value: 'Legacy', counter: 1, device: 'x' } } } }));
+  const a = device(relay, { storage, account: 'alice' });
+  await a.roaming.connected(where);
+  const secret = a.order.createGroup('Private');
+  a.order.setGroup(key('b'), secret);
+  await a.roaming.signedOut();
+  a.timers.flush();
+  await settle();
+  const uploaded = relay.version;
+
+  const b = device(relay, { storage, account: 'bob', on: false });
+  assert.deepEqual(b.order.groups, [], 'neither the first account\'s groups nor the order kept before accounts');
+  assert.equal(b.order.groupFor(key('b')), null);
+  assert.equal(b.roaming.enabled, false, 'the first account\'s switch is its own');
+  await b.roaming.connected(where);
+  assert.equal(b.starts, 0);
+  await b.roaming.setEnabled(true);
+  b.order.createGroup('Mine');
+  b.timers.flush();
+  await settle();
+  assert.ok(relay.version > uploaded);
+  const text = new TextDecoder().decode(relay.body);
+  assert.match(text, /Mine/);
+  assert.doesNotMatch(text, /Private|Legacy/);
+
+  const again = device(server(), { storage, account: 'alice', on: false });
+  assert.equal(again.roaming.enabled, true, 'its own switch, still on');
+  assert.deepEqual(again.order.groups, [{ id: secret, name: 'Private' }]);
+  assert.equal(again.order.groupFor(key('b')), secret);
+});
+
+test('an order kept under no account never roams', async () => {
+  const d = device(server(), { account: null });
+  await d.roaming.setEnabled(true);
+  await d.roaming.connected(where);
+  assert.equal(d.roaming.enabled, false);
+  assert.equal(d.starts, 0);
+});
+
+test('a ready device\'s periodic pull also serves keywraps to devices that asked since', async () => {
+  const d = device(server());
+  await d.roaming.connected(where);
+  await d.roaming.tick();
+  assert.equal(d.serves, 1);
+});
+
+test('turned off during its first manifest read, a start publishes nothing and keeps no key', async () => {
+  const kv = new Map();
+  let answer;
+  const puts = [];
+  const records = {
+    get: (kind) => (kind === 'manifest' ? new Promise((r) => { answer = r; }) : { error: 'not-found' }),
+    put: async (...args) => { puts.push(args); return { version: 1 }; },
+  };
+  const storage = new MemoryStorage();
+  storage.setItem('agent-bridge.order-roam:"alice"', 'on');
+  const roaming = new OrderRoaming({
+    order: new SessionOrder({ storage: new MemoryStorage(), account: 'alice' }), storage, timers: timers(),
+    kv: { get: async (k) => kv.get(k), put: async (k, v) => { kv.set(k, v); }, delete: async (k) => { kv.delete(k); } },
+  });
+  const started = roaming.connected({ records, identity: { deviceId: 'ab'.repeat(16) }, account: '12345' });
+  await settle();
+  await roaming.setEnabled(false);
+  answer({ error: 'not-found' });
+  await started;
+  await settle();
+  assert.deepEqual(puts, []);
+  assert.deepEqual([...kv.keys()], []);
 });

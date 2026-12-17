@@ -1066,7 +1066,7 @@ function begin(account) {
     return { records: { get: (kind, id) => relay.recordGet(kind, id), put: (kind, id, v, body) => relay.recordPut(kind, id, v, body) }, identity, account: relay?.account ?? null };
   };
   page.view.onQuiet = () => roaming.release();
-  $('order-roam').hidden = false;
+  $('order-roam').hidden = !page.order.account;
   $('order-roam-on').checked = roaming.enabled;
   $('order-roam-on').onchange = () => { void roaming.setEnabled($('order-roam-on').checked).catch((e) => console.error(e)); };
   whileVisible(() => { void roaming.tick().catch((e) => console.error(e)); }, PULL_EVERY);
