@@ -28,6 +28,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // At most one urgent steer a minute per session, as the typed path limits urgent steers: an injected message lands mid-work.
     public static readonly TimeSpan SteerEvery = TimeSpan.FromMinutes(1);
     long? steeredAt;
+    // Other mail held this long behind a running turn is steered into it (within the same one a minute), so none waits on a turn that
+    // background agents keep open. One constant: the steering contract names no figure, so this matches StallAfter.
+    public static readonly TimeSpan SteerHeldAfter = TimeSpan.FromMinutes(2);
     const string OnePrompt = "acp:one-prompt-per-turn";
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
     {
@@ -50,9 +53,16 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public CancellationTokenRegistration Withdrawal;
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
+        // When it was held, its class and origin, and whether a steer was already refused (it then waits for its prompt).
+        public long HeldAt;
+        public bool Urgent, Person, Unsteerable;
     }
     sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End)
-    { public readonly CancellationTokenSource Stall = new(); public bool Acted; public readonly List<Op> Steered = []; }
+    {
+        public readonly CancellationTokenSource Stall = new(); public bool Acted; public readonly List<Op> Steered = [];
+        // Its held-mail steering loop, and that loop's current wait (cancelled to look again when mail is held).
+        public bool SteeringHeld; public CancellationTokenSource? Nap;
+    }
     // An open session/request_permission or elicitation/create: the agent's request id, to answer it, its tool call (for resolution
     // evidence), the turn it was asked in (closed at that turn's end) and what is shown. A form's Question has Fields; a permission's has Options.
     sealed record Asked(JsonElement NativeId, string? ToolCall, string Turn, AcpQuestion Question);
@@ -182,7 +192,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 _ = SteerUrgent(op, running);
                 return op.Admission.Task;
             }
+            (op.HeldAt, op.Urgent, op.Person) = (clock.GetTimestamp(), f.Class == MessageClass.Urgent, person);
             held.Add(op);
+            Nudge();
         }
         if (ct.CanBeCanceled)
         {
@@ -230,7 +242,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // content is correlated to it: it stays provider-admitted, never claimed ingested or processed (§ Copilot steer). Any other answer
     // ("promptRequired": the turn already ended) or a JSON-RPC error sends it the usual way, as the next prompt; a failed write or an
     // unreadable answer leaves it reconciling, never sent again. Urgent grants priority, not an abort: nothing is cancelled.
-    async Task SteerUrgent(Op op, Turn turn)
+    async Task SteerUrgent(Op op, Turn turn, bool wasHeld = false)
     {
         var (body, session) = (op.Prompt!, sessionId!);
         string? outcome;
@@ -252,7 +264,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (outcome != "injected")
             {
                 if (lost) { ops.Remove(op.Key.Id); }
-                else { held.Add(op); }
+                // Steered from the FIFO, it goes back where it was due: ahead of the mail held after it, behind a prompt going again.
+                else if (wasHeld) { op.Unsteerable = true; held.Insert(held.FindIndex(o => o.Now.Turn is null) is var i and >= 0 ? i : held.Count, op); }
+                else { op.Unsteerable = true; held.Add(op); }
             }
             else
             {
@@ -270,6 +284,57 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             return;
         }
         op.Admission.TrySetResult(new(Outcome.Admitted, turn.Id, State: ProviderAdmitted));
+    }
+    // Under gate: mail was held or a turn began, so held mail may be steered into the running turn (sooner).
+    void Nudge()
+    {
+        if (!Steers || lost || current is not { } turn || held.Count == 0) { return; }
+        if (turn.SteeringHeld) { _ = turn.Nap?.CancelAsync(); return; }
+        turn.SteeringHeld = true;
+        _ = Task.Run(() => SteerHeld(turn));
+    }
+    // Held mail is steered into the running turn so none waits on a turn that background agents keep open (steering contract §4b): a
+    // person's urgent mail at once, an agent's when the minute allows, other mail once held SteerHeldAfter and the minute allows. Never
+    // into a turn being cancelled or over; mail whose steer was refused waits for its prompt.
+    async Task SteerHeld(Turn turn)
+    {
+        while (true)
+        {
+            Op op; TimeSpan due; long? mark; CancellationTokenSource? nap = null;
+            lock (gate)
+            {
+                if (current != turn || lost || cancelling == turn.Id || Due() is not ({ } next, var d)) { turn.SteeringHeld = false; return; }
+                (op, due, mark) = (next, d, steeredAt);
+                // Not disposed: Nudge may be cancelling it; it is released with the turn's Stall.
+                if (due > TimeSpan.Zero) { nap = turn.Nap = CancellationTokenSource.CreateLinkedTokenSource(turn.Stall.Token); } else { Take(op); }
+            }
+            if (nap is not null)
+            {
+                try { await after(due, nap.Token); } catch (OperationCanceledException) { continue; }
+                // Due unless it left the FIFO or another steer took the minute meanwhile; otherwise look again.
+                lock (gate) { turn.Nap = null; if (current != turn || lost || cancelling == turn.Id || !held.Contains(op) || steeredAt != mark) { continue; } Take(op); }
+            }
+            await SteerUrgent(op, turn, wasHeld: true);
+        }
+    }
+    // Under gate: the held op to steer next and how long until it may go.
+    (Op, TimeSpan)? Due()
+    {
+        var minute = steeredAt is { } at ? SteerEvery - clock.GetElapsedTime(at) : TimeSpan.Zero;
+        (Op, TimeSpan)? best = null;
+        foreach (var o in held)
+        {
+            if (o.Now.Turn is not null || o.Unsteerable) { continue; }
+            var due = o.Urgent && o.Person ? TimeSpan.Zero : o.Urgent ? minute : SteerHeldAfter - clock.GetElapsedTime(o.HeldAt) is var wait && wait > minute ? wait : minute;
+            if (best is not { Item2: var b } || due < b) { best = (o, due); }
+        }
+        return best;
+    }
+    // Under gate: the op leaves the FIFO for a steer, using the minute unless it is a person's urgent mail.
+    void Take(Op op)
+    {
+        held.Remove(op); op.Withdrawal.Unregister();
+        if (!(op.Urgent && op.Person)) { steeredAt = clock.GetTimestamp(); }
     }
     // An answer selects one option the agent offered for that open question (the payload is its optionId), or for a form gives its fields
     // (the payload is a JSON object of the form's own field names to values, sent as the elicitation's content). Writing it is provider admission
@@ -371,6 +436,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         {
             (current, writing, turn.Op.Now.State) = (turn, null, early ? RuntimeIngested : ProviderAdmitted);
             Emit("turn-start", turn, ProviderAdmitted); if (early) { Emit("ingested", turn, RuntimeIngested); Recovered(); }
+            Nudge();
         }
         turn.Op.Admission.TrySetResult(new(Outcome.Admitted, turn.Id, State: ProviderAdmitted));
         _ = Watch(turn);

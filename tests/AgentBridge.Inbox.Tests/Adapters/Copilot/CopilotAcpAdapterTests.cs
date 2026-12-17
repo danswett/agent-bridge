@@ -740,17 +740,67 @@ public sealed class CopilotAcpAdapterTests
             lock (waits) { waits.Add((delay, done)); }
             return done.Task;
         }
-        public async Task<TaskCompletionSource> Pending(TimeSpan delay)
+        public async Task<TaskCompletionSource> Pending(TimeSpan delay, int nth = 0)
         {
             for (var until = DateTime.UtcNow + HangGuard; DateTime.UtcNow < until; await Task.Delay(5))
             {
-                lock (waits) { if (waits.FirstOrDefault(w => w.Delay == delay && !w.Done.Task.IsCompleted) is { Done: { } done }) { return done; } }
+                lock (waits) { if (waits.Where(w => w.Delay == delay && !w.Done.Task.IsCompleted).Skip(nth).FirstOrDefault() is { Done: { } done }) { return done; } }
             }
             throw new TimeoutException($"no {delay} wait");
         }
     }
     readonly Clock clock = new();
-    void Clocked(bool forms = false) => adapter = new(new AcpClient(agent), @"C:\work", forms: forms, wait: clock.Wait);
+    // A clock that never moves: when a wait is up is decided only by the test releasing it.
+    sealed class Frozen : TimeProvider { public override long GetTimestamp() => 1; }
+    void Clocked(bool forms = false, TimeProvider? time = null) => adapter = new(new AcpClient(agent), @"C:\work", forms: forms, wait: clock.Wait, time: time);
+    static (string?, string?) Steered(JsonElement m) => (m.GetProperty("method").GetString(), m.GetProperty("params").GetProperty("prompt")[0].GetProperty("text").GetString());
+    // Mail held behind a running turn is steered into it so none waits on a turn kept open (steering contract §4b): other mail once held
+    // SteerHeldAfter, an agent's urgent mail when the minute allows, one steer a minute. A refused steer waits, first in line, for its prompt.
+    [Fact]
+    public async Task Held_mail_is_steered_into_the_running_turn_after_the_bound_one_a_minute()
+    {
+        Clocked(time: new Frozen());
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var normal = adapter.SendAsync(Env("normal"), default);
+        var bound = await clock.Pending(CopilotAcpAdapter.SteerHeldAfter, nth: 1); // nth 0 is the turn's stall watch
+        Assert.True(await agent.Silent() && !normal.IsCompleted);
+        bound.SetResult();
+        var steer = await agent.Next();
+        Assert.Equal(("_session/steering", "normal"), Steered(steer));
+        var urgent = adapter.SendAsync(Urgent("urgent"), default); // the minute is used: held until it is up
+        var later = adapter.SendAsync(Env("later"), default);
+        agent.Reply(steer, """{"outcome":"injected"}""");
+        Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await normal.WaitAsync(HangGuard) is var r ? (r.Outcome, r.State) : default);
+        var minute = await clock.Pending(CopilotAcpAdapter.SteerEvery);
+        Assert.True(await agent.Silent() && !urgent.IsCompleted);
+        minute.SetResult();
+        var refused = await agent.Next();
+        Assert.Equal(("_session/steering", "urgent"), Steered(refused));
+        agent.Reply(refused, """{"outcome":"promptRequired"}""");
+        Assert.True(await agent.Silent() && !urgent.IsCompleted && !later.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("urgent");
+        Assert.True(await agent.Silent() && !later.IsCompleted); // the next turn's bound starts over
+        Assert.Equal<string>(["negotiated", "turn-start", "steered", "turn-end:end_turn", "turn-start"], await Events(5));
+    }
+    [Fact]
+    public async Task Held_mail_is_never_steered_into_a_turn_being_cancelled()
+    {
+        Clocked(time: new Frozen());
+        await Ready(meta: Steering);
+        var turn = (await adapter.SendAsync(Env("long"), default)).NativeId!;
+        var prompt = await Prompted("long");
+        var normal = adapter.SendAsync(Env("normal"), default);
+        var bound = await clock.Pending(CopilotAcpAdapter.SteerHeldAfter, nth: 1);
+        var cancel = adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Session, default);
+        Assert.Equal("session/cancel", (await agent.Next()).GetProperty("method").GetString());
+        bound.SetResult();
+        Assert.True(await agent.Silent() && !normal.IsCompleted);
+        agent.Reply(prompt, """{"stopReason":"cancelled"}""");
+        await cancel.WaitAsync(HangGuard);
+    }
     // The CLI's own words for a managed policy it could not apply (1.0.126), never to be logged.
     void Fail(JsonElement prompt, int code = -32603) => agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}},"error":{"code":{{{code}}},"message":"Execution failed: GenericFailure, Managed MCP policy could not be applied"}}""");
 
