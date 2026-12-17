@@ -24,7 +24,7 @@ reads a staged file back. The host deletes staged copies after `KeepStagedFor` (
 
 1. **The sending device's own copy.** A delivered reply's result already binds each
    attachment id to its exact `@<staged path>` (`attachments: [{id, ref}]`,
-   v1-sessions.md). The app keeps a thumbnail (240 px, PNG, at most 256 KiB) of each image
+   v1-sessions.md). The app keeps a thumbnail (240 px, PNG) of each image
    it sends, keyed by `(host, ref)`, in its local app data. It keeps at most 200 and none
    older than 30 days. This needs no host change and covers most of the owner's pastes.
 2. **The host.** For everything else (another device's sends, or a cleared cache) the
@@ -51,11 +51,16 @@ no reason, so the reply leaks nothing about which check failed:
 - The file still exists, is an image by extension and by its decoded header, and is at
   most 100 MiB.
 
-Result: `{ "width": <px>, "height": <px>, "type": "image/png", "data": "<base64>" }`.
+Result: `{ "width": <px>, "height": <px>, "type": "image/png" | "image/jpeg", "data": "<base64>" }`.
 
+- Every message is capped at 48 KiB of JSON (v1-sessions.md), so `data` holds at most
+  **32 KiB** of image bytes (about 43 KiB as base64, leaving room for the envelope). No
+  chunking and no blob store.
 - The host decodes the image and scales it to at most 240 px on its longer side. It
-  re-encodes it as PNG, so EXIF and other metadata are dropped and the reply is small:
-  well under the 256 KiB channel limit, with no blob store needed.
+  re-encodes it, so EXIF and other metadata are dropped: as PNG first, and if that is over
+  32 KiB (photos usually are), as JPEG at quality 80, then 60. If none fits, it answers
+  `too-large` and the bubble keeps its placeholder, which says "Preview too large".
+  A 240 px JPEG at quality 60 is normally 8 to 20 KiB, so this is rare.
 - `width` and `height` give the **original** size, so the bubble's caption and box need
   no second request.
 - The host caches thumbnails in memory: 64 entries, LRU. A request runs at most 4 decodes
@@ -85,6 +90,8 @@ Result: `{ "width": <px>, "height": <px>, "type": "image/png", "data": "<base64>
 ## Slices
 
 1. App: the fixed-size placeholder and the sender-side cache (no protocol change).
-2. Host: `session.attachment.thumbnail` with protocol vectors and tests.
+2. Host: `session.attachment.thumbnail` with protocol vectors and tests, including one that
+   the largest reply stays under 48 KiB. `too-large` is sent only after every check above
+   passes, so it reveals nothing `not-found` hides.
 3. App: fetch from the host for cache misses.
 4. PWA: show sent images.
