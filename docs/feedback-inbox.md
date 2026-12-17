@@ -168,8 +168,10 @@ unreadable file included, blocks. A blocked report stays private and is labelled
   outside letters, digits, spaces and `.,:;()?!+-`, then `unknown-word` for any word not on the reviewed
   list (`PublicFeedbackWords`), so an alias nobody listed, a secret or encoded data cannot pass. Labels
   and the Area, Symptom and Reason values get the same rules; each part of a frame or exception name
-  must be a reviewed word.
+  must be a reviewed word (an acronym such as `IO` in `System.IO.IOException` is one part).
 - `non-ascii` blocks any character outside printable ASCII anywhere, which takes Unicode
   lookalikes and invisible characters with it; `length`, `label`, `report-id` (`fb-<private issue
-  number>`, no reporter, host or path), `body-line`, `foreign-frame`, `malformed` and `internal`
-  complete the codes. The `--deny` list is private and never committed.
+  number>`, no reporter, host or path), `known-id` (a `--known-ids` entry that is not a GUID or a
+  report id), `body-line`, `foreign-frame`, `malformed` and `internal` complete the codes. A one-line
+  value (title, label, step, report id) with a trailing newline blocks, and `Count:` is at most five
+  digits. The `--deny` list is private and never committed.
