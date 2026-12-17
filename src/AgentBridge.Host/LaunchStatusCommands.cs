@@ -125,7 +125,7 @@ public static class LaunchStatusCommands
             output.WriteLine(json ? JsonSerializer.Serialize(view, ProtocolJson.Options)
                 : $"{status.Request} {outcome} state={status.State} session={status.Session ?? "-"} registered={confirmed.ToString().ToLowerInvariant()}");
             return confirmed ? 0 : pending ? 7 : status.State == "waiting-on-person" ? 8 : status.State == "failed" ? 9
-                : status.Code is "audit-unavailable" or "unavailable" ? 6 : status.Code == "bad-argument" ? 2 : 5;
+                : status.Code is "audit-unavailable" or "unavailable" or "roster-unavailable" ? 6 : status.Code == "bad-argument" ? 2 : 5;
         }
         catch (Exception e) when (watching && (e is TimeoutException || e is IOException and not LocalRefusedException))
         {

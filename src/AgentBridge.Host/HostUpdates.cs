@@ -2,6 +2,7 @@ using System.Text.Json;
 using AgentBridge.Host.Core.Updates;
 using AgentBridge.Host.Core.Processes;
 using AgentBridge.Host.Core.Usage;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 using Velopack;
 using Velopack.Locators;
@@ -48,7 +49,25 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
     // The installed package decides the channel, and so the feed (releases.<channel>.json) a check
     // reads: x64's `win` or Arm64's `win-arm64` (build/app-channels.ps1). Nothing here names one,
     // so a copy is only ever offered its own architecture. A test hands in the package's place.
-    IVelopackLocator Locator() => locator ?? VelopackLocator.CreateDefaultForPlatform();
+    IVelopackLocator Locator() => locator ?? (OperatingSystem.IsWindows() && RunsFromSlot(Environment.ProcessPath)
+        ? SlotVelopackLocator.Create() : VelopackLocator.CreateDefaultForPlatform());
+
+    // D3b: a host running from an immutable slot reports that slot's own version (SlotVelopackLocator); anywhere else,
+    // as before, Velopack's own locator. Legacy current never counts, even in an installation whose root is named slots.
+    internal static bool RunsFromSlot(string? image) => image is not null
+        && Path.GetDirectoryName(Path.GetFullPath(image)) is { } folder
+        && !string.Equals(Path.GetFileName(folder), "current", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(Path.GetFileName(Path.GetDirectoryName(folder)), "slots", StringComparison.OrdinalIgnoreCase);
+
+    // C5: a native install replaces root\current, so it is refused once slots are in use or the setting is on; the
+    // app installs then (SlotLayout.RefusesNativeApply). Never keyed to the [slot-apply-v1] marker alone.
+    void RefuseNativeApplyUnderSlots()
+    {
+        if (Locator().RootAppDir is { Length: > 0 } root && SlotLayout.RefusesNativeApply(root))
+        {
+            throw new InvalidOperationException("this installation updates through the app's slots; install from the app");
+        }
+    }
 
     // The app's feed.txt: a folder or URL holding releases.<channel>.json, for a test VM or a private
     // channel. Absent is GitHub; one that is there but cannot be read is an error, as in the app,
@@ -167,6 +186,7 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
 
     public void ApplyAndRestart(UpdateRelease release)
     {
+        RefuseNativeApplyUnderSlots();
         if (prepareStop is not null) { throw new InvalidOperationException("this update must acquire the delivery stop fence asynchronously"); }
         var found = Of(release);
         if (!found.Downloaded) { throw new InvalidOperationException($"{release.Version} has not been downloaded here"); }
@@ -177,6 +197,7 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
 
     public async Task ApplyAndRestartAsync(UpdateRelease release)
     {
+        RefuseNativeApplyUnderSlots();
         var found = Of(release);
         if (!found.Downloaded) { throw new InvalidOperationException($"{release.Version} has not been downloaded here"); }
         var prepared = prepareStop is not null ? await prepareStop() : null;

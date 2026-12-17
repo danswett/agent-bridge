@@ -106,19 +106,78 @@ public class FullWorkflowTests
     }
 
     [Fact]
-    public void Each_pushed_commit_has_its_own_group_so_no_FULL_run_cancels_another_commits_and_a_run_by_hand_has_a_group_per_commit()
+    public void Pushes_wait_in_one_queued_group_that_never_cancels_and_a_run_by_hand_has_a_group_per_commit()
     {
         var concurrency = (YamlMappingNode)Load(".github/workflows/full.yml")["concurrency"];
         object? Value(string key, Dictionary<string, string?> context) => MergeRuleTests.IfExpression.Value(Expression(Scalar(concurrency, key)), context);
         Dictionary<string, string?> Push(string sha) => new() { ["github.event_name"] = "push", ["github.sha"] = sha };
         var hand = new Dictionary<string, string?> { ["github.event_name"] = "workflow_dispatch", ["github.sha"] = "abc123" };
 
-        Assert.Equal("full-push-a1", Value("group", Push("a1")));
-        Assert.Equal("full-push-b2", Value("group", Push("b2")));
-        Assert.Equal(false, Value("cancel-in-progress", Push("b2")));
-        // A run by hand of the commit a push already tests never cancels that push's run.
+        // One group for every push, keeping every waiting run: GitHub admits by arrival, not commit order, so a replaced pending run
+        // could be the newest commit's.
+        Assert.Equal("full-push", Value("group", Push("a1")));
+        Assert.Equal("full-push", Value("group", Push("b2")));
+        Assert.Equal("max", Scalar(concurrency, "queue"));
+        Assert.Equal("false", Scalar(concurrency, "cancel-in-progress"));
         Assert.Equal("full-abc123", Value("group", hand));
-        Assert.Equal(true, Value("cancel-in-progress", hand));
+    }
+
+    // Only a push's first attempt stands down, and only for a newer main: a re-run or a run by hand tests its commit.
+    [Fact]
+    public void Only_a_pushs_first_attempt_can_stand_down()
+    {
+        var step = ((YamlSequenceNode)((YamlMappingNode)Jobs("full.yml")["trigger"])["steps"]).Children.OfType<YamlMappingNode>()
+            .Single(s => s.Children.ContainsKey("id") && Scalar(s, "id") == "superseded");
+        object? When(string evt, string attempt) => MergeRuleTests.IfExpression.Value(Expression(Scalar(step, "if")),
+            new Dictionary<string, string?> { ["github.event_name"] = evt, ["github.run_attempt"] = attempt });
+        Assert.Equal(true, When("push", "1"));
+        Assert.Equal(false, When("push", "2"));
+        Assert.Equal(false, When("workflow_dispatch", "1"));
+    }
+
+    // It stands down only for a newer tip whose own pushed FULL run is waiting, running or has tested; else, or on any read error, it tests.
+    // Deciding names the tip in an output; the cancel is the next step's, so the output is written before the cancel can cut the job off (#7477).
+    [Theory, Trait("Category", "Process")]
+    [InlineData(true, null, false, false)]
+    [InlineData(false, "queued none", false, true)]
+    [InlineData(false, "in_progress none", false, true)]
+    [InlineData(false, "completed failure", false, true)]
+    [InlineData(false, "completed cancelled", false, false)]
+    [InlineData(false, "", false, false)]
+    [InlineData(false, null, true, false)]
+    public void A_push_main_has_moved_past_cancels_itself_and_otherwise_tests_its_commit(bool atTip, string? tipRun, bool ghFails, bool cancels)
+    {
+        var result = RunCommitStep("push", Tip, ghFails: ghFails, id: "superseded", calls: [atTip ? Tip : RunSha, tipRun ?? ""]);
+
+        Assert.Equal(0, result.Code);
+        Assert.DoesNotContain("/cancel", result.Log, StringComparison.Ordinal);
+        if (!cancels)
+            Assert.DoesNotContain("tip=", result.Output, StringComparison.Ordinal);
+        else
+        {
+            Assert.Contains($"actions/workflows/full.yml/runs?head_sha={RunSha}&branch=main&event=push&per_page=1", result.Log, StringComparison.Ordinal);
+            Assert.Contains($"main is at {RunSha}, past {Tip}", result.Output, StringComparison.Ordinal);
+            Assert.Contains($"tip={RunSha}", result.Output, StringComparison.Ordinal);
+        }
+    }
+
+    // The cancel runs only once a tip is named, and a cancel that fails or doesn't take leaves the run testing its commit.
+    [Theory, Trait("Category", "Process")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void The_stand_down_cancels_only_after_a_tip_is_named_and_otherwise_tests(bool ghFails)
+    {
+        var step = ((YamlSequenceNode)((YamlMappingNode)Jobs("full.yml")["trigger"])["steps"]).Children.OfType<YamlMappingNode>()
+            .Single(s => s.Children.ContainsKey("id") && Scalar(s, "id") == "stand-down");
+        Assert.Equal(true, MergeRuleTests.IfExpression.Value(Expression(Scalar(step, "if")), new Dictionary<string, string?> { ["steps.superseded.outputs.tip"] = RunSha }));
+        Assert.Equal(false, MergeRuleTests.IfExpression.Value(Expression(Scalar(step, "if")), new Dictionary<string, string?> { ["steps.superseded.outputs.tip"] = "" }));
+        Assert.Equal(false, MergeRuleTests.IfExpression.Value(Expression(Scalar(step, "if")), new Dictionary<string, string?>()));
+
+        var result = RunCommitStep("push", Tip, ghFails: ghFails, id: "stand-down");
+
+        Assert.Equal(0, result.Code);
+        Assert.Contains("gh api -X POST repos/danswett/agent-bridge/actions/runs/77/cancel", result.Log, StringComparison.Ordinal);
+        Assert.Contains(ghFails ? "couldn't cancel; testing this commit" : "the cancel didn't take; testing this commit", result.Output, StringComparison.Ordinal);
     }
 
     // The trigger always runs, so full-gate always has an answer to read: nothing to test, or every job's result.
@@ -128,7 +187,28 @@ public class FullWorkflowTests
         var jobs = Jobs("full.yml");
 
         Assert.False(((YamlMappingNode)jobs["trigger"]).Children.ContainsKey("if"));
-        Assert.Equal("always()", Expression(Scalar(jobs["full-gate"], "if")));
+        Assert.Equal("${{ steps.superseded.outputs.tip }}", Scalar(((YamlMappingNode)jobs["trigger"])["outputs"], "superseded"));
+    }
+
+    // full-gate runs whatever happened, except for a trigger cancelled after it named the newer tip (#7477): then it is skipped, never passed,
+    // and the run reads cancelled. A trigger that failed, was cancelled before naming a tip, or named one but went on testing still has its gate.
+    [Theory]
+    [InlineData("success", "", true)]
+    [InlineData("failure", "", true)]
+    [InlineData("cancelled", "", true)]
+    [InlineData("success", "ccc", true)]
+    [InlineData("failure", "ccc", true)]
+    [InlineData("skipped", "ccc", true)]
+    [InlineData("cancelled", "ccc", false)]
+    public void The_gate_runs_unless_the_trigger_was_cancelled_after_naming_the_newer_tip(string trigger, string superseded, bool runs)
+    {
+        var condition = Expression(Scalar(Jobs("full.yml")["full-gate"], "if"));
+        Assert.StartsWith("always() && ", condition, StringComparison.Ordinal);
+        Assert.Equal(runs, MergeRuleTests.IfExpression.Evaluate(condition, new Dictionary<string, string?>
+        {
+            ["needs.trigger.result"] = trigger,
+            ["needs.trigger.outputs.superseded"] = superseded == "ccc" ? Tip : superseded,
+        }));
     }
 
     [Fact]
@@ -158,12 +238,13 @@ public class FullWorkflowTests
         Assert.Equal("${{ steps.commit.outputs.tested }}", Scalar(trigger["outputs"], "tested"));
         Assert.Equal("${{ steps.commit.outputs.ci-run-id }}", Scalar(trigger["outputs"], "ci-run-id"));
         Assert.Equal("${{ steps.commit.outputs.ci-run-number }}", Scalar(trigger["outputs"], "ci-run-number"));
-        Assert.Equal("read", Scalar(trigger["permissions"], "actions"));
+        // write only to cancel its own run when main has moved past the push (superseded step).
+        Assert.Equal("write", Scalar(trigger["permissions"], "actions"));
         foreach (var part in new[] { "actions/workflows/ci.yml/runs?head_sha=$REF_SHA&branch=main&event=push", "^[0-9a-f]{40}$", "[ \"$sha\" = \"$REF_SHA\" ]", "echo \"tested=$sha\"" })
             Assert.Contains(part, script, StringComparison.Ordinal);
         // The commit reaches a checkout only through the trigger's verified output.
         Assert.DoesNotContain("github.event.workflow_run", text, StringComparison.Ordinal);
-        Assert.Equal(["REF_SHA: ${{ github.sha }}", "SHA: ${{ github.sha }}", "run-name: Full ${{ github.sha }}"],
+        Assert.Equal(["REF_SHA: ${{ github.sha }}", "SHA: ${{ github.sha }}", "SHA: ${{ github.sha }}", "run-name: Full ${{ github.sha }}"],
             text.Split('\n').Select(l => l.Trim()).Where(l => l.Contains("github.sha", StringComparison.Ordinal) && !l.StartsWith('#') && !l.StartsWith("group:", StringComparison.Ordinal)).Order(StringComparer.Ordinal));
     }
 
@@ -189,21 +270,22 @@ public class FullWorkflowTests
 
     // The trigger's commit step, run for real under bash with a stub gh, as CriticalReleaseTests does for ci.yml's guard. The stub answers nothing
     // (no FAST run listed yet) for the first `empty` reads, then GH_RUN; sleep only logs, so the retries cost no time.
-    static (int Code, string Output, string Log) RunCommitStep(string eventName, string refSha, string? runLine = null, bool ghFails = false, string id = "commit", string gitRef = "refs/heads/main", int empty = 0)
+    static (int Code, string Output, string Log) RunCommitStep(string eventName, string refSha, string? runLine = null, bool ghFails = false, string id = "commit", string gitRef = "refs/heads/main", int empty = 0, string[]? calls = null)
     {
         var bash = OperatingSystem.IsWindows() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "/bin/bash";
         var step = ((YamlSequenceNode)((YamlMappingNode)Jobs("full.yml")["trigger"])["steps"]).Children.OfType<YamlMappingNode>()
             .Single(s => s.Children.ContainsKey("id") && Scalar(s, "id") == id);
         var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"trigger-{Guid.NewGuid():N}")).FullName;
         var script = "gh() { echo \"gh $*\" >> \"$GH_LOG\"; [ -z \"$GH_FAILS\" ] || return 1; n=$(cat \"$GH_N\" 2>/dev/null || echo 0); echo $((n + 1)) > \"$GH_N\"; "
-            + "if [ \"$n\" -lt \"$GH_EMPTY\" ]; then return 0; fi; printf '%s\\n' \"$GH_RUN\"; }\nsleep() { echo \"sleep $*\" >> \"$GH_LOG\"; }\n"
+            + "if [ \"$n\" -lt \"$GH_EMPTY\" ]; then return 0; fi; v=GH_RUN_$n; if [ -n \"${!v+x}\" ]; then printf '%s\\n' \"${!v}\"; else printf '%s\\n' \"$GH_RUN\"; fi; }\nsleep() { echo \"sleep $*\" >> \"$GH_LOG\"; }\n"
             + "set -eo pipefail\n" + Scalar(step, "run");
         var start = new System.Diagnostics.ProcessStartInfo(bash, ["-c", script]) { RedirectStandardOutput = true, RedirectStandardError = true };
         foreach (var (key, value) in new[] { ("EVENT", eventName), ("REF", gitRef), ("REF_SHA", refSha), ("SHA", refSha), ("REPO", "danswett/agent-bridge"), ("GH_TOKEN", "x"),
                      ("GH_LOG", Path.Combine(dir, "gh.log")), ("GH_N", Path.Combine(dir, "n")), ("GH_EMPTY", empty.ToString(System.Globalization.CultureInfo.InvariantCulture)),
-                     ("GH_RUN", runLine ?? ""), ("GH_FAILS", ghFails ? "1" : ""),
+                     ("GH_RUN", runLine ?? ""), ("GH_FAILS", ghFails ? "1" : ""), ("RUN_ID", "77"),
                      ("GITHUB_OUTPUT", Path.Combine(dir, "out")), ("GITHUB_STEP_SUMMARY", Path.Combine(dir, "summary")) })
             start.Environment[key] = value;
+        foreach (var (call, i) in (calls ?? []).Select((c, i) => (c, i))) start.Environment[$"GH_RUN_{i}"] = call;
         using var p = System.Diagnostics.Process.Start(start)!;
         var output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
         p.WaitForExit();

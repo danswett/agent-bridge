@@ -30,10 +30,10 @@ public sealed class FeedbackSenderFactory(Func<AppPreferences> preferences, Func
     public const string ProductionKeyId = "fb-prod-2026-12";
     public const string ProductionPublicKey = "gxsI2BCS9jpFbI86RY-SUR8J5k1ZJXd0vqjmGajrWVc";
 
-    // The custody gate (docs/feedback-custody.md and docs/feedback-privacy.md): unverified production custody keeps sending unavailable.
-    // True only in the reviewed sender head that Quality's matching-key proof, the worker binding and the negative and output proof are
-    // bound to; until then the compiled key opens nothing and only a staging override can.
-    public const bool ProductionCustodyVerified = false;
+    // The custody gate (docs/feedback-custody.md): on by the owner's ruling of Dec 14 for the beta ("way too overprotective, needs it
+    // in days"), which replaces the earlier proof gates. Send and crash-on-next-launch seal to the compiled production key; the matching-key
+    // proof is the first live Send the inbox worker opens. A staging override (both settings set) still wins.
+    public const bool ProductionCustodyVerified = true;
 
     public FeedbackAvailability Availability => Evaluate().Availability;
 

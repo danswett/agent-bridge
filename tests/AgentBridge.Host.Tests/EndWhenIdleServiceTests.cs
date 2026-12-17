@@ -15,12 +15,15 @@ public sealed class EndWhenIdleServiceTests
         public Session Row = Make(SessionStatus.Working);
         public bool EndsWhenIdle = true, Enabled = true, Reviewer;
         public bool? ReviewersOn;
+        public DiscoveryHeld? Held;
+        public bool NoSessions;
         public string? Veto;
         // What StopService's dispatch callback sees when it differs from the snapshot.
         public Session? AtDispatch;
         public Action? BeforeDispatch;
         public readonly List<(StopRequest Request, bool Dispatched)> Stops = [];
         public StopOutcome Answer = StopOutcome.Ended;
+        public readonly List<string> Logs = [];
         public readonly EndWhenIdleService Service;
 
         public Rig() => Service = new(new Source(this), _ => EndsWhenIdle, _ => Veto, () => Enabled, (request, dispatch) =>
@@ -28,7 +31,7 @@ public sealed class EndWhenIdleServiceTests
             BeforeDispatch?.Invoke();
             Stops.Add((request, dispatch(1, Time.GetUtcNow())));
             return Task.FromResult(new StopResult(Answer, Answer == StopOutcome.Confirm ? "person-required" : null));
-        }, null, Time, _ => { }, _ => Reviewer, () => ReviewersOn ?? Enabled);
+        }, null, Time, Logs.Add, _ => Reviewer, () => ReviewersOn ?? Enabled);
 
         public async Task After(TimeSpan by) { Time.Advance(by); await Service.PassAsync(); }
     }
@@ -43,7 +46,8 @@ public sealed class EndWhenIdleServiceTests
     {
         public long Revision => 0;
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
-        public IReadOnlyList<Session> Snapshot() => [rig.Row];
+        public IReadOnlyList<Session> Snapshot() => rig.NoSessions ? [] : [rig.Row];
+        public DiscoveryHeld? Held => rig.Held;
         public SessionProcess? ProcessOf(string id) => null;
         public SessionList List(string? cursor = null) => new(Snapshot(), 0);
         public Session? Get(string id) => rig.Row;
@@ -88,12 +92,12 @@ public sealed class EndWhenIdleServiceTests
         Assert.Equal(on ? 1 : 0, rig.Stops.Count(s => s.Dispatched));
     }
 
-    // Chief S53 ruling (Dec 13): the reviewer end needs no owner press; only the person stating it off stops it.
+    // The service obeys each end's own delegate; the host wires both to AgentPolicy.IdleEndOn (below).
     [Theory]
     [InlineData(true, true, 1)]
     [InlineData(true, false, 0)]
     [InlineData(false, true, 0)]
-    public async Task The_reviewer_end_runs_by_default_and_the_end_when_idle_opt_in_still_does_not(bool reviewer, bool reviewersOn, int ended)
+    public async Task Each_end_follows_its_own_switch(bool reviewer, bool reviewersOn, int ended)
     {
         var rig = new Rig { Enabled = false, EndsWhenIdle = !reviewer, Reviewer = reviewer, ReviewersOn = reviewersOn };
         await rig.After(TimeSpan.Zero);
@@ -101,6 +105,35 @@ public sealed class EndWhenIdleServiceTests
         await rig.After(TimeSpan.Zero);
         await rig.After(EndWhenIdleService.ReviewerGrace);
         Assert.Equal(ended, rig.Stops.Count(s => s.Dispatched));
+    }
+
+    // Chief S53 (Dec 13, reviewers) and S54 (Dec 16, --end-when-idle: headless sessions on hosts that never set the opt-in stayed up):
+    // the host's idle end needs no owner press and no agents.enabled; only agents.endWhenIdle.enabled stated false turns it off.
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("{}", true)]
+    [InlineData("{\"enabled\":false}", true)]
+    [InlineData("{\"endWhenIdle\":{\"enabled\":true}}", true)]
+    [InlineData("{\"enabled\":true,\"endWhenIdle\":{\"enabled\":false}}", false)]
+    public void The_idle_end_is_on_unless_the_person_states_it_off(string? agents, bool on)
+    {
+        using var doc = agents is null ? null : System.Text.Json.JsonDocument.Parse(agents);
+        var (policy, problems) = AgentPolicy.Read(doc?.RootElement);
+        Assert.Empty(problems);
+        Assert.Equal(on, policy.IdleEndOn);
+    }
+
+    [Fact]
+    public async Task An_end_that_is_off_is_said_once_per_off_spell()
+    {
+        var rig = new Rig { Enabled = false, ReviewersOn = false };
+        await rig.After(TimeSpan.Zero);
+        await rig.After(EndWhenIdleService.Grace);
+        rig.Enabled = true;
+        await rig.After(TimeSpan.Zero);
+        rig.Enabled = false;
+        await rig.After(TimeSpan.Zero);
+        Assert.Equal(2, rig.Logs.Count(l => l.StartsWith("end when idle: off (", StringComparison.Ordinal)));
     }
 
     [Fact]
@@ -156,6 +189,51 @@ public sealed class EndWhenIdleServiceTests
         else { Assert.False(Assert.Single(rig.Stops).Dispatched); }
     }
 
+    // #6783 (Chief S54 ruling, Dec 15, option A): a one-off reader whose last turn ended on an agent error (a provider decline, say) never
+    // finishes alone, and nobody answers it. Idle with that Error attention, it ends after ReviewerGrace with no new turn, as a quiet reader
+    // does. Only a reviewer and only Error: an end-when-idle session that is no reviewer, a sign-in wait and a session not responding are kept.
+    static Session Errored(AttentionKind kind = AttentionKind.Error) =>
+        Make(SessionStatus.Idle) with { Attention = new Attention { Kind = kind, Since = DateTimeOffset.UnixEpoch } };
+
+    [Theory]
+    [InlineData(true, AttentionKind.Error, 1)]
+    [InlineData(true, AttentionKind.SignInNeeded, 0)]
+    [InlineData(true, AttentionKind.NotResponding, 0)]
+    [InlineData(false, AttentionKind.Error, 0)]
+    public async Task An_idle_reviewer_stopped_by_an_agent_error_is_ended_after_the_reviewer_grace_and_nothing_else_errored_is(bool reviewer,
+        AttentionKind kind, int ended)
+    {
+        var rig = new Rig { EndsWhenIdle = !reviewer, Reviewer = reviewer };
+        await rig.After(TimeSpan.Zero);
+        rig.Row = Errored(kind);
+        await rig.After(TimeSpan.Zero);
+        await rig.After(EndWhenIdleService.ReviewerGrace - TimeSpan.FromSeconds(1));
+        Assert.Empty(rig.Stops);
+        await rig.After(TimeSpan.FromSeconds(1));
+        for (var i = 0; i < 3; i++) { await rig.After(EndWhenIdleService.ReviewerGrace); }
+        Assert.Equal(ended, rig.Stops.Count(s => s.Dispatched));
+    }
+
+    // The same reviewer that is also launched --end-when-idle is held for ReviewerGrace too, never the 30 s grace, while it is errored; a turn
+    // in between starts it again, and an error gone by dispatch time is a quiet reader's ordinary end.
+    [Fact]
+    public async Task An_errored_reviewer_waits_the_reviewer_grace_even_when_launched_to_end_when_idle_and_a_new_turn_restarts_it()
+    {
+        var rig = new Rig { EndsWhenIdle = true, Reviewer = true };
+        await rig.After(TimeSpan.Zero);
+        rig.Row = Errored();
+        await rig.After(TimeSpan.Zero);
+        await rig.After(EndWhenIdleService.Grace);
+        Assert.Empty(rig.Stops);
+        await rig.After(EndWhenIdleService.ReviewerGrace / 2);
+        rig.Row = Errored() with { Activity = new() { TurnCount = 2 } };
+        await rig.After(TimeSpan.Zero);
+        await rig.After(EndWhenIdleService.ReviewerGrace - TimeSpan.FromSeconds(1));
+        Assert.Empty(rig.Stops);
+        await rig.After(TimeSpan.FromSeconds(1));
+        Assert.True(Assert.Single(rig.Stops).Dispatched);
+    }
+
     public static TheoryData<string> Holds => ["question", "background agent", "not launched to end", "switch off", "never worked"];
 
     [Theory, MemberData(nameof(Holds))]
@@ -196,5 +274,93 @@ public sealed class EndWhenIdleServiceTests
         await rig.After(TimeSpan.Zero);
         await rig.After(EndWhenIdleService.Grace);
         Assert.Equal(3, rig.Stops.Count);
+    }
+
+    // #7512: a watched session held after work says which hold, once per hold until it works or a turn passes; nothing while it works.
+    [Fact]
+    public async Task A_held_session_says_its_hold_once_until_it_works_again()
+    {
+        var rig = new Rig();
+        await rig.After(TimeSpan.Zero);
+        var background = Make(SessionStatus.Idle, background: new Background { Shells = 1 });
+        rig.Row = background;
+        for (var i = 0; i < 5; i++) { await rig.After(EndWhenIdleService.Grace); }
+        // The real source shows a pending question as Waiting.
+        rig.Row = Make(SessionStatus.Waiting, new Question { Id = "q", Kind = QuestionKind.Approval, Message = "Run it?", AskedAt = DateTimeOffset.UnixEpoch });
+        await rig.After(EndWhenIdleService.Poll);
+        rig.Row = background;
+        await rig.After(EndWhenIdleService.Poll);
+        await rig.After(EndWhenIdleService.Poll);
+        rig.Row = background with { Activity = background.Activity with { TurnCount = 1 } };
+        await rig.After(EndWhenIdleService.Poll);
+        await rig.After(EndWhenIdleService.Poll);
+        rig.Row = Make(SessionStatus.Working);
+        await rig.After(EndWhenIdleService.Poll);
+        rig.Row = background;
+        await rig.After(EndWhenIdleService.Poll);
+        Assert.Empty(rig.Stops);
+        Assert.Equal(["end when idle: 6bae8de9 watched (grace 30 s)", "end when idle: 6bae8de9 held (background work)",
+            "end when idle: 6bae8de9 held (question)", "end when idle: 6bae8de9 held (background work)",
+            "end when idle: 6bae8de9 held (background work)", "end when idle: 6bae8de9 held (background work)"], rig.Logs);
+    }
+
+    // #7512: the gate takes the record's launch only when it bound this process. A record that does not is said once per session
+    // until it binds; a held discovery is refused without a word (the pass says it).
+    [Fact]
+    public void The_gate_says_once_why_an_end_when_idle_session_is_not_ended()
+    {
+        var record = AgentPipeLaunch.Key("agent:dev/s", "r1");
+        var launch = AgentPipeLaunch.LaunchIdOfRecord(record);
+        var (bound, held, logs) = (false, false, new List<string>());
+        string? Record(string session) => session == "none" ? null : session == "ha" ? "ha-123" : record;
+        var eligible = EndWhenIdleService.Eligible(Record, (request, session) => bound && request == launch && session == Id, () => held, logs.Add);
+        const string Unbound = " not ended for --end-when-idle: its launch record does not bind its current process";
+        Assert.False(eligible("none"));
+        Assert.False(eligible(Id));
+        Assert.False(eligible(Id));
+        Assert.False(eligible("ha"));
+        bound = true;
+        Assert.True(eligible(Id));
+        bound = false;
+        Assert.False(eligible(Id));
+        bound = held = true;
+        Assert.False(eligible(Id));
+        held = false;
+        Assert.True(eligible(Id));
+        Assert.Equal(["end when idle: 6bae8de9" + Unbound, "end when idle: ha" + Unbound, "end when idle: 6bae8de9" + Unbound], logs);
+    }
+
+    // #7512: a provenance refusal (an unfinished launch with no process binding refuses even a bound launch) is said once per reason.
+    [Fact]
+    public void The_gate_says_a_provenance_refusal_once_per_reason()
+    {
+        var record = AgentPipeLaunch.Key("agent:dev/s", "r1");
+        var refusal = "refused: an unfinished launch has no durable process binding";
+        var logs = new List<string>();
+        var eligible = EndWhenIdleService.Eligible(session => session == "x" ? throw new InvalidOperationException("refused: launch provenance is unavailable") : record,
+            (_, _) => throw new InvalidOperationException(refusal), () => false, logs.Add);
+        Assert.False(eligible(Id));
+        Assert.False(eligible("other"));
+        Assert.False(eligible("x"));
+        Assert.False(eligible("x"));
+        Assert.Equal(["end when idle: launch provenance refused: an unfinished launch has no durable process binding; no session it refuses is ended for --end-when-idle (said once per reason)",
+            "end when idle: launch provenance refused: launch provenance is unavailable; no session it refuses is ended for --end-when-idle (said once per reason)"], logs);
+    }
+    // #7512: a held discovery is said once per hold on every enabled pass, with sessions listed or none.
+    [Fact]
+    public async Task A_held_discovery_is_said_once_per_hold_with_or_without_sessions()
+    {
+        var rig = new Rig { EndsWhenIdle = false, NoSessions = true, Held = new DiscoveryHeld("unreadable", [AgentKind.Copilot]) };
+        await rig.After(TimeSpan.Zero);
+        await rig.After(EndWhenIdleService.Poll);
+        rig.Held = null;
+        await rig.After(EndWhenIdleService.Poll);
+        rig.Held = new DiscoveryHeld("unreadable", [AgentKind.Copilot]);
+        rig.NoSessions = false;
+        await rig.After(EndWhenIdleService.Poll);
+        await rig.After(EndWhenIdleService.Poll);
+        Assert.Empty(rig.Stops);
+        Assert.Equal(["end when idle: session discovery is held; no session is ended while it lasts",
+            "end when idle: session discovery is held; no session is ended while it lasts"], rig.Logs);
     }
 }

@@ -43,7 +43,8 @@ jobs:
       ACTIONLINT_VERSION: 1.7.12
       # From the release's actionlint_1.7.12_checksums.txt, so a replaced asset fails here.
       ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
-      # The actionlint finding let through only at ci.yml/publish, merge-rule.yml/evaluate, full-red.yml/report and relay.yml/staging's `queue: max`
+      # The actionlint finding let through only at ci.yml/publish, merge-rule.yml/evaluate, full-red.yml/report, relay.yml/staging and infra-deploy.yml/staging's `queue: max`
+      # and full.yml's workflow-level one
       # (native actionlint-findings command): GitHub supports concurrency's queue key
       # (https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
       # and actionlint 1.7.12 doesn't. The same error anywhere else, any other finding, and this
