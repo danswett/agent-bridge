@@ -197,6 +197,8 @@ A cycle is either code (`0x802B0014`, or `0x88000FA8` from a queued callback's l
 that a cycle was seen even when a later error replaces its recorded crash, so a run that dies afterwards, in another
 exception or a CoreMessaging fail-fast, still resets the next start. The first cycle in a run also places the window
 at the first start's size on its display, once, from a low-priority callback (the owner's desktop P0, Dec 14).
+Every cycle also asks, from one low-priority callback, for the whole window to be measured and arranged again: a
+cycle abandons its layout pass, and a window resized in it could keep drawing only its earlier top-left part (#7529).
 An exception leaving any other `DispatcherQueue` callback ends the process the same way, as `0xC000027B` in
 `CoreMessagingXP.dll` ([WinUI issue 8940](https://github.com/microsoft/microsoft-ui-xaml/issues/8940)), and a cycle
 anywhere in the window can throw from any explicit `UpdateLayout`. So await continuations and `async void` failures
@@ -223,8 +225,12 @@ the latest exchange's first frame and pauses during active navigation or scrolli
 Sent person-message bubbles recognise host-staged attachment references, including earlier
 turns. Images available on a local disk show thumbnails that open a named image viewer;
 missing, oversized and non-image attachments keep filename chips without exposing paths.
-No remote paths are probed, no bytes are fetched, and decoded images are held only while
-their bubble or viewer is loaded. Preview reads are limited to 32 MiB and 16 million pixels.
+No remote paths are probed and no bytes are fetched. Chips for what is not an image on a local
+disk now are drawn with the message's words; only image boxes, sized from their headers, are
+added after the bubble is loaded, never in `Loaded` itself, and a bubble unloaded and loaded again
+keeps its drawing. Rebuilding it in `Loaded` changed rows' heights inside the layout tick, the likely
+reason a virtualised history never settled (`0x802B0014`, #7529). Preview reads are limited to 32 MiB
+and 16 million pixels.
 
 ### Local API: a named pipe owned by the host
 
