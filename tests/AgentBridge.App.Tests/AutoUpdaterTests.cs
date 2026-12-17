@@ -535,6 +535,12 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await QuietTicksAsync();
         await Wait.UntilAsync(() => processes.Started.Count == 1, "the first start", TimeSpan.FromSeconds(30));
         Assert.Single(host.Sent(HostOps.Stop));
+        // The failure seen, and the host's going seen by the app's link, before the fake clock jumps the backoff. Started
+        // is counted before the launch throws, and the link learns of the stop on the wall clock: a heal while it still
+        // read Connected took the host as running after all, dropped the owed start, and switched it again in full
+        // (a second "switching" in the log, never "started again"), so a starved runner saw two starts either way.
+        await Wait.UntilAsync(() => log.Any(l => l.Contains("did not restart onto", StringComparison.Ordinal)), "the failed start", TimeSpan.FromSeconds(30));
+        await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the host gone", TimeSpan.FromSeconds(30));
 
         processes.OnStart = () => host.Start();
         if (stoppedSince) { await manager.StopAsync(); }
