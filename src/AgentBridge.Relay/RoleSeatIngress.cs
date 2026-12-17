@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBridge.Protocol;
 using Seat = AgentBridge.Relay.RoleSeatRegistry.Seat;
+using static AgentBridge.Relay.SubjectCustodyRegistry;
 
 namespace AgentBridge.Relay;
 
@@ -28,6 +29,7 @@ public sealed class RoleSeatIngress
     internal RoleSeatIngress(TableRoleSeatStore store, Func<string, string, string, bool> hosts, Func<string, string, CancellationToken, Task<bool>> admitted) =>
         (this.store, this.hosts, this.admitted) = (store, hosts, admitted);
 
+    static readonly string[] CustodyChange = ["t", "id", "roleClass", "subject", "roleId", "epoch", "holderSessionId", "activationId", "revision"];
     static readonly Dictionary<string, string[]> Members = new(StringComparer.Ordinal)
     {
         ["seat-read"] = ["t", "id", "roleId", "roleClass"],
@@ -39,25 +41,37 @@ public sealed class RoleSeatIngress
         ["seat-open"] = ["t", "id", "roleId", "roleClass"],
         ["seat-close"] = ["t", "id", "roleId", "final"],
         ["seat-unkill"] = ["t", "id"],
+        ["custody-read"] = ["t", "id", "roleClass", "subject"],
+        ["custody-assign"] = CustodyChange,
+        ["custody-renew"] = CustodyChange,
+        ["custody-release"] = CustodyChange,
     };
+
+    // #6865 slice 3: the custody messages, answered only by a relay with a seat store. A relay advertising roleSeatsV1 without this
+    // refuses them as unknown, so a client sends custody-* only where it sees subjectCustodyV1.
+    public const string CustodyCapability = "subjectCustodyV1";
 
     public async Task<JsonElement> HandleAsync(string account, string device, string kind, bool pending, JsonElement message, CancellationToken ct = default)
     {
         // Every member name must decode before any lookup by name: an unpaired surrogate escape is a bad request, not a throw.
         if (message.ValueKind == JsonValueKind.Object && !Strict(message, null)) { return Reply(0, pending ? "needs-device-approval" : "bad-request"); }
+        // A custody message is answered as custody-result throughout, refusals included; anything else as seat-result.
+        var custodyOp = message.ValueKind == JsonValueKind.Object && Text(message, "t") is { } named && named.StartsWith("custody-", StringComparison.Ordinal);
+        JsonElement Early(long early, string error) => custodyOp ? CustodyReply(early, new(error)) : Reply(early, error);
         var id = message.ValueKind == JsonValueKind.Object && message.TryGetProperty("id", out var i) && i.ValueKind == JsonValueKind.Number
             && i.TryGetInt64(out var n) && n > 0 ? n : 0;
-        if (pending) { return Reply(id, "needs-device-approval"); }
+        if (pending) { return Early(id, "needs-device-approval"); }
         // Every message, reads included, comes from a device admitted now; a removed one never reaches the store (Phase 1 Wire).
-        if (!await admitted(account, device, ct)) { return Reply(id, "not-allowed"); }
+        if (!await admitted(account, device, ct)) { return Early(id, "not-allowed"); }
         if (message.ValueKind != JsonValueKind.Object || id == 0 || Text(message, "t") is not { } op || !Members.TryGetValue(op, out var allowed)
-            || !Strict(message, allowed)) { return Reply(id, "bad-request"); }
+            || !Strict(message, allowed)) { return Early(id, "bad-request"); }
         var host = kind == "host";
         var person = PersonKinds.Contains(kind);
         string? roleId = Text(message, "roleId"), roleClass = Text(message, "roleClass");
         string? holder = Text(message, "holderSessionId"), activation = Text(message, "activationId");
         var epoch = Int(message, "epoch");
         Task<bool> Admitted(CancellationToken t) => admitted(account, device, t);
+        if (custodyOp) { return await CustodyAsync(op, id, account, device, host, message, roleId, roleClass, holder, activation, epoch, Admitted, ct); }
         switch (op)
         {
             case "seat-read":
@@ -99,6 +113,55 @@ public sealed class RoleSeatIngress
         var seat = result.Seats!.FirstOrDefault(s => s.RoleId == roleId);
         return seat is null ? Reply(id, "bad-request") : Reply(id, new TableRoleSeatStore.Result(null, seat));
     }
+
+    // #6865 slice 3: custody-read is any admitted device's; assign, renew and release are a host's, for a session it publishes that
+    // holds the seat now (the store checks the exact binding and that this host claimed it). Phase 1: no permission beyond that.
+    async Task<JsonElement> CustodyAsync(string op, long id, string account, string device, bool host, JsonElement message, string? roleId, string? roleClass,
+        string? holder, string? activation, int? epoch, Func<CancellationToken, Task<bool>> admittedNow, CancellationToken ct)
+    {
+        if (roleClass is null || !message.TryGetProperty("subject", out var raw) || ParseSubject(raw) is not { } subject)
+        { return CustodyReply(id, new("bad-request")); }
+        if (op == "custody-read") { return CustodyReply(id, await store.ResolveCustodyAsync(account, roleClass, subject, admittedNow, ct)); }
+        if (!host) { return CustodyReply(id, new("not-allowed")); }
+        if (roleId is null || holder is null || activation is null || epoch is not { } e || Long(message, "revision") is not { } revision)
+        { return CustodyReply(id, new("bad-request")); }
+        async Task<bool> Hosting(CancellationToken t) => await admitted(account, device, t) && hosts(account, device, holder);
+        return CustodyReply(id, op switch
+        {
+            "custody-assign" => await store.AssignCustodyAsync(account, roleClass, subject, roleId, e, holder, activation, revision, device, Hosting, ct),
+            "custody-renew" => await store.RenewCustodyAsync(account, roleClass, subject, roleId, e, holder, activation, revision, device, Hosting, ct),
+            _ => await store.ReleaseCustodyAsync(account, roleClass, subject, roleId, e, holder, activation, revision, device, Hosting, ct),
+        });
+    }
+
+    // `{kind:pr|issue, provider, repository, number}` or `{kind:lane, namespace, key}`: exactly those members, each once.
+    static Subject? ParseSubject(JsonElement s)
+    {
+        if (s.ValueKind != JsonValueKind.Object || !Strict(s, null)) { return null; }
+        return Text(s, "kind") switch
+        {
+            "lane" when Strict(s, ["kind", "namespace", "key"]) && Text(s, "namespace") is { } space && Text(s, "key") is { } key => Subject.Lane(space, key),
+            "pr" or "issue" when Strict(s, ["kind", "provider", "repository", "number"]) && Text(s, "provider") is { } provider
+                && Text(s, "repository") is { } repository && Int(s, "number") is { } number => Subject.Work(Text(s, "kind")!, provider, repository, number),
+            _ => null,
+        };
+    }
+
+    static object SubjectView(Subject s) => s.Kind == "lane"
+        ? new { kind = s.Kind, @namespace = s.Namespace, key = s.Key }
+        : new { kind = s.Kind, provider = s.Provider, repository = s.Repository, number = s.Number };
+
+    // Custody state only (roster-seats-phase1.md "Visibility"): roleClass, subject, roleId, state, revision and expiresAt.
+    static JsonElement CustodyReply(long id, TableRoleSeatStore.CustodyResult result) => JsonSerializer.SerializeToElement(new
+    {
+        t = "custody-result", id, error = result.Error,
+        outcome = result.Outcome switch { Outcome.Assigned => "assigned", Outcome.NoMatch => "noMatch", Outcome.Unknown => "unknown", _ => null },
+        custody = result.Custody is { } c ? new
+        {
+            roleClass = c.RoleClass, subject = SubjectView(c.Subject), roleId = c.RoleId, state = c.State.ToString().ToLowerInvariant(),
+            revision = c.Revision, expiresAt = c.ExpiresAt,
+        } : null,
+    }, Json);
 
     // Seat state only (roster-seats-phase1.md "Visibility"); the host device is never carried.
     static object View(Seat seat) => new
