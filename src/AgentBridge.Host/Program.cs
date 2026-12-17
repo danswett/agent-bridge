@@ -567,7 +567,16 @@ async Task<int> ServeAsync(HostHandover handover)
     var deliveryGate = new DeliveryGate();
     var plannedStops = new PlannedStops(deliveryGate, TimeSpan.FromSeconds(15), Log);
     Task<IDisposable?> PrepareStop() => plannedStops.PrepareStopAsync();
-    Task<IDisposable?> PrepareUpdateStop(CancellationToken cancellation) => plannedStops.PrepareStopAsync(HostStopRequest.ReplacementFence, cancellation);
+    // An update's stop also suspends the headless keepers (HeadlessLauncher.SuspendForUpdate), composed once they exist: null while one is in a
+    // turn, so the stop is refused busy and the updater tries again; given back (the update not stopping the host after all), they are resumed.
+    Func<Task<IDisposable?>>? suspendKeepers = null;
+    async Task<IDisposable?> PrepareUpdateStop(CancellationToken cancellation)
+    {
+        var fence = await plannedStops.PrepareStopAsync(HostStopRequest.ReplacementFence, cancellation);
+        if (fence is null || suspendKeepers is not { } suspend) { return fence; }
+        if (await suspend() is not { } suspended) { fence.Dispose(); return null; }
+        return new Released(() => { suspended.Dispose(); fence.Dispose(); });
+    }
     async Task StopOnCancelAsync()
     {
         try { if (await PrepareStop() is not null) { stop.Cancel(); } }
@@ -1401,6 +1410,19 @@ async Task<int> ServeAsync(HostHandover handover)
     startGate.Serving();
     // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
     if (local is not null) { launcher.ResumeSuspended(stop.Token); }
+    suspendKeepers = async () =>
+    {
+        if (await headless.SuspendForUpdateAsync() is not { } suspension) { return null; }
+        var resume = new Released(() => _ = Task.Run(async () =>
+        {
+            try { await headless.KeepersEndedAsync(suspension.Ended, stop.Token); }
+            catch (OperationCanceledException) { return; }
+            if (local is not null) { launcher.ResumeSuspended(stop.Token); }
+        }));
+        if (suspension.Complete) { return resume; }
+        resume.Dispose();
+        return null;
+    };
     lanePump?.Start();
     // The try covers the loop below; its body is left at its old indent so this stays a small diff.
     try
@@ -1839,4 +1861,9 @@ sealed class NoScreens : IConsoleInjector
 {
     public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default) =>
         Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "not supported on this platform"));
+}
+
+sealed class Released(Action release) : IDisposable
+{
+    public void Dispose() => release();
 }
