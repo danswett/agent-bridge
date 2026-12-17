@@ -1143,12 +1143,13 @@ function begin(account) {
 }
 
 async function startLive() {
-  const account = accountStore.load();
-  identity = await loadIdentity({ signedIn: !!account });
+  identity = await loadIdentity({ signedIn: !!accountStore.load() });
   if (identity.replaced) {
     reveal($('key-banner'));
     $('key-banner-ok').onclick = () => conceal($('key-banner'));
   }
+  // Read after identity is ready: an account cleared or replaced meanwhile must not be used.
+  const account = accountStore.load();
   if (account) { void keepStorage(); begin(account); } else { showSignIn(); }
 }
 
