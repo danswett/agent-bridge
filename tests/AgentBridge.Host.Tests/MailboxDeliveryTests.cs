@@ -285,7 +285,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Null(Doorbell.Parse(composer.Typed[0]));
         Assert.Empty(rig.Journal.Rings(S));
         Assert.False(rig.Lane.HasPending(S));
-        Assert.Equal(time.GetUtcNow() + DeliveryLaneScheduler.Reprobe, rig.Lane.WakeAt(S));
+        Assert.Equal(time.GetUtcNow() + DeliveryLaneScheduler.ProbeWindow, rig.Lane.WakeAt(S)); // the recovery window's look first
         time.Advance(DeliveryLaneScheduler.Reprobe - TimeSpan.FromSeconds(1));
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Empty(typed);
@@ -336,7 +336,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         (composer.RefuseEnter, composer.Proof) = (false, true); time.Advance(TimeSpan.FromMinutes(3));
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(1, composer.Entered); Assert.Single(composer.Typed); Assert.False(rig.Lane.HasPending(S));
-        Assert.Equal(time.GetUtcNow() + DeliveryLaneScheduler.Reprobe, rig.Lane.WakeAt(S));
+        Assert.Equal(time.GetUtcNow() + DeliveryLaneScheduler.ProbeWindow, rig.Lane.WakeAt(S)); // the recovery window's look first
         Assert.Empty(typed);
     }
 
