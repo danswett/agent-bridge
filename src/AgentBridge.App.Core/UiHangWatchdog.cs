@@ -46,11 +46,11 @@ public sealed class UiHangWatchdog : IDisposable
     readonly ManualResetEventSlim stop = new(false);
     Thread? thread;
 
-    // The UI thread publishes its answer and state; other fields belong to the watchdog thread (or a test calling Tick).
-    sealed record StateAt(string Text, long Stamp);
+    // The UI thread publishes its answer, state and time as one record, so the hang check and the logged state read the same snapshot; other
+    // fields belong to the watchdog thread (or a test calling Tick).
+    sealed record Answered(long Id, string? Text, long Stamp);
 
-    StateAt? lastState;   // written by the UI thread's ping, read by this thread
-    long answeredId;
+    Answered? answered;
     long pingId;
     long pingAt;
     long lastTick;
@@ -105,7 +105,8 @@ public sealed class UiHangWatchdog : IDisposable
         lastTick = now;
         // The watchdog itself was not running (sleep, a debugger): what the ping waited through proves nothing.
         if (gap > PauseAfter || resumed) { pinged = false; resumed = false; }
-        if (pinged && Volatile.Read(ref answeredId) == pingId)
+        var last = Volatile.Read(ref answered);
+        if (pinged && last?.Id == pingId)
         {
             if (hung) { hung = false; Say($"UI hang: the UI thread answered again after {Seconds(time.GetElapsedTime(pingAt, now))}"); }
             pinged = false;
@@ -134,7 +135,7 @@ public sealed class UiHangWatchdog : IDisposable
         // Keep recovery evidence even if dump capture blocks, fails or is deliberately skipped.
         try { recordHang?.Invoke(waited); }
         catch (Exception e) { Say($"UI hang: hang marker not written: {e.GetType().Name}"); }
-        SayLastState(now);
+        SayLastState(last, now);
         try
         {
             var path = dump.Write();
@@ -155,21 +156,19 @@ public sealed class UiHangWatchdog : IDisposable
     // Runs ON the UI thread, as the ping: it answers, and first records what the UI looks like (names only; the reader may throw and must not stop the answer).
     void Answer(long id)
     {
+        string? text = null;
         if (uiState is not null)
         {
-            string text;
             try { text = uiState(); }
             catch (Exception) { text = "unavailable (the UI state could not be read)"; }
-            Volatile.Write(ref lastState, new StateAt(text, time.GetTimestamp()));
         }
-        Volatile.Write(ref answeredId, id);
+        Volatile.Write(ref answered, new Answered(id, text, time.GetTimestamp()));
     }
 
-    void SayLastState(long now)
+    void SayLastState(Answered? state, long now)
     {
         if (uiState is null) { return; }
-        var state = Volatile.Read(ref lastState);
-        Say(state is null
+        Say(state?.Text is null
             ? $"{LastStateLine}: none was recorded (no ping was ever answered)"
             : $"{LastStateLine}, {Seconds(time.GetElapsedTime(state.Stamp, now))} before the freeze was seen: {state.Text}");
     }
