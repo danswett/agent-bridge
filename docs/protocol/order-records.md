@@ -15,7 +15,9 @@ The relay sees ciphertext, a size, a version and a time, nothing else. Hosts nev
 mode, the relay lets any person socket (app, PWA, phone) signed in to the account read and write that
 account's records; hosts and other kinds are still refused, and one account never reaches another's.
 The records stay sealed end to end. Once the roster is enforced the strict check (an approved person
-device) applies with no other change; a roster the relay cannot read refuses.
+device) applies with no other change; a roster the relay cannot read refuses. Enforce latches: once the
+relay has seen the account in Enforce, a roster that goes missing or back to Observe refuses rather than
+reopening records, and a socket tagged pending is always refused.
 
 ## 1. Records
 

@@ -328,16 +328,19 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
 
     // Phase 1 of order roaming (#759) is grantless: until the account's device roster is enforced,
     // the account's own person sockets (the caller checks the kind) use its sealed records. Once it
-    // is enforced, only an approved person device does. A malformed roster admits nobody.
+    // is enforced, only an approved person device does. A malformed roster admits nobody. An account latched in enforce stays
+    // strict, so a missing roster or a mode gone back admits nobody either.
     internal async Task<bool> AdmitOwnerRecordsAsync(string accountId, string deviceId, CancellationToken ct)
     {
         if (store is null) { return false; }
-        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        if (!latched.ContainsKey(accountId))
         {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(o.Roster.StoreTimeout);
             try
             {
                 if (Decode(await store.ReadAsync(NameOf(accountId), timeout.Token)) is not { Mode: Enforce }) { return true; }
+                latched[accountId] = true;
             }
             catch (Exception e) when (e is JsonException or InvalidOperationException)
             {

@@ -120,6 +120,33 @@ public sealed class RecordFramesTests
         foreach (var m in new[] { Get(), Put([8], 2) }) { Assert.Equal("needs-device-approval", (await Ask(pwa, m)).GetProperty("error").GetString()); }
     }
 
+    // Enforce latches: a roster that later goes missing or back to observe never reopens records, and a pending socket is refused.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Latched_enforce_keeps_records_closed_when_the_roster_goes_missing_or_back_to_observe(bool missing)
+    {
+        var store = new MemoryRosterStore();
+        await using var relay = await TestRelay.StartAsync(o => o.Roster.DevicesStore = store);
+        await Seed(relay);
+        var phone = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "phone", "phone", Key("G"));
+        var pwa = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "pwa", "pwa", Key("X"));
+        Assert.Equal(1, (await Ask(phone, Put())).GetProperty("version").GetInt64());
+        Assert.Equal("needs-device-approval", (await Ask(pwa, Get())).GetProperty("error").GetString());
+        foreach (var name in store.Names.ToList())
+        {
+            var read = (await store.ReadAsync(name, default))!;
+            if (missing) { Assert.True(await store.DeleteAsync(name, read.ETag, default)); continue; }
+            var body = JsonNode.Parse(read.Body)!;
+            body["mode"] = DeviceRoster.Observe;
+            Assert.NotNull(await store.WriteAsync(name, Encoding.UTF8.GetBytes(body.ToJsonString()), read.ETag, default));
+        }
+        foreach (var device in new[] { pwa, phone })
+        {
+            foreach (var m in new[] { Get(), Put([8], 1) }) { Assert.Equal("needs-device-approval", (await Ask(device, m)).GetProperty("error").GetString()); }
+        }
+    }
+
     [Fact]
     public async Task Pending_removed_host_and_script_keys_cannot_claim_a_persons_identity_or_read_existing_records()
     {

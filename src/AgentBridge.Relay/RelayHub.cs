@@ -412,7 +412,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var recordType)
                     && recordType.ValueKind == JsonValueKind.String && recordType.GetString() is "records.get" or "records.put")
                 {
-                    await conn.SendJsonAsync(await records.HandleAsync(conn.Account.Id, conn.DeviceId, PersonKinds.Contains(conn.Kind), m, aborted));
+                    // A pending device (enforce) is refused needs-device-approval before any read.
+                    await conn.SendJsonAsync(await records.HandleAsync(conn.Account.Id, conn.DeviceId, PersonKinds.Contains(conn.Kind) && !conn.Pending, m, aborted));
                     continue;
                 }
                 if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var messageType)
