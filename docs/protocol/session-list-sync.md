@@ -68,6 +68,13 @@ A successor session with the same role ID takes its predecessor's place, pin and
   own row is then dropped and the session is shown at the role's row.
 - A role's pin counts as its current holder's pin for notification filters.
 - Re-read seats on connect and whenever the session list changes (upsert, remove, synced).
+- **Which ID.** `roleId` is the seat id: a UUID-shaped SHA-256 of the catalog role name
+  (`RoleSeatId.For`, RoleSeatContracts.cs), the same on every host. A successor hand-off
+  changes only the holder and its epoch, never the id. Renaming the catalog role changes it.
+  This is not a minted [role-ids.md](../design/role-ids.md) ID.
+- **If minted IDs replace seat ids.** Clients will then remap each role row once, old key to
+  new key. A new key that already has a row keeps it, and the old row is dropped. The mapping
+  will come from the relay; no client derives it.
 - **Phase 2.** The seat source becomes person-approved succession. The row key does not change.
 
 ## 5. Per-account scope and consent
