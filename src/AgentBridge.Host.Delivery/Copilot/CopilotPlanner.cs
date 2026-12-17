@@ -257,8 +257,28 @@ public static class CopilotPlanner
     // The words as they go into the box: control characters and line breaks as spaces, runs of spaces as one, the ends trimmed
     // (Copilot trims what it is given), every character of a known width, and the caret left inside the row.
     static string? Typed(CopilotFormScreen.OtherBox box, string words) =>
-        InjectableText.Flatten(InjectableText.Collapse(words)) is { Length: > 0 } typed && box.After(typed) is { } caret && caret.Column < box.Start.Column + box.Width - 1
+        InjectableText.Flatten(InjectableText.Collapse(words)) is { Length: > 0 } typed && typed.All(OneCell) && box.After(typed) is { } caret && caret.Column < box.Start.Column + box.Width - 1
             ? typed : null;
+
+    // One display cell, for certain, by where the character is and never by a table of widths: box.After counts with
+    // Composer.Cells, whose list of wide ranges is partial, and a wide character it misses counts as one, so the words were
+    // typed and only the Enter's check stopped it (the defect a review found in Claude's Other, #7986). Admitted: printable
+    // ASCII, and a letter, digit, mark of punctuation or symbol in a block that holds no East Asian Wide or Fullwidth
+    // character at all (Latin-1 and Latin Extended-A and -B, Greek, Cyrillic and its supplement, General Punctuation up to
+    // U+2027, the currency signs). Everything else is refused whatever its width. The same rule as ClaudeOther.OneCell; the
+    // two are to become one once both have landed.
+    static bool OneCell(char c)
+    {
+        if (c is >= ' ' and <= '~') { return true; }
+        if (c is not ((>= '¡' and <= 'ɏ') or (>= 'Ͱ' and <= 'Ͽ') or (>= 'Ѐ' and <= 'ԯ') or (>= '‐' and <= '‧') or (>= '₠' and <= '₿'))) { return false; }
+        return System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) is System.Globalization.UnicodeCategory.UppercaseLetter or System.Globalization.UnicodeCategory.LowercaseLetter
+            or System.Globalization.UnicodeCategory.TitlecaseLetter or System.Globalization.UnicodeCategory.OtherLetter or System.Globalization.UnicodeCategory.ModifierLetter
+            or System.Globalization.UnicodeCategory.DecimalDigitNumber or System.Globalization.UnicodeCategory.OtherNumber or System.Globalization.UnicodeCategory.DashPunctuation
+            or System.Globalization.UnicodeCategory.InitialQuotePunctuation or System.Globalization.UnicodeCategory.FinalQuotePunctuation or System.Globalization.UnicodeCategory.OtherPunctuation
+            or System.Globalization.UnicodeCategory.OpenPunctuation or System.Globalization.UnicodeCategory.ClosePunctuation or System.Globalization.UnicodeCategory.ConnectorPunctuation
+            or System.Globalization.UnicodeCategory.MathSymbol or System.Globalization.UnicodeCategory.CurrencySymbol or System.Globalization.UnicodeCategory.ModifierSymbol
+            or System.Globalization.UnicodeCategory.OtherSymbol;
+    }
 
     // How long the box is given to draw the words before it is read back.
     public const int OtherEchoMs = 240;

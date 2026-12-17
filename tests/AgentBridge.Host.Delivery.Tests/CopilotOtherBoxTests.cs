@@ -135,13 +135,34 @@ public class CopilotOtherBoxTests
     public void The_caret_is_counted_in_cells_and_words_that_cannot_be_read_back_are_refused()
     {
         var box = CopilotFormScreen.OpenOther(Open(), Form, new ScreenCell(2, BoxRow + 1))!;
-        // Two characters, four cells.
-        Assert.Equal([(BoxRow + 1, ScreenCheck.CursorAt, "6")], CopilotPlanner.OtherSubmit(box, "日本")!.Checks!.Select(Shape));
+        // Four characters, four cells: the caret straight after them. (A CJK word was counted here once, two cells each; such a
+        // word is now refused, below: its width is known, but nothing is typed on a width table any more.)
+        Assert.Equal([(BoxRow + 1, ScreenCheck.CursorAt, "6")], CopilotPlanner.OtherSubmit(box, "café")!.Checks!.Select(Shape));
         foreach (var bad in new[] { "", " \t ", new string('x', 118), "é", "vio​let" })
         {
             Assert.Contains("cannot be read back", CopilotPlanner.OtherWords(box, bad).Problem);
             Assert.Null(CopilotPlanner.OtherSubmit(box, bad));
         }
         Assert.Null(CopilotPlanner.OtherWords(box, new string('x', 116)).Problem);
+    }
+
+    // The same defect a review found in Claude's Other (#7986, P1 at c85306dff), found here by looking for it: the width came
+    // from Composer.Cells, whose table of wide ranges is partial, so a two-cell character it does not list (a watch, an
+    // umbrella, a hot beverage, the angle brackets) counted as one, the words were typed, and only the Enter's check stopped
+    // it. Now a character is typed only where it is proved one cell wide by its block; the rest is refused before the words.
+    [Fact]
+    public void A_character_not_proved_one_cell_wide_is_refused_before_the_words_are_typed()
+    {
+        var box = CopilotFormScreen.OpenOther(Open(), Form, new ScreenCell(2, BoxRow + 1))!;
+        foreach (var bad in new[] { "⌚", "☔", "☕", "〈x〉", "at 5 ⌚", "日本", "ＡBC", "ok ✅", "שלום", "a→b", "ｶﾅ", "violet 🎨" })
+        {
+            Assert.Contains("cannot be read back", CopilotPlanner.OtherWords(box, bad).Problem);
+            Assert.Null(CopilotPlanner.OtherSubmit(box, bad));
+        }
+        foreach (var plain in new[] { "café über naïve", "γαλάζιο", "синий", "it’s “navy” – dark…", "5 € or £5" })
+        {
+            Assert.Null(CopilotPlanner.OtherWords(box, plain).Problem);
+            Assert.NotNull(CopilotPlanner.OtherSubmit(box, plain));
+        }
     }
 }
