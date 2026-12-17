@@ -1,3 +1,4 @@
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 
@@ -11,6 +12,9 @@ public sealed class RoleSeatLaunchHook
     // The host seat client's claim (ROSTER's RoleSeatClient.ClaimAsync): role name, catalog kind, session id and a canonical v4
     // activation id, answered with the store's error code (null when claimed) and the seat epoch.
     public delegate Task<(string? Error, int Epoch)> Claim(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct);
+    // The host seat client's end (RoleSeatClient.EndAsync): seat-end for the binding the relay holds for that session, answered
+    // with the store's error code (null when ended).
+    public delegate Task<string?> End(string roleName, string sessionId, CancellationToken ct);
 
     // Launches still waiting to register; bounded, so launches that never register cannot grow it.
     const int MaxPending = 64;
@@ -23,12 +27,22 @@ public sealed class RoleSeatLaunchHook
     public static readonly TimeSpan RetryEvery = TimeSpan.FromSeconds(5);
     const int Attempts = 12;
     readonly Func<TimeSpan, Task> delay;
+    // How often a seated session's exact process (pid and start time) is checked for its end.
+    public static readonly TimeSpan WatchEvery = TimeSpan.FromSeconds(10);
+    readonly End? end;
+    readonly Func<string, SessionProcess?>? processOf;
+    readonly Func<SessionProcess, bool>? processEnded;
 
-    public RoleSeatLaunchHook(ISessionLauncher launcher, Claim claim, Action<string> log, Func<TimeSpan, Task>? delay = null)
+    // end, processOf and processEnded together: the seat a session took here is ended (the stop proof a successor waits for,
+    // roster-seats-phase1.md Succession) once that exact process has ended, and resent until the relay confirms it. Never
+    // inferred from the session leaving discovery or from silence.
+    public RoleSeatLaunchHook(ISessionLauncher launcher, Claim claim, Action<string> log, Func<TimeSpan, Task>? delay = null,
+        End? end = null, Func<string, SessionProcess?>? processOf = null, Func<SessionProcess, bool>? processEnded = null)
     {
         this.claim = claim;
         this.log = log;
         this.delay = delay ?? (wait => Task.Delay(wait));
+        (this.end, this.processOf, this.processEnded) = (end, processOf, processEnded);
         launcher.RequestRegistered += Registered;
         launcher.RequestFailed += Forget;
         launcher.RequestNotStarted += Forget;
@@ -78,8 +92,36 @@ public sealed class RoleSeatLaunchHook
             }
             log(error is null ? $"role seat: role={role} session={who} claimed epoch={epoch}"
                 : $"role seat: role={role} session={who} not claimed ({error}); the session runs unseated");
+            if (error is not null) { return; }
         }
         catch (Exception e) when (e is not OutOfMemoryException)
-        { log($"role seat: role={role} session={who} not claimed (unavailable: {e.GetType().Name}); the session runs unseated"); }
+        { log($"role seat: role={role} session={who} not claimed (unavailable: {e.GetType().Name}); the session runs unseated"); return; }
+        await EndWhenExitedAsync(role, session, who);
+    }
+
+    async Task EndWhenExitedAsync(string role, string session, string who)
+    {
+        if (end is null || processOf is null || processEnded is null) { return; }
+        try
+        {
+            // The exact process that holds the seat, captured once while it runs: a later process of the same session (a resume)
+            // is a new activation, and its own launch claims afresh.
+            if (processOf(session) is not { StartedAt: not null } bound)
+            { log($"role seat: role={role} session={who} has no exact process to watch; its end is not reported (a person vacates the seat)"); return; }
+            while (!processEnded(bound)) { await delay(WatchEvery); }
+            for (var attempt = 1; ; attempt++)
+            {
+                string? error;
+                try { error = await end(role, session, CancellationToken.None); }
+                catch (Exception e) when (e is not OutOfMemoryException) { error = $"unavailable: {e.GetType().Name}"; }
+                // Confirmed: ended now, or the relay holds no binding of this session's to end (already ended, replaced or killed).
+                if (error is null or "stale" or "closed" or "killed")
+                { log($"role seat: role={role} session={who} process ended; seat ended ({error ?? "confirmed"})"); return; }
+                if (attempt == 1) { log($"role seat: role={role} session={who} process ended; seat end not confirmed ({error}), resending"); }
+                await delay(RetryEvery);
+            }
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        { log($"role seat: role={role} session={who} end watch stopped ({e.GetType().Name})"); }
     }
 }

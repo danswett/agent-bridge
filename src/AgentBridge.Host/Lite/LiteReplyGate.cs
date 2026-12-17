@@ -250,7 +250,7 @@ public static class LiteComposition
         catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return false; }
     }
 
-    static SessionProcess? LiveProcess(ISessionSource source, string id)
+    internal static SessionProcess? LiveProcess(ISessionSource source, string id)
     {
         if (source.Get(id) is not { ProcessId: { } pid } || source.ProcessOf(id) is not { StartedAt: { } at } bound || bound.Id != pid) { return null; }
         try

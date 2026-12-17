@@ -175,7 +175,9 @@ supersedes "records no launch role" for the lead classes `quality`, `engineering
 `product` and `chief`: such a launch on this host (MCP, or CLI without `--target`) sends `seatRole`
 (the class name) and the host claims that role seat once the session registers
 (`RoleSeatLaunchHook`), so a role send reaches it as the current holder. A refused or unavailable
-claim is logged and the session runs unseated; the launch never fails for it.
+claim is logged and the session runs unseated; the launch never fails for it. Once claimed, the host watches that
+session's exact process (pid and start time) and, when it ends, sends `seat-end` (resent until the relay confirms), the stop
+proof a successor waits for ([roster-seats-phase1.md](roster-seats-phase1.md#succession)); leaving discovery proves nothing.
 `--role` cannot be combined with `--json`. Handover limits are not applied here. The class's
 `brief` (#6071, N9) is the launched session's prompt, followed by a blank line and the caller's own
 prompt when one is given; together they must fit the prompt limit, or the launch refuses the same

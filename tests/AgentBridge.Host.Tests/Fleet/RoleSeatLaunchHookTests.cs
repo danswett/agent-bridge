@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Protocol;
@@ -88,6 +89,39 @@ public sealed class RoleSeatLaunchHookTests
         Assert.All(waits, w => Assert.Equal(RoleSeatLaunchHook.RetryEvery, w));
         Assert.Single(seats.Claims.Select(c => c.Activation).Distinct());
         Assert.Contains(logged, Assert.Single(log), StringComparison.Ordinal);
+    }
+
+    // Succession (roster-seats-phase1.md): the seat a session took here is ended once that exact process ends, and resent until
+    // the relay confirms; a refused claim, or a session with no exact process, never sends an end.
+    [Theory]
+    [InlineData("confirmed", null, 1)]
+    [InlineData("resent", null, 3)]
+    [InlineData("already-gone", "stale", 1)]
+    [InlineData("unseated", null, 0)]
+    [InlineData("no-process", null, 0)]
+    public async Task A_claimed_seat_is_ended_when_its_exact_process_ends_and_resent_until_confirmed(string mode, string? last, int ends)
+    {
+        var (launcher, seats, log, waits) = (new Launcher(), new Seats(), new List<string>(), new List<TimeSpan>());
+        if (mode == "unseated") { seats.Answer = () => ("held", 0); }
+        var bound = new SessionProcess(4242, DateTimeOffset.UnixEpoch.AddDays(1));
+        var checks = 0;
+        var ended = new List<(string Role, string Session)>();
+        var answers = mode == "resent" ? new Queue<string?>(["unavailable", "not-allowed", last]) : new Queue<string?>([last]);
+        var done = new TaskCompletionSource();
+        var hook = new RoleSeatLaunchHook(launcher, seats.ClaimAsync, l => { lock (log) { log.Add(l); } if (l.Contains("seat ended", StringComparison.Ordinal) || l.Contains("no exact process", StringComparison.Ordinal)) { done.TrySetResult(); } },
+            wait => { lock (waits) { waits.Add(wait); } return Task.CompletedTask; },
+            end: (role, session, _) => { ended.Add((role, session)); return Task.FromResult(answers.Dequeue()); },
+            processOf: id => mode == "no-process" || id != Session ? null : bound,
+            processEnded: p => { Assert.Equal(bound, p); return ++checks >= 3; });
+        var key = Guid.NewGuid();
+        await hook.Wrap((_, _, start) => start())(new LaunchRequest { Request = key.ToString("D"), FleetName = "w", SeatRole = "sre", SeatClass = "lead" }, "agent:x",
+            () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session }));
+        if (mode != "unseated") { await done.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
+        Assert.Equal(ends, ended.Count);
+        Assert.All(ended, e => Assert.Equal(("sre", Session), e));
+        if (ends == 0) { return; }
+        lock (waits) { Assert.Equal(2, waits.Count(w => w == RoleSeatLaunchHook.WatchEvery)); Assert.Equal(ends - 1, waits.Count(w => w == RoleSeatLaunchHook.RetryEvery)); }
+        lock (log) { Assert.Single(log, l => l.Contains($"seat ended ({last ?? "confirmed"})", StringComparison.Ordinal)); }
     }
 
     [Fact]
