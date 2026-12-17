@@ -1,0 +1,144 @@
+using System.Diagnostics;
+
+namespace AgentBridge.Host.Delivery.Launch;
+
+// Bounds the Copilot sessions a host keeps resumable (#6230): one host had 1150, and every
+// launch form and fleet list paid for reading them. Past the newest Keep, a session quiet for
+// longer than MinAge is moved, never deleted, to session-state-archive beside session-state,
+// where Restore brings it back. Never a session in use, one the caller protects (live, waiting
+// or asking), or one active within the last hour, whatever the limits say.
+public sealed record ResumableFolder(string Id, DateTimeOffset LastActivity, bool InUse);
+
+public sealed record RetentionLimits(int Keep, TimeSpan MinAge);
+
+public sealed record RetentionResult(int Total, int Archived, int Kept, int Failed);
+
+public interface IResumableFolders
+{
+    IReadOnlyList<ResumableFolder> List();
+
+    // False, moving nothing, when the folder is in use or was active after `seen` was listed.
+    bool Archive(ResumableFolder seen);
+
+    bool Restore(string id);
+}
+
+public sealed class ResumableRetention(IResumableFolders folders, TimeProvider time, Action<string> log)
+{
+    public static readonly TimeSpan Quiet = TimeSpan.FromHours(1);
+
+    public RetentionResult Prune(RetentionLimits limits, Func<string, bool> isProtected)
+    {
+        var listed = folders.List().OrderByDescending(f => f.LastActivity).ToList();
+        var now = time.GetUtcNow();
+        var age = limits.MinAge > Quiet ? limits.MinAge : Quiet;
+        int archived = 0, failed = 0;
+        for (var i = Math.Max(0, limits.Keep); i < listed.Count; i++)
+        {
+            var f = listed[i];
+            if (f.InUse || isProtected(f.Id) || now - f.LastActivity < age) { continue; }
+            if (folders.Archive(f))
+            {
+                archived++;
+                log($"resumable retention: archived {f.Id} (last active {f.LastActivity:O})");
+            }
+            else
+            {
+                failed++;
+                log($"resumable retention: could not archive {f.Id}");
+            }
+        }
+        var result = new RetentionResult(listed.Count, archived, listed.Count - archived, failed);
+        log($"resumable retention: {archived} archived, {result.Kept} kept of {listed.Count}, {failed} failed");
+        return result;
+    }
+}
+
+// Copilot's own store: <home>/session-state/<id>/, archived to <home>/session-state-archive/<id>/.
+// A folder is in use while an inuse.<pid>.lock in it names a running process; an unreadable
+// folder or lock counts as in use.
+public sealed class CopilotResumableFolders(string copilotHome, Func<int, bool>? running = null) : IResumableFolders
+{
+    readonly string root = Path.Combine(copilotHome, "session-state");
+    readonly string archive = Path.Combine(copilotHome, "session-state-archive");
+    readonly Func<int, bool> running = running ?? Running;
+
+    public IReadOnlyList<ResumableFolder> List()
+    {
+        if (!Directory.Exists(root)) { return []; }
+        var list = new List<ResumableFolder>();
+        foreach (var dir in Directory.EnumerateDirectories(root))
+        {
+            var id = Path.GetFileName(dir);
+            if (!Guid.TryParseExact(id, "D", out _)) { continue; }
+            list.Add(Read(dir, id));
+        }
+        return list;
+    }
+
+    public bool Archive(ResumableFolder seen)
+    {
+        if (!Guid.TryParseExact(seen.Id, "D", out _)) { return false; }
+        var from = Path.Combine(root, seen.Id);
+        var to = Path.Combine(archive, seen.Id);
+        try
+        {
+            if (!Directory.Exists(from) || Directory.Exists(to)) { return false; }
+            var now = Read(from, seen.Id);
+            if (now.InUse || now.LastActivity > seen.LastActivity) { return false; }
+            Directory.CreateDirectory(archive);
+            Directory.Move(from, to);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    public bool Restore(string id)
+    {
+        if (!Guid.TryParseExact(id, "D", out _)) { return false; }
+        var from = Path.Combine(archive, id);
+        var to = Path.Combine(root, id);
+        try
+        {
+            if (!Directory.Exists(from) || Directory.Exists(to)) { return false; }
+            Directory.Move(from, to);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    // The latest write to the folder or any file directly in it: Copilot appends to events.jsonl
+    // and session.db in place, which does not touch the folder's own time.
+    ResumableFolder Read(string dir, string id)
+    {
+        try
+        {
+            var last = Directory.GetLastWriteTimeUtc(dir);
+            var inUse = false;
+            foreach (var file in new DirectoryInfo(dir).EnumerateFiles())
+            {
+                if (file.LastWriteTimeUtc > last) { last = file.LastWriteTimeUtc; }
+                if (file.Name.StartsWith("inuse.", StringComparison.Ordinal) && file.Name.EndsWith(".lock", StringComparison.Ordinal)) { inUse |= Held(file.Name); }
+            }
+            return new ResumableFolder(id, new DateTimeOffset(last, TimeSpan.Zero), inUse);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return new ResumableFolder(id, DateTimeOffset.MaxValue, true); }
+    }
+
+    bool Held(string lockName)
+    {
+        var pid = lockName["inuse.".Length..^".lock".Length];
+        return !int.TryParse(pid, out var n) || running(n);
+    }
+
+    static bool Running(int pid)
+    {
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            return !p.HasExited;
+        }
+        catch (ArgumentException) { return false; }
+        catch (Exception) { return true; }
+    }
+}
