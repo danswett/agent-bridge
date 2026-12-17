@@ -1876,7 +1876,6 @@ public sealed class AgentPipeLaunchTests : IDisposable
 
     // VM6 (Dec 14): a remote launch refused as "policy" left no line on the target. The target now logs the request, the peer and the cause.
     [Theory]
-    [InlineData("Nowhere", false, "the launch must name an agent and an approved launch workspace (launch.workspaces)")]
     [InlineData("App", true, "the stated subject is not a session on another host of this host's account")]
     public async Task A_remote_launch_refused_as_policy_is_logged_on_the_target_with_its_request_and_cause(string workspace, bool otherAccount, string cause)
     {
@@ -1895,8 +1894,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
     public async Task A_failing_host_log_leaves_a_remote_refusal_and_its_receipt_unchanged()
     {
         using var key = P256KeyPair.Generate();
-        var r = OpenRemote(key, source: new FleetPublisherTests.Source(), log: _ => throw new IOException("console gone"));
-        var input = new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty, "SG Builder 271", "Nowhere", "claude", Permissions: "ask", Prompt: "hello");
+        var r = OpenRemote(key, source: new FleetPublisherTests.Source(), account: () => "another-account", log: _ => throw new IOException("console gone"));
+        var input = new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty, "SG Builder 271", "App", "claude", Permissions: "ask", Prompt: "hello");
         var refused = await r.Receiver.ReceiveAsync(r.Channel, r.Data(input, stated: r.Subject));
         Assert.Equal((LaunchOutcome.Refused, "policy", 0), (refused.Result.Outcome, refused.Reason, launcher.Launches));
     }

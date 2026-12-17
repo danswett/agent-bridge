@@ -124,7 +124,7 @@ public sealed class AgentPipeLaunch
         {
             if (context?.Starting == true) { return fleetGrants!.Finish(context, new(LaunchOutcome.Unconfirmed)); }
             var reason = e is FleetLaunchDenied ? e.Message : e is JsonException ? "bad-argument" : "policy";
-            Write(Log, $"fleet launch refused: request={input?.Request.ToString("D") ?? "none"} principal={Clean(caller.Principal)} reason={reason} cause={Cause(e)}");
+            if (reason == "policy") { Write(Log, $"fleet launch refused: request={input?.Request.ToString("D") ?? "none"} principal={Clean(caller.Principal)} reason={reason} cause={Cause(e)}"); }
             if (e is not FleetLaunchDenied && reason == "policy") { Write(Log, $"fleet launch {input?.Request.ToString("N")[..8] ?? "(unread)"}: refused policy ({e.Message})"); }
             try { LocalApi.AuditRefusal(caller.Principal, caller.Chain, LaunchProtocol.Launch, data, audit, reason, refusals); }
             catch (InvalidOperationException) { reason = "audit-unavailable"; }
