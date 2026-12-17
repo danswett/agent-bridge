@@ -1485,6 +1485,84 @@ public sealed class CardTests : IAsyncLifetime
         await Wait.UntilAsync(() => !deliveries.AnyOnItsWay, "delivered");
         Assert.Null(UpdateQuit.Refusal(cards, deliveries));
     }
+
+    [Fact]
+    public async Task A_hidden_idle_app_relaunches_only_when_its_reply_words_are_all_it_would_lose()
+    {
+        var reply = new TaskCompletionSource<ReplyResult>();
+        host.OnAsync(Ops.SessionReply, async _ => await reply.Task.ConfigureAwait(ConfigureAwaitOptions.ForceYielding));
+        var typing = new SessionCardViewModel(Make.Session("s1"), Context());
+        var asked = new SessionCardViewModel(Make.Session("s2", question: Make.Free()), Context());
+        SessionCardViewModel[] cards = [typing];
+        string? Why(bool open = false, bool editing = false) => IdleRelaunch.Refusal(cards, [deliveries], open, editing);
+
+        Assert.Null(Why());
+        Assert.Equal("its window is open", Why(open: true));
+        Assert.Equal("something is being edited in it", Why(editing: true));
+        // A question waiting, as a Needs-you prompt, keeps the app where it is (§4).
+        Assert.Equal("a question in it is waiting for an answer", IdleRelaunch.Refusal([typing, asked], [deliveries], false, false));
+
+        typing.Reply!.Text = "half a thought";
+        Assert.Null(Why());
+        Assert.Equal(new Dictionary<string, string> { ["s1"] = "half a thought" }, IdleRelaunch.Drafts([typing, asked]));
+        using (typing.Reply!.Ingesting()) { Assert.Equal("something written in it could not be kept across a restart", Why()); }
+
+        typing.Update(Make.Session("s1", SessionStatus.Working));
+        Assert.Equal("a turn is running in it", Why());
+        typing.Update(Make.Session("s1"));
+        Assert.Null(Why());
+
+        typing.Reply!.Text = "Done";
+        typing.Reply!.Send();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionReply).Count == 1, "the reply");
+        Assert.Equal("an answer or reply in it is still on its way", Why());
+        reply.SetResult(new ReplyResult(AnswerOutcome.Delivered));
+        await Wait.UntilAsync(() => !deliveries.AnyOnItsWay, "delivered");
+    }
+
+    [Fact]
+    public void Reply_words_saved_for_a_relaunch_come_back_once_into_an_empty_box()
+    {
+        var folder = Directory.CreateTempSubdirectory("abr-").FullName;
+        try
+        {
+            var file = Path.Combine(folder, IdleRelaunch.FileName);
+            new IdleRelaunch.Store(folder).Save(new Dictionary<string, string> { ["s1"] = "first", ["s2"] = "second" });
+            var blank = new SessionCardViewModel(Make.Session("s1"), Context());
+            var typed = new SessionCardViewModel(Make.Session("s2"), Context());
+            typed.Reply!.Text = "newer";
+
+            Assert.Equal(1, new IdleRelaunch.Store(folder).Restore([blank, typed]));
+            Assert.Equal("first", blank.Reply!.Text);
+            Assert.Equal("newer", typed.Reply!.Text);
+
+            // What was not put back stays saved for a later start, and a later save keeps it.
+            var later = new IdleRelaunch.Store(folder);
+            Assert.Equal(["s2"], later.Pending.Keys);
+            later.Save(new Dictionary<string, string> { ["s3"] = "third" });
+            Assert.Equal(["s2", "s3"], new IdleRelaunch.Store(folder).Pending.Keys.Order());
+            typed.Reply!.Text = "";
+            Assert.Equal(1, later.Restore([typed]));
+            Assert.Equal("second", typed.Reply!.Text);
+            Assert.Equal(["s3"], new IdleRelaunch.Store(folder).Pending.Keys);
+
+            // Damaged saved words are never written over.
+            File.WriteAllText(file, "{\"s1\":");
+            var damaged = new IdleRelaunch.Store(folder);
+            Assert.True(damaged.Damaged);
+            Assert.Throws<InvalidDataException>(() => damaged.Save(new Dictionary<string, string> { ["s1"] = "x" }));
+            Assert.Equal("{\"s1\":", File.ReadAllText(file));
+
+            File.Delete(file);
+            var last = new IdleRelaunch.Store(folder);
+            last.Save(new Dictionary<string, string> { ["s4"] = "fourth" });
+            var fourth = new SessionCardViewModel(Make.Session("s4"), Context());
+            Assert.Equal(1, last.Restore([fourth]));
+            Assert.False(File.Exists(file));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
     [Fact]
     public async Task A_reply_on_its_way_to_another_machine_keeps_an_update_from_quitting_the_app()
     {

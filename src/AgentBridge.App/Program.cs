@@ -11,6 +11,8 @@ namespace AgentBridge.App;
 public static class Program
 {
     internal static RunMarker? Marker { get; private set; }
+    // U8c: set by an idle app quitting to run the current slot: the stable entry it starts again from.
+    internal static string? RelaunchWith { get; set; }
 
     internal static void CompleteRun()
     {
@@ -108,6 +110,21 @@ public static class Program
         });
         ToastActivator.Stop();
         lease?.Dispose();
+        // U8c: an idle app quit to run the slot its hosts now serve starts again from the stable entry, once this
+        // profile's claim is let go so the new start is not turned away as a second one.
+        if (RelaunchWith is { } stable)
+        {
+            single.Dispose();
+            try
+            {
+                var start = new System.Diagnostics.ProcessStartInfo(stable) { UseShellExecute = false, CreateNoWindow = true };
+                foreach (var a in new[] { "--profile", options.Profile, "--background" }) { start.ArgumentList.Add(a); }
+                System.Diagnostics.Process.Start(start)?.Dispose();
+                AppLog.Write("update: relaunched onto the current slot");
+            }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException or InvalidOperationException)
+            { AppLog.Write($"update: the relaunch did not start: {e.GetType().Name}"); }
+        }
         // Said in the self-test's log: on CI, a run whose result showed no failure once ended with
         // exit code 1, and this tells the app's own code from what happened after it.
         if (options.SelfTest is not null) { AppLog.Write($"self-test: the app ends with exit code {App.ExitCode}"); }
@@ -152,6 +169,7 @@ static class SelfTestTrace
 sealed class SingleInstance : IDisposable
 {
     readonly Mutex mutex;
+    bool disposed;
     public EventWaitHandle Show { get; }
 
     SingleInstance(Mutex mutex, EventWaitHandle show)
@@ -175,6 +193,8 @@ sealed class SingleInstance : IDisposable
 
     public void Dispose()
     {
+        if (disposed) { return; }
+        disposed = true;
         try { mutex.ReleaseMutex(); } catch (ApplicationException) { }
         mutex.Dispose();
         Show.Dispose();

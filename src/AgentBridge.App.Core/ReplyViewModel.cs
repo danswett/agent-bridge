@@ -245,6 +245,9 @@ public sealed class ReplyViewModel : Observable
     // failed and keeps what it sent to send again.
     public bool HasDraft => text.Length > 0 || Attachments.Count > 0 || Busy
         || sent is not null && deliveries.Get(Key)?.State == DeliveryState.Failed;
+    // U8c: the box's words when they are all it would lose: no file, none on its way in, no failed reply kept.
+    public string? PlainText => text.Length > 0 && Attachments.Count == 0 && !Busy
+        && !(sent is not null && deliveries.Get(Key)?.State == DeliveryState.Failed) ? text : null;
     // A replaced box counts while a file is still on its way into it; a finished one comes here (AddAsync).
     bool Busy => preparing > 0 || ingesting > 0 || replaced.Any(r => r.Busy);
     // Files being made ready for this box, here or in a box it replaced, which still come here.

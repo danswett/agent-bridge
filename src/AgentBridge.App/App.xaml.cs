@@ -37,6 +37,9 @@ public partial class App : Application
     LaunchViewModel? launch;
     RegisteredWaitHandle? updateQuitWait;
     bool quitting;
+    // U8c: words a relaunch saved, and why the last relaunch was held (said once per reason).
+    IdleRelaunch.Store? drafts;
+    string? relaunchHeld;
     readonly UiExceptionGuard uiGuard = new(TimeProvider.System);
     readonly HttpClient feedbackHttp = BlobHttp.CreateClient();
 
@@ -353,11 +356,18 @@ public partial class App : Application
         tray = new TrayIcon(window.Handle, Path.Combine(AppContext.BaseDirectory, AppAssets.Icon), () => ShowWindow(null, null), window.FeedbackFromTray, Quit,
             () => main.AllCards.Select(c => c.Window).OfType<SessionWindowViewModel>().ToArray(),
             async session => tray?.ShowInfo(await session.PressAsync()));
+        if (!options.Demo)
+        {
+            try { drafts = new IdleRelaunch.Store(manager.Layout.ProfileFolder); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppLog.Write($"update: saved drafts not read: {e.GetType().Name}"); }
+            if (drafts is { Damaged: true }) { AppLog.Write("update: saved drafts are damaged; kept, and no relaunch while they are"); }
+        }
         timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += UiCallbacks.TimerTicks((_, _) =>
         {
             main.Tick();
             window.TryShowRecovery();
+            RestoreDrafts();
             if (link is RelayFleetLink relay)
             {
                 _ = relay.ReportTimingsAsync(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray());
@@ -435,7 +445,7 @@ public partial class App : Application
             var updates = autoUpdater;
             settings.PreferencesChanged += () => _ = updates.TickAsync();
             updateTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
-            updateTimer.Tick += UiCallbacks.TimerTicks((_, _) => _ = autoUpdater.TickAsync());
+            updateTimer.Tick += UiCallbacks.TimerTicks((_, _) => { _ = autoUpdater.TickAsync(); TryRelaunch(); });
             updateTimer.Start();
             _ = autoUpdater.TickAsync();
         }
@@ -618,6 +628,70 @@ public partial class App : Application
         why = ProfileApps.Answer(folder, request, why);
         AppLog.Write(why is null ? "update: closing for another profile's update of this installation" : $"update: not closing for another profile's update: {why}");
         if (why is null) { Program.EndingForUpdate(); Quit(); }
+    }
+
+    // U8c (D3a): a hidden, idle app moves onto the slot its hosts now serve. Checked, saved and quit in one go on
+    // this thread, so nothing can be typed or sent between the check and the quit.
+    void TryRelaunch()
+    {
+        if (quitting || main is null || window is null || drafts is null || autoUpdater?.Updating is not null) { return; }
+        string? stable, root;
+        try
+        {
+            if ((root = SlotEntry.RootForPayload(AppContext.BaseDirectory)) is null || !IdleRelaunch.Moved(root, AppContext.BaseDirectory)) { return; }
+            stable = SlotEntry.StablePath(AppContext.BaseDirectory, "AgentBridge.exe");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+        {
+            Held($"the slot could not be read ({e.GetType().Name})");
+            return;
+        }
+        if (stable is null) { return; }
+        var why = drafts.Damaged ? "its saved drafts are damaged"
+            : IdleRelaunch.Refusal(main.AllCards, main.AllMachines.Select(m => m.Deliveries), window.IsOpen,
+                window.EditorOpen || launch?.HasDraft == true || main.Settings?.HasDraft == true);
+        if (why is not null) { Held(why); return; }
+        try
+        {
+            if (!IdleRelaunch.Lands(root, AppContext.BaseDirectory, null)) { Held("the new slot cannot start, so the app would start here again"); return; }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+        {
+            Held($"the new slot could not be checked ({e.GetType().Name})");
+            return;
+        }
+        try { drafts.Save(IdleRelaunch.Drafts(main.AllCards)); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            Held($"its drafts could not be saved ({e.GetType().Name})");
+            return;
+        }
+        AppLog.Write("update: relaunching onto the slot the hosts now serve");
+        Program.RelaunchWith = stable;
+        Program.EndingForUpdate();
+        Quit();
+    }
+
+    // Said once for each new reason, not every minute.
+    void Held(string why)
+    {
+        if (why == relaunchHeld) { return; }
+        relaunchHeld = why;
+        AppLog.Write($"update: not relaunching onto the new slot yet: {why}");
+    }
+
+    // Words a relaunch saved go back into their cards' empty reply boxes as the cards come.
+    void RestoreDrafts()
+    {
+        if (drafts is not { Pending.Count: > 0 } saved || main is null) { return; }
+        try
+        {
+            if (saved.Restore(main.AllCards) is > 0 and var n) { AppLog.Write($"update: {n} saved draft(s) put back after the relaunch"); }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            AppLog.Write($"update: saved drafts not cleared: {e.GetType().Name}");
+        }
     }
 
     void Quit()
