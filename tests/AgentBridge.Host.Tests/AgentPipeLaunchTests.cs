@@ -41,7 +41,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
     Pipe Open(string session = "parent", string scope = AgentProtocol.ScopeReadReplyLaunch, int depth = 0,
         string launch = "person-launch", AgentCredentials? credentials = null, (LaunchRequestStore?, string?)? store = null,
         P256KeyPair? grantKey = null, bool legacy = false, bool grantOnly = false, ISessionSource? source = null, TimeProvider? auditTime = null,
-        FleetRemoteLaunchSender? remoteLaunch = null, Func<string?>? currentAccount = null, CallerKind caller = CallerKind.Agent)
+        FleetRemoteLaunchSender? remoteLaunch = null, Func<string?>? currentAccount = null, CallerKind caller = CallerKind.Agent,
+        AgentBridge.Host.Fleet.IRoleSeatClient? seats = null)
     {
         credentials ??= new AgentCredentials(folder, "machine");
         launcher.FleetConfig ??= Running();
@@ -56,7 +57,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var service = new SessionService(source ?? new FleetPublisherTests.Source(), new MachineInfo("machine", "Test", "windows", "0.1.0"), launcher: launcher);
         var agentLaunch = new AgentPipeLaunch(folder, credentials, service, audit, requests, problem, time: auditTime, fleetGrants: grantKey is null ? null
             : new FleetGrantLaunch(folder, grantKey, currentAccount ?? (() => account), new('a', 32), credentials, launcher, inspect: inspect)
-            { Log = line => { lock (grantLog) { grantLog.Add(line); } } });
+            { Log = line => { lock (grantLog) { grantLog.Add(line); } }, Seats = seats });
         return new(LocalApi.Handler(service, null!, new FixedCallerGuard(new Caller(caller, "fixture")),
             credentials: credentials, audit: audit, auditTime: auditTime, agentLaunch: legacy || grantOnly ? null : agentLaunch,
             grantLaunch: grantOnly ? agentLaunch : null, remoteLaunch: remoteLaunch), channel, credentials, agentLaunch);
@@ -299,6 +300,52 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(("lane-native", "builder"), (seen?.SeatRole, seen?.SeatClass));
         Assert.False(JsonSerializer.SerializeToElement(seen, ProtocolJson.Options).TryGetProperty("seatRole", out _));
         Assert.Null(JsonSerializer.Deserialize<LaunchRequest>("{\"request\":\"" + request + "\",\"seatRole\":\"x\"}", ProtocolJson.Options)!.SeatRole);
+    }
+
+    sealed class Seats(AgentBridge.Host.Fleet.SeatHolder? holder) : AgentBridge.Host.Fleet.IRoleSeatClient
+    {
+        public int Reads;
+        public Task<AgentBridge.Host.Fleet.SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<AgentBridge.Host.Fleet.SeatHolder> ReadAsync(string roleName, CancellationToken ct = default)
+        { Reads++; return holder is null ? throw new IOException("relay gone") : Task.FromResult(holder); }
+        public Task<string?> EndAsync(string roleName, string sessionId, CancellationToken ct = default) => throw new NotSupportedException();
+    }
+
+    // Owner S54: a seat launch with no replaces of its own replaces the seat's verified holder, read before the new session claims the
+    // seat; an explicit replaces wins, and no verified holder, an unreadable seat or the launcher itself records nothing.
+    const string Holder = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+    const string Explicit = "1b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+    [Theory]
+    [InlineData("verified", null, "parent", Holder)]
+    [InlineData("verified", Explicit, "parent", Explicit)]
+    [InlineData("none", null, "parent", null)]
+    [InlineData("pending", null, "parent", null)]
+    [InlineData("error", null, "parent", null)]
+    [InlineData("short", null, "parent", null)]
+    [InlineData("unreadable", null, "parent", null)]
+    [InlineData("verified", null, Holder, null)]
+    [InlineData("unseated", null, "parent", null)]
+    public async Task A_seat_launch_records_the_seats_verified_holder_as_replaced(string seat, string? replaces, string launcherSession, string? expected)
+    {
+        using var key = P256KeyPair.Generate();
+        var seats = new Seats(seat switch
+        {
+            "none" => new(null, "r", null, 1),
+            "pending" => new(null, "r", Holder, 0),
+            "error" => new("unavailable", "r", Holder, 1),
+            "short" => new(null, "r", Holder[..8] + Holder[9..13] + Holder[14..18], 1),
+            "unreadable" => null,
+            _ => new(null, "r", Holder, 3),
+        });
+        var pipe = Open(session: launcherSession, grantKey: key, grantOnly: true, seats: seats);
+        LaunchRequest? seen = null;
+        launcher.BeforeTerminal = (r, _, _) => seen = r;
+        var input = Ungranted().Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with
+        { DisplayRole = "builder", SeatRole = seat == "unseated" ? null : "lane-native", Replaces = replaces };
+        await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
+        Assert.NotNull(seen);
+        Assert.Equal(expected, seen.Replaces);
+        Assert.Equal(seat == "unseated" || replaces is not null ? 0 : 1, seats.Reads);
     }
 
     [Fact]

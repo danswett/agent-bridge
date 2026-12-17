@@ -18,7 +18,12 @@ public static class RoleSeatId
 }
 
 public sealed record SeatClaim(string? Error, string RoleId, int Epoch);
-public sealed record SeatHolder(string? Error, string RoleId, string? HolderSessionId, int Epoch);
+public sealed record SeatHolder(string? Error, string RoleId, string? HolderSessionId, int Epoch)
+{
+    // The holder a role lookup trusts (fleet.find role, send --role, a seat launch's replaces): a read without error, an active
+    // binding's session id, at an epoch the store issued. Anything else is no holder.
+    public string? Verified => Error is null && HolderSessionId is { } id && FleetSessionMatch.IsId(id) && Epoch >= 1 ? id : null;
+}
 
 // What the launch hook and send/find --role (LANE-NATIVE) use; the host's RoleSeatClient (#6866 step 4b) implements it.
 public interface IRoleSeatClient

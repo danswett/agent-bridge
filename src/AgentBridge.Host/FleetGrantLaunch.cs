@@ -126,7 +126,28 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         { throw new FleetLaunchDenied("policy"); }
     }
 
+    // Owner S54: a seat launch with no replaces of its own replaces the seat's verified holder, read here, before the new session
+    // can claim the seat. No holder, an unreadable seat or the launcher itself records nothing. Null: seats are never read.
+    public AgentBridge.Host.Fleet.IRoleSeatClient? Seats { get; init; }
+    static readonly TimeSpan SeatReadTimeout = TimeSpan.FromSeconds(5);
+
     async Task<FleetLaunchContext> PrepareAsync(GrantSubject subject, string session, FleetLaunchInput input)
+    {
+        var context = await PrepareCoreAsync(subject, session, input);
+        return input.WatchUntil is null && context.Request is { SeatRole: { } role, Replaces: null } request
+            && await SeatHolderAsync(role) is { } holder && !string.Equals(holder, session, StringComparison.OrdinalIgnoreCase)
+            ? context with { Request = request with { Replaces = holder } } : context;
+    }
+
+    async Task<string?> SeatHolderAsync(string role)
+    {
+        if (Seats is null) { return null; }
+        using var timeout = new CancellationTokenSource(SeatReadTimeout);
+        try { return (await Seats.ReadAsync(role, timeout.Token)).Verified is { } id && FleetSessionId.IsCanonical(id) ? id : null; }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
+
+    async Task<FleetLaunchContext> PrepareCoreAsync(GrantSubject subject, string session, FleetLaunchInput input)
     {
         var context = new FleetLaunchContext(input, subject, Bind(input));
         if (input.WatchUntil is null) { ReleaseEndedWorkers(); }
