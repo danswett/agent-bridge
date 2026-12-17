@@ -692,6 +692,10 @@ public sealed record Question
     [Strict(Strictness.Security)]
     public IReadOnlyList<Field> Fields { get; init; } = [];
     public required DateTimeOffset AskedAt { get; init; }
+    // Set by the host when the line that asked it carried no time, so AskedAt is only when the host
+    // read it: a healed answer ledger then takes the question as asked by its floor. Never sent.
+    [JsonIgnore]
+    public bool AskedAtGuessed { get; init; }
     // Set when the host had to cut the message or drop the fields to fit the size budget;
     // a client then says to answer at the machine instead.
     [Strict(Strictness.Security)]

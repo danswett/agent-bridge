@@ -909,6 +909,7 @@ In order, for every answer:
    ones deleted), and a new ledger is written in its place with a floor, the time it healed,
    kept across restarts (as version 2, which an earlier build refuses rather than miss the
    floor). Every question asked at or before the floor counts as claimed (`answerAtMachine`),
+   as does one whose transcript line carried no time (its time is only when the host read it),
    so nothing perhaps half typed is typed again; a question asked after it can be answered
    from another device. The host log names the kept file, and the account's devices are told.
    If that fails, nothing is typed until the next start tries again.

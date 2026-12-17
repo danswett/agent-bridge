@@ -313,6 +313,24 @@ public class CopilotTests
         Assert.Equal(Fixture.T0.AddSeconds(9), answered.StatusSince);
     }
 
+    // An ask line with no time is dated when the host read it, which a healed answer ledger must not trust (#8106 review).
+    [Fact]
+    public async Task An_ask_from_a_line_with_no_time_is_marked_as_guessed()
+    {
+        await using var s = new Session_();
+        var undated = System.Text.Json.Nodes.JsonNode.Parse(Copilot.ToolStart("q1", "ask_user", Schema, 3))!.AsObject();
+        undated.Remove("timestamp");
+
+        var guessed = (await s.After(Copilot.User("ask me", 1), Copilot.TurnStart(2), Copilot.Assistant("", 3, tools: ["q1"]), undated.ToJsonString())).Question!;
+        Assert.True(guessed.AskedAtGuessed);
+        Assert.DoesNotContain("AskedAtGuessed", System.Text.Json.JsonSerializer.Serialize(guessed), StringComparison.OrdinalIgnoreCase);
+
+        await using var d = new Session_();
+        var dated = (await d.After(Copilot.User("ask me", 1), Copilot.TurnStart(2), Copilot.Assistant("", 3, tools: ["q1"]),
+            Copilot.ToolStart("q1", "ask_user", Schema, 3))).Question!;
+        Assert.False(dated.AskedAtGuessed);
+    }
+
     // Half a surrogate pair in what an agent wrote into a tool call threw where its line was read
     // (ToolSummary, the task call's label, the question), and the line failed on every pass: the
     // session was dropped and discovery held (#921 review). Each now reads as U+FFFD.
