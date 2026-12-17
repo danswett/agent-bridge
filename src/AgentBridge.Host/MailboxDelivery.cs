@@ -85,9 +85,10 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     }
 
     // Landed: the probe was submitted, or its Enter may have landed. Left: its text may sit in the box without its Enter, so it stays
-    // owed and is submitted as the composer's own text next. Unfit: a fresh read shows it cannot fit this console. `fresh` false only
-    // submits such a leftover probe. Each key also needs it still the session's.
-    internal enum ProbeKeys { None, Landed, Left, Unfit }
+    // owed and is submitted as the composer's own text next. Unfit: a fresh read shows it cannot fit this console. Cleared: a recovery
+    // cleared the composer's own probe words from the box. `fresh` false only submits or clears such a leftover probe. Each key also
+    // needs it still the session's.
+    internal enum ProbeKeys { None, Landed, Left, Unfit, Cleared }
 
     internal ProbeKeys Probe(DoorbellTarget target, Func<bool> paste, Func<bool> enter, bool fresh = true)
     {
@@ -97,6 +98,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         {
             DoorbellKeys.Submitted or DoorbellKeys.Uncertain => ProbeKeys.Landed,
             DoorbellKeys.Interrupted => ProbeKeys.Left,
+            DoorbellKeys.Cleared => ProbeKeys.Cleared,
             _ => fresh && ringer.ProbeFits(target.Session, text) == false ? ProbeKeys.Unfit : ProbeKeys.None,
         };
     }

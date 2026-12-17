@@ -1,0 +1,155 @@
+using System.Text.Json;
+using System.Threading.Channels;
+using AgentBridge.Inbox.Adapters.Claude;
+using AgentBridge.Inbox.Adapters.Copilot;
+using Xunit;
+
+// Plays `claude -p` with stream-json both ways in memory; never a live runtime. The lines are copied from the live capture of Claude Code
+// 2.1.341 (Dec 16), trimmed, with ids and paths replaced by neutral ones. The capture files cut the tail of every result line, the
+// initialize answer and system/init: those members are as the capture's findings give them from the raw lines.
+public sealed class ClaudeClientTests
+{
+    internal static readonly TimeSpan Within = TimeSpan.FromSeconds(5);
+    internal const string Session = "00000000-0000-4000-8000-000000000001", A = "11111111-1111-4111-8111-111111111111", B = "22222222-2222-4222-8222-222222222222";
+    internal sealed class FakeClaude : IAcpLines
+    {
+        readonly Channel<string> toClient = Channel.CreateUnbounded<string>(), fromClient = Channel.CreateUnbounded<string>();
+        public async ValueTask<string?> ReadLineAsync(CancellationToken ct) => await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
+        public bool FailWrites; // the stream stays open but writes fail
+        public async ValueTask WriteLineAsync(string line, CancellationToken ct)
+        {
+            if (FailWrites) { throw new IOException("write failed"); }
+            while (toClient.Reader.Count > 0) { await Task.Delay(5, ct); } // a line is read only after earlier ones were taken
+            await fromClient.Writer.WriteAsync(line, ct);
+        }
+        public async Task<string> Next() => await fromClient.Reader.ReadAsync().AsTask().WaitAsync(Within);
+        public async Task<bool> Silent() { await Task.Delay(50); return !fromClient.Reader.TryPeek(out _); }
+        public void Say(string json) => toClient.Writer.TryWrite(json);
+        public void Answer(string request, string subtype = "success", string capabilities = """["ui_surface_v1","get_usage_detached_v1","rewind_replaces_restart_v1"]""") =>
+            Say("""{"type":"control_response","response":{"subtype":"SUBTYPE","request_id":"ID","response":{"capabilities":CAPS,"pid":4242}}}"""
+                .Replace("SUBTYPE", subtype).Replace("ID", JsonDocument.Parse(request).RootElement.GetProperty("request_id").GetString()).Replace("CAPS", capabilities));
+        public void Lifecycle(string uuid, string state, string session = Session) =>
+            Say("""{"type":"command_lifecycle","command_uuid":"UUID","state":"STATE","uuid":"99999999-9999-4999-8999-999999999999","session_id":"SESSION","written_at":"2026-12-17T03:56:42.599Z"}"""
+                .Replace("UUID", uuid).Replace("STATE", state).Replace("SESSION", session));
+        public void Result(string subtype, string[] uuids, bool isError = false, string reason = "completed", string session = Session) =>
+            Say("""{"duration_api_ms":1909,"stop_reason":"end_turn","session_id":"SESSION","total_cost_usd":0.00454809,"usage":{"input_tokens":4},"permission_denials":[],"terminal_reason":"REASON","type":"result","subtype":"SUBTYPE","is_error":ERROR,"user_message_uuids":UUIDS}"""
+                .Replace("SESSION", session).Replace("REASON", reason).Replace("SUBTYPE", subtype).Replace("ERROR", isError ? "true" : "false").Replace("UUIDS", JsonSerializer.Serialize(uuids)));
+        // system/init as written at the start of each turn; this list, not the initialize answer's, is where msg_lifecycle_v1 is declared.
+        public void TurnInit(string capabilities = """["interrupt_receipt_v1","msg_lifecycle_v1","lifecycle_idle_v1"]""", string session = Session) =>
+            Say("""{"type":"system","subtype":"init","session_id":"SESSION","cwd":"C:\\work","model":"claude-haiku-5-5","permissionMode":"default","capabilities":CAPS}""".Replace("SESSION", session).Replace("CAPS", capabilities));
+        public void Close() => toClient.Writer.Complete();
+    }
+    // A permission request as captured (AskUserQuestion), and the runtime's echo of the answer the capture's harness wrote to it.
+    internal const string CanUseTool = """{"type":"control_request","request_id":"33333333-3333-4333-8333-333333333333","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","display_name":"AskUserQuestion","input":{"questions":[{"question":"Which colour?","header":"Colour","options":[{"label":"Red","description":"Choose red"},{"label":"Blue","description":"Choose blue"}],"multiSelect":false}]},"tool_use_id":"toolu_01","requires_user_interaction":true}}""";
+    const string Echo = """{"type":"control_response","response":{"subtype":"success","request_id":"33333333-3333-4333-8333-333333333333","response":{"behavior":"allow","updatedInput":{"file_path":"C:\\work\\note.txt","content":"hi"}}}}""";
+    // Line types the adapter core has no use for, as captured; then lines of a known type whose members are missing or of another kind.
+    internal static readonly string[] PassedOver =
+    [
+        """{"type":"system","subtype":"hook_started","hook_id":"44444444-4444-4444-8444-444444444444","hook_name":"SessionStart:startup","hook_event":"SessionStart","uuid":"55555555-5555-4555-8555-555555555555","session_id":"00000000-0000-4000-8000-000000000001","written_at":"2026-12-17T03:56:42.520Z"}""",
+        """{"type":"system","subtype":"task_started","task_id":"bk1","run_id":"r1","tool_use_id":"toolu_01","description":"Wait 10 seconds","is_backgrounded":false,"task_type":"local_bash","uuid":"55555555-5555-4555-8555-555555555555","session_id":"00000000-0000-4000-8000-000000000001","written_at":"2026-12-17T03:56:46.619Z"}""",
+        """{"type":"system","subtype":"thinking_tokens","estimated_tokens":50,"estimated_tokens_delta":50,"session_id":"00000000-0000-4000-8000-000000000001","uuid":"55555555-5555-4555-8555-555555555555","user_message_uuid":"11111111-1111-4111-8111-111111111111"}""",
+        """{"type":"assistant","message":{"model":"claude-haiku-5-5","id":"msg_01","type":"message","role":"assistant","content":[{"type":"text","text":"LATER"}],"container":null,"stop_reason":null},"session_id":"00000000-0000-4000-8000-000000000001"}""",
+        """{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Reply with the single word LATER."}]},"session_id":"00000000-0000-4000-8000-000000000001","parent_tool_use_id":null,"uuid":"11111111-1111-4111-8111-111111111111","timestamp":"2026-12-17T03:58:54.736Z","isReplay":true}""",
+        """{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01","type":"tool_result","content":"(PowerShell completed with no output)","is_error":false}]},"parent_tool_use_id":null,"session_id":"00000000-0000-4000-8000-000000000001","uuid":"55555555-5555-4555-8555-555555555555","tool_use_result":{"stdout":"","stderr":"","interrupted":false,"isImage":false}}""",
+        Echo,
+        """{"type":"command_lifecycle","command_uuid":7,"state":"queued"}""", """{"type":"command_lifecycle","command_uuid":"11111111-1111-4111-8111-111111111111","state":{"now":"queued"}}""",
+        """{"type":"control_request","request":{"subtype":"can_use_tool"}}""", """{"type":"control_response","response":"success"}""", """{"type":"system","subtype":7}""",
+        """{"type":5,"state":"queued"}""", """{"type":"a_line_type_from_a_later_version","command_uuid":"11111111-1111-4111-8111-111111111111","state":"queued"}""", "{}", "[1,2]", "\"text\"", "7",
+    ];
+    readonly FakeClaude fake = new();
+    readonly ClaudeClient client;
+    readonly Channel<string> seen = Channel.CreateUnbounded<string>();
+    public ClaudeClientTests()
+    {
+        client = new(fake);
+        client.Lifecycle += l => seen.Writer.TryWrite($"lifecycle {l.Uuid} {l.State} {l.SessionId}");
+        client.Result += r => seen.Writer.TryWrite($"result {r.Subtype} {r.IsError} {r.TerminalReason} [{string.Join(",", r.UserMessageUuids)}] {r.SessionId}");
+        client.TurnInit += i => seen.Writer.TryWrite($"init {i.SessionId} [{string.Join(",", i.Capabilities)}]");
+        client.Requested += r => seen.Writer.TryWrite($"request {r.RequestId} {r.Subtype} {r.Request.GetProperty("input").GetProperty("questions")[0].GetProperty("question").GetString()}");
+        client.Closed += () => seen.Writer.TryWrite("closed");
+        _ = client.RunAsync();
+    }
+    async Task<string> Seen() => await seen.Reader.ReadAsync().AsTask().WaitAsync(Within);
+
+    [Fact]
+    public async Task Initialize_writes_the_captured_request_and_returns_the_capabilities_of_the_answer_naming_its_id()
+    {
+        var init = client.InitializeAsync(default);
+        var request = await fake.Next();
+        Assert.Equal("""{"type":"control_request","request_id":"bridge-1","request":{"subtype":"initialize","hooks":null}}""", request);
+        fake.Say(Echo); // an answer naming another request id, which the runtime really writes, completes nothing
+        fake.Answer(request);
+        Assert.Equal<string>(["ui_surface_v1", "get_usage_detached_v1", "rewind_replaces_restart_v1"], await init.WaitAsync(Within));
+        var second = client.InitializeAsync(default);
+        fake.Answer(await fake.Next(), capabilities: """{"ui_surface_v1":true}""");
+        Assert.Empty(await second.WaitAsync(Within)); // capabilities in any other shape name nothing
+    }
+    [Fact] // Not captured: no refused control request was seen. Anything but "success" fails the request.
+    public async Task A_control_answer_that_is_not_a_success_fails_the_request()
+    {
+        var init = client.InitializeAsync(default);
+        fake.Answer(await fake.Next(), subtype: "error");
+        Assert.Equal("error", (await Assert.ThrowsAsync<ClaudeException>(() => init.WaitAsync(Within))).Subtype);
+    }
+    [Fact]
+    public async Task A_user_message_is_written_as_the_captured_line_with_a_priority_only_when_one_is_given()
+    {
+        // A write the stream refuses reaches the caller; the client itself stays open for the next one.
+        fake.FailWrites = true;
+        await Assert.ThrowsAsync<IOException>(() => client.SendUserAsync(A, Session, "lost", "later", default).WaitAsync(Within));
+        fake.FailWrites = false;
+        await client.SendUserAsync(A, Session, "Reply with the single word LATER.", "later", default).WaitAsync(Within);
+        Assert.Equal("""{"type":"user","uuid":"11111111-1111-4111-8111-111111111111","session_id":"00000000-0000-4000-8000-000000000001","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":"Reply with the single word LATER."}]},"priority":"later"}""", await fake.Next());
+        // Text with quotes, line breaks and non-ASCII stays one line and reads back unchanged.
+        var text = "say \"hi\"\r\nthen é 🚀 \u2028 </script>";
+        await client.SendUserAsync(B, Session, text, null, default).WaitAsync(Within);
+        var line = await fake.Next();
+        var m = JsonDocument.Parse(line).RootElement;
+        Assert.Equal((false, false, text), (line.AsSpan().IndexOfAny("\r\n\u2028") >= 0, m.TryGetProperty("priority", out _), m.GetProperty("message").GetProperty("content")[0].GetProperty("text").GetString()));
+    }
+    [Fact]
+    public async Task Captured_lines_surface_lifecycle_result_turn_start_and_permission_requests_and_every_other_line_is_passed_over()
+    {
+        foreach (var line in PassedOver) { fake.Say(line); }
+        fake.TurnInit();
+        fake.TurnInit(capabilities: """{"msg_lifecycle_v1":true}"""); // capabilities in any other shape name nothing
+        foreach (var state in new[] { "queued", "started", "completed", "cancelled" }) { fake.Lifecycle(A, state); }
+        fake.Say(CanUseTool);
+        fake.Result("success", [A, B]);
+        fake.Result("error_during_execution", [B], isError: true, reason: "aborted_tools");
+        fake.Say("""{"type":"result","user_message_uuids":[7,"22222222-2222-4222-8222-222222222222"],"is_error":"yes"}""");
+        var all = new List<string>();
+        while (all.Count < 10) { all.Add(await Seen()); }
+        Assert.Equal<string>([$"init {Session} [interrupt_receipt_v1,msg_lifecycle_v1,lifecycle_idle_v1]", $"init {Session} []", $"lifecycle {A} queued {Session}", $"lifecycle {A} started {Session}", $"lifecycle {A} completed {Session}", $"lifecycle {A} cancelled {Session}",
+            "request 33333333-3333-4333-8333-333333333333 can_use_tool Which colour?", $"result success False completed [{A},{B}] {Session}",
+            $"result error_during_execution True aborted_tools [{B}] {Session}", $"result  False  [{B}] "], all);
+    }
+    // #7800: one stray line must not end a session. The lines after it are still read, and a pending request is still answered.
+    [Theory]
+    [InlineData("claude: a line that is not JSON")]
+    [InlineData("")]
+    [InlineData("{\"type\":\"command_lifecycle\",")]
+    public async Task A_line_that_is_not_json_is_passed_over_and_the_lines_after_it_are_still_read(string line)
+    {
+        var init = client.InitializeAsync(default);
+        var request = await fake.Next();
+        fake.Say(line);
+        fake.Answer(request);
+        fake.Lifecycle(A, "queued");
+        Assert.Equal(3, (await init.WaitAsync(Within)).Count);
+        Assert.Equal($"lifecycle {A} queued {Session}", await Seen());
+        await client.SendUserAsync(A, Session, "still open", "later", default).WaitAsync(Within);
+        Assert.Contains("still open", await fake.Next());
+    }
+    [Fact]
+    public async Task A_closed_stream_ends_the_read_and_fails_what_is_pending_and_every_later_write()
+    {
+        var init = client.InitializeAsync(default);
+        await fake.Next();
+        fake.Close();
+        await Assert.ThrowsAsync<IOException>(() => init.WaitAsync(Within));
+        Assert.Equal("closed", await Seen());
+        await Assert.ThrowsAsync<IOException>(() => client.SendUserAsync(A, Session, "late", "later", default).WaitAsync(Within));
+        Assert.True(await fake.Silent() && !seen.Reader.TryPeek(out _));
+    }
+}
