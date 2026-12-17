@@ -151,7 +151,7 @@ export class ReplyService extends AnswerService {
     const key = `${hostId}\n${session.id}`, sign = JSON.stringify([session.status, session.activity?.turnCount ?? null, session.activity?.userMessage ?? null]);
     const was = this.#moved.get(key);
     this.#moved.set(key, sign);
-    if (was !== sign) { this.recheck(hostId, session.id, REPLY); }
+    if (was !== sign) { void this.recheck(hostId, session.id); }
   }
 
   // Calls fn(entry) whenever the session's reply changes.

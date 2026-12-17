@@ -235,6 +235,21 @@ test('a queued host reply reaches the service without becoming unconfirmed or a 
   assert.equal(sent[1].data.request, entry.request);
 });
 
+test('an inbox queued reply is final, so a reconnect does not ask about it again', async () => {
+  const sent = [];
+  const t = { send(m) { sent.push(m); return Promise.resolve(); }, close() {}, onmessage: null, onclose: null };
+  const client = new HostClient(t);
+  const service = new ReplyService({ current: () => ({ client, hostId: 'h1' }), uuid: () => REQUEST });
+  service.submit({ hostId: 'h1', sessionId: 's1', text: 'carry on' });
+  await flush();
+  t.onmessage({ re: sent[0].id, ok: true, result: { outcome: 'queued', reason: 'inbox:queued' } });
+  await flush();
+  assert.equal(service.get('h1', 's1').outcome, 'queued');
+  service.ready();
+  await flush();
+  assert.equal(sent.length, 1);
+});
+
 // ---- longReply (owner u69): text over the limit goes whole as reply.md ----
 
 test('text within the limit goes as it is; over it, whole as reply.md with a note', async () => {

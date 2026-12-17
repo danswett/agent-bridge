@@ -161,16 +161,10 @@ export class AnswerService {
   }
 
   // Queued is accepted, not final (#7843 G20, host-replies.md): the host still types it at its next safe point, or says why not, so it is
-  // asked about again as an unconfirmed stage is.
+  // asked about again as an unconfirmed stage is. An inbox's queued is final (#8131), so never that.
   #checkable(entry) {
-    return entry.state === 'done' && ((entry.outcome === 'unconfirmed' && entry.detail?.stage != null) || entry.outcome === 'queued')
+    return entry.state === 'done' && ((entry.outcome === 'unconfirmed' && entry.detail?.stage != null) || (entry.outcome === 'queued' && !entry.reason?.startsWith('inbox:')))
       && entry.firstSentAt !== null && this.now() - entry.firstSentAt <= this.giveUpFor(entry);
-  }
-
-  // Asked again now, if it can be: a sign from the session (its turn or status moved) that a queued one may have been typed.
-  recheck(hostId, sessionId, questionId) {
-    const entry = this.#entries.get(AnswerService.key(hostId, sessionId, questionId));
-    if (entry && this.#checkable(entry)) { this.#recheck(entry); }
   }
 
   // The settled entry is shown as it is meanwhile, and changes only if the host says more.
