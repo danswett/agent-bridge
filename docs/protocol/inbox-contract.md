@@ -177,6 +177,8 @@ The keeper also tells its host which turn it is in, with the `keeper.turn` op ov
 
 The person's app, or a lead (a person-launched lead session, on its own live credential), cancels another session's open turn with the local `turn.cancel` op: `{request, session}`, where `request` is a UUID the caller retries under. The host admits one metadata-only `cancel-turn` addressed exactly to the runtime epoch and turn the keeper last reported, with the caller as its origin, and wakes the keeper, which dispatches it through the adapter's cancel (FABLE-TURNS-REVIEW step 7). A turn that already ended, or a relaunched runtime, rejects it as stale rather than cancelling something newer. With no fresh report of an open turn that carries an epoch, the answer is stale `no-open-turn`; a session cannot cancel its own turn this way; workers, scripts and the command line are refused.
 
+The host also cancels a stuck turn itself (FABLE-TURNS-REVIEW step 9, `agents.headless.cancelStuckTurns`, on by default): when a session's fresh report shows a turn open, with an epoch and mail held, for 10 minutes while the session has shown no background agent or shell, no open question and no working status for those same 10 minutes, it admits the same exact-turn `cancel-turn` once, with the host as origin and a request derived from the session, turn and epoch, and logs `stuck turn:` with the outcome. Anything running resets the clock. A finished sub-agent is not proof, since a finished agent can be woken again, so a looping turn is reported (`[keeper-turn-long]`) and left to a lead's `turn.cancel`.
+
 | State | Copilot | Claude | Codex |
 |---|---|---|---|
 | busy / turn start | Turn/assistant events (Q exact names) [R2] | Streaming messages after send [R7] | `turn/started` [R9] |

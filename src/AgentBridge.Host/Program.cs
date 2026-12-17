@@ -659,6 +659,10 @@ async Task<int> ServeAsync(HostHandover handover)
     var inboxDelivery = new HostInboxDelivery(hostInbox, () => identity.Account?.AccountId, ServeReadOnly, headless.Channels.WakeAsync, () => DateTimeOffset.UtcNow, Log);
     headless.HoldFirstPrompt = inboxDelivery.Hold;
     headless.DeliverFirstPrompt = inboxDelivery.DeliverFirstPromptAsync;
+    // FABLE step 9: a headless turn left open with mail held and nothing running is cancelled after 10 minutes (on unless stated false).
+    _ = new StuckTurnCancelService(source.Snapshot, hostInbox.Owns, (session, now) => headless.Channels.TurnOf(session, now)?.Turn,
+        () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.StuckTurnCancelOn: true }, inboxDelivery.Cancel,
+        hostMeter.Time.For("StuckTurnCancelService"), Log).RunAsync(stop.Token);
     var (answers, replies, attachments, stops) = Typists(source, g5, processes, writes, Path.Combine(identity.Folder, "attachments"), attempts, replyClaims, relayBlobs, codexUnsettled, deliveryGate, Fenced, inputOwnership, headless, inboxDelivery);
     using var attachmentsLifetime = attachments;
     // Notifications: the account's phones hear of questions and finished turns even with the

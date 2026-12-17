@@ -322,6 +322,22 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(1, ConfigCommands.Run(["config", "set", "agents.headless.copilot", "yes"], root, TextWriter.Null, TextWriter.Null));
     }
 
+    // FABLE step 9: the host's stuck-turn cancel is on unless stated false (or null), and config set and unset take it.
+    [Fact]
+    public void The_stuck_turn_cancel_is_on_by_default_and_config_set_and_unset_take_it()
+    {
+        Directory.CreateDirectory(root);
+        Assert.True(HostSettings.CurrentAgents(root).Policy.StuckTurnCancelOn);
+        var output = new StringWriter();
+        Assert.Equal(0, ConfigCommands.Run(["config", "set", "agents.headless.cancelStuckTurns", "false"], root, output, TextWriter.Null));
+        Assert.Contains("no restart is needed", output.ToString());
+        Assert.True(HostSettings.CurrentAgents(root) is { Problem: null, Policy.StuckTurnCancelOn: false, Policy.HeadlessCopilot: true });
+        Assert.Equal(0, ConfigCommands.Run(["config", "unset", "agents.headless.cancelStuckTurns"], root, TextWriter.Null, TextWriter.Null));
+        Assert.True(HostSettings.CurrentAgents(root) is { Problem: null, Policy.StuckTurnCancelOn: true });
+        File.WriteAllText(Path.Combine(root, HostSettings.FileName), """{"agents":{"headless":{"cancelStuckTurns":null}}}""");
+        Assert.True(HostSettings.CurrentAgents(root) is { Problem: null, Policy.StuckTurnCancelOn: false });
+    }
+
     // agents: null is a person turning agents off; setting the headless key under it must not quietly turn them back on.
     [Fact]
     public void A_config_set_under_agents_stated_null_is_refused_and_agents_stay_off()
