@@ -68,4 +68,36 @@ public sealed partial class DeliveryLaneSchedulerTests
             Assert.Contains("cli=unknown", File.ReadAllText(Assert.Single(Directory.GetFiles(folder))), StringComparison.Ordinal);
         }
     }
+
+    // Dec 16: an idle Copilot box that drew its hint read 72 minutes as a draft, and its lane never typed. Under the idle
+    // footer the hint is no words: the lane reads the box empty and keeps a sample of it, and a reply's words replace it.
+    [Fact]
+    public async Task An_idle_Copilot_box_drawing_its_hint_reads_empty_keeps_a_sample_and_takes_the_reply()
+    {
+        using var fixture = new Fixture();
+        const string id = "99999999-9999-4999-8999-999999999998";
+        var events = fixture.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        fixture.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        await using var clock = new PollClock();
+        var console = new ComposerConsole(AgentKind.Copilot, events, ComposerFault.None) { Hint = "Ask anything" };
+        var folder = Path.Combine(fixture.Root, "composer-samples");
+        var screens = LaneScreens.Create(source, console, fixture.Time, samples: new ComposerSamples(folder, fixture.Time));
+        await screens.RefreshAsync(id);
+        Assert.Equal(((bool?)true, (bool?)true), screens.Get(id));
+        Assert.Contains("\u2503 xxx xxxxxxxx", File.ReadAllText(Assert.Single(Directory.GetFiles(folder))), StringComparison.Ordinal);
+        var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console, new ReplyOptions
+        {
+            CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false,
+            ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), Time = clock,
+        });
+
+        var result = await replier.ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString("D"), Text = "one whole message", IntentSource = () => ReplyIntent.Steer });
+
+        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal("one whole message", Assert.Single(console.Recorded));
+        Assert.Equal([SubmitKey.Enter], console.Submits);
+    }
 }

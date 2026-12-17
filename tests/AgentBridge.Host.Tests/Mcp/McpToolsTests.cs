@@ -14,11 +14,13 @@ public sealed class McpToolsTests
     sealed class FakeHost : IMcpCalls
     {
         public readonly List<(string Op, JsonNode? Data)> Calls = [];
+        public readonly List<TimeSpan?> Timeouts = [];
         public Func<string, JsonNode?, JsonNode?> Answer = (op, data) => new JsonObject();
         public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default)
         {
             var node = data is null ? null : JsonSerializer.SerializeToNode(data, ProtocolJson.Options);
             Calls.Add((op, node));
+            Timeouts.Add(timeout);
             return Task.FromResult(JsonSerializer.SerializeToElement(Answer(op, node)));
         }
     }
@@ -223,7 +225,70 @@ public sealed class McpToolsTests
             new JsonObject { ["agent"] = "claude", ["workspace"] = "App" });
         Assert.Equal("unconfirmed", (string?)answer["outcome"]);
         Assert.False((bool?)answer["registered"]);
-        Assert.Single(host.Calls);
+        // Never launched again: one launch, then one watch by its request id (a watch never launches) that settled nothing.
+        Assert.Equal(["session.launch", "fleet.launch.watch"], host.Calls.Select(c => c.Op));
+        Assert.Equal((string?)host.Calls[0].Data!["request"], (string?)host.Calls[1].Data!["request"]);
+        Assert.NotNull(host.Calls[1].Data!["watchUntil"]);
+    }
+
+    // Chief (Dec 15): a launch held past the pipe default, or answered unconfirmed, is followed by its request id; a late registration
+    // reports started. The watch's own refusal (a reason code) leaves it unconfirmed; the launch's recorded refusal (none) is refused.
+    [Theory]
+    [InlineData("started")]
+    [InlineData("watch-refused")]
+    [InlineData("recorded-refusal")]
+    public async Task An_unconfirmed_launch_is_followed_by_its_request_id_and_a_late_start_is_reported_started(string watched)
+    {
+        var host = new FakeHost();
+        host.Answer = (op, d) =>
+        {
+            if (op == "session.launch") { throw new McpToolException("The host did not answer session.launch in time.", McpFailure.Unavailable); }
+            var request = Guid.Parse((string)d!["request"]!);
+            return JsonSerializer.SerializeToNode(watched switch
+            {
+                "started" => new FleetLaunchReceipt(request, Guid.Empty, 0, new(LaunchOutcome.Started) { Session = "35ad5a6b" }, "ask", true, null, null),
+                "watch-refused" => new FleetLaunchReceipt(request, Guid.Empty, 0, new(LaunchOutcome.Refused), null, false, null, null, "scope"),
+                _ => new FleetLaunchReceipt(request, Guid.Empty, 0, new(LaunchOutcome.Refused, "this request was refused already"), null, false, null, null),
+            }, ProtocolJson.Options);
+        };
+        var answer = await McpTools.LaunchAsync(host, new McpTools.LaunchLedger(),
+            new JsonObject { ["request"] = "shimcheck", ["agent"] = "copilot", ["workspace"] = "App", ["headless"] = true });
+        Assert.Equal(["session.launch", "fleet.launch.watch"], host.Calls.Select(c => c.Op));
+        Assert.Equal(AgentBridge.Host.Lite.FleetRemoteLaunchSender.CallerWait, host.Timeouts[0]);
+        Assert.Equal(watched switch { "started" => "started", "watch-refused" => "unconfirmed", _ => "refused" }, (string?)answer["outcome"]);
+        Assert.Equal(watched == "started", (bool?)answer["registered"]);
+        Assert.Equal(watched == "started" ? "35ad5a6b" : null, (string?)answer["session"]);
+        if (watched == "watch-refused") { Assert.Contains("did not answer", (string?)answer["reason"]); }
+    }
+
+    // Owner (Dec 15): end_agent_session ends any session, here or on another of the account's machines (the host's remote route), and a
+    // working one only with force; the host decides, the tool passes the pin and the flag through.
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("0123456789abcdef0123456789abcdef", true)]
+    public async Task An_end_passes_the_machine_pin_and_force_through_to_the_hosts_fleet_end(string? machine, bool force)
+    {
+        var host = new FakeHost { Answer = (_, d) => new JsonObject { ["request"] = d!["request"]!.DeepClone(), ["grant"] = Guid.Empty.ToString("D"),
+            ["generation"] = 0, ["outcome"] = "refused", ["reason"] = "working" } };
+        var answer = await McpTools.EndAsync(host, "11111111-1111-4111-8111-111111111111", null, default, machine, force);
+        var (op, data) = host.Calls.Single();
+        Assert.Equal(("fleet.end", machine, force ? true : null), (op, (string?)data!["target"], (bool?)data["force"]));
+        Assert.Equal(("refused", "working", machine), ((string?)answer["outcome"], (string?)answer["reason"], (string?)answer["machine"]));
+        Assert.Equal(machine is null ? null : TimeSpan.FromSeconds(45), host.Timeouts[0]);
+        // A remote end that timed out is unconfirmed at the host: the tool says unknown, to resend the same request.
+        host.Answer = (_, d) => new JsonObject { ["request"] = d!["request"]!.DeepClone(), ["grant"] = Guid.Empty.ToString("D"), ["generation"] = 0, ["outcome"] = "unconfirmed", ["reason"] = "unavailable" };
+        Assert.Equal("unknown", (string?)(await McpTools.EndAsync(host, "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", default, machine, force))["outcome"]);
+    }
+
+    // Owner (Dec 15): launch_agent_session resumes a stored session by its id, with no workspace, as fleet launch --resume.
+    [Fact]
+    public async Task A_launch_resumes_a_stored_session_with_no_workspace()
+    {
+        var host = new FakeHost { Answer = (op, d) => JsonSerializer.SerializeToNode(new FleetLaunchReceipt(
+            Guid.Parse((string)d!["request"]!), Guid.Empty, 0, new(LaunchOutcome.Started) { Session = "s9" }, "ask", true, null, null), ProtocolJson.Options) };
+        var answer = await McpTools.LaunchAsync(host, new McpTools.LaunchLedger(), new JsonObject { ["agent"] = "copilot", ["resume"] = "s9" });
+        var data = host.Calls.Single().Data!;
+        Assert.Equal(("s9", "", "started"), ((string?)data["resume"], (string?)data["workspace"], (string?)answer["outcome"]));
     }
 
     [Fact]

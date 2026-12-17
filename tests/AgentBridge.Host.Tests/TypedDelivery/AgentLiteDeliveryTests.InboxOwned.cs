@@ -1,4 +1,5 @@
 using AgentBridge.AgentEnvelope;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
@@ -25,12 +26,85 @@ public sealed partial class AgentLiteDeliveryTests
     }
 
     static LiteDeliver InboxDeliver(Fixture f, List<(ReplyRequest Mail, string? Peer)> routed, AnswerOutcome says = AnswerOutcome.Delivered,
-        LaneComposition? lane = null, Func<bool>? fence = null, InboxOwned? owners = null, IReplyTargetGate? gate = null) =>
+        LaneComposition? lane = null, Func<bool>? fence = null, InboxOwned? owners = null, IReplyTargetGate? gate = null, SessionDrivers? drivers = null,
+        Action<ReplyRequest>? taken = null) =>
         new([gate ?? new ForcedAskGate(f)], f, f, f, f.Log.Add, f.Clock, _ => fence ?? (() => true), () => f.Account)
         {
-            Composition = lane, InputOwnership = owners ?? new InboxOwned(Target),
-            InboxReply = (mail, peer, _) => { routed.Add((mail, peer)); return Task.FromResult(new ReplyResult(says, "why")); },
+            Composition = lane, InputOwnership = owners ?? new InboxOwned(Target), Drivers = drivers,
+            InboxReply = (mail, peer, _) => { routed.Add((mail, peer)); taken?.Invoke(mail); return Task.FromResult(new ReplyResult(says, "why")); },
         };
+
+    // Pilot (Dec 14, "Unverified sender"): mail the inbox took custody of is expected as the agent's prompt by its exact framed words, so the
+    // keeper's later delivery shows its sender; mail the inbox refused, or holds no custody of, is not.
+    [Theory]
+    [InlineData(AnswerOutcome.Queued, true)]
+    [InlineData(AnswerOutcome.Delivered, true)]
+    [InlineData(AnswerOutcome.Unconfirmed, true)]
+    [InlineData(AnswerOutcome.Stale, false)]
+    [InlineData(AnswerOutcome.Busy, false)]
+    [InlineData(AnswerOutcome.Refused, false)]
+    public async Task Inbox_mail_in_custody_is_expected_as_the_agents_prompt_by_its_framed_words(AnswerOutcome inboxSays, bool expected)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var routed = new List<(ReplyRequest Mail, string? Peer)>();
+        var drivers = new SessionDrivers();
+        var driver = drivers.For(Target);
+        driver.Observe(new Session { Id = Target, Agent = AgentKind.Copilot, StatusSince = f.Clock.GetUtcNow(), UpdatedAt = f.Clock.GetUtcNow(), Status = SessionStatus.Idle, Activity = new Activity { TurnCount = 1, UserMessage = "before" } },
+            f.Clock.GetUtcNow(), drivers.Arm);
+        var deliver = InboxDeliver(f, routed, inboxSays, lane, drivers: drivers);
+
+        await deliver.DeliverAsync(Envelope("hello there"), "hello there", default);
+
+        var mail = Assert.Single(routed).Mail;
+        driver.Observe(new Session { Id = Target, Agent = AgentKind.Copilot, StatusSince = f.Clock.GetUtcNow(), UpdatedAt = f.Clock.GetUtcNow(), Status = SessionStatus.Working, Activity = new Activity { TurnCount = 2, UserMessage = mail.Text } },
+            f.Clock.GetUtcNow().AddMinutes(5), drivers.Arm);
+        Assert.Equal(expected, driver.PromptIsAgents);
+    }
+
+    // gpt self-review: the inbox wakes the keeper before it answers, so the keeper can deliver (and the driver see the prompt) before the
+    // inbox call returns. The expectation is in place before custody, so that prompt is still the agent's.
+    [Fact]
+    public async Task Inbox_mail_the_keeper_delivers_before_the_inbox_answers_is_still_the_agents_prompt()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var routed = new List<(ReplyRequest Mail, string? Peer)>();
+        var drivers = new SessionDrivers();
+        var driver = drivers.For(Target);
+        driver.Observe(new Session { Id = Target, Agent = AgentKind.Copilot, StatusSince = f.Clock.GetUtcNow(), UpdatedAt = f.Clock.GetUtcNow(), Status = SessionStatus.Idle, Activity = new Activity { TurnCount = 1, UserMessage = "before" } },
+            f.Clock.GetUtcNow(), drivers.Arm);
+        var deliver = InboxDeliver(f, routed, AnswerOutcome.Queued, lane, drivers: drivers, taken: mail =>
+            driver.Observe(new Session { Id = Target, Agent = AgentKind.Copilot, StatusSince = f.Clock.GetUtcNow(), UpdatedAt = f.Clock.GetUtcNow(), Status = SessionStatus.Working, Activity = new Activity { TurnCount = 2, UserMessage = mail.Text } },
+                f.Clock.GetUtcNow().AddSeconds(1), drivers.Arm));
+
+        await deliver.DeliverAsync(Envelope("hello there"), "hello there", default);
+
+        Assert.Single(routed);
+        Assert.True(driver.PromptIsAgents);
+    }
+
+    // A retry of mail already in custody that the inbox now answers busy (its store briefly unavailable) leaves the first's expectation.
+    [Fact]
+    public async Task A_busy_retry_of_mail_in_custody_leaves_it_expected()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var routed = new List<(ReplyRequest Mail, string? Peer)>();
+        var drivers = new SessionDrivers();
+        var driver = drivers.For(Target);
+        driver.Observe(new Session { Id = Target, Agent = AgentKind.Copilot, StatusSince = f.Clock.GetUtcNow(), UpdatedAt = f.Clock.GetUtcNow(), Status = SessionStatus.Idle, Activity = new Activity { TurnCount = 1, UserMessage = "before" } },
+            f.Clock.GetUtcNow(), drivers.Arm);
+        var envelope = Envelope("hello there");
+        await InboxDeliver(f, routed, AnswerOutcome.Queued, lane, drivers: drivers).DeliverAsync(envelope, "hello there", default);
+        await InboxDeliver(f, routed, AnswerOutcome.Busy, lane, drivers: drivers).DeliverAsync(envelope, "hello there", default);
+
+        Assert.Equal(2, routed.Count);
+        Assert.Equal(routed[0].Mail.Request, routed[1].Mail.Request);
+        driver.Observe(new Session { Id = Target, Agent = AgentKind.Copilot, StatusSince = f.Clock.GetUtcNow(), UpdatedAt = f.Clock.GetUtcNow(), Status = SessionStatus.Working, Activity = new Activity { TurnCount = 2, UserMessage = routed[0].Mail.Text } },
+            f.Clock.GetUtcNow().AddMinutes(5), drivers.Arm);
+        Assert.True(driver.PromptIsAgents);
+    }
 
     static void NothingTypedOrRead(Fixture f, int reads)
     {

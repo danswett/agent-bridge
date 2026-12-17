@@ -8,7 +8,7 @@ public sealed partial class FleetList
 {
     public Func<string, bool>? LaunchReadReady { get; init; }
 
-    async Task<object> LaunchOptionsAsync(JsonElement data, JsonElement target, AgentCredential caller, CancellationToken ct)
+    async Task<object> LaunchOptionsAsync(JsonElement data, JsonElement target, Reader caller, CancellationToken ct)
     {
         if (target.ValueKind != JsonValueKind.String || !Wire.IsDeviceId(target.GetString())
             || data.EnumerateObject().Any(p => p.Name is not ("launchOptions" or "fresh"))

@@ -451,6 +451,29 @@ public sealed class ReplyClearTests
         Assert.Empty(h.EmittedText);
     }
 
+    [Theory]
+    [InlineData("ours")]
+    [InlineData("other")]
+    [InlineData("other-then-ours")]
+    public async Task A_handoff_left_unrecorded_under_a_turn_has_no_recovery_Enter_but_reads_its_later_record_keylessly(string next)
+    {
+        // #6858: the Enter went, a turn started, and nothing was recorded within the timeout: a busy Copilot may submit ours itself.
+        await using var h = await Harness.Create(); h.Draft = ""; h.RecordPrompt = false;
+        h.BeforeEnter = () => h.Work().GetAwaiter().GetResult();
+        var result = await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => "late words" });
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Null(result.ResumeHandoff);
+        var recorded = Assert.IsType<Func<bool?>>(result.Recorded);
+        Assert.Null(recorded());
+        Assert.Null(recorded());
+        await h.Person(next == "ours" ? "late words" : "someone else's words");
+        // Only the first prompt past the boundary can be ours: a person's later copy never delivers it.
+        if (next == "other-then-ours") { await h.Person("late words"); }
+        Assert.Equal(next == "ours", recorded());
+        Assert.Equal(next == "ours", recorded());
+        Assert.Equal(1, h.Replies);
+    }
+
     [Fact]
     public async Task Generation_starting_between_text_and_Enter_is_unconfirmed_and_never_replayed()
     {

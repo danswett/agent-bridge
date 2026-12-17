@@ -6,6 +6,41 @@ import UserNotifications
     import AppKit
 #endif
 
+struct BridgeNoticeFeedback {
+    private(set) var status: String?
+    private(set) var unsentResponse: String?
+    private var currentPress: UUID?
+    private(set) var machineID: String?
+
+    mutating func begin(_ request: BridgeNoticeActionRequest) {
+        machineID = request.notice.machineID
+        currentPress = request.requestID
+        unsentResponse = nil
+        status = "Checking the current session…"
+    }
+
+    mutating func interrupted(_ request: BridgeNoticeActionRequest) {
+        guard currentPress == request.requestID else { return }
+        // Retain only what the user entered, never a binding or mutation for replay.
+        if case .choice = request.action.kind {
+            unsentResponse = request.action.title
+        } else {
+            unsentResponse = request.text
+        }
+    }
+
+    mutating func finish(_ request: BridgeNoticeActionRequest, result: String) {
+        guard currentPress == request.requestID else { return }
+        currentPress = nil
+        status = result
+    }
+
+    mutating func report(_ message: String) {
+        guard currentPress == nil, unsentResponse == nil else { return }
+        status = message
+    }
+}
+
 @MainActor @Observable
 public final class BridgeNotificationManager: NSObject, UNUserNotificationCenterDelegate {
     public private(set) var enabled: Bool
@@ -31,10 +66,11 @@ public final class BridgeNotificationManager: NSObject, UNUserNotificationCenter
         }
     }
 
-    public private(set) var actionStatus: String?
+    var feedback = BridgeNoticeFeedback()
+    public var actionStatus: String? { feedback.status }
     public var onAction: (@MainActor (BridgeNoticeActionRequest) async -> String)?
     public func dismissActionStatus() {
-        actionStatus = nil
+        feedback = BridgeNoticeFeedback()
     }
 
     public var onSelectSession: (@MainActor (String, String) -> Void)?
@@ -194,8 +230,27 @@ public final class BridgeNotificationManager: NSObject, UNUserNotificationCenter
         }
     }
 
+    func retainMachines(_ ids: Set<String>) {
+        history.retainMachines(ids)
+        if let machineID = feedback.machineID, !ids.contains(machineID) {
+            dismissActionStatus()
+        }
+    }
+
     public func clear(machineID: String, sessionID: String? = nil) {
+        if sessionID == nil, feedback.machineID == machineID {
+            dismissActionStatus()
+        }
         history.clear(machineID: machineID, sessionID: sessionID)
+        withdraw(machineID: machineID, sessionID: sessionID)
+    }
+
+    func disconnect(machineID: String) {
+        history.disconnect(machineID: machineID)
+        withdraw(machineID: machineID, sessionID: nil)
+    }
+
+    private func withdraw(machineID: String, sessionID: String?) {
         let ids = knownNotices.values.filter { $0.machineID == machineID && (sessionID == nil || $0.sessionID == sessionID) }.map(\.id)
         remove(ids)
         waitingCount = history.sessions.values.reduce(0) { $0 + $1.values.filter { BridgeNotificationPlanner.pendingQuestion($0) != nil }.count }
@@ -203,7 +258,6 @@ public final class BridgeNotificationManager: NSObject, UNUserNotificationCenter
     }
 
     public func clearAll() {
-        actionStatus = nil
         generation = UUID()
         history = BridgeNotificationPlanner.History()
         waitingCount = 0
@@ -252,6 +306,8 @@ public final class BridgeNotificationManager: NSObject, UNUserNotificationCenter
             try await submit(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
             if deliveryIdentifiers[notice.id] != identifier || !canDeliver(notice, generation: token) {
                 removeDelivery(notice.id, identifier: identifier)
+            } else {
+                history.didPost(notice)
             }
         } catch {
             let isCurrent = deliveryIdentifiers[notice.id] == identifier
@@ -309,6 +365,7 @@ public final class BridgeNotificationManager: NSObject, UNUserNotificationCenter
     }
 
     private func removeAllNotices() {
+        dismissActionStatus()
         generation = UUID()
         remove(Array(knownNotices.keys))
         // This center belongs to the application; clear leftovers from its previous run.
@@ -335,10 +392,12 @@ public final class BridgeNotificationManager: NSObject, UNUserNotificationCenter
 
     private func handleResponse(identifier: String, machine: String?, session: String?, actionToken: String?, action: String, text: String?) async {
         guard action != UNNotificationDismissActionIdentifier else { return }
-        if let machine, let session {
-            onSelectSession?(machine, session)
+        if action == UNNotificationDefaultActionIdentifier {
+            if let machine, let session {
+                onSelectSession?(machine, session)
+            }
+            return
         }
-        guard action != UNNotificationDefaultActionIdentifier else { return }
         guard enabled, let binding = actionRegistry.bindings[identifier], actionToken == binding.token.uuidString,
               binding.notice.machineID == machine, binding.notice.sessionID == session,
               knownNotices[identifier] == binding.notice,
@@ -346,17 +405,18 @@ public final class BridgeNotificationManager: NSObject, UNUserNotificationCenter
               let onAction,
               let request = actionRegistry.consume(identifier: identifier, token: actionToken, machine: machine, session: session, action: action, text: text)
         else {
-            actionStatus = "Not sent. This notification expired or the machine is offline. Review the session."
+            feedback.report("Not sent. This notification expired or the machine is offline. Review the session.")
             return
         }
         // Consume before the first suspension: duplicate OS callbacks cannot create
         // a second press, even if the host's result arrives before its next upsert.
         remove([identifier])
-        let token = generation
-        actionStatus = "Checking the current session…"
+        feedback.begin(request)
+        onSelectSession?(request.notice.machineID, request.notice.sessionID)
         let result = await onAction(request)
-        guard token == generation else { return }
-        actionStatus = result
+        // Foreground changes invalidate pending alerts. Only dismissal, a newer
+        // press or clearing this account should invalidate the delivery receipt.
+        feedback.finish(request, result: result)
     }
 
     public nonisolated func userNotificationCenter(_: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {

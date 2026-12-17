@@ -16,6 +16,9 @@ static partial class CiPlan
     const string Gate = "quality-gate";
     const string AppGate = "app-gate";
     static readonly string[] ShadowJobs = ["app-shards", "app-shards-join"];
+    // The merge-burst canceller (MainCoalesce): it reads the plan's list of earlier runs, not a selection, and checks nothing.
+    const string Coalesce = "coalesce";
+    const string CoalesceIf = "github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.coalesce != ''";
     const string PublishGate = "publish-gate";
     // The output the plan job sets, outside the selector, when the whole ring must run: it gates
     // nothing by its own name.
@@ -61,7 +64,7 @@ static partial class CiPlan
     const string AppStepNeeds = "${{ steps.waiver.outputs.needs || toJSON(needs) }}";
     // The step's whole command, compared exactly: a shell comment or another command in the script that
     // merely mentions the expression is not it (YAML comments never reach the parsed scalar).
-    const string AppStepRun = "echo \"result=$(echo \"$NEEDS\" | jq -r '.app.result')\" >> \"$GITHUB_OUTPUT\"";
+    const string AppStepRun = "\"result=$((ConvertFrom-Json $env:NEEDS -AsHashtable).app.result ?? 'null')\" | Add-Content $env:GITHUB_OUTPUT";
     const string ConcurrencyGroup =
         "${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}";
     const string CancelInProgress = "${{ github.event_name == 'pull_request' }}";
@@ -152,6 +155,9 @@ static partial class CiPlan
             if (jobs.TryGetValue(appGateId, out var releaseGate) && Needs(releaseGate).Contains(id))
                 Add($"ci.yml {appGateId} must not wait on shadow job {id}");
         }
+        if (jobs.TryGetValue(Coalesce, out var coalesce) && (!Needs(coalesce).SetEquals([Plan]) || Expression(Scalar(coalesce, "if") ?? "") != CoalesceIf
+            || Scalar(coalesce, "continue-on-error") != "true"))
+            Add($"ci.yml {Coalesce} must need exactly [plan], run only if: {CoalesceIf}, and continue on error");
 
         // Main replaces only the pending run; the running run and reruns finish (quality/README.md §4.7).
         if (Child(root, "concurrency") is not YamlMappingNode concurrency
@@ -195,7 +201,7 @@ static partial class CiPlan
         // shape, so the whole ring runs it whatever the plan says, and quality-gate can tell from
         // the job's own output whether it had to run.
         var gated = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (var (id, job) in jobs.Where(j => !ShadowJobs.Contains(j.Key)))
+        foreach (var (id, job) in jobs.Where(j => !ShadowJobs.Contains(j.Key) && j.Key != Coalesce))
         {
             var condition = Expression(Scalar(job, "if") ?? "");
             if (!ReadsPlan().IsMatch(condition))
@@ -309,7 +315,7 @@ static partial class CiPlan
             // on main after the gate, stay out; a check placed
             // downstream of the gate (needs: quality-gate) could fail after it passed, so it's
             // reported too.
-            foreach (var (id, job) in jobs.Where(j => j.Key is not (Gate or Plan or AppGate) && !Delivery.Contains(j.Key) && !ShadowJobs.Contains(j.Key)
+            foreach (var (id, job) in jobs.Where(j => j.Key is not (Gate or Plan or AppGate) && !Delivery.Contains(j.Key) && !ShadowJobs.Contains(j.Key) && j.Key != Coalesce
                 && !(appGateId == AppGate && j.Key is "app-pack" or "app" or "app-installer")))
                 if (!gateNeeds.Contains(id))
                     Add($"ci.yml job {id} isn't in {Gate}'s needs, so its result wouldn't count (only {string.Join(", ", Delivery.Order(StringComparer.Ordinal))} may stay out)");
