@@ -56,7 +56,7 @@ public sealed class CodexUserInputQuestionTests
     Task<List<RuntimeEvent>> Events(int count) => adapter.SubscribeAsync(0, default).Take(count).ToListAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
 
     [Fact]
-    public async Task The_servers_request_for_user_input_is_an_open_question_with_what_it_asks_and_nothing_is_written_back()
+    public async Task The_servers_request_for_user_input_is_an_open_question_with_what_it_asks_and_opening_it_writes_nothing_back()
     {
         await InTurn();
         Ask();
@@ -69,10 +69,8 @@ public sealed class CodexUserInputQuestionTests
         Assert.Equal([new CodexOption("Small", "Compact banner"), new CodexOption("Large", "Expansive banner")], asked.Options);
         var raised = (await Events(3))[^1];
         Assert.Equal(("question", id, "turn_1"), (raised.Kind, raised.QuestionId, raised.TurnId));
-        // Shown, not answered: no response goes to the server, and an answer is still refused as unsupported.
+        // Opening it answers nothing: no response goes to the server until a person's answer does (CodexUserInputAnswerTests).
         Assert.True(await server.Silent());
-        var caps = (await adapter.NegotiateAsync(default)).Capabilities;
-        Assert.Equal((true, false, false), (caps.Allows(Cap.Questions), caps.Allows(Cap.Answer), caps.Allows(Cap.AnswerResolution)));
     }
 
     [Fact]
@@ -80,6 +78,7 @@ public sealed class CodexUserInputQuestionTests
     {
         await InTurn();
         Ask(questions: """[{"id":"name","header":"Name","question":"What is it called?","options":null},{"id":"key","header":"Key","question":"Paste the key","isSecret":true}]""");
+        // (One of the two is not a secret, so it is opened for a person; a request of nothing but secrets is not: CodexUserInputAnswerTests.)
 
         var question = adapter.Question(Assert.Single(await Open()))!;
         Assert.Equal([("name", false, false), ("key", false, true)], question.Questions.Select(q => (q.Id, q.Other, q.Secret)));
