@@ -447,14 +447,16 @@ public final class SessionOrder {
         return nil
     }
 
-    /// A drag: the row goes before (or after) the target row, and into the target's group, so a
-    /// row dragged among the pinned ones is pinned. Unpinned rows don't change group by a drag.
+    /// A drag: the row goes before (or after) the target row. Beside a pinned row it is pinned and
+    /// keeps its group; beside an unpinned one it joins that row's group, or leaves its own for
+    /// Sessions, as Alt+Up/Down does at a group's edge (PWA #8268). join: false puts a cancelled
+    /// grab back without changing its group.
     @discardableResult
-    public func place(_ key: String, near target: String, after: Bool = false) -> Bool {
+    public func place(_ key: String, near target: String, after: Bool = false, join: Bool = true) -> Bool {
         guard sort == .yours, key != target, shownGroup(key) != nil, shownGroup(target) != nil,
               !pending.contains(key), !pending.contains(target) else { return false }
-        if !isPinned(key), !isPinned(target), groupOf(key) != groupOf(target) {
-            return false
+        if join, !isPinned(target) {
+            self.join(kept(key), groupOf(target))
         }
         insert(kept(key), near: kept(target), after: after)
         return true
@@ -618,8 +620,7 @@ public extension SessionOrder {
         }
         let key = kept(key)
         guard rawGroup(key) != id else { return }
-        write(member: true, key, id)
-        state.groupListed[key] = id == nil ? nil : nowMs
+        join(key, id)
         if !state.pinned.contains(key) {
             state.order.removeAll { $0 == key }
             state.order.insert(key, at: 0)
@@ -661,6 +662,13 @@ public extension SessionOrder {
         if listingDirty {
             save()
         }
+    }
+
+    /// Writes a kept row's membership without moving it, as the PWA's #join does.
+    private func join(_ key: String, _ id: String?) {
+        guard rawGroup(key) != id else { return }
+        write(member: true, key, id)
+        state.groupListed[key] = id == nil ? nil : nowMs
     }
 
     private func requireGroup(_ id: String) throws {

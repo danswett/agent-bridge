@@ -162,6 +162,58 @@ func aCollapsedGroupIsSkippedInBothDirections(reload: Bool) throws {
     #expect(screen(again) == "a | bcd | e")
 }
 
+// MARK: - A drag joins the target's group (PWA #8268, pwa/test/unit/session-groups.test.mjs)
+
+private let dragRows = list(["a", "b", "c", "d", "e", "f"])
+
+/// The PWA's edgeFixture: First = {a, b} with d pinned in it, Second = {c}, Sessions = {e, f}.
+private func dragSeed(_ store: EdgeStore) throws -> (order: SessionOrder, first: String, second: String) {
+    let order = SessionOrder(storage: store)
+    _ = order.arrange(dragRows)
+    let (first, second) = try (order.createGroup("First"), order.createGroup("Second"))
+    for (id, group) in [("b", first), ("a", first), ("c", second), ("d", first)] {
+        try order.setGroup(key(id), group)
+    }
+    order.setPinned(key("d"), true)
+    _ = order.arrange(dragRows)
+    return (order, first, second)
+}
+
+private func dragView(_ order: SessionOrder) -> (pinned: [String], groups: [[String]], sessions: [String]) {
+    let arranged = order.arrange(dragRows)
+    let ids = { (rows: [SessionOrderEntry], id: String?) -> [String] in
+        rows.filter { order.groupOf($0.key) == id }.map(\.session.id)
+    }
+    return (arranged.pinned.map(\.session.id), order.groups.map { ids(arranged.sessions, $0.id) }, ids(arranged.sessions, nil))
+}
+
+@Test func aDragBesideAnUnpinnedRowJoinsItsGroupAndBesideAPinnedOneKeepsIt() throws {
+    let store = EdgeStore()
+    let (order, first, second) = try dragSeed(store)
+    #expect(dragView(order).groups == [["a", "b"], ["c"]] && dragView(order).sessions == ["e", "f"])
+    #expect(order.place(key("e"), near: key("c")))
+    #expect(order.groupOf(key("e")) == second)
+    #expect(order.place(key("a"), near: key("f"), after: true))
+    #expect(order.groupOf(key("a")) == nil)
+    let again = dragView(SessionOrder(storage: store))
+    #expect(again.pinned == ["d"] && again.groups == [["b"], ["e", "c"]] && again.sessions == ["f", "a"])
+    #expect(order.place(key("b"), near: key("c"), after: true, join: false))
+    #expect(order.groupOf(key("b")) == first)
+    #expect(order.place(key("d"), near: key("c")))
+    #expect(order.groupOf(key("d")) == second && !order.isPinned(key("d")))
+    #expect(order.place(key("c"), near: key("d")))
+    #expect(order.groupOf(key("c")) == second)
+}
+
+@Test func aRowDraggedAmongThePinnedOnesIsPinnedAndKeepsItsGroup() throws {
+    let (order, first, second) = try dragSeed(EdgeStore())
+    #expect(order.place(key("c"), near: key("d")))
+    #expect(order.isPinned(key("c")) && order.groupOf(key("c")) == second)
+    #expect(order.place(key("a"), near: key("d"), after: true))
+    #expect(order.isPinned(key("a")) && order.groupOf(key("a")) == first)
+    #expect(dragView(order).pinned == ["c", "d", "a"])
+}
+
 // MARK: - 30-day retention
 
 @Test func membershipExpiresOnlyAfter30DaysUnlistedEvenAfterOrderPruning() throws {
