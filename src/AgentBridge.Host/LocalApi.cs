@@ -136,10 +136,17 @@ public static class LocalApi
         {
             var caller = callers.Classify(channel, fresh: true);
             // Phase 1 is grantless (owner, Dec 15): any of the owner's agent sessions may convert any other session on this machine, as
-            // fleet headless or the MCP tool; a session in a turn is refused by the conversion itself. Audited, or refused.
+            // fleet headless or the MCP tool, here or on another host of the account (Target); a session in a turn is refused by the
+            // conversion itself. Audited by the host that converts.
             if (op == SessionHeadless.Op && channel is LocalChannel && caller.Kind == CallerKind.Agent && credentials?.Of(channel) is { Kind: "session" } converter)
             {
-                return await sessions.ConvertToHeadlessAsync(SessionService.HeadlessId(data), audit, "local", credentials.PrincipalOf(converter),
+                var asked = SessionService.HeadlessRequest(data);
+                if (asked.Target is { } target)
+                {
+                    if (sessions.RemoteHeadless is not { } remote) { return new ToHeadlessResult(ToHeadlessOutcome.Refused, "remote-unavailable"); }
+                    if (remote.IsRemote(target)) { return await remote.SendAsync(converter, asked.Id, target, CancellationToken.None); }
+                }
+                return await sessions.ConvertToHeadlessAsync(asked.Id, audit, "local", credentials.PrincipalOf(converter),
                     converter.Chain, converter.Session, agent: true);
             }
             // Convert to headless also from the person's own terminal (agent-bridge-host fleet headless), as session.stop is.

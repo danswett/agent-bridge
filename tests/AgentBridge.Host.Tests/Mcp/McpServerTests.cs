@@ -329,6 +329,7 @@ public sealed class McpServerTests
     [InlineData("convert_to_headless", "{}")]
     [InlineData("convert_to_headless", """{"session_id":"0123456789abcdef"}""")]
     [InlineData("convert_to_headless", """{"session_id":"11111111-1111-4111-8111-111111111111","force":true}""")]
+    [InlineData("convert_to_headless", """{"session_id":"11111111-1111-4111-8111-111111111111","machine":"Some-Name"}""")]
     [InlineData("end_agent_session", """{"session_id":"0123456789abcdef"}""")]
     [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","request":"not-a-uuid"}""")]
     [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111 "}""")]

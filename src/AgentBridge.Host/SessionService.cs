@@ -63,6 +63,9 @@ public sealed partial class SessionService
     public Func<bool> LoadEnabled { get; init; } = () => true;
     public LoadService? Load { get; init; }
     internal FleetAutoLaunch? FleetAutoLaunch { get; set; }
+    // Convert to headless on another host of the account: this host's sender, and the receiver serving other hosts' requests.
+    internal Lite.FleetRemoteHeadlessSender? RemoteHeadless { get; set; }
+    internal FleetRemoteHeadless? FleetRemoteHeadless { get; set; }
     internal void PublishLaunchAlias(string principal, string request, LaunchRequest source, LaunchResult result) => launcher?.PublishAlias(principal, request, source, result);
     internal void ObserveAgentLaunches(AgentPipeLaunch launches, AgentLaunchGate gate)
     {
@@ -395,7 +398,9 @@ public sealed partial class SessionService
                 if (ClearInput is null) { return new ClearInputResult(ClearInputOutcome.Refused, "this host cannot clear input boxes"); }
                 return source.Get(clearRequest.Id) is null ? new ClearInputResult(ClearInputOutcome.Refused, "no such session") : await ClearInput(clearRequest);
             case SessionHeadless.Op:
-                return await ConvertToHeadlessAsync(HeadlessId(data), actionAudit, Direct(channel) ? "local" : "in",
+                // Another host is reached only by an agent session's credential (LocalApi), never by a person's channel here.
+                if (HeadlessRequest(data).Target is not null) { return new ToHeadlessResult(ToHeadlessOutcome.Refused, "scope"); }
+                return await ConvertToHeadlessAsync(HeadlessRequest(data).Id, actionAudit, Direct(channel) ? "local" : "in",
                     Direct(channel) ? "person:local" : $"person:{channel.PeerId}", [], self: null);
             case AgentSignIn.Start:
                 return SignInEntrypointApproved && SignIn is not null ? SignIn.Start(channel, data)
@@ -430,6 +435,8 @@ public sealed partial class SessionService
                 return await FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data, secure.Closed);
             case FleetRemoteEnd.Op when FleetRemoteEnd is not null && channel is SecureChannel secure:
                 return await FleetRemoteEnd.ReceiveAsync(Lite.LiteChannel.Of(secure), data);
+            case FleetRemoteHeadless.Op when FleetRemoteHeadless is not null && channel is SecureChannel secure:
+                return await FleetRemoteHeadless.ReceiveAsync(Lite.LiteChannel.Of(secure), data);
             case FleetAutoLaunch.Op when FleetAutoLaunch is not null && channel is SecureChannel secure:
                 return await FleetAutoLaunch.ProbeAsync(Lite.LiteChannel.Of(secure), data);
             case Lite.LiteKill.Op when LiteKill is not null && channel is SecureChannel secure:
@@ -970,20 +977,21 @@ public sealed partial class SessionService
     // in chunks, which keeps the relay's bulk lane cheap (design §4.6).
     static bool Direct(IProtocolChannel channel) => channel is AgentBridge.Local.LocalChannel;
 
-    internal static string HeadlessId(JsonElement data) =>
-        data.ValueKind == JsonValueKind.Object && data.Deserialize<ToHeadlessRequest>(ProtocolJson.Options) is { Id: { Length: > 0 and <= 256 } id } ? id
+    internal static ToHeadlessRequest HeadlessRequest(JsonElement data) =>
+        data.ValueKind == JsonValueKind.Object && data.Deserialize<ToHeadlessRequest>(ProtocolJson.Options) is { Id: { Length: > 0 and <= 256 } } request
+            && request.Target is null or { Length: > 0 and <= 64 } ? request
         : throw new ArgumentException("session.to-headless needs a session id");
 
-    // Convert to headless with an audit row before and after, as session.stop has. A person's conversion goes ahead when its row cannot
-    // be written (counted, as a person's End is); an agent's (auditRequired) is refused. self: the calling agent's own session, refused.
+    // Convert to headless with an audit row before and after, as session.stop has; a row that cannot be written never refuses it.
+    // self: the calling agent's own session, refused. request: the remote sender's id, so both hosts' rows name the same request.
     internal async Task<ToHeadlessResult> ConvertToHeadlessAsync(string id, AgentAuditLog? audit, string direction, string principal, string[] chain,
-        string? self, bool agent = false)
+        string? self, bool agent = false, string? request = null)
     {
         static ToHeadlessResult Refused(string reason) => new(ToHeadlessOutcome.Refused, reason);
         if (ToHeadless is null) { return Refused("this host cannot convert sessions to headless"); }
         if (source.Get(id) is not { } session) { return Refused("no such session"); }
         if (self is not null && string.Equals(session.Id, self, StringComparison.OrdinalIgnoreCase)) { return Refused("own-session"); }
-        var request = Guid.NewGuid().ToString("D");
+        request ??= Guid.NewGuid().ToString("D");
         AgentAuditEntry Row(string outcome, string reason) => new(direction, request, principal, chain, SessionHeadless.Op, session.Id, outcome, reason);
         // Owner (Dec 14): never refused for the host's own bookkeeping. A failed row is logged or counted and the conversion goes ahead.
         void Unaudited()
@@ -1003,7 +1011,7 @@ public sealed partial class SessionService
     }
 
     [System.Text.RegularExpressions.GeneratedRegex("^[a-z][a-z-]{0,47}$")]
-    private static partial System.Text.RegularExpressions.Regex ReasonCode();
+    internal static partial System.Text.RegularExpressions.Regex ReasonCode();
 
     // attachment.*: the files a reply will carry, held for the device that sends them. A check
     // that fails fails the request, with the reason.

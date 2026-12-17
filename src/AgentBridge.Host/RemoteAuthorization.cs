@@ -15,7 +15,9 @@ public sealed class RemoteAuthorization : IDisposable
         // #5551 S3 row 2: a target host revalidating, at its start slot, a launch this host forwarded; the same channel rule as the kill.
         Lite.LaunchSlotResponder.Op,
         // G9: a host of this account launching under a grant; the receiver judges the same channel rule and its own grant.
-        FleetAutoLaunch.Op, FleetRemoteLaunch.Op, FleetRemoteEnd.Op];
+        FleetAutoLaunch.Op, FleetRemoteLaunch.Op, FleetRemoteEnd.Op,
+        // An agent session of this account converting a session here to headless (Phase 1, grantless); the receiver judges the signed subject.
+        FleetRemoteHeadless.Op];
     static readonly HashSet<string> PersonOperations =
     [
         .. Reads, Ops.SessionsFocus, Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, SessionWindows.Show, SessionInput.Clear, SessionHeadless.Op, DisplayTitles.Op,

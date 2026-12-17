@@ -938,7 +938,7 @@ server also derives tools from the accepted session principal and scope: `read`,
 and `read+reply+launch` expose `read_inbox`, `get_launch_options`, `list_fleet_sessions`
 and `find_fleet_session`; only `read+reply+launch` additionally exposes `launch_agent_session`,
 `end_agent_session`, `read_launch_result`, `resume_agent_session` and `wait_for_launch`.
-`convert_to_headless {session_id}` (full UUID) maps to `session.to-headless`; it is listed for an
+`convert_to_headless {session_id, machine?}` (full UUID; machine an exact device id, sent as `target`) maps to `session.to-headless`; it is listed for an
 accepted session principal whose `hello` names `sessions.to-headless`, and answers
 `{id, outcome, reason?}` with `converted`, `refused` or `unknown` (no answer; look at the session).
 `find_fleet_session` with `name` (and optionally `machine`, nothing else) is the

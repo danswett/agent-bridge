@@ -16,6 +16,7 @@ public static class FleetActionEnvelope
 {
     public const string LaunchAction = "fleet.launch";
     public const string EndAction = "fleet.end";
+    public const string HeadlessAction = "session.to-headless";
     public const int MaxLifetimeSeconds = 120;
     const int MaxBody = 2048;
     static readonly byte[] Domain = Framing.Label("agent-bridge fleet action envelope v1");
@@ -62,7 +63,7 @@ public static class FleetActionEnvelope
         { throw Bad(); }
         var body = Read(raw);
         var remaining = body.ExpiresAt - now;
-        if (!raw.AsSpan().SequenceEqual(Write(body)) || !Shape(body) || body.Action != expectedAction || expectedAction is not (LaunchAction or EndAction)
+        if (!raw.AsSpan().SequenceEqual(Write(body)) || !Shape(body) || body.Action != expectedAction || expectedAction is not (LaunchAction or EndAction or HeadlessAction)
             || body.Account != expectedAccount || body.SourceDevice != expectedSource || body.Audience != expectedAudience
             || remaining <= TimeSpan.Zero || remaining > TimeSpan.FromSeconds(MaxLifetimeSeconds)) { throw Bad(); }
         return body;

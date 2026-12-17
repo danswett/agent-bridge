@@ -641,7 +641,9 @@ public sealed class AgentLiteKillTests : IDisposable
         Assert.Single(System.Text.RegularExpressions.Regex.Matches(authorization, @"FleetRemoteLaunch\.Op"));
         // #7172: fleet.end from another host is a host role's op the same way, served from a SecureChannel only.
         Assert.Single(System.Text.RegularExpressions.Regex.Matches(authorization, @"FleetRemoteEnd\.Op"));
-        Assert.Contains("FleetRemoteLaunch.Op, FleetRemoteEnd.Op];", authorization);
+        Assert.Contains("FleetRemoteLaunch.Op, FleetRemoteEnd.Op,", authorization);
+        // An agent's remote headless conversion is a host role's op the same way.
+        Assert.Contains("FleetRemoteHeadless.Op];", authorization);
         var service = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "SessionService.cs"));
         Assert.Contains("FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data, secure.Closed)", service);
         Assert.Contains("case FleetRemoteEnd.Op when FleetRemoteEnd is not null && channel is SecureChannel secure:", service);
