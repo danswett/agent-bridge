@@ -40,6 +40,8 @@ public static class KeeperCommand
         try { launch = KeeperArguments.Parse(rest); }
         catch (ArgumentException e) { error.WriteLine($"keeper: {e.Message}"); return 2; }
         if (!OperatingSystem.IsWindows()) { error.WriteLine("keeper: Windows only"); return 2; }
+        HostLog.OpenFile(Path.Combine(root, profile, "logs", "host.log"));
+        error = new KeeperLog(error, launch.RequestId);
 
         // Held for the life of the process, never disposed here: closing the keeper's own kill-on-close job ends the keeper itself.
         Job = KeeperRuntimeJob.Create();
@@ -89,6 +91,9 @@ public static class KeeperCommand
                         var copilot = new CopilotAcpAdapter(new AcpClient(runtime), launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
                         (adapter, sessionId, resumeFailure) = (copilot, () => copilot.SessionId, () => copilot.ResumeFailure);
                         forms = new KeeperQuestionReports(launch.RequestId, sessionId, copilot.RuntimeEpoch, () => link.Current, error.WriteLine);
+                        // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent.
+                        // (Copilot's adapter reports its running turn; the Codex adapter does not yet, so a Codex keeper has no such watch.)
+                        _ = KeeperWatch.RunAsync(() => copilot.Running, () => DateTimeOffset.UtcNow, error.WriteLine, KeeperWatch.Every, KeeperWatch.After, linked.Token);
                     }
                     linking = link.RunAsync(linked.Token);
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's

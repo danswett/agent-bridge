@@ -20,7 +20,7 @@ static class RunnerPoolPolicy
         permissions:
           actions: read
         outputs:
-          shards: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}
+          shards: ${{ steps.runner-pool.outcome == 'success' && !contains(github.event.pull_request.labels.*.name, 'fixes-main') && steps.runner-pool.outputs.shards || '[]' }}
           ubuntu-product: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.ubuntu-product || '[]' }}
         steps:
           - id: pool-credentials
