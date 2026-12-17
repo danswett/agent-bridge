@@ -44,7 +44,7 @@ private enum P1 {
     }
 }
 
-private func keyring(_ records: MemoryRecords, _ device: NoiseKeyPair, _ store: MemoryAccountKeyStore = MemoryAccountKeyStore()) -> AccountKeyring { AccountKeyring(records: records, device: device, account: P1.account, store: store) }
+private func keyring(_ records: any AccountRecords, _ device: NoiseKeyPair, _ store: MemoryAccountKeyStore = MemoryAccountKeyStore()) -> AccountKeyring { AccountKeyring(records: records, device: device, account: P1.account, store: store) }
 
 @Test func thePWAKeyringVectorsMatchAndOnlyACanonicalManifestForThisAccountReads() throws {
     let manifest = try #require(AccountKeyP1.read(P1.pending, account: P1.account))
