@@ -78,7 +78,9 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           INPUT_PR: ${{ inputs.pr }}
-          MERGE_STEP: ${{ vars.MERGE_STEP }}
+          # The one definition of "on", the expression the group above and merge-rule.yml's head lock use, handed over as on or
+          # off: expressions compare ignoring case and the script's test doesn't, so `ON` brought head locks back while this armed.
+          MERGE_STEP: ${{ vars.MERGE_STEP == 'on' && 'on' || 'off' }}
         run: |
           set -euo pipefail
           owner=${GITHUB_REPOSITORY%/*} name=${GITHUB_REPOSITORY#*/}
@@ -87,6 +89,9 @@ jobs:
           merge='mutation($id: ID!, $head: GitObjectID!) { mergePullRequest(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { clientMutationId } }' \
           disable='mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }' \
           fresh='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: "refs/heads/main") { target { oid ... on Commit { status { context(name: "merge-rule-generation") { state description } } } } } } }'
+          # A pull request green by the rule that the merge step could not merge is named in the job summary with GitHub's
+          # reason, each run it stays so; no comment is posted, and one pull request never fails the job.
+          unmerged() { echo "- #$1 is green by the merge rule but was not merged at $2: $3" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
           # Acts on one verdict: merges or arms only on arm-check's yes, pinned to the head it names.
           act() {
             local pr=$1 id=$2 armed=$3 state=$4 rc=$5 out=$6 oid=$7 main=${8:-} generation=${9:-} head err now
@@ -104,7 +109,16 @@ jobs:
                 echo "#$pr disarmed at $oid: the merge step merges, not GitHub's auto-merge"
               fi
               [ "$rc" -eq 0 ] && [ -n "$head" ] || return 0
-              if [ "$state" != CLEAN ] && [ "$state" != UNSTABLE ]; then echo "#$pr waiting at $head: $state"; return 0; fi
+              if [ "$state" != CLEAN ] && [ "$state" != UNSTABLE ]; then
+                # UNKNOWN is GitHub still computing. Any other state waits on a person (a conflict, an unresolved thread), and
+                # nothing arms here to merge it later, so it is said: a conflict as a warning, every run.
+                case "$state" in
+                  UNKNOWN) echo "#$pr waiting at $head: $state"; return 0 ;;
+                  DIRTY) echo "::warning::#$pr not merged at $head: it conflicts with main (DIRTY)" ;;
+                  *) echo "#$pr waiting at $head: $state" ;;
+                esac
+                unmerged "$pr" "$head" "GitHub's merge state is $state"; return 0
+              fi
               [[ "$main" =~ ^[0-9a-f]{40}$ ]] && [[ "$generation" =~ ^[0-9a-f]{64}$ ]] \
                 || { echo "::warning::#$pr not merged at $head: the snapshot names no main commit or generation"; return 1; }
               # One read: main's head now, and its merge-rule-generation checkpoint (the generation arm-check matched).
@@ -115,7 +129,7 @@ jobs:
                 echo "#$pr not merged at $head: main or its generation moved since the verdict was read ($main $generation, now $now)"; return 0
               fi
               if err=$(gh api graphql -f id="$id" -f head="$head" -f query="$merge" 2>&1); then echo "#$pr merged at $head on main $main"
-              else echo "::warning::#$pr not merged at $head: $err"; fi
+              else echo "::warning::#$pr not merged at $head: $err"; unmerged "$pr" "$head" "GitHub refused the merge: ${err%%$'\n'*}"; fi
               return 0
             fi
             if [ "$rc" -ne 0 ] || [ -z "$head" ]; then

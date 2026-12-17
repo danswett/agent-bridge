@@ -5,9 +5,9 @@ using YamlDotNet.RepresentationModel;
 namespace AgentBridge.Quality.Tests;
 
 /// <summary>
-/// auto-arm.yml (owner, Dec 11): arms only on a clean arm-check, never merges, stays dormant until
-/// AUTO_ARM_ENABLED is true, and holds a write token only in the job that arms, minted after main's
-/// build, for same-repository pull requests only. It never checks out or runs a pull request's code.
+/// auto-arm.yml (owner, Dec 11): arms, or merges a head already clean, only on a clean arm-check; with MERGE_STEP on it
+/// is the merge step and never arms. Dormant until AUTO_ARM_ENABLED is true. It holds a write token only in the job that
+/// acts, minted after main's build, for same-repository pull requests only, and never checks out or runs a pull request's code.
 /// </summary>
 public class AutoArmWorkflowTests
 {
@@ -228,7 +228,7 @@ public class AutoArmWorkflowTests
         string armed, string state, bool yes, string mainNow, string snapshotMain, string calls, bool succeeds, string logged)
     {
         var step = Steps(Jobs).Single(s => s.Step.Children.ContainsKey("name") && Scalar(s.Step, "name").StartsWith("Merge, arm or disarm", StringComparison.Ordinal)).Step;
-        Assert.Equal("${{ vars.MERGE_STEP }}", Scalar((YamlMappingNode)step.Children[new YamlScalarNode("env")], "MERGE_STEP"));
+        Assert.Equal("${{ vars.MERGE_STEP == 'on' && 'on' || 'off' }}", Scalar((YamlMappingNode)step.Children[new YamlScalarNode("env")], "MERGE_STEP"));
         var script = Scalar(step, "run").ReplaceLineEndings("\n");
         const string Stub = """
             exec 3>&1
@@ -247,7 +247,7 @@ public class AutoArmWorkflowTests
         start.ArgumentList.Add((Stub + script[..script.IndexOf("arm_one() {", StringComparison.Ordinal)]
             + $"owner=danswett name=agent-bridge; act 7 PR_x {armed} {state} {(yes ? 0 : 1)} \"$VERDICT\" {Oid} \"$SNAPSHOT_MAIN\" \"$SNAPSHOT_GENERATION\"").ReplaceLineEndings("\n"));
         foreach (var (key, value) in new Dictionary<string, string> { ["GITHUB_REPOSITORY"] = "danswett/agent-bridge", ["MERGE_STEP"] = "on",
-            ["MAIN_NOW"] = mainNow, ["SNAPSHOT_MAIN"] = snapshotMain == "none" ? "" : snapshotMain.Length > 0 ? snapshotMain : Main,
+            ["GITHUB_STEP_SUMMARY"] = "", ["MAIN_NOW"] = mainNow, ["SNAPSHOT_MAIN"] = snapshotMain == "none" ? "" : snapshotMain.Length > 0 ? snapshotMain : Main,
             ["SNAPSHOT_GENERATION"] = snapshotMain == "none" ? "" : Generation,
             ["VERDICT"] = yes ? $"arm: yes head={Oid}" : "arm: no reason=merge-rule success on x was judged against generation a, not main's current b" })
             start.Environment[key] = value;
@@ -266,7 +266,7 @@ public class AutoArmWorkflowTests
     const string Moved = "fedcbafedcbafedcbafedcbafedcbafedcbafedc";
 
     // act() once, as arm_one calls it (the snapshot's main and generation included), against a gh that records each call
-    // and fails the kinds named in failing. A null mergeStep leaves the variable unset.
+    // and fails the kinds named in failing. A null mergeStep leaves it unset. Its own job summary's lines follow the log, marked SUMMARY.
     static (string Calls, bool Succeeded, string Output) Act(string? mergeStep, string armed, string state, string verdict,
         string mainNow = Judged, string failing = "", string error = "GraphQL: refused", string snapshotOid = Oid)
     {
@@ -288,14 +288,17 @@ public class AutoArmWorkflowTests
         start.ArgumentList.Add("-c");
         start.ArgumentList.Add((Stub + script[..script.IndexOf("arm_one() {", StringComparison.Ordinal)]
             + $"owner=danswett name=agent-bridge; act 7 PR_x {armed} {state} {(verdict.StartsWith("arm: yes", StringComparison.Ordinal) ? 0 : 1)} \"$VERDICT\" {snapshotOid} {Main} {Generation}").ReplaceLineEndings("\n"));
+        var summary = Path.GetTempFileName();
         foreach (var (key, value) in new Dictionary<string, string> { ["GITHUB_REPOSITORY"] = "danswett/agent-bridge", ["MAIN_NOW"] = mainNow,
-            ["ACT_FAILING"] = failing, ["ACT_ERROR"] = error, ["VERDICT"] = verdict })
+            ["ACT_FAILING"] = failing, ["ACT_ERROR"] = error, ["VERDICT"] = verdict, ["GITHUB_STEP_SUMMARY"] = summary.Replace('\\', '/') })
             start.Environment[key] = value;
         start.Environment.Remove("MERGE_STEP");
         if (mergeStep is not null) start.Environment["MERGE_STEP"] = mergeStep;
         using var process = System.Diagnostics.Process.Start(start)!;
         var output = process.StandardOutput.ReadToEnd();
         process.WaitForExit();
+        output += string.Concat(File.ReadAllLines(summary).Select(l => $"SUMMARY {l}\n"));
+        File.Delete(summary);
         return (string.Join(" ", output.Split('\n').Where(l => l.StartsWith("CALL ", StringComparison.Ordinal)).Select(l => l.Split(' ')[1])), process.ExitCode == 0, output);
     }
 
@@ -313,6 +316,56 @@ public class AutoArmWorkflowTests
         Assert.True(succeeded);
         Assert.Contains($"::warning::#7 not merged at {Oid}: {refusal}", output, StringComparison.Ordinal);
         Assert.DoesNotContain("#7 merged", output, StringComparison.Ordinal);
+        Assert.Contains($"SUMMARY - #7 is green by the merge rule but was not merged at {Oid}: GitHub refused the merge: {refusal}\n", output, StringComparison.Ordinal);
+    }
+
+    // Nothing arms under the merge step, so a green pull request GitHub won't merge waits on a person: each run names it in
+    // the job summary, a conflict as a warning too. UNKNOWN (GitHub still computing) and a refusal by the rule are not that.
+    [Theory]
+    [InlineData("DIRTY", true, true, true)]
+    [InlineData("BLOCKED", true, false, true)]
+    [InlineData("UNKNOWN", true, false, false)]
+    [InlineData("DIRTY", false, false, false)]
+    [InlineData("CLEAN", true, false, false)]
+    public void With_the_merge_step_on_a_green_pull_request_that_cannot_merge_is_named_each_run(string state, bool yes, bool warned, bool named)
+    {
+        var (calls, succeeded, output) = Act("on", "false", state, yes ? $"arm: yes head={Oid}" : "arm: no reason=hold label 'hold'");
+
+        Assert.Equal((state == "CLEAN" ? "ref merge" : "", true), (calls, succeeded));
+        Assert.Equal(warned, output.Contains($"::warning::#7 not merged at {Oid}: it conflicts with main (DIRTY)\n", StringComparison.Ordinal));
+        Assert.Equal(named ? new[] { $"SUMMARY - #7 is green by the merge rule but was not merged at {Oid}: GitHub's merge state is {state}" } : [],
+            output.Split('\n').Where(l => l.StartsWith("SUMMARY ", StringComparison.Ordinal)).ToArray());
+    }
+
+    // One definition of "the merge step is on", vars.MERGE_STEP == 'on', read nowhere else in either workflow: the script is
+    // handed its result, so no spelling brings merge-rule's head locks back while this workflow still arms. Expressions
+    // compare ignoring case and can't do otherwise, so ON is on in all four places; a space or `true` is on in none.
+    [Theory]
+    [InlineData("on", true)]
+    [InlineData("ON", true)]
+    [InlineData("On", true)]
+    [InlineData(" on", false)]
+    [InlineData("on ", false)]
+    [InlineData("true", false)]
+    [InlineData("off", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void Every_spelling_of_MERGE_STEP_turns_the_merge_step_and_the_head_lock_on_together_or_neither(string? spelling, bool on)
+    {
+        var mergeRule = (YamlMappingNode)Load("merge-rule.yml")["jobs"]["evaluate"];
+        foreach (var text in new[] { Raw, File.ReadAllText(Path.Combine(Root, ".github", "workflows", "merge-rule.yml")) })
+            Assert.Equal((2, 2), (Regex.Matches(text, @"vars\.MERGE_STEP == 'on'").Count, Regex.Matches(text, @"vars\.MERGE_STEP\b").Count));
+        var github = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            { ["vars.MERGE_STEP"] = spelling, ["github.event_name"] = "status", ["github.event.sha"] = "head-a", ["github.event.pull_request.number"] = "7" };
+        string Value(YamlNode node, string key) => (string)MergeRuleTests.IfExpression.Value(Scalar(node, key).Trim()[3..^2], github)!;
+        var steps = Steps((YamlMappingNode)Load("merge-rule.yml")["jobs"]).Concat(Steps(Jobs)).Where(s => s.Step.Children.ContainsKey("env")).Select(s => s.Step["env"]).ToList();
+
+        var handed = Value(steps.Single(e => ((YamlMappingNode)e).Children.ContainsKey("MERGE_STEP")), "MERGE_STEP");
+        Assert.Equal(on ? "on" : "off", handed);
+        Assert.Equal(on ? "ref merge" : "merge", Act(handed, "false", "CLEAN", $"arm: yes head={Oid}").Calls);
+        Assert.Equal(on ? "merge-step" : "auto-arm-7", Value(Jobs["arm"]["concurrency"], "group"));
+        Assert.Equal(on ? "merge-rule-head-head-a" : "merge-rule", Value(mergeRule["concurrency"], "group"));
+        Assert.Equal(on ? "head-a" : "", Value(steps.Single(e => ((YamlMappingNode)e).Children.ContainsKey("LOCKED_HEAD")), "LOCKED_HEAD"));
     }
 
     // The merge is pinned to the head arm-check judged, whatever head the snapshot's other fields name, so a head that
