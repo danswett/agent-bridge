@@ -18,6 +18,7 @@ public sealed class LaunchSlotResponder(AgentCredentials credentials, ILiteMode 
     public static readonly TimeSpan Retention = TimeSpan.FromMinutes(15);
     internal const int MaxForwards = 4096, MaxNonces = 4096;
     readonly TimeProvider time = clock ?? TimeProvider.System;
+    public Action<string>? Log { get; init; }
     readonly Func<int, AgentBridge.Host.Fleet.Grants.GrantProcessObservation> observed = observe ?? FleetGrantLaunch.Observe;
     readonly Dictionary<(string Target, Guid Request), Forward> forwards = [];
     readonly Dictionary<(string Peer, string Nonce), DateTimeOffset> answered = [];
@@ -44,43 +45,65 @@ public sealed class LaunchSlotResponder(AgentCredentials credentials, ILiteMode 
     // within its window and not seen before, is refused with the one fixed code and nothing is signed.
     internal JsonElement Answer(LiteChannel from, JsonElement data)
     {
-        if (from.Untrusted is not null || !Read(data, out var signed, out var point) || RequestOf(signed) is not { } request)
-        { throw Refused(); }
+        var id = "(unread)";
+        if (from.Untrusted is not null) { throw Refused("untrusted-peer"); }
+        if (!Read(data, out var signed, out var point) || RequestOf(signed) is not { } request) { throw Refused("unreadable-challenge"); }
+        id = request.ToString("N")[..8];
+        // Each refusal is the one fixed code on the wire; this host's log names which check refused it.
+        InvalidOperationException Refused(string cause)
+        {
+            Log?.Invoke($"fleet launch {id}: slot revalidation from {from.PeerId[..Math.Min(8, from.PeerId.Length)]} refused unavailable (cause={cause})");
+            return new(Unavailable);
+        }
         Forward? forward;
         lock (forwards) { forward = forwards.GetValueOrDefault((from.PeerId, request)); }
         var now = time.GetUtcNow();
-        if (forward is null || forward.Until <= now || forward.Binding.Account != from.Account) { throw Refused(); }
+        if (forward is null) { throw Refused("not-forwarded"); }
+        if (forward.Until <= now) { throw Refused("forward-expired"); }
+        if (forward.Binding.Account != from.Account) { throw Refused("account-mismatch"); }
         LaunchSlotChallenge challenge;
         try { challenge = LaunchSlotRevalidation.VerifyChallenge(signed, point, forward.Binding, now); }
-        catch (Exception e) when (e is EnvelopeException or ArgumentException or FormatException) { throw Refused(); }
+        catch (EnvelopeException e) { throw Refused($"challenge-{e.Code}"); }
+        catch (Exception e) when (e is ArgumentException or FormatException) { throw Refused("challenge-invalid"); }
         lock (answered)
         {
             foreach (var old in answered.Where(n => n.Value <= now).Select(n => n.Key).ToArray()) { answered.Remove(old); }
-            if (answered.Count >= MaxNonces || !answered.TryAdd((from.PeerId, challenge.Nonce), challenge.ExpiresAt)) { throw Refused(); }
+            if (answered.Count >= MaxNonces) { throw Refused("nonces-full"); }
+            if (!answered.TryAdd((from.PeerId, challenge.Nonce), challenge.ExpiresAt)) { throw Refused("nonce-replayed"); }
         }
-        var result = Judge(forward);
+        var result = Judge(forward, out var judged);
+        if (judged is not null) { Log?.Invoke($"fleet launch {id}: slot revalidation answers unavailable (cause={judged})"); }
         // Making the key can wait on its file lock: the answer is sealed only if the result and window still hold afterward.
-        if (signer() is not { } sign || Judge(forward) != result) { throw Refused(); }
+        if (signer() is not { } sign) { throw Refused("no-signer"); }
+        if (Judge(forward) != result) { throw Refused("result-changed"); }
         var at = time.GetUtcNow();
         var answer = new LaunchSlotAnswer(challenge, new(at.UtcTicks - at.UtcTicks % TimeSpan.TicksPerMillisecond, TimeSpan.Zero), result);
-        if (!LaunchSlotRevalidation.InWindow(answer, at)) { throw Refused(); }
+        if (!LaunchSlotRevalidation.InWindow(answer, at)) { throw Refused("answer-outside-window"); }
         var sealedAnswer = LaunchSlotRevalidation.SealAnswer(answer, sign.Sign);
-        if (Judge(forward) != result || !LaunchSlotRevalidation.InWindow(challenge, time.GetUtcNow())) { throw Refused(); }
+        if (Judge(forward) != result) { throw Refused("result-changed"); }
+        if (!LaunchSlotRevalidation.InWindow(challenge, time.GetUtcNow())) { throw Refused("window-closed"); }
         return JsonSerializer.SerializeToElement(new { answer = new { body = sealedAnswer.Body, signature = sealedAnswer.Signature },
             signPoint = Codec.Base64Url(sign.Point) });
     }
 
     // Section 3: kill gate first; then the exact original credential and process. Only a verified end is caller-ended, a credential
-    // no longer held or permitted is policy, and evidence that cannot be read is unavailable.
-    string Judge(Forward f)
+    // no longer held or permitted is policy, and evidence that cannot be read is unavailable (`unavailable` names which, for the log).
+    string Judge(Forward f) => Judge(f, out _);
+    string Judge(Forward f, out string? unavailable)
     {
+        unavailable = null;
         if (!mode.On) { return "kill-switch"; }
         var c = f.Caller;
-        if (credentials.Problem is not null) { return Unavailable; }
-        if (!credentials.RootAlive(c.RootPid, c.RootStartUtc)) { return credentials.RootGone(c.RootPid, c.RootStartUtc) ? "caller-ended" : Unavailable; }
+        if (credentials.Problem is not null) { unavailable = "credentials-unreadable"; return Unavailable; }
+        if (!credentials.RootAlive(c.RootPid, c.RootStartUtc))
+        {
+            if (credentials.RootGone(c.RootPid, c.RootStartUtc)) { return "caller-ended"; }
+            unavailable = "caller-unconfirmed";
+            return Unavailable;
+        }
         // The incarnation check above allows a second of start-time slack; the process must also be the exact one seen at the forward.
         if (observed(c.RootPid) is not { Status: AgentBridge.Host.Fleet.Grants.GrantProcessStatus.Live, Instance: { } now } || now.StartedAt != f.Started)
-        { return Unavailable; }
+        { unavailable = "caller-process-unobserved"; return Unavailable; }
         if (credentials.Held(c.Id) is not { } held || held.Session != c.Session || held.RootPid != c.RootPid || held.RootStartUtc != c.RootStartUtc)
         { return "policy"; }
         var s = f.Binding.Subject;
@@ -112,6 +135,4 @@ public sealed class LaunchSlotResponder(AgentCredentials credentials, ILiteMode 
         }
         catch (JsonException) { return null; }
     }
-
-    static InvalidOperationException Refused() => new(Unavailable);
 }

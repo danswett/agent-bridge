@@ -178,7 +178,11 @@ Initialization or marker-write failure refuses before typing.
 2. The same live key and hashes return the stored state without delivery. The same
    key with different hashes returns `requestReused`; a released or expired key may
    be acquired again with a fresh generation. Full or unavailable storage refuses
-   before typing; it never falls back to memory.
+   before typing; it never falls back to memory. A file another process holds for a
+   moment is opened again for a bounded wait (the marker's atomic replace too), and a
+   profile lock that cannot be taken holds only that call: neither has read or written
+   anything, so neither latches the ledger (#7789). A failure inside a transaction
+   that outlasts the wait still holds every later transaction until the host restarts.
 3. `Complete(key, generation, outcome)` appends `delivered` or `unconfirmed` only if
    the active generation still matches. Repeating the same completion is
    idempotent and returns its persisted outcome. A later read-only confirmation may

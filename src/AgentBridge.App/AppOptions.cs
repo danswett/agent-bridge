@@ -87,8 +87,14 @@ static class Paths
 
 static class CrashLog
 {
-    // The app's own diagnostics journal (#737) also records only exception type and frames.
-    internal static readonly Lazy<DiagnosticsJournal> Journal = new(() => new DiagnosticsJournal(TimeProvider.System, Path.Combine(Paths.AppData, "diagnostics-journal.jsonl")));
+    // #7765: the app's own frames are named in a crash report only once the app has handed over its own assembly;
+    // without this they all read as external, here and in the app's journal alike.
+    static CrashLog() => AgentBridge.App.Core.Feedback.CrashFrames.Trust(typeof(CrashLog).Assembly);
+
+    // The app's own diagnostics journal (#737) also records only exception type and frames; this profile's (AppJournal).
+    // Set as the options are read: a Velopack hook or update helper, which has no profile, writes the default one.
+    internal static string Profile { get; set; } = "default";
+    internal static readonly Lazy<DiagnosticsJournal> Journal = new(() => new DiagnosticsJournal(TimeProvider.System, Path.Combine(Paths.AppData, AppJournal.FileName(Profile))));
 
     // A XAML failure surfaces only as 0xC000027B in Microsoft.UI.Xaml.dll with the real
     // exception lost (S3), so every unhandled exception is written down first.

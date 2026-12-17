@@ -797,10 +797,24 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(("agent:user (Sender)", "fyi", "first line", 15L),
             (message.Sender, message.Priority, message.Preview, message.AgeSeconds));
         Assert.Equal(System.Text.Encoding.UTF8.GetByteCount("first line second line"), message.SizeBytes);
+        Assert.Null(message.Owner);
         Assert.Equal(writes, f.Disk.Count);
         Assert.Empty(f.Sent);
         Assert.Equal(LaneResult.HandedOff, await f.Next());
         Assert.Empty(f.Scheduler.ReadQueue("target").Messages);
+    }
+
+    [Fact]
+    public void Queue_reads_mark_only_the_owners_own_entries_as_the_owner()
+    {
+        using var f = new Fake();
+        var (owner, agent) = (Guid.NewGuid().ToString(), Guid.NewGuid().ToString());
+        f.Scheduler.Enqueue("target", new("agent:user (Owner)", owner, null, f.Clock.GetUtcNow(), "urgent", 0), "steer", DeliveryClass.Owner);
+        // The envelope's display text claims the owner; only the lane's own class decides.
+        f.Scheduler.Enqueue("target", new("agent:user (Owner)", agent, null, f.Clock.GetUtcNow(), "normal", 0), "claims", DeliveryClass.Agent);
+        var messages = f.Scheduler.ReadQueue("target").Messages;
+        Assert.True(messages.Single(m => m.Request == owner).Owner);
+        Assert.Null(messages.Single(m => m.Request == agent).Owner);
     }
 
     [Fact]

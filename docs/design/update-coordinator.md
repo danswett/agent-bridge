@@ -83,14 +83,41 @@ departure edits the canonical document in the same pull request.
 CHANGES for the owner's approval (none is approved by the relayed "Finish it"):
 - **C1** the hostw artifact becomes one single-file bundle for every machine, carrying the
   `[slot-apply-v1] [slot-entry-v1] [coordinator-v1]` FileDescription marker. The marker alone must
-  change nothing on the legacy path (see the wiring row).
+  change nothing on the legacy path (see the wiring row). Images with the stable entry's repair and
+  fallback (#7822) also lead with `[slot-repair-v1]` (#7990), which only the re-bootstrap (D3a) reads.
 - **C2** with the setting on, the app applies through the coordinator and slots, not `InPlaceHandoff`.
 - **C3** with the setting on, D3c preserves the hosts (no stop) and bypasses the legacy file-replacement and departure gates.
 - **C4** with the setting on, a running slot reports its own version, so app and host may differ until the host restarts onto the installed files.
-- **C5** host-side native install refuses when the setting is on or a slot layout exists; keyed to
-  those, never to the marker alone. Implemented by `SlotLayout.RefusesNativeApply` (AgentBridge.Local, which also
+- **C5** host-side native install refuses when the setting is on or a slot is active (`active-slot.json`);
+  keyed to those, never to the marker alone, and not to the bootstrap ledger (`stable-entry.json`)
+  alone, because with no pointer the root aliases resolve `current\`, which is then what runs
+  (#7820). Implemented by `SlotLayout.RefusesNativeApply` (AgentBridge.Local, which also
   holds the setting's one reader) in both of `HostUpdates`' apply paths.
 - **C6** the activation setting itself.
+- **Turning it off** (#7820) is `HostManager.DeactivateSlotsAsync`, behind the same person-only
+  guard as turning it on, and refused while an update transaction is recorded or unreadable. It
+  turns the setting off first, so no slot install begins; removes the pointer as the recovery's
+  legacy rollback does (`SlotPointer.RestoreLegacy`, its generation kept as the high-water mark);
+  and restarts each profile's running host through the root alias, which now resolves `current\`.
+  The logon tasks and the Run entry already go through the root aliases, so nothing is
+  re-registered. The ledger and the aliases stay, so turning it on again needs no new bootstrap.
+  A host that cannot be restarted is reported and moves at its next restart. The app itself moves
+  at its next restart.
+- **Turning it on** is `HostManager.ActivateSlotsAsync`, behind the same person-only guard, and
+  Settings' "Install updates beside running sessions" switch calls it (off, the switch calls
+  `DeactivateSlotsAsync` and reports a host it could not restart; it does not restart the app
+  itself). It holds the install lock and is refused while an install is under way or an update
+  transaction is recorded or unreadable. It restarts nothing: the next update installs into a
+  slot beside the running hosts, keepers and headless sessions, which keep running and move at
+  their next start. Set again while on, it stays on. A legacy install refused because another
+  process runs from the installation says to turn it on.
+- **From a terminal** (#8071's follow-up), `agent-bridge-hostw.exe slots on|off|status`, from the install root or
+  `current\`, calls the same two methods, so it has the same guard and refusals; `status` prints on or off, the
+  install root and the active slot. Exit 0 done, 4 refused (nothing written), 2 usage, 1 failed, 3 off but a running host was not
+  restarted onto current (hostw is not the app, so the host refuses its restart; the host moves at its next restart). In hostw because
+  the host does not carry App.Core; hostw joins its parent's console, and a pipe makes PowerShell wait for the exit code.
+  While it runs it is a launcher to `PackageProcesses.StateHolder` (it writes installation state); the host's verb
+  classifier (`NativeHostProcesses`) never sees it, as it reads only `agent-bridge-host` processes.
 
 Convergence of a running host onto newer installed files is `VersionSkewHeal`, not section E (E
 is the retry only): detection #2888, the pure decision #3981, the banner #4078 (merged Nov 23),
@@ -117,7 +144,7 @@ an install.
 | Situation | Behaviour |
 |---|---|
 | App on a newer slot than the running host | Expected with the setting on (C4). Banner only; `VersionSkewHeal` restarts the host once quiet; never an install. |
-| Pointer damaged or missing a slot | Stable entry fails closed, logs `stable-entry failed`, exits 1, no fallback to legacy once active. Recovery reads strict metadata without resolving the damaged payload. |
+| Pointer damaged or missing a slot | Stable entry repairs, then falls back (#7822): a slot that fails validation is moved aside and extracted again from its digest-checked cached package (never while any of its files is held); if that fails, the previous slot, then legacy `current\`, starts, each logged `stable-entry repair` or `stable-entry fallback`. With none usable it fails closed, logs `stable-entry failed`, exits 1. The coordinator's own pointer reads stay strict. A launch hashes each leased payload file once against the result of the last full verification, kept beside the slot as `<slot>.verified.json` and bound to its receipt and package length (#7823); without a matching one it takes the full verification. The root aliases come from the immutable first bootstrap (D3a), so an install activated with an older bootstrap fails closed until the person's **Update startup files** re-bootstraps it (D3a, #7990). |
 | Relay offers a release the host has halted | Refused at acceptance and at departure (Binding rules). |
 | `slot-apply-v1` fails before publication | Prior pointer and legacy payloads stay authoritative; the result keeps its step; held and visible; no automatic retry of the whole update. |
 | Apply fails | E only: at most three attempts, 1 s then 2 s backoff, only a known nonzero exit at `apply-completion` or a sharing or lock violation before publication; a repeated step, code or exit stops it. |
@@ -274,6 +301,30 @@ are checksum-bound copies, with repeat/interrupted preparation safe while legacy
 `current` stays intact. A missing pointer still routes to legacy. No pointer is
 published here; D3b/D3c must complete locator/coordinator and non-stopping handover
 before enabling activation. Existing ancestry/power-loss limitations remain.
+
+**Re-bootstrap (#7990).** An installation is *older* (`SlotMigration.Older`) when its running slot's hostw
+carries `[slot-repair-v1]` and a root alias is missing, lacks that marker, or differs from the ledger's image,
+or the ledger is missing or can't be read. The app's update banner then says "This installation's startup files predate the
+current updater" with one button, **Update startup files**, over a ready release and over an update that
+did not install (an interrupted press keeps updates refusing, so nothing may hide it); nothing
+re-bootstraps on a restart. The press (`SlotMigration.Rebootstrap`)
+proves, in order, or refuses naming the one action: a person, not an agent; no update installing
+(`.velopack_lock`) or migrating (`.migration.lock`); no update transaction recorded or unreadable; no
+slot launcher holding `.startup.lock` (each holds it shared from before its host starts until it ends, and
+the press holds it alone through the swap, so no host starts unseen; a launcher waits up to a minute); no
+state-holding host or launcher of this installation (`PackageProcesses.StateHolder`, the verbs of #7994;
+clients and apps don't block); a strict active pointer whose slot pins and matches its digest-checked
+cached package; a readable ledger; a closed, slot-apply-v1 image with `[slot-repair-v1]`; and root aliases
+that each match either that image or the ledger's (anything else, whatever lies beside it: reinstall). Each alias is staged as
+`<alias>.rebootstrap-new` and checksum-verified, then `File.Replace` moves the old image, running or
+not, to `<alias>.rebootstrap-old` and the copy into the alias in one step, so the alias is always the
+old or the verified new image; a copy that does not verify in place is replaced by the old image, never
+deleted first, a replace that lost the alias puts the backup back, and sharing violations are retried.
+Should the alias still go missing, the root stable entry (`SlotMigration.RestoreAliases`) puts it back
+from what was left beside it when that is the ledger's image or its own. The ledger is rewritten to the
+active target last. An interrupted press stays older and fails closed in preparation until pressed
+again, which finishes it; a current bootstrap is left as it is. Profiles, the store and sessions are
+never touched.
 
 ### D3b: slot-aware completion and installed identity, disabled
 

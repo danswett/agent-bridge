@@ -60,7 +60,7 @@ public class AppBrandTests
     // with the native modes it supplies (update-coordinator.md C1), which the updater checks.
     [Theory]
     [InlineData("AgentBridge.Host", "agent-bridge-host", "host", "")]
-    [InlineData("AgentBridge.HostLauncher", "agent-bridge-hostw", "host launcher", " [slot-apply-v1] [slot-entry-v1] [coordinator-v1]")]
+    [InlineData("AgentBridge.HostLauncher", "agent-bridge-hostw", "host launcher", " [slot-repair-v1] [slot-apply-v1] [slot-entry-v1] [coordinator-v1]")]
     [InlineData("AgentBridge.Injector", "agent-bridge-injector", "typing helper", "")]
     [InlineData("AgentBridge.Hook", "agent-bridge-host-hook", "agent hook", "")]
     [InlineData("AgentBridge.McpShim", "agent-bridge-mcp", "MCP shim", "")]

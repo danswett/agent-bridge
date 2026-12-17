@@ -32,6 +32,7 @@ public sealed partial class SlotPreparationTests
         var package = MigrationPackage("new");
         var starts = new List<ProcessStartInfo>();
         var request = SlotRequest(package);
+        Assert.Null(SlotActivation.Set(Root, true, () => null));
         var adapter = CoordinatorMode.SlotAdapter(request, HostwBundleTests.Target, _ => EntryDescription,
             _ => null, info => { starts.Add(info); return new SlotChild(); }, new FakeTimeProvider(Make.T0));
 
