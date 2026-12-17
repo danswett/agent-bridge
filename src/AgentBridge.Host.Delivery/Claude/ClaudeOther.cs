@@ -123,14 +123,34 @@ public static partial class ClaudeOther
         if (words.Length == 0) { return (null, null, $"\"{field.Name}\": the other answer is empty"); }
         if (words.Length > MaxWords) { return (null, null, $"\"{field.Name}\": an answer of your own longer than {MaxWords} characters cannot be checked on Claude's screen; shorten it, or answer at the machine"); }
         // Shown on a row and read back from it, so every character must be exactly one cell: then the row after typing is as
-        // long as the words, and "reads as the words" means what it says. Composer.Cells is -1 for anything of no known width (a
-        // combining or enclosing mark, a format or control character, an unassigned one) and counts two for a wide one (CJK,
-        // fullwidth, most symbols), so only cells == length passes; a surrogate (a pair is one character of two units, or half of
-        // one is none) and a private-use character are refused by name. By category alone, as this first was, a two-cell word was
-        // typed and only the read-back stopped it, which is not "refused before any key" (#7986 review, P1).
-        if (words.Any(c => char.IsSurrogate(c) || char.GetUnicodeCategory(c) == UnicodeCategory.PrivateUse) || AgentReplies.Composer.Cells(words) != words.Length)
+        // long as the words, and "reads as the words" means what it says. Refused before any key unless that is PROVED, and it
+        // is proved by where the character is, never by a table of widths. Twice a width check stood here and twice it let a
+        // two-cell word through to the keys, with only the read-back to stop it: first by category, then by Composer.Cells,
+        // whose table of wide ranges is partial and took a watch, an umbrella, a hot beverage and the angle brackets U+2329
+        // and U+232A for one cell each (#7986 review, P1, at 85ce16bc4 and again at c85306dff). A missed wide character
+        // admits; so nothing here depends on having listed them all. Composer.Cells stays as a second check only.
+        if (!words.All(OneCell) || AgentReplies.Composer.Cells(words) != words.Length)
         { return (null, null, $"\"{field.Name}\": this answer holds characters that cannot be checked on Claude's screen; answer at the machine"); }
         return (field, words, null);
+    }
+
+    // One display cell, for certain: printable ASCII, or a letter, digit, mark of punctuation or symbol in a block that holds
+    // no East Asian Wide or Fullwidth character at all (Latin-1 and Latin Extended-A and -B, Greek, Cyrillic and its
+    // supplement, the dashes, quotes, bullets and ellipsis of General Punctuation up to U+2027, and the currency signs).
+    // Within those, nothing that takes no cell: a combining or enclosing mark, a format character (the soft hyphen), a
+    // space other than the plain one, a control or an unassigned code. Everything else is refused whatever its width:
+    // other scripts, arrows, dingbats, emoji, fullwidth and halfwidth forms, surrogates, private use.
+    // (Some of what is admitted is East Asian "Ambiguous", which a console in an East Asian code page may draw two cells
+    // wide. That is not refused here; the read-back, which every send is held to, is what stops it there.)
+    static bool OneCell(char c)
+    {
+        if (c is >= ' ' and <= '~') { return true; }
+        if (c is not ((>= '¡' and <= 'ɏ') or (>= 'Ͱ' and <= 'Ͽ') or (>= 'Ѐ' and <= 'ԯ') or (>= '‐' and <= '‧') or (>= '₠' and <= '₿'))) { return false; }
+        return char.GetUnicodeCategory(c) is UnicodeCategory.UppercaseLetter or UnicodeCategory.LowercaseLetter or UnicodeCategory.TitlecaseLetter or UnicodeCategory.OtherLetter
+            or UnicodeCategory.ModifierLetter or UnicodeCategory.DecimalDigitNumber or UnicodeCategory.OtherNumber or UnicodeCategory.DashPunctuation
+            or UnicodeCategory.InitialQuotePunctuation or UnicodeCategory.FinalQuotePunctuation or UnicodeCategory.OtherPunctuation or UnicodeCategory.OpenPunctuation
+            or UnicodeCategory.ClosePunctuation or UnicodeCategory.ConnectorPunctuation or UnicodeCategory.MathSymbol or UnicodeCategory.CurrencySymbol
+            or UnicodeCategory.ModifierSymbol or UnicodeCategory.OtherSymbol;
     }
 
     [GeneratedRegex(@"^(> )?\d+\. ", RegexOptions.CultureInvariant)]

@@ -162,8 +162,32 @@ public class ClaudeOtherTests
         {
             Assert.Contains("cannot be checked", ClaudeOther.Plan(new([Colour]), Own(wide), screen!).Problem);
         }
-        // What is accepted is exactly one cell to a character, so the row's text after typing is as long as the words.
-        Assert.Null(ClaudeOther.Plan(new([Colour]), Own("café über naïve"), screen!).Problem);
+        // #7986 review at c85306dff, P1 (GPT): the width was still counted from a partial table, which took these two-cell
+        // characters of the basic plane for one cell each, so their keys were sent and only the read-back stopped it: a watch,
+        // an umbrella, a hot beverage, and the two angle brackets.
+        foreach (var missed in new[] { "⌚", "☔", "☕", "〈", "〉", "at 5 ⌚", "〈x〉" })
+        {
+            Assert.Contains("cannot be checked", ClaudeOther.Plan(new([Colour]), Own(missed), screen!).Problem);
+        }
+        // So nothing is admitted by a width table at all: only scripts known to hold no wide character, and of those nothing that
+        // takes no cell. Everything else is refused, whatever its width is (most of these are one cell; that is not proved here).
+        foreach (var unproved in new[] { "שלום", "สวัส", "a→b", "✓ done", "А҃", "ｶﾅ", "①" })
+        {
+            Assert.Contains("cannot be checked", ClaudeOther.Plan(new([Colour]), Own(unproved), screen!).Problem);
+        }
+        // A soft hyphen or a no-break space never reaches the check as itself: whatever the words are made of before it
+        // (InjectableText), what is typed holds neither.
+        foreach (var odd in new[] { "x­y", "x y" })
+        {
+            var (plan, problem) = ClaudeOther.Plan(new([Colour]), Own(odd), screen!);
+            Assert.True(problem is not null || !plan!.Fields[0].Answer.Any(c => c is '­' or ' '), odd);
+        }
+        // What is accepted is exactly one cell to a character, so the row's text after typing is as long as the words: Latin with
+        // its accents, Greek, Cyrillic, and the dashes and quotes a keyboard or a phone puts in.
+        foreach (var plain in new[] { "café über naïve", "Ærø Łódź ß", "γαλάζιο", "синий", "it’s “navy” – dark…", "5 € or £5" })
+        {
+            Assert.Null(ClaudeOther.Plan(new([Colour]), Own(plain), screen!).Problem);
+        }
         // A zero-width space, a direction override, half a pair, a combining accent, and a whole emoji (two cells wide).
         foreach (var hidden in new[] { "vio​let", "vio‮let", "violet\uD83D", "é", "violet 🎨" })
         {

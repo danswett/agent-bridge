@@ -784,12 +784,17 @@ order, committed with its own Enter:
   footer offers to submit; Enter, once the row reads as exactly the words. A send whose
   rows do not hold types nothing more: the answer is refused if no key had gone, and
   unconfirmed otherwise, with the prompt left for the person at the machine. Refused before any key: more than 64 characters (whether
-  a long answer wraps or scrolls has not been captured), and any character that is not
-  exactly one display cell wide. That is checked as a width, not by kind: the words' width
-  in cells must equal their length, so a two-cell character (CJK, fullwidth, an emoji or
-  wide symbol), a combining or enclosing mark, a format or control character, an unassigned
-  or private-use one, and any surrogate are all refused, and precomposed accented letters
-  pass. The Enter that finishes a review screen (next) is never sent for words of your own:
+  a long answer wraps or scrolls has not been captured), and any character not proved to be
+  exactly one display cell wide. Proved by where it is, not by a table of widths (a partial
+  table twice let a two-cell character through to the keys): printable ASCII, and the
+  letters, digits, punctuation and symbols of Latin-1 and Latin Extended-A and -B, Greek,
+  Cyrillic, the dashes, quotes and ellipsis of General Punctuation, and the currency signs,
+  none of which holds a wide character. Everything else is refused whatever its width: CJK,
+  fullwidth and halfwidth forms, emoji, arrows and other symbols, other scripts, a combining
+  or enclosing mark, a format or control character, private use, any surrogate. Precomposed
+  accented letters pass. (A console in an East Asian code page may draw some of the admitted
+  characters two cells wide; there the read-back stops the answer after the words are typed,
+  not before.) The Enter that finishes a review screen (next) is never sent for words of your own:
   this prompt submits directly, so that Enter, bound to no screen, would have nothing of the
   answer to finish; words not recorded in time are unconfirmed.
 * **The review screen.** Claude can end on a screen that needs one more Enter. If nothing
