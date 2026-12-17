@@ -195,11 +195,12 @@ switch off or signing out forgets that account's key and floors on this device.
 The order (rows, pins, groups, memberships and any staged record) and the switch are kept per
 account on a device, so another account signing in here starts from its own, empty if it has
 none, and never draws or uploads the first account's; that account finds its own again when it
-signs back in. The order kept before this, under no account, may hold more than one account's
-sessions and groups, so it is attributed to nobody: no account reads it and it never roams. It
-stays on the device and each account starts a fresh order. While on, each 30 s pull also runs a
-keyring pass, so a holder wraps the key to a device that asked since, and a start turned off or
-signed out midway makes no further relay or storage step.
+signs back in. The order kept before this, under no account, is adopted once by the first account
+to sign in here and the unscoped copy removed, so no second account can take it; roaming stays off
+per account until that person turns it on. The residual risk is the rare device where an older
+build mixed two accounts' sessions in that order: it can roam only once that person opts in. While
+on, each 30 s pull also runs a keyring pass, so a holder wraps the key to a device that asked
+since, and a start turned off or signed out midway makes no further relay or storage step.
 
 ## 8. Read state (visible behaviour)
 

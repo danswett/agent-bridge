@@ -84,7 +84,7 @@ export class SessionOrder {
 
   // account: whose order this is. Each account keeps its own (session-order-roaming.md §7), so
   // another account signed in here never draws or roams it. The order kept before that, under
-  // the bare key, is never read by an account.
+  // the bare key, is adopted once by the first account to sign in, then removed.
   constructor({ storage = globalThis.localStorage, now = () => Date.now(), account = null } = {}) {
     this.storage = storage;
     this.now = now;
@@ -94,6 +94,10 @@ export class SessionOrder {
     try {
       if (!storage) { throw new Error('no storage'); }
       raw = storage.getItem(this.key);
+      if (raw === null && this.key !== KEY && (raw = storage.getItem(KEY)) !== null) {
+        storage.setItem(this.key, raw);
+        storage.removeItem(KEY);
+      }
     } catch { this.#usable = false; }
     this.#state = read(raw);
     this.#told = JSON.stringify(this.#state.pinned);
