@@ -6,6 +6,7 @@ using AgentBridge.Host.Core.Intake;
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Tests;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -75,7 +76,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         await source.RefreshAsync();
         var machine = new MachineInfo("host-id", "Test host", "windows", "0.1.0");
         updates = new UpdateService("0.1.0");
-        service = new SessionService(source, machine, replies: intentReplies, push: new PushNotifier(source, machine, PushStore.Load(null, "acct"))) { Updates = updates };
+        service = new SessionService(source, machine, replies: intentReplies, push: new PushNotifier(source, machine, PushStore.Load(null, "acct"))) { Updates = updates, Thumbnails = new AttachmentThumbnails(Path.Combine(profile, "staged"), new FakeThumbnailCodec()) };
         var roots = f.Options();
         readiness = new AgentReadinessService(profile, new IntakeState.AgentHomes(roots.CopilotHome, roots.ClaudeHome, roots.CodexHome),
             LaunchConfig.Default, new MissingAgents(), new NoCommands(), () => null);
@@ -1396,14 +1397,21 @@ public sealed class LocalApiTests : IAsyncLifetime
             Assert.True((await reader.CallAsync<HistoryResult>(HistoryProtocol.Op, new { id = "gone" })).Missing);
             var malformed = await Assert.ThrowsAsync<HostErrorException>(() => reader.CallAsync(HistoryProtocol.Op, new { id = Id, limit = 51 }));
             Assert.Equal($"limit must be 1 to {HistoryLimits.MaxTurns}", malformed.Message);
+            Assert.Contains(ThumbnailProtocol.Capability, (await reader.HelloAsync()).Capabilities);
+            var unnamed = await reader.CallAsync<ThumbnailResult>(ThumbnailProtocol.Op, new { session = Id, @ref = "@" + Path.Combine(profile, "staged", new string('a', 32) + "-x.png") });
+            Assert.Equal(ThumbnailProtocol.NotFound, unnamed.Outcome);
         }
 
         callers.Current = new FixedCallerGuard(new Caller(CallerKind.Agent, "pid 4242, inside the copilot session 77777777"));
         var agent = await ConnectAsync();
         Assert.DoesNotContain(HistoryProtocol.Capability, (await agent.HelloAsync()).Capabilities);
+        Assert.DoesNotContain(ThumbnailProtocol.Capability, (await agent.HelloAsync()).Capabilities);
         var refused = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(HistoryProtocol.Op, new { id = Id }));
         Assert.Equal("refused: this connection is from pid 4242, inside the copilot session 77777777; reading a session's history is for the person, from the app or a phone", refused.Message);
         lock (logged) { Assert.Contains("local pipe: refused session.history from pid 4242, inside the copilot session 77777777", logged); }
+        // A sent image is part of the history, for the same readers.
+        var thumbnail = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(ThumbnailProtocol.Op, new { session = Id, @ref = "@x" }));
+        Assert.EndsWith("reading a session's history is for the person, from the app or a phone", thumbnail.Message);
     }
 
     // #1190: a device that says it is in use holds back the person's pushes, so an agent on the pipe
