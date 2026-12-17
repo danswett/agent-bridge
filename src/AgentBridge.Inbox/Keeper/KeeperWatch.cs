@@ -1,0 +1,38 @@
+namespace AgentBridge.Inbox.Keeper;
+
+// A keeper's wedge report (inbox-contract §6). ACP takes one prompt per turn, so a turn that never ends (an agent looping on compaction, a
+// response lost) holds every later prompt, and the session's mail only ever reads "queued" while the keeper and runtime look alive. The keeper
+// says so in its host's log: once a turn with prompts held behind it has run After, then again each time its age doubles. It reports, never
+// recovers: cancelling a turn could end long work a person wants, so ending or restarting the session stays a person's (or a lead's) call.
+public static class KeeperWatch
+{
+    public const string Code = "[keeper-turn-long]";
+    public static readonly TimeSpan After = TimeSpan.FromMinutes(30), Every = TimeSpan.FromMinutes(1);
+
+    // The line to log now, or null. reported is this watch's memory: the turn last reported and the age it was last reported at.
+    public static string? Check((string Turn, DateTimeOffset Since, int Held)? running, DateTimeOffset now, TimeSpan after, ref (string? Turn, TimeSpan Age) reported)
+    {
+        if (running is not { Held: > 0 } r) { return null; }
+        var age = now - r.Since;
+        var due = reported.Turn == r.Turn ? reported.Age * 2 : after;
+        if (age < due) { return null; }
+        reported = (r.Turn, age);
+        return $"{Code} turn {r.Turn} has run {(int)age.TotalMinutes} min with {r.Held} prompt(s) held behind it; they are delivered only once the agent "
+            + "ends that turn (ACP takes one prompt per turn). End or restart the session if it is stuck.";
+    }
+
+    public static async Task RunAsync(Func<(string Turn, DateTimeOffset Since, int Held)?> running, Func<DateTimeOffset> clock, Action<string> log,
+        TimeSpan every, TimeSpan after, CancellationToken ct)
+    {
+        (string? Turn, TimeSpan Age) reported = (null, TimeSpan.Zero);
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(every, ct);
+                if (Check(running(), clock(), after, ref reported) is { } line) { log(line); }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+}
