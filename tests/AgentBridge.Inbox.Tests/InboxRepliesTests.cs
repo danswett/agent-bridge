@@ -75,6 +75,9 @@ public sealed class InboxRepliesTests : IDisposable
         var urgent = Request("now") with { Sender = new DeliverySender("agent-b"), Urgent = true };
         await replies.ReplyAsync(urgent, null, default);
         Assert.Equal(MessageClass.Urgent, store.Load(Guid.Parse(urgent.Request))!.Fields.Class);
+        // A retry the host decided again (a grant lapsed, a restart) is still a retry: the first receipt, the first class.
+        Assert.Equal(AnswerOutcome.Queued, (await replies.ReplyAsync(urgent with { Urgent = false }, null, default)).Outcome);
+        Assert.Equal(MessageClass.Urgent, store.Load(Guid.Parse(urgent.Request))!.Fields.Class);
     }
 
     // The keeper delivers it; a retry then reports what the keeper's drain recorded. Only runtime ingestion is delivered (inbox-contract §1):

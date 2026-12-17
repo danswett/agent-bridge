@@ -55,8 +55,10 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
     }
 
     // Everything its sender set matches but when it was made, which a later envelope always changes. Another sender, destination or text is not.
+    // Nor is its class: the host decides urgency, and a retry after a lapsed grant, a restart or an upgrade may decide again. A retry admits
+    // nothing, so it gets the first operation's receipt and the class the first was admitted with stands.
     static bool IsRetry(InboxStore inbox, Envelope env) => inbox.Sent(env.Fields.OperationId) is { } first && first.Origin == env.Origin &&
-        first.Fields with { CreatedAt = default } == env.Fields with { CreatedAt = default, Payload = default };
+        first.Fields with { CreatedAt = default, Class = default } == env.Fields with { CreatedAt = default, Payload = default, Class = default };
 
     static ReplyResult Map(Receipt receipt) => receipt switch
     {

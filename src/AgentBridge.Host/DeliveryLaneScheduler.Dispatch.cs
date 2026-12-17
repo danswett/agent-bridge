@@ -57,14 +57,22 @@ internal sealed partial class DeliveryLaneScheduler
 
     // r-l: an agent's urgent mail to an inbox-owned session is decided exactly as Offer decides an agent's priority (reason, the receiver's
     // capability and its hourly quota), before the inbox append, and a retry gets the first decision again. Not accepted is refused; a
-    // demotion is normal mail.
+    // demotion is normal mail. A retry's urgent grant must still be current (GrantLapsed): one revoked or expired since is a recorded demotion.
     internal PriorityDecision DecideInboxPriority(Guid request, string target, DeliverySender sender, string body, DeliveryPriorityRequest priority, GrantAudience? receiver)
     {
         lock (sync)
         {
             LatchJournalUncertainty();
             if (uncertain) { throw new InvalidOperationException($"Target {target}: delivery journal uncertain."); }
-            try { return priorities.PriorityDecided(request, target, sender, body, receiver) ?? priorities.DecidePriority(request, target, sender, body, priority, receiver, time.GetUtcNow(), _ => true); }
+            try
+            {
+                var now = time.GetUtcNow();
+                if (priorities.PriorityDecided(request, target, sender, body, receiver) is not { } decided)
+                { return priorities.DecidePriority(request, target, sender, body, priority, receiver, now, _ => true); }
+                if (decided.Priority != "urgent" || priorities.PriorityCurrent(request, target, sender, receiver, now)) { return decided; }
+                priorities.RecordDemotion(request, target, sender, "grant-lapsed", now);
+                return new(true, "normal", "grant-lapsed");
+            }
             finally { LatchJournalUncertainty(); }
         }
     }
