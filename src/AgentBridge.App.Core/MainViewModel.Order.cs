@@ -232,6 +232,13 @@ public sealed partial class MainViewModel
     // Not in a folded group: its neighbours there are not listed, and a move would step over rows nobody sees.
     public bool CanMove(SessionCardViewModel card, int delta) => !Folded(card) && Order.CanMove(KeyOf(card), delta);
 
+    // The sessions holding a role's seat (Fleet's seat read): each is listed in its role's place, a successor in its
+    // predecessor's (role-ids.md, R9).
+    internal void SetRoleHolders(IReadOnlyDictionary<string, string> holders)
+    {
+        if (Order.SetHolders(holders)) { Rearrange(); }
+    }
+
     public bool Move(SessionCardViewModel card, int delta)
     {
         if (!CanMove(card, delta) || !Order.Move(KeyOf(card), delta)) { return false; }

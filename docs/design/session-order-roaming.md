@@ -240,6 +240,12 @@ machine/session key. A new execution has its own SESSION GUID and host binding; 
 the current occupant, never the person's pin, manual position or group membership.
 Read markers, drafts, pending sends, approvals and execution history remain session-bound.
 
+**Windows, Phase 1 (#4977 R9c).** The Windows session list does the same as the PWA's R9 phase 1
+below: once the relay link is up, and again when a machine's listing changes, it reads the role
+seats (`seat-read`, `roleSeatsV1`) and keys a row whose session holds an active seat by that
+role (`RoleSeats.cs`, `SessionOrder.cs`), so a successor takes its predecessor's position, pin
+and group. A failed read keeps the holders it had; a relay without role seats changes nothing.
+
 Each applicable order retains its existing pin/position and membership registers for that
 one row. This includes Your order, This device's order and later named orders, even inactive
 ones. Preserve every stored membership; existing cardinality remains one user group per row

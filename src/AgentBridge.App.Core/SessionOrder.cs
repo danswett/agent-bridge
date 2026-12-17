@@ -59,6 +59,9 @@ public sealed class SessionOrder
     // Rows shown whose machine hasn't sent its whole list: they have no place yet to move from or to.
     HashSet<string> pending = new(StringComparer.Ordinal);
     bool seenDirty;
+    // Role continuity (#4977 R9, RoleSeats): which session (lower case) holds which role now. A held role's row is the
+    // role's, so its successor inherits its place, pin and group. Every public method takes a row's own key.
+    IReadOnlyDictionary<string, string> holders = new Dictionary<string, string>();
 
     sealed class State
     {
@@ -97,7 +100,22 @@ public sealed class SessionOrder
                 var moved = state.Order.Where(members.Contains).ToList();
                 state.Order.RemoveAll(members.Contains);
                 state.Order.InsertRange(0, moved);
-            }, () => shownSessions);
+            }, () => shownSessions) { Map = K };
+    }
+
+    // A row's key as kept: its role's, if its session holds one.
+    string K(string key)
+    {
+        var at = key.IndexOf('\n');
+        return at > 0 && key[..at] != RoleSeats.RoleHost && holders.TryGetValue(key[(at + 1)..].ToLowerInvariant(), out var role) ? RoleSeats.RoleKey(role) : key;
+    }
+
+    // holders: RoleSeats.HoldersFrom(seat-read). Takes effect at the next Arrange; false when they are as they were.
+    public bool SetHolders(IReadOnlyDictionary<string, string> holders)
+    {
+        if (holders.Count == this.holders.Count && holders.All(p => this.holders.TryGetValue(p.Key, out var r) && r == p.Value)) { return false; }
+        this.holders = new Dictionary<string, string>(holders, StringComparer.Ordinal);
+        return true;
     }
 
     public SessionGroups Groups { get; }
@@ -155,7 +173,7 @@ public sealed class SessionOrder
         return s;
     }
 
-    public bool IsPinned(string key) => state.Pinned.Contains(key, StringComparer.Ordinal);
+    public bool IsPinned(string key) => state.Pinned.Contains(K(key), StringComparer.Ordinal);
 
     // Same events as pwa/js/sessions-store.js; a reconnect snapshot is a baseline, not activity.
     public void Observe(string machine, Session next, bool snapshot = false)
@@ -197,12 +215,12 @@ public sealed class SessionOrder
         foreach (var e in entries) { Observe(e.Machine, e.Session, snapshot: settled?.Invoke(e.Machine) == false); }
         PlaceNew(entries.Where(e => settled?.Invoke(e.Machine) ?? true).ToList(), entries, knownLive ?? entries, settled);
         var placed = state.Pinned.Concat(state.Order).ToHashSet(StringComparer.Ordinal);
-        var unplaced = entries.Where(e => !placed.Contains(e.Key)).ToList();
+        var unplaced = entries.Where(e => !placed.Contains(K(e.Key))).ToList();
         unplaced.Sort(Newer);
         pending = unplaced.Select(e => e.Key).ToHashSet(StringComparer.Ordinal);
         var rank = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var k in unplaced.Select(e => e.Key).Concat(state.Pinned).Concat(state.Order)) { rank.TryAdd(k, rank.Count); }
-        int Yours(OrderEntry a, OrderEntry b) => rank[a.Key].CompareTo(rank[b.Key]);
+        foreach (var k in unplaced.Select(e => K(e.Key)).Concat(state.Pinned).Concat(state.Order)) { rank.TryAdd(k, rank.Count); }
+        int Yours(OrderEntry a, OrderEntry b) => rank[K(a.Key)].CompareTo(rank[K(b.Key)]);
         int Recent(OrderEntry a, OrderEntry b)
         {
             var t = activity[b.Key].At.CompareTo(activity[a.Key].At);
@@ -221,8 +239,8 @@ public sealed class SessionOrder
             _ => Yours,
         };
         var pins = state.Pinned.ToHashSet(StringComparer.Ordinal);
-        var pinned = entries.Where(e => pins.Contains(e.Key)).ToList();
-        var rest = entries.Where(e => !pins.Contains(e.Key)).ToList();
+        var pinned = entries.Where(e => pins.Contains(K(e.Key))).ToList();
+        var rest = entries.Where(e => !pins.Contains(K(e.Key))).ToList();
         pinned.Sort(by);
         rest.Sort(by);
         shownPinned = pinned.Select(e => e.Key).ToList();
@@ -236,18 +254,20 @@ public sealed class SessionOrder
     // first time starts read. all: every session shown, which the trim never forgets.
     void PlaceNew(IReadOnlyList<OrderEntry> entries, IReadOnlyList<OrderEntry> all, IReadOnlyList<OrderEntry> liveEntries, Func<string, bool>? settled)
     {
+        var changed = false;
+        foreach (var e in entries.Where(e => K(e.Key) != e.Key)) { changed |= Adopt(e.Key, K(e.Key)); }
         var placed = state.Pinned.Concat(state.Order).ToHashSet(StringComparer.Ordinal);
-        var fresh = entries.Where(e => !placed.Contains(e.Key)).ToList();
+        var fresh = entries.Where(e => !placed.Contains(K(e.Key))).ToList();
         fresh.Sort(Newer);
-        var changed = Groups.Remember(liveEntries, settled) || fresh.Count > 0;
-        state.Order.InsertRange(0, fresh.Select(e => e.Key).Distinct(StringComparer.Ordinal));
+        changed = Groups.Remember(liveEntries, settled) || fresh.Count > 0 || changed;
+        state.Order.InsertRange(0, fresh.Select(e => K(e.Key)).Distinct(StringComparer.Ordinal));
         foreach (var e in all)
         {
             if (state.SeenTurns.TryAdd(e.Key, e.Session.Activity?.ResponseTurn)) { changed = true; }
         }
         if (state.Order.Count + state.Pinned.Count > MaxKeys)
         {
-            var live = all.Select(e => e.Key).ToHashSet(StringComparer.Ordinal);
+            var live = all.Select(e => K(e.Key)).ToHashSet(StringComparer.Ordinal);
             for (var i = state.Order.Count - 1; i >= 0 && state.Order.Count + state.Pinned.Count > MaxKeys; i--)
             {
                 if (live.Contains(state.Order[i])) { continue; }
@@ -256,6 +276,21 @@ public sealed class SessionOrder
             }
         }
         if (changed) { Save(); }
+    }
+
+    // A session seen holding a role: the row it had becomes the role's, once, if the role has none (its first holder
+    // seen here). A role that has a row keeps it, and the session's own goes.
+    bool Adopt(string own, string role)
+    {
+        var had = state.Pinned.Contains(role) || state.Order.Contains(role);
+        var changed = false;
+        var (i, j) = (state.Pinned.IndexOf(own), state.Order.IndexOf(own));
+        if (i >= 0 || j >= 0)
+        {
+            if (had) { Drop(own); } else if (i >= 0) { state.Pinned[i] = role; } else { state.Order[j] = role; }
+            changed = true;
+        }
+        return Groups.Adopt(own, role, had) || changed;
     }
 
     List<string>? GroupOf(string key) => shownPinned.Contains(key, StringComparer.Ordinal) ? shownPinned
@@ -278,10 +313,10 @@ public sealed class SessionOrder
         if (!CanMove(key, delta)) { return false; }
         var g = GroupOf(key)!;
         var i = g.IndexOf(key) + delta;
-        if (i >= 0 && i < g.Count) { Insert(key, g[i], delta > 0); return true; }
+        if (i >= 0 && i < g.Count) { Insert(K(key), K(g[i]), delta > 0); return true; }
         var (id, anchor, after) = Crossing(key, delta)!.Value;
         Groups.SetGroup(key, id);
-        if (anchor is not null) { Insert(key, anchor, after); }
+        if (anchor is not null) { Insert(K(key), K(anchor), after); }
         return true;
     }
 
@@ -311,7 +346,7 @@ public sealed class SessionOrder
     {
         if (Sort != SessionSort.Yours || key == target || GroupOf(key) is null || GroupOf(target) is null || pending.Contains(key) || pending.Contains(target)) { return false; }
         if (!IsPinned(key) && !IsPinned(target) && Groups.GroupOf(key) != Groups.GroupOf(target)) { return false; }
-        Insert(key, target, after);
+        Insert(K(key), K(target), after);
         return true;
     }
 
@@ -335,6 +370,7 @@ public sealed class SessionOrder
     public void SetPinned(string key, bool pinned)
     {
         if (IsPinned(key) == pinned) { return; }
+        key = K(key);
         Drop(key);
         if (pinned) { state.Pinned.Add(key); } else { state.Order.Insert(0, key); }
         Save();
