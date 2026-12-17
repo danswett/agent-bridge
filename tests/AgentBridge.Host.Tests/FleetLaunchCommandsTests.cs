@@ -893,6 +893,56 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal("bad-argument", Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Parse(document.RootElement)).Message);
     }
 
+    // X4 (K4): a fleet launch may start a headless Codex worker, and ask for Plan mode with --plan (an explicit choice, never a default).
+    static string[] CodexHeadlessFlags => ["fleet", "launch", "--request", Request.ToString(), "--name", Input.Name,
+        "--workspace", "repo", "--agent", "codex", "--permissions", "allowAll", "--headless"];
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_headless_Codex_launch_is_sent_with_plan_only_when_asked(bool planning)
+    {
+        FleetLaunchInput? sent = null;
+        var result = await Run(planning ? [.. CodexHeadlessFlags, "--plan"] : CodexHeadlessFlags, (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch) { sent = Assert.IsType<FleetLaunchInput>(data); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)(Receipt(true) with { Grant = Guid.Empty, Permissions = "allowAll" }) : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(0, result.Exit);
+        Assert.Equal(("codex", true, planning ? true : (bool?)null, "allowAll"), (sent!.Agent, sent.Headless, sent.Plan, sent.Permissions));
+        Assert.Equal(planning, JsonSerializer.Serialize(sent, ProtocolJson.Options).Contains("\"plan\":true"));
+        // What the host then asks its launch service: plan only for the planned one.
+        var request = FleetGrantLaunch.Parse(JsonSerializer.SerializeToElement(sent, ProtocolJson.Options));
+        Assert.Equal((true, planning ? true : (bool?)null), (request.Headless, request.Plan));
+    }
+
+    [Theory]
+    [InlineData("fleet launch --request 3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10 --name n --workspace repo --agent codex --plan")]            // no --headless
+    [InlineData("fleet launch --request 3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10 --name n --workspace repo --agent copilot --headless --plan")] // not codex
+    [InlineData("fleet launch --request 3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10 --name n --workspace repo --agent codex --headless --plan --plan")]
+    public async Task Plan_without_a_headless_Codex_launch_or_given_twice_refuses_without_contacting_the_host(string line)
+    {
+        var result = await Run(line.Split(' '), (_, _) => throw new Exception("must not connect"));
+        Assert.Equal(2, result.Exit);
+        if (!line.EndsWith("--plan --plan", StringComparison.Ordinal)) { Assert.Contains("--plan is only for a headless Codex session", result.Error); }
+    }
+
+    [Theory]
+    [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"codex","headless":true}""", true)]
+    [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"codex","headless":true,"plan":true}""", true)]
+    [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"codex","headless":true,"plan":false}""", false)]
+    [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"codex","plan":true}""", false)]
+    [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"copilot","headless":true,"plan":true}""", false)]
+    [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"codex","headless":true,"effort":"high"}""", false)]
+    [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"b7e5a0de-4f3c-4a52-8e1f-2d9c6a1b7c33","name":"n","workspace":"repo","agent":"codex","headless":true}""", false)]
+    public void Headless_Codex_input_is_taken_and_plan_only_with_it(string json, bool taken)
+    {
+        using var document = JsonDocument.Parse(json);
+        if (taken) { Assert.Equal("codex", FleetGrantLaunch.Parse(document.RootElement).Agent); }
+        else { Assert.Equal("bad-argument", Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Parse(document.RootElement)).Message); }
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
