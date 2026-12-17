@@ -2044,6 +2044,31 @@ public sealed class IntakeTests : IDisposable
         Assert.Empty(source.Snapshot());
     }
 
+    // #742: the hook's failure notes are journaled as HookFailed, closed fields only, and every note is taken, fit or not.
+    [Fact]
+    public void Hook_failure_notes_are_journaled_by_closed_fields_and_removed()
+    {
+        var journal = new AgentBridge.Host.Core.Diagnostics.DiagnosticsJournal(_f.Time);
+        var intake = new HookIntake(new HookIntakeOptions { RuntimeRoot = _f.Runtime, ClaudeHome = _f.ClaudeHome, UseFileSystemWatcher = false, Journal = journal }, _f.Processes, _f.Time);
+        _intakes.Add(intake);
+        SpoolContract.RecordFailure(_f.Runtime, "0.1.42", "System.InvalidOperationException", Fixture.T0, 1);
+        SpoolContract.RecordFailure(_f.Runtime, "C:\\Users\\dana", "C:\\Users\\dana secret", Fixture.T0, 2);
+        var folder = SpoolContract.FailureDirectory(_f.Runtime);
+        File.WriteAllText(SpoolContract.FailureSlot(folder, 2), """{"v":1,"type":"System.Exception","message":"dana"}""");
+        var other = Path.Combine(folder, "other.json");
+        File.WriteAllText(other, "{}");
+
+        intake.Pass();
+        File.WriteAllBytes(SpoolContract.FailureSlot(folder, 0), new byte[SpoolContract.MaxFailureBytes + 1]);
+        intake.Pass();
+
+        var kept = journal.Read(JournalContract.MaxEntries, JournalContract.MaxTotalBytes).Entries.Where(e => e.Kind == JournalKind.HookFailed).ToList();
+        Assert.Equal(["0.1.42|System.InvalidOperationException", "|<unrecognized>"],
+            kept.Select(e => $"{e.Version}|{e.Exception!.Type}").Order(StringComparer.Ordinal));
+        Assert.All(kept, e => Assert.Equal((JournalFamily.Crash, JournalOutcome.Failed), (e.Family, e.Outcome)));
+        Assert.Equal([other], Directory.GetFiles(folder));
+    }
+
     sealed class Blind : AgentBridge.Host.Core.Processes.IProcessInspector
     {
         public IReadOnlyList<AgentBridge.Host.Core.Processes.AgentProcess> GetAgentProcesses(AgentKind agent) => [];

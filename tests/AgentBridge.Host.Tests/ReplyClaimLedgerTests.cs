@@ -128,6 +128,58 @@ public sealed class ReplyClaimLedgerTests : IDisposable
         Assert.Equal(ReplyClaimState.Claimed, Open().Acquire("s", "r", Text, Attachments).State);
     }
 
+    // #7789: the three below each stopped every later person reply until the host restarted.
+    [Fact]
+    public void A_profile_lock_that_cannot_be_taken_holds_that_reply_only()
+    {
+        var ledger = Open();
+        Assert.True(ledger.Initialize());
+        // A directory where the lock file goes refuses the open at once, without the two-second wait a held lock takes.
+        var busy = Marker + ".lock";
+        File.Delete(busy); Directory.CreateDirectory(busy);
+        Assert.Equal(ReplyClaimState.Unavailable, ledger.Acquire("s", "r", Text, Attachments).State);
+        Directory.Delete(busy);
+        Assert.Equal(ReplyClaimState.Acquired, ledger.Acquire("s", "r", Text, Attachments).State);
+        Assert.Contains(logs, line => line.Contains("busy"));
+    }
+
+    [Fact]
+    public void A_journal_another_process_holds_for_a_moment_is_opened_again_and_the_claim_is_acquired()
+    {
+        Assert.True(Open().Initialize());
+        var scanner = new FileStream(Journal, FileMode.Open, FileAccess.Read, FileShare.None);
+        var waits = 0;
+        var ledger = new ReplyClaimLedger(folder, key, logs.Add, time, null, wait: _ => { waits++; scanner.Dispose(); });
+        Assert.Equal(ReplyClaimState.Acquired, ledger.Acquire("s", "r", Text, Attachments).State);
+        Assert.Equal(1, waits);
+        Assert.Equal(ReplyClaimState.Acquired, ledger.Acquire("s", "r2", Text, Attachments).State);
+    }
+
+    [Fact]
+    public void A_journal_held_past_the_bounded_wait_still_holds_delivery()
+    {
+        Assert.True(Open().Initialize());
+        var waits = 0;
+        var ledger = new ReplyClaimLedger(folder, key, logs.Add, time, null, wait: _ => waits++);
+        using (new FileStream(Journal, FileMode.Open, FileAccess.Read, FileShare.None))
+        { Assert.Equal(ReplyClaimState.Unavailable, ledger.Acquire("s", "r", Text, Attachments).State); }
+        Assert.True(waits > 0);
+        // The documented hold: a failure inside a transaction latches this ledger; a new host reads the journal again.
+        Assert.Equal(ReplyClaimState.Unavailable, ledger.Acquire("s", "r", Text, Attachments).State);
+        Assert.Equal(ReplyClaimState.Acquired, Open().Acquire("s", "r", Text, Attachments).State);
+    }
+
+    [Fact]
+    public void Windows_marker_replacement_refused_for_a_moment_is_tried_again_and_the_claim_is_acquired()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Assert.True(Open().Initialize());
+        var scanner = new FileStream(Marker, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var ledger = new ReplyClaimLedger(folder, key, logs.Add, time, null, wait: _ => scanner.Dispose());
+        Assert.Equal(ReplyClaimState.Acquired, ledger.Acquire("s", "r", Text, Attachments).State);
+        Assert.Equal(ReplyClaimState.Claimed, Open().Acquire("s", "r", Text, Attachments).State);
+    }
+
     [Fact]
     public void Capacity_is_per_target_and_never_evicts_live_claims()
     {

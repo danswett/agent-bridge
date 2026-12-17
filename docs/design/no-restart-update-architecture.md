@@ -189,6 +189,9 @@ Future long-lived workers drain and restart individually and receive a §6 row.
      generation even when no app is open; otherwise do not commit.
 3. **Exit.** After committer unlock, the observer asks the recorded old host to record departure
    (#2507), checkpoint `RestoreRecorder`, then exit 75 (`host.restart`); legacy uses the stop-marker path.
+   `SwitchExit` (U4a) asks for 75 only when the recorded launcher passes it up (a slot hostw the root alias started);
+   otherwise, legacy's first switch included, it leaves by the stop marker. It waits for both of the old pair to end by
+   an exit cutoff never later than the transaction's deadline, never renewing it; past it recovery (step 7) takes over.
 4. **Re-resolve.** Today's launcher starts from its own **old-slot** folder (Program.cs:12).
    Slot hostw must therefore pass 75 up as a distinct *switch* exit code.
    - **The root alias** (`root\agent-bridge-hostw.exe`, D2, never rewritten after bootstrap, D3a)
@@ -209,6 +212,8 @@ Future long-lived workers drain and restart individually and receive a §6 row.
      - write `HostLauncherContract.StopMarker` after publication; the observer's deadline fallback
        writes it and stops only the recorded legacy pair if needed;
      - only after both legacy launcher and host exit may the observing root alias start the slot pair.
+       `LegacySwitch` (U3) does this with a marker naming the switch's generation: it clears only its own marker before
+       starting the root alias, so a person's Stop written meanwhile stands and nothing starts.
 5. **Re-adopt.** The new host loads the restore file. It finds the same consoles by pid and start
    time, so the instance ids (agent-principals.md:156) and session ids are unchanged. It
    reconnects to the relay with its machine identity and sends a roster heartbeat that advances
@@ -226,6 +231,18 @@ Future long-lived workers drain and restart individually and receive a §6 row.
 
    The new host's **health result file** binds transaction generation/slot and its own pid/start.
    The root alias ignores any result that does not match all of these.
+   `SwitchHealth.Judge` (U4b) is that judgment: a result for another switch or host is ignored; a missing check, a
+   baseline for another switch, or a live baseline session not listed once under its ids fails by name.
+   `SwitchCompletion` (U4c) composes steps 3-7 after publication: exit, then the health gate until the cutoff
+   (update deadline less the rollback reserve; the exit cutoff is never later); a pass clears the transaction only
+   while, under the lock, the cutoff has not passed and the new pair that passed (host and launcher) still runs. A
+   failed verdict, a damaged health file, an old pair still running at its cutoff, a new pair that ended or was
+   replaced before its pass was committed, or the cutoff itself starts recovery, carried to completion under the lock.
+   It acts only on its own transaction: a newer generation is never recovered or cleared from it. No caller yet. A
+   commit or finished recovery closes the switch under the lock (#7824): the baseline handoff first (while its record
+   still stands as the takeover), then the record, then the writer intent once its helper provably exited (otherwise
+   no-handoff reconciliation clears it later). Still to come: recovery clears its transaction before any rollback
+   health gate (U5).
 7. **Recovery** if exit/health deadlines pass, a gate fails, or a host crashes before passing.
    The **root alias** serializes recovery and commit with the same OS package-writer mutex.
    **Hung-owner takeover:** the pre-armed writer intent applies even before baseline persistence/
@@ -281,6 +298,12 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    app pin, leases, original baseline and journaled queue (no empty recut). Startup follows the link;
    only successor strict health commits replay/write resumption, even for a late-healthy rollback pair.
    Until then, retain evidence/leases and owed message/launch IDs; never promote an unhealthy slot.
+   **Interruption and retry (#7824).** Sleep, power loss or a reboot can outlast the whole 60 s deadline mid-switch.
+   Recovery begun after that deadline records its own recovery deadline (now plus the rollback reserve), so its steps
+   still run. Without failure evidence the switch is marked interrupted: it was cut off, not judged, so nothing counts
+   against its release. `UpdateReconciler.RetryRecovery` (startup re-probe or owner retry) returns a failed recovery to
+   recovering at the step it reached, under a strictly later recovery deadline, and the record is cleared once every
+   step is done. The app stays pinned to the last-healthy slot meanwhile.
 
 **Custody:** app `UpdateCoordinator` or host stager (U7) requests the isolated committer;
 the acknowledged root observer outlives both hosts and owns health/recovery, never relying on exit 75.
@@ -398,6 +421,7 @@ Rows cover the package and external deployments. "Restart now" and "Target" mean
 | `AgentBridge.HostLauncher` | exe, launcher | yes | with AgentBridge.Host | Today `Update.exe` stops it. Target: root observer/watchdog stay running; isolated committer mode owns transaction writes; only slot hostw restarts with its host (HostJob), with no separate update restart (§5). |
 | `AgentBridge.Hook` | exe, per call | no | no | Each call is new. The host refreshes its serve copy at start, and calls spool while the host is away. |
 | `AgentBridge.Hooks` | library | with AgentBridge.Hook | with AgentBridge.Hook | Also loaded by the host through Host.Core. |
+| `AgentBridge.McpShim` | exe, per CLI session | no | no | The stable MCP server an agent CLI runs (#7455), from a private copy outside the installation, so an update does not end it; it starts the host's `mcp` server again after the update. |
 | `AgentBridge.Injector` | exe, per call | yes | no | Today a run in flight under the install root is stopped. Target: it ends on its leased old slot, and new runs use the new one. |
 | `AgentBridge.Local` | library | with AgentBridge.Host | with AgentBridge.Host | Pipe contract. The app loads it too, through App.Core. |
 | `AgentBridge.Transport` | library | with AgentBridge.Host | with AgentBridge.Host | Relay transport. The app and relay load it too. |
@@ -406,6 +430,7 @@ Rows cover the package and external deployments. "Restart now" and "Target" mean
 | `AgentBridge.AgentEnvelope` | library | with AgentBridge.Host | with AgentBridge.Host | Envelope types. The app loads it too. |
 | `AgentBridge.FeedbackEnvelope` | library | with AgentBridge.App | with AgentBridge.App | Feedback bundle encryption, in the app. |
 | `AgentBridge.FeedbackInbox` | cloud worker | no | no | A separate worker outside the machine package (docs/feedback-inbox.md). |
+| `AgentBridge.FeedbackDispatch` | cloud function | no | no | An Azure Function outside the machine package that dispatches the feedback workflows (docs/feedback-inbox.md). |
 | `AgentBridge.ScriptRun` | library | no | no | Only tests reference it today. It gets a real row when a shipped exe loads it. |
 | `AgentBridge.Inbox` | library | no | no | The Copilot ACP inbox adapter (#6432). Only tests reference it today. It gets a real row when a shipped exe loads it. |
 | `AgentBridge.Relay` | cloud service | no | no | An Azure Container Apps revision swap with staging, prod and smoke rollback (docs/relay-deploy.md). Hosts reconnect. |

@@ -29,8 +29,10 @@ Quality or the Chief watcher arms or merges.
   that writes rows while its own `F` says killed, and a write that read `F` before a mirror loses its compare-and-swap, re-reads
   and re-runs the admission check (admitted device, published session, not killed) in that attempt, so no record mutation
   commits after a kill or revocation has completed (gpt #7379 and #7288 P1s). A mirror that fails answers `unavailable`; the
-  retry is a no-op on the seats and mirrors again; for a revocation the relay retries with its next roster change, and until then
-  every new attempt still re-checks admission. Reads, and commits of `F` alone, are not refused.
+  retry is a no-op on the seats and mirrors again. For a revocation the roster change itself (an append, or the switch to
+  enforce) is not acknowledged until every removed host's revocation and mirror is confirmed: it answers `unavailable`, and its
+  retry (a duplicate append, or enforce again) revokes and mirrors again; until then every new attempt still re-checks
+  admission. Reads, and commits of `F` alone, are not refused.
 
 ## Slices
 

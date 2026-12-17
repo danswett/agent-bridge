@@ -26,9 +26,32 @@ static partial class SelfTest
         // A shard (#1755) runs the start below and then only its stages; the file says which, so a join can add them up.
         List<string> ran = [];
         result["shard"] = shard.ToString(); result["stages"] = ran; result["stagesAll"] = SelfTestStages.All;
-        bool Stage(string name) { if (!shard.Runs(name)) { return false; } ran.Add(name); return true; }
         var checks = new List<string>();
         var failures = new List<string>();
+        // Each stage's checks and time, so a join can hold every shard's stage to the whole run's (#6369): a stage that
+        // misses state an earlier stage leaves behind makes fewer checks there, not only a failed one.
+        Dictionary<string, int> stageChecks = [];
+        Dictionary<string, long> stageMs = [];
+        result["stageChecks"] = stageChecks; result["stageMs"] = stageMs;
+        string? current = null;
+        var mark = 0;
+        var stageClock = System.Diagnostics.Stopwatch.StartNew();
+        void EndStage()
+        {
+            if (current is null) { return; }
+            stageChecks[current] = checks.Count + failures.Count - mark;
+            stageMs[current] = stageClock.ElapsedMilliseconds;
+            current = null;
+        }
+        bool Stage(string name)
+        {
+            EndStage();
+            if (!shard.Runs(name)) { return false; }
+            ran.Add(name);
+            (current, mark) = (name, checks.Count + failures.Count);
+            stageClock.Restart();
+            return true;
+        }
         var latestTiming = new LatestTiming(AppLog.Write);
         result["latestTiming"] = latestTiming.Records;
         void Check(bool ok, string what)
@@ -339,8 +362,7 @@ static partial class SelfTest
             await Task.Delay(700);
             Check(Fits(window, "LaunchPane"), "fits the Launch page's column in a wide window");
             var before = main.AllCards.Count();
-            const string launchedPrompt = "Summarize the open pull requests.";
-            launch.Prompt = launchedPrompt;
+            launch.Prompt = YoursPrompt;
             await Picture(window.RootElement, Path.ChangeExtension(outFile, ".launch.png"));
             if (ById<Button>(window.RootElement, "LaunchButton") is { } go)
             {
@@ -351,7 +373,7 @@ static partial class SelfTest
             }
             else { Check(false, "finds the Launch button"); }
             await Picture(window.RootElement, Path.ChangeExtension(outFile, ".launched.png"));
-            await CheckYourMessages(window, main, Check, outFile, launchedPrompt);
+            await CheckYourMessages(window, main, Check, outFile, YoursPrompt);
             await CheckPrompts(window, main, demo, Check, outFile);
             await CheckSentAttachments(window, main, demo, Check);
             Resize(window, 1000, 900);
@@ -438,6 +460,9 @@ static partial class SelfTest
             await CheckMoveStrip(window, main, demo, Check, outFile, result);
         contrast:
             if (!Stage("contrast")) { goto resize; }
+            // A shard without the launch stage has no launched session for high contrast's pictures of it: launch it as the
+            // whole run had, first.
+            if (yoursId is null && !shard.Runs("launch")) { await LaunchYours(window, main, launch); }
             // The gallery's sessions are gone, and the one open with them: high contrast's pass
             // draws the Sessions page as the theme passes did, a delegate in its strip and inspector.
             await ShowADelegate(window, main, Check);
@@ -450,7 +475,8 @@ static partial class SelfTest
             // Last, as it adds sessions every check above counts without (#765).
             await Write(outFile, result, checks, failures, "live resize");
             await MeasureResize(window, main, demo, Check, outFile, result);
-        done:;
+        done:
+            EndStage();
         }
         catch (Exception e)
         {

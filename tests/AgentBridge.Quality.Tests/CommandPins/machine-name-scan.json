@@ -1,0 +1,5 @@
+{"Order":100,"Args":["--base","HEAD"],"Code":2,"Text":"expected --base REF --head REF","Usage":[
+  "  machine-name-scan --base REF --head REF",
+  "      Fail when a line the change adds names a fleet machine (MachineNameScanTests'",
+  "      and NeutralMachineNameTests' rules), with a GitHub error per file:line."
+]}
