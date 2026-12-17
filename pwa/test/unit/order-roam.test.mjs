@@ -1,0 +1,133 @@
+// Your order roams (#759 S6a): moves and pins are row registers, and a synced record draws only
+// on releaseBatch.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { arrangeRows, keyBetween, spread } from '../../js/order-rows.js';
+import { SessionOrder, orderKey } from '../../js/session-order.js';
+import { createOrderSync } from '../../js/order-sync.js';
+import { LIMITS, parseOrder } from '../../js/order-record.js';
+
+class MemoryStorage {
+  map = new Map();
+  getItem(k) { return this.map.has(k) ? this.map.get(k) : null; }
+  setItem(k, v) { this.map.set(k, String(v)); }
+}
+const entry = (id, n) => ({ hostId: 'h1', session: { id, title: id, updatedAt: `2026-11-01T12:00:${String(n).padStart(2, '0')}.000Z` } });
+const key = (id) => orderKey('h1', id);
+const ids = (list) => list.map((e) => e.session.id);
+const sealer = {
+  async seal(text) {
+    const bytes = new TextEncoder().encode(text);
+    const body = new Uint8Array(LIMITS.overhead + bytes.length);
+    body.set(bytes, LIMITS.overhead);
+    return body;
+  },
+  async open(body) { return new TextDecoder().decode(body.subarray(LIMITS.overhead)); },
+};
+function relay() {
+  return {
+    version: 0, body: null,
+    async get() { return { status: 'ok', version: this.version, body: this.body?.slice() ?? null }; },
+    async put({ version, body }) {
+      if (version !== this.version) { return { status: 'conflict' }; }
+      this.body = body.slice(); this.version += 1;
+      return { status: 'ok', version: this.version };
+    },
+  };
+}
+const list = [entry('a', 3), entry('b', 2), entry('c', 1)];
+function device(server) {
+  const order = new SessionOrder({ storage: new MemoryStorage(), now: () => Date.UTC(2026, 11, 16) });
+  order.arrange(list);
+  const sync = createOrderSync({ transport: server, sealer, order: order.syncStore(), clock: { now: () => 0 } });
+  const view = () => { const r = order.arrange(list); return { pinned: ids(r.pinned), sessions: ids(r.sessions) }; };
+  return { order, sync, view };
+}
+
+test('keyBetween is strictly between its bounds, at most 32 digits, or null', () => {
+  const cases = [['', null], ['', 'a'], ['a', 'b'], ['a', 'a1'], ['az', 'b'], ['zz', null], ['a0', 'a01'], ['', '001']];
+  for (const [lo, hi] of cases) {
+    const k = keyBetween(lo, hi);
+    assert.ok(k > lo && (hi === null || k < hi) && /^[0-9a-z]{1,32}$/.test(k), `${lo}..${hi} gave ${k}`);
+  }
+  assert.equal(keyBetween('a', 'a'), null);
+  assert.equal(keyBetween('b', 'a'), null);
+  assert.equal(keyBetween('a', 'a0'), null, 'nothing sorts between a key and itself plus 0');
+  assert.equal(keyBetween('z'.repeat(32), null), null);
+  let lo = '';
+  for (let i = 0; i < 40; i += 1) { const k = keyBetween(lo, 'b'); if (k === null) { break; } assert.ok(k > lo); lo = k; }
+  const s = spread(500);
+  assert.ok(s.every((k, i) => i === 0 || k > s[i - 1]) && s.every((k) => k.length === 3));
+});
+
+test('arrangeRows reorders registered rows in their slots and leaves the others put', () => {
+  const reg = (k, counter = 1) => ({ value: { key: k, pinned: false }, counter, deviceTag: 'a'.repeat(32) });
+  const merge = { rows: { c: reg('1'), a: reg('2'), n: reg('3') }, membership: {}, groups: {} };
+  assert.deepEqual(arrangeRows(merge, { pinned: [], order: ['a', 'x', 'c', 'y'] }),
+    { pinned: [], order: ['c', 'x', 'a', 'y', 'n'] });
+  merge.rows.x = { value: { key: '5', pinned: true }, counter: 2, deviceTag: 'b'.repeat(32) };
+  assert.deepEqual(arrangeRows(merge, { pinned: ['p'], order: ['a', 'x', 'c', 'y'] }),
+    { pinned: ['p', 'x'], order: ['c', 'a', 'y', 'n'] });
+});
+
+test('a move and a pin on one device draw on another only at releaseBatch', async () => {
+  const server = relay();
+  const one = device(server), two = device(server);
+  one.order.place(key('c'), key('a'));
+  one.order.setPinned(key('b'), true);
+  assert.equal((await one.sync.push()).state, 'synced');
+  assert.equal((await two.sync.pull()).state, 'synced');
+  assert.deepEqual(two.view(), { pinned: [], sessions: ['a', 'b', 'c'] }, 'nothing moves before the batch');
+  assert.equal(two.sync.releaseBatch(), true);
+  assert.deepEqual(two.view(), { pinned: ['b'], sessions: ['c', 'a'] });
+  assert.deepEqual(two.view(), one.view());
+  assert.deepEqual(two.order.pinnedKeys, [key('b')]);
+});
+
+test('groups roam with the order, and a move made while a record is staged survives the batch', async () => {
+  const server = relay();
+  const one = device(server), two = device(server);
+  const id = one.order.createGroup('Builds');
+  one.order.setGroup(key('c'), id);
+  await one.sync.push();
+  await two.sync.pull();
+  two.order.place(key('b'), key('a'));
+  assert.equal(two.order.groups.length, 0, 'the staged group is not drawn yet');
+  two.sync.releaseBatch();
+  assert.deepEqual(two.order.groups, [{ id, name: 'Builds' }]);
+  assert.equal(two.order.groupFor(key('c')), id);
+  assert.deepEqual(two.view().sessions, ['b', 'a', 'c'], 'the move made against the drawn list wins its list');
+  await two.sync.push();
+  await one.sync.pull();
+  one.sync.releaseBatch();
+  assert.deepEqual(one.view(), two.view());
+});
+
+test('the stored record survives a reload, staged part included', async () => {
+  const storage = new MemoryStorage();
+  const server = relay();
+  const one = device(server);
+  one.order.place(key('c'), key('a'));
+  await one.sync.push();
+  const order = new SessionOrder({ storage, now: () => Date.UTC(2026, 11, 16) });
+  order.arrange(list);
+  const sync = createOrderSync({ transport: server, sealer, order: order.syncStore(), clock: { now: () => 0 } });
+  await sync.pull();
+  const again = new SessionOrder({ storage, now: () => Date.UTC(2026, 11, 16) });
+  assert.equal(parseOrder(again.syncStore().read()).v, 1);
+  assert.equal(again.syncStore().read(), order.syncStore().read());
+  again.syncStore().applyBatch(again.syncStore().read());
+  assert.deepEqual(ids(again.arrange(list).sessions), ['c', 'a', 'b']);
+});
+
+test('a list with no room left between two keys is re-keyed in its drawn order', () => {
+  const order = new SessionOrder({ storage: new MemoryStorage(), now: () => Date.UTC(2026, 11, 16) });
+  order.arrange(list);
+  for (let i = 0; i < 70; i += 1) { order.place(key(i % 2 ? 'b' : 'c'), key('a'), true); }
+  const rec = parseOrder(order.syncStore().read());
+  assert.ok(Object.values(rec.r).every((r) => r[2].length <= 32));
+  const copy = new SessionOrder({ storage: new MemoryStorage() });
+  copy.arrange(list);
+  copy.syncStore().applyBatch(order.syncStore().read());
+  assert.deepEqual(ids(copy.arrange(list).sessions), ids(order.arrange(list).sessions));
+});
