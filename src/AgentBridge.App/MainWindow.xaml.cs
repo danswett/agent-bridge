@@ -451,7 +451,11 @@ public sealed partial class MainWindow : Window
         var update = ViewModel.AppUpdate;
         if (!update.CanRestart) { return; }
         // async void: an escape would end the app, the very thing this must never do unasked.
-        try { await update.RestartAsync(RestartDialog.For(Content.XamlRoot)); }
+        try
+        {
+            if (update.OffersRebootstrap) { await update.RebootstrapAsync(); }
+            else { await update.RestartAsync(RestartDialog.For(Content.XamlRoot)); }
+        }
         catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException) { AppLog.Write($"update: Restart to update: {ex.Message}"); }
     }
 
