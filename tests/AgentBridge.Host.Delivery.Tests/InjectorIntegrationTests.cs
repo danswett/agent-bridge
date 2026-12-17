@@ -671,7 +671,8 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
     [WindowsFact]
     public async Task A_reply_to_a_real_console_whose_Copilot_input_box_holds_a_draft_types_nothing()
     {
-        string[] draft = [.. CopilotIdle.Take(3), "\u2503 half a thought", .. CopilotIdle.Skip(4)];
+        // With words in it the box's footer drops the commands for "@ files" (1.0.128, seen live).
+        string[] draft = [.. CopilotIdle.Take(3), "\u2503 half a thought", CopilotIdle[4], " Interactive \u00B7 Allow All \u00B7 @ files \u00B7 # issues"];
         var echo = StartEcho(show: draft);
         using var f = new Fixture();
         const string Id = "55555555-5555-4555-8555-555555555555";
@@ -687,6 +688,28 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
 
         Assert.Equal((AgentBridge.Protocol.AnswerOutcome.Refused, "something is already typed in Copilot's input box at the machine (14 characters: \"half a thought\"); send or clear it there first"), (result.Outcome, result.Reason));
         Assert.Empty(Keys(WaitFor(echo.Log, lines => lines)));
+    }
+
+    [WindowsFact]
+    public async Task A_reply_into_a_box_read_as_its_hint_sends_no_Enter_while_the_hint_is_still_drawn()
+    {
+        // Under the idle footer the words are the CLI's hint; were they someone's, typing would not replace them, and no Enter goes.
+        string[] hint = [.. CopilotIdle.Take(3), "\u2503 half a thought", .. CopilotIdle.Skip(4)];
+        var echo = StartEcho(show: hint);
+        using var f = new Fixture();
+        const string Id = "55555555-5555-4555-8555-555555555556";
+        var events = f.CopilotSession(Id, echo.Pid, lockWrite: DateTimeOffset.UtcNow);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4));
+        f.Processes.Run(AgentBridge.Protocol.AgentKind.Copilot, echo.Pid);
+        await using var source = new AgentBridge.Host.Core.SessionSource(f.Options(), f.Processes, TimeProvider.System);
+        await source.RefreshAsync();
+        var replies = new ReplyService(source, f.Processes, new NoBridge(), new NoGuard(), new WorkerInjector(Worker),
+            new ReplyOptions { CopilotHome = f.CopilotHome, PlatformSupported = true });
+
+        var result = await replies.ReplyAsync(new AgentBridge.Protocol.ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = "go on", IntentSource = () => AgentBridge.Protocol.ReplyIntent.Steer });
+
+        Assert.NotEqual(AgentBridge.Protocol.AnswerOutcome.Delivered, result.Outcome);
+        Assert.DoesNotContain(Keys(WaitFor(echo.Log, lines => Keys(lines) is { Count: > 0 } ? lines : null)), k => k.Split(' ')[^1] == "13");
     }
 
     static ReplyService AttachmentReplies(Fixture f, AgentBridge.Host.Core.SessionSource source, IConsoleInjector injector,
@@ -811,7 +834,7 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
     public async Task Ending_an_idle_session_types_exit_and_terminates_it_through_its_handle_only_if_it_does_not_exit(bool exits)
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var echo = StartEcho(exits ? "/exit" : null);
+        var echo = StartEcho(exits ? "/exit" : null, CopilotIdle);
         using var f = new Fixture();
         const string Id = "44444444-4444-4444-8444-444444444444";
         // The lock is newer than the process, as a live CLI's is; an older one is a dead CLI's.

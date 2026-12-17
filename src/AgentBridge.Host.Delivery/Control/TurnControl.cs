@@ -130,11 +130,12 @@ public sealed class TurnControl(ITurnRuntime runtime, TurnLedger ledger, IContro
         _ => Labelled(ControlOutcomeKind.Uncertain),
     };
 
-    // The outcome is returned even if it cannot be stored; the record then replays as Uncertain, which is still true.
+    // An observed effect is not a durable result until Save succeeds. Keep its scope, but do not
+    // acknowledge settlement on a failed write; the claim still prevents any replayed effect.
     ControlOutcome Settle(ControlRequest request, ControlOutcome outcome)
     {
         try { journal.Save(new(request, outcome)); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return outcome with { Kind = ControlOutcomeKind.Uncertain }; }
         return outcome;
     }
 }

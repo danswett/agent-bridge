@@ -78,13 +78,12 @@ public class HostHealthWatchTests
     [Fact]
     public void A_missing_sample_raises_nothing_and_breaks_the_cpu_episode()
     {
-        var release = new UpdateRelease("2.0", null, null);
-        Evaluate(updates: release);
-        clock.Advance(TimeSpan.FromMinutes(60));
-        Assert.Empty(watch.Evaluate(null, release, clock.GetUtcNow()));
-        Assert.Equal(HostHealthRule.PendingUpdate, Assert.Single(Evaluate(updates: release)).Rule);
+        Evaluate();
         clock.Advance(TimeSpan.FromMinutes(5));
-        Assert.Equal(HostHealthRule.Cpu, Assert.Single(Evaluate(updates: release)).Rule);
+        Assert.Empty(watch.Evaluate(null, null, clock.GetUtcNow()));
+        Assert.Empty(Evaluate());
+        clock.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(HostHealthRule.Cpu, Assert.Single(Evaluate()).Rule);
     }
 
     [Theory]
@@ -129,6 +128,28 @@ public class HostHealthWatchTests
         Assert.Equal(TimeSpan.FromMinutes(60), notice.InState);
         clock.Advance(TimeSpan.FromDays(1));
         Assert.Empty(Evaluate(0, release with { Notes = "new notes" }));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_pending_version_notifies_once_even_when_the_load_sample_is_missing_or_stale(bool missing)
+    {
+        var release = new UpdateRelease("2.0", null, null);
+        ProcessLoadReport? sample = missing ? null : new ProcessLoadReport(Start.AddSeconds(-31),
+            new MachineLoad(4, 92, null), new Dictionary<string, SessionLoad>());
+        Assert.Empty(watch.Evaluate(sample, release, clock.GetUtcNow()));
+        clock.Advance(TimeSpan.FromMinutes(60) - TimeSpan.FromTicks(1));
+        Assert.Empty(watch.Evaluate(sample, release, clock.GetUtcNow()));
+        clock.Advance(TimeSpan.FromTicks(1));
+        var notice = Assert.Single(watch.Evaluate(sample, release, clock.GetUtcNow()));
+        Assert.Equal(HostHealthRule.PendingUpdate, notice.Rule);
+        Assert.Equal(TimeSpan.FromMinutes(60), notice.InState);
+        Assert.False(notice.Final);
+        Assert.Empty(watch.Evaluate(sample, release, clock.GetUtcNow()));
+        clock.Advance(TimeSpan.FromDays(1));
+        Assert.Empty(watch.Evaluate(sample, release, clock.GetUtcNow()));
+        Assert.Empty(Evaluate(0, release));
     }
 
     [Fact]

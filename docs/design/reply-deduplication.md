@@ -98,6 +98,36 @@ If a future delivery-store cut assumes this direct-reply responsibility, it must
 explicitly replace or atomically compose with this ledger; do not maintain two
 independent authorities for one handoff.
 
+## Person replies (#6411)
+
+The host also composes this ledger into `ReplyService` for authenticated person
+replies, including the phone's `session.reply` reconnect path. These claims use
+`person:<canonical UUID>` in the existing per-session ledger, separate from Lite/HA
+IDs. Their content hash binds the authenticated device, target, exact text,
+ordered attachment references, requested mode and signed clear command. Progress
+subscriptions do not change message identity. No payload or cleared composer is
+persisted. An in-memory repeat checks the same binding.
+
+History is checked before current delivery gates, including after restart or
+memory-cache expiry. A new claim is flushed before entering the delivery body.
+Delivered stays delivered; surviving claimed/unconfirmed records return uncertainty,
+never another typing attempt. Proven `NoKeysSent` results release only their own
+generation; unavailable evidence never falls back to memory. Existing 24-hour
+retention applies to direct claims, covering the clients' retry horizon. Queued
+reservations share the per-session capacity and stay live while pending or uncertain.
+Only authenticated, durable lane terminal evidence starts their 24-hour retention,
+at completion rather than queue admission; expiry and compaction then reclaim them.
+The same terminal lookup works after restart and with lane delivery switched off.
+The host-local state follows the placement and departure rules above. Answers keep
+their separate `AttemptLedger`; mailbox-filed replies retain their mailbox receipt
+authority and are looked up there first, not retyped through this claim.
+Original attempt results retain cleared-draft escrow even after a later refusal
+or failed completion write; that draft is never persisted. Internal lane requests
+skip person history, but the owner lane atomically reserves it before accepting an unknown UUID,
+so a directly delivered reply retried after a restart is answered from its claim.
+Other ingress refuses a known person claim but otherwise keeps its existing behavior
+when person history is unavailable.
+
 ## Durable claim contract
 
 Use a versioned framed journal in the private profile directory, not an indefinitely
@@ -148,7 +178,11 @@ Initialization or marker-write failure refuses before typing.
 2. The same live key and hashes return the stored state without delivery. The same
    key with different hashes returns `requestReused`; a released or expired key may
    be acquired again with a fresh generation. Full or unavailable storage refuses
-   before typing; it never falls back to memory.
+   before typing; it never falls back to memory. A file another process holds for a
+   moment is opened again for a bounded wait (the marker's atomic replace too), and a
+   profile lock that cannot be taken holds only that call: neither has read or written
+   anything, so neither latches the ledger (#7789). A failure inside a transaction
+   that outlasts the wait still holds every later transaction until the host restarts.
 3. `Complete(key, generation, outcome)` appends `delivered` or `unconfirmed` only if
    the active generation still matches. Repeating the same completion is
    idempotent and returns its persisted outcome. A later read-only confirmation may

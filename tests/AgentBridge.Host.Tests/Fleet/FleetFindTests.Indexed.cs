@@ -75,7 +75,8 @@ public sealed partial class FleetFindTests
         var replacement = System.Collections.Immutable.ImmutableList.Create(successor);
         var changed = new FleetMachineIndex(System.Collections.Immutable.ImmutableArray.Create(
             machine with { Sessions = replacement }));
-        Assert.Empty(changed.Find(Uuid, null));
+        Assert.Equal("notFound", JsonSerializer.SerializeToElement(FleetList.Find(new("account",
+            changed.Find(Uuid, null).ToArray()), Uuid, null), Web).GetProperty("result").GetString());
         Assert.Empty(FleetSessionIndex.Find(replacement, Uuid));
         Assert.Single(changed.Find(successor.Node, null));
         Assert.Equal(2, FleetSessionIndex.Find(rows, Uuid).Count());
@@ -126,7 +127,8 @@ public sealed partial class FleetFindTests
         reader.AttachRegistry(new IndexedConnection(stream));
         var mode = new AgentBridge.Host.Lite.LiteKill(root);
         IScopedFleetRoster lite = new LiteFleetRoster(reader.CaptureMessagingConnection, mode, () => "account-a", new());
-        var op = new FleetList(store, reader, audit: new AgentAuditLog(root), messagingRoster: new LookupOnlyRoster(lite));
+        var op = new FleetList(store, reader, audit: new AgentAuditLog(root), messagingRoster: new LookupOnlyRoster(lite))
+        { LookupRetryDelay = (_, _) => Task.CompletedTask };
         const string node = "agent_bridge_0000001d00000031";
         var channel = Hello(AgentProtocol.ScopeRead);
         var request = Body(new { sessionId = node });
@@ -191,5 +193,30 @@ public sealed partial class FleetFindTests
             Assert.Equal(JsonSerializer.Serialize(full, Web), JsonSerializer.Serialize(selected, Web));
         }
         Assert.Equal(["a", "b", "d", "e"], index.Find(Node, null).Select(m => m.Id));
+    }
+
+    [Fact]
+    public void An_incrementally_updated_machine_index_matches_a_fresh_build()
+    {
+        // https://github.com/danswett/agent-bridge/issues/6440: only changed immutable session lists are re-indexed.
+        var row = new FleetSession(Node, "renamed", "idle", Started, SessionId: Uuid);
+        var other = new FleetSession("agent_bridge_fedcba0987654321", "other", "idle", Started);
+        static FleetMachine With(FleetMachine m, params FleetSession[] rows) => m with { Sessions = System.Collections.Immutable.ImmutableList.Create(rows) };
+        var before = System.Collections.Immutable.ImmutableArray.Create(
+            With(M("a", true, null, truncated: true)), With(M("b", true, null), row, other), With(M("c", true, null), other), With(M("d", true, null), row));
+        var previous = new FleetMachineIndex(before);
+        var moved = before.SetItem(1, With(before[1], other)).SetItem(2, With(before[2], row, other)).SetItem(3, before[3] with { Online = false });
+        var mutable = moved.SetItem(3, moved[3] with { Sessions = new List<FleetSession>() });
+        foreach (var after in new[] { moved, mutable, before.RemoveAt(3) })
+        {
+            var incremental = new FleetMachineIndex(after, previous);
+            var fresh = new FleetMachineIndex(after);
+            foreach (var id in new[] { Node, Node[13..], Uuid, other.Node, "agent_bridge_0000000000000000" })
+            foreach (var pin in new string?[] { null, "a", "b", "c", "d" })
+            {
+                Assert.Equal(fresh.Find(id, pin), incremental.Find(id, pin));
+            }
+        }
+        Assert.Equal(["a", "c", "d"], new FleetMachineIndex(moved, previous).Find(Node, null).Select(m => m.Id));
     }
 }
