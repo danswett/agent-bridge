@@ -52,12 +52,19 @@ public sealed class FleetRemoteEnd(FleetStopCommands stop, GrantStore grants, IL
         if (!replays.TryAdd(action, now)) { return Reject("policy", input, channel.PeerId); }
         // Phase 1 (owner, Dec 13): no grant names the subject, so the sender states it beside the envelope, believed only when it hashes to
         // the subject digest the sender's own device key signed, for this account and the authenticated peer device (as for remote launch).
+        // Its refusals from the shared stop path spend the peer's reject cap too (gpt on #7718): a peer past it is refused before the stop path,
+        // and an end that goes ahead spends nothing, so the Chief ending many idle workers at once is not throttled.
         if (input.Grant == Guid.Empty)
         {
-            return FleetGrantLaunch.Stated(data) is { Account: { } a, SourceHost: { } h, Session: { } se, Credential: { } c, ProcessInstance: { } pi } stated
-                && a == action.Account && h == action.SourceDevice && h == channel.PeerId
-                && FleetActionEnvelope.SubjectDigest(a, h, se, c, pi.Pid, pi.StartedAt.UtcTicks) == action.Subject
-                ? await stop.HandleRemoteAsync(stated, end) : Reject("scope", input, channel.PeerId);
+            if (FleetGrantLaunch.Stated(data) is not { Account: { } a, SourceHost: { } h, Session: { } se, Credential: { } c, ProcessInstance: { } pi } stated
+                || a != action.Account || h != action.SourceDevice || h != channel.PeerId
+                || FleetActionEnvelope.SubjectDigest(a, h, se, c, pi.Pid, pi.StartedAt.UtcTicks) != action.Subject)
+            { return Reject("scope", input, channel.PeerId); }
+            if (!rates.TryAllow(channel.PeerId, Op, out var peek)) { return Refuse("policy", input, channel.PeerId); }
+            rates.Refund(channel.PeerId, Op, peek);
+            var receipt = await stop.HandleRemoteAsync(stated, end);
+            if (receipt.Outcome == "refused") { rates.Allow(channel.PeerId, Op); }
+            return receipt;
         }
         if (!rates.Allow(channel.PeerId, Op)) { return Refuse("policy", input, channel.PeerId); }
 

@@ -594,7 +594,7 @@ the same function and hourly limiter as every other refused stop, and is `audit-
 (owner, Dec 13): `fleet end --target <another host>` with no grant is sent by the source host (`FleetRemoteLaunchSender.SendEndAsync`) with the caller's
 subject stated beside the envelope, as for an ungranted launch, and the receiver believes it only when it hashes to the signed subject digest for this
 account and the authenticated peer. The target then ends by its own record under the same rule as a local agent's end (owner, Dec 15): any session
-whose process it knows, only a working one needing `force`; its kill switches, read-only and audit still apply. No Chief attestation is sent (`chiefOverride` is dropped by the sender), there being no standing to override. Only rejects are rate-capped. Exactly one shared receiver instance is
+whose process it knows, only a working one needing `force`; its kill switches, read-only and audit still apply. No Chief attestation is sent (`chiefOverride` is dropped by the sender), there being no standing to override. The source keeps its own `agents.restrictions`, as a local end does: while they are on (or unreadable) only a depth-0, non-adopted `read+reply+launch` caller may send one, checked before and after signing. An `ended` receipt counts only when it names the session asked for; otherwise the end is `unconfirmed`. Only rejects are rate-capped, the stop path's grantless refusals included (a peer past the cap is refused `policy`); an end that goes ahead spends nothing. Exactly one shared receiver instance is
 wired, reachable from the relay channel only.
 
 Sender gates (G9c2), copied from `AgentLiteSender`, not a new check. The sending host checks `ILiteMode.On` (it reads the `agentMessaging.remote` setting and any

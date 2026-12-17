@@ -214,8 +214,12 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
     // Sealed and sent once like a launch, with the subject stated beside the envelope; no warm-up retry, the end being repeatable by request id.
     // Anything after the send that is not a well-formed receipt is unconfirmed, never retried.
     // `stillChief` re-reads this host's Chief role: an attestation (ChiefOverride) is sealed only if the caller is still the Chief after signing.
-    public async Task<FleetStopReceipt> SendEndAsync(AgentCredential caller, FleetStopInput input, Func<bool>? stillChief, CancellationToken ct)
+    // `restrictionsOff` re-reads this host's agents.restrictions, as a local by-record end does (FleetStopCommands): with restrictions on
+    // (or unread, null) only a depth-0, non-adopted launch-scoped caller may send one, checked before signing and again before sending.
+    public async Task<FleetStopReceipt> SendEndAsync(AgentCredential caller, FleetStopInput input, Func<bool>? stillChief, CancellationToken ct,
+        Func<bool>? restrictionsOff = null)
     {
+        bool Ungranted() => restrictionsOff?.Invoke() == true;
         FleetStopReceipt Done(string outcome, string? reason, string? session = null) => new(input.Request, input.Grant, 0, outcome, reason, session);
         // As for a launch, a refusal before anything is sent is this host's own refused use, audited with the same row and hourly limiter;
         // if the row cannot be written, that is the refusal.
@@ -234,13 +238,13 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         if (string.IsNullOrEmpty(account) || device is null) { return Refuse("target-offline"); }
         if (device == link.Self || input.Grant != Guid.Empty) { return Refuse("policy"); }
         GrantSubject subject;
-        try { subject = FleetGrantLaunch.Subject(credentials, account, link.Self, caller, ungranted: true); }
+        try { subject = FleetGrantLaunch.Subject(credentials, account, link.Self, caller, Ungranted()); }
         catch (FleetLaunchDenied) { return Refuse("policy"); }
         var signed = signer();
         // Making the key can wait on its file lock: a kill, a caller that lapsed or a Chief role withdrawn meanwhile signs and sends nothing.
         if (!On()) { return Refuse("kill-switch"); }
         if (signed is not { } sign || !credentials.IsLive(caller) || link.Account != account) { return Refuse("policy"); }
-        try { FleetGrantLaunch.Subject(credentials, account, link.Self, caller, ungranted: true); }
+        try { FleetGrantLaunch.Subject(credentials, account, link.Self, caller, Ungranted()); }
         catch (FleetLaunchDenied) { return Refuse("policy"); }
         if (input.ChiefOverride == true && stillChief?.Invoke() != true) { return Refuse("person-required"); }
         // The receiver ends only on its own device id, so the payload it verifies names that, never a node id.
@@ -265,9 +269,10 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             if (cancelled) { return Done("unconfirmed", "unavailable"); }
             var r = reply.Deserialize<FleetStopReceipt>(ProtocolJson.Options);
             string? session = r?.SessionId is { } full && Guid.TryParseExact(full, "D", out var id) && id != Guid.Empty ? id.ToString("D") : null;
-            // Fixed fields only: an outcome, a known refusal code and a canonical session id.
+            // Fixed fields only: an outcome, a known refusal code and a canonical session id; ended only for the very session asked for.
             return r is null || r.Request != input.Request || r.Grant != input.Grant ? Done("unconfirmed", "unavailable")
-                : r.Outcome == "ended" && r.Reason is null ? Done("ended", null, session)
+                : r.Outcome == "ended" && r.Reason is null && session is not null && string.Equals(session, input.Session, StringComparison.OrdinalIgnoreCase)
+                    ? Done("ended", null, session)
                 : r.Outcome == "refused" && r.Reason is { } why && FleetEndCommands.Reasons.Contains(why, StringComparer.Ordinal) ? Done("refused", why, session)
                 : Done("unconfirmed", "unavailable", session);
         }
