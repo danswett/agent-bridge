@@ -230,6 +230,11 @@ progress pushes often. So a push to a draft PR runs, in CI:
   `Network` or `HomeAssistantIntegration` tests);
 - the catalog check (the plan job);
 - the silent-revert guard (#4465), a warning-only step of that job;
+- once the PR is ready (never on a draft or a main push), the merge rule's static rules in that job
+  (`merge-rule-static`): `size_cap` on merge-rule's own facts (main's current `quality/merge-rule.yml`
+  and GitHub's compare of main...head), which fails the job with merge-rule's own text, and
+  `outcome_guard`, a warning only, since the description can satisfy it (a failed read warns too);
+- the repository guards (`repo-guards`, below), native checks of the tracked files that fail that job in seconds, on every pull request and main push;
 - the machine-name scan (`machine-name-scan`, Chief rule Dec 15), a step of that job on every pull request and main
   push: a line the change adds that names a fleet machine (MachineNameScanTests' and NeutralMachineNameTests' rules)
   fails the plan with its file:line, in about a minute;
@@ -452,7 +457,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    Thus green CI that skipped publishing cannot erase unpaid app changes: the next main
    head builds, tests and publishes them through the existing serialized, ordered publish path.
    Missing, unreadable or non-ancestor release evidence runs the whole ring with packaging.
-   Pull requests keep cancelling a superseded run, and a run by hand its own group.
+   Pull requests keep cancelling a superseded run. A run by hand that is a release of main (`critical-release`, or
+   `release` `dev` or `train`) shares the one group `CI-release`, never cancelled in progress: a second release waits for
+   the first, and a third replaces the one waiting (docs/design/validation-rings-and-release-train.md §3.10, "One release
+   at a time"). Any other run by hand keeps its own group, and `plan` refuses it.
    Known docs/ordinary-test-only main changes also skip `product` through its plan output.
    The selector proves test-source ownership through the project graph: files linked into or
    referenced by shipped projects, embedded protocol examples, whole-ring inputs (including the
@@ -1557,6 +1565,8 @@ only as many shards as the no-checkout `runner-pool` job saw idle; the rest run 
 ([ci-runners.md](../docs/design/ci-runners.md)). A main push with `AB_CI_MAIN_PUSH_SHARDS` (and `AB_CI_MAIN_PUSH_LINUX_SHARDS`)
 set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. With `AB_CI_MAIN_SPILL_AHEAD`,
 a main push that finds that many earlier main-push runs unfinished runs those shards and `product-complete` hosted instead. Fork PRs use hosted runners for all shards.
+With `AB_CI_MAIN_LINUX=true`, a push to main (and nothing else) runs its light jobs and its listed Ubuntu shards (never `coalesce`, whose token can write) on
+`ab-ci-linux` whatever `AB_CI_LINUX_PRODUCT` says ([ci-runners.md](../docs/design/ci-runners.md#mains-linux-jobs-on-ab-ci-linux-ab_ci_main_linux)).
 Only with `AB_CI_LINUX_PRODUCT=true` do Ubuntu product shards use idle `[self-hosted, linux, x64, ab-ci-linux]` capacity from that
 same isolated inventory, up to three shards (2-4), independently of the Windows pool switches.
 Shard 1 stays hosted so its named relay Docker container and port binding cannot leak across jobs.
@@ -1991,9 +2001,14 @@ Failed token revocation fails the command even when posting succeeded.
 
 After a stack rebase (GitHub's "Rebase stack" or an auto-retarget), `post-receipt --pr <N>
 --head <new-head> --carry-from <old-head> --old-base <old-parent-head> --new-base <new-base>
-[--git-dir <clone>]` carries a layer's receipts when its own diff is byte-identical: the
-verbatim `git patch-id` of old-base..old-head must equal new-base..new-head, both bases
-must be ancestors of their heads, and the PR's base must be the new base now. It then
+[--git-dir <clone>]` carries a layer's receipts when its own diff is unchanged as `git patch-id
+--verbatim` sees it (which ignores hunk line numbers and blob ids, so this is not a byte-level
+comparison): the patch-id of old-base..old-head must equal new-base..new-head, both bases
+must be ancestors of their heads, and the PR's base must be the new base now. The old base
+must be what the old head was read against: a parent layer's head whose newest poster receipt
+is success in both contexts, or the fork point of the old head and the new base. Posters come
+from the clone's fetched `origin/main` merge rule, never the working tree; each git call is
+pinned (submodules, prefixes, relative paths) and killed after 60 seconds. It then
 re-posts the newest poster receipt in each context from the old head on the new head,
 with the same comment link and " (carried from <old8>)" appended. It refuses, and posts
 nothing, when any carried receipt is not success, links another PR, or the new head
@@ -2012,6 +2027,9 @@ subject, the change's own number left out. It names the deleted test methods (a 
 `git diff main...HEAD --stat` and confirm it removes nothing that is not yours); this is the automatic backstop. It is **bounded** (#4490): the step fetches only the base's last 1000 commits, a line older than that
 is reported as not checked (never blamed on the shallow boundary), and a 90 s time box (read before each blame call of at most 500 lines; a git call itself has no timeout; the deleted tests are then named with one more git call, skipped with a note if the box is spent) and a 20,000-line budget stop it and say what it left (the clock is read only between blame calls and before the grep, so the only hard bound is the 5-minute step timeout, and a killed step prints no note). A local `blame.showRoot`, `diff.noprefix`, `diff.external` or `GIT_EXTERNAL_DIFF` cannot change what it reads (it passes `--no-root --no-ext-diff --no-textconv --inter-hunk-context=0` and fixed prefixes; `GIT_DIFF_OPTS` is not neutralised). On a pull request it runs as a step of `ci.yml`'s plan job (so on a draft too); through the catalog's command (`run.ps1`, Linux, ring 1) it compares only `HEAD^1` to `HEAD`, without `--pr`.
 
+### Repository guards
+
+`agent-bridge-quality repo-guards [--guard NAME ...] [--root DIR]` runs native checks that read only the working tree, as a gating step of `ci.yml`'s plan job, so a red guard fails in seconds instead of 15-25 minutes into a product shard. Each violation is a `::error` annotation, each clean guard prints one OK line, and any failure exits 1 (with none registered it says so and exits 0). To add a guard (or port a repo-guard xUnit test), write `tools/AgentBridge.Quality/RepoGuards/<Name>.cs` with a static method taking the repository root and returning its `RepoGuardViolation`s, mark that method `[RepoGuard("name")]` (the command discovers it), and keep the old xUnit class, under its name, as a thin backstop that calls the method and asserts no violations, with its fixture cases against the same API.
 ### Offline slice-form lint
 
 `agent-bridge-quality slice-form-check --body FILE --size-lines N` checks the nine
@@ -2408,7 +2426,11 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   its run. `agent-bridge-quality arm64-waiver --needs FILE --jobs FILE --out FILE --summary FILE` reads the run's jobs fetched by `ci.yml`, because a matrix is
   one result in `needs`. Any API error, any other failed job (x64, `relay-image-sarif`, `pwa-e2e`,
   any `product (ubuntu-latest, N/4)` shard), and a cancelled, timed-out or skipped Arm64 leg waive nothing, in the
-  merge rule and in `main_green` alike. The Arm64 jobs still run and stay red. Since `full.yml` (R1) runs beside each main push rather than after its FAST run, a waived Arm64 flake never holds R1. This change does not touch
+  merge rule and in `main_green` alike. The Arm64 jobs still run and stay red. On a release dispatch only, `product (windows-11-arm)`
+  is also `continue-on-error`, so a release that shipped isn't a red run for the one leg both gates waive: the job stays red, a
+  `waived leg failed` warning and summary line name it, and `product-shard-gate` (told by `PRODUCT_ARM_NONFATAL`) accepts that
+  failed leg whether GitHub then calls `product` a failure or a success, and nothing else. The daily ring's leg and both Arm64
+  app legs still turn their run red. Since `full.yml` (R1) runs beside each main push rather than after its FAST run, a waived Arm64 flake never holds R1. This change does not touch
   release inputs: `publish-gate` requires the waiver-adjusted `app-gate` output, both gates'
   successes, both architectures' package artifacts and the Arm64 SBOM. A waived red Arm64 leg
   never substitutes for those artifacts. This is not proof of Arm64 runtime correctness or landing authorization.

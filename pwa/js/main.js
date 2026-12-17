@@ -27,7 +27,7 @@
 import { APP_VERSION, BUILT_AT, FEEDBACK_KEY_ID, FEEDBACK_PUBLIC_KEY, RELAY } from '../config.js';
 import { BRAND, NOTIFICATIONS_BLOCKED } from './brand.js';
 import { fakeMove, moves } from './move.js';
-import { loadIdentity, deviceName, kvGet, kvPut, kvDelete } from './identity.js';
+import { loadIdentity, keepStorage, deviceName, kvGet, kvPut, kvDelete } from './identity.js';
 import { accountStore, startDeviceFlow } from './signin.js';
 import { sentImages } from './sent-images.js';
 import { BridgeConnection } from './connection.js';
@@ -674,6 +674,7 @@ $('signin-button').onclick = async () => {
     await accountStore.save(account);
     $('code-box').hidden = true;
     $('signin').hidden = true;
+    void keepStorage();
     begin(account);
   } catch (e) {
     $('code-box').hidden = true;
@@ -1142,9 +1143,14 @@ function begin(account) {
 }
 
 async function startLive() {
-  identity = await loadIdentity();
+  identity = await loadIdentity({ signedIn: !!accountStore.load() });
+  if (identity.replaced) {
+    reveal($('key-banner'));
+    $('key-banner-ok').onclick = () => conceal($('key-banner'));
+  }
+  // Read after identity is ready: an account cleared or replaced meanwhile must not be used.
   const account = accountStore.load();
-  if (account) { begin(account); } else { showSignIn(); }
+  if (account) { void keepStorage(); begin(account); } else { showSignIn(); }
 }
 
 registerServiceWorker();

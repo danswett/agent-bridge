@@ -24,11 +24,16 @@ public sealed record SeatHolder(string? Error, string RoleId, string? HolderSess
     // binding's session id, at an epoch the store issued. Anything else is no holder.
     public string? Verified => Error is null && HolderSessionId is { } id && FleetSessionMatch.IsId(id) && Epoch >= 1 ? id : null;
 }
+// One seat as the relay shows it; HolderSessionId only for an active binding (a pending holder's ID is never a target).
+public sealed record SeatView(string RoleId, string RoleClass, string State, string Binding, string? HolderSessionId);
+public sealed record SeatList(string? Error, IReadOnlyList<SeatView> Seats);
 
 // What the launch hook and send/find --role (LANE-NATIVE) use; the host's RoleSeatClient (#6866 step 4b) implements it.
 public interface IRoleSeatClient
 {
     Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default);
     Task<SeatHolder> ReadAsync(string roleName, CancellationToken ct = default);
+    // Every seat of this account in one relay read (the role roster, fleet.list view "roles").
+    Task<SeatList> ReadAllAsync(CancellationToken ct = default);
     Task<string?> EndAsync(string roleName, string sessionId, CancellationToken ct = default);
 }

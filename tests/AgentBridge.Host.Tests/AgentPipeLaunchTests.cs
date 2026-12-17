@@ -309,6 +309,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         public Task<AgentBridge.Host.Fleet.SeatHolder> ReadAsync(string roleName, CancellationToken ct = default)
         { Reads++; return holder is null ? throw new IOException("relay gone") : Task.FromResult(holder); }
         public Task<string?> EndAsync(string roleName, string sessionId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<AgentBridge.Host.Fleet.SeatList> ReadAllAsync(CancellationToken ct = default) => throw new NotSupportedException();
     }
 
     // Owner S54: a seat launch with no replaces of its own replaces the seat's verified holder, read before the new session claims the
