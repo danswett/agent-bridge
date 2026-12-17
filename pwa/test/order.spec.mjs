@@ -49,7 +49,8 @@ test('three sessions updating in turn never move a row', async ({ page }) => {
   await openDemo(page);
   for (const id of [DELEGATING, CODEX, CLAUDE, DELEGATING]) {
     await upsert(page, id, { updatedAt: later(), activity: { response: `News from ${id}` } });
-    await expect(view(page, id).locator('.response')).toContainText(`News from ${id}`);
+    // Applied: a closed session's reply is held, not drawn (#7703 P12).
+    await expect.poll(() => page.evaluate((s) => window.agentBridgeDemo.store.list().find((e) => e.session.id === s)?.session.activity.response, id)).toBe(`News from ${id}`);
     expect(await order(page)).toEqual(FIRST);
   }
 });

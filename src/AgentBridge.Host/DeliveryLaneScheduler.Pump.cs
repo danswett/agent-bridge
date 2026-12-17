@@ -45,7 +45,7 @@ internal sealed partial class DeliveryLaneScheduler
                 var h = item.Header;
                 messages.Add(new(h.Id, Limits.KeepStart(h.From, 192)!, h.At,
                     Math.Max(0, (long)(now - h.At).TotalSeconds), h.Priority, Encoding.UTF8.GetByteCount(item.Body), item.Preview)
-                    { Text = request is null ? null : item.Body });
+                    { Text = request is null ? null : item.Body, Owner = item.Sender == DeliveryClass.Owner ? true : null });
                 // Escaped JSON can cost more than the per-field UTF-8 limits.
                 if (ProtocolJson.ByteCount(Result()) > 8 * 1024)
                 {
