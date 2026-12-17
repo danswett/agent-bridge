@@ -7,7 +7,7 @@ public sealed partial class MainViewModel
     OrderRoaming? roaming;
 
     // Where the keyring keeps the epoch key across restarts; set before Roaming is first read. Null keeps it in memory.
-    internal IKeyValueStore? RoamingKept { get; set; }
+    public IKeyValueStore? RoamingKept { get; set; }
 
     public OrderRoaming Roaming
     {
