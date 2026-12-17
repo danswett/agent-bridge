@@ -128,6 +128,8 @@ public sealed class LaunchServiceOptions
     public IHeadlessLauncher? Headless { get; init; }
     // The person's agents.headless.copilot, read fresh: launch.options offers the Headless tick only while it is on and Headless is Composed.
     public Func<bool>? HeadlessOn { get; init; }
+    // The person's agents.headless.codex (X4), read fresh. Off unless stated: null here is off.
+    public Func<bool>? HeadlessCodexOn { get; init; }
     // L5 (inbox-contract §6): whether a session's input is its inbox. Such a session is never resumed into a console: that process would be
     // typed into (folder trust, sizing) and would run beside its keeper. Null: no session is inbox-owned.
     public IInputOwnership? InputOwnership { get; init; }
@@ -495,6 +497,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 Attachments = l.TakesAttachments && attachments is not null ? true : null,
                 NeedsPrompt = l.NeedsPrompt ? true : null,
                 OneShot = l.Id == "copilot" && Config.Agent(l.Id).ExtraArgs.Count == 0 ? true : null,
+                // X4: which agents this host would start headless now, each by its own switch, and that a headless Codex may plan.
+                Headless = options.Headless is { Composed: true } && (l.Id == "copilot" ? options.HeadlessOn?.Invoke() == true : l.Id == "codex" && options.HeadlessCodexOn?.Invoke() == true) ? true : null,
+                Plan = l.Id == "codex" && options.Headless is { Composed: true } && options.HeadlessCodexOn?.Invoke() == true ? true : null,
             });
         }
 
@@ -1162,8 +1167,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // #7338 follow-up: a remote launch's slot proof is taken now, so every refusal below still drops it; it is run once checks pass.
         slotProofs.TryRemove(key, out var proof);
         if (options.Headless is not { Composed: true } headless) { return Refused("headless launch is not available on this host"); }
-        if (plan.Launcher.Id != "copilot" || plan.Resume is not null || plan.Transfer is not null || plan.Isolated is not null || plan.OneShot)
-        { return Refused("a headless launch is a new Copilot session in a plain approved workspace"); }
+        var codex = plan.Launcher.Id == "codex";
+        if (plan.Launcher.Id != "copilot" && !codex || plan.Resume is not null || plan.Transfer is not null || plan.Isolated is not null || plan.OneShot)
+        { return Refused("a headless launch is a new Copilot or Codex session in a plain approved workspace"); }
+        // X4: Codex's own conditions, refused here before anything is checked, proved, prepared or issued (the launcher holds the
+        // same line again, last thing). Its switch is its own and off unless the person stated it; and nothing answers Codex's
+        // approval requests yet, so a launch that would ask is refused rather than left waiting for ever.
+        if (codex && options.HeadlessCodexOn?.Invoke() != true) { return Refused("agents.headless.codex is off on this host"); }
+        if (codex && !plan.AllowAll) { return Refused("a headless Codex session can only be started with permissions allowAll for now: nothing answers its approval requests yet"); }
+        if (!codex && request.Plan == true) { return Refused("plan is only for a headless codex session"); }
         var agentPrincipal = fleet || peer.StartsWith("agent:", StringComparison.Ordinal) ? peer : null;
         if (agentPrincipal is not null && (fleet || !worker))
         { return Refused("an agent's headless launch is an ungranted fleet worker's new session in a plain workspace; nothing was started"); }
@@ -1182,7 +1194,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             var waited = await Task.WhenAny(registering, Task.Delay(options.RegistrationWait, options.Time, CancellationToken.None));
             return waited == registering ? await registering : new(LaunchOutcome.Unconfirmed,
-                $"the headless Copilot session started in {plan.Where}, but it had not registered after {options.RegistrationWait.TotalSeconds:0} s; check the host log")
+                $"the headless {plan.Launcher.Label} session started in {plan.Where}, but it had not registered after {options.RegistrationWait.TotalSeconds:0} s; check the host log")
             { Session = session, Launched = launched };
         }
         // A replay (a host restart between the keeper naming its session and that session registering) finishes the launch's record; nothing
@@ -1192,7 +1204,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             return provenance.Unfinished(key) ? await Registered(FollowHeadless(key, named, peer, launched, null), named) : new(LaunchOutcome.Started) { Session = named };
         }
         if (dispatch?.Invoke() is { } denied) { return Refused(denied); }
-        var account = await CheckAccount(key, ct);
+        // The Copilot account check and its token are Copilot's: a Codex session signs in as Codex does, and is given neither.
+        var account = codex ? new LaunchAccount(null, null) : await CheckAccount(key, ct);
         if (account.Refusal is { } why) { return Refused(why); }
         // A remote launch's slot proof (#7338 follow-up), as StartAsync runs it: once, after every awaited check above and before anything is
         // prepared or started; a refusal or a throw starts nothing, and an agent's is audited. Its freshness is asked again at the keeper's
@@ -1254,13 +1267,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             NameCredential(key, session);
             _ = FollowHeadless(key, session, peer, launched, auditRegistered).ContinueWith(t => registered.TrySetResult(t.Result), TaskScheduler.Default);
         }
-        log($"launch {Short(key)}: headless Copilot in {plan.Where}");
+        log($"launch {Short(key)}: headless {plan.Launcher.Label}{(codex && request.Plan == true ? " (plan mode)" : "")} in {plan.Where}");
         LaunchResult result;
         try
         {
             result = await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
                 plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = proofFresh,
-                Depth = agentPrincipal is not null ? 1 : 0 }, ct);
+                Depth = agentPrincipal is not null ? 1 : 0, Agent = codex ? "codex" : "copilot", Plan = codex && request.Plan == true }, ct);
         }
         catch { GiveUp(failed: false); throw; }
         if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed) { GiveUp(failed: false); return result; }

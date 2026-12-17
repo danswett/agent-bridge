@@ -115,7 +115,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
     private protected LaunchService Launcher(LaunchConfig config, TimeSpan? wait = null, IWorktreeUsage? usage = null, Func<DateTime>? now = null, SessionTransfers? transfers = null, ISessionFetcher? fetcher = null, AttachmentStore? attachments = null, TimeSpan? readyWait = null, IAgentHaBridgeProbe? gate = null, TimeSpan? trustConfirm = null, TimeSpan? follow = null, IntakeState.AgentHomes? homes = null, ILaunchCredentials? credentials = null, ILaunchAccount? account = null, IDiagnosticsJournal? journal = null,
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
         string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null,
-        Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null, Func<bool>? headlessOn = null, Func<bool>? agentsOn = null,
+        Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null, Func<bool>? headlessOn = null, Func<bool>? agentsOn = null, Func<bool>? headlessCodexOn = null,
         Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<string, bool>? agentExcludedWorkspace = null)
     {
         // A test that names a budget is about it running out.
@@ -161,6 +161,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             RecordOwner = recordOwner,
             Headless = headless,
             HeadlessOn = headlessOn,
+            HeadlessCodexOn = headlessCodexOn,
             InputOwnership = inputOwnership,
             CurrentWorkspaces = currentWorkspaces,
         }, log: Log, attachments: attachments, credentials: credentials, account: account);
