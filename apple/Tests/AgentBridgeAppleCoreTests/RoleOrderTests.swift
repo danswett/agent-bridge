@@ -227,3 +227,23 @@ private func roles(_ holder: String) -> [String: String] {
     #expect(ids(order.arrange(after).sessions) == [sd, sb, sc])
     #expect(order.groupOf(key(sd)) == id)
 }
+
+@Test func aFirstHoldersPinRoamsAsTheRolesRowRegister() throws {
+    let order = SessionOrder()
+    let all = [row(sa, 3), row(sb, 2), row(sc, 1)]
+    _ = order.arrange(all)
+    order.setPinned(key(sa), true)
+    order.setHolders(roles(sa))
+    _ = order.arrange(all)
+    let text = try order.orderRecordText()
+    let rows = try OrderRecord.parse(text).rows
+    #expect(rows[RoleSeats.roleKey(role)]?.pinned == true)
+    #expect(rows[key(sa)] == nil)
+
+    let other = SessionOrder()
+    other.setHolders(roles(sd))
+    let after = [row(sb, 2), row(sc, 1), row(sd, 9)]
+    _ = other.arrange(after)
+    try other.applyOrderRecord(text)
+    #expect(ids(other.arrange(after).pinned) == [sd])
+}
