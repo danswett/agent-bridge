@@ -548,9 +548,11 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                             : append ? (S.ResponseTurn == S.TurnId ? S.ResponseId : null)
                             : Conversation.TurnIds.Part(record!, part);
                         // Which reply it is, whether or not the history part is known (#4245): a growing composite keeps its first part's, anything else is a new reply.
-                        // An opaque token from the record it began in, so it is the same after a host restart; clients compare it for equality and read nothing in it.
+                        // Message identity survives a window that skips the composite's first record. Without it,
+                        // the record alone is stable: history's part index depends on earlier deduplicated calls.
                         S.ResponseRef = append && S.ResponseTurn == S.TurnId && S.ResponseRef is not null ? S.ResponseRef
-                            : record is null ? Guid.NewGuid().ToString("N") : Conversation.TurnIds.Part(record, part);
+                            : messageId is not null ? Conversation.TurnIds.Of(Encoding.UTF8.GetBytes("claude-message:" + messageId))
+                            : record ?? Guid.NewGuid().ToString("N");
                         part++;
                     }
                     S.Response = append ? S.Response + "\n\n" + text : text;

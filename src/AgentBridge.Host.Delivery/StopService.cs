@@ -173,7 +173,7 @@ public sealed class StopService : ISessionStopper
             if (!options.PlatformSupported) { return Refused("ending sessions is not supported on this platform yet; end it at the machine"); }
             if (probe.Active() is { } active) { return Refused(active); }
             if (Stops.Check(request) is { } invalid) { return Refused(invalid); }
-            if (source.Get(request.Id) is not { } found) { return Stale("the session has ended"); }
+            if (source.GetForDelivery(request.Id) is not { } found) { return Stale("the session has ended"); }
             session = found;
             // The process discovery bound the session to, by id and start time, and the one
             // running under that id now must be it. A session whose process has exited stays
@@ -198,7 +198,12 @@ public sealed class StopService : ISessionStopper
             // Another press is ending it already.
             if (session.Status == SessionStatus.Ending) { return Busy(); }
 
-            if (fleetRecovery && !Recoverable(session)) { return new(StopOutcome.Confirm, "person-required"); }
+            if (fleetRecovery)
+            {
+                if (source.GetForStop(session.Id) is not { } recovery || !Recoverable(recovery))
+                { return new(StopOutcome.Confirm, "person-required"); }
+                session = recovery;
+            }
             if (ConfirmationHint(session, unaged: !personConfirmation, recovery: fleetRecovery) is { } doing)
             {
                 if (!personConfirmation) { return new(StopOutcome.Confirm, "person-required"); }
@@ -266,9 +271,12 @@ public sealed class StopService : ISessionStopper
             var authorize = rootExited ? beforeTreeDispatch : beforeDispatch;
             if ((rootExited && authorize is null) || authorize?.Invoke(pid, startedAt) == false) { return AuditRefused(); }
             if (probe.Active() is { } changed) { return Refused(changed); }
-            var current = source.GetForStop(session.Id) ?? (rootExited ? session : null);
+            var row = source.GetForStop(session.Id);
+            var current = row ?? (rootExited ? session : null);
+            // A saved session's lane error is a cached copy: once the row has left discovery,
+            // only Error or NotResponding attention can still back recovery of its tree.
             if (source.Held is not null || current is null
-                || (fleetRecovery ? !Recoverable(current) : current.Status != SessionStatus.Idle))
+                || (fleetRecovery ? !Recoverable(current, lane: row is not null) : current.Status != SessionStatus.Idle || current.QueueDeferral?.LaneError is not null))
             { return new(StopOutcome.Confirm, "person-required"); }
             if (ConfirmationHint(current, unaged: true, recovery: fleetRecovery) is not null) { return new(StopOutcome.Confirm, "person-required"); }
             var instance = source.ProcessOf(session.Id);
@@ -306,7 +314,8 @@ public sealed class StopService : ISessionStopper
             {
                 if (probe.Active() is { } active) { return Refused(active); }
                 // Read before the session is shown as ending, which would hide its own status.
-                if (source.Get(session.Id) is not { } now) { return Stale("the session has ended"); }
+                if ((fleetRecovery ? source.GetForStop(session.Id) : source.GetForDelivery(session.Id)) is not { } now)
+                { return Stale("the session has ended"); }
                 // Typed words would answer a question, and Enter accept it: a session that is
                 // asking anything, or whose launch here has not seen its window ready, is
                 // terminated without them.
@@ -322,11 +331,19 @@ public sealed class StopService : ISessionStopper
                 if (fleetRecovery && held.CaptureTree() is { Complete: false } capture)
                 { log($"end of {Short(session.Id)} could not bind its tree: {capture.Diagnostic}"); return Failed("still-running"); }
                 if (!personConfirmation && CheckAgent() is { } agentRefusal) { return agentRefusal; }
-                if (ownsTyping && !asking)
+                var parked = fleetRecovery && now.QueueDeferral?.LaneError is not null;
+                if (ownsTyping && !asking && !parked)
                 {
                     InjectionResult typing;
                     StopResult? fenceRefusal = null;
-                    string? Proceed() { fenceRefusal = CheckAgent(); return fenceRefusal is null ? null : "agent-stop-refused"; }
+                    string? Proceed()
+                    {
+                        fenceRefusal = CheckAgent();
+                        // CheckAgent refuses an ordinary end's lane error; recovery accepts one, but must never type into it.
+                        if (fenceRefusal is null && fleetRecovery && source.GetForStop(session.Id)?.QueueDeferral?.LaneError is not null)
+                        { fenceRefusal = new(StopOutcome.Confirm, "person-required"); }
+                        return fenceRefusal is null ? null : "agent-stop-refused";
+                    }
                     // Screen reads share the injector's slot, so the earlier check can be stale.
                     var plan = personConfirmation ? ExitKeys : ExitKeys with { Proceed = Proceed };
                     try { typing = await injector.InjectAsync(pid, plan, deadline.Token); }
@@ -345,7 +362,9 @@ public sealed class StopService : ISessionStopper
                 }
                 else if (ownsTyping)
                 {
-                    log(notReady is not null
+                    log(parked
+                        ? $"{Short(session.Id)} (pid {pid}) has a parked lane, so /exit is not typed"
+                        : notReady is not null
                         ? $"{Short(session.Id)} (pid {pid}) has not been seen ready since it was started here, so /exit is not typed"
                         : $"{Short(session.Id)} (pid {pid}) is asking a question, so /exit is not typed");
                 }
@@ -435,8 +454,10 @@ public sealed class StopService : ISessionStopper
         return session.Question is not null || notReady is not null || CopilotAsking(session);
     }
 
-    internal static bool Recoverable(Session session) => session.Status is SessionStatus.Idle or SessionStatus.Working
-        && session.Attention?.Kind is AttentionKind.Error or AttentionKind.NotResponding;
+    // lane: whether the session's lane error was read live from its stop row.
+    internal static bool Recoverable(Session session, bool lane = true) => session.Status is SessionStatus.Idle or SessionStatus.Working or SessionStatus.Errored
+        && (session.Attention?.Kind is AttentionKind.Error or AttentionKind.NotResponding
+            || lane && session.Attention is null && session.Question is null && session.QueueDeferral?.LaneError is not null);
 
     string? ConfirmationHint(Session session, bool? asking = null, bool unaged = false, bool recovery = false) =>
         Doing(session, unaged, recovery && Recoverable(session)) ?? ((asking ?? MayBeAsking(session, out _)) ? "this session may be asking a question" : null);

@@ -48,6 +48,8 @@ public enum ScreenCheck
     BlankFrom,
     // The row, leading spaces aside, starts with none of Values.
     NotStartingWith,
+    // The row contains none of Values, ignoring case.
+    WithNoneIgnoreCase,
 }
 
 // What a row of the console's visible window must say. The injector worker makes the same
@@ -61,6 +63,7 @@ public sealed record ScreenRowCheck(int Row, ScreenCheck Kind, IReadOnlyList<str
         ScreenCheck.WithoutParts => !ScreenParts.Of(rows[Row]).Any(Values.Contains),
         ScreenCheck.WithAny => Values.Any(v => rows[Row].Contains(v, StringComparison.Ordinal)),
         ScreenCheck.WithNone => !Values.Any(v => rows[Row].Contains(v, StringComparison.Ordinal)),
+        ScreenCheck.WithNoneIgnoreCase => !Values.Any(v => rows[Row].Contains(v, StringComparison.OrdinalIgnoreCase)),
         _ => !Values.Any(v => rows[Row].TrimStart(' ').StartsWith(v, StringComparison.Ordinal)),
     };
 }
@@ -79,6 +82,11 @@ public sealed record KeyPlan(IReadOnlyList<KeySend> Sends)
     // have waited there behind another delivery): a reason to type nothing now, or null.
     public Func<string?>? Proceed { get; init; }
 
+    // Asked again for the worker itself, once it is attached to the console and just before each send's screen read and
+    // keys: a reason to type nothing, or null. Proceed is asked before the worker starts and attaches, which takes time; a
+    // fence that must still hold when the key lands goes here too (#5993). The worker types only on the host's "go".
+    public Func<string?>? Final { get; init; }
+
     public const string Up = "\u001b[A";
     public const string Down = "\u001b[B";
     // A lone escape: the key itself, which a CLI tells from an arrow by nothing following it.
@@ -92,6 +100,8 @@ public sealed record KeyPlan(IReadOnlyList<KeySend> Sends)
     public string ToWorkerScript()
     {
         var script = new StringBuilder(Header).Append('\n');
+        // A plan with a Final check says so first and "end" last: the host keeps stdin open to answer the worker.
+        if (Final is not null) { script.Append("final\n"); }
         foreach (var send in Sends)
         {
             if (!Enum.IsDefined(send.Submit)) { throw new ArgumentException("Unknown submit key; no keys are sent."); }
@@ -110,12 +120,13 @@ public sealed record KeyPlan(IReadOnlyList<KeySend> Sends)
             // then its values, one per line.
             foreach (var check in send.Checks ?? [])
             {
-                script.Append(' ').Append(check.Kind switch { ScreenCheck.WithoutParts => '~', ScreenCheck.WithAny => '+', ScreenCheck.WithNone => '-', ScreenCheck.BlankFrom => '_', _ => '^' })
+                script.Append(' ').Append(check.Kind switch { ScreenCheck.WithoutParts => '~', ScreenCheck.WithAny => '+', ScreenCheck.WithNone => '-', ScreenCheck.BlankFrom => '_', ScreenCheck.WithNoneIgnoreCase => '!', _ => '^' })
                     .Append(check.Row.ToString(CultureInfo.InvariantCulture))
                     .Append(' ').Append(Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Join('\n', check.Values))));
             }
             script.Append('\n');
         }
+        if (Final is not null) { script.Append("end\n"); }
         return script.ToString();
     }
 

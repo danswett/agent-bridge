@@ -1137,19 +1137,19 @@ public sealed class LaunchTests : IDisposable
     }
 
     [Fact]
-    public async Task An_outcome_older_than_five_entries_is_still_published_within_fifteen_minutes()
+    public async Task An_outcome_older_than_five_entries_is_still_published_within_twenty_four_hours()
     {
         await using var c = await Ready(Store());
         for (var i = 0; i < 7; i++) { await Request(c, $"req-01{10 + i}-abcd"); }
         Assert.Equal(7, Recent().Count);
 
-        time.Advance(TimeSpan.FromMinutes(14));
-        ha.Now = ha.Now.AddMinutes(14);
+        time.Advance(TimeSpan.FromHours(23) + TimeSpan.FromMinutes(59));
+        ha.Now = ha.Now.AddHours(23).AddMinutes(59);
         await Request(c, "req-0120-abcd");
         Assert.Contains("req-0110-abcd", Recent().Select(o => o!["request"]!.GetValue<string>()));
 
-        time.Advance(TimeSpan.FromMinutes(2));
-        ha.Now = ha.Now.AddMinutes(2);
+        time.Advance(TimeSpan.FromMinutes(1));
+        ha.Now = ha.Now.AddMinutes(1);
         await Request(c, "req-0121-abcd");
         Assert.Equal(["req-0121-abcd", "req-0120-abcd"], Recent().Select(o => o!["request"]!.GetValue<string>()));
     }

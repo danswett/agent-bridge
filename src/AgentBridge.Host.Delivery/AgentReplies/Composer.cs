@@ -1,3 +1,5 @@
+using AgentBridge.Protocol;
+
 namespace AgentBridge.Host.Delivery.AgentReplies;
 
 // The input box of a Claude Code or Codex session as its screen shows it: the rows it spans,
@@ -10,6 +12,26 @@ namespace AgentBridge.Host.Delivery.AgentReplies;
 // label: it is typed into only while Empty.
 public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, bool Empty, bool Labeled = false)
 {
+    public IReadOnlyList<ScreenRowCheck>? Checks { get; init; }
+    internal Composer ForHandoff(AgentKind agent, IReadOnlyList<string> rows, bool requireIdle)
+    {
+        var start = Rows[0].Row + (agent == AgentKind.Claude ? 1 : 0);
+        var end = agent == AgentKind.Claude ? Rows[^1].Row - 1 : Empty ? Rows[^1].Row - 3 : Rows[^1].Row;
+        var signs = agent == AgentKind.Claude ? ClaudeComposer.Dialog : CodexComposer.Dialog;
+        if (requireIdle) { signs = [.. signs, "esc to interrupt", "esc to stop", "ctrl+c to interrupt"]; }
+        var checks = Enumerable.Range(Rows[0].Row, rows.Count - Rows[0].Row).Where(r => r < start || r > end)
+            .Select(r => new ScreenRowCheck(r, ScreenCheck.WithNoneIgnoreCase, signs)).ToList();
+        if (agent == AgentKind.Codex && Empty) { checks.Add(new(Rows.First(r => r.Text.Contains("? for shortcuts", StringComparison.Ordinal)).Row, ScreenCheck.WithAny, ["? for shortcuts"])); }
+        var last = rows.Count - 1;
+        while (last >= 0 && rows[last].Trim().Length == 0) { last--; }
+        // #5301 review F1: a fixed-height window has nothing below its last row, so a Codex box
+        // with words in it is pinned to its status row and the blank padding under its footer:
+        // a paragraph drawn in above the status pushes it down and stops Enter.
+        if (agent == AgentKind.Codex && !Empty && last >= 1) { checks.Add(new(last - 1, ScreenCheck.WithAny, [" · "])); }
+        checks.Add(new(agent == AgentKind.Codex && !Empty ? last + 1 : rows.Count, ScreenCheck.BlankFrom, []));
+        return this with { Rows = agent == AgentKind.Claude ? Rows : ClaudeComposer.Span(rows, start, Math.Min(end + 1, rows.Count - 1)), Checks = checks };
+    }
+
     // Whether the box holds exactly these words. Whitespace is ignored altogether: the box
     // wraps a long line wherever it likes, even inside a hyphenated word.
     public bool Holds(string words) => Dense(words).Length > 0 && string.Equals(Dense(Content), Dense(words), StringComparison.Ordinal);
@@ -46,27 +68,30 @@ public static class ClaudeComposer
     const int MaxLabel = 60;
     // Shown in an empty box while replies wait in Claude's queue.
     const string QueuedHint = "Press up to edit queued messages";
-    static readonly string[] Dialog = ["Esc to cancel", "Enter to select", "Enter to confirm"];
+    internal static readonly string[] Dialog = ["Esc to cancel", "Enter to select", "Enter to confirm"];
 
-    public static Composer? Find(IReadOnlyList<string> rows)
+    public static Composer? Find(IReadOnlyList<string> rows, int? maxInputRows = null, string? reserved = null)
     {
         var bottom = rows.Count - 1;
         while (bottom >= 0 && !IsRule(rows[bottom])) { bottom--; }
         if (bottom < 2) { return null; }
         var top = bottom - 1;
-        while (top >= 0 && bottom - top <= MaxInputRows && !IsRule(rows[top]) && !IsLabeledRule(rows[top])) { top--; }
+        while (top >= 0 && bottom - top <= (maxInputRows ?? MaxInputRows) && !IsRule(rows[top]) && !IsLabeledRule(rows[top])) { top--; }
         if (top < 0 || !(IsRule(rows[top]) || IsLabeledRule(rows[top])) || bottom - top < 2) { return null; }
         var labeled = !IsRule(rows[top]);
         // A labeled line further down could be the real box's bottom, leaving this one text above it.
         if (labeled && rows.Skip(bottom + 1).Any(IsLabeledRule)) { return null; }
         var first = rows[top + 1];
         if (!(first.StartsWith('>') || first.StartsWith('❯'))) { return null; }
+        var content = string.Join(' ', Enumerable.Range(top + 1, bottom - top - 1).Select(r => r == top + 1 ? rows[r][1..] : rows[r])).Trim();
+        var box = new Composer(Span(rows, top, bottom), content, content.Length == 0 || content == QueuedHint, labeled);
+        var proven = reserved is not null && box.Holds(reserved);
         for (var r = top; r < rows.Count; r++)
         {
+            if (proven && r > top && r < bottom) { continue; }
             if (Dialog.Any(d => rows[r].Contains(d, StringComparison.OrdinalIgnoreCase))) { return null; }
         }
-        var content = string.Join(' ', Enumerable.Range(top + 1, bottom - top - 1).Select(r => r == top + 1 ? rows[r][1..] : rows[r])).Trim();
-        return new Composer(Span(rows, top, bottom), content, content.Length == 0 || content == QueuedHint, labeled);
+        return box;
     }
 
     static bool IsRule(string row)
@@ -111,24 +136,29 @@ public static class ClaudeComposer
 public static class CodexComposer
 {
     const int MaxRowsBelow = 16;
-    static readonly string[] Dialog = ["Press enter to confirm", "esc to cancel", "Would you like to", "enter to submit"];
+    internal static readonly string[] Dialog = ["Press enter to confirm", "esc to cancel", "Would you like to", "enter to submit"];
 
-    public static Composer? Find(IReadOnlyList<string> rows)
+    public static Composer? Find(IReadOnlyList<string> rows, int? maxRowsBelow = null, string? reserved = null)
     {
         var last = rows.Count - 1;
         while (last >= 0 && rows[last].Trim().Length == 0) { last--; }
         var top = last;
         while (top >= 0 && !rows[top].StartsWith('›')) { top--; }
-        if (top < 0 || last - top > MaxRowsBelow) { return null; }
-        for (var r = top; r <= last; r++)
-        {
-            if (Dialog.Any(d => rows[r].Contains(d, StringComparison.OrdinalIgnoreCase))) { return null; }
-        }
-        var end = top;
-        while (end < last && rows[end + 1].Trim().Length > 0) { end++; }
+        if (top < 0 || last - top > (maxRowsBelow ?? MaxRowsBelow)) { return null; }
+        var end = reserved is null ? top : last - 3;
+        if (reserved is not null && (end < top || rows[end + 1].Trim().Length != 0 || !rows[last - 1].Contains(" · ", StringComparison.Ordinal)
+            || Enumerable.Range(top, end - top + 1).Any(r => rows[r].Trim().Length == 0))) { return null; }
+        while (reserved is null && end < last && rows[end + 1].Trim().Length > 0) { end++; }
         var content = string.Join(' ', Enumerable.Range(top, end - top + 1).Select(r => r == top ? rows[r][1..] : rows[r])).Trim();
         var empty = Enumerable.Range(end + 1, last - end).Any(r => rows[r].Contains("? for shortcuts", StringComparison.Ordinal));
         // An empty box is held to every row down to its footer; one with words in it, to its own.
-        return new Composer(ClaudeComposer.Span(rows, top, empty ? last : end), content, empty);
+        var box = new Composer(ClaudeComposer.Span(rows, top, empty ? last : end), content, empty);
+        var proven = reserved is not null && box.Holds(reserved);
+        for (var r = top; r <= last; r++)
+        {
+            if (proven && r <= end) { continue; }
+            if (Dialog.Any(d => rows[r].Contains(d, StringComparison.OrdinalIgnoreCase))) { return null; }
+        }
+        return box;
     }
 }

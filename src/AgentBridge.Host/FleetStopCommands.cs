@@ -13,7 +13,7 @@ public sealed record FleetStopInput(int Version, Guid Request, Guid Grant, strin
 public sealed record FleetStopReceipt(Guid Request, Guid Grant, long Generation, string Outcome, string? Reason,
     string? SessionId = null, GrantUsage? Usage = null, GrantCaps? Caps = null);
 
-public sealed class FleetStopCommands(string folder, P256KeyPair key, Func<string?> account, string device,
+public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Func<string?> account, string device,
     AgentCredentials credentials, SessionService sessions, ISessionSource source, StopService stops,
     Func<int, GrantProcessObservation>? inspect = null, Func<string, bool>? unpushed = null, AgentAuditLog? stopAudit = null)
 {

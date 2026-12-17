@@ -51,8 +51,8 @@ public static class ConversationKeyboard
         return Math.Clamp(to, 0, Math.Max(0, scrollable));
     }
 
-    // Whether Tab stops in a block: at a link, or at a code block's Copy button. Text is selectable
-    // but not a tab stop.
+    // Whether Tab stops in a block: at a link, a code block's Copy button, or a table's scroller.
+    // Text is selectable but not a tab stop.
     public static bool Focusable(MdBlock block) => block switch
     {
         MdParagraph p => p.Inlines.Any(i => i is MdLink),
@@ -60,7 +60,7 @@ public static class ConversationKeyboard
         MdCode => true,
         MdQuote q => q.Blocks.Any(Focusable),
         MdList l => l.Items.Any(item => item.Any(Focusable)),
-        MdTable t => t.Rows.Any(r => r.Any(c => c.Any(i => i is MdLink))),
+        MdTable => true,
         _ => false,
     };
 

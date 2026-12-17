@@ -1,4 +1,5 @@
 using System.Text.Json;
+using YamlDotNet.RepresentationModel;
 
 namespace AgentBridge.Quality.Tests;
 
@@ -7,6 +8,46 @@ public class RevertCulpritCommandTests
     const string Green = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Red = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const string Branch = "revert-culprit/bbbbbbbbbbbb";
     const string Missing = "GH_TOKEN is not set, so no revert branch can be pushed; nothing was opened.";
+
+    [Fact]
+    public void Workflow_builds_main_native_source_and_propagates_failures_with_the_existing_authority()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "revert-culprit.yml"))));
+        var workflow = (YamlMappingNode)yaml.Documents[0].RootNode;
+        Assert.Equal(new[] { "schedule", "workflow_dispatch" }, ((YamlMappingNode)workflow["on"]).Children.Keys.Select(k => k.ToString()));
+        var job = (YamlMappingNode)((YamlMappingNode)workflow["jobs"])["revert"];
+        Assert.Equal("5", job["timeout-minutes"].ToString());
+        Assert.Equal("false", ((YamlMappingNode)workflow["concurrency"])["cancel-in-progress"].ToString());
+        Assert.Equal(new[] { "contents=write", "pull-requests=write", "issues=write", "actions=read" },
+            ((YamlMappingNode)job["permissions"]).Children.Select(p => $"{p.Key}={p.Value}"));
+        var steps = ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>().ToArray();
+        var checkout = (YamlMappingNode)steps[0]["with"];
+        Assert.Equal("main", checkout["ref"].ToString());
+        Assert.Equal("100", checkout["fetch-depth"].ToString());
+        Assert.Equal("false", checkout["persist-credentials"].ToString());
+        Assert.StartsWith("actions/setup-dotnet@", steps[1]["uses"].ToString());
+        Assert.Equal("10.0.x", ((YamlMappingNode)steps[1]["with"])["dotnet-version"].ToString());
+        Assert.Equal("dotnet build tools/AgentBridge.Quality -c Release -m:1", steps[2]["run"].ToString());
+        Assert.Equal("dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll revert-culprit --repository \"$REPOSITORY\"", steps[3]["run"].ToString());
+        Assert.Equal("${{ github.token }}", ((YamlMappingNode)steps[3]["env"])["GH_TOKEN"].ToString());
+        Assert.Equal("${{ github.repository }}", ((YamlMappingNode)steps[3]["env"])["REPOSITORY"].ToString());
+        Assert.All(steps.Skip(2), step => Assert.Equal("bash", step["shell"].ToString()));
+        Assert.All(steps, step => Assert.False(step.Children.ContainsKey("continue-on-error") || step.Children.ContainsKey("if")));
+    }
+
+    [Fact]
+    public void Retired_scripts_have_no_CI_caller_and_native_tests_own_the_catalog_entry()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        foreach (var name in new[] { "revert-culprit.ps1", "test-revert-culprit.ps1" })
+            Assert.False(File.Exists(Path.Combine(root, "quality", name)));
+        Assert.DoesNotContain("quality/test-revert-culprit.ps1", File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml")));
+        var suite = Assert.Single(Catalog.Load(Path.Combine(root, "quality", "catalog.yml")).Suites, s => s.Id == "revert-culprit");
+        Assert.Equal("tests/AgentBridge.Quality.Tests", suite.Project);
+        Assert.DoesNotContain("pwsh", suite.Command);
+    }
 
     sealed class Scenario
     {

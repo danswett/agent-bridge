@@ -119,8 +119,8 @@ What you lose and what to do is in [the address move notes](app-domain.md#if-you
 
 ## Messaging, roster, launching and ending
 
-These are the capabilities on the main commit linked above, not proof that your installed
-build has them. Use the verification steps above; report a missing control or refusal.
+These steps distinguish current host capabilities from pending setup work; they do not prove your
+installed build has them. Use the verification steps above; report a missing control or refusal.
 **You do not need anything from `slipgates-fleet`, a source checkout or Node.** The installed
 host contains `send`, `sessions find`, `fleet list` and the built-in .NET MCP server.
 There is no verified "turn everything on" button today; the checklist below separates working
@@ -181,14 +181,16 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    Prefer a fresh app launch for MCP verification. Adoption grants no receiving/launch authority.
 
    Default **Ask permission** launches currently lack the isolation proof required to receive
-   lite text and refuse as `notReplyTarget`. If you deliberately choose an **Allow all**
-   host launch, receiving still needs an explicit opt-in in that receiving PC's
-   `%LOCALAPPDATA%\AgentBridge\default\config.json`. For the narrow exact-list path, merge:
+   lite text and refuse as `notReplyTarget`. An **Allow all** host launch receives by default
+   once messaging is explicitly on (a fresh install seeds `"scope": "same-person"`), because
+   `allowAllLaunchedTargets` is on when absent (#5884). To admit only exact sessions instead,
+   merge this into the receiving PC's `%LOCALAPPDATA%\AgentBridge\default\config.json`:
 
    ```json
    {
      "agentMessaging": {
        "scope": "same-person",
+       "allowAllLaunchedTargets": false,
        "allowAllTargets": true,
        "allowAllTargetSessions": ["<exact receiving session UUID>"]
      }
@@ -196,11 +198,9 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    ```
 
    Replace the placeholder with the actual session ID; do not replace unrelated settings.
-   `allowAllTargets` is false and the list empty by default. The separate
-   `allowAllLaunchedTargets` also defaults false; explicitly setting it true opens every
-   live Allow-all session this host launched, without a list. Neither path admits hand-started
-   or adopted sessions, changes CLI trust, or overrides off/kill. Prefer the narrow list;
-   remove the ID or turn its switch off to withdraw it. **Allow all is never opened by default.**
+   `allowAllTargets` is false and the list empty by default. Without the explicit `false`,
+   every live Allow-all session this host launched receives without a list. Neither path admits hand-started
+   or adopted sessions, changes CLI trust, or overrides off/kill. Remove the ID or turn its switch off to withdraw it.
 
    In its original credential-bearing session, an agent can run the installed host's
    `agent-bridge-host send --session-id <ID> --machine <device-ID> --text-file -`, supplying text on
@@ -211,16 +211,15 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    (optional `priority`/`reason`): exact device ID, exact `agent_bridge_` node ID and at most
    4096 characters. Do not work around a refusal or resend queued/unconfirmed text.
 
-   **Set up / Repair registers hooks, not the Slipgates MCP server today.** At your PC,
-   add the installed .NET stdio server to each CLI you use (not an unrelated existing entry):
+   With a connected, credential-bearing MCP server, agents use `send_to_agent_session`
+   with `machine` (exact device ID), `session_id` (exact `agent_bridge_` node ID) and `text`.
+   This is the same host-authorized, same-person send, not `reply_to_agent_session`.
 
-   ```powershell
-   copilot mcp add slipgates -- "$bridge" mcp
-   claude mcp add --transport stdio --scope user slipgates -- "$bridge" mcp
-   ```
-
-   These are the clients' user-configuration commands; Copilot stores the entry in
-   `%USERPROFILE%\.copilot\mcp-config.json`. Do not add a token to its saved `env`.
+   **Intended setup, not shipped here:** [automatic Copilot MCP registration](https://github.com/danswett/agent-bridge/pull/5429)
+   for [the setup slice](https://github.com/danswett/agent-bridge/issues/5880) makes **Set up / Repair**
+   register the packaged .NET server as `slipgates`, backing up existing config before changing it.
+   Claude registration remains manual. Without an approved registration route for your test build,
+   MCP checks are blocked; hooks alone are not MCP proof. Never save a token in the entry's `env`.
    Registration is **user-wide**: any session of that CLI can read local titles/latest answers
    without a token; content reads can include folders/questions. Register only if you accept
    that scope. At your PC, withdraw with `copilot mcp remove slipgates` or
@@ -232,6 +231,14 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    MCP reads are local-only. `reply_to_agent_session` uses refused person `session.reply`;
    `launch_agent_session` supplies no grant and is refused; `end_agent_session` has only
    the narrow agent-started target route below. Registration cannot fix those missing routes.
+
+   **See or clear messages:** inspect received text in the target CLI and its app/phone
+   conversation. Windows session rows can show a queued-count badge, but there is
+   no queue-clear control yet ([queue work](https://github.com/danswett/agent-bridge/issues/4891)).
+   MCP `read_inbox` is not exposed yet; a direct call reports
+   `read_inbox is not available on this connection.` before reaching the mailbox.
+   After [mailbox activation](https://github.com/danswett/agent-bridge/issues/5865), reading will mark messages read.
+   Marking read is not deletion; do not delete queue files.
 
    To stop own-agent messaging immediately, at your PC run `& $bridge agents lite kill`.
    It turns off this host and tells present same-account hosts to turn off. To re-enable,
@@ -310,8 +317,8 @@ Start here with the app installed and signed in. This is a deliberate, harmless 
 permission to enable every wide switch; normal CLI trust and paid-usage warnings still apply.
 
 1. **PC setup:** in **Settings**, finish the CLI/hook/approved-folder verification above,
-   register the MCP server as above, and enable **Let my agents message each other across
-   my machines** if you want messaging. If previously killed, re-enable locally as above.
+   verify the MCP connection as above. Messaging defaults to same-person; use **Let my agents
+   message each other across my machines** to opt out. If previously killed, re-enable locally as above.
    A blocked provider credential or missing server/control is **blocked**, not complete.
 2. **Two sessions:** from Windows **New session**, launch fresh Copilot
    or Claude Code sessions A and B, not Codex.

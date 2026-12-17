@@ -26,6 +26,19 @@ public sealed class RosterSnapshotJobTests : IDisposable
     public void Dispose() => Directory.Delete(folder, recursive: true);
 
     [Fact]
+    public async Task Awaiting_answer_survives_the_optional_snapshot_without_becoming_idle_or_unknown()
+    {
+        var session = Roster.Machine.Sessions[0] with { State = "awaitingAnswer" };
+        roster.Machines = [Roster.Machine with { Sessions = [session] }];
+        await using var job = Job();
+        await job.CycleAsync();
+        using var json = JsonDocument.Parse(File.ReadAllText(Target));
+        var row = Assert.Single(json.RootElement.GetProperty("rows").EnumerateArray());
+        Assert.Equal("awaitingAnswer", row.GetProperty("state").GetString());
+        Assert.Equal(JsonValueKind.Null, row.GetProperty("idle_minutes").ValueKind);
+    }
+
+    [Fact]
     public async Task Publishes_only_the_legacy_allow_list_and_redacts_unrecognized_names()
     {
         await using var job = Job();

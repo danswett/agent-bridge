@@ -62,6 +62,8 @@ public static class RelayApp
         var messageStore = RelayMessageIngress.CreateStore(options.Messages);
         builder.Services.AddSingleton(sp => new RelayMessageIngress(messageStore, sp.GetRequiredService<DeviceRoster>(),
             sp.GetRequiredService<ILogger<RelayMessageIngress>>(), sp.GetRequiredService<ILogger<RelayMessageQueue>>()));
+        builder.Services.AddSingleton(sp => new RelayMessageSockets(sp.GetRequiredService<RelayMessageIngress>(), messageStore,
+            sp.GetRequiredService<ILoggerFactory>(), sp.GetRequiredService<TimeProvider>()));
         // The slim builder's console logger stays on the simple formatter whatever the configuration
         // says, so a deployment that asks for JSON lines (infra/ does) got plain text, silently.
         if (string.Equals(builder.Configuration["Logging:Console:FormatterName"], ConsoleFormatterNames.Json, StringComparison.OrdinalIgnoreCase))

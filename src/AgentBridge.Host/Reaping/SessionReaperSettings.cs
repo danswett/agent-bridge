@@ -13,6 +13,8 @@ public sealed record SessionReaperSettings
     public string? ApprovedSha256 { get; init; }
     public IReadOnlyList<string> ProtectedIds { get; init; } = [];
     public IReadOnlyList<string> ProtectedNames { get; init; } = [];
+    // Dry-run stale planning through the shared supervision reducer; default off, never an effect.
+    public bool StalePolicy { get; init; }
 
     public static SessionReaperSettings Read(JsonElement root)
     {
@@ -21,7 +23,7 @@ public sealed record SessionReaperSettings
         if (section.ValueKind != JsonValueKind.Object || section.EnumerateObject().GroupBy(p => p.Name).Any(group => group.Count() != 1))
             throw new JsonException("reaper must be an unambiguous object");
         if (section.EnumerateObject().Any(p => p.Name is not ("live" or "machineId" or "isVm" or "ownerLaptop"
-            or "approvedReceipt" or "approvedSha256" or "protectedIds" or "protectedNames")))
+            or "approvedReceipt" or "approvedSha256" or "protectedIds" or "protectedNames" or "stalePolicy")))
             throw new JsonException("reaper contains an unknown setting");
         return new()
         {
@@ -29,6 +31,7 @@ public sealed record SessionReaperSettings
             IsVm = Boolean(section, "isVm"), OwnerLaptop = Boolean(section, "ownerLaptop"),
             ApprovedReceipt = Text(section, "approvedReceipt"), ApprovedSha256 = Text(section, "approvedSha256"),
             ProtectedIds = Strings(section, "protectedIds"), ProtectedNames = Strings(section, "protectedNames"),
+            StalePolicy = Boolean(section, "stalePolicy") ?? false,
         };
     }
 

@@ -13,6 +13,7 @@ using Xunit;
 
 namespace AgentBridge.Transport.Tests;
 
+[Trait("Category", "Network")]
 public sealed class RegistryCapTests
 {
     [Theory]

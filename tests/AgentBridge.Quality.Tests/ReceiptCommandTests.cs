@@ -105,6 +105,19 @@ public sealed class ReceiptCommandTests
         Assert.DoesNotContain("invalid-private-material", output.ToString());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_missing_or_directory_pin_is_refused_without_environment_fallback_or_network(bool directory)
+    {
+        var pin = directory ? AppContext.BaseDirectory : Path.Combine(AppContext.BaseDirectory, $"{Guid.NewGuid():N}.pem");
+        using var http = new HttpClient(new Fake(_ => throw new Xunit.Sdk.XunitException("network")));
+        Assert.Equal(2, ReceiptCommand.Run(["--pr", "7", "--head", Head, "--comment-url", Comment,
+            "--receipt", "independent-review=claude-sonnet-5.5", "--key-path", pin], output, http,
+            _ => throw new Xunit.Sdk.XunitException("environment fallback")));
+        Assert.Contains("the explicit pin must name an existing file; no fallback", output.ToString());
+    }
+
     [Fact]
     public void Revocation_failure_alone_makes_successful_posts_fail_the_command()
     {
@@ -137,12 +150,13 @@ public sealed class ReceiptCommandTests
         Assert.Equal(6, calls.Count);
         Assert.Contains("\"repositories\":[\"agent-bridge\"]", calls[1].Body);
         Assert.Contains("\"statuses\":\"write\"", calls[1].Body);
-        Assert.All(calls.Skip(3).Take(2), call =>
+        Assert.All(calls.Skip(3).Take(2), (call, index) =>
         {
             Assert.Equal(("POST", "/repos/danswett/agent-bridge/statuses/" + Head), (call.Method, call.Path));
-            using var body = JsonDocument.Parse(call.Body);
-            Assert.Equal(Comment, body.RootElement.GetProperty("target_url").GetString());
-            Assert.Equal("success", body.RootElement.GetProperty("state").GetString());
+            var context = index == 0 ? "independent-review" : "independent-review-2";
+            var model = index == 0 ? "claude-sonnet-5.5" : "gpt-6.1-sol";
+            Assert.Equal(JsonSerializer.Serialize(new { state = "success", context,
+                description = $"Reviewed by {model}; read in full, no findings", target_url = Comment }), call.Body);
         });
         Assert.Equal(("DELETE", "/installation/token"), (calls[^1].Method, calls[^1].Path));
         Assert.DoesNotContain("fixture-token", output.ToString());

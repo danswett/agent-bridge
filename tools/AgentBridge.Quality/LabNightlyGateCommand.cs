@@ -10,6 +10,9 @@ static class LabNightlyGateCommand
                           --github-run-id ID --run-attempt 1 [--cut vMAJOR.MINOR.PATCH]
               Offline validation/refusal only: the lab remains HELD by source-owned prerequisites.
               Observes dependency file presence under the explicit root; executes nothing.
+          lab-nightly-gate --verdict --results-dir DIR --run-id ID --cut-id TAG --sha SHA
+                          --relay staging|ppe --ci-run ID --x64-digest DIGEST --arm64-digest DIGEST
+              Offline verdict JSON; exit 0 only when both roles pass, 1 for fail/invalid, 2 for bad inputs.
         """;
 
     static readonly string[] Required = ["root", "relay", "event-name", "ref", "repository", "github-run-id", "run-attempt"];
@@ -41,7 +44,11 @@ static class LabNightlyGateCommand
         }
         try
         {
-            var options = Parse(args);
+            var verdict = args.Count > 0 && args[0] == "--verdict";
+            var options = Parse(verdict ? args.Skip(1).ToArray() : args, verdict);
+            if (verdict && options.Values.Any(string.IsNullOrEmpty))
+                throw new ArgumentException("Verdict arguments must have nonempty values.");
+            if (verdict) return LabNightlyVerdict.Run(options, output);
             var root = options["root"];
             if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
                 throw new ArgumentException("--root DIR must name an existing readable directory.");
@@ -86,20 +93,23 @@ static class LabNightlyGateCommand
         }
     }
 
-    static Dictionary<string, string> Parse(IReadOnlyList<string> args)
+    static Dictionary<string, string> Parse(IReadOnlyList<string> args, bool verdict)
     {
+        string[] required = verdict
+            ? ["results-dir", "run-id", "cut-id", "sha", "relay", "ci-run", "x64-digest", "arm64-digest"]
+            : Required;
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < args.Count; i++)
         {
             var name = args[i].StartsWith("--", StringComparison.Ordinal) ? args[i][2..] : "";
-            if (name != "cut" && !Required.Contains(name, StringComparer.Ordinal))
+            if (!(!verdict && name == "cut") && !required.Contains(name, StringComparer.Ordinal))
                 throw new ArgumentException("Unexpected argument; see lab-nightly-gate --help.");
             if (i + 1 == args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal))
                 throw new ArgumentException($"--{name} needs a value.");
             if (!options.TryAdd(name, args[++i]))
                 throw new ArgumentException($"--{name} may be specified only once.");
         }
-        foreach (var name in Required)
+        foreach (var name in required)
             if (!options.ContainsKey(name))
                 throw new ArgumentException($"lab-nightly-gate needs --{name}.");
         return options;

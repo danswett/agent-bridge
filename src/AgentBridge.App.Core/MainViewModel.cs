@@ -314,6 +314,7 @@ public sealed partial class MainViewModel : Observable
         foreach (var (c, _) in owner.Where(p => p.Value == m)) { c.CurrentChanged(); }
         SyncNeedsYou();
         RefreshLabels();
+        if (needsYouFilter && now.Current && !was.Current) { Rearrange(); }
         MachinesUpdated?.Invoke();
     }
 

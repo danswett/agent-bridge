@@ -18,6 +18,7 @@ internal sealed class SessionTracker
     TranscriptObservation? _transcriptObservation;
     readonly SessionState _state = new();
     readonly TranscriptParser _parser;
+    readonly AssistantReceiptSink? _receiptSink;
     readonly MainTextReadIssuer? _mainTextIssuer;
     MainTextPublication? _observedMainText;
     MainTextEnvelope? _candidateMainText;
@@ -50,7 +51,7 @@ internal sealed class SessionTracker
     (SessionStatus Effective, DateTimeOffset? LastEvent, bool Background, IReadOnlyList<Subagent>? Subagents, int? More)? _stall;
 
     public SessionTracker(DiscoveredSession discovered, SessionSourceOptions options, TimeProvider time, string? hostId = null,
-        MainTextReadIssuer? mainTextIssuer = null)
+        MainTextReadIssuer? mainTextIssuer = null, AssistantMessageJournal? assistantJournal = null)
     {
         _options = options;
         _time = time;
@@ -65,6 +66,10 @@ internal sealed class SessionTracker
             _ => new CodexParser(_state, time),
         };
         if (mainTextIssuer is not null) { _parser.MainTextPublished += ObserveMainText; }
+        if (assistantJournal is not null && discovered.Agent == AgentKind.Copilot)
+        {
+            _receiptSink = new(discovered.Id, assistantJournal, _parser, options.Log ?? (_ => { }));
+        }
     }
 
     public DiscoveredSession Discovered { get; private set; }
@@ -180,7 +185,8 @@ internal sealed class SessionTracker
             // the parser has moved though the read says it failed. A transcript that stays
             // unreadable is rebuilt each pass, which is rare and costs no revision (the JSON is
             // the same).
-            var outcome = _tail.Read(_parser);
+            var outcome = _tail.Read(_receiptSink is null ? _parser : _receiptSink);
+            _receiptSink?.Finish(outcome);
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);
             TranscriptComplete = _tail.Complete;
             changed |= outcome is TailOutcome.Appended or TailOutcome.Restarted or TailOutcome.Unreadable;

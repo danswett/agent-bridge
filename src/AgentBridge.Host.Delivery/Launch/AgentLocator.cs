@@ -12,7 +12,7 @@ public interface IAgentLocator
 // the configured path if it exists, else the command on PATH, else where its installer puts
 // it. PATH is read afresh from the registry as well as from this process, at most once a
 // minute, so an agent installed after the host started is found without a restart.
-public sealed class AgentLocator(TimeProvider? time = null) : IAgentLocator
+public sealed class AgentLocator(TimeProvider? time = null, string? copilotFallbackPath = null) : IAgentLocator
 {
     readonly TimeProvider time = time ?? TimeProvider.System;
     readonly Lock gate = new();
@@ -31,12 +31,19 @@ public sealed class AgentLocator(TimeProvider? time = null) : IAgentLocator
         // A configured path that does not exist means the agent is not here, never "look
         // elsewhere": the person said where it is.
         if (config.Path is { } configured) { return File.Exists(configured) && Runnable(configured) ? Path.GetFullPath(configured) : null; }
+        string? batch = null;
         foreach (var dir in SearchPath())
         {
             foreach (var ext in Extensions())
             {
                 var candidate = Path.Combine(dir, launcher.Command + ext);
-                if (File.Exists(candidate)) { return candidate; }
+                if (!File.Exists(candidate)) { continue; }
+                if (launcher.Id == "copilot" && WindowsCommandLine.IsBatch(candidate))
+                {
+                    batch ??= candidate;
+                    continue;
+                }
+                return candidate;
             }
         }
         if (!OperatingSystem.IsWindows()) { return null; }
@@ -45,13 +52,13 @@ public sealed class AgentLocator(TimeProvider? time = null) : IAgentLocator
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string? fallback = launcher.Id switch
         {
-            "copilot" => Path.Combine(localAppData, "Microsoft", "WinGet", "Packages", "GitHub.Copilot_Microsoft.Winget.Source_8wekyb3d8bbwe", "copilot.exe"),
+            "copilot" => copilotFallbackPath ?? Path.Combine(localAppData, "Microsoft", "WinGet", "Packages", "GitHub.Copilot_Microsoft.Winget.Source_8wekyb3d8bbwe", "copilot.exe"),
             "agency" => Path.Combine(appData, "agency", "CurrentVersion", "agency.exe"),
             "claude" => Path.Combine(home, ".local", "bin", "claude.exe"),
             "codex" => Path.Combine(appData, "npm", "codex.cmd"),
             _ => null,
         };
-        return fallback is not null && File.Exists(fallback) ? fallback : null;
+        return fallback is not null && File.Exists(fallback) ? fallback : batch;
     }
 
     // Only what CreateProcess can start: an executable, or a batch file through cmd.exe. A

@@ -8,6 +8,30 @@ public class NugetMirrorConfigCommandTests : IDisposable
     string PathFor(string name) => Path.Combine(folder, name);
 
     [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("https://synthetic:secret@packagefeedproxy.microsoft.io/feed")]
+    public void Missing_or_invalid_environment_source_is_refused_without_disclosure(string? source)
+    {
+        using var output = new StringWriter();
+        Assert.Equal(2, NugetMirrorConfigCommand.Run(
+            ["--mode", "ab-ci", "--source-env", "AGENT_BRIDGE_NUGET_SOURCE", "--out", PathFor("refused.config")],
+            output, new FailingInput(), _ => source));
+        Assert.DoesNotContain("synthetic", output.ToString());
+        Assert.Empty(Directory.GetFileSystemEntries(folder));
+    }
+
+    [Theory]
+    [InlineData("--source-env", "OTHER_VARIABLE")]
+    [InlineData("--source-env", "AGENT_BRIDGE_NUGET_SOURCE", "--source-file", "fixture")]
+    public void Environment_source_is_allow_listed_and_cannot_mix_input_channels(params string[] args)
+    {
+        Assert.Equal(2, NugetMirrorConfigCommand.Run(["--out", PathFor("refused.config"), .. args],
+            new StringWriter(), new FailingInput(), _ => throw new InvalidOperationException("Environment must not be read.")));
+        Assert.Empty(Directory.GetFileSystemEntries(folder));
+    }
+
+    [Theory]
     [InlineData("HTTPS://Mirror.example/a%2fb?feed=x&other=\"quoted\"")]
     [InlineData("file:///C:/synthetic-packages")]
     [InlineData(@"C:\synthetic-packages")]

@@ -95,6 +95,45 @@ public sealed class LifecycleCoordinatorTests
     }
 
     [Fact]
+    public async Task A_refused_announcement_reports_AnnounceUnavailable_and_releases_the_lease()
+    {
+        var time = new FakeTimeProvider();
+        var gate = new DeliveryGate(time);
+        var transport = new Transport { Send = m => Task.FromResult(m.Phase == "cancelled") };
+        var coordinator = new LifecycleCoordinator(gate, Conditions(), transport, time);
+        using var lease = (await coordinator.TryAcquireQuiet(TimeSpan.Zero, DeparturePurpose.Update)).Value!;
+        var result = await coordinator.AnnouncePlanned(lease);
+        Assert.Equal(QuietBlockedReason.AnnounceUnavailable, result.Reason);
+        Assert.Null(result.Value);
+        Assert.False(lease.IsCurrent);
+        Assert.Equal(CancellationOutcome.Sent, await lease.Cancellation.WaitAsync(Bound));
+        Assert.Equal(["planned", "cancelled"], transport.Messages.Select(m => m.Phase));
+        Assert.Equal(lease.Transition, transport.Messages[1].Transition);
+        Assert.True(transport.Messages[1].Sequence > transport.Messages[0].Sequence);
+        Assert.Equal(DepartureBlocker.ConditionFault, coordinator.CommitDeparture(lease).Kind);
+        using var admitted = gate.TryEnterDelivery();
+        Assert.NotNull(admitted);
+    }
+
+    [Fact]
+    public async Task A_transport_failure_after_sending_remains_ConditionFault_and_releases_the_lease()
+    {
+        var time = new FakeTimeProvider();
+        var gate = new DeliveryGate(time);
+        var transport = new Transport
+        {
+            Send = m => m.Phase == "planned" ? throw new IOException("transport fault") : Task.FromResult(true),
+        };
+        var coordinator = new LifecycleCoordinator(gate, Conditions(), transport, time);
+        using var lease = (await coordinator.TryAcquireQuiet(TimeSpan.Zero, DeparturePurpose.Update)).Value!;
+        Assert.Equal(QuietBlockedReason.ConditionFault, (await coordinator.AnnouncePlanned(lease)).Reason);
+        Assert.False(lease.IsCurrent);
+        Assert.Equal(CancellationOutcome.Sent, await lease.Cancellation.WaitAsync(Bound));
+        using var admitted = gate.TryEnterDelivery();
+        Assert.NotNull(admitted);
+    }
+
+    [Fact]
     public async Task Only_a_persons_restart_or_stop_can_use_the_unnegotiated_Legacy_path()
     {
         var time = new FakeTimeProvider();

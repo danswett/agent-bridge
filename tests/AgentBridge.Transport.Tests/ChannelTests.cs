@@ -18,6 +18,132 @@ public class ChannelTests
 {
     const string Marker = "AGENT-BRIDGE-PLAINTEXT-MARKER";
 
+    sealed class ChannelTestRelay(TestRelay relay) : IAsyncDisposable
+    {
+        readonly ConcurrentDictionary<SecureChannel, RelayClientChannel> channels = new();
+        readonly List<Device> devices = [];
+        int disposed;
+
+        public Uri Url => relay.Url;
+        public ConcurrentQueue<byte[]> Taps => relay.Taps;
+        public ConcurrentQueue<string> Logs => relay.Logs;
+        public Func<string, string, (string, string)?>? Route { set => relay.Route = value; }
+
+        public static async Task<ChannelTestRelay> StartAsync(Action<AgentBridge.Relay.RelayOptions>? configure = null) =>
+            new(await TestRelay.StartAsync(configure));
+
+        public string TokenFor(long id, string login) => relay.TokenFor(id, login);
+        public Task<SignInResult> SignInAsync(GitHubUser user) => relay.SignInAsync(user);
+
+        public async Task<Device> ConnectAsync(string token, string name, string kind)
+        {
+            var device = await relay.ConnectAsync(token, name, kind);
+            devices.Add(device);
+            device.Hub.Accepted += ch => Track(device.Hub, ch);
+            return device;
+        }
+
+        void Track(ChannelHub hub, SecureChannel channel) =>
+            channels.TryAdd(channel, new RelayClientChannel(hub, channel));
+
+        public SecureChannel? PeerEnd(Device opener, SecureChannel opened) =>
+            channels.Keys.FirstOrDefault(c => c.Id == opened.Id && c.PeerId == opener.Id);
+
+        public async Task<SecureChannel> OpenAsync(Device device, string peerId, TimeSpan? timeout = null, EarlyRequest? early = null)
+        {
+            var channel = await device.Hub.OpenAsync(peerId, timeout, early);
+            Track(device.Hub, channel);
+            // The opener is ready before its peer accepts (XX's last message, IK's reply), so a
+            // test tearing down at once would leave the peer's end to relay shutdown.
+            if (devices.Any(d => d.Id == peerId))
+            {
+                await Wait.UntilAsync(() => channel.Closed.IsCompleted
+                    || channels.Keys.Any(c => c.Id == channel.Id && c.PeerId == device.Id),
+                    "the peer to accept the channel");
+            }
+            return channel;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0) { return; }
+            try
+            {
+                foreach (var channel in channels.Values) { await channel.DisposeAsync(); }
+            }
+            finally
+            {
+                await relay.DisposeAsync();
+                // Relay completion closes unfinished handshakes on a separate continuation.
+                await Wait.UntilAsync(() => devices.All(d => d.Relay.Completion.IsCompleted && d.Hub.ChannelCount == 0),
+                    "the test's channels to finish closing");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task A_test_lifetime_closes_both_channel_ends_before_disconnecting_its_devices()
+    {
+        var (relay, host, app) = await PairAsync();
+        await using var lifetime = relay;
+        var accepted = new TaskCompletionSource<SecureChannel>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Hub.Accepted += ch => accepted.TrySetResult(ch);
+        var channel = await relay.OpenAsync(app, host.Id);
+        var other = await accepted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await relay.DisposeAsync();
+
+        Assert.True(channel.Closed.IsCompletedSuccessfully);
+        Assert.True(other.Closed.IsCompletedSuccessfully);
+        Assert.Contains(channel.CloseReason!.Message, new[] { "closed", "peer closed the channel" });
+        Assert.Contains(other.CloseReason!.Message, new[] { "closed", "peer closed the channel" });
+        Assert.Equal(0, host.Hub.ChannelCount);
+        Assert.Equal(0, app.Hub.ChannelCount);
+        Assert.True(host.Relay.Completion.IsCompletedSuccessfully);
+        Assert.True(app.Relay.Completion.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public async Task A_test_lifetime_torn_down_as_soon_as_open_returns_still_closes_the_peers_end_itself()
+    {
+        var (relay, host, app) = await PairAsync();
+        await using var lifetime = relay;
+        var admissions = 0;
+        // The opener is ready once it has sent its last handshake message; holding up the host's
+        // admission of it makes the host accept the channel only after OpenAsync could return.
+        host.Hub.PeerAllowed = _ =>
+        {
+            if (Interlocked.Increment(ref admissions) == 1) { Thread.Sleep(500); }
+            return true;
+        };
+
+        var opened = await relay.OpenAsync(app, host.Id);
+        var atHost = relay.PeerEnd(app, opened);
+        Assert.NotNull(atHost);
+        await relay.DisposeAsync();
+
+        Assert.Contains(atHost.CloseReason!.Message, new[] { "closed", "peer closed the channel" });
+        Assert.Equal(0, host.Hub.ChannelCount);
+        Assert.True(host.Relay.Completion.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public async Task A_test_lifetime_drains_unfinished_handshakes_as_well_as_open_channels()
+    {
+        await using var relay = await ChannelTestRelay.StartAsync();
+        var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "host", "host");
+        var (opener, replies) = await HalfOpenerAsync(relay, host);
+        await using var connection = opener;
+        await SendMsg1Async(opener, host.Id);
+        await Wait.UntilAsync(() => replies.Count == 1, "the unfinished handshake to be admitted");
+        Assert.Equal(1, host.Hub.ChannelCount);
+
+        await relay.DisposeAsync();
+
+        Assert.Equal(0, host.Hub.ChannelCount);
+        Assert.True(host.Relay.Completion.IsCompletedSuccessfully);
+    }
+
     [Fact]
     public async Task A_private_event_refused_at_encryption_spends_no_nonce_or_event_sequence()
     {
@@ -25,7 +151,7 @@ public class ChannelTests
         await using var lifetime = relay;
         var accepted = new TaskCompletionSource<SecureChannel>(TaskCreationOptions.RunContinuationsAsynchronously);
         host.Hub.Accepted += ch => accepted.TrySetResult(ch);
-        var phone = await app.Hub.OpenAsync(host.Id);
+        var phone = await relay.OpenAsync(app, host.Id);
         var sender = await accepted.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             sender.SendPrivateEventAsync("private", new { marker = "synthetic" }, () => false));
@@ -37,14 +163,22 @@ public class ChannelTests
         Assert.True(reply.GetProperty("ok").GetBoolean());
     }
 
-    static async Task<(TestRelay Relay, Device Host, Device App)> PairAsync(Action<AgentBridge.Relay.RelayOptions>? configure = null)
+    static async Task<(ChannelTestRelay Relay, Device Host, Device App)> PairAsync(Action<AgentBridge.Relay.RelayOptions>? configure = null)
     {
-        var relay = await TestRelay.StartAsync(configure);
-        var token = relay.TokenFor(1, "octo");
-        var host = await relay.ConnectAsync(token, "host-a", "host");
-        var app = await relay.ConnectAsync(token, "app-b", "app");
-        await app.Relay.WaitForPeerAsync(p => p.Id == host.Id, TimeSpan.FromSeconds(10));
-        return (relay, host, app);
+        var relay = await ChannelTestRelay.StartAsync(configure);
+        try
+        {
+            var token = relay.TokenFor(1, "octo");
+            var host = await relay.ConnectAsync(token, "host-a", "host");
+            var app = await relay.ConnectAsync(token, "app-b", "app");
+            await app.Relay.WaitForPeerAsync(p => p.Id == host.Id, TimeSpan.FromSeconds(10));
+            return (relay, host, app);
+        }
+        catch
+        {
+            await relay.DisposeAsync();
+            throw;
+        }
     }
 
     [Fact]
@@ -55,7 +189,7 @@ public class ChannelTests
         var accepted = new TaskCompletionSource<SecureChannel>();
         host.Hub.Accepted += ch => accepted.TrySetResult(ch);
 
-        var ch = await app.Hub.OpenAsync(host.Id);
+        var ch = await relay.OpenAsync(app, host.Id);
         var other = await accepted.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.Equal(host.Id, Wire.DeviceId(ch.PeerStatic!));
@@ -107,7 +241,7 @@ public class ChannelTests
         async Task<(int RoundTrips, SecureChannel Channel)> FirstAnswerAsync()
         {
             senders.Clear();
-            var ch = await app.Hub.OpenAsync(host.Id, early: new EarlyRequest("ping"));
+            var ch = await relay.OpenAsync(app, host.Id, early: new EarlyRequest("ping"));
             var reply = await ch.RequestAsync("ping");
             Assert.True(reply.GetProperty("ok").GetBoolean(), reply.GetRawText());
             Assert.True(reply.GetProperty("result").GetProperty("at").GetInt64() > 0);
@@ -136,14 +270,14 @@ public class ChannelTests
         await using var _ = relay;
         host.Hub.EarlyOps = ["ping"];
         ExpectIk(app.Hub);
-        await app.Hub.CloseAsync(await app.Hub.OpenAsync(host.Id));
+        await app.Hub.CloseAsync(await relay.OpenAsync(app, host.Id));
         host.Hub.Handler = async (ch, op, data) =>
         {
             if (!ch.IsOpen) { await Task.Delay(TimeSpan.FromSeconds(6)); }
             return await TestRelay.Demo(op, data);
         };
 
-        var ch = await app.Hub.OpenAsync(host.Id, early: new EarlyRequest("ping"));
+        var ch = await relay.OpenAsync(app, host.Id, early: new EarlyRequest("ping"));
         var reply = await ch.RequestAsync("ping");
 
         Assert.IsType<IKHandshake>(ch.Handshake);
@@ -158,12 +292,12 @@ public class ChannelTests
         await using var _ = relay;
         app.Hub.KnownPeers = new KnownResponders();
         app.Hub.IkPatience = TimeSpan.FromMilliseconds(500);
-        await app.Hub.CloseAsync(await app.Hub.OpenAsync(host.Id));
+        await app.Hub.CloseAsync(await relay.OpenAsync(app, host.Id));
         Assert.NotNull(app.Hub.KnownPeers.Find(host.Id));
         // As an older host, put back: it ignores IK's first message.
         host.Hub.AcceptsIk = false;
 
-        var ch = await app.Hub.OpenAsync(host.Id, TimeSpan.FromSeconds(10));
+        var ch = await relay.OpenAsync(app, host.Id, TimeSpan.FromSeconds(10));
 
         Assert.IsType<XXHandshake>(ch.Handshake);
         Assert.True((await ch.RequestAsync("ping")).GetProperty("ok").GetBoolean());
@@ -185,10 +319,10 @@ public class ChannelTests
             return TestRelay.Demo(op, data);
         };
         var known = ExpectIk(app.Hub);
-        await app.Hub.CloseAsync(await app.Hub.OpenAsync(host.Id));
+        await app.Hub.CloseAsync(await relay.OpenAsync(app, host.Id));
         known.Learn(host.Id, host.Key.Public, ["echo"]);
 
-        var ch = await app.Hub.OpenAsync(host.Id, early: new EarlyRequest("echo", new { text = "once" }));
+        var ch = await relay.OpenAsync(app, host.Id, early: new EarlyRequest("echo", new { text = "once" }));
         var reply = await ch.RequestAsync("echo", new { text = "once" });
 
         Assert.IsType<IKHandshake>(ch.Handshake);
@@ -199,13 +333,13 @@ public class ChannelTests
     [Fact]
     public async Task A_request_crosses_the_relay_end_to_end_and_the_relay_sees_and_logs_only_ciphertext()
     {
-        await using var relay = await TestRelay.StartAsync();
+        await using var relay = await ChannelTestRelay.StartAsync();
         // Signed in through the device flow, so the relay has handled every credential there is.
         var account = await relay.SignInAsync(new GitHubUser(1, "octo"));
         var host = await relay.ConnectAsync(account.Token, "host-a", "host");
         var app = await relay.ConnectAsync(account.Token, "app-b", "app");
         await app.Relay.WaitForPeerAsync(p => p.Id == host.Id, TimeSpan.FromSeconds(10));
-        var ch = await app.Hub.OpenAsync(host.Id);
+        var ch = await relay.OpenAsync(app, host.Id);
         relay.Taps.Clear();
         var text = $"{Marker} café – 世界 ✓";
 
@@ -245,8 +379,8 @@ public class ChannelTests
             return true;
         };
         var opening = outbound
-            ? host.Hub.OpenAsync(app.Id, TimeSpan.FromSeconds(10))
-            : app.Hub.OpenAsync(host.Id, TimeSpan.FromSeconds(10));
+            ? relay.OpenAsync(host, app.Id, TimeSpan.FromSeconds(10))
+            : relay.OpenAsync(app, host.Id, TimeSpan.FromSeconds(10));
         var admission = await admitting.Task.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.True(admission.HasStatic);
         Assert.False(admission.IsOpen);
@@ -262,7 +396,7 @@ public class ChannelTests
     {
         var (relay, host, app) = await PairAsync();
         await using var _ = relay;
-        var ch = await app.Hub.OpenAsync(host.Id);
+        var ch = await relay.OpenAsync(app, host.Id);
         var big = new string('x', 60_000);
 
         var reply = await ch.RequestAsync("echo", new { big });
@@ -284,7 +418,7 @@ public class ChannelTests
             served.Progress(new { stage = "typed" });
             return new { done = true };
         };
-        var ch = await app.Hub.OpenAsync(host.Id);
+        var ch = await relay.OpenAsync(app, host.Id);
         var heard = new List<string>();
         void Hear(JsonElement p) { lock (heard) { heard.Add(p.GetProperty("stage").GetString()!); } }
 
@@ -320,7 +454,7 @@ public class ChannelTests
                 await c.SendEventAsync("after");
             }));
         };
-        var ch = await app.Hub.OpenAsync(host.Id);
+        var ch = await relay.OpenAsync(app, host.Id);
         var heard = new List<string>();
 
         var response = await ch.RequestAsync("work", new { }, progress: p => { lock (heard) { heard.Add(p.GetProperty("stage").GetString()!); } });
@@ -358,7 +492,7 @@ public class ChannelTests
         var (relay, host, app) = await PairAsync();
         await using var _ = relay;
         host.Hub.Handler = (_, op, data) => op == "huge" ? Task.FromResult<object?>(new { text = new string('y', 70_000) }) : TestRelay.Demo(op, data);
-        var ch = await app.Hub.OpenAsync(host.Id);
+        var ch = await relay.OpenAsync(app, host.Id);
 
         var huge = await ch.RequestAsync("huge");
         var after = await ch.RequestAsync("echo", new { n = 1 });
@@ -385,7 +519,7 @@ public class ChannelTests
 
         // The prologue binds both routing ids, so the handshake fails authentication; a
         // relay that also forged the prologue would meet the key-to-id check instead.
-        await Assert.ThrowsAnyAsync<CryptographicException>(() => app.Hub.OpenAsync(a, TimeSpan.FromSeconds(10)));
+        await Assert.ThrowsAnyAsync<CryptographicException>(() => relay.OpenAsync(app, a, TimeSpan.FromSeconds(10)));
     }
 
     // A valid first handshake message on a fresh channel, never followed up.
@@ -409,7 +543,7 @@ public class ChannelTests
     }
 
     // A raw device: no hub, just the Msg2 replies it is sent, by channel id.
-    static async Task<(Device Device, System.Collections.Concurrent.ConcurrentBag<ulong> Msg2)> HalfOpenerAsync(TestRelay relay, Device target)
+    static async Task<(Device Device, System.Collections.Concurrent.ConcurrentBag<ulong> Msg2)> HalfOpenerAsync(ChannelTestRelay relay, Device target)
     {
         var k = P256KeyPair.Generate();
         var r = await RelayClient.ConnectAsync(relay.Url, relay.TokenFor(1, "octo"), k, "half-open", "test");
@@ -426,7 +560,7 @@ public class ChannelTests
     [Fact]
     public async Task A_host_with_a_full_channel_table_ignores_further_handshakes()
     {
-        await using var relay = await TestRelay.StartAsync();
+        await using var relay = await ChannelTestRelay.StartAsync();
         var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "bounded-host", "host");
         host.Hub.MaxChannels = 4;
         var (attacker, msg2) = await HalfOpenerAsync(relay, host);
@@ -449,7 +583,7 @@ public class ChannelTests
     [Fact]
     public async Task A_host_lets_unfinished_handshakes_expire_to_make_room()
     {
-        await using var relay = await TestRelay.StartAsync();
+        await using var relay = await ChannelTestRelay.StartAsync();
         var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "bounded-host", "host");
         host.Hub.MaxChannels = 4;
         var (attacker, msg2) = await HalfOpenerAsync(relay, host);
@@ -471,7 +605,7 @@ public class ChannelTests
     [Fact]
     public async Task A_host_drops_a_peers_channels_when_the_peer_leaves_and_tells_whoever_is_waiting_on_them()
     {
-        await using var relay = await TestRelay.StartAsync();
+        await using var relay = await ChannelTestRelay.StartAsync();
         var token = relay.TokenFor(1, "octo");
         var host = await relay.ConnectAsync(token, "host", "host");
         host.Hub.PresenceGrace = TimeSpan.Zero;
@@ -479,7 +613,7 @@ public class ChannelTests
         host.Hub.Accepted += ch => accepted.TrySetResult(ch);
         var peer = await relay.ConnectAsync(token, "short-lived", "app");
         await peer.Relay.WaitForPeerAsync(p => p.Id == host.Id, TimeSpan.FromSeconds(10));
-        await peer.Hub.OpenAsync(host.Id);
+        await relay.OpenAsync(peer, host.Id);
         var atHost = await accepted.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var opened = Environment.TickCount64;
         // With no grace, a channel is still spared within the clock tick it was made in
@@ -497,7 +631,7 @@ public class ChannelTests
     [Fact]
     public async Task An_authenticated_but_malformed_frame_reaches_a_client_waiting_on_the_channel_as_a_lost_connection()
     {
-        await using var relay = await TestRelay.StartAsync();
+        await using var relay = await ChannelTestRelay.StartAsync();
         var token = relay.TokenFor(1, "octo");
         var host = await relay.ConnectAsync(token, "host", "host");
         var never = new TaskCompletionSource<object?>();
@@ -506,7 +640,7 @@ public class ChannelTests
         host.Hub.Accepted += ch => accepted.TrySetResult(ch);
         var app = await relay.ConnectAsync(token, "app", "app");
         await app.Relay.WaitForPeerAsync(p => p.Id == host.Id, TimeSpan.FromSeconds(10));
-        await using var client = new RelayClientChannel(app.Hub, await app.Hub.OpenAsync(host.Id));
+        await using var client = new RelayClientChannel(app.Hub, await relay.OpenAsync(app, host.Id));
         var atHost = await accepted.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var pending = client.RequestAsync("sessions.answer", new { }, TimeSpan.FromSeconds(30));
         await Wait.UntilAsync(() => atHost.IsOpen, "the request to be on its way");
@@ -523,7 +657,7 @@ public class ChannelTests
     [Fact]
     public async Task A_channel_whose_peer_leaves_within_the_presence_grace_still_ends_once_the_grace_has_passed()
     {
-        await using var relay = await TestRelay.StartAsync();
+        await using var relay = await ChannelTestRelay.StartAsync();
         var token = relay.TokenFor(1, "octo");
         var host = await relay.ConnectAsync(token, "host", "host");
         host.Hub.PresenceGrace = TimeSpan.FromSeconds(1);
@@ -531,7 +665,7 @@ public class ChannelTests
         host.Hub.Accepted += ch => accepted.TrySetResult(ch);
         var peer = await relay.ConnectAsync(token, "quick", "app");
         await peer.Relay.WaitForPeerAsync(p => p.Id == host.Id, TimeSpan.FromSeconds(10));
-        await peer.Hub.OpenAsync(host.Id);
+        await relay.OpenAsync(peer, host.Id);
         var atHost = await accepted.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
         // Gone well inside the grace, and presence never changes again.
@@ -546,7 +680,7 @@ public class ChannelTests
     [Fact]
     public async Task A_channel_ends_when_the_relay_says_its_peer_cannot_be_reached()
     {
-        await using var relay = await TestRelay.StartAsync();
+        await using var relay = await ChannelTestRelay.StartAsync();
         var token = relay.TokenFor(1, "octo");
         var host = await relay.ConnectAsync(token, "host", "host");
         // Presence alone would never end it: only the relay's undeliverable notice can.
@@ -555,7 +689,7 @@ public class ChannelTests
         host.Hub.Accepted += ch => accepted.TrySetResult(ch);
         var peer = await relay.ConnectAsync(token, "gone", "app");
         await peer.Relay.WaitForPeerAsync(p => p.Id == host.Id, TimeSpan.FromSeconds(10));
-        await peer.Hub.OpenAsync(host.Id);
+        await relay.OpenAsync(peer, host.Id);
         var atHost = await accepted.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await peer.DisposeAsync();
         await Wait.UntilAsync(() => host.Relay.Presence.All(p => p.Id != peer.Id), "presence to drop the peer");
@@ -574,7 +708,7 @@ public class ChannelTests
         await using var _ = relay;
         var never = new TaskCompletionSource<object?>();
         host.Hub.Handler = (_, _, _) => never.Task;
-        var ch = await app.Hub.OpenAsync(host.Id);
+        var ch = await relay.OpenAsync(app, host.Id);
         var waiting = ch.RequestAsync("hang", timeout: TimeSpan.FromMinutes(5));
 
         await app.Relay.DisposeAsync();
@@ -587,7 +721,7 @@ public class ChannelTests
     [Fact]
     public async Task A_channel_opened_while_the_target_is_still_attaching_its_handler_is_not_lost()
     {
-        await using var relay = await TestRelay.StartAsync();
+        await using var relay = await ChannelTestRelay.StartAsync();
         var token = relay.TokenFor(1, "octo");
         using var lateKey = P256KeyPair.Generate();
         // Connected, but with no hub yet: the window between ConnectAsync and attaching one.
@@ -595,13 +729,26 @@ public class ChannelTests
         var caller = await relay.ConnectAsync(token, "early-caller", "app");
         await caller.Relay.WaitForPeerAsync(p => p.Id == late.DeviceId, TimeSpan.FromSeconds(10));
 
-        var open = caller.Hub.OpenAsync(late.DeviceId, TimeSpan.FromSeconds(10));
+        var open = relay.OpenAsync(caller, late.DeviceId, TimeSpan.FromSeconds(10));
         await Wait.UntilAsync(() => late.QueuedFrames > 0, "the first handshake message to be queued");
-        _ = new ChannelHub(late, lateKey, "late-host", "host") { Handler = (_, op, data) => TestRelay.Demo(op, data) };
+        var responder = new TaskCompletionSource<SecureChannel>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Queued handshakes can run during construction, before an Accepted listener is attached.
+        var lateHub = new ChannelHub(late, lateKey, "late-host", "host", ch =>
+        {
+            responder.TrySetResult(ch);
+            return true;
+        }) { Handler = (_, op, data) => TestRelay.Demo(op, data) };
         var ch = await open;
+        await using var channel = new RelayClientChannel(caller.Hub, ch);
+        var atHost = await responder.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await using var responderChannel = new RelayClientChannel(lateHub, atHost);
         var reply = await ch.RequestAsync("ping");
 
         Assert.True(reply.GetProperty("ok").GetBoolean());
+        await responderChannel.DisposeAsync();
+        await channel.DisposeAsync();
+        Assert.Equal("closed", atHost.CloseReason?.Message);
+        Assert.Equal(0, lateHub.ChannelCount);
     }
 
     [Fact]
@@ -658,7 +805,7 @@ public class ChannelTests
             c.Fail(new IOException("the channel was closed before the response"));
             return Task.FromResult<object?>(new ChannelReply(new { stopping = true }, _ => { ran.TrySetResult(); return Task.CompletedTask; }, RunsIfUnsent: action));
         };
-        var ch = await app.Hub.OpenAsync(host.Id);
+        var ch = await relay.OpenAsync(app, host.Id);
         try { await ch.RequestAsync("host.stop"); } catch (Exception) { }
 
         await served.Task.WaitAsync(TimeSpan.FromSeconds(10));

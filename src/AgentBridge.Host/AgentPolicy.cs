@@ -252,7 +252,7 @@ public sealed record AgentPolicy
     static (AgentPolicy, IReadOnlyList<string>) Denied(List<string> problems, string? why = null)
     {
         if (why is not null) { problems.Add(why); }
-        problems.Add("agents: the agents policy is off until this is fixed; agent.send and Home Assistant launches do not read it and carry on");
+        problems.Add("agents: the agents policy is off until this is fixed; agent.send and non-fleet Home Assistant launches carry on; HA fleet launches require readable policy");
         return (Off, problems);
     }
 

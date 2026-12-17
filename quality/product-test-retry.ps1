@@ -199,6 +199,10 @@ function Invoke-ProductTestAttempts([string]$Target, [string]$Filter, [string]$R
         })
         if ($same.Count -ne 1) { throw 'A failed case has an ambiguous filter identity; refusing a broader retry.' }
     }
+    # The typed-delivery contract is never retried: its failure is a lost or untyped delivery, not a flake (owner Q1 Dec 6, #4791).
+    $neverRetried = @('TypedDeliveryContractTests', 'TypedDeliveryContractGuardTests')
+    $contract = @($failed | Where-Object { ($_.FullyQualifiedName -split '\.')[-2] -cin $neverRetried })
+    if ($contract.Count) { throw "$($contract[0].FullyQualifiedName) is a never-retried contract test; the job stays red." }
     if (-not $env:GITHUB_STEP_SUMMARY) { throw 'GITHUB_STEP_SUMMARY is required to record retries.' }
     @(
         '### Windows product: failed tests retried once'

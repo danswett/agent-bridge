@@ -21,14 +21,19 @@ test('browser WebCrypto verifies the roster-authorized host before exposing a re
       { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
     const record = { at: '2026-11-12T18:00:00Z', epoch: '0123456789abcdef',
       health: { hostVersion: { observedAt: '2026-11-12T18:00:00Z', value: '0.1.123' } },
-      machine: scenario.devices.H, seq: 1, sessions: [], truncated: false, v: 1 };
+      machine: scenario.devices.H, seq: 1, sessions: [{
+        contextUse: { coverage: 'partial', percent: 25.5, usedTokens: 51000, windowTokens: 200000 },
+        id: '0000000000000001', model: 'gpt-6.1-sol', node: 'agent_bridge_0000000000000001',
+        since: '2026-11-12T18:00:00Z', state: 'working',
+      }], truncated: false, v: 1 };
     const signed = frame(utf8('agent-bridge fleet registry v1'), utf8(JSON.stringify(record)));
     record.sig = base64Url(fromRaw(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, signed))));
     const reader = new FleetRegistryReader({ account, generation, roster: () => roster, now: () => Date.parse(record.at) });
     const read = () => reader.read([utf8(JSON.stringify({ machine: record.machine, online: true, record }))]);
     const accepted = await read();
-    record.seq = 2;
-    return { verified: accepted[0]?.verified, tampered: (await read()).length };
+    record.sessions[0].contextUse.percent = 25.6;
+    return { verified: accepted[0]?.verified, model: accepted[0]?.sessions[0].model,
+      percent: accepted[0]?.sessions[0].contextUse.percent, tampered: (await read()).length };
   }, { account: vectors.account, generation: vectors.generation, scenario });
-  expect(result).toEqual({ verified: true, tampered: 0 });
+  expect(result).toEqual({ verified: true, model: 'gpt-6.1-sol', percent: 25.5, tampered: 0 });
 });

@@ -11,7 +11,7 @@ using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using Xunit;
 
-public sealed class FleetStopTests : IDisposable
+public sealed partial class FleetStopTests : IDisposable
 {
     readonly Fixture f = new();
     readonly P256KeyPair key = P256KeyPair.Generate();

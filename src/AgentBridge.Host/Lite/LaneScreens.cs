@@ -21,6 +21,7 @@ internal sealed class LaneScreens
     readonly ConcurrentDictionary<string, Snapshot> snapshots = new(StringComparer.Ordinal);
 
     sealed record Snapshot(bool? Idle, bool? Empty, long At);
+    internal Func<string, AgentKind> Adapter { get; init; } = _ => AgentKind.Copilot;
 
     public Func<string, string?> TargetFailure { get; init; } = _ => null;
 
@@ -54,7 +55,7 @@ internal sealed class LaneScreens
                 await ReadAsync(source, injector, session, cancellation);
             diagnostics.Note(session, value.Idle, value.Empty, value.Footer);
             return (value.Idle, value.Empty);
-        }, time) { TargetFailure = Failure };
+        }, time) { Adapter = id => source.GetForDelivery(id)?.Agent ?? AgentKind.Unknown, TargetFailure = Failure };
     }
 
     // The snapshot is dated when its read began, so it is never younger than what it saw. A read that fails
@@ -82,14 +83,13 @@ internal sealed class LaneScreens
         try { screen = await injector.ReadScreenAsync(process.Id, cancellationToken); }
         catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { return (null, null, "unreadable"); }
         if (screen.Rows is not { } rows) { return (null, null, "unreadable"); }
-        var read = SubmitGuard.ReadCopilot(rows);
-        var readings = read.Readings(found);
-        return (readings.Idle, readings.Empty, read.Footer);
+        var readings = Map(found, rows);
+        return (readings.Idle, readings.Empty, found.Agent == AgentKind.Copilot ? SubmitGuard.ReadCopilot(rows).Footer : "unknown");
     }
 
     // Unsafe/unreadable is unknown, never evidence of a person's draft.
     internal static (bool? Idle, bool? Empty) Map(Session session, IReadOnlyList<string> rows)
     {
-        return SubmitGuard.ReadCopilot(rows).Readings(session);
+        return SubmitGuard.Read(session, rows);
     }
 }

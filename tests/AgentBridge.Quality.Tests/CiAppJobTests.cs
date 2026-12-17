@@ -11,6 +11,7 @@ public sealed class CiAppJobTests
     [Theory]
     [InlineData("test-app-ci-checks.ps1")]
     [InlineData("test-app-full.ps1")]
+    [InlineData("test-app-full-release.ps1")]
     [Trait("Category", "Process")]
     public async Task Extracted_app_checks_preserve_arguments_evidence_and_failures_without_running_the_app_or_scanner(string fixture)
     {
@@ -27,16 +28,74 @@ public sealed class CiAppJobTests
         Assert.True(process.ExitCode == 0, await output + await error);
     }
 
-    static List<YamlMappingNode> AppSteps()
+    static List<YamlMappingNode> AppSteps() => JobSteps("app");
+
+    static List<YamlMappingNode> JobSteps(string name)
     {
         var stream = new YamlStream();
         stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
         var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode).Children[new YamlScalarNode("jobs")];
-        var app = (YamlMappingNode)jobs.Children[new YamlScalarNode("app")];
+        var app = (YamlMappingNode)jobs.Children[new YamlScalarNode(name)];
         return ((YamlSequenceNode)app.Children[new YamlScalarNode("steps")]).Children.Cast<YamlMappingNode>().ToList();
     }
 
     static string? Field(YamlMappingNode step, string key) => step.Children.TryGetValue(new YamlScalarNode(key), out var value) ? value.ToString() : null;
+
+    [Fact]
+    public void CI_installs_the_pinned_stable_feature_band_and_keeps_the_signing_runtime()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        using var pin = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "global.json")));
+        var sdk = pin.RootElement.GetProperty("sdk");
+        Assert.Equal("10.0.404", sdk.GetProperty("version").GetString());
+        Assert.Equal("latestPatch", sdk.GetProperty("rollForward").GetString());
+        Assert.False(sdk.GetProperty("allowPrerelease").GetBoolean());
+        var stream = new YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode).Children[new YamlScalarNode("jobs")];
+        var setups = jobs.Children.Values.Cast<YamlMappingNode>()
+            .SelectMany(job => ((YamlSequenceNode)job.Children[new YamlScalarNode("steps")]).Children.Cast<YamlMappingNode>())
+            .Where(step => Field(step, "uses")?.StartsWith("actions/setup-dotnet@", StringComparison.Ordinal) == true)
+            .Select(step => (YamlMappingNode)step.Children[new YamlScalarNode("with")]).ToList();
+        Assert.NotEmpty(setups);
+        foreach (var setup in setups)
+        {
+            if (Field(setup, "dotnet-version") == "8.0.x")
+                continue;
+            Assert.Equal("global.json", Field(setup, "global-json-file"));
+            Assert.Null(Field(setup, "dotnet-version"));
+        }
+        Assert.Single(setups, setup => Field(setup, "dotnet-version") == "8.0.x");
+    }
+
+    [Theory]
+    [InlineData("product")]
+    [InlineData("app")]
+    [InlineData("app-installer")]
+    [InlineData("sign")]
+    [InlineData("publish")]
+    public void App_build_and_release_jobs_log_the_SDK_and_image_without_gating(string job)
+    {
+        var steps = JobSteps(job);
+        var setup = steps.FindIndex(step => Field(step, "uses")?.StartsWith("actions/setup-dotnet@", StringComparison.Ordinal) == true
+            && Field((YamlMappingNode)step.Children[new YamlScalarNode("with")], "dotnet-version") != "8.0.x");
+        Assert.True(setup >= 0);
+        var preceding = setup;
+        if (job is "product" or "app")
+        {
+            preceding = steps.FindIndex(step => Field(step, "run")?.Contains("nuget-mirror-config --mode ab-ci", StringComparison.Ordinal) == true);
+            Assert.True(preceding > setup);
+        }
+        var diagnostics = steps[preceding + 1];
+        Assert.Equal("SDK and runner image", Field(diagnostics, "name"));
+        Assert.Equal("true", Field(diagnostics, "continue-on-error"));
+        Assert.Equal(Field(steps[setup], "if"), Field(diagnostics, "if"));
+        Assert.Equal("bash", Field(diagnostics, "shell"));
+        var run = Field(diagnostics, "run")!;
+        Assert.Contains("dotnet --info", run);
+        Assert.Contains("ImageOS", run);
+        Assert.Contains("ImageVersion", run);
+    }
 
     [Fact]
     public void App_builds_the_native_identity_reader_before_checking_either_host()
@@ -60,6 +119,24 @@ public sealed class CiAppJobTests
         Assert.Contains("if ($packed -ne $wanted) { Write-Error \"the packed host is a $packed build; this run wants a $wanted build\"; exit 1 }", run);
         Assert.Contains("if ($release -ne 'release') { Write-Error \"-p:AgentBridgeRelease=true built a $release host\"; exit 1 }", run);
         Assert.DoesNotContain("host-identity.ps1", run);
+    }
+
+    [Fact]
+    public void Signing_builds_only_the_native_reader_before_Azure_sign_in_and_pack_only()
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode).Children[new YamlScalarNode("jobs")];
+        var signing = (YamlMappingNode)jobs.Children[new YamlScalarNode("sign")];
+        var steps = ((YamlSequenceNode)signing.Children[new YamlScalarNode("steps")]).Children.Cast<YamlMappingNode>().ToList();
+        Assert.Single(steps, s => Field(s, "run") == "dotnet build tools/AgentBridge.Quality -c Release");
+        var build = steps.FindIndex(s => Field(s, "run") == "dotnet build tools/AgentBridge.Quality -c Release");
+        var login = steps.FindIndex(s => Field(s, "uses")?.StartsWith("azure/login@", StringComparison.Ordinal) == true);
+        var pack = steps.FindIndex(s => Field(s, "run")?.Contains(" -PackOnly ", StringComparison.Ordinal) == true);
+        Assert.True(build >= 0 && login > build && pack > login);
+        Assert.Equal("env.APP_SIGNING == 'true'", Field(steps[build], "if"));
+        Assert.Null(Field(steps[build], "continue-on-error"));
+        Assert.DoesNotContain(steps, s => Field(s, "run")?.Contains("dotnet publish", StringComparison.Ordinal) == true);
     }
 
     [Fact]

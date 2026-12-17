@@ -10,6 +10,38 @@ public class NuGetMirrorTests
 {
     const string Mirror = "https://mirror.example/nuget/v3/index.json?feed=a&b";
 
+    [Theory]
+    [InlineData("generic", Mirror)]
+    [InlineData("ab-ci", "https://packagefeedproxy.microsoft.io/nuget/v3/index.json")]
+    [InlineData("ab-ci", "HTTPS://PACKAGEFEEDPROXY.MICROSOFT.IO/a/../nuget/v3/index.json")]
+    [InlineData("ab-ci", "https://packagefeedproxy.microsoft.io")]
+    [InlineData("ab-ci", "https://packagefeedproxy.microsoft.io/feed/\u00e9/index.json")]
+    public void Native_and_legacy_generators_write_equivalent_configurations(string mode, string source)
+    {
+        var folder = Fixture.ScratchFolder();
+        try
+        {
+            var legacy = Path.Combine(folder, "legacy.config");
+            var native = Path.Combine(folder, "native.config");
+            var (exit, error) = Generate(source, legacy, mode == "ab-ci" ? "New-AbCiNuGetConfig" : "New-NuGetMirrorConfig");
+            Assert.True(exit == 0, error);
+            Assert.Equal(0, NugetMirrorConfigCommand.Run(["--mode", mode, "--out", native],
+                new StringWriter(), new StringReader(source)));
+            Assert.True(XNode.DeepEquals(XDocument.Load(legacy), XDocument.Load(native)),
+                "Native and legacy NuGet XML must have identical elements, attributes and values.");
+            Assert.Equal(File.ReadAllBytes(legacy), File.ReadAllBytes(native));
+            var bootstrap = Path.Combine(folder, "bootstrap.config");
+            Assert.Equal(0, AgentBridge.QualityBootstrap.BootstrapProgram.RunCommand(
+                ["nuget-mirror-config", "--mode", mode, "--source-env", "AGENT_BRIDGE_NUGET_SOURCE", "--out", bootstrap],
+                new StringWriter(), new StringReader("unused"), _ => source));
+            Assert.Equal(File.ReadAllBytes(legacy), File.ReadAllBytes(bootstrap));
+        }
+        finally
+        {
+            Fixture.Delete(folder);
+        }
+    }
+
     [Fact]
     public void The_mirror_config_makes_the_mirror_the_only_package_source_and_the_only_audit_source()
     {

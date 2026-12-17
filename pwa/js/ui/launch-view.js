@@ -672,7 +672,7 @@ export class LaunchPanel {
         ? this.#options.workspaces.length ? 'pick a workspace' : `no workspace is approved on this machine yet; approve one at the machine (${APPROVE_HINT})`
         : null)
       ?? (launch.transfer && !target.transfers ? `this machine does not take sessions from other machines` : null)
-      ?? checkLaunch(launch)
+      ?? (launch.transfer ? null : checkLaunch(launch))
       ?? (agent?.needsPrompt && !launch.resume && !launch.transfer && !launch.prompt ? `${agent.label} starts its session only on a first message; give it a prompt` : null);
     if (problem) {
       this.#local({ text: `Not launched: ${sentence(problem)}`, tone: 'bad' });
@@ -694,6 +694,11 @@ export class LaunchPanel {
         this.#lock();
       }
       if (this.#selection !== selection) { return; }
+      const problem = checkLaunch(launch);
+      if (problem) {
+        this.#local({ text: `Not launched: ${sentence(problem)}`, tone: 'bad' });
+        return;
+      }
     }
     this.#jumped = null;
     this.#localLine = null;

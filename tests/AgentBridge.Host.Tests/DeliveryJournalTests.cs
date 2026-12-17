@@ -268,6 +268,90 @@ public sealed class DeliveryJournalTests : IDisposable
         Assert.Equal(3, new FileInfo(key).Length);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_drop_requires_a_matching_durable_enqueue(bool enqueued)
+    {
+        var lines = new List<byte[]>();
+        using var journal = new DeliveryJournal(new byte[32], lines.Add, Assert.Fail);
+        if (enqueued) { journal.Write("s", Header, "secret words", DeliveryState.Enqueued); }
+        var count = lines.Count;
+        var offered = enqueued ? Header with { From = "agent:other" } : Header;
+        Assert.Throws<InvalidOperationException>(() => journal.Write("s", offered, "secret words", DeliveryState.Dropped));
+        Assert.Equal(count, lines.Count);
+        Assert.Equal(enqueued ? DeliveryState.Enqueued : (DeliveryState?)null, journal.State("s", Header.Id));
+        if (!enqueued) { return; }
+        Assert.Throws<InvalidOperationException>(() => journal.Write("s", Header, "changed body", DeliveryState.Dropped));
+        Assert.Equal(count, lines.Count);
+        Assert.Equal(DeliveryState.Dropped, journal.Write("s", Header, "secret words", DeliveryState.Dropped));
+    }
+
+    [Theory]
+    [InlineData(DeliveryState.Handoff, DeliveryState.Dropped)]
+    [InlineData(DeliveryState.Delivered, DeliveryState.Typed)]
+    [InlineData(DeliveryState.Delivered, DeliveryState.Unconfirmed)]
+    [InlineData(DeliveryState.Acked, DeliveryState.Dropped)]
+    [InlineData(DeliveryState.Acked, DeliveryState.Typed)]
+    [InlineData(DeliveryState.Dropped, DeliveryState.Delivered)]
+    [InlineData(DeliveryState.Dropped, DeliveryState.Enqueued)]
+    public void Legacy_terminal_history_cannot_regress_or_begin_a_delivery_cycle(DeliveryState prior, DeliveryState next)
+    {
+        var lines = new List<byte[]>();
+        using (var writer = new DeliveryJournal(new byte[32], lines.Add, Assert.Fail))
+        {
+            writer.Write("s", Header, "", DeliveryState.Enqueued);
+            if (prior == DeliveryState.Dropped) { writer.Write("s", Header, "", prior); }
+            else
+            {
+                writer.Write("s", Header, "", DeliveryState.Handoff);
+                if (prior is DeliveryState.Delivered or DeliveryState.Acked)
+                { writer.Write("s", Header, "", DeliveryState.Delivered); }
+                if (prior == DeliveryState.Acked) { writer.Write("s", Header, "", prior); }
+            }
+        }
+        var records = lines.Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!
+            with { TerminalHmac = null }).ToArray();
+        var appended = new List<byte[]>();
+        using var replay = new DeliveryJournal(new byte[32], appended.Add, _ => { }, records);
+        var before = replay.State("s", Header.Id);
+        Assert.Throws<InvalidOperationException>(() => replay.Write("s", Header, "", next));
+        Assert.Equal(before, replay.State("s", Header.Id));
+        Assert.Empty(appended);
+        Assert.Throws<InvalidOperationException>(() => replay.ReserveHandoff("s", Header, "", 'q'));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_missing_key_beside_existing_journal_evidence_fails_closed_without_replacement(bool malformed)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var diagnostics = Path.Combine(folder, "diagnostics.jsonl");
+        using (var journal = new DeliveryJournal(diagnostics, _ => { }))
+        { journal.Write("s", Header, "secret words", DeliveryState.Enqueued); }
+        var file = Path.Combine(folder, "delivery.jsonl");
+        if (malformed) { File.WriteAllText(file, "{partial\n"); }
+        var evidence = File.ReadAllBytes(file);
+        var key = Path.Combine(folder, "delivery.key");
+        File.Delete(key);
+        var error = Assert.Throws<InvalidDataException>(() => new DeliveryJournal(diagnostics, Assert.Fail));
+        Assert.Contains("reason=missingKey", error.Message);
+        Assert.False(File.Exists(key));
+        Assert.Equal(evidence, File.ReadAllBytes(file));
+    }
+
+    [Fact]
+    public void An_empty_journal_can_create_a_new_key()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "delivery.jsonl"), "");
+        using var journal = new DeliveryJournal(Path.Combine(folder, "diagnostics.jsonl"), Assert.Fail);
+        Assert.Equal(DeliveryState.Enqueued, journal.Write("s", Header, "secret words", DeliveryState.Enqueued));
+        Assert.True(File.Exists(Path.Combine(folder, "delivery.key")));
+    }
+
     [Fact]
     public void An_incomplete_disk_record_refuses_enqueue_without_appending_over_it()
     {

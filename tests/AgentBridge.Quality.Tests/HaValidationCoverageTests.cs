@@ -81,7 +81,8 @@ public class HaValidationCoverageTests
     [Theory]
     [InlineData("src/AgentBridge.HomeAssistant/HaConnector.cs", "ha-integration", "ci.yml", "ha-integration")]
     [InlineData("tools/ha-ci/onboard.py", "ha-integration", "ci.yml", "ha-integration")]
-    [InlineData("tools/ha-contract/Test-HaContractDrift.ps1", "ha-contract-fixtures", "ha-contract-drift.yml", "*")]
+    [InlineData("tools/ha-contract/Export-HaContract.ps1", "ha-contract-fixtures", "ha-contract-drift.yml", "*")]
+    [InlineData("tools/AgentBridge.Quality/HaContractCommands.cs", "ha-contract-fixtures", "ha-contract-drift.yml", "*")]
     [InlineData("tests/AgentBridge.HomeAssistant.Tests/Fixtures/ha-contract.json", "ha-contract-fixtures", "ha-contract-drift.yml", "*")]
     public void HA_tooling_and_fixture_changes_still_select_their_required_lane(
         string file, string suite, string workflow, string job)
@@ -123,6 +124,24 @@ public class HaValidationCoverageTests
         Assert.Contains("-p 127.0.0.1:8123:8123", commands, StringComparison.Ordinal);
         Assert.Contains("python3 tools/ha-ci/onboard.py", commands, StringComparison.Ordinal);
         Assert.Contains("--filter \"Category=HomeAssistantIntegration\"", commands, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Drift_workflow_uses_native_compare_and_publish_without_giving_recording_issue_credentials()
+    {
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(Root, ".github", "workflows", "ha-contract-drift.yml"))));
+        var jobs = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["jobs"];
+        var record = (YamlMappingNode)jobs["record"];
+        var report = (YamlMappingNode)jobs["report"];
+        var recordText = record.ToString();
+        var reportText = report.ToString();
+        Assert.Contains("ha-contract-compare", recordText); Assert.Contains("--export-exit", recordText);
+        Assert.Contains("Export-HaContract.ps1", recordText); Assert.DoesNotContain("Test-HaContractDrift.ps1", recordText);
+        Assert.DoesNotContain("GH_TOKEN", recordText);
+        Assert.False(((YamlMappingNode)record["permissions"]).Children.ContainsKey(new YamlScalarNode("issues")));
+        Assert.Contains("ha-contract-publish", reportText); Assert.DoesNotContain("Publish-HaContractDrift.ps1", reportText);
+        Assert.Contains("github.event_name != 'pull_request'", report["if"].ToString());
     }
 
     static YamlMappingNode CiJobs()

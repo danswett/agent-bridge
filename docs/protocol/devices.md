@@ -542,8 +542,10 @@ descriptor's fields and the unsigned publication contract remain unchanged.
 ### Fleet registry signatures (#2370)
 
 `FleetRecordSigning` signs compact UTF-8 JSON with object members recursively in ordinal
-key order and arrays in their original order. Integers are plain signed 64-bit decimal;
-strings retain their values (no time or Unicode normalization), using JSON escapes for
+key order and arrays in their original order. Integers are plain signed 64-bit decimal.
+The only noninteger number is session `contextUse.percent` (finite 0..100); its JSON
+number spelling is retained verbatim, including decimal and exponent forms.
+Strings retain their values (no time or Unicode normalization), using JSON escapes for
 quotes, backslashes and controls, not HTML escaping. Only the record's top-level `sig`
 is excluded; duplicate members are refused. Signatures are canonical base64url, minimal
 low-S P-256/SHA-256 DER over `F("agent-bridge fleet registry v1", canonicalRecordBytes)`.

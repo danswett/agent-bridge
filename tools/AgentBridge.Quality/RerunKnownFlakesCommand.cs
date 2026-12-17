@@ -15,6 +15,9 @@ static class RerunKnownFlakesCommand
     internal sealed record Decision(bool Rerun, string? Reason, IReadOnlyList<Match> Matched);
     static bool Same(string? left, string right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
     static bool Red(string conclusion) => Same(conclusion, "failure") || Same(conclusion, "timed_out");
+    // The typed-delivery contract stays red even with a flake issue (#4791); product-test-retry.ps1 holds the same list.
+    static readonly Regex NeverRerun = new(@"(?:^|[.+])TypedDeliveryContract(?:Guard)?Tests\.[^.]+$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     internal static string Pacific(DateTime utc, string zone = "America/Los_Angeles")
     {
@@ -38,6 +41,17 @@ static class RerunKnownFlakesCommand
             .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
     }
 
+    // Why a failed or timed-out job's log keeps the run red, or null. A never-retried contract failure must be
+    // ruled out, so an unreadable log, or a contract line the parser cannot read, refuses (#4791).
+    internal static string? ContractHold(string log, string job)
+    {
+        var plain = Regex.Replace(log, @"\x1b\[[0-9;]*[A-Za-z]", "");
+        if (plain.Contains('\x1b')) return $"job '{job}' ended with an unreadable log; a never-retried contract failure cannot be ruled out";
+        if (FailedTests(plain).FirstOrDefault(NeverRerun.IsMatch) is { } held) return $"'{held}' (job '{job}') is a never-retried contract test";
+        return Regex.IsMatch(plain, @"(?im)^(?=.*TypedDeliveryContract)(?=.*\bfail).*$")
+            ? $"job '{job}' has an unparsed typed-delivery contract failure line" : null;
+    }
+
     internal static OpenIssue? FindIssue(string test, IReadOnlyList<OpenIssue> issues)
     {
         var trust = new FlakeContext("", "", DateTimeOffset.UtcNow, "danswett");
@@ -55,7 +69,8 @@ static class RerunKnownFlakesCommand
         {
             if (tests.Length == 0) why = $"job '{job}' failed with no failed test in its log";
             foreach (var test in tests)
-                if (FindIssue(test, issues) is { } issue) matched.Add(new(job, test, issue.Number));
+                if (NeverRerun.IsMatch(test)) why = $"'{test}' (job '{job}') is a never-retried contract test";
+                else if (FindIssue(test, issues) is { } issue) matched.Add(new(job, test, issue.Number));
                 else why = $"'{test}' (job '{job}') has no open flake issue";
         }
         return new(why is null, why, matched);
@@ -110,7 +125,14 @@ static class RerunKnownFlakesCommand
                     Red(Text(j, "conclusion")))) gates.Add("product-complete");
                 var failed = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
                 foreach (var job in jobs.Where(j => Same(Text(j, "conclusion"), "failure") && !gates.Contains(Text(j, "name"))))
-                    failed[Text(job, "name")] = FailedTests(gh(["api", $"{prefix}/actions/jobs/{job.GetProperty("id")}/logs", "--allow-escape-sequences"]));
+                {
+                    var log = gh(["api", $"{prefix}/actions/jobs/{job.GetProperty("id")}/logs", "--allow-escape-sequences"]);
+                    if (ContractHold(log, Text(job, "name")) is { } held) return Leave(held);
+                    failed[Text(job, "name")] = FailedTests(log);
+                }
+                foreach (var job in timeouts)
+                    if (ContractHold(gh(["api", $"{prefix}/actions/jobs/{job.GetProperty("id")}/logs", "--allow-escape-sequences"]),
+                        Text(job, "name")) is { } held) return Leave(held);
                 var issues = OpenIssue.Parse(gh(["issue", "list", "--repo", repository, "--label", FlakeReport.FlakyLabel,
                     "--state", "open", "--limit", "200", "--json", "number,title,body,author"]));
                 var decision = timeouts.Length > 0 && failed.Count == 0 ? new(true, null, Array.Empty<Match>()) : Decide(failed, issues);

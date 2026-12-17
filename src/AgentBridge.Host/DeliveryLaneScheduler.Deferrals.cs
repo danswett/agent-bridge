@@ -22,7 +22,7 @@ internal sealed partial class DeliveryLaneScheduler
     {
         if (!deferrals.TryGetValue(session, out var state))
         { if (ready) { return; } deferrals[session] = state = new(); }
-        if (ready) { state.Reason = null; state.Snapshot = null; return; }
+        if (ready) { state.Reason = null; state.Snapshot = state.Snapshot?.LaneError is null ? null : state.Snapshot with { DraftBlocked = false }; return; }
         var reason = SubmitGuard.Cause(box.Idle, box.Empty);
         var now = time.GetUtcNow();
         var changed = state.Reason != reason || time.GetElapsedTime(state.Observed) > ObservationLifetime;
@@ -35,16 +35,30 @@ internal sealed partial class DeliveryLaneScheduler
             state.Updated = time.GetTimestamp();
             var lanes = sessions[session];
             var oldest = lanes.Urgent.Concat(lanes.Queueable).Min(i => i.Header.At);
-            state.Snapshot = new(reason, state.Since, oldest, Math.Max(0, (long)(now - oldest).TotalSeconds), blocked);
+            state.Snapshot = new(reason, state.Since, oldest, Math.Max(0, (long)(now - oldest).TotalSeconds), blocked)
+            { LaneError = state.Snapshot?.LaneError ?? (box.Empty != true ? "composer-unverified" : null) };
         }
+    }
+
+    // Called under sync. A parked deferral was created at the interruption; its oldest item is the remaining queue's.
+    // Age is whole minutes so repeated reads stay equal and do not republish the session every refresh.
+    QueueDeferral Pending(string session, QueueDeferral deferral)
+    {
+        var pending = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Concat(lanes.Queueable).Select(i => i.Header.At).ToArray() : [];
+        var oldest = pending.Length > 0 ? pending.Min() : deferral.OldestPendingAt;
+        return deferral with { PendingCount = pending.Length, OldestPendingAt = oldest, OldestAgeSeconds = Math.Max(0, (long)(time.GetUtcNow() - oldest).TotalMinutes * 60) };
     }
 
     internal QueueDeferral? ReadDeferral(string session)
     {
         lock (sync)
         {
-            return Head(session) is not null && deferrals.GetValueOrDefault(session) is { } state
-                && time.GetElapsedTime(state.Observed) <= ObservationLifetime ? state.Snapshot : null;
+            if (parked.TryGetValue(session, out var entry)) { return Pending(session, entry.Deferral); }
+            if (RingParked(session) is { } ring) { return Pending(session, ring); }
+            var count = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Count + lanes.Queueable.Count : 0;
+            return Head(session) is not null && deferrals.GetValueOrDefault(session) is { Snapshot: { } snapshot } state
+                && (state.Snapshot?.LaneError is not null || time.GetElapsedTime(state.Observed) <= ObservationLifetime)
+                    ? snapshot with { PendingCount = count } : null;
         }
     }
 }

@@ -28,6 +28,7 @@ public sealed partial class SettingsView : UserControl
             viewModel = value;
             if (viewModel is not null) { viewModel.UpdateStatusAnnounced += AnnounceUpdate; viewModel.PropertyChanged += OnViewModelChanged; viewModel.ConfirmAgentMessagingOff = ConfirmMessagingOff; }
             ScriptsSection.Attach(viewModel);
+            SendHistorySection.Attach(viewModel);
             Bindings.Update();
         }
     }
@@ -50,6 +51,7 @@ public sealed partial class SettingsView : UserControl
     {
         viewModel?.RefreshLog();
         ScriptsSection.Opened();
+        SendHistorySection.Opened();
         AnnounceOffers();
     }
 

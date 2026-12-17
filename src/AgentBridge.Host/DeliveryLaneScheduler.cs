@@ -7,7 +7,7 @@ namespace AgentBridge.Host;
 internal enum DeliveryClass { Owner, System, Agent }
 internal enum LaneResult { Waiting, HandedOff, Unconfirmed }
 // Why the lane is telling anyone: a closed set, so a consumer never reads the reason text to decide (S5).
-internal enum DeliveryNoticeCause { Unknown, Overflow, LaneFull, DemotedForOwner, Unconfirmed, RevokedAuthority, TargetEnded }
+internal enum DeliveryNoticeCause { Unknown, Overflow, LaneFull, DemotedForOwner, Unconfirmed, RevokedAuthority, TargetEnded, TooLargeToVerify }
 
 internal sealed record LaneNotice(string Target, DeliveryHeader Item, string Reason, DeliveryNoticeCause Cause = DeliveryNoticeCause.Unknown) { public string From => "system"; }
 
@@ -34,7 +34,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
     void Record(string session, DeliveryHeader header, string body, DeliveryState state, string? reason = null)
     {
         try { journal.Write(session, header, body, state, reason: reason); }
-        catch { uncertain = true; gate.MarkJournalUncertain(); throw; }
+        catch (Exception x) when (x is not MailboxDamagedException) { uncertain = true; gate.MarkJournalUncertain(); throw; }
     }
 
     public bool Enqueue(string session, DeliveryHeader header, string body, DeliveryClass sender) =>
@@ -103,6 +103,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
                     { return LaneResult.Waiting; }
                     item = lane.OrderBy(i => lane == lanes.Urgent ? (int)i.Sender : 0).First();
                     try { item = item with { Header = journal.ReserveHandoff(session, item.Header, item.Body, lane == lanes.Urgent ? 'u' : 'q') }; }
+                    catch (MailboxDamagedException) { DropRefused(session, item.Header.Id); return LaneResult.Waiting; }
                     catch { uncertain = true; gate.MarkJournalUncertain(); throw; }
                     lane.RemoveAll(i => i.Header.Id == item.Header.Id);
                 }
