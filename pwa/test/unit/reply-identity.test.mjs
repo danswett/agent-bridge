@@ -22,7 +22,7 @@ function fixture() {
   const client = {
     closed: false,
     async reply(data) {
-      assert.equal(JSON.parse(storage.getItem(key)).request, data.request, 'persist before sending');
+      assert.equal(JSON.parse(storage.getItem(key.replace('"s1"', JSON.stringify(data.id)))).request, data.request, 'persist before sending');
       calls.push(data);
       if (!copies.has(data.request)) { copies.set(data.request, data); }
       if (lose) { client.closed = true; throw new Error('lost final response'); }
@@ -168,3 +168,33 @@ for (const failure of ['quota', 'storage', 'locks']) {
     service.clear();
   });
 }
+
+// #7843 G20: one unreadable saved reply holds only its session, until the host's memory of it has lapsed.
+test('an unreadable saved reply holds only its own session, and only until the first has lapsed', async () => {
+  const f = fixture();
+  f.reconnect();
+  f.storage.setItem(key, '{not json');
+  const service = f.make();
+  assert.deepEqual(JSON.parse(f.storage.getItem(key)), { unreadable: true, since: 1000 });
+  await assert.rejects(async () => service.submit({ ...slot, text: 'held' }), /can't be read.*Nothing was sent/);
+  await service.submit({ hostId: 'h1', sessionId: 's2', text: 'other session' });
+  await flush();
+  assert.deepEqual(f.calls.map((c) => c.text), ['other session']);
+  f.elapse();
+  await service.submit({ ...slot, text: 'after' });
+  await flush();
+  assert.equal(f.calls.at(-1).text, 'after');
+  service.clear();
+});
+
+test('a saved reply dated ahead of the clock is kept, counted from now, and resent as it was', async () => {
+  const f = fixture();
+  f.storage.setItem(key, JSON.stringify({ ...slot, questionId: '', request: 'old', text: 'once', attachments: [], firstSentAt: 999999 }));
+  f.reconnect();
+  const service = f.make();
+  assert.equal(f.pending().firstSentAt, 1000);
+  await service.ready();
+  await flush();
+  assert.deepEqual(f.calls.map((c) => [c.request, c.text]), [['old', 'once']]);
+  service.clear();
+});

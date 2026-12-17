@@ -82,6 +82,8 @@ public sealed class ReplyViewModel : Observable
     readonly string? machineName;
     int preparing;
     (string Request, string Text, string Body, List<ReplyAttachment> Files)? sent;
+    // The last reply the host queued, to ask again after (Update).
+    (string Request, string Body)? queued;
     // The hidden reply.md of the last long reply not yet accepted: a later send lets it go.
     ReplyAttachment? longFile;
     string? handled;
@@ -184,6 +186,7 @@ public sealed class ReplyViewModel : Observable
         try { Text = old.text; }
         finally { settingText = false; }
         sent = old.sent;
+        queued = old.queued;
         longFile = old.longFile;
         replaced = old.Busy ? [old] : [];
         old.successor = this;
@@ -300,12 +303,19 @@ public sealed class ReplyViewModel : Observable
     // blobMax: the largest file the machine takes through the relay's blob store now, 0 for none.
     public void Update(Session next, bool takesFiles, bool takesLarge = false, long blobMax = 0)
     {
+        var moved = next.Status != session.Status;
         session = next;
         attach = takesFiles;
         Turns.Seen(next.Status);
         large = takesFiles && takesLarge;
         this.blobMax = takesFiles ? blobMax : 0;
         Refresh();
+        // A queued reply types at the session's next safe point and the host says nothing of it:
+        // each change of the session's status asks again what became of it (Deliveries.RecheckAsync).
+        if (moved && queued is { } q && deliveries.Get(Key) is { State: DeliveryState.Done, Outcome: "queued" } e && e.Request == q.Request)
+        {
+            _ = deliveries.RecheckAsync(Key, Ops.SessionReply, r => Request(r, q.Body, []));
+        }
     }
 
     // A file too big to read at all (the app does not load gigabytes to find out): refused as
@@ -574,6 +584,8 @@ public sealed class ReplyViewModel : Observable
                 foreach (var f in s.Files) { Attachments.Remove(f); }
                 if (longFile is { } l && s.Files.Contains(l)) { longFile = null; }
                 if (e.Outcome == "delivered") { ShowCheck(); }
+                // Kept to ask again with: a queued reply is text only, and the same words with the same request.
+                else if (s.Files.Count == 0) { queued = (e.Request, s.Body); }
             }
             else if (e.Outcome == "unconfirmed")
             {

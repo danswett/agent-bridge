@@ -7,17 +7,26 @@ namespace AgentBridge.App.Core;
 // U2 of #6636 (no-restart-update-architecture.md §5 step 2, "Commit", and step 7, "Recovery"): the switch transaction
 // record update-txn.json. Written under the package lock before the pointer, first published by a no-overwrite rename
 // and afterwards only replaced from the record the writer last read. Its identity and inherited deadline never change;
-// phases only move forward (an abort is never overwritten, recovery never returns to pending health). No caller yet.
+// phases only move forward (an abort is never overwritten, recovery never returns to pending health), except that a
+// failed recovery is retried (#7824): it returns to recovering, its steps kept, under a strictly later recovery deadline.
+// No caller yet.
 public sealed class UpdateTransaction(string root, TimeProvider? time = null)
 {
     public enum Phase { PendingHealth, Aborting, Recovering, FailedRecovery }
 
     public sealed record Pair(int HostPid, long HostStarted, int LauncherPid, long LauncherStarted);
 
-    // Previous is null for a first switch from the legacy layout (absent pointer, root\current).
+    // Previous is null for a first switch from the legacy layout (absent pointer, root\current). RecoveryDeadline, when
+    // set, replaces the update deadline for recovery's steps: a recovery begun after the update deadline had already
+    // passed (sleep, power loss, a reboot) or retried after failing. Interrupted marks a recovery begun that late without
+    // evidence that the candidate failed: the switch was cut off, not judged, so the failure is not charged to the release.
     public sealed record Record(string Transaction, long Generation, Phase Phase, string Release,
         SlotPointer.Target Next, SlotPointer.Target? Previous, Pair OldPair, DateTimeOffset UpdateDeadline,
-        long? RecoveryGeneration = null, string? Reason = null, int RecoverySteps = 0);
+        long? RecoveryGeneration = null, string? Reason = null, int RecoverySteps = 0,
+        DateTimeOffset? RecoveryDeadline = null, bool Interrupted = false);
+
+    // The deadline recovery's steps must finish by.
+    public static DateTimeOffset Deadline(Record record) => record.RecoveryDeadline ?? record.UpdateDeadline;
 
     // Recovery's steps, in order (section 5 step 7). The record counts those completed, so after a crash recovery
     // resumes at the next one: stop (no-op if ended), publish (no-op if the pointer has the rollback generation), start
@@ -56,16 +65,20 @@ public sealed class UpdateTransaction(string root, TimeProvider? time = null)
         Held(held);
         Check(next);
         if (next with { Phase = expected.Phase, RecoveryGeneration = expected.RecoveryGeneration, Reason = expected.Reason,
-                RecoverySteps = expected.RecoverySteps } != expected)
+                RecoverySteps = expected.RecoverySteps, RecoveryDeadline = expected.RecoveryDeadline, Interrupted = expected.Interrupted } != expected)
         { throw new InvalidDataException("A transaction's identity and deadline never change."); }
+        var same = next.RecoveryGeneration == expected.RecoveryGeneration && next.RecoveryDeadline == expected.RecoveryDeadline
+            && next.Interrupted == expected.Interrupted;
         var allowed = (expected.Phase, next.Phase) switch
         {
             (Phase.PendingHealth, Phase.Aborting or Phase.Recovering) => next.RecoverySteps == 0,
-            (Phase.Recovering, Phase.FailedRecovery) => next.RecoveryGeneration == expected.RecoveryGeneration
-                && next.RecoverySteps == expected.RecoverySteps,
+            (Phase.Recovering, Phase.FailedRecovery) => same && next.RecoverySteps == expected.RecoverySteps,
             // One completed step at a time, never back.
-            (Phase.Recovering, Phase.Recovering) => next.RecoveryGeneration == expected.RecoveryGeneration
-                && next.Reason is null && next.RecoverySteps == expected.RecoverySteps + 1,
+            (Phase.Recovering, Phase.Recovering) => same && next.Reason is null && next.RecoverySteps == expected.RecoverySteps + 1,
+            // A retry resumes at the same step and rollback generation, never with less time than the failed pass had.
+            (Phase.FailedRecovery, Phase.Recovering) => next.RecoveryGeneration == expected.RecoveryGeneration
+                && next.Interrupted == expected.Interrupted && next.RecoverySteps == expected.RecoverySteps
+                && next.RecoveryDeadline > Deadline(expected),
             _ => false,
         };
         if (!allowed) { throw new InvalidOperationException($"transaction-phase-refused {expected.Phase}->{next.Phase}"); }
@@ -74,13 +87,11 @@ public sealed class UpdateTransaction(string root, TimeProvider? time = null)
     }
 
     // After phase-matching health, an acknowledged unpublished abort or completed healthy recovery: removes only the
-    // record expected. Terminal failed recovery is kept. Otherwise why not, and nothing changes.
+    // record expected. A failed recovery is kept until a retry completes it. Otherwise why not, and nothing changes.
     public string? Clear(WriterIntent.PackageLock held, Record expected)
     {
         Held(held);
-        if (expected.Phase == Phase.FailedRecovery) { return "transaction-failed-recovery"; }
-        // The journal is recovery's resume point: it stays until every step is done.
-        if (expected.Phase == Phase.Recovering && !Done(expected, RecoveryStep.FailureAccounted)) { return "recovery-incomplete"; }
+        if (Refusal(expected) is { } refused) { return refused; }
         Record? record;
         try { record = Read(); }
         catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
@@ -90,6 +101,13 @@ public sealed class UpdateTransaction(string root, TimeProvider? time = null)
         File.Delete(TransactionFile);
         return null;
     }
+
+    // Why a record in this phase may not be cleared, or null.
+    public static string? Refusal(Record expected) =>
+        expected.Phase == Phase.FailedRecovery ? "transaction-failed-recovery"
+        // The journal is recovery's resume point: it stays until every step is done.
+        : expected.Phase == Phase.Recovering && !Done(expected, RecoveryStep.FailureAccounted) ? "recovery-incomplete"
+        : null;
 
     public Record? Read()
     {
@@ -154,7 +172,9 @@ public sealed class UpdateTransaction(string root, TimeProvider? time = null)
             || (record.Phase == Phase.FailedRecovery) != record.Reason is not null
             || record.Reason is { Length: 0 or > 512 }
             || record.RecoverySteps is < 0 or > (int)RecoveryStep.FailureAccounted
-            || (record.Phase is not (Phase.Recovering or Phase.FailedRecovery) && record.RecoverySteps != 0))
+            || (record.Phase is not (Phase.Recovering or Phase.FailedRecovery)
+                && (record.RecoverySteps != 0 || record.RecoveryDeadline is not null || record.Interrupted))
+            || record.RecoveryDeadline is { } deadline && (deadline.Offset != TimeSpan.Zero || deadline <= record.UpdateDeadline))
         { throw new InvalidDataException("Invalid transaction record."); }
         SlotPointer.CheckReference(record.Next);
         if (record.Previous is not null) { SlotPointer.CheckReference(record.Previous); }
