@@ -194,7 +194,7 @@ static partial class SelfTest
                 scroll.ChangeView(null, scroll.ScrollableHeight, null, disableAnimation: true);
                 for (var n = 0; n < 30; n++) { await Frame(); }
                 var startPin = view.PinState();
-                var (releases, landed) = (view.PinReleases, 0);
+                var (releases, landed, wheelsBefore) = (view.PinReleases, 0, view.WheelsHeard);
                 var measure = new ScrollStreamMeasure(scroll.VerticalOffset);
                 EventHandler<object> observe = (_, _) => measure.Observe(scroll.VerticalOffset, scroll.ScrollableHeight);
                 CompositionTarget.Rendering += observe;
@@ -213,6 +213,11 @@ static partial class SelfTest
                     for (var n = 0; n < 30; n++) { await Frame(); }
                 }
                 finally { CompositionTarget.Rendering -= observe; }
+                // The pin is asserted (main, Dec 15, run 49736159403: each of the 12 notches released it, WheelInput at a view one
+                // streamed line short of the end; short of the end on 132 of 410 frames; back up by up to 71.7). The distances
+                // stay a report until the owner confirms them.
+                check(view.PinReleases == releases && view.FollowsConversationEnd,
+                    $"streaming reply at the end, pointer over, {(wheel ? "wheel down at the end" : "no wheel")}: the end stays followed (the app heard {view.WheelsHeard - wheelsBefore} notches; pin releases {view.PinReleases - releases}; pin {view.PinState()})");
                 check(true, $"streaming reply at the end, pointer over, {(wheel ? "wheel down at the end" : "no wheel")} (report-only; {landed} of 12 lines landed, start pin {startPin}): rests {scroll.ScrollableHeight - scroll.VerticalOffset:0.#} from the end; "
                     + $"short of the end on {measure.ShortFrames} of {measure.Frames} frames, by up to {measure.WorstGap:0.#}; moved back up by up to {measure.WorstBack:0.#}; pin releases {view.PinReleases - releases}; pin {view.PinState()}");
             }

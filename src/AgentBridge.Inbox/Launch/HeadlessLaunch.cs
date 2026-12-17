@@ -55,6 +55,11 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
     // Whether the session's input is still inbox-owned: not once it ended or moved back to the console (keeper.session's session-released).
     public bool Owns(string session) => store.OwnerOf(session) == InputOwner.Inbox;
 
+    // Headless ask_user Q3 (keeper.question): whether this keeper is the one registered for the request, with this session named and still
+    // inbox-owned, so only it says what its session asks.
+    public bool Keeps(Guid requestId, string keeper, string session) =>
+        store.Launch(requestId) is { Registered: true } row && row.Keeper == keeper && row.Session == session && store.OwnerOf(session) == InputOwner.Inbox;
+
     public LaunchReply Status(Guid requestId) => store.Launch(requestId) switch
     {
         null => new(LaunchStatus.Refused, "unknown-request"),

@@ -683,7 +683,9 @@ The CLI `send` and MCP `send_to_agent_session` share a typed send operation.
 The CLI alone projects its result to the [four CLI outcomes and exits](../host-replies.md#native-send-outcomes).
 CLI `--priority normal|urgent` (legacy `--urgent` remains),
 `--reason`, `--expects-reply`, `--session-id` and `--role` correspond to MCP `priority`,
-`reason`, `expects_reply`, `session_id` and `role` (exactly one of `session_id` and `role`). MCP's optional `machine` is an exact
+`reason`, `expects_reply`, `session_id` and `role` (exactly one of `session_id` and `role`); CLI `--attach <path>` (repeatable,
+resolved to a full path) corresponds to MCP `attachments` and the pipe's `attachments` array of full paths, at most 10
+([attachments](agent-lite.md#attachments-additive-slice-s1-no-version-change)). MCP's optional `machine` is an exact
 device-id pin. UUID/short-id and reply-requested sends resolve and freshly
 recheck the target through `fleet.find`; legacy machine-plus-node sends stay direct.
 Both preserve `correlation`, `nothingSent`, `attention` and the request id.
@@ -889,6 +891,25 @@ in fixed host-written text (never the agent's), so the session reads as needing 
 holds it in memory only and shows it only while the session is inbox-owned. It goes when the connection that raised it closes, and the keeper
 sends its latest code again over each new connection, so a host restart shows it again. Only a `recorded` reply counts as sent: after a
 timeout or `unavailable` the keeper tries again 30 s later, and after any unacked send a later clear is still sent. Windows only.
+
+### `keeper.question` (headless ask_user, Q3)
+
+When its runtime opens a question (an `ask_user` form, or a permission request), the keeper reports it to the host so a person's answer can
+be addressed to it:
+
+```json
+{ "id": 3, "op": "keeper.question", "data": { "request": "<launch request id>", "session": "<session id>", "question": "<bridge question UUID>", "epoch": "<runtime epoch UUID>", "turn": "<turn id>" } }
+```
+
+The host takes it only from the keeper registered for that request, identified by the pipe exactly as for `keeper.register`, whose launch
+named that session and whose session is still inbox-owned. The reply is `{ "result": "recorded" }` or `{ "result": "refused", "reason",
+"message" }`. Reasons: `unavailable` (the headless path is not composed), `bad-argument` (exactly those five fields: UUIDs for request,
+question and epoch, a turn of 1 to 128 characters), `keeper-not-spawned` and `wrong-keeper`. The host keeps the latest report per session and
+question in memory only (at most 1024, the oldest evicted first; a report again replaces it) and never hears a question close. A failed
+report is tried again each second while the question is open, and a keeper that names its session again on a new connection (a host restart)
+reports every question still open there. This op only records: nothing on the host reads the reports yet, and no answer is routed to a
+headless session from them. The host's answer route for an inbox-owned session, which addresses a person's answer from the report (and whose
+late answers the keeper's fence settles stale), is the next step (Q3 2/2, [inbox-contract.md](inbox-contract.md)). Windows only.
 
 ### `inbox.register` (#6156)
 
