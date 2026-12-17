@@ -11,12 +11,28 @@ public sealed class ArmCheckTests : IDisposable
 
     public void Dispose() => Directory.Delete(directory, recursive: true);
 
-    (int Exit, string Output) Run(Action<JsonNode> change)
+    // The main generation merge-rule last judged against (its merge-rule-generation checkpoint), and the success tagged with it.
+    const string Generation = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    (int Exit, string Output) Run(Action<JsonNode> change, Action<JsonNode>? checkpoint = null)
     {
         var pr = JsonNode.Parse(File.ReadAllText(Path.Combine(Root, "tests", "AgentBridge.Quality.Tests", "Fixtures", "arm-check-clear.json")))!;
+        Status(pr, "merge-rule")["targetUrl"] = "https://run/1?generation=" + Generation[..16];
         change(pr);
+        var main = new JsonObject
+        {
+            ["target"] = new JsonObject
+            {
+                ["oid"] = new string('9', 40),
+                ["status"] = new JsonObject { ["context"] = new JsonObject
+                {
+                    ["state"] = "SUCCESS", ["description"] = Generation, ["creator"] = new JsonObject { ["login"] = "agent-bridge-merge-rule" },
+                } },
+            },
+        };
+        checkpoint?.Invoke(main);
         var path = Path.Combine(directory, "pr.json");
-        File.WriteAllText(path, pr.ToJsonString());
+        File.WriteAllText(path, new JsonObject { ["data"] = new JsonObject { ["repository"] = new JsonObject { ["pullRequest"] = pr, ["main"] = main } } }.ToJsonString());
         using var output = new StringWriter();
         return (Program.Run(["arm-check", "--pr-json", path, "--repo", Root], output), output.ToString());
     }
@@ -77,6 +93,65 @@ public sealed class ArmCheckTests : IDisposable
                         """{"context":"quality-gate","state":"SUCCESS","description":"","createdAt":"2026-12-11T10:00:00Z","creator":{"login":"danswett"}}"""));
                     break;
             }
+        }));
+
+    // Barrier slice 3: a merge-rule success arms only when tagged with main's current generation; anything else refuses,
+    // and auto-arm disarms on a refusal.
+    [Theory]
+    [InlineData("pending-checkpoint", 0)]
+    [InlineData("stale-tag", 1)]
+    [InlineData("untagged", 1)]
+    [InlineData("no-checkpoint", 1)]
+    [InlineData("foreign-checkpoint", 1)]
+    [InlineData("failed-checkpoint", 1)]
+    [InlineData("malformed-checkpoint", 1)]
+    public void Merge_rule_arms_only_on_a_success_tagged_with_mains_current_generation(string change, int exit)
+    {
+        var result = Run(pr =>
+        {
+            if (change == "stale-tag") Status(pr, "merge-rule")["targetUrl"] = "https://run/1?generation=fedcba9876543210";
+            if (change == "untagged") Status(pr, "merge-rule")["targetUrl"] = "https://run/1";
+        }, main =>
+        {
+            var checkpoint = main["target"]!["status"]!["context"]!;
+            switch (change)
+            {
+                case "pending-checkpoint": checkpoint["state"] = "PENDING"; break;
+                case "no-checkpoint": main["target"]!["status"] = null; break;
+                case "foreign-checkpoint": checkpoint["creator"]!["login"] = "danswett"; break;
+                case "failed-checkpoint": checkpoint["state"] = "FAILURE"; break;
+                case "malformed-checkpoint": checkpoint["description"] = "not a generation"; break;
+            }
+        });
+        if (exit == 1) No("merge-rule", result);
+        else Clear(result);
+    }
+
+    // Dec 15: a newer duplicate run, cancelled, never hides the older run's green required check; a newer one that failed does.
+    [Theory]
+    [InlineData("CANCELLED", 0)]
+    [InlineData("FAILURE", 1)]
+    public void A_newer_cancelled_required_check_never_hides_the_older_green_one(string newer, int exit)
+    {
+        var result = Run(pr =>
+        {
+            var suites = pr["commits"]!["nodes"]![0]!["commit"]!["checkSuites"]!;
+            suites["totalCount"] = 2;
+            suites["nodes"]!.AsArray().Add(JsonNode.Parse("""{"app":{"slug":"github-actions","databaseId":15368},"workflowRun":{"databaseId":10,"event":"pull_request","workflow":{"name":"CI"}},"status":"COMPLETED","conclusion":"NEWER","checkRuns":{"totalCount":1,"nodes":[{"databaseId":91,"name":"quality-gate","status":"COMPLETED","conclusion":"NEWER"}]}}""".Replace("NEWER", newer, StringComparison.Ordinal)));
+        });
+        if (exit == 1) No("required-check", result);
+        else Clear(result);
+    }
+
+    // Within one run its latest attempt counts, as merge-rule reads it: a cancelled retry of a green job never arms, even
+    // with an earlier merge-rule success still on the head.
+    [Fact]
+    public void A_cancelled_retry_within_the_run_never_falls_back_to_the_earlier_green_attempt() =>
+        No("required-check", Run(pr =>
+        {
+            var suite = pr["commits"]!["nodes"]![0]!["commit"]!["checkSuites"]!["nodes"]![0]!;
+            suite["conclusion"] = "CANCELLED";
+            suite["checkRuns"] = JsonNode.Parse("""{"totalCount":2,"nodes":[{"databaseId":90,"name":"quality-gate","status":"COMPLETED","conclusion":"SUCCESS"},{"databaseId":92,"name":"quality-gate","status":"COMPLETED","conclusion":"CANCELLED"}]}""");
         }));
 
     [Fact]
@@ -151,9 +226,10 @@ public sealed class ArmCheckTests : IDisposable
     [InlineData("AGENTS.md", null, 400, 0, false)]
     [InlineData("AGENTS.md", null, 401, 0, true)]
     [InlineData("AGENTS.md", null, 461, 1, false)]
-    [InlineData("AGENTS.md", "danswett", 600, 0, true)]
-    [InlineData("AGENTS.md", "danswett", 601, 1, false)]
-    public void Guard4_size_new_460_fix_round_after_an_earlier_heads_receipt_600_sensitive_warns_over_400(string path, string? earlier, int whole, int exit, bool warns)
+    [InlineData("AGENTS.md", "danswett", 520, 0, true)]
+    [InlineData("AGENTS.md", "danswett", 521, 1, false)]
+    [InlineData("AGENTS.md", "danswett", 600, 1, false)]
+    public void Guard4_size_new_460_fix_round_after_an_earlier_heads_receipt_600_capped_by_merge_rule_hard_sensitive_warns_over_400(string path, string? earlier, int whole, int exit, bool warns)
     {
         var result = Run(pr =>
         {

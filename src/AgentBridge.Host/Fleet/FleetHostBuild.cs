@@ -11,6 +11,14 @@ internal sealed record FleetHostBuild(string? HostVersion, string MinimumHostVer
     internal static bool LocalDev => !typeof(SessionService).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
         .Any(a => a.Key == "AgentBridgeRelease" && a.Value == "true");
     internal static string LocalMinimum => Minimum(LocalVersion);
+    // This host's process architecture in the roster's words (MachineHealth.HostArch); null for any other.
+    internal static string? LocalArch => System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture switch
+    {
+        System.Runtime.InteropServices.Architecture.X64 => "x64",
+        System.Runtime.InteropServices.Architecture.Arm64 => "arm64",
+        System.Runtime.InteropServices.Architecture.X86 => "x86",
+        _ => null,
+    };
     internal static string Minimum(string hostVersion, bool? localDev = null) =>
         (localDev ?? LocalDev) ? "unknown" : Minimum(hostVersion, LocalVersion);
 

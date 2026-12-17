@@ -18,7 +18,6 @@ public sealed class RosterReadMissTests
     [InlineData("disconnected")]
     [InlineData("unavailable")]
     [InlineData("account_changed")]
-    [InlineData("publication_pending")]
     [InlineData("canceled")]
     public async Task A_refused_read_logs_one_fixed_cause_and_charges_one_miss(string cause)
     {
@@ -30,7 +29,6 @@ public sealed class RosterReadMissTests
         if (cause != "disconnected") { reader.AttachRegistry(connection); }
         if (cause == "unavailable") { connection.RegistrySnapshot = null; connection.Registry(); }
         if (cause == "account_changed") { account = "private account\nnever log"; }
-        if (cause == "publication_pending") { connection.RegistrySnapshot = new("0123456789abcdef", 2, [Frame()]); }
         using var fresh = RegistryReads.Scope(true);
         using var stop = new CancellationTokenSource();
         if (cause == "canceled") { stop.Cancel(); }

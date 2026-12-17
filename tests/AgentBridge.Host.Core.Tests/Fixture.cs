@@ -227,6 +227,9 @@ internal sealed class FakeProcesses : IProcessInspector
     // listed too, as a launcher such as npx does.
     public void Launches(int pid) { lock (_gate) { _launchers.Add(pid); } }
 
+    // A Copilot CLI that relaunched itself (child pid -> the wrapper above it, both naming one --session-id), as Classify reads it.
+    public Dictionary<int, int> Relaunches { get; } = [];
+
     // image: the process's image name without its extension, which the host lists only when it is one of the
     // agent's (the real inspector's own test): a process of any other image runs but is not listed.
     public void Run(AgentKind agent, int pid, string? commandLine = null, DateTimeOffset? startedAt = null, string? image = null)
@@ -318,6 +321,7 @@ internal sealed class FakeProcesses : IProcessInspector
             Listed = !_unreadable.Contains(agent),
             Unidentified = unidentified,
             Launchers = launchers,
+            CopilotRelaunchOf = new Dictionary<int, int>(Relaunches),
         };
     }
 
