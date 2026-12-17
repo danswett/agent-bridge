@@ -18,6 +18,8 @@
     <ProjectReference Include="..\..\src\AgentBridge.Hooks\AgentBridge.Hooks.csproj" />
     <!-- The hook itself, beside the tests, so HookProcessTests can run it as an agent does. -->
     <ProjectReference Include="..\..\src\AgentBridge.Hook\AgentBridge.Hook.csproj" />
+    <!-- The MCP shim (#7455): its relay and host check, with a fake server. -->
+    <ProjectReference Include="..\..\src\AgentBridge.McpShim\AgentBridge.McpShim.csproj" />
   </ItemGroup>
 
 </Project>

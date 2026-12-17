@@ -182,6 +182,26 @@ export class AnswerService {
     }
   }
 
+  // A settled entry asked about again with the same request, on the channel it last went on and so
+  // the same run of the host, which knows the request and only says where it is now (#8066).
+  // holds(entry): whether to ask, and still, once the answer is in; takes(result): whether that
+  // answer replaces it. One ask at a time per entry, for at most withinMs from its first send;
+  // no answer changes nothing. Resolves to whether it changed.
+  async askAgain(hostId, sessionId, questionId, { holds, takes, ask, withinMs }) {
+    const entry = this.#entries.get(AnswerService.key(hostId, sessionId, questionId));
+    if (!entry || entry.asking || entry.state !== 'done' || entry.firstSentAt === null || this.now() - entry.firstSentAt > withinMs || !holds(this.#snapshot(entry))) { return false; }
+    const cur = this.current(hostId);
+    const client = entry.client;
+    if (!client || client.closed || cur?.client !== client || cur.hostId !== hostId) { return false; }
+    const token = entry.token;
+    entry.asking = true;
+    let result;
+    try { result = await ask(client, this.payload(entry)); } catch { return false; } finally { entry.asking = false; }
+    if (this.#entries.get(entry.key) !== entry || token !== entry.token || entry.state !== 'done' || !holds(this.#snapshot(entry)) || !takes(result)) { return false; }
+    this.#set(entry, { outcome: result.outcome, reason: result.reason ?? null, detail: result });
+    return true;
+  }
+
   // Everything tied to the signed-in account goes with it.
   clear() {
     for (const entry of this.#entries.values()) { clearTimeout(entry.timer); entry.token++; }
@@ -223,6 +243,7 @@ export class AnswerService {
       return;
     }
     const client = cur.client;
+    entry.client = client;
     entry.attempts++;
     entry.firstSentAt ??= this.now();
     this.#set(entry, { state: 'sending', reason: null, progress: null });

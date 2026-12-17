@@ -17,9 +17,26 @@ public interface IHeadlessLauncher
     // proves it, as for a console launch). False when it cannot be told.
     bool Owns(Guid key, SessionProcess process) => false;
 
+    // Whether the keeper this launch's row registered still runs (after a host restart, one not yet named may still name its session).
+    bool KeeperAlive(Guid key) => false;
+
     // Whether the inbox side that delivers a first prompt is bound; until then a new headless launch is refused and not advertised.
     bool Composed { get; }
+
+    // After an app update (inbox-contract §7.6): the launches whose keepers it suspended, with what each was spawned with.
+    IReadOnlyList<HeadlessSuspended> Suspended() => [];
+    // Spawns a keeper that loads the suspended session (start: its settled spawn, the account and credential made again, never persisted).
+    // Null once the keeper named the session again; otherwise why not, and the launch was given up (GiveUpResume).
+    Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) => Task.FromResult<string?>("unsupported");
+    // A suspended launch that is not resumed: marked resume-failed, logged with a fixed code, and the session raises an error.
+    void GiveUpResume(Guid key, string session, string reason) { }
+    // Convert to headless: a typed session whose console has exited, made a launch born suspended with these spawn settings, its input the
+    // inbox's. Null, or why not (then nothing is kept).
+    string? Adopt(HeadlessSuspended s) => "unsupported";
 }
+
+// A suspended launch: what its first keeper was spawned with (persisted at that spawn: nothing secret), and its session.
+public sealed record HeadlessSuspended(Guid Key, string Session, string Directory, string? Model, bool AllowAll, int Depth);
 
 // What a keeper is started with: the settled launch. Environment is the session's (the account's token included, never logged); Copilot is
 // the CLI the keeper runs over ACP.
@@ -34,4 +51,6 @@ public sealed record HeadlessStart(LaunchRequest Request, Guid Key, string Peer,
     public Action<int, DateTimeOffset>? Spawned { get; init; }
     // A remote launch's slot proof (#7338 follow-up), asked again just before the keeper is spawned: a refusal there starts no keeper.
     public Func<string?>? StillFresh { get; init; }
+    // The session's agent depth (an agent's launch 1, a person's 0), kept with the spawn so a resume issues its credential at the same depth.
+    public int Depth { get; init; }
 }

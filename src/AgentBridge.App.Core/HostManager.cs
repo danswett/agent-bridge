@@ -268,16 +268,97 @@ public sealed partial class HostManager
     {
         if (!OperatingSystem.IsWindows() || SlotEntry.StablePath(layout.AppFolder, "agent-bridge-hostw.exe") is null) { return 0; }
         var routed = 0;
-        foreach (var profile in OtherProfiles().Select(Path.GetFileName).Prepend(layout.Profile).Distinct(StringComparer.OrdinalIgnoreCase))
+        foreach (var owner in ProfileManagers())
         {
-            if (!AgentBridge.Transport.Identity.IsValidProfile(profile)) { continue; }
-            var owner = string.Equals(profile, layout.Profile, StringComparison.OrdinalIgnoreCase) ? this
-                : new HostManager(layout with { Profile = profile! }, tasks, processes, userId: userId, userSid: userSid);
             if (owner.TaskEnabled) { owner.SetStartAtSignIn(true); routed++; }
         }
         return routed;
     }
 
+    // This profile's manager, then one for each other profile on the machine.
+    IEnumerable<HostManager> ProfileManagers()
+    {
+        foreach (var profile in OtherProfiles().Select(Path.GetFileName).Prepend(layout.Profile).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!AgentBridge.Transport.Identity.IsValidProfile(profile)) { continue; }
+            yield return string.Equals(profile, layout.Profile, StringComparison.OrdinalIgnoreCase) ? this
+                : new HostManager(layout with { Profile = profile! }, tasks, processes, userId: userId, userSid: userSid);
+        }
+    }
+
+    // #7820 (S3): slot activation turned off cleanly, only by a person (SlotActivation's guard), and refused while an
+    // update transaction is recorded. The setting goes off first, so no slot install begins. Then the pointer is removed
+    // as the recovery's legacy rollback removes it (its generation kept as the high-water mark), so the root aliases that
+    // the logon tasks and the Run entry already go through resolve legacy current again, which a legacy install replaces.
+    // The bootstrap ledger and the aliases stay for a later activation: a native install is no longer refused for the
+    // ledger alone (SlotLayout.RefusesNativeApply). Last, each profile's running host is restarted through the root alias
+    // onto current. Returns how many were restarted and, for each that was not, why: those move at their next restart.
+    public async Task<(int Restarted, IReadOnlyList<string> NotRestarted)> DeactivateSlotsAsync(Func<string?>? guard = null, CancellationToken ct = default)
+    {
+        SwitchSlots(false, guard, root =>
+        {
+            var pointer = new SlotPointer(root);
+            if (pointer.Generation() is { } generation) { pointer.RestoreLegacy(generation, Math.Max(generation, pointer.HighWater() ?? 0) + 1); }
+        });
+        Log("slots turned off: the stable entry runs legacy current again");
+        var restarted = 0;
+        var notRestarted = new List<string>();
+        foreach (var owner in ProfileManagers())
+        {
+            try
+            {
+                // AnswersAsync, not IsRunningAsync: a host that refuses this app's connection is running and reported.
+                if (!await owner.AnswersAsync(ct)) { continue; }
+                await owner.RestartAsync(ct);
+                restarted++;
+            }
+            catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException))
+            {
+                notRestarted.Add($"{owner.layout.Profile}: {e.Message}");
+                Log($"slots turned off: the {owner.layout.Profile} host was not restarted onto current ({e.Message})");
+            }
+        }
+        return (restarted, notRestarted);
+    }
+
+    // The person-facing switch turning slot installs on (C6): the same person-only guard, install lock and update-record
+    // refusals as turning them off. It restarts nothing: the next update installs into a new slot beside the running hosts
+    // and headless sessions, which keep running and move at their next start. Already on, it is set again.
+    public Task ActivateSlotsAsync(Func<string?>? guard = null, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        SwitchSlots(true, guard, _ => { });
+        Log("slots turned on: the next update installs beside running hosts and sessions");
+        return Task.CompletedTask;
+    }
+
+    // Resolves the install root (beside current or slots\<version>) and, holding its install lock (as SlotMigration.Activate
+    // and the native installs hold it, so no slot is published meanwhile) with no update recorded, sets the activation.
+    void SwitchSlots(bool on, Func<string?>? guard, Action<string> after)
+    {
+        var verb = on ? "on" : "off";
+        var root = SlotEntry.RootForPayload(layout.AppFolder) ?? throw new HostRefusedException("this copy of the app is not an installation that uses slots");
+        var packages = Path.Combine(root, "packages");
+        SlotPreparation.NoLinks(packages);
+        Directory.CreateDirectory(packages);
+        var gate = Path.Combine(packages, ".velopack_lock");
+        SlotPreparation.NoLinks(gate);
+        FileStream held;
+        try { held = new FileStream(gate, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch (IOException e) { throw new HostRefusedException($"an install is under way; turn slots {verb} once it is done ({e.Message})"); }
+        using (held)
+        {
+            // A record that cannot be read is an update in an unknown state: refused as one under way.
+            try { if (new UpdateTransaction(root).Read() is not null) { throw new HostRefusedException($"an update is under way; turn slots {verb} once it is done"); } }
+            catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException)
+            { throw new HostRefusedException($"the update record cannot be read, so an update may be under way ({e.Message})"); }
+            if (SlotActivation.Set(root, on, guard) is { } refused) { throw new HostRefusedException($"slots are turned {verb} only by a person ({refused})"); }
+            after(root);
+        }
+    }
+
+    // Whether this installation installs updates into slots; false where the app is not an installation.
+    public bool SlotsOn => SlotEntry.RootForPayload(layout.AppFolder) is { } root && SlotActivation.IsOn(root);
     // The unattended-start switch (#1624). Null where it is not offered, which refuses like a laptop.
     public IUnattendedStart? Unattended { get; init; }
     // Why this machine cannot start unattended (a laptop), or null; the default asks Windows.
@@ -963,6 +1044,10 @@ public sealed partial class HostManager
     string? stoppedMarker;
     bool stopPossiblyAccepted;
     (int Pid, DateTimeOffset? Started)? stoppingHost;
+    // Every stop begun, refused or not: what a start owed from an earlier stop checks, so a later stop (a person's, in
+    // Settings) is never undone by it (#7819).
+    int stops;
+    public int Stops => Volatile.Read(ref stops);
 
     // hold: gives up the wait for the probes only, before anything is stopped. host: the host this
     // profile ran when an update began (its pid, and when it started), which must not outlive a stop
@@ -976,6 +1061,7 @@ public sealed partial class HostManager
         lock (lifecycle)
         {
             (starts, startsCancel) = (startsCancel, new CancellationTokenSource());
+            Interlocked.Increment(ref stops);
             generation = startsCancel.Token;
             if (recovery is not null) { recovery.Stopped = new(recovery.Ownership is { Stopped: true } owner ? owner.Id : recovery.Stopped?.Marker, recovery.Stopped?.Host, generation); }
             waiting = CancellationTokenSource.CreateLinkedTokenSource(ct, hold);

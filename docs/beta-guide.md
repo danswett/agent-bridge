@@ -73,7 +73,7 @@ These are your actions at the PC, not commands for an agent to execute.
    & "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe" workspace add 'C:\path\to\project' --label Project
    ```
 
-   Use **Settings > Host on this machine > Restart** when safe, then reload launch choices.
+   Then reload launch choices; no host restart is needed.
    Existing sessions are not restarted. Folder approval does not grant CLI folder/hook
    trust or bypass permissions. Answer those prompts yourself; remote folder-trust answering is
    off by default and needs a separate person/device opt-in.
@@ -245,8 +245,8 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    your machines through the same route as `fleet launch --target`. An optional `headless: true`
    starts a headless Copilot session, as `fleet launch --headless` (only Copilot, a workspace that
    is not a new worktree, no effort or context, and only while that host's `agents.headless.copilot`
-   is on; another machine refuses it until it can honor the source's start-slot proof).
-   `end_agent_session` has only the narrow agent-started target route below.
+   is on, the default; another machine refuses it until it can honor the source's start-slot proof).
+   `end_agent_session` ends any session (optional `machine` and `force`), as `fleet end` below.
    Registration does not restore legacy reply or widen the end route.
 
    **See or clear messages:** inspect received text in the target CLI and its app/phone
@@ -266,7 +266,8 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    no project folders are approved by default (`launch.workspaces: []`).
    Approve a folder as above. In the Windows **New session** form or phone **Launch** page,
    choose **Machine**, **Agent**, **Workspace**, **Permissions** and **First message**
-   (required for a new Codex session, otherwise optional),
+   (required for a new Codex session, otherwise optional), optionally a **Fleet name** (the name
+   agents find a new session by; 1-64 letters, digits, spaces or `_.+()-`),
    then **Launch**. **Ask permission** is the default; **Allow all** is an explicit wider choice,
    not permission to answer trust questions. The phone submits on Launch; it has no extra
    generic launch-confirmation dialog. CLI sign-in and relay sign-in are separate. Copilot
@@ -318,12 +319,12 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
 
    An agent cannot use the person `session.stop` path. `fleet.end` requires an authorized,
    live depth-zero `read+reply+launch` caller, `agents.enabled`, the host's `launch.enabled`,
-   allowed workspace and caller/target exclusions (`agents.launch.enabled` is not an end gate),
-   normally with a person-issued grant. The local no-grant exception requires the host's
-   exact proof of an agent-started fleet worker (not itself/person-started), its full UUID,
-   and no dirty/unpushed work;
-   MCP `end_agent_session` uses only that narrow local route. Remote ending and errored/hung
-   recovery require a grant; healthy busy sessions still need a person. Unconfirmed is not ended.
+   and `launch.enabled` (`agents.launch.enabled` is not an end gate). Without a grant (owner,
+   Dec 15) it ends any session on the host by its full UUID, whoever started it; a working
+   (mid-turn) one is refused `working` unless `--force` is given, and nothing is typed into a
+   session that is not idle. `fleet end --target <another host>` is sent there by the source host
+   and the target applies the same rule; MCP `end_agent_session` does the same, with `machine` and
+   `force`. Unconfirmed is not ended.
    **Resume remains on HOLD:** leave `agents.resume.roles` absent/empty; no enabling steps
    are authorized. None of this lifts the invitation or diagnostics holds.
 
@@ -652,14 +653,21 @@ check the preview yourself. The app shows this warning:
 
 To send feedback, open **Settings > Send feedback**, write what happened and choose **Send**. A
 report holds the app and host versions, the agents found and their versions, a short list of safe
-settings, the app's recent activity log and crash records (redacted, or left out if they may hold a
-secret), and your note. A screenshot and the last turns of one session are added only if you choose
-them. "What's included" lists each part, and the preview shows exactly what is sent.
+settings, the app's activity log from a minute before the report (paths, names, emails, addresses,
+ids and secrets masked; a log entry that names a password or token is masked whole), the last UI state
+the app recorded before a freeze, recent crashes (when, the error type and code, and where in the
+app's own code; no messages or paths),
+and your note. A screenshot, the last turns of one session and **Include additional diagnostic
+data** (up to 2000 earlier lines of the activity log, masked the same way) are added only if you
+choose them. "What's included" lists each part, and the preview shows exactly what is sent.
 
 When the app did not close cleanly, the next launch opens a crash report and sends it once without a
-click. A crash report holds only the app version, when and at which stage it stopped, how long it
+click. An update closing the app, or Windows shutting down, restarting or signing you out, is a clean close and
+is not reported. A crash report holds only the app version, when and at which stage it stopped, how long it
 was stalled, how many unclean exits there were, and the exception's type and error code: no stack,
-log text, paths or session content.
+log text, paths or session content. To review each one first, turn off Settings > This app >
+**Send crash reports automatically**: the report then waits for **Send**, and closing it unsent
+discards it.
 
 ## Uninstall
 

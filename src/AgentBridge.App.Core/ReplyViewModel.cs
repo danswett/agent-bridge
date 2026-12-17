@@ -6,6 +6,13 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core;
 
+// Owner u69: a reply over Limits.ReplyText goes whole as this file, with a short note as its text (the PWA's longReply).
+public static class LongReply
+{
+    public const string Name = "reply.md", Type = "text/markdown";
+    public static string Note(long bytes) => $"My reply is {Words.Size(bytes)}, too long to send as text, so it is attached whole as {Name}. Read it in full.";
+}
+
 // A file or image ready to go with a reply.
 public sealed class ReplyAttachment
 {
@@ -74,7 +81,11 @@ public sealed class ReplyViewModel : Observable
     public TurnClock Turns { get; }
     readonly string? machineName;
     int preparing;
-    (string Request, string Text, List<ReplyAttachment> Files)? sent;
+    (string Request, string Text, string Body, List<ReplyAttachment> Files)? sent;
+    // The last reply the host queued, to ask again after (Update).
+    (string Request, string Body)? queued;
+    // The hidden reply.md of the last long reply not yet accepted: a later send lets it go.
+    ReplyAttachment? longFile;
     string? handled;
     bool pausedAfterBusy;
     // The line's room stays from Send until the box is next typed in (ui.md §6.5), so the check and
@@ -175,6 +186,8 @@ public sealed class ReplyViewModel : Observable
         try { Text = old.text; }
         finally { settingText = false; }
         sent = old.sent;
+        queued = old.queued;
+        longFile = old.longFile;
         replaced = old.Busy ? [old] : [];
         old.successor = this;
         // The room the old box kept stays kept (a reply's capability coming back rebuilds the box).
@@ -216,6 +229,7 @@ public sealed class ReplyViewModel : Observable
         get
         {
             var n = Encoding.UTF8.GetByteCount(text);
+            if (n > Limits.ReplyText && attach) { return $"{n / 1024.0:F1} KiB: goes whole as an attached {LongReply.Name}"; }
             return n > Limits.ReplyText * 3 / 4 ? $"{(n > Limits.ReplyText ? "Too long: " : "")}{n / 1024.0:F1} KiB of {Limits.ReplyText / 1024} KiB" : "";
         }
     }
@@ -289,12 +303,19 @@ public sealed class ReplyViewModel : Observable
     // blobMax: the largest file the machine takes through the relay's blob store now, 0 for none.
     public void Update(Session next, bool takesFiles, bool takesLarge = false, long blobMax = 0)
     {
+        var moved = next.Status != session.Status;
         session = next;
         attach = takesFiles;
         Turns.Seen(next.Status);
         large = takesFiles && takesLarge;
         this.blobMax = takesFiles ? blobMax : 0;
         Refresh();
+        // A queued reply types at the session's next safe point and the host says nothing of it:
+        // each change of the session's status asks again what became of it (Deliveries.RecheckAsync).
+        if (moved && queued is { } q && deliveries.Get(Key) is { State: DeliveryState.Done, Outcome: "queued" } e && e.Request == q.Request)
+        {
+            _ = deliveries.RecheckAsync(Key, Ops.SessionReply, r => Request(r, q.Body, []));
+        }
     }
 
     // A file too big to read at all (the app does not load gigabytes to find out): refused as
@@ -391,9 +412,14 @@ public sealed class ReplyViewModel : Observable
         if (Pending || !Attachments.Remove(file)) { return; }
         // The host has it from an earlier reply that did not go: it can let it go now, and a blob
         // uploaded for it can go from the store.
+        Forget(file);
+        Refresh();
+    }
+
+    void Forget(ReplyAttachment file)
+    {
         if (file.Offered && host is not null) { _ = DiscardAsync(file.Id); }
         if (file.Blob is { } blob && Blobs is not null) { _ = Blobs.DeleteAsync(blob.Id); }
-        Refresh();
     }
 
     async Task DiscardAsync(string id)
@@ -406,7 +432,20 @@ public sealed class ReplyViewModel : Observable
     {
         if (!CanSend) { return; }
         var files = Attachments.ToList();
-        var request = Request("00000000-0000-4000-8000-000000000000", text, files);
+        var body = text;
+        ReplyAttachment? hidden = null;
+        // Owner u69: no reply is too long. Text over the reply limit, to a session that takes files, goes whole as a text file
+        // with a short note naming it; the session reads it as any attachment.
+        if (Encoding.UTF8.GetByteCount(text) > Limits.ReplyText && attach)
+        {
+            if (files.Count >= AttachmentLimits.PerReply) { Error = $"This reply is over {Limits.ReplyText / 1024} KiB, so it goes as a file, and a reply carries at most {AttachmentLimits.PerReply} attachments. Remove one first."; return; }
+            var bytes = Encoding.UTF8.GetBytes(text);
+            if (bytes.Length > MaxBytes) { Error = $"This reply is {Words.Size(bytes.Length)}, over the {Words.Size(MaxBytes)} limit for an attachment."; return; }
+            hidden = new ReplyAttachment { Id = Guid.NewGuid().ToString(), Name = LongReply.Name, Type = LongReply.Type, Bytes = bytes, Sha256 = AgentBridge.Protocol.Attachments.Base64Url(SHA256.HashData(bytes)) };
+            files.Add(hidden);
+            body = LongReply.Note(bytes.Length);
+        }
+        var request = Request("00000000-0000-4000-8000-000000000000", body, files);
         var problem = Replies.Check(request);
         if (problem is null && JsonSerializer.SerializeToUtf8Bytes(new { id = 1, op = Ops.SessionReply, data = request }, ProtocolJson.Options).Length > ProtocolJson.MaxMessageBytes)
         {
@@ -418,10 +457,12 @@ public sealed class ReplyViewModel : Observable
             return;
         }
         Error = null;
+        if (longFile is { } old) { Forget(old); }
+        longFile = hidden;
         foreach (var f in files) { f.Offered = true; }
         var sentText = text;
-        var entry = deliveries.Submit(Key, Ops.SessionReply, r => Request(r, sentText, files), _ => false, payload: files, before: (call, progress) => UploadAsync(call, files, progress), replayAfterRestart: false);
-        sent = (entry.Request, sentText, files);
+        var entry = deliveries.Submit(Key, Ops.SessionReply, r => Request(r, body, files), _ => false, payload: files, before: (call, progress) => UploadAsync(call, files, progress), replayAfterRestart: false);
+        sent = (entry.Request, sentText, body, files);
         Turns.Sent();
         keepRoom = true;
         // Sent inside the last one's check: Send shows this one's ring, not that check.
@@ -433,7 +474,7 @@ public sealed class ReplyViewModel : Observable
     public void Resend()
     {
         if (!ShowResend || deliveries.Get(Key) is not { State: DeliveryState.Failed, Payload: List<ReplyAttachment> files } || sent is null) { return; }
-        var sentText = sent.Value.Text;
+        var sentText = sent.Value.Body;
         // The line's room again, as Send kept it: typing after the failure let it go, and the check
         // of a resend that delivers showed with the line collapsing under it (#625, Copilot 4487937147).
         if (!keepRoom)
@@ -541,7 +582,10 @@ public sealed class ReplyViewModel : Observable
                 try { if (text.StartsWith(s.Text, StringComparison.Ordinal)) { Text = text[s.Text.Length..].TrimStart(); } }
                 finally { settingText = false; }
                 foreach (var f in s.Files) { Attachments.Remove(f); }
+                if (longFile is { } l && s.Files.Contains(l)) { longFile = null; }
                 if (e.Outcome == "delivered") { ShowCheck(); }
+                // Kept to ask again with: a queued reply is text only, and the same words with the same request.
+                else if (s.Files.Count == 0) { queued = (e.Request, s.Body); }
             }
             else if (e.Outcome == "unconfirmed")
             {
