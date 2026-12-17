@@ -21,6 +21,8 @@ internal sealed record McpCommand(string Command, string[] Args)
 internal static class McpShimStage
 {
     public const string PointerFile = "host.json";
+    // The fixed code every log line that registers the host itself in the shim's place starts with, a fallback or mcp.shim false.
+    public const string DirectCode = "mcp-shim-direct";
     const string HostExe = "agent-bridge-host.exe";
     const string HostDll = "agent-bridge-host.dll";
 
@@ -43,7 +45,7 @@ internal static class McpShimStage
         try { return Stage(profile, hostFolder, install, keep); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
         {
-            log($"The MCP shim could not be staged, so the host is registered as its own MCP server: {e.Message}");
+            log($"[{DirectCode}] The MCP shim could not be staged, so the host is registered as its own MCP server: {e.Message}");
             return McpCommand.Direct(host);
         }
     }
