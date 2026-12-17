@@ -172,6 +172,7 @@ public partial class App : Application
                 Capabilities = () => conn.Capabilities,
                 MachineName = () => m?.Name,
                 ShowMachine = () => self?.ShowMachines == true,
+                MachineNameOf = id => self?.MachineNameOf(id),
                 ReadOnlyWhy = readOnlyWhy,
                 ShowDetail = () => prefs.ShowDetail,
                 ReturnSends = () => prefs.ReturnSends,
@@ -253,11 +254,12 @@ public partial class App : Application
             // #742: a host or hook crash's report is built from its run, not read from the app's own custody store.
             if (HostCrashOffer.IsComponent(recovery))
             {
-                return new FeedbackDialog(new RunRecoverySource(recovery!), sender, recovery: recovery);
+                return new FeedbackDialog(new RunRecoverySource(recovery!), sender, recovery: recovery, autoSend: prefs.AutoSendCrashReports);
             }
             if (recovery is not null)
             {
-                return Program.Marker is { } marker ? new FeedbackDialog(marker.Reports, marker.Reports.Wrap(sender), recovery: recovery)
+                return Program.Marker is { } marker ? new FeedbackDialog(marker.Reports, marker.Reports.Wrap(sender), recovery: recovery,
+                    autoSend: prefs.AutoSendCrashReports, declined: report => marker.Reports.Discard(report))
                     : new FeedbackDialog(recovery: recovery);
             }
             var selected = feedbackMain.Selected;
@@ -378,6 +380,7 @@ public partial class App : Application
             autoUpdater = new AutoUpdater(updater, connection, manager, Prefs, SavePrefs, AppLog.Write, pid => PackageProcesses.Others(options.Profile, pid, manager.Participants, appsJoin: manager.ProfileApps is not null), ui: ui, preflight: InstallBlockers.Find)
             {
                 WindowOpen = () => shownIn.IsOpen,
+                ClientsEnded = most => PackageProcesses.ClientsEndedAsync(most),
                 Journal = CrashLog.Journal.Value,
                 SaveTaken = next => { next.Save(prefsFile); prefs = next; },
                 // After an update that took, the new host is watched for ten minutes (#1308).

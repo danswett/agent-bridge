@@ -35,4 +35,23 @@ public sealed class UiCallbacksSourceTests
         Assert.Contains(all, l => l.Text.Contains("void OnSaveSoon(DispatcherQueueTimer sender, object args) => UiCallbacks.Guard.Run(", StringComparison.Ordinal));
         Assert.True(all.Count(l => l.Text.Contains("TryEnqueueGuarded(", StringComparison.Ordinal)) > 40);
     }
+
+    // #7605 (7 crash reports, 0x88000FA8 from SettingsView.AnnounceOffers): Settings' announcements wait for their list's own layout pass and
+    // never force one. An UpdateLayout queued in a callback that landed inside a layout pass raised a layout cycle, and a few in a row end the app.
+    [Theory]
+    [InlineData("void AnnounceOffers()", "internal ItemsControl Offers")]
+    [InlineData("internal void Announce(string id, string expected)", "internal List<(string Id, string Text)> Announced")]
+    public void Settings_announcements_never_force_a_layout_pass(string from, string to)
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !Directory.Exists(Path.Combine(root.FullName, "src", "AgentBridge.App"))) { root = root.Parent; }
+        Assert.NotNull(root);
+        var source = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SettingsView.xaml.cs"));
+        var start = source.IndexOf(from, StringComparison.Ordinal);
+        var end = source.IndexOf(to, start, StringComparison.Ordinal);
+        Assert.True(start >= 0 && end > start, $"{from} .. {to} not found");
+        var path = source[start..end];
+        Assert.DoesNotContain(".UpdateLayout()", path);
+        Assert.Contains("AfterLayout(", path);
+    }
 }

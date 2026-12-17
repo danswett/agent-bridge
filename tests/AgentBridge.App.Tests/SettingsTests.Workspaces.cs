@@ -60,6 +60,16 @@ public sealed partial class SettingsTests
         Assert.True(settings.CanApproveWorkspace);
     }
 
+    [Fact]
+    public async Task Workspace_approval_from_a_live_host_asks_only_to_reload_launch_choices()
+    {
+        await Connected();
+        host.On(HostOps.WorkspaceAdd, _ => new { result = "added", restartRequired = false });
+        await settings.ApproveWorkspaceAsync(@"C:\projects\repo", null);
+        Assert.Equal($"Folder approval saved. {SettingsViewModel.WorkspaceReadyGuidance}", settings.WorkspaceApprovalStatus);
+        Assert.DoesNotContain("Restart under Host", settings.WorkspaceApprovalStatus);
+    }
+
     [Theory]
     [InlineData("invalid-request", "simple name")]
     [InlineData("label-in-use", "different label")]

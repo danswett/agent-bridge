@@ -134,7 +134,8 @@ pump re-arms a pending proof-window or re-ring look.
 **Own-prefix rule (#4791, PR #5527).** After an interrupted doorbell the host may press Enter only
 under PR #5527's proof: the same request's recorded typed text, its native write evidence and an
 exact composer prefix match. Matching the `[ab:inbox` shape is never proof of ownership: a person
-or agent can type it. Anything unproven parks the lane with its named reason, as #5527 shows it.
+or agent can type it. Anything unproven parks the lane with its named reason, as #5527 shows it. The
+bounded re-entry (Retirement, below) is the one other Enter: only for the pending ring's own whole pointer.
 
 **Ring rules and uncertainty.** Each doorbell has one durable ring state, journaled under the
 per-session lock (section 2):
@@ -157,7 +158,7 @@ Rules:
   may hold text, so the lane parks and nothing more is typed into that session until the #5527
   rules resolve it. There is no time-based retry: a pending ring is never re-typed, its keys are
   never replayed, and no Enter is pressed for it except under #5527's own-prefix proof (or, for a pointer
-  whose Enter went but stayed in an idle box, the bounded re-entry below).
+  whose Enter went but stayed in an idle box, or a recovered ring's exact pointer, the bounded re-entry below).
 - **Retirement** (the exit that stops a pending ring latching notifications off). A pending ring
   is retired only on positive evidence, re-checked at every safe point. After a restart a pending
   ring is recovered as pending, never re-typed, and retires only by these rules:
@@ -186,7 +187,25 @@ Rules:
     one more Enter, at most twice per ring (a refused try counts). The composer presses it only for
     words it wrote whole into that incarnation's box and entered, on a fresh exact one-row read of
     them under the same fences as the recovery Enter; any other box spends that evidence, so a
-    person's words, a longer line or a partial prefix get no Enter.
+    person's words, a longer line or a partial prefix get no Enter. After a host restart that
+    evidence is gone (Chief S54, Dec 15, 2026: an idle lead sat 5 hours behind a recovered ring across
+    three updates). A recovered ring's bound then counts from its record (or its last refused try), and
+    the journal's ring record stands in for the evidence only while that same incarnation (pid and start)
+    is live. The host cannot know after a restart whether the Enter went, or even whether the paste
+    landed: the exact one-row read of the ring's whole pointer gates the Enter, and the final-effect
+    fence, whose paste anchor the restart also lost, takes the paste's fresh proof for it; at most twice
+    per host process.
+  - Cleared own words (Chief S54 P0, Dec 16, 2026: leads sat idle for hours behind
+    `submit deferred reason=composerNotEmpty idle=true`): a ring cut short in the paste owns no words to
+    enter, and a ring past its re-entries keeps its words; either held the box, and so every typed
+    delivery behind it, for good. Past the bound, at a positively idle prompt, with no key this check,
+    the host clears the box with Ctrl+End then Ctrl+U (no Enter, no Esc), at most twice per ring, only
+    when a fresh read of the ring's own incarnation shows on one exact row a start of that ring's
+    pointer. Read empty afterward, the ring retires as `lane-clear` and the doorbell rings afresh; a
+    person's words, a longer line or more than one row get no key. A probe (section 5) is recovered the
+    same way: one cut short is cleared instead of submitted, and one whose Enter went but that still
+    sits in an idle box after its two-minute window gets at most two recoveries; a cleared probe ends
+    probing for that incarnation, so its held mail is typed.
   - Anything unknown (unreadable screen or transcript, a foreign draft, an `Ending` status, a
     changed or unproven binding) keeps the ring pending and the lane parked, named on the roster
     as `doorbell-parked` with the #5527 reason (an unknown transcript or composer, or no known binding, only until the bounded
@@ -654,7 +673,7 @@ writes its own audit line, as on the pipe.
 | Threat | Defense |
 |---|---|
 | Spoofed or foreign doorbell | Carries no content or authority. The id it names is not a secret and opens nothing alone: a read needs the named id and the caller's ancestry to resolve to the same session. A doorbell pasted into session A naming B is refused `session-mismatch`; a forged one naming A only makes A read its own mailbox. Body escape stops typed text forming `[ab:`. |
-| Doorbell used to steal Enter | Own-prefix Enter needs #5527's recorded-text and write evidence; a look-alike in a draft is never submitted. |
+| Doorbell used to steal Enter | Own-prefix Enter needs #5527's recorded-text and write evidence; a look-alike in a draft is never submitted. After a restart, a recovered ring's re-entry (bounded, twice, 150 s apart) instead needs the journal's same live incarnation, an idle box holding exactly that ring's whole pointer on one row, and the final-effect fence's fresh proof: a person's other words, a longer line or a prefix get no key. A draft identical to the host's own pending pointer may be entered; it carries no content, and a repeated pointer is harmless. |
 | Notifications latched off | A pending ring that can never settle (crash before a key, cleared partial) retires on positive `lane-clear` or `target-ended` evidence, then a fresh pointer may ring. Retirement claims no delivery and replays no keys; unknown evidence keeps the lane parked and named. |
 | Undrainable page | Pages are sized by the whole serialized reply against `ProtocolJson.MaxMessageBytes`, escaping included; an oversized message is served in parts, so every read makes progress. |
 | Cross-session read | Two bindings must agree (named session id and ancestry cross-check), refusal on ambiguity, and per-message incarnation and MAC fences. Knowing another session's id is not enough. Honest limit: same-user code can read the profile; this is a rail. |

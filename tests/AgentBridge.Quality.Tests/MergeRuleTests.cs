@@ -446,6 +446,7 @@ public partial class MergeRuleTests
         File.AppendAllText(config, SizeYaml);
         try
         {
+            RecordMain(github, config);
             var output = new StringWriter();
             MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post"], output, github, OnMain);
             Assert.Contains($" {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
@@ -456,6 +457,17 @@ public partial class MergeRuleTests
     }
 
     static readonly MainFact MainGreen = new("success", "main's CI 2222222 passed");
+
+    // Barrier slice 3: merge-rule posts success only on a main generation recorded by a checkpoint. A sweep of no pull
+    // requests over the same main records it; a scoped test that expects success starts from that record.
+    static List<(string Sha, string State, string Generation)> RecordMain(FakeGitHub github, string config, string? mainRuns = null)
+    {
+        var seed = new FakeGitHub(GraphQLPullRequest(Head), listed: [], mainRuns: mainRuns);
+        MergeRuleCommand.Run(["--all", "--coalesce", "--force-sweep", "--post", "--config", config], new StringWriter(), seed, OnMain);
+        Assert.NotEmpty(seed.Checkpoints);
+        github.Checkpoints.AddRange(seed.Checkpoints);
+        return seed.Checkpoints;
+    }
 
     // Bodies as Copilot posted them on this repository's pull requests.
     const string GenuineReview = """
@@ -1283,10 +1295,12 @@ public partial class MergeRuleTests
         var config = WriteConfig();
         try
         {
+            RecordMain(github, config);
             var dry = new StringWriter();
             Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config], dry, github, OnMain));
             Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post"], new StringWriter(), github, OnMain));
             var changed = new FakeGitHub(GraphQLPullRequest(Head, mergeRule: ("pending", "Waiting for a Copilot review of abcdef0")));
+            RecordMain(changed, config);
             Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post", "--target-url", "https://run"], new StringWriter(), changed, OnMain));
 
             Assert.Contains("dry run, not posted", dry.ToString(), StringComparison.Ordinal);
@@ -1757,9 +1771,10 @@ public partial class MergeRuleTests
     //   Playwright browser cache    the same push-to-main-only trigger, the same reason.
     //   Upload release halt policy  push to main and dispatch; its one job runs only on refs/heads/main, so a dispatch
     //                               on a pull request's branch ends skipped, which the judge counts as passing.
+    //   Infra deploy                the same: push to main and dispatch, every job only on refs/heads/main.
     // None of them posts a commit status or a check by API (no statuses: write or checks: write). A workflow that is not
     // here and not listed in merge-rule.yml fails A_finished_run_of_every_other_workflow_has_the_merge_rule_judge_again.
-    static readonly string[] CannotReachAPullRequestHead = ["Attest PR test results", "Full", "Full red", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
+    static readonly string[] CannotReachAPullRequestHead = ["Attest PR test results", "Full", "Full red", "Infra deploy", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
 
     // The second set: workflows with no pull_request, pull_request_target or push trigger, only schedule, workflow_call, a
     // workflow_run of CI on main, or workflow_dispatch. Their scheduled and workflow_run runs sit on the default branch's tip,
@@ -1829,7 +1844,7 @@ public partial class MergeRuleTests
             var workflow = LoadWorkflow(file!);
             var on = (YamlMappingNode)workflow.Children[new YamlScalarNode("on")];
             var triggers = on.Children.Keys.Select(k => k.ToString()).Order(StringComparer.Ordinal).ToArray();
-            if (name == "Upload release halt policy")
+            if (name is "Upload release halt policy" or "Infra deploy")
             {
                 Assert.All(triggers, t => Assert.Contains(t, new[] { "push", "workflow_dispatch" }));
                 var push = (YamlMappingNode)on.Children[new YamlScalarNode("push")];
@@ -4384,6 +4399,7 @@ public partial class MergeRuleTests
             var steps = (YamlSequenceNode)((YamlMappingNode)jobs["evaluate"])["steps"];
             Assert.Contains(steps.Cast<YamlMappingNode>(), step => step.Children.TryGetValue("run", out var run) &&
                 run.ToString().Contains("pull_request_target) [ -n \"$PR_NUMBER\" ] && scope=(--pr \"$PR_NUMBER\")", StringComparison.Ordinal));
+            RecordMain(github, config);
             MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post"], new StringWriter(), github, OnMain);
             if (state is null) { Assert.Empty(github.Posted); }
             else { Assert.StartsWith($"{Older} {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal); }

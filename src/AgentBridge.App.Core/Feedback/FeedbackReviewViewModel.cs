@@ -8,13 +8,16 @@ public sealed record FeedbackReviewRow(string Label, string Summary, bool Option
 // FeedbackRequest and hands the result to the send view model; a gather that finishes after a newer
 // request, or after Close, is dropped. Ordinary feedback is never sent from here; the person presses
 // Send, which calls FeedbackSendViewModel.SendAsync. A recovery review sends its strict structured
-// report once, as soon as it is gathered.
+// report once, as soon as it is gathered, unless the person turned automatic crash reports off (#742).
 public sealed class FeedbackReviewViewModel : Observable
 {
     readonly IFeedbackBundleSource source;
     readonly FeedbackSendViewModel send;
     readonly IUiDispatcher ui;
     readonly PreviousRun? recovery;
+    readonly bool autoSend;
+    readonly Action<FeedbackBundle>? declined;
+    FeedbackBundle? shown;
     readonly object gate = new();
     CancellationTokenSource? running;
     int generation;
@@ -23,18 +26,23 @@ public sealed class FeedbackReviewViewModel : Observable
     string note = "";
     byte[]? screenshot;
     bool includeTurns;
+    readonly DateTimeOffset reportedAt = DateTimeOffset.Now;
+    bool includeAdditional;
     bool rowsExpanded;
     string previewText = "";
     IReadOnlyList<FeedbackReviewRow> rows = Array.Empty<FeedbackReviewRow>();
 
     // sessionId and sessionTitle name the session whose last turns the option would attach; with no
     // session the option is unavailable.
-    public FeedbackReviewViewModel(IFeedbackBundleSource source, FeedbackSendViewModel send, string? sessionId = null, string? sessionTitle = null, IUiDispatcher? ui = null, PreviousRun? recovery = null)
+    public FeedbackReviewViewModel(IFeedbackBundleSource source, FeedbackSendViewModel send, string? sessionId = null, string? sessionTitle = null, IUiDispatcher? ui = null, PreviousRun? recovery = null,
+        bool autoSend = true, Action<FeedbackBundle>? declined = null)
     {
         this.source = source;
         this.send = send;
         this.ui = ui ?? InlineDispatcher.Instance;
         this.recovery = recovery;
+        this.autoSend = autoSend;
+        this.declined = declined;
         SessionId = recovery is null ? sessionId : null;
         SessionTitle = recovery is null ? sessionTitle : null;
         rowsExpanded = recovery is not null;
@@ -78,6 +86,16 @@ public sealed class FeedbackReviewViewModel : Observable
         }
     }
 
+    // "Include additional diagnostic data" (Eng ruling m266): off by default.
+    public bool IncludeAdditional
+    {
+        get => includeAdditional;
+        set { if (includeAdditional != value) { includeAdditional = value; Raise(nameof(IncludeAdditional)); Regather(); } }
+    }
+
+    public const string AdditionalLabel = "Include additional diagnostic data";
+    public static string AdditionalHelp => $"Adds up to {FeedbackLimits.MaxAdditionalLogLines} earlier lines ({FeedbackLimits.MaxAdditionalLogBytes / 1024} KB) of the activity log, masked the same way.";
+
     // First gather, when the dialog opens.
     public void Start() => Regather();
 
@@ -93,8 +111,11 @@ public sealed class FeedbackReviewViewModel : Observable
             running = null;
         }
         try { cancel?.Cancel(); } catch (ObjectDisposedException) { }
+        // With automatic crash reports off, closing a report the person never sent declines it: it is not offered again (#742).
+        var unsent = recovery is not null && !autoSend && send.State == FeedbackSendState.Ready ? shown : null;
         // Closing the recovery dialog must not abandon its automatic upload.
         if (recovery is null || !send.IsSending) { send.Close(); }
+        if (unsent is not null) { declined?.Invoke(unsent); }
         PreviewText = "";
     }
 
@@ -116,7 +137,7 @@ public sealed class FeedbackReviewViewModel : Observable
             cancel = running = new CancellationTokenSource();
             request = recovery is not null
                 ? new FeedbackRequest { Recovery = new(recovery, "", null, []) }
-                : new FeedbackRequest { Note = note, ScreenshotPng = screenshot, SessionTurnsFor = includeTurns ? SessionId : null };
+                : new FeedbackRequest { Note = note, ScreenshotPng = screenshot, SessionTurnsFor = includeTurns ? SessionId : null, ReportedAt = reportedAt, IncludeAdditional = includeAdditional };
         }
         try { previous?.Cancel(); } catch (ObjectDisposedException) { }
         send.BeginGathering();
@@ -151,8 +172,9 @@ public sealed class FeedbackReviewViewModel : Observable
                     PreviewText = ready.Bundle.Text;
                     Rows = ready.Bundle.Items.Select(i => new FeedbackReviewRow(i.Label, i.Summary, i.Optional)).ToList();
                     send.Ready(ready.Bundle);
-                    // The previous run's strict structured report goes without a click (#6741).
-                    if (recovery is not null) { _ = send.SendAsync(); }
+                    shown = ready.Bundle;
+                    // The previous run's strict structured report goes without a click (#6741), unless turned off (#742).
+                    if (recovery is not null && autoSend) { _ = send.SendAsync(); }
                     break;
                 case FeedbackGatherResult.Refused refused:
                     PreviewText = "";

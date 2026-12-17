@@ -41,7 +41,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
     Pipe Open(string session = "parent", string scope = AgentProtocol.ScopeReadReplyLaunch, int depth = 0,
         string launch = "person-launch", AgentCredentials? credentials = null, (LaunchRequestStore?, string?)? store = null,
         P256KeyPair? grantKey = null, bool legacy = false, bool grantOnly = false, ISessionSource? source = null, TimeProvider? auditTime = null,
-        FleetRemoteLaunchSender? remoteLaunch = null, Func<string?>? currentAccount = null)
+        FleetRemoteLaunchSender? remoteLaunch = null, Func<string?>? currentAccount = null, CallerKind caller = CallerKind.Agent)
     {
         credentials ??= new AgentCredentials(folder, "machine");
         launcher.FleetConfig ??= Running();
@@ -57,7 +57,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var agentLaunch = new AgentPipeLaunch(folder, credentials, service, audit, requests, problem, time: auditTime, fleetGrants: grantKey is null ? null
             : new FleetGrantLaunch(folder, grantKey, currentAccount ?? (() => account), new('a', 32), credentials, launcher, inspect: inspect)
             { Log = line => { lock (grantLog) { grantLog.Add(line); } } });
-        return new(LocalApi.Handler(service, null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")),
+        return new(LocalApi.Handler(service, null!, new FixedCallerGuard(new Caller(caller, "fixture")),
             credentials: credentials, audit: audit, auditTime: auditTime, agentLaunch: legacy || grantOnly ? null : agentLaunch,
             grantLaunch: grantOnly ? agentLaunch : null, remoteLaunch: remoteLaunch), channel, credentials, agentLaunch);
     }
@@ -658,6 +658,81 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(reason is null ? 1 : 0, launcher.Launches);
     }
 
+    // Owner (Dec 15): an ungranted fleet launch reopens a stored session by its id: the launch is given the session, never a workspace or a
+    // fleet name, and the launch service reopens it in its own folder (refusing it only while it is live).
+    [Fact]
+    public async Task A_launch_with_no_grant_resumes_a_stored_session_by_its_id()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        LaunchRequest? seen = null;
+        var evidence = launcher.BeforeTerminal!;
+        launcher.BeforeTerminal = (r, p, s) => { seen = r; evidence(r, p, s); };
+        var resumed = Guid.NewGuid().ToString("D");
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "resume " + resumed, "", "claude", Permissions: "ask", Resume: resumed), ProtocolJson.Options));
+        Assert.Equal((true, (string?)null, 1), (receipt.Registered, receipt.Reason, launcher.Launches));
+        Assert.Equal((resumed, (string?)null, (string?)null), (seen!.Resume, seen.Workspace, seen.FleetName));
+    }
+
+    [Fact]
+    public async Task A_resume_of_a_session_excluded_for_agents_is_refused_scope()
+    {
+        var resumed = Guid.NewGuid().ToString("D");
+        var config = Path.Combine(folder, HostSettings.FileName);
+        File.WriteAllText(config, File.ReadAllText(config).Replace("\"inbound\":{\"local\":", $"\"inbound\":{{\"exclude\":{{\"sessions\":[\"{resumed}\"]}},\"local\":"));
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "resume", "", "claude", Permissions: "ask", Resume: resumed), ProtocolJson.Options));
+        Assert.Equal(("scope", 0), (receipt.Reason, launcher.Launches));
+    }
+
+    [Theory]
+    [InlineData("workspace")]
+    [InlineData("grant")]
+    [InlineData("displayRole")]
+    [InlineData("endWhenIdle")]
+    [InlineData("headless")]
+    [InlineData("id")]
+    public void A_resume_is_a_stored_session_alone_with_no_grant_workspace_role_or_new_session_setting(string with)
+    {
+        var resumed = with == "id" ? "not a session id!" : Guid.NewGuid().ToString("D");
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), with == "grant" ? Guid.NewGuid() : Guid.Empty, "resume", with == "workspace" ? "App" : "",
+            with == "headless" ? "copilot" : "claude", Permissions: "ask", DisplayRole: with == "displayRole" ? "reviewer" : null,
+            EndWhenIdle: with == "endWhenIdle" ? true : null, Headless: with == "headless" ? true : null, Resume: resumed);
+        Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Parse(JsonSerializer.SerializeToElement(input, ProtocolJson.Options)));
+    }
+
+    // Phase 1 friction (Chief m111): with no grant, a workspace this machine has not approved is refused "workspace", the code the
+    // sender shows, never the bare "policy"; a refusal that is still "policy" says its check in the host log.
+    [Fact]
+    public async Task A_launch_with_no_grant_naming_an_unapproved_workspace_is_refused_workspace_and_a_policy_refusal_is_logged()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        List<string> logged = [];
+        pipe.Launch.Log = logged.Add;
+        RegistrationEvidence(pipe, source);
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder unapproved", "repos", "claude", Permissions: "ask"), ProtocolJson.Options));
+        Assert.Equal((false, "workspace", 0), (receipt.Registered, receipt.Reason, launcher.Launches));
+        Assert.Empty(logged);
+
+        var broken = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source, store: (null, "fixture broken"));
+        broken.Launch.Log = logged.Add;
+        RegistrationEvidence(broken, source);
+        var refused = await GrantedLaunch(broken, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.NewGuid(), Guid.Empty,
+            "SG Builder broken", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
+        Assert.Equal("policy", refused.Reason);
+        Assert.Contains(logged, l => l.Contains("refused policy") && l.Contains("fixture broken"));
+    }
+
     // #6392: restrictions off keeps the own-account fence: no signed-in account, or a switch between prepare and dispatch, refuses.
     [Theory]
     [InlineData(null, null)]
@@ -1017,6 +1092,28 @@ public sealed class AgentPipeLaunchTests : IDisposable
             }, input: Ungranted().GetRawText());
         Assert.Equal((5, "refused", false, "policy"), (result.Exit, result.Json.GetProperty("outcome").GetString(),
             result.Json.GetProperty("uncertain").GetBoolean(), result.Json.GetProperty("reason").GetString()));
+    }
+
+    // #7799: a watch says starting only while this host still follows the launch, so a caller follows that id instead of launching again;
+    // a record nothing here is following stays unconfirmed.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Phase1_a_watch_says_starting_only_while_this_host_still_follows_the_launch(bool following)
+    {
+        using var key = P256KeyPair.Generate();
+        launcher.RegisteredSession = Guid.NewGuid().ToString("D");
+        launcher.LateRegistration = true;
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(grantKey: key, grantOnly: true, source: source);
+        RegistrationEvidence(pipe, source);
+        var launched = Ungranted().Deserialize<FleetLaunchInput>(ProtocolJson.Options)!;
+        if (following) { Assert.Equal(LaunchOutcome.Unconfirmed, (await GrantedLaunch(pipe, Ungranted())).Result.Outcome); }
+        else { pipe.Launch.Requests!.Enqueue(AgentPipeLaunch.Key(pipe.Credentials.PrincipalOf(pipe.Credentials.Of(pipe.Channel)!), request), FleetGrantLaunch.Bind(launched)); }
+        var watched = Assert.IsType<FleetLaunchReceipt>(await pipe.Handle(pipe.Channel, FleetLaunchCommands.WatchOp,
+            JsonSerializer.SerializeToElement(launched with { WatchUntil = DateTimeOffset.UtcNow }, ProtocolJson.Options)));
+        Assert.Equal((LaunchOutcome.Unconfirmed, following ? "starting" : "unconfirmed", following ? 1 : 0),
+            (watched.Result.Outcome, watched.Reason, launcher.Launches));
     }
 
     [Theory]
@@ -2321,6 +2418,42 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(remote ? 1 : 0, link.Calls);
         Assert.Equal(0, launcher.Launches);
         if (remote) { Assert.Equal("scope", receipt.Reason); }
+    }
+
+    // Chief P0 (Dec 14): a fleet launch, targeted or local, from a caller the grant paths do not take (not seen as an agent with a live
+    // session credential) is refused with a receipt the CLI reads; it is never sent and never started here as a plain, unrecorded launch.
+    [Theory]
+    [InlineData(CallerKind.App, LaunchProtocol.Launch, "remote", false)]
+    [InlineData(CallerKind.HostCli, LaunchProtocol.Launch, "remote", false)]
+    [InlineData(CallerKind.HostCli, LaunchProtocol.Launch, "remote", true)]
+    [InlineData(CallerKind.HostCli, LaunchProtocol.Launch, "auto", true)]
+    [InlineData(CallerKind.HostCli, FleetLaunchCommands.WatchOp, "remote", true)]
+    [InlineData(CallerKind.App, LaunchProtocol.Launch, "auto", true)]
+    [InlineData(CallerKind.HostCli, LaunchProtocol.Launch, null, true)]
+    [InlineData(CallerKind.App, LaunchProtocol.Launch, null, false)]
+    public async Task A_fleet_launch_the_grant_paths_do_not_take_is_refused_and_starts_nothing_here(CallerKind kind, string op, string? target, bool grantless)
+    {
+        using var key = P256KeyPair.Generate();
+        var s = OpenSender(key);
+        var pipe = Open(grantKey: key, grantOnly: true, credentials: s.Pipe.Credentials, remoteLaunch: s.Sender, caller: kind);
+        var input = SenderInput(s.Grant)
+            with { Grant = grantless ? Guid.Empty : s.Grant.Id, Target = target is null ? null : target == "auto" ? "auto" : new string('b', 32), WatchUntil = op == FleetLaunchCommands.WatchOp ? DateTimeOffset.UtcNow.AddMinutes(1) : null };
+
+        var receipt = Assert.IsType<FleetLaunchReceipt>(await pipe.Handle(pipe.Channel, op, JsonSerializer.SerializeToElement(input, ProtocolJson.Options)));
+
+        Assert.Equal((LaunchOutcome.Refused, "scope", false), (receipt.Result.Outcome, receipt.Reason, receipt.Registered));
+        Assert.Equal((input.Request, input.Grant), (receipt.Request, receipt.Grant));
+        Assert.Equal(0, s.Link.Calls);
+        Assert.Equal(0, launcher.Launches);
+    }
+
+    [Fact]
+    public async Task A_fleet_launch_body_that_does_not_parse_is_still_refused_and_starts_nothing_here()
+    {
+        var pipe = Open(caller: CallerKind.HostCli);
+        var body = JsonSerializer.SerializeToElement(new { request, agent = "claude", workspace = "App", target = new string('b', 32) });
+        Assert.Contains("fleetUnrouted", await Refusal(pipe, LaunchProtocol.Launch, body));
+        Assert.Equal(0, launcher.Launches);
     }
 
     [Theory]

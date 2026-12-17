@@ -14,11 +14,19 @@ internal static class UnpushedWork
 
     public static bool Pending(string folder) => Pending(folder, null);
 
+    // What is pending, as one fixed word for the host log (never a path or a branch name); null when nothing is.
+    public static string? Why(string folder) => Why(folder, null);
+
     // inherited: variables added to the environment the git child would inherit, so a test can prove the GIT_* scrub without setting
     // anything on its own process (a process-wide GIT_DIR broke other test classes running git in parallel).
     internal static bool Pending(string folder, IReadOnlyDictionary<string, string>? inherited, TimeSpan? budget = null, Action? deadlineExpired = null,
+        Func<ProcessStartInfo, IGitProcess>? startGit = null, Func<TimeSpan>? elapsed = null) =>
+        Why(folder, inherited, budget, deadlineExpired, startGit, elapsed) is not null;
+
+    internal static string? Why(string folder, IReadOnlyDictionary<string, string>? inherited, TimeSpan? budget = null, Action? deadlineExpired = null,
         Func<ProcessStartInfo, IGitProcess>? startGit = null, Func<TimeSpan>? elapsed = null)
     {
+        const string Unreadable = "git-unreadable";
         var deadline = Stopwatch.StartNew();
         var bound = budget ?? Bound;
         elapsed ??= () => deadline.Elapsed;
@@ -29,21 +37,30 @@ internal static class UnpushedWork
             var notRepository = false;
             var status = Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, (exit, error) => notRepository = NotRepository(exit, error),
                 "-c", "status.showUntrackedFiles=all", "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none");
-            if (notRepository && NoGitEntryAbove(folder, bound, elapsed, deadlineExpired)) { return false; }
-            if (status is not { Length: 0 }) { return true; }
-            if (Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, "stash", "list") is not { Length: 0 }) { return true; }
-            if (Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, "for-each-ref", "--format=%(upstream)%00%(upstream:track)%00", "refs/heads") is not { } branches) { return true; }
+            if (notRepository && NoGitEntryAbove(folder, bound, elapsed, deadlineExpired)) { return null; }
+            if (status is null) { return Unreadable; }
+            if (status.Length != 0) { return "uncommitted"; }
+            if (Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, "stash", "list") is not { } stash) { return Unreadable; }
+            if (stash.Length != 0) { return "stash"; }
+            if (Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, "for-each-ref", "--format=%(upstream)%00%(upstream:track)%00", "refs/heads") is not { } branches) { return Unreadable; }
             // NUL-separated (upstream, track) pairs, one pair per branch; git ends each record with a newline.
             var fields = branches.Split('\0');
             for (var i = 0; i + 1 < fields.Length; i += 2)
             {
                 var upstream = fields[i].Trim('\n');
-                if (upstream.Length == 0 || fields[i + 1].Contains("ahead") || fields[i + 1].Contains("gone")) { return true; }
+                if (upstream.Length == 0) { return "no-upstream"; }
+                if (fields[i + 1].Contains("ahead")) { return "unpushed"; }
+                if (fields[i + 1].Contains("gone")) { return "upstream-gone"; }
             }
             // A detached HEAD has no branch row above: its commits still need an upstream to be safe.
-            return Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, "rev-list", "--count", "@{upstream}..HEAD") != "0";
+            return Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, "rev-list", "--count", "@{upstream}..HEAD") switch
+            {
+                "0" => null,
+                null => "head-unproven",
+                _ => "unpushed",
+            };
         }
-        catch (Exception e) when (e is IOException or InvalidOperationException or System.ComponentModel.Win32Exception) { return true; }
+        catch (Exception e) when (e is IOException or InvalidOperationException or System.ComponentModel.Win32Exception) { return Unreadable; }
     }
 
     // git's own answer for a folder in no repository: its discovery found none up the tree (exit 128, its message in the C locale). A broken
@@ -56,15 +73,21 @@ internal static class UnpushedWork
     // thread (a stalled share never holds the caller): past it the answer is pending.
     // A walk stalled on a share cannot be interrupted; at most this many are left blocked, and past that the answer is pending at once.
     internal const int MaxWalks = 4;
-    static int walks;
+    static readonly WalkCount Walks = new();
 
-    static bool NoGitEntryAbove(string folder, TimeSpan bound, Func<TimeSpan> elapsed, Action? deadlineExpired)
+    // The walks in flight (one per host; a test brings its own).
+    internal sealed class WalkCount { internal int Value; }
+
+    static bool NoGitEntryAbove(string folder, TimeSpan bound, Func<TimeSpan> elapsed, Action? deadlineExpired) =>
+        NoGitEntryAbove(folder, bound, elapsed, deadlineExpired, Walks, NoGitEntry);
+
+    internal static bool NoGitEntryAbove(string folder, TimeSpan bound, Func<TimeSpan> elapsed, Action? deadlineExpired, WalkCount walks, Func<string, bool> noGitEntry)
     {
-        if (Interlocked.Increment(ref walks) > MaxWalks) { Interlocked.Decrement(ref walks); return false; }
+        if (Interlocked.Increment(ref walks.Value) > MaxWalks) { Interlocked.Decrement(ref walks.Value); return false; }
         var walk = Task.Factory.StartNew(() =>
         {
-            try { return NoGitEntry(folder); }
-            finally { Interlocked.Decrement(ref walks); }
+            try { return noGitEntry(folder); }
+            finally { Interlocked.Decrement(ref walks.Value); }
         }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         if (WaitForGit(walk, bound, elapsed())) { return walk.Result; }
         deadlineExpired?.Invoke();

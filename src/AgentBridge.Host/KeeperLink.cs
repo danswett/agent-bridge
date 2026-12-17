@@ -12,7 +12,8 @@ namespace AgentBridge.Host;
 // once its session was named, keeper.session again (the same keeper naming the same session is acked again). The host then records the new
 // connection (KeeperChannels.Registered), so its end and wakes reach the keeper again. A refusal of either is final and ends the keeper as
 // the host's end would (keeper.end into the stream): a released session was ended by its person, and a host refusing this keeper's version
-// no longer controls it, so it must not run on unreachable.
+// no longer controls it, so it must not run on unreachable. Except "unavailable": a host just restarted whose headless composition is not up
+// yet says that of every keeper, so it is retried like no connection.
 internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> connect, Func<IClientChannel, CancellationToken, Task<string?>> register,
     Action<string> log, TimeProvider? time = null)
 {
@@ -27,6 +28,9 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
     // Recording the session's name and installing a connection are one step under this, so no connection is installed unnamed once the
     // session is named, and no naming returns without the current connection named.
     readonly Lock gate = new();
+
+    // The host's answer while its headless composition is not up (KeeperRegisterOp, KeeperSessionOp): not about this keeper.
+    internal const string Unavailable = "unavailable";
 
     public ChannelReader<string> Events => events.Reader;
     // Wakes the keeper raises itself (its runtime's progress, #7218 F1), beside the host's.
@@ -61,6 +65,10 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
                 }
                 continue;
             }
+            // The host refusing the call itself is its answer, not a connection lost: waiting would wait on a connection still there. The
+            // naming call (LocalClient.CallAsync) says so as HostErrorException; a pipe-level refusal as LocalRefusedException.
+            catch (Exception refused) when (refused is AgentBridge.Local.LocalRefusedException or HostErrorException)
+            { return refused.Message is { Length: > 0 } why ? why : "refused"; }
             catch (Exception e) when (e is IOException or ObjectDisposedException && !ct.IsCancellationRequested)
             {
                 log($"keeper: the host's connection went while naming the session ({e.GetType().Name}); waiting for the next one");
@@ -115,6 +123,7 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
                 channel = await connect(ct);
                 if (await register(channel, ct) is { } refused)
                 {
+                    if (refused == Unavailable) { throw new HostUnavailableException(); }
                     log($"keeper: the host refused the keeper's registration again ({refused}); the keeper ends");
                     return false;
                 }
@@ -130,6 +139,7 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
                     }
                     if (await applied!(channel, ct) is { } unnamed)
                     {
+                        if (unnamed == Unavailable) { throw new HostUnavailableException(); }
                         log($"keeper: the host refused the keeper's session again ({unnamed}); the keeper ends");
                         return false;
                     }
@@ -139,7 +149,8 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
                 return true;
             }
             catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or LocalRefusedException
-                or InvalidOperationException or UnauthorizedAccessException || e is OperationCanceledException && !ct.IsCancellationRequested)
+                or InvalidOperationException or UnauthorizedAccessException or HostUnavailableException
+                || e is OperationCanceledException && !ct.IsCancellationRequested)
             {
                 log($"keeper: no connection to the host yet ({e.GetType().Name}); retrying in {wait.TotalSeconds:0.#} s");
                 wait = wait * 2 < LongestRetry ? wait * 2 : LongestRetry;
@@ -148,6 +159,8 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
             finally { if (!installed && channel is not null) { await Quietly(channel); } }
         }
     }
+
+    sealed class HostUnavailableException() : Exception("the host's headless launch is not up yet");
 
     static async Task Quietly(IClientChannel channel)
     {
