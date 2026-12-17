@@ -147,8 +147,10 @@ public sealed partial class InboxStore
         var u = Measure();
         if (u.Wal + AdmissionWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
         var (answer, progress) = (f.Verb == Verb.Answer, f.Verb is Verb.Answer or Verb.CancelTurn);
-        var (ordinary, sameVerb, bytes, answerPayload, progressMeta, live, paged) = Rows("SELECT coalesce(sum(r.acked = 0 AND o.verb NOT IN (2, 3)), 0), coalesce(sum(r.acked = 0" +
-            " AND o.verb = $1), 0), coalesce(sum(o.payload_bytes + o.meta_bytes), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb = 3 THEN o.payload_bytes END), 0)," +
+        // A settled ordinary row is a tombstone: it stays charged to the host (Measure) until GC, but not to its session's quota, or a
+        // session no one acks for wedges for good after its lifetime's worth of mail (78 at the worst-case row charge).
+        var (ordinary, sameVerb, bytes, answerPayload, progressMeta, live, paged) = Rows($"SELECT coalesce(sum(r.acked = 0 AND o.verb NOT IN (2, 3) AND r.state IN ({Live})), 0)," +
+            " coalesce(sum(r.acked = 0 AND o.verb = $1), 0), coalesce(sum(CASE WHEN o.verb IN (2, 3) OR r.state IN (" + Live + ") THEN o.payload_bytes + o.meta_bytes END), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb = 3 THEN o.payload_bytes END), 0)," +
             " coalesce(sum(CASE WHEN o.verb IN (2, 3) THEN o.meta_bytes END), 0), coalesce(sum(r.acked = 0), 0), coalesce(sum(CASE WHEN o.verb IN (2, 3)" +
             " THEN (o.payload_bytes + 4091) / 4092 * 4096 + $2 END), 0) FROM operations o JOIN receipts r" +
             " ON r.op = o.id WHERE o.session = $0", r => (r.GetInt64(0), r.GetInt64(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), r.GetInt64(5),
@@ -158,6 +160,11 @@ public sealed partial class InboxStore
         var (beforeD, afterD) = (live == 0 ? 0 : Math.Max(0, ReserveDb - paged), Math.Max(0, ReserveDb - paged - (progress ? Paged(payload) + OpDb : 0)));
         var reserve = (MaxRevisions - 1) * Future + afterD - beforeD + afterM - beforeM;
         var (needP, needM) = (u.Payload + payload + u.ReservedPayload + afterP - beforeP, u.Metadata + MetaPerOp + u.ReservedMetadata + afterM - beforeM);
+        var high = needM > limits.Metadata / 4 * 3;
+        if (Interlocked.Exchange(ref alarmed, high ? 1 : 0) == 0 && high)
+        {
+            Alarm?.Invoke($"Inbox metadata is at {needM * 100 / limits.Metadata}% of its cap: settled mail stays charged until GC, and new mail backpressures at the cap");
+        }
         return needP > limits.Payload ? "backpressure: payload" : needM > limits.Metadata ? "backpressure: metadata"
             : u.Db - Charge(own.Used, own.Model, own.Free, own.Reserved) + Charge(own.Used, own.Model + Paged(payload) + OpModel + Future, own.Free,
                 own.Reserved + reserve) > limits.Db ? "backpressure: db"

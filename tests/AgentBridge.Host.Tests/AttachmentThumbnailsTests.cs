@@ -17,7 +17,7 @@ public sealed class AttachmentThumbnailsTests : IDisposable
 
     public void Dispose()
     {
-        foreach (var dir in new[] { root, root + "-other" }) { try { Directory.Delete(dir, recursive: true); } catch (IOException) { } }
+        foreach (var dir in new[] { root + "-junction", root, root + "-other" }) { try { Directory.Delete(dir, recursive: dir != root + "-junction"); } catch (IOException) { } }
     }
 
     string Stage(string name = "shot.png", byte[]? bytes = null, string? folder = null)
@@ -94,6 +94,47 @@ public sealed class AttachmentThumbnailsTests : IDisposable
         var endless = await Get(Stage(), _ => { pages++; return Task.FromResult(new HistoryResult { Turns = [], Before = "c" }); });
         Assert.Equal(ThumbnailProtocol.NotFound, endless.Outcome);
         Assert.Equal(HistoryLimits.Kept / HistoryLimits.MaxTurns + 1, pages);
+    }
+
+    [Fact]
+    public async Task A_link_or_junction_in_place_of_a_staged_image_is_not_found_and_the_handle_check_refuses_it_alone()
+    {
+        var outside = Stage(folder: root + "-other")[1..];
+        var links = new List<string>();
+        var symlink = Path.Combine(root, $"{Guid.NewGuid():N}-shot.png");
+        if (Linked(() => File.CreateSymbolicLink(symlink, outside))) { links.Add(symlink); }
+        // A hard link is no reparse point, so only the opened handle's link count shows it.
+        var hard = Path.Combine(root, $"{Guid.NewGuid():N}-shot.png");
+        if (OperatingSystem.IsWindows() && Linked(() => MkLink("/H", hard, outside))) { links.Add(hard); }
+        foreach (var link in links)
+        {
+            Assert.Equal(ThumbnailProtocol.NotFound, (await Get("@" + link)).Outcome);
+            Assert.Null(AttachmentThumbnails.OpenStaged(link));
+        }
+        var junction = root + "-junction";
+        if (Linked(() => { if (OperatingSystem.IsWindows()) { MkLink("/J", junction, root + "-other"); } else { Directory.CreateSymbolicLink(junction, root + "-other"); } }))
+        {
+            var through = "@" + Path.Combine(junction, Path.GetFileName(outside));
+            var result = await new AttachmentThumbnails(junction, codec).GetAsync(new ThumbnailRequest { Session = "s", Ref = through }, Prompts(through));
+            Assert.Equal(ThumbnailProtocol.NotFound, result.Outcome);
+        }
+        Assert.Equal(0, codec.Calls);
+        using var plain = AttachmentThumbnails.OpenStaged(Stage()[1..]);
+        Assert.NotNull(plain);
+    }
+
+    // Whether the link was made: a symbolic link needs a privilege Windows may not grant here.
+    static bool Linked(Action make)
+    {
+        try { make(); return true; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    static void MkLink(string kind, string link, string target)
+    {
+        using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", kind, link, target]) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true })!;
+        mklink.WaitForExit();
+        if (mklink.ExitCode != 0 || !Path.Exists(link)) { throw new IOException($"mklink {kind} failed"); }
     }
 
     [Fact]
