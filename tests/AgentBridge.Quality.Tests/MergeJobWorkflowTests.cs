@@ -56,13 +56,22 @@ public sealed class MergeJobWorkflowTests
         Assert.Equal(Scalar(Step(evaluate, "Build main's evaluator"), "run"), Scalar(Step(merge, "Build main's evaluator"), "run"));
         Assert.Equal(Scalar(Step(evaluate, "Main's commit, which the evaluator and its rules are pinned to"), "run"), Scalar(Step(merge, "Main's commit, which the evaluator and its rules are pinned to"), "run"));
         // The automation App's token: this key, contents and pull requests write only, minted after every build step, given to the one step.
-        var mint = Assert.Single(steps, s => Uses(s).StartsWith("actions/create-github-app-token@", StringComparison.Ordinal));
+        var mints = steps.Where(s => Uses(s).StartsWith("actions/create-github-app-token@", StringComparison.Ordinal)).ToList();
+        var (mint, poster) = (mints[0], Assert.Single(mints.Skip(1)));
         Assert.Equal(["app-id: 6005029", "permission-contents: write", "permission-pull-requests: write", "private-key: ${{ secrets." + Key + " }}"],
             ((YamlMappingNode)mint["with"]).Children.Select(p => $"{p.Key}: {p.Value}").Order(StringComparer.Ordinal));
-        Assert.Equal(steps.Count - 2, steps.IndexOf(mint));
-        Assert.Single(Regex.Matches(Text(merge), @"steps\.app\.outputs\.token"));
-        Assert.Equal("${{ steps.app.outputs.token }}", Scalar(steps[^1]["env"], "GH_TOKEN"));
-        Assert.Matches(@"^""\$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality"" merge-step --repository ""\$GITHUB_REPOSITORY"" --repo \. --summary ""\$GITHUB_STEP_SUMMARY"" --output ""\$GITHUB_OUTPUT""$", Scalar(steps[^1], "run").Trim());
+        // The merge-rule App's token, for the carried checkpoint (S-A): statuses write and nothing else; evaluate's asks what it did.
+        Assert.Equal(["client-id: ${{ vars.MERGE_RULE_APP_CLIENT_ID }}", "permission-statuses: write", "private-key: ${{ secrets.MERGE_RULE_APP_KEY }}"],
+            ((YamlMappingNode)poster["with"]).Children.Select(p => $"{p.Key}: {p.Value}").Order(StringComparer.Ordinal));
+        var judge = Step(evaluate, "Judge and post merge-rule");
+        Assert.Equal(["client-id", "permission-actions: read", "permission-checks: read", "permission-contents: read", "permission-pull-requests: read", "permission-statuses: write", "private-key"],
+            ((YamlMappingNode)Step(evaluate, "Mint the merge-rule App's token")["with"]).Children.Select(p => p.Key.ToString().StartsWith("permission", StringComparison.Ordinal) ? $"{p.Key}: {p.Value}" : p.Key.ToString()).Order(StringComparer.Ordinal));
+        Assert.Equal((steps.Count - 3, steps.Count - 2), (steps.IndexOf(mint), steps.IndexOf(poster)));
+        Assert.Equal((1, 1), (Regex.Matches(Text(merge), @"steps\.app\.outputs\.token").Count, Regex.Matches(Text(merge), @"steps\.poster\.outputs\.token").Count));
+        Assert.Equal(["AB_CI_RELEASE_TRAIN: " + Scalar(judge["env"], "AB_CI_RELEASE_TRAIN"), "CODEX_WAIVER: " + Scalar(judge["env"], "CODEX_WAIVER"), "GH_TOKEN: ${{ steps.app.outputs.token }}",
+            "MERGE_RULE_POST_TOKEN: ${{ steps.poster.outputs.token }}", "TARGET_URL: " + Scalar(judge["env"], "TARGET_URL")],
+            ((YamlMappingNode)steps[^1]["env"]).Children.Select(p => $"{p.Key}: {p.Value}").Order(StringComparer.Ordinal));
+        Assert.Matches(@"^""\$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality"" merge-step --repository ""\$GITHUB_REPOSITORY"" --repo \. --summary ""\$GITHUB_STEP_SUMMARY"" --output ""\$GITHUB_OUTPUT"" --target-url ""\$TARGET_URL""$", Scalar(steps[^1], "run").Trim());
         // Every job that reads the key anywhere reads it from the merge-rule environment, auto-arm.yml's arming included; ci.yml's
         // runner-pool reads it with no environment today (the owner's move of the key is in the pull request's description).
         var arm = ((YamlMappingNode)Workflow("auto-arm.yml")["jobs"])["arm"];
