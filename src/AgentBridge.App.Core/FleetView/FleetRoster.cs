@@ -5,8 +5,9 @@ namespace AgentBridge.App.Core.FleetView;
 
 // What the Fleet page is built from: the account roster only (owner rule, Dec 15; ui.md §6.6, #7650), as fleet.list answers it
 // (agent-operations.md). No host hello, session snapshot or load feed reaches the page's figures.
+// LoadBand: the roster's health.load band word (roster.md: healthy, tight, full or not-measured); absent or malformed is unknown.
 public sealed record RosterMachine(string Id, bool Online, string? Name = null, DateTimeOffset? LastSeen = null, bool Complete = false,
-    string? HostVersion = null, IReadOnlyDictionary<string, int>? SessionsByState = null, string? UpdateState = null);
+    string? HostVersion = null, IReadOnlyDictionary<string, int>? SessionsByState = null, string? UpdateState = null, string? LoadBand = null);
 
 // One session row. Stale: a cached copy from a machine that is offline or has not reported lately, never a current session.
 public sealed record RosterSession(string Machine, string Node, string State, string? Name = null, string? Model = null,
@@ -59,7 +60,7 @@ public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnl
                 }
             }
             machines.Add(new(id, Text(m, "state") == "online", Text(m, "machineName"), seen,
-                m.TryGetProperty("complete", out var c) && c.ValueKind == JsonValueKind.True, version, counts, health?.UpdateState?.Value));
+                m.TryGetProperty("complete", out var c) && c.ValueKind == JsonValueKind.True, version, counts, health?.UpdateState?.Value, Band(h)));
         }
         var sessions = new List<RosterSession>();
         foreach (var s in sessionItems)
@@ -71,6 +72,12 @@ public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnl
         }
         return new(machines, sessions);
     }
+
+    // health.load's value, held to the band's own rules (roster.md): stale or unavailable is only ever not-measured.
+    static string? Band(JsonElement health) =>
+        health.ValueKind == JsonValueKind.Object && health.TryGetProperty("load", out var l) && l.ValueKind == JsonValueKind.Object
+        && Text(l, "value") is { } v and ("healthy" or "tight" or "full" or "not-measured")
+        && (Text(l, "state") is "fresh" or "partial" || Text(l, "state") is "stale" or "unavailable" && v == "not-measured") ? v : null;
 
     static IEnumerable<JsonElement> Items(JsonElement reply, string name) =>
         reply.TryGetProperty(name, out var list) && list.ValueKind == JsonValueKind.Array ? list.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.Object) : [];

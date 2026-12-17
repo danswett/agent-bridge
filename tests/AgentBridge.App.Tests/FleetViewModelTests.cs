@@ -70,6 +70,28 @@ public sealed class FleetViewModelTests
         Assert.Equal("1 machine · 1 online", FleetViewModel.Build(new([new(A, true)], []), Now).Summary);
     }
 
+    // #7657, ui.md §6.6.1 rule 9: "· N tight" counts online, confirmed machines whose roster band is tight; at 0 it is left out.
+    [Fact]
+    public void The_page_line_counts_tight_machines_that_are_online_and_confirmed()
+    {
+        using var doc = JsonDocument.Parse($$"""
+            { "machines": [
+                { "machine": "{{A}}", "state": "online", "complete": true, "health": { "load": { "value": "tight", "state": "fresh", "observedAt": "2026-12-15T20:59:50Z" } } },
+                { "machine": "{{B}}", "state": "online", "complete": true, "health": { "load": { "value": "tight", "state": "stale", "observedAt": "2026-12-15T20:59:50Z" } } },
+                { "machine": "{{C}}", "state": "online", "complete": true, "health": { "load": { "value": "busy", "state": "fresh", "observedAt": "2026-12-15T20:59:50Z" } } }
+              ], "sessions": [] }
+            """);
+        Assert.Equal(["tight", null, null], FleetRoster.Read(doc.RootElement)!.Machines.Select(m => m.LoadBand)); // a stale tight or an unknown word is unknown
+        Assert.Equal("3 machines · 3 online · 1 tight", FleetViewModel.Build(FleetRoster.Read(doc.RootElement)!, Now).Summary);
+
+        RosterMachine M(string id, string name, bool online = true, bool complete = true, string? band = "tight") => new(id, online, name, Complete: complete, LoadBand: band);
+        Assert.Equal("3 machines · 3 online · 2 tight", FleetViewModel.Build(new([M(A, "machine-a"), M(B, "machine-b"), M(C, "machine-c", band: "healthy")], []), Now).Summary);
+        // Offline, not confirmed, or no band reported: not counted, and with none counted the part is left out.
+        Assert.Equal("3 machines · 2 online", FleetViewModel.Build(new([M(A, "machine-a", online: false), M(B, "machine-b", complete: false), M(C, "machine-c", band: null)], []), Now).Summary);
+        Assert.Equal("1 machine · 1 online · 1 tight", FleetViewModel.Build(new([M(A, "machine-a")], [S(A, "n1")]), Now).Summary);
+        Assert.Equal("1 machine · 1 online", FleetViewModel.Build(new([M(A, "machine-a")], [S(A, "n1", stale: true)]), Now).Summary);
+    }
+
     [Fact]
     public void A_complete_machine_says_its_count_and_version_and_an_incomplete_one_is_not_confirmed()
     {
