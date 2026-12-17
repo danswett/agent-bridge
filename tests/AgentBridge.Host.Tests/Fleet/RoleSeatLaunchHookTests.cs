@@ -69,6 +69,27 @@ public sealed class RoleSeatLaunchHookTests
         }
     }
 
+    // The relay refuses "not-allowed" until the host's registry publishes the session, so the hook retries; it gives up unseated.
+    [Theory]
+    [InlineData(3, "claimed epoch=1", 3)]
+    [InlineData(99, "not claimed (not-allowed)", 12)]
+    public async Task A_claim_refused_until_the_session_is_published_is_retried(int refusals, string logged, int claims)
+    {
+        var (launcher, seats, log, waits) = (new Launcher(), new Seats(), new List<string>(), new List<TimeSpan>());
+        var answered = 0;
+        seats.Answer = () => ++answered < refusals ? ("not-allowed", 0) : (null, 1);
+        var key = Guid.NewGuid();
+        var hook = new RoleSeatLaunchHook(launcher, seats.ClaimAsync, log.Add, wait => { waits.Add(wait); return Task.CompletedTask; });
+        var result = await hook.Wrap((_, _, start) => start())(
+            new LaunchRequest { Request = key.ToString("D"), FleetName = "w", SeatRole = "sre", SeatClass = "lead" }, "agent:x",
+            () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session }));
+        Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        Assert.Equal(claims, seats.Claims.Count);
+        Assert.All(waits, w => Assert.Equal(RoleSeatLaunchHook.RetryEvery, w));
+        Assert.Single(seats.Claims.Select(c => c.Activation).Distinct());
+        Assert.Contains(logged, Assert.Single(log), StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task A_launch_without_a_seat_role_claims_nothing()
     {

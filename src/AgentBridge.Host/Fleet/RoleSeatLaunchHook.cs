@@ -19,10 +19,16 @@ public sealed class RoleSeatLaunchHook
     readonly object gate = new();
     readonly OrderedDictionary<Guid, (string Role, string Class, string Activation)> pending = [];
 
-    public RoleSeatLaunchHook(ISessionLauncher launcher, Claim claim, Action<string> log)
+    // The relay refuses a claim "not-allowed" until this host's published registry carries the session, so that is retried.
+    public static readonly TimeSpan RetryEvery = TimeSpan.FromSeconds(5);
+    const int Attempts = 12;
+    readonly Func<TimeSpan, Task> delay;
+
+    public RoleSeatLaunchHook(ISessionLauncher launcher, Claim claim, Action<string> log, Func<TimeSpan, Task>? delay = null)
     {
         this.claim = claim;
         this.log = log;
+        this.delay = delay ?? (wait => Task.Delay(wait));
         launcher.RequestRegistered += Registered;
         launcher.RequestFailed += Forget;
         launcher.RequestNotStarted += Forget;
@@ -65,6 +71,11 @@ public sealed class RoleSeatLaunchHook
         try
         {
             var (error, epoch) = await claim(role, kind, session, activation, CancellationToken.None);
+            for (var attempt = 1; error == "not-allowed" && attempt < Attempts; attempt++)
+            {
+                await delay(RetryEvery);
+                (error, epoch) = await claim(role, kind, session, activation, CancellationToken.None);
+            }
             log(error is null ? $"role seat: role={role} session={who} claimed epoch={epoch}"
                 : $"role seat: role={role} session={who} not claimed ({error}); the session runs unseated");
         }

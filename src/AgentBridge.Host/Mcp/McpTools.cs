@@ -190,7 +190,9 @@ public static class McpTools
         var data = new FleetLaunchInput(1, id, Guid.Empty, (string?)options["name"] ?? $"MCP {id:D}",
             (string?)options["workspace"] ?? "", (string)options["agent"]!, Target: machine, Model: role is null ? (string?)options["model"] : role.Model,
             LaunchProfile: (string?)options["profile"], Effort: effort, Context: context, Permissions: permissions, Prompt: prompt,
-            DisplayRole: role?.Kind, Headless: headless ? true : null, Resume: (string?)options["resume"]);
+            DisplayRole: role?.Kind, Headless: headless ? true : null, Resume: (string?)options["resume"],
+            // A lead takes its seat on this host only: a pinned machine may predate seatRole and would refuse the whole launch.
+            SeatRole: machine is null ? role?.Seat : null);
         var answer = new JsonObject { ["request"] = request, ["launch_request"] = id.ToString("D"), ["registered"] = false };
         if (machine is not null) { answer["machine"] = machine; }
         FleetLaunchReceipt Read(JsonElement wire)

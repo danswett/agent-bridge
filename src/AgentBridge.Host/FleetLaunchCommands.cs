@@ -245,6 +245,8 @@ public static class FleetLaunchCommands
                 Given("effort"), Given("context"), Given("displayRole"));
             if (settings is null) { throw new ArgumentRefused(problem!); }
             (values["model"], values["effort"], values["context"], values["displayRole"]) = (settings.Model, settings.Effort, settings.Context, settings.Kind);
+            // A lead takes its seat on this host only: a target host that predates seatRole refuses the whole launch.
+            if (settings.Seat is { } seat && !values.ContainsKey("target")) { values["seatRole"] = seat; }
             roleLaunch = settings;
         }
         // The keeper's ACP runtime applies only the model, so an effort or context (given, or from the role) is refused, never dropped.

@@ -262,22 +262,27 @@ public sealed class McpServerTests
         Directory.CreateDirectory(folder);
         try
         {
-            File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{ "fleet": { "roles": { "reviewer": { "kind": "reviewer", "agent": "claude", "models": [ { "model": "gpt-6.1-sol", "effort": "high" } ] } } } }""");
+            File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{ "fleet": { "roles": { "reviewer": { "kind": "reviewer", "agent": "claude", "models": [ { "model": "gpt-6.1-sol", "effort": "high" } ] }, "sre": { "kind": "lead", "models": [ { "model": "gpt-6.1-sol" } ] } } } }""");
             var conn = new Conn("agent:m/s", "sessions.read", "sessions.launch");
             var connects = 0;
             var replies = await RunInAsync(() => { connects++; return With(conn)(); }, folder,
                 Call(1, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"reviewer","effort":"low"}"""),
                 Call(2, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"tester"}"""),
-                Call(3, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"reviewer","context":"long_context"}"""));
+                Call(3, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"reviewer","context":"long_context"}"""),
+                Call(4, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"sre"}"""));
             Assert.Contains("role reviewer launches with effort high, not low", (string?)replies[0]["result"]!["content"]![0]!["text"]);
             Assert.Contains("not in the role catalog", (string?)replies[1]["result"]!["content"]![0]!["text"]);
-            Assert.Single(conn.Ops, op => op == "session.launch");
-            var sent = conn.Data[conn.Ops.IndexOf("session.launch")]!;
+            var launches = conn.Ops.Select((op, i) => (op, i)).Where(x => x.op == "session.launch").Select(x => conn.Data[x.i]).ToList();
+            Assert.Equal(2, launches.Count);
+            var sent = launches[0]!;
             Assert.Equal(("gpt-6.1-sol", "high", "long_context", "reviewer"),
                 ((string?)sent["model"], (string?)sent["effort"], (string?)sent["context"], (string?)sent["displayRole"]));
             Assert.Null(sent["role"]);
+            // Owner S54: only a lead class takes its role seat.
+            Assert.Null(sent["seatRole"]);
+            Assert.Equal(("sre", "lead"), ((string?)launches[1]!["seatRole"], (string?)launches[1]!["displayRole"]));
             // A refused role never connects: opening the connection itself sends hello and registers the inbox reader.
-            Assert.Equal(1, connects);
+            Assert.Equal(2, connects);
         }
         finally { Directory.Delete(folder, true); }
     }

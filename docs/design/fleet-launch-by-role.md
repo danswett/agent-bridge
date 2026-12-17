@@ -170,7 +170,12 @@ is one of the options, whose effort and context then apply), effort, context and
 class's, an unknown class or an unavailable catalog refuses `bad-argument` (CLI exit 2, the
 problem on stderr; an MCP tool error) with no host call. A stated effort or context fills a field
 the class leaves unset. The class is not sent: it is not the worker `role` (`launch.workerMcp`),
-not `coordinatorRole`, records no launch role and grants nothing; admission above is unchanged.
+not `coordinatorRole` and grants nothing; admission above is unchanged. Owner S54 (Dec 15)
+supersedes "records no launch role" for the lead classes `quality`, `engineering`, `sre`,
+`product` and `chief`: such a launch on this host (MCP, or CLI without `--target`) sends `seatRole`
+(the class name) and the host claims that role seat once the session registers
+(`RoleSeatLaunchHook`), so a role send reaches it as the current holder. A refused or unavailable
+claim is logged and the session runs unseated; the launch never fails for it.
 `--role` cannot be combined with `--json`. Handover limits are not applied here. The class's
 `brief` (#6071, N9) is the launched session's prompt, followed by a blank line and the caller's own
 prompt when one is given; together they must fit the prompt limit, or the launch refuses the same

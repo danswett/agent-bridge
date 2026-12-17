@@ -108,6 +108,7 @@ public sealed class FleetRoleCatalogTests : IDisposable
     [InlineData("reviewer", null, "claude-opus-5.5", null, null, null, "role reviewer launches with model gpt-6.1-sol or claude-sonnet-5.5, not claude-opus-5.5")]
     [InlineData("builder", null, null, "high", null, null, "role builder launches with effort medium, not high")]
     [InlineData("builder", null, null, null, "", null, "role builder launches with context long_context, not ")]
+    [InlineData("chief", null, null, null, null, null, "claude-opus-5.5///lead")]
     [InlineData("chief", null, null, null, null, "helper", "role chief launches with display role lead, not helper")]
     [InlineData("tester", null, null, null, null, null, "role tester is not in the role catalog (fleet.roles)")]
     public void A_role_launch_takes_the_catalogs_settings_and_refuses_a_conflict_or_an_unknown_class(string role, string? agent,
@@ -117,6 +118,8 @@ public sealed class FleetRoleCatalogTests : IDisposable
         var (launch, problem) = FleetRoleCatalog.ForLaunch(Folder, role, agent, model, effort, context, kind);
         Assert.Equal(expected, problem ?? $"{launch!.Model}/{launch.Effort}/{launch.Context}/{launch.Kind}");
         Assert.True(launch is null != (problem is null));
+        // Owner S54: of these classes only the lead chief takes its role seat.
+        Assert.Equal(role == "chief" && launch is not null ? "chief" : null, launch?.Seat);
     }
 
     // #6071 (N9): the class's brief goes first, then a blank line and the caller's prompt; a class with no brief leaves the prompt as
