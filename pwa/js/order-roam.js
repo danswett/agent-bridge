@@ -1,0 +1,89 @@
+// Your order roams (#759 S6s): the sealed account-record transport and sealer that order-sync.js
+// takes, keyed by the Phase 1 keyring (account-key.md §6). Trust is the relay's same-account
+// person admission; Phase 2 adds roster admission in the keyring, not here. Nothing here talks to
+// a socket or storage directly: records and the floor store are passed in.
+import { Keyring, P1 } from './account-keyring.js';
+import { deriveRecordKey } from './account-key.js';
+import { chainFields, open, seal } from './record-seal.js';
+import { createOrderSync } from './order-sync.js';
+import { hex } from './roster/codec.js';
+
+const RECORD = Object.freeze({ kind: 'order', id: 'p1' });
+const unhex = (text) => Uint8Array.from(text.match(/../g), (b) => parseInt(b, 16));
+
+// records: relay.js recordGet/recordPut as { get(kind, id), put(kind, id, version, bytes) }.
+export function orderTransport(records) {
+  return Object.freeze({
+    async get() {
+      try {
+        const r = await records.get(RECORD.kind, RECORD.id);
+        if (r?.error === 'not-found') { return { status: 'ok', version: 0, body: null }; }
+        if (r?.error === 'needs-device-approval') { return { status: 'waiting' }; }
+        return r?.error ? { status: 'error', reason: r.error } : { status: 'ok', version: r.version, body: r.body };
+      } catch { return { status: 'error', reason: 'transport' }; }
+    },
+    async put({ version, body }) {
+      try {
+        const r = await records.put(RECORD.kind, RECORD.id, version, body);
+        if (r?.error === 'conflict') { return { status: 'conflict' }; }
+        return r?.error ? { status: 'error', reason: r.error } : { status: 'ok', version: r.version };
+      } catch { return { status: 'error', reason: 'transport' }; }
+    },
+  });
+}
+
+// floors: { get(), put(value) } keeping { next, seen } per account and epoch, so this device's
+// counter never goes back and an older object from any writer is refused (order-records.md §2).
+export async function orderSealer({ key, account, deviceId, floors, now = Date.now }) {
+  const recordKey = await deriveRecordKey(key.epochKey, { account, generation: P1.generation, epoch: key.epoch, ...RECORD });
+  const context = { account, ...RECORD };
+  const writer = unhex(deviceId);
+  const epochId = unhex(key.epoch);
+  let lastSealed = null;
+  const state = async () => {
+    const s = await floors.get();
+    return s?.epoch === key.epoch ? { epoch: key.epoch, next: s.next, seen: { ...s.seen } } : { epoch: key.epoch, next: '1', seen: {} };
+  };
+  const counters = (s) => new Map(Object.entries(s.seen).map(([w, c]) => [w, BigInt(c)]));
+  return Object.freeze({
+    async seal(text) {
+      const s = await state();
+      // The clock keeps a device whose floors were cleared ahead of its own earlier objects.
+      let counter = BigInt(s.next);
+      for (const floor of [BigInt(s.seen[deviceId] ?? '0') + 1n, BigInt(Math.floor(now()))]) { if (floor > counter) { counter = floor; } }
+      const fields = await chainFields({ writer, counter }, { counters: counters(s), lastSealed });
+      // The counter is spent before the object exists, so no two objects share one.
+      await floors.put({ ...s, next: String(counter + 1n), seen: { ...s.seen, [deviceId]: String(counter) } });
+      const body = await seal(recordKey, { ...context, epochId, ...fields }, new TextEncoder().encode(text));
+      lastSealed = body;
+      return body;
+    },
+    async open(body) {
+      const s = await state();
+      const r = await open(recordKey, context, body, { counters: counters(s) });
+      if (hex(r.epochId) !== key.epoch) { throw new Error('epoch'); }
+      const w = hex(r.writer);
+      if (BigInt(s.seen[w] ?? '0') < r.counter) { await floors.put({ ...s, seen: { ...s.seen, [w]: String(r.counter) } }); }
+      lastSealed = body;
+      return new TextDecoder('utf-8', { fatal: true }).decode(r.plaintextBytes);
+    },
+  });
+}
+
+// One person's roaming order: { state, reason, sync }. state is 'ready' with sync the
+// order-sync.js engine, 'waiting' for a device no holder has wrapped to yet, or 'unavailable'.
+export async function startOrderRoam({ records, identity, account, kept, floors, order, clock }) {
+  let got;
+  try {
+    got = await new Keyring({ records, identity, account, store: kept }).pull();
+  } catch { return { state: 'unavailable', reason: 'keyring', sync: null }; }
+  if (got.state !== 'ready') { return { state: got.state, reason: got.reason ?? null, sync: null }; }
+  const sealer = await orderSealer({ key: got.key, account, deviceId: identity.deviceId, floors });
+  return { state: 'ready', reason: null, sync: createOrderSync({ transport: orderTransport(records), sealer, order, clock }) };
+}
+
+// Turning roaming off forgets this device's key and floors; the record stays for other devices.
+export async function stopOrderRoam({ kept, floors }) {
+  await kept.delete();
+  await floors.delete();
+}
