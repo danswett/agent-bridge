@@ -71,6 +71,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // #7791: how often the keepers of named sessions are looked at; the session of one that is gone ends (Reap). Tests release ReapDelay.
     public TimeSpan ReapEvery { get; init; } = TimeSpan.FromSeconds(10);
     internal Func<Task>? ReapDelay { get; init; }
+    // Whether a named session's keeper is gone, proven (KeeperProcesses.Presence): only Gone ends its session. Unset: alive decides.
+    public Func<KeeperProcess, KeeperPresence>? Presence { get; init; }
+    // Launches whose keeper could not be read, logged once each until it can be.
+    readonly ConcurrentDictionary<Guid, byte> unread = new();
     // How long a resumed keeper has to load and name its session again (Chief, Dec 15: two minutes each, one at a time).
     public TimeSpan ResumeWait { get; init; } = TimeSpan.FromMinutes(2);
     // A suspended session that was not resumed (session, why): the host pushes it, in its own words.
@@ -200,7 +204,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         var ended = 0;
         foreach (var (request, keeper) in current.NamedLaunches())
         {
-            if (pending.ContainsKey(request) || connected.Contains(request) || Process(keeper) is not { } process || alive(process)) { continue; }
+            if (pending.ContainsKey(request) || connected.Contains(request) || Process(keeper) is not { } process) { continue; }
+            var presence = Presence?.Invoke(process) ?? (alive(process) ? KeeperPresence.Alive : KeeperPresence.Gone);
+            if (presence == KeeperPresence.Unknown && unread.TryAdd(request, 0))
+            { log($"headless: launch {request:D}'s keeper could not be read; its session is kept until it is known to be gone"); }
+            if (presence != KeeperPresence.Unknown) { unread.TryRemove(request, out _); }
+            if (presence != KeeperPresence.Gone) { continue; }
             if (current.EndSession(request, keeper) is { } settled)
             {
                 ended++;

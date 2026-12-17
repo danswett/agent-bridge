@@ -53,7 +53,7 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         try
         {
             if (inbox.OrCreate() is not { } store) { return new(AnswerOutcome.Busy, Unavailable); }
-            if (store.OwnerOf(request.Id) != InputOwner.Inbox) { return new(AnswerOutcome.Busy, "inbox:not-owned"); }
+            if (store.OwnerOf(request.Id) != InputOwner.Inbox) { return new(AnswerOutcome.Busy, InboxStore.NotOwned); }
             // The launch answers Started before its first prompt is appended: a reply that comes first appends that prompt first, so the keeper
             // (draining in admission order) never runs a follow-up before its instructions.
             if (!first && store.LaunchOf(request.Id) is { } launch && held.ContainsKey(launch) &&

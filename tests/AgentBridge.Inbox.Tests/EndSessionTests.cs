@@ -40,13 +40,32 @@ public sealed class EndSessionTests : IDisposable
 
     Guid Admit(InboxStore s, Verb verb = Verb.Append)
     {
-        var bytes = verb == Verb.CancelTurn ? [] : Encoding.UTF8.GetBytes("hi " + ++seq);
-        if (verb == Verb.CancelTurn) { seq++; }
-        var e = Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, E1), stream, 1, seq, verb, MessageClass.Normal,
-            verb == Verb.CancelTurn ? Schedule.NextTurn : Schedule.NextEligibleBoundary, verb == Verb.CancelTurn ? "t1" : null, verb == Verb.CancelTurn ? 0 : null,
-            null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null), new(OriginKind.Agent, "pc", "s1"));
+        var e = Mail(verb);
         Assert.NotNull(s.Admit(e).Receipt);
         return e.Fields.OperationId;
+    }
+
+    Envelope Mail(Verb verb = Verb.Append)
+    {
+        var bytes = verb == Verb.CancelTurn ? [] : Encoding.UTF8.GetBytes("hi " + ++seq);
+        if (verb == Verb.CancelTurn) { seq++; }
+        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, E1), stream, 1, seq, verb, MessageClass.Normal,
+            verb == Verb.CancelTurn ? Schedule.NextTurn : Schedule.NextEligibleBoundary, verb == Verb.CancelTurn ? "t1" : null, verb == Verb.CancelTurn ? 0 : null,
+            null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null), new(OriginKind.Agent, "pc", "s1"));
+    }
+
+    // An append that saw the session inbox-owned before the end committed (its attachments still staging) is refused as a send to it now
+    // is, never queued with no keeper to settle it; a retry of one admitted before the end still finds its settled receipt.
+    [Fact]
+    public void An_append_racing_the_end_is_refused_not_queued()
+    {
+        var s = Named();
+        var (before, late) = (Mail(), Mail());
+        Assert.NotNull(s.Admit(before).Receipt);
+        Assert.Equal(1, s.EndSession(request, "keeper-1"));
+        Assert.Equal((null, InboxStore.NotOwned), s.Admit(late));
+        Assert.Null(s.Outcome(late.Fields.OperationId));
+        Assert.Equal(S.TargetEnded, s.Admit(before).Receipt!.State);
     }
 
     [Fact]
