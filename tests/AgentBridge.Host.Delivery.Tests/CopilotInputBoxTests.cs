@@ -185,5 +185,19 @@ public class CopilotInputBoxTests
 
         Assert.Equal(("Execute shell command", true, true), (state!.Content, state.Shell, state.Main));
     }
+
+    [Theory] // Dec 16 (an idle box read 72 minutes as a draft): the commands are listed only under an empty box, so what it draws is the CLI's hint.
+    [InlineData(Idle, "")][InlineData(WithText, null)][InlineData(" \u25D0 Working esc interrupt \u00B7 / commands", null)]
+    public void Words_under_the_idle_commands_footer_are_the_clis_hint_and_the_box_reads_empty(string footer, string? content)
+    {
+        string[] rows = ["\u25CF Done.", Rail[0], "\u2503 Ask anything", Rail[2], footer];
+
+        var (box, problem, _, state) = CopilotInputBoxReader.Read(rows);
+
+        Assert.Equal(content, box?.Content);
+        Assert.Equal(content is null, problem?.StartsWith("something is already typed", StringComparison.Ordinal) == true);
+        Assert.Equal("Ask anything", state!.Content);
+        Assert.Equal(content is not null, new AgentBridge.Host.Delivery.SubmitScreen(box, problem, true, state).Empty);
+    }
 }
 

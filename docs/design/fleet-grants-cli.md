@@ -139,8 +139,9 @@ safety gates still apply; see [native-launcher.md section 4.2](native-launcher.m
 
 `--end-when-idle` (`"endWhenIdle": true` in `--json`) takes no value and is
 stored on the host's request record. The target host ends the session at its first
-quiet idle after work, plus 30 s, only while its `agents.endWhenIdle.enabled` is
-`true` ([host-config.md](../host-config.md); off by default), while its launch
+quiet idle after work, plus 30 s, unless its `agents.endWhenIdle.enabled` is stated
+`false` ([host-config.md](../host-config.md); on by default, and then its log says
+`end when idle: off (...)` once), while its launch
 record is kept (24 hours), and only within the `fleet end` gates: an approved launch
 workspace and no unpushed or uncommitted work; otherwise its log says
 `end when idle: <id> kept (<reason>)`. With display role

@@ -82,7 +82,7 @@ public sealed class SlotPointer(string root)
     // serialized and hold it pinned before the lock is let go, so no later repair moves a healthy slot aside.
     internal Snapshot Restore(Target target, Action<string>? log)
     {
-        try { return Pin(target); }
+        try { return Launch(target); }
         catch (Exception e) when (Damaged(e))
         {
             using var owner = RepairLock(target);
@@ -297,10 +297,11 @@ public sealed class SlotPointer(string root)
             snapshot.Held.Add(held);
             SlotPreparation.BoundArchive(held);
             using var zip = new ZipArchive(held, ZipArchiveMode.Read, leaveOpen: true);
-            var (files, identity, _, _, _) = SlotPreparation.Payload(zip, slot.Version, UpdateVersions.Identity);
+            var (files, identity, _, _, required) = SlotPreparation.Payload(zip, slot.Version, UpdateVersions.Identity);
             if (identity != slot.ManifestIdentity) { throw new InvalidDataException("Slot receipt differs from the verified package."); }
             var pending = new Stack<string>([directory]);
             var count = 0;
+            var verified = new List<VerifiedFile>();
             while (pending.TryPop(out var folder))
             {
                 NoLinks(folder);
@@ -319,8 +320,10 @@ public sealed class SlotPointer(string root)
                     var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
                     snapshot.Held.Add(file);
                     using var source = entry.Open();
-                    if (file.Length != entry.Length || !SHA256.HashData(source).AsSpan().SequenceEqual(SHA256.HashData(file)))
+                    var hash = SHA256.HashData(file);
+                    if (file.Length != entry.Length || !SHA256.HashData(source).AsSpan().SequenceEqual(hash))
                     { throw new InvalidDataException($"Slot payload differs from the verified package: {name}"); }
+                    verified.Add(new(name.Replace(Path.DirectorySeparatorChar, '/'), file.Length, Convert.ToHexString(hash)));
                 }
             }
             if (count != files.Count) { throw new InvalidDataException("Slot payload is incomplete."); }
@@ -329,6 +332,124 @@ public sealed class SlotPointer(string root)
             // preparation applies (runtime closure, bundled launcher, native images), not bytes alone.
             if (SlotPreparation.Prepare(root, slot.Version, package, slot.Digest, UpdateVersions.Identity) != slot)
             { throw new InvalidDataException("Slot receipt differs from the verified package."); }
+            Remember(target, held.Length, verified, required);
+            return snapshot;
+        }
+        catch { snapshot.Dispose(); throw; }
+    }
+
+    // #7823: a full Pin decompresses and hashes the package twice. Once one has passed, its result is kept beside the slot
+    // (never inside it, where older bootstraps refuse any extra file), and a launch leases and hashes each payload file
+    // once against it. It is bound to the exact receipt and package length; missing, damaged or different, the launch
+    // takes the full Pin. Everything here sits in the same install root as the pointer and its receipts.
+    sealed record VerifiedFile(string Name, long Length, string Sha256);
+    sealed record Verified(Target Target, long PackageLength, VerifiedFile[] Files, string[] Required);
+    static readonly JsonSerializerOptions VerifiedJson = new()
+    {
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false, RespectRequiredConstructorParameters = true,
+    };
+    const int VerifiedLimit = 1 << 20;
+
+    string VerifiedFileFor(Target target) => Path.Combine(root, target.Slot.RelativePath) + ".verified.json";
+
+    void Remember(Target target, long packageLength, List<VerifiedFile> files, IEnumerable<string> required)
+    {
+        var file = VerifiedFileFor(target);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new Verified(target, packageLength, [.. files],
+            [.. required.Select(n => n.Replace(Path.DirectorySeparatorChar, '/')).Order(StringComparer.Ordinal)]), VerifiedJson);
+        if (bytes.Length > VerifiedLimit) { return; }
+        var staging = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            NoLinks(file);
+            if (File.Exists(file) && new FileInfo(file).Length == bytes.Length
+                && File.ReadAllBytes(file).AsSpan().SequenceEqual(bytes)) { return; }
+            using (var output = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            { output.Write(bytes); output.Flush(flushToDisk: true); }
+            File.Move(staging, file, overwrite: true);
+        }
+        catch (Exception e) when (Damaged(e)) { }
+        finally
+        {
+            try { File.Delete(staging); }
+            catch (Exception e) when (Damaged(e)) { }
+        }
+    }
+
+    Verified? Recall(Target target)
+    {
+        var file = VerifiedFileFor(target);
+        try
+        {
+            NoLinks(file);
+            using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (input.Length is <= 0 or > VerifiedLimit) { return null; }
+            var verified = JsonSerializer.Deserialize<Verified>(input, VerifiedJson);
+            if (verified is not { Files: { Length: > 0 } files, Required: { } required } || verified.Target != target || verified.PackageLength <= 0
+                || required.Any(n => n is null || !SlotPayloadRules.SafeRelative(n))) { return null; }
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var f in files)
+            {
+                if (f is not { Name: not null, Sha256: not null } || f.Length < 0 || !SlotPayloadRules.SafeRelative(f.Name)
+                    || !Regex.IsMatch(f.Sha256, @"\A[0-9A-F]{64}\z") || !names.Add(f.Name)) { return null; }
+            }
+            return verified;
+        }
+        catch (Exception e) when (Damaged(e) || e is JsonException) { return null; }
+    }
+
+    // The launch pin: the remembered result of a full Pin when there is one, otherwise a full Pin.
+    internal Snapshot Launch(Target target)
+    {
+        CheckReference(target);
+        if (Recall(target) is not { } verified) { return Pin(target); }
+        try { return PinVerified(target, verified); }
+        catch (Exception e) when (Damaged(e)) { return Pin(target); }
+    }
+
+    Snapshot PinVerified(Target target, Verified verified)
+    {
+        var directory = Path.Combine(root, target.Slot.RelativePath);
+        NoLinks(directory);
+        if (!Directory.Exists(directory)) { throw new InvalidDataException("Prepared slot is missing."); }
+        var matched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var files = verified.Files.ToDictionary(f => f.Name.Replace('/', Path.DirectorySeparatorChar), StringComparer.OrdinalIgnoreCase);
+        var snapshot = new Snapshot(target, directory);
+        try
+        {
+            var package = Path.Combine(root, target.Package.Replace('/', Path.DirectorySeparatorChar));
+            NoLinks(package);
+            var held = new FileStream(package, FileMode.Open, FileAccess.Read, FileShare.Read);
+            snapshot.Held.Add(held);
+            if (held.Length != verified.PackageLength) { throw new PackageMismatchException("Slot package changed since it was verified."); }
+            // Preparation's checks on an existing slot (SlotPreparation.Validate), but against the kept hashes: write
+            // custody of every entry, one match per expected file, and every canonical and required path resolving.
+            var pending = new Stack<string>([directory]);
+            var count = 0;
+            while (pending.TryPop(out var folder))
+            {
+                SlotPreparation.NoLinks(folder, custody: true);
+                foreach (var path in Directory.EnumerateFileSystemEntries(folder))
+                {
+                    SlotPreparation.NoLinks(path, custody: true);
+                    var name = Path.GetRelativePath(directory, path);
+                    if (Directory.Exists(path))
+                    {
+                        if (!files.Keys.Any(n => n.StartsWith(name + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+                        { throw new InvalidDataException($"Slot has an unexpected directory: {name}"); }
+                        pending.Push(path); continue;
+                    }
+                    if (!files.TryGetValue(name, out var expected) || !matched.Add(name) || ++count > files.Count)
+                    { throw new InvalidDataException($"Slot has an unexpected file: {name}"); }
+                    var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    snapshot.Held.Add(file);
+                    if (file.Length != expected.Length || Convert.ToHexString(SHA256.HashData(file)) != expected.Sha256)
+                    { throw new InvalidDataException($"Slot payload differs from its verified copy: {name}"); }
+                }
+            }
+            if (count != files.Count || matched.Count != files.Count) { throw new InvalidDataException("Slot payload is incomplete."); }
+            foreach (var name in files.Keys.Concat(verified.Required.Select(n => n.Replace('/', Path.DirectorySeparatorChar))))
+            { if (!File.Exists(Path.Combine(directory, name))) { throw new InvalidDataException($"Slot canonical path is missing: {name}"); } }
             return snapshot;
         }
         catch { snapshot.Dispose(); throw; }
