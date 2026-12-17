@@ -160,18 +160,38 @@ public sealed class CiRunnerRoutingTests
                 ["vars.AB_CI_MAIN_PUSH_LINUX_SHARDS"] = linux, ["inputs.use_ab_ci"] = eventName == "workflow_dispatch" ? "true" : null }));
 
     // ... but never coalesce: its token is actions: write, and a write token never runs on a reused machine that has run
-    // pull-request code (#8300's review: turning AB_CI_LINUX_PRODUCT off cleans no history). It stays what it was: hosted,
-    // three minutes, one script, no checkout, no action, that one permission, and no part of the verdict.
+    // pull-request code (#8300's review: turning AB_CI_LINUX_PRODUCT off cleans no history). It is hosted, or the release pool
+    // that only main pushes and release dispatches use (#8116), never ab-ci-linux, ab-ci-pr or ab-ci-main, whatever the switches
+    // say: three minutes, one script, no checkout, no action, that one permission, and no part of the verdict.
     [Fact]
-    public void Coalesce_holds_a_write_token_so_it_stays_on_a_hosted_runner_whatever_the_switches_say()
+    public void Coalesce_holds_a_write_token_so_it_never_takes_a_pool_that_runs_pull_request_code()
     {
         var jobs = RepositoryJobs();
         var coalesce = (YamlMappingNode)jobs["coalesce"];
-        Assert.Equal("ubuntu-latest", coalesce["runs-on"].ToString());
+        var runsOn = coalesce["runs-on"].ToString();
+        foreach (var pool in new[] { "ab-ci-linux", "ab-ci-pr", "ab-ci-main", "ab-ci\"" })
+        {
+            Assert.DoesNotContain(pool, runsOn);
+        }
+        foreach (var eventName in new[] { "push", "pull_request" })
+        {
+            var routed = Route(jobs, "coalesce", new Dictionary<string, string?>
+            {
+                ["github.event_name"] = eventName, ["github.ref"] = eventName == "push" ? "refs/heads/main" : "refs/pull/1/merge", ["github.repository"] = "owner/repo",
+                ["github.event.pull_request.head.repo.full_name"] = eventName == "pull_request" ? "owner/repo" : null,
+                ["vars.AB_CI_SELF_HOSTED"] = "true", ["vars.AB_CI_LINUX_PRODUCT"] = "true", ["vars.AB_CI_MAIN_LINUX"] = "true",
+                ["needs.plan.outputs.main-spill"] = "true", ["needs.plan.outputs.release"] = "false",
+            });
+            Assert.Equal(eventName == "push" ? "ab-ci-release" : "ubuntu-latest", routed);
+        }
         Assert.Equal("3", coalesce["timeout-minutes"].ToString());
         Assert.Equal("true", coalesce["continue-on-error"].ToString());
-        var step = (YamlMappingNode)Assert.Single(((YamlSequenceNode)coalesce["steps"]).Children);
-        Assert.Equal(["env", "name", "run"], step.Children.Keys.Select(k => k.ToString()).Order(StringComparer.Ordinal));
+        // On the Windows release pool, one pwsh line puts Git's bash first; still no checkout and no action.
+        var steps = ((YamlSequenceNode)coalesce["steps"]).Children.Cast<YamlMappingNode>().ToList();
+        Assert.Equal(2, steps.Count);
+        Assert.Equal(["if", "name", "run", "shell"], steps[0].Children.Keys.Select(k => k.ToString()).Order(StringComparer.Ordinal));
+        Assert.Equal("runner.os == 'Windows'", steps[0]["if"].ToString());
+        Assert.Equal(["env", "name", "run", "shell"], steps[1].Children.Keys.Select(k => k.ToString()).Order(StringComparer.Ordinal));
         Assert.Equal("actions: write", string.Join(", ", ((YamlMappingNode)coalesce["permissions"]).Children.Select(p => $"{p.Key}: {p.Value}")));
         foreach (var gate in new[] { "quality-gate", "app-gate" })
         {
