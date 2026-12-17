@@ -108,7 +108,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.EndsWith("codex.exe", start.Copilot, StringComparison.OrdinalIgnoreCase);
         // Taken out by name, not merely left unset: the keeper's environment is the host's own plus these, so a token the host
         // process inherited would otherwise reach the keeper and Codex (review of #8078).
-        Assert.True(start.Environment.TryGetValue("COPILOT_GITHUB_TOKEN", out var token) && token is null);
+        Assert.All(new[] { "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" }, name => Assert.True(start.Environment.TryGetValue(name, out var token) && token is null, name));
         Assert.Empty(starter.Specs);
     }
 

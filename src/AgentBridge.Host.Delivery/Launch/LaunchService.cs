@@ -432,6 +432,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // ---- launch.options ----
 
+    // What a headless Codex keeper never inherits from the host's own environment.
+    internal static readonly string[] CodexKeeperWithout = [CopilotLaunchAccount.Variable, "GH_TOKEN", "GITHUB_TOKEN"];
     bool CodexHeadless(Launcher launcher, string executable) =>
         launcher.Id == "codex" && options.HeadlessCodexOn?.Invoke() == true && !HeadlessStart.Shim(executable);
 
@@ -1232,8 +1234,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
         // Copilot's token is Copilot's. A Codex launch is not put to the account check, so it has no override to set, and without
-        // one a token the host process itself inherited went on to the keeper and to Codex: taken out by name (review of #8078).
-        if (codex) { environment[CopilotLaunchAccount.Variable] = null; }
+        // one a token the host process itself inherited went on to the keeper and to Codex: taken out by name (review of #8078). The
+        // other GitHub tokens the Copilot CLI reads go with it: a headless Codex keeper has no reason to inherit any (Quality, Dec 16).
+        if (codex) { foreach (var name in CodexKeeperWithout) { environment[name] = null; } }
         else if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
         if (dispatch is not null && Unsettled(plan) is { } unsettled) { return Refused(unsettled); }
         if (ct.IsCancellationRequested) { return Refused(Withdrawn); }
