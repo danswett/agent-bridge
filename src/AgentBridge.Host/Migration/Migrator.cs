@@ -308,7 +308,11 @@ public sealed class Migrator(MigrationOptions options, IAgentHaBridgeRuntime run
                 var file = record.Files.Single(f => f.Role == role);
                 file.After = MigrationRecord.Hash(bytes);
                 record.Save(options.ProfileFolder);
-                try { DurableFile.Replace(path, bytes, file.Before); }
+                try
+                {
+                    using var configHeld = role == "host-config" ? HostConfigFile.Lock(options.ProfileFolder) : null;
+                    DurableFile.Replace(path, bytes, file.Before);
+                }
                 catch (DurableFile.ChangedMeanwhileException changed)
                 {
                     file.After = null;
@@ -602,6 +606,7 @@ public sealed class Migrator(MigrationOptions options, IAgentHaBridgeRuntime run
                 var backup = Path.Combine(snapshot, file.Backup);
                 try
                 {
+                    using var configHeld = file.Role == "host-config" && !dryRun ? HostConfigFile.Lock(options.ProfileFolder) : null;
                     RestoreLink(file, dryRun, Say);
                     var current = File.Exists(file.Path) ? File.ReadAllBytes(file.Path) : null;
                     var currentHash = current is null ? null : MigrationRecord.Hash(current);

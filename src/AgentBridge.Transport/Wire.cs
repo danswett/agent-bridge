@@ -16,6 +16,8 @@ public static class Wire
     public const int MaxChannelPayload = ChannelHeader + NoiseConst.MaxMessage;
     public const int MaxFrame = 1 + IdBytes + MaxChannelPayload;
     public const int MaxControl = 4096;
+    // Every base64 character may be JSON-escaped as six bytes; decoded bodies stay capped at 64 KiB.
+    public const int MaxRecordFrame = 6 * 4 * ((65536 + 2) / 3) + 1024;
     // Still says s4: the label is part of what the relay checks and the PWA computes, and the
     // live relay and the published PWA were built with it. Changing it is a protocol version.
     const string ProofLabel = "agent-bridge-s4-relay-proof";
@@ -68,16 +70,18 @@ public static class Wire
     // roster reply, up to 224 KiB stored and worst-case six times that as JSON) may run to maxText.
     // One past maxText is read and thrown away without being buffered, and arrives empty, until
     // MaxRosterDrain bytes; past that it throws. Every other frame, and every frame without the
-    // flag (all other callers), is held to max and throws FrameTooLargeException past it. Whether
+    // flag, is held to max and throws FrameTooLargeException past it. An explicit recordType
+    // allows only that control prefix up to MaxRecordFrame, without changing binary limits. Whether
     // a frame is a roster reply is decided from its first bytes once it passes max, never by
     // draining first.
-    public static async Task<(WebSocketMessageType Type, byte[] Data)?> ReceiveAsync(WebSocket ws, int max, int maxText, CancellationToken ct, bool discardOversizeText)
+    public static async Task<(WebSocketMessageType Type, byte[] Data)?> ReceiveAsync(WebSocket ws, int max, int maxText, CancellationToken ct, bool discardOversizeText, string? recordType = null)
     {
         var buffer = new byte[16 * 1024];
         using var ms = new MemoryStream();
         long total = 0;
         var discarding = false;
         var roster = false;
+        var record = false;
         WebSocketReceiveResult r;
         do
         {
@@ -90,11 +94,15 @@ public static class Wire
                 continue;
             }
             var isText = r.MessageType == WebSocketMessageType.Text;
+            if (isText && recordType is not null && !record && total > max)
+            {
+                record = StartsControl(ms, buffer, r.Count, Encoding.UTF8.GetBytes("{\"t\":\"" + recordType + "\""));
+            }
             if (isText && discardOversizeText && !roster && ms.Length + r.Count > max)
             {
-                roster = StartsRoster(ms, buffer, r.Count);
+                roster = StartsControl(ms, buffer, r.Count, "{\"t\":\"roster\""u8);
             }
-            var limit = isText && roster ? maxText : max;
+            var limit = record ? MaxRecordFrame : isText && roster ? maxText : max;
             if (ms.Length + r.Count > limit)
             {
                 if (!isText || !roster) { throw new FrameTooLargeException(); }
@@ -108,13 +116,13 @@ public static class Wire
         return (r.MessageType, ms.ToArray());
     }
 
-    static bool StartsRoster(MemoryStream held, byte[] chunk, int count)
+    static bool StartsControl(MemoryStream held, byte[] chunk, int count, ReadOnlySpan<byte> prefix)
     {
         var head = new byte[Math.Min(256, held.Length + count)];
         var fromHeld = (int)Math.Min(head.Length, held.Length);
         Array.Copy(held.GetBuffer(), head, fromHeld);
         Array.Copy(chunk, 0, head, fromHeld, head.Length - fromHeld);
-        return head.AsSpan().StartsWith("{\"t\":\"roster\""u8);
+        return head.AsSpan().StartsWith(prefix);
     }
 
     public const int MaxRosterFrame = 6 * 224 * 1024;

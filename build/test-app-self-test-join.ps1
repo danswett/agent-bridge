@@ -42,6 +42,12 @@ try {
     $code = Join-Exit @($good[0], $good[1], (New-Result '3/2' $plan[2]))
     Expect 'a shard of another count is refused' $code ($code -ne 0)
 
+    $code = Join-Exit @((New-Result '1/2' $all[0..3]), (New-Result '2/2' $all[4..7])) 2
+    Expect 'two complete shards join' $code ($code -eq 0)
+
+    $code = Join-Exit @((New-Result '1/2' $plan[0]), (New-Result '2/2' $plan[1]), (New-Result '3/2' $plan[2])) 2
+    Expect 'an extra shard outside the expected count is refused even when all stages add up' $code ($code -ne 0)
+
     $code = Join-Exit @($good[0], $good[1], (New-Result '3/3' @('contrast')))
     Expect 'stages that do not add up to stagesAll are refused' $code ($code -ne 0)
 

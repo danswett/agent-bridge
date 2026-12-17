@@ -1,0 +1,4 @@
+{"Order":100,"Args":[],"Code":null,"Text":"app-ci-sbom --publish","Usage":[
+  "  app-ci-sbom --publish DIR --version VERSION --runtime RID --out DIR",
+  "      Scan the publish folder with Trivy and enrich its CycloneDX SBOM with verified distribution licences."
+]}

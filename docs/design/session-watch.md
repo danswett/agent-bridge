@@ -7,6 +7,10 @@ Part of the fleet-tools-into-Slipgates work (#1232, #1238). Cites
 (no HA fallback, one opt-in flag per tool, a cutover step, no tokens in moved tools).
 **Status: design only.** No code, setting or script changes with this note.
 
+The later [session supervisor proposal](session-supervisor.md) places this
+notification-only work alongside role lifecycle policies, with the dry-run
+reaper first. It grants no automatic-end authority to this watch design.
+
 ## Summary in plain English
 
 Today each coordinator runs its own 5-minute script that sweeps the roster and messages people. When nobody ran one, a lead sat 1 h 45 min
@@ -38,6 +42,8 @@ The session id is known only at `SessionStarted`, so S1b plumbs the principal fr
 removed 7 days after the session ends. A script or person launcher (the dispatcher, the app) leaves no agent owner: person only.
 If the record is missing (hand-started session, older launch, unreadable file) the session has **no owner**: R2 and R3 do not fire for it,
 and R1, R4 and R5 go to the person only. The watch never guesses an owner.
+An observation without an owner record discards R3 tracking, even while the session is live. Restoring the record alone does not
+re-arm R3: the watch must see the session live with an owner again. Any live observation ends its previous missing episode.
 
 ## The five rules
 

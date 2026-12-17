@@ -150,6 +150,17 @@
                         ItemTemplate="{StaticResource ChoiceTemplate}"
                         ItemsSource="{x:Bind ViewModel.PermissionChoices}" SelectedItem="{x:Bind ViewModel.Permissions, Mode=OneWay}"
                         SelectionChanged="OnPicked" />
+                    <CheckBox
+                        Content="May start agents (the session can start more sessions)"
+                        AutomationProperties.AutomationId="LaunchMayStartAgents"
+                        Visibility="{x:Bind local:Ui.Show(ViewModel.ShowMayStartAgents), Mode=OneWay}"
+                        IsChecked="{x:Bind ViewModel.MayStartAgents, Mode=TwoWay}" />
+                    <TextBox
+                        Header="Role (coordinators only)"
+                        AutomationProperties.AutomationId="LaunchCoordinatorRole"
+                        PlaceholderText="Leave blank for a worker. A lead, Quality or SRE session: its role name"
+                        Visibility="{x:Bind local:Ui.Show(ViewModel.ShowCoordinatorRole), Mode=OneWay}"
+                        Text="{x:Bind ViewModel.CoordinatorRole, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                     <TextBox
                         Header="First message"
                         AutomationProperties.AutomationId="LaunchPrompt"

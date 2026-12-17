@@ -5,7 +5,7 @@ namespace AgentBridge.Relay;
 public sealed class RegistryOutbox(Func<byte[], Task> send, Action overflow)
 {
     public const int MaxFrames = 32;
-    public const int MaxBytes = 256 * 1024;
+    public const int MaxBytes = 4 * 1024 * 1024;
     readonly object gate = new();
     readonly Queue<byte[]> queue = new();
     long bytes;

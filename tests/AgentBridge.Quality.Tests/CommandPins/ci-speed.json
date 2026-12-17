@@ -1,0 +1,6 @@
+{"Order":100,"Args":[],"Code":null,"Text":"--runs-file and --jobs-file are required.","Usage":[
+  "  ci-speed (--repo OWNER/REPO | --runs-file FILE --jobs-file FILE)",
+  "           [--runs N] [--gate-pattern REGEX]",
+  "           [--format json|summary] [--csv FILE] [--days-csv FILE]",
+  "      Read-only main CI timings through gh or offline snapshots; JSON, summary and CSV."
+]}

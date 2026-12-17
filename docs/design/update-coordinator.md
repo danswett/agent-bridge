@@ -2,6 +2,14 @@
 
 Follow-up: https://github.com/danswett/agent-bridge/issues/2869.
 
+The [product-only two-machine upgrade/recovery matrix](../parity-checklist.md#product-only-two-machine-upgrade-and-recovery-acceptance-planned)
+extends the clean-machine beta release gate. It is future authorized work on clean
+disposable Azure VMs only, not evidence that these coordinator slices are deployed
+or activated. It neither replaces this stack's separate proof/activation rules
+nor supplies the engine's durable-state or safe-stop/drain/resume dependencies.
+Every case remains NOT RUN; it authorizes neither a rehearsal nor the
+existing-fleet-VM proof described below.
+
 ## Status and landing rule (read first)
 
 This is the design of the side-by-side update coordinator stack, carried from
@@ -187,8 +195,9 @@ handle, binding source/copy SHA256 and requiring the shared C2 bundle verifier.
 Read compatibility metadata from those streams, never a re-resolved path. Keep
 the target package's verified checksum/copy lease separate: downgrade targets are
 applied by the current coordinator, not an old target helper. A missing v1 marker
-refuses without fallback or staging. Directory checks do not pin ancestor handles;
-the documented ancestry TOCTOU limit remains. No title marker or launch is wired here.
+refuses without fallback or staging. Windows install/stage comparisons use retained
+directory-handle final paths, resolving device and short-name aliases before writes.
+Unresolvable paths refuse; other ancestor TOCTOU limits remain. No title marker or launch is wired here.
 
 ### B3c: early mode and app cutover
 
@@ -201,6 +210,8 @@ observation times out. Its result includes step, elapsed time and apply PID/path
 No native execution is used as local proof; the closed build is checked statically.
 The SDK native icon directory is 1,358,076 bytes: the bounded resource envelope is
 16 MiB, matching C2's section ceiling; version nesting/block limits remain unchanged.
+Before PEReader materializes the containing raw section, its entire extent must fit
+the retained stream and the 16 MiB ceiling; the resource window must fit that section.
 Legacy `current` remains authoritative until D proves activation/migration.
 
 ## C/D: approved design basis, not activation proof

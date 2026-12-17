@@ -12,6 +12,32 @@ public sealed class BusyQueueStoreTests
     static string Req() => Guid.NewGuid().ToString();
 
     [Fact]
+    public void Restart_forgets_a_queued_Claude_receipt_transcript_watch_and_session_slot()
+    {
+        var original = Store();
+        var request = Req();
+        Assert.Equal(BusyQueueStore.Begin.Started, original.TryBegin(request, "peer", "session"));
+        original.Track(request, "fake-transcript.jsonl", 42, "peer");
+        original.KeysWent(request, "peer");
+        original.Settle(request, BusyQueueStore.Queued, null, held: true, "peer");
+        var queued = Assert.IsType<BusyQueueStore.Record>(original.Get(request, "peer"));
+        Assert.Equal(BusyQueueStore.Queued, queued.State);
+        Assert.True(queued.Held);
+        Assert.Equal(("fake-transcript.jsonl", 42L), original.Tracking(request, "peer"));
+        Assert.NotNull(original.Holder("session"));
+
+        var restarted = Store();
+
+        Assert.Null(restarted.Get(request, "peer"));
+        Assert.Null(restarted.Holder("session"));
+        Assert.Equal(default, restarted.Tracking(request, "peer"));
+        Assert.False(restarted.SlotHeld("session"));
+        Assert.Equal(BusyQueueStore.Begin.Started, restarted.TryBegin(request, "peer", "session"));
+        Assert.Equal(default, restarted.Tracking(request, "peer"));
+        Assert.Equal(new BusyQueueStore.Holding(request, null, 0, "peer"), restarted.Holder("session"));
+    }
+
+    [Fact]
     public void One_relay_message_per_session_holds_the_slot_and_another_session_is_free()
     {
         var s = Store();
@@ -79,6 +105,22 @@ public sealed class BusyQueueStoreTests
         Assert.Equal(BusyQueueStore.Begin.Started, s.TryBegin(Req(), "p", "another"));
     }
 
+    [Fact]
+    public void The_holder_of_a_slot_is_known_with_its_transcript_and_offset_until_the_slot_frees()
+    {
+        var s = Store(); var r = Req();
+        Assert.Null(s.Holder("sess1"));
+        s.TryBegin(r, "p", "sess1"); s.Track(r, "/t/a.jsonl", 42);
+        Assert.Equal(new BusyQueueStore.Holding(r, "/t/a.jsonl", 42, "p"), s.Holder("sess1"));
+        Assert.Null(s.Holder("sess2"));
+        s.KeysWent(r); s.Settle(r, BusyQueueStore.Queued, null, held: true);
+        Assert.Equal(r, s.Holder("sess1")!.Request);
+        s.Settle(r, BusyQueueStore.Delivered, null, held: false);
+        Assert.Null(s.Holder("sess1"));
+        var q = Req(); s.TryBegin(q, "p", "sess1"); s.Track(q, null, 0); s.Release(q);
+        Assert.Null(s.Holder("sess1"));
+    }
+
     // #3926 review P2: the store is keyed by peer + request, as the receiver's replay store is, so one peer reusing another's live request id is
     // neither refused for it nor able to touch its record. A lookup with no peer acts only when exactly one record has that request id.
     [Fact]
@@ -109,4 +151,5 @@ public sealed class BusyQueueStoreTests
         s.Settle(r, BusyQueueStore.Delivered, null, held: false);   // ambiguous: touches neither record
         Assert.Equal((BusyQueueStore.InFlight, BusyQueueStore.InFlight), (s.Get(r, "agent:m/a")!.State, s.Get(r, "agent:m/b")!.State));
         Assert.True(s.SlotHeld("sess1") && s.SlotHeld("sess2"));
-    }}
+    }
+}

@@ -1,0 +1,209 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using AgentBridge.AgentEnvelope;
+using AgentBridge.Host;
+using AgentBridge.Host.Lite;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using Xunit;
+
+public sealed class UnconfirmedSendBoundaryTests : IDisposable
+{
+    const string Account = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const string Target = "33333333333333333333333333333333";
+    const string Session = "agent_bridge_0123456789abcdef";
+    const string Text = "one boundary-test message";
+    static readonly byte[] StaticKey = [.. Enumerable.Range(1, 32).Select(i => (byte)i)];
+    readonly string root = Directory.CreateTempSubdirectory("relay-boundary-").FullName;
+    readonly ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    readonly Mode mode = new();
+    readonly Link link = new();
+    readonly Delivery delivery = new();
+    readonly Channel channel = new();
+    readonly AgentCredentials credentials;
+    readonly AgentAuditLog audit;
+    readonly string token;
+    readonly ProcessAncestry ancestry;
+    readonly List<string> calls = [];
+    string? receiverRequest;
+    TimeSpan ackTimeout = TimeSpan.FromSeconds(30);
+
+    public UnconfirmedSendBoundaryTests()
+    {
+        var started = DateTimeOffset.UtcNow;
+        credentials = new AgentCredentials(root, Wire.DeviceId(StaticKey));
+        audit = new AgentAuditLog(root);
+        token = credentials.Mint("sender-session", "fixture-launch", 100, started, AgentProtocol.ScopeReadReply);
+        ancestry = new ProcessAncestry([new PeerProcess(100, started, "fixture-agent.exe")], true);
+    }
+
+    [Theory]
+    [InlineData("timeout", "timeout")]
+    [InlineData("channel-loss", "channel lost")]
+    [InlineData("mode-off", "mode switched off")]
+    public async Task Delivery_followed_by_a_lost_ack_stays_uncertain_through_the_pipe_and_cli(string failure, string code)
+    {
+        ReceiveThen(failure);
+        var result = await RunAsync();
+
+        Assert.Equal(2, result.Exit);
+        Assert.Equal("unconfirmed", result.Reply.Outcome);
+        Assert.Equal(code, result.Reply.Code);
+        Assert.Equal(receiverRequest, result.Reply.Request);
+        AssertSingleDelivery();
+        AssertAudit("unconfirmed");
+    }
+
+    [Fact]
+    public async Task A_lost_pipe_reply_after_delivery_gives_an_explicit_next_step_without_sending_again()
+    {
+        ReceiveThen("none");
+        var result = await RunAsync(losePipeReply: true);
+
+        Assert.Equal(2, result.Exit);
+        Assert.Equal("unconfirmed", result.Reply.Outcome);
+        Assert.Contains("do not resend", result.Error);
+        Assert.DoesNotContain("private transport detail", result.Error);
+        AssertSingleDelivery();
+        AssertAudit("delivered");
+    }
+
+    [Theory]
+    [InlineData(false, "refused")]
+    [InlineData(true, "undeliverable")]
+    public async Task Known_non_delivery_is_distinct_from_a_lost_ack_and_never_tries_another_route(bool present, string outcome)
+    {
+        link.Present = present;
+        link.Reply = (_, _) => throw new LitePeerOfflineException("offline before request");
+        var result = await RunAsync();
+
+        Assert.Equal(1, result.Exit);
+        Assert.Equal(outcome, result.Reply.Outcome);
+        Assert.Contains("nothing was queued", result.Reply.Code);
+        Assert.True(Guid.TryParseExact(result.Reply.Request, "D", out _));
+        Assert.Equal(present ? 1 : 0, link.Sends);
+        Assert.Empty(delivery.Received);
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LiteAgentSend.Op }, calls);
+        AssertAudit(outcome);
+    }
+
+    void ReceiveThen(string failure)
+    {
+        if (failure == "timeout") { ackTimeout = TimeSpan.FromMilliseconds(200); }
+        var receiver = new LiteReceiver(new Mode(), delivery);
+        link.Reply = async (request, ct) =>
+        {
+            var ack = await receiver.ReceiveAsync(new LiteChannel(link.Self, "host", StaticKey, Target, Account, true),
+                JsonSerializer.SerializeToElement(request), ct);
+            Assert.Equal("delivered", ack.Status);
+            receiverRequest = ack.Request;
+            if (failure == "channel-loss") { throw new IOException("private transport detail"); }
+            if (failure is "timeout" or "mode-off")
+            {
+                if (failure == "mode-off") { mode.On = false; }
+                await Task.Delay(Timeout.Infinite, ct);
+            }
+            return ack;
+        };
+    }
+
+    async Task<(int Exit, LiteSendReply Reply, string Error)> RunAsync(bool losePipeReply = false)
+    {
+        var point = key.ExportParameters(false).Q;
+        var sender = new AgentLiteSender(mode, link, credentials.IsLive,
+            () => (new EcdsaEnvelopeSigner(key), [0x04, .. point.X!, .. point.Y!]), StaticKey,
+            ackTimeout: ackTimeout, watchEvery: TimeSpan.FromMilliseconds(1));
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var exit = await SendCommands.RunAsync(
+            ["send", "--machine", Target, "--session", Session, "--text", Text], root, output, error, token, async (op, data) =>
+            {
+                calls.Add(op);
+                switch (op)
+                {
+                    case Ops.Hello: return JsonSerializer.SerializeToElement(new { });
+                    case AgentProtocol.Hello:
+                        var hello = Assert.IsType<AgentHelloRequest>(data);
+                        var credential = credentials.Check(hello.Token, ancestry).Accepted;
+                        Assert.NotNull(credential);
+                        credentials.Accept(channel, credential);
+                        return JsonSerializer.SerializeToElement(new { });
+                    case LiteAgentSend.Op:
+                        var reply = await LiteAgentSend.HandleAsync(credentials, sender, channel,
+                            JsonSerializer.SerializeToElement(data, ProtocolJson.Options), windows: true, appendAttempt: audit.Append);
+                        if (losePipeReply) { throw new IOException("private transport detail"); }
+                        return JsonSerializer.SerializeToElement(reply, ProtocolJson.Options);
+                    default: throw new Xunit.Sdk.XunitException($"unexpected route: {op}");
+                }
+            }).WaitAsync(TimeSpan.FromSeconds(10));
+        var line = Assert.Single(output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries));
+        return (exit, JsonSerializer.Deserialize<LiteSendReply>(line, ProtocolJson.Options)!, error.ToString());
+    }
+
+    void AssertSingleDelivery()
+    {
+        var received = Assert.Single(delivery.Received);
+        Assert.Equal(Text, received.Text);
+        Assert.Equal(Session, received.Envelope.Body.Target.Session);
+        Assert.Equal(receiverRequest, received.Envelope.Body.Request);
+        Assert.Equal(1, link.Sends);
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LiteAgentSend.Op }, calls);
+    }
+
+    void AssertAudit(string outcome)
+    {
+        var rows = Directory.GetFiles(Path.Combine(root, AgentAuditLog.FolderName), "agents-*.jsonl")
+            .SelectMany(File.ReadAllLines).Select(line => JsonSerializer.Deserialize<JsonElement>(line))
+            .Where(row => row.TryGetProperty("action", out _)).ToArray();
+        Assert.Equal(new[] { "attempted", outcome }, rows.Select(row => row.GetProperty("outcome").GetString()));
+    }
+
+    public void Dispose() { key.Dispose(); Directory.Delete(root, true); }
+
+    sealed class Mode : ILiteMode
+    {
+        volatile bool on = true;
+        public bool On { get => on; set => on = value; }
+        public long KillEpoch => 0;
+        public void TurnOff(string why) => On = false;
+        public void RaiseEpoch(long epoch) => On = false;
+    }
+
+    sealed class Link : ILiteLink
+    {
+        public bool Present = true;
+        public int Sends;
+        public Func<object, CancellationToken, Task<LiteAck>> Reply = (_, _) => throw new InvalidOperationException();
+        public string Self => Wire.DeviceId(StaticKey);
+        public string Account => UnconfirmedSendBoundaryTests.Account;
+        public IReadOnlyList<PresenceEntry> Presence => Present ? [new(Target, "fixture", "host", DateTimeOffset.UtcNow)] : [];
+        public Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct)
+        {
+            Assert.Equal(Target, peerId);
+            Assert.Equal(Account, account);
+            Sends++;
+            return Reply(request, ct);
+        }
+    }
+
+    sealed class Delivery : ILiteDeliver
+    {
+        public readonly List<(VerifiedEnvelope Envelope, string Text)> Received = [];
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct)
+        {
+            Received.Add((envelope, text));
+            return Task.FromResult(new LiteDelivery(true, null));
+        }
+    }
+
+    sealed class Channel : IProtocolChannel
+    {
+        public string PeerId => "fixture";
+        public string PeerName => "fixture";
+        public string PeerKind => "fixture";
+        public bool IsOpen => true;
+        public Task Closed => Task.CompletedTask;
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
+    }
+}

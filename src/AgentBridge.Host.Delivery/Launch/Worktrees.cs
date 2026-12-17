@@ -19,8 +19,12 @@ public sealed record GitResult(bool Ran, int ExitCode, string Output, string Err
 // git, run windowless with its output read, never waiting on a prompt nobody can answer.
 public static class Git
 {
+    // How many times this thread has asked for git, so a test can show a path never starts it.
+    [ThreadStatic] internal static int RunsOnThisThread;
+
     public static GitResult Run(string directory, IReadOnlyList<string> arguments, TimeSpan? timeout = null, IReadOnlyDictionary<string, string>? environment = null)
     {
+        RunsOnThisThread++;
         var start = new ProcessStartInfo("git")
         {
             RedirectStandardOutput = true,
@@ -256,6 +260,12 @@ public static class Worktrees
             ct.ThrowIfCancellationRequested();
         var physical = Folders.Physical(folder);
         if (physical is null) { return null; }
+        // A worktree's top holds a .git file, so a folder with no .git at or above it cannot be
+        // in one, and git is not started to say so. Every pass of the resume list asks about
+        // each session's folder; with ~100 sessions in folders outside any repository, that
+        // started git about 20 times a second, and the process churn stalled every core for
+        // milliseconds at a time, enough to drop out USB audio.
+        if (!UnderGitMetadata(physical)) { return null; }
             ct.ThrowIfCancellationRequested();
         var top = Git.Run(physical, ["rev-parse", "--show-toplevel"]);
         if (!top.Ok || Folders.Physical(top.Output.Trim()) is not { } worktree || !(IsManaged(worktree) || IsAgentHaBridges(worktree))) { return null; }
@@ -274,6 +284,16 @@ public static class Worktrees
             if (Directory.Exists(scope) && Folders.IsAtOrUnder(physical, scope)) { return (w, worktree); }
         }
         return null;
+    }
+
+    static bool UnderGitMetadata(string folder)
+    {
+        for (var d = new DirectoryInfo(folder); d is not null; d = d.Parent)
+        {
+            var git = Path.Combine(d.FullName, ".git");
+            if (File.Exists(git) || Directory.Exists(git)) { return true; }
+        }
+        return false;
     }
 
     // Locks the worktree until its session registers, with a reason that names this launch,

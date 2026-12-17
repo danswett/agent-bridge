@@ -13,6 +13,7 @@ public sealed record LaunchConfig
 
     // false turns launching off on this machine: hello leaves sessions.launch out.
     public bool Enabled { get; init; } = true;
+    public bool HiddenConsole { get; init; } = true;
     public IReadOnlyList<WorkspaceConfig> Workspaces { get; init; } = [];
     public string? DefaultWorkspace { get; init; }
     // "auto" (the first installed, in Launchers.All's order) or a launcher id.
@@ -41,6 +42,7 @@ public sealed record LaunchConfig
     // The GitHub login a Copilot launch must be made as (launch.copilotAccount). Unset asks only
     // that COPILOT_GITHUB_TOKEN be valid and have quota (#1518).
     public string? CopilotAccount { get; init; }
+    public SessionJobCaps SessionCaps { get; init; } = new();
     // launch.workerMcp: for each role a coordinator may launch a worker as, the MCP servers (by
     // name, as in the person's own mcp-config.json) that worker keeps (#1525). A role not here
     // keeps none. Matched exactly, never by pattern.
@@ -59,6 +61,7 @@ public sealed record LaunchConfig
         {
             var config = Default;
             if (Get(l, "enabled") is { } enabled) { config = config with { Enabled = Bool(enabled, "launch.enabled") }; }
+            if (Get(l, "hiddenConsole") is { } hidden) { config = config with { HiddenConsole = Bool(hidden, "launch.hiddenConsole") }; }
             if (Get(l, "workspaces") is { } workspaces) { config = config with { Workspaces = ReadWorkspaces(workspaces, problems) }; }
             if (Get(l, "defaultWorkspace") is { } dw) { config = config with { DefaultWorkspace = Text(dw, "launch.defaultWorkspace") }; }
             if (Get(l, "defaultAgent") is { } da)
@@ -85,6 +88,13 @@ public sealed record LaunchConfig
             if (Get(l, "resumeCount") is { } rc) { config = config with { ResumeCount = (int)Number(rc, "launch.resumeCount", 0, LaunchProtocol.MaxResumable, whole: true) }; }
             if (Get(l, "transfer") is { } tr) { config = config with { Transfer = ReadTransfer(tr) }; }
             if (Get(l, "copilotAccount") is { } ca) { config = config with { CopilotAccount = Text(ca, "launch.copilotAccount") }; }
+            if (Get(l, "sessionCaps") is { } caps)
+            {
+                if (caps.ValueKind != JsonValueKind.Object) { throw new FormatException("launch.sessionCaps is not an object"); }
+                config = config with { SessionCaps = new(
+                    Get(caps, "cpuPercent") is { } cpu ? (int)Number(cpu, "launch.sessionCaps.cpuPercent", 0, 100, whole: true) : 0,
+                    Get(caps, "memoryMiB") is { } memory ? (int)Number(memory, "launch.sessionCaps.memoryMiB", 0, int.MaxValue, whole: true) : 0) };
+            }
             if (Get(l, "workerMcp") is { } wm)
             {
                 if (wm.ValueKind != JsonValueKind.Object) { throw new FormatException("launch.workerMcp is not an object"); }

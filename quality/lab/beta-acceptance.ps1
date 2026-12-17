@@ -1,9 +1,10 @@
 # The Beta acceptance run (#1185, #736): the real published Beta installer on a clean Windows
 # runner, as a person would install it. One architecture per invocation; the workflow runs both.
-# Steps are named so a failure says which one broke. This slice does steps 1, 2, 3 and 6
-# (download and verify, install and first run, the simulated agent, uninstall and leftovers);
-# pairing and driving from the PWA are NOT RUN until built (a relay built from the Beta's source
-# plus a fake GitHub, #1185 option e; no account, no secrets), and the feedback step is NOT RUN. Nothing unrun is ever reported PASS, and only a full PASS exits 0.
+# Steps are named so a failure says which one broke. This slice does steps 1, 2, 3, 4 and 6
+# (download and verify, install and first run, the simulated agent, isolated pairing,
+# uninstall and leftovers). Pairing uses the Beta's relay source plus fake GitHub (#1185
+# option e; no real account or secrets). PWA driving and feedback remain NOT RUN.
+# Nothing unrun is ever reported PASS, and only a full PASS exits 0.
 #
 #   pwsh quality/lab/beta-acceptance.ps1 -Arch x64 -Out out/accept
 #Requires -Version 7
@@ -23,7 +24,8 @@ $steps = [ordered]@{}
 foreach ($n in '1-download', '2-install-first-run', '3-simulated-agent', '4-pair', '5-drive-from-pwa', '5b-feedback', '6-uninstall') {
     $steps[$n] = [ordered]@{ result = 'NOT RUN'; detail = '' }
 }
-$state = @{ Version = $null; Setup = $null; Root = $null; Sim = $null }
+$state = @{ Version = $null; Setup = $null; Root = $null; Sim = $null; Commit = $null }
+. (Join-Path $PSScriptRoot 'beta-pair.ps1')
 
 function Step([string]$name, [string[]]$Needs, [scriptblock]$body) {
     $unmet = @($Needs | Where-Object { $steps[$_].result -ne 'PASS' })
@@ -98,6 +100,16 @@ Step '1-download' @() {
     if ($hash -ne $d.sha256.ToLowerInvariant()) { throw "sha256 $hash differs from the manifest's $($d.sha256)" }
     $sig = Get-AuthenticodeSignature $setup
     if ($sig.Status -notin 'Valid', 'NotSigned') { throw "the installer's signature is $($sig.Status)" }
+    $ref = (gh api "repos/$Repo/git/ref/tags/$([uri]::EscapeDataString($t))") -join "`n" | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw 'Beta tag lookup failed' }
+    $object = $ref.object
+    for ($depth = 0; $object.type -eq 'tag' -and $depth -lt 8; $depth++) {
+        $peeled = (gh api "repos/$Repo/git/tags/$($object.sha)") -join "`n" | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0) { throw 'annotated Beta tag lookup failed' }
+        $object = $peeled.object
+    }
+    if ($object.type -ne 'commit' -or $object.sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Beta tag does not name a commit' }
+    $state.Commit = $object.sha
     # Only a fully verified installer is ever recorded for step 2 to run.
     $state.Setup = $setup
     $steps['1-download'].detail = "v$($manifest.version) $($d.fileName) $($file.Length) bytes, sha256 verified, signature $($sig.Status)"
@@ -146,11 +158,13 @@ Step '3-simulated-agent' @('2-install-first-run') {
     $steps['3-simulated-agent'].detail = "session $($sim.SessionId): transcript written, hook replies as contracted. The host reading it is checked in step 5."
 }
 
-# Steps 4 and 5 (#1185 option e): the relay built from the Beta's source commit runs on the runner
-# against a fake GitHub, the installed host signs in to it and the PWA pairs through it. Not built
-# yet, so they stay NOT RUN, never PASS.
-$why = 'not built yet: relay from source plus fake GitHub (#1185 option e)'
-foreach ($n in '4-pair', '5-drive-from-pwa') { $steps[$n].detail = $why }
+Step '4-pair' @('2-install-first-run') {
+    $hostExe = Join-Path $state.Root 'current\agent-bridge-host.exe'
+    $pair = Invoke-BetaPair $hostExe $state.Commit (Split-Path (Split-Path $PSScriptRoot))
+    $steps['4-pair'].detail = $pair.detail
+    if ($pair.result -ne 'PASS') { throw $pair.detail }
+}
+$steps['5-drive-from-pwa'].detail = 'not built yet: PWA driving (#1185 option e)'
 
 if (-not $state.Root) { $steps['6-uninstall'].detail = 'not run: nothing was installed' }
 else { Step '6-uninstall' @() {

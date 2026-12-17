@@ -111,3 +111,15 @@ end 6c1d2e3f for 0a528be9: ended
 A session that ignores `/exit` logs `ended …: did not exit within 12 s; terminated pid …`
 and `… : ended (terminated)`; one asking a question logs `… is asking a question, so /exit
 is not typed`.
+
+## Authorized agent end
+
+The native `fleet.end` path never obtains or consumes person confirmation. An idle session
+with no question, launch hold or background work (including work aged out of the display)
+may exit gracefully, then have its held process terminated if it ignores `/exit`. This also
+applies to an otherwise idle session showing Agent error. Immediately before termination,
+the host rechecks authorization and its intent audit, discovery, the current idle/protected
+state, transcript questions and the exact process identity. A changed grant or policy,
+working session, question or unknown discovery refuses termination. G5 and proven injector
+quiescence remain required; only verified process exit reports `ended` and releases capacity.
+No process tree is killed, supervisor is wired or new caller authority granted by this path.

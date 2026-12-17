@@ -28,6 +28,26 @@ public sealed class GrantListTests
         foreach (var forbidden in new[] { "PRIVATE_PROMPT", "PRIVATE_TOKEN", "PRIVATE_SECRET", "PRIVATE_PROOF", "PRIVATE_CREDENTIAL", "RAW_COMMAND", "pwsh" })
             Assert.DoesNotContain(forbidden, text);
     }
+    [Theory]
+    [InlineData("true", true)]
+    [InlineData("false", false)]
+    [InlineData("null", false)]
+    [InlineData("\"true\"", false)]
+    public async Task Only_explicit_until_revoked_allows_null_expiry_and_stays_revocable(string flag, bool allowed)
+    {
+        var snapshot = Snapshot(); var document = System.Text.Json.Nodes.JsonNode.Parse(snapshot.Document.GetRawText())!;
+        document["expiresAt"] = null; document["untilRevoked"] = System.Text.Json.Nodes.JsonNode.Parse(flag);
+        var receiver = new FakeReceiver { Value = snapshot with { Document = JsonSerializer.SerializeToElement(document) } };
+        var vm = new GrantListViewModel(receiver); await vm.RefreshAsync();
+        Assert.Equal(allowed, vm.Available);
+        if (allowed)
+        {
+            Assert.Contains("Until revoked (no expiry)", Assert.Single(vm.Rows).Details);
+            await vm.RevokeAsync(Assert.Single(vm.Rows), _ => Task.FromResult(true));
+            Assert.Contains("Revoked", Assert.Single(vm.Rows).State);
+        }
+        else { Assert.Empty(vm.Rows); }
+    }
     [Theory] [InlineData("transport")] [InlineData("cancelled")] [InlineData("access")]
     public async Task Receiver_counts_remain_stale_while_offline_or_unavailable_and_never_come_from_a_callers_report(string failure)
     {

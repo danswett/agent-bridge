@@ -128,10 +128,12 @@ and unsupported agent input modes remain explicit implementation gaps, not
 silently successful answers. The host's answer-at-machine/escaped-approval rules
 cannot be weakened for a notification, HA card or third-party renderer.
 
-`fleet.find` is the canonical ID-only live-roster lookup: explicit `sessionId`,
+`fleet.find`'s routing branch is the canonical ID-only live-roster lookup: explicit `sessionId`,
 person-confirmed exact device-ID pin and the
 [documented trust/completeness precedence](../protocol/agent-operations.md#fleetfind).
-Names are display only, never selectors; a title in `workspace.yaml` is not identity.
+Names are display only, never routing selectors; a title in `workspace.yaml` is not identity.
+The separate display-role branch returns discovery candidates, never routing authority;
+candidate names require `include: "content"`.
 Unknown, stale or offline IDs refuse loudly and hold, without name, fragment or HA
 fallback. Unverified, ambiguous, incomplete or unpinned results never become routable
 success; the documented own-account exception is messaging-only, not roster verification
@@ -222,8 +224,8 @@ privileges for HA, agents or third parties.
 
 Wire limits come from the operation specs, not the renderer: e.g. launch prompts
 remain 16 KiB UTF-8 (20 KiB total request), agent messaging retains its 4,096
-UTF-16-unit limit, and registry snapshots retain 64 sessions/16 KiB records with
-24 KiB frames and one get per two seconds. Attachment, reply, update and rate
+UTF-16-unit limit, and registry snapshots retain 64 sessions with the negotiated record and frame caps
+([roster.md](../protocol/roster.md#negotiated-registry-caps)) and one get per two seconds. Attachment, reply, update and rate
 limits remain their existing contracts. Retries reuse documented request identity
 and outcome rules; an unconfirmed outcome is never "not sent" or permission to
 duplicate a side effect. No HA-specific cap or privileged bypass is added.

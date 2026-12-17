@@ -134,13 +134,13 @@ static partial class SelfTest
                 check(view.ConversationAnchoringMode == ItemsUpdatingScrollMode.KeepLastItemInView,
                     "scroll-preserve SDK: native panel follows the pinned end");
                 view.HoldConversationPointer(349);
-                check(view.ConversationAnchoringMode == ItemsUpdatingScrollMode.KeepItemsInView,
-                    "scroll-preserve SDK: pointer hold yields native anchoring to the reader");
+                check(view.ConversationAnchoringMode == ItemsUpdatingScrollMode.KeepLastItemInView,
+                    "scroll-preserve SDK: a pointer merely over the transcript keeps native end anchoring (#4243)");
                 check(await Rendered() && view.FollowsConversationEnd,
                     $"scroll-preserve SDK: the pointer hold does not consume the pin; {view.PinState()}");
                 view.ReleaseConversationPointer(349);
                 check(view.ConversationAnchoringMode == ItemsUpdatingScrollMode.KeepLastItemInView,
-                    "scroll-preserve SDK: ending the hold restores native end anchoring");
+                    "scroll-preserve SDK: the pointer leaving keeps native end anchoring");
                 view.DuringConversationLayout(() =>
                 {
                     provider.SetScrollPercent(-1, 100 * (scroll.ScrollableHeight - 299) / scroll.ScrollableHeight);

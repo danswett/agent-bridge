@@ -93,10 +93,9 @@ static partial class SelfTest
                 && Find<ProgressRing>(busy).Any(r => r.IsActive && r.Visibility == Visibility.Visible), $"shows the restart under way on its button, which keeps focus{where}");
             held.SetResult(refused);
             await restarting;
-            // A failed install: a warning, a kind of reason with no machine detail, and Try again.
-            await Bar("failed", "The update didn't install because another bridge profile is running from this installation.");
-            check(bar is { Severity: InfoBarSeverity.Warning } && !bar.Message.Any(char.IsDigit) && Action() is { } retry && AutomationProperties.GetName(retry) == "Try again" && retry.Style == accent,
-                $"draws a failed install as a warning with Try again and no machine detail{where}");
+            await Bar("failed", AppUpdateViewModel.DidNotInstall(refused, again: true));
+            check(bar is { Severity: InfoBarSeverity.Warning } && bar.Message.Contains(refused, StringComparison.Ordinal) && Action() is { } retry && AutomationProperties.GetName(retry) == "Try again" && retry.Style == accent,
+                $"draws a failed install as a warning with Try again and its exact refusal{where}");
             if (contrast && Action() is { } again)
             {
                 var againPlate = await AccentPlate(again);
@@ -144,9 +143,9 @@ static partial class SelfTest
                 main.AppUpdate = sharedRestart;
                 page.ShareRestart(sharedRestart);
                 await page.InstallUpdateAsync(_ => Task.FromResult(true));
-                const string refusedWords = "The update didn't install because another bridge profile is running from this installation.";
+                var refusedWords = AppUpdateViewModel.DidNotInstall(refused, again: true);
                 var both = await Until(() => row is { ActualHeight: > 0 } && status is not null && Text(status) == ""
-                    && bar is { IsOpen: true, Severity: InfoBarSeverity.Warning, Message: refusedWords } && Action() is { } again && AutomationProperties.GetName(again) == "Try again"
+                    && bar is { IsOpen: true, Severity: InfoBarSeverity.Warning } && bar.Message == refusedWords && Action() is { } again && AutomationProperties.GetName(again) == "Try again"
                     && page.Error is null, TimeSpan.FromSeconds(5));
                 check(both, $"shows a restart from Settings that another profile refused on the banner, with Try again, said once, not as an error{where} ({(status is null ? "" : Text(status))})");
                 if (both)

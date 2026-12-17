@@ -324,7 +324,7 @@ format without a last-whole-line position are stale too.
 | `turn` | string? | **New (#292).** The id of the latest turn: the one `userMessage`, `reasoning`, `currentTool` and `question` belong to. The same id `session.history` gives that turn. Absent before the first prompt, when the host could not read where the latest turn began (a transcript longer than it reads at first sight), and after a record that may have started a turn but could not be read (not JSON, or a line longer than the host reads), until the next prompt it can read: history shows that turn as `unreadable`. Never trimmed by the session budget |
 | `responseTurn` | string? | **New (#292).** The id of the turn the main agent's own latest reply was written in: `own.response` when `source.response` names a delegate, else `response`. It is `turn` once the latest turn has replied; until then the reply still showing is an earlier turn's, as today's clients show it. Absent with no such reply, or when the host does not know its turn. Never trimmed |
 | `responseId` | string? | Optional (#2667, #3649), Copilot and unambiguous Claude/Codex replies: the main reply's response-part id in `responseTurn`. It is derived from the assistant record's identity and response part index, exactly as history derives it. Different ids are distinct replies, even with equal text; updates to one id replace only that streaming slot |
-| `responseRef` | string? | Optional (#4245), Claude: which reply the latest main reply is, as an opaque token (equality only), present whether or not `responseId` is; 16-character base64url record hash, a dot and the part index, or a random 32-character hex token when the record cannot be hashed. See `responseRef` in [v1-sessions.md](v1-sessions.md) |
+| `responseRef` | string? | Optional (#4245), Claude: which reply the latest main reply is, as an opaque token (equality only), present whether or not `responseId` is; a 16-character base64url hash of the message identity, or of the record when no message identity is present, independent of history-part counting. A random 32-character hex token is used when neither identity is available. See `responseRef` in [v1-sessions.md](v1-sessions.md) |
 
 **Reply retention (#2667; owner-approved 14:34 PT Nov 21, 2026).** Distinct history
 response-part ids are the source of truth within a turn. Clients retain them in order
@@ -367,7 +367,11 @@ id first appears in the window, because the id is the record's hash and its inde
 which unread earlier records cannot change. History skips a repeated tool call without a part, so
 the doubt stays open through tool-only records until the first record with text or thinking: every
 message seen up to and including that record may continue an earlier response, and those messages,
-and text after a tool in the same record, stay without identity. A readable new prompt
+and text after a tool in the same record, stay without identity. An unreadable record (a complete line that is
+not valid JSON, or one over the line cap) opens the same doubt, since it may have held text of a message that
+continues after it: the first message after it has no identity and the replies after that keep theirs (#3649;
+a client rewrites the last reply's part for a reply with no identity), except that an unreadable record that
+may start a turn leaves the turn unknown. A readable new prompt
 reestablishes identity; text never supplies an id.
 Codex joins only explicit nonempty, exact assistant-item ids within a readable turn, keeping
 the first record's part id across both streams and updates. Distinct ids retain equal

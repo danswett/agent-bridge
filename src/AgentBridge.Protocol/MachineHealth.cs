@@ -1,0 +1,84 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace AgentBridge.Protocol;
+
+public sealed record HealthObservation(string Value, DateTimeOffset ObservedAt);
+
+// The host stopped lane delivery for Value (journal, worker or pump-exception) at Since; it clears when delivery resumes.
+public sealed record LaneDeliveryStop(string Value, DateTimeOffset Since, DateTimeOffset ObservedAt)
+{
+    public static bool IsReason(string value) => value is "journal" or "worker" or "pump-exception";
+    // The only attention a sender passes on: exactly what Text writes, so a peer cannot smuggle other words into it.
+    public static bool IsText(string? text) => text is { Length: <= 64 } && Regex.IsMatch(text, @"\Alane delivery stopped: (?:journal|worker|pump-exception) since [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\z", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+    [System.Text.Json.Serialization.JsonIgnore] public string Attention => Text(Value, Since);
+    public static string Text(string reason, DateTimeOffset since) => "lane delivery stopped: " + reason + " since " + since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
+}
+
+// Informational only: never a grant or an update command.
+public sealed record MachineHealth(HealthObservation? HostVersion, HealthObservation? UpdateState, LaneDeliveryStop? LaneDelivery = null)
+{
+    public const string RelayCapability = "rosterMachineHealthV1";
+    // Older relays refuse an unknown health member, so the host sends laneDelivery only to relays that offer this.
+    public const string LaneDeliveryCapability = "rosterLaneDeliveryV1";
+    public static readonly TimeSpan LiveWindow = TimeSpan.FromSeconds(60);
+
+    public static bool IsVersion(string value) => value.Length <= 64 && Regex.IsMatch(value,
+        @"\A[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[-+][A-Za-z0-9.-]+)?\z", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
+    public static MachineHealth? Read(JsonElement value)
+    {
+        try { return Check(value); }
+        catch (InvalidOperationException) { return null; }
+    }
+
+    static MachineHealth? Check(JsonElement value)
+    {
+        if (value.ValueKind != JsonValueKind.Object) { return null; }
+        HealthObservation? version = null, update = null;
+        LaneDeliveryStop? lane = null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var p in value.EnumerateObject())
+        {
+            if (p.Name == "laneDelivery")
+            {
+                if (!seen.Add(p.Name) || p.Value.ValueKind != JsonValueKind.Object
+                    || !p.Value.EnumerateObject().Select(f => f.Name).Order(StringComparer.Ordinal).SequenceEqual(["observedAt", "since", "value"])
+                    || p.Value.GetProperty("value") is not { ValueKind: JsonValueKind.String } reason || !LaneDeliveryStop.IsReason(reason.GetString()!)
+                    || Stamp(p.Value.GetProperty("since")) is not { } since || Stamp(p.Value.GetProperty("observedAt")) is not { } observed) { return null; }
+                lane = new(reason.GetString()!, since, observed);
+                continue;
+            }
+            if (!seen.Add(p.Name) || p.Name is not ("hostVersion" or "updateState")
+                || p.Value.ValueKind != JsonValueKind.Object
+                || !p.Value.EnumerateObject().Select(f => f.Name).Order(StringComparer.Ordinal).SequenceEqual(["observedAt", "value"])
+                || p.Value.GetProperty("value") is not { ValueKind: JsonValueKind.String } text
+                || p.Value.GetProperty("observedAt") is not { ValueKind: JsonValueKind.String } stamp
+                || stamp.GetString() is not { Length: <= 40 } || !stamp.TryGetDateTimeOffset(out var at)) { return null; }
+            var word = text.GetString()!;
+            if (p.Name == "hostVersion")
+            {
+                if (!IsVersion(word)) { return null; }
+                version = new(word, at);
+            }
+            else
+            {
+                if (word is not ("current" or "pending" or "failed")) { return null; }
+                update = new(word, at);
+            }
+        }
+        return seen.Count == 0 ? null : new(version, update, lane);
+    }
+
+    static DateTimeOffset? Stamp(JsonElement stamp) =>
+        stamp.ValueKind == JsonValueKind.String && stamp.GetString() is { Length: <= 40 } && stamp.TryGetDateTimeOffset(out var at) ? at : null;
+
+    public MachineHealth? Fresh(DateTimeOffset now)
+    {
+        HealthObservation? Keep(HealthObservation? observation) =>
+            observation is not null && (observation.ObservedAt - now).Duration() <= LiveWindow ? observation : null;
+        var lane = LaneDelivery is not null && (LaneDelivery.ObservedAt - now).Duration() <= LiveWindow ? LaneDelivery : null;
+        var fresh = new MachineHealth(Keep(HostVersion), Keep(UpdateState), lane);
+        return fresh.HostVersion is null && fresh.UpdateState is null && fresh.LaneDelivery is null ? null : fresh;
+    }
+}

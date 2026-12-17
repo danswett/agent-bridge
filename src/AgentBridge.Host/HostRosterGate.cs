@@ -23,7 +23,10 @@ internal sealed class HostRosterGate(Func<RosterVerifier?> verifier, IReadOnlySe
     {
         if (verifier() is not { } v) { return false; }
         var id = peerId;
-        if (!v.State.Active.TryGetValue(id, out var add) || v.Held.Contains(id)) { return false; }
-        return !senior.Contains(op) || !v.OnProbation(add);
+        lock (v)
+        {
+            if (!v.State.Active.TryGetValue(id, out var add) || v.Held.Contains(id)) { return false; }
+            return !senior.Contains(op) || !v.OnProbation(add);
+        }
     }
 }

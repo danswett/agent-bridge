@@ -62,8 +62,8 @@ unused once that evidence is in.
 ## Rules during a soak
 
 - **No relay deploy or restart.** A deploy drops every connection for a few seconds, and the
-  soak would count it as a relay-down case. Production relay deploys need SRE's approval
-  in any case (owner, Nov 23; AGENTS.md "Relay deploys").
+  soak would count it as a relay-down case. Production follows staging smoke automatically;
+  coordinate qualifying merges with SRE before a soak rather than expecting an approval gate.
 - **One change at a time.** Do not change the messenger and the host build together.
 - **Kill switch tested first.** A machine is not switched until the rollback above has been
   shown to work on it.
@@ -79,8 +79,8 @@ unused once that evidence is in.
 
 ## Alerts
 
-Planned, not live. They need a monitoring deploy (an owner approval) and are batched with the
-next relay production approval; the cut-over does not wait for them.
+Planned, not live. Monitoring infrastructure remains person-applied; there is no relay production
+approval to batch with, and the cut-over does not wait for these alerts.
 
 | Alert | Signal | Fires when |
 |---|---|---|

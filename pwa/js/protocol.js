@@ -8,7 +8,7 @@
 
 import { readAttention, readMachineSignIn } from './auth-state.js';
 import { marksExact } from './escaped.js';
-import { fieldAnswerReason, resultAnswerReason } from './answers.js';
+import { fieldAnswerReason, resultAnswerReason, INVISIBLE } from './answers.js';
 
 export const PROTOCOL_VERSION = 1;
 
@@ -46,7 +46,7 @@ export const Outcomes = Object.freeze(['delivered', 'unconfirmed', 'stale', 'bus
 const tolerant = (known, fallback) => (v) => (known.includes(v) ? v : fallback);
 export const readAgent = tolerant(['copilot', 'claude', 'codex'], 'unknown');
 // ending: the host is ending the session (session.stop).
-export const readStatus = tolerant(['working', 'waiting', 'idle', 'ending'], 'idle');
+export const readStatus = tolerant(['working', 'waiting', 'idle', 'ending', 'errored'], 'idle');
 export const readToolStatus = tolerant(['running', 'done', 'failed'], 'done');
 export const readQuestionKind = tolerant(['form', 'approval'], 'form');
 export const readFieldType = tolerant(['choice', 'multi', 'boolean', 'text', 'number'], 'text');
@@ -75,6 +75,8 @@ export const readStopOutcome = tolerant(StopOutcomes, 'failed');
 // Absent and null mean the same thing, so anything of the wrong type is treated as absent.
 const str = (v) => (typeof v === 'string' ? v : null);
 const optionId = (v) => (typeof v === 'string' && v.length > 0 && v.length <= 64 ? v : null);
+const displayTitle = (v) => (typeof v === 'string' && v.length > 0 && v.length <= 120
+  && [...v].some((c) => !INVISIBLE.test(c)) && [...v].every((c) => c === ' ' || !INVISIBLE.test(c)) ? v : null);
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const obj = (v) => (v !== null && typeof v === 'object' && !Array.isArray(v) ? v : null);
 
@@ -277,8 +279,6 @@ export function readActivity(raw) {
     // The turn the main agent's latest reply is of: the latest turn's own only when it equals turn.
     responseTurn: str(a.responseTurn),
     responseId: str(a.responseId),
-    // Which reply the latest is, for a client that has no id for it (#4245): equal only for updates of one reply.
-    responseRef: str(a.responseRef),
     ...(a.kind === undefined || a.kind === null ? {} : { kind: readTurnKind(a.kind) }),
     notice: readNotice(a.notice),
     turnCount: num(a.turnCount),
@@ -311,6 +311,7 @@ export function readSession(raw) {
     ...(s.finished == null ? {} : { finished: readSessionEvidence(s.finished, 'value', (v) => typeof v === 'boolean' ? v : null) }),
     agent: readAgent(s.agent),
     title: str(s.title),
+    displayTitle: displayTitle(s.displayTitle),
     cwd: str(s.cwd),
     repository: str(s.repository),
     branch: str(s.branch),
@@ -335,6 +336,15 @@ export function readSession(raw) {
     // What is wrong with it (#800): it needs sign-in, its turn ended on an error, or it stopped
     // answering. Shown over status (status.js); read where every name for it is kept.
     attention: readAttention(s.attention),
+    queueDeferral: obj(s.queueDeferral) ? {
+      reason: str(s.queueDeferral.reason),
+      draftBlocked: s.queueDeferral.draftBlocked === true,
+      laneError: ['composer-unverified', 'foreign-draft'].includes(s.queueDeferral.laneError) ? s.queueDeferral.laneError : null,
+      pendingCount: num(s.queueDeferral.pendingCount),
+      since: str(s.queueDeferral.since),
+      oldestPendingAt: str(s.queueDeferral.oldestPendingAt),
+      oldestAgeSeconds: num(s.queueDeferral.oldestAgeSeconds),
+    } : null,
   };
 }
 

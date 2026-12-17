@@ -21,10 +21,12 @@
   - dead weight at any age, the newest too: a waiting run whose head's pull request is merged or closed, or has moved
     to a newer head. The pull request is resolved from the run's head_sha and head_branch in one GraphQL read (a run's
     pull_requests is empty once merged or closed, and shows the current head, never the run's); plain cancel only.
-  A run past twice its limit, or one that refuses a plain cancel, is force-cancelled; a re-run younger than its limit
-  (aged by its own attempt) is never acted on at all. A run GitHub says was never queued (the Nov 11 ghosts) is remembered in -GhostFile and never called again;
-  that and an already-completed run are warnings, never retried or failed; a run older than 7 days is skipped with no
-  call. Only other errors fail the sweep. The first read's x-ratelimit-remaining must say at least 150: fewer, and the
+  A run past twice its limit is force-cancelled; a re-run younger than its limit (aged by its own attempt) is never
+  acted on at all. HTTP 409 means the run is not cancellable: it is logged and skipped, never retried or failed.
+  A run GitHub says was never queued (the Nov 11 ghosts) is remembered in -GhostFile and never called again;
+  a run older than 7 days is skipped with no call. Only other errors fail the sweep. Cancellation warnings and failures
+  include a single-line gh diagnostic excerpt, capped at 300 characters plus a truncation marker.
+  The first read's x-ratelimit-remaining must say at least 150: fewer, and the
   sweep stops after one warning line (exit 0) so it never starves the merge-rule judge; missing or garbled, it stops the
   same way but the run fails, so an unreadable header is never a silent pass. Budget: at most 15 runs
   acted on and 20 jobs read a sweep; 5 lists + 1 query + 20 jobs reads + 30 posts = 56 calls usually, 76 if every
@@ -58,12 +60,23 @@ function Get-Field($Object, [string]$Name) {
 # A refusal that means there is nothing left to stop: a warning, not a failure.
 function Get-SweepMoot($Call) {
     $text = $Call.Output -join ' '
-    if ($text -match 'has not been queued yet') { return 'GitHub says it was never queued' }
-    if ($text -match 'is completed|already completed') { return 'GitHub says it already completed' }
-    ''
+    if ($text -notmatch '\bHTTP 409\b') { return '' }
+    if ($text -match 'has not been queued yet') { return 'HTTP 409: GitHub says it was never queued' }
+    if ($text -match 'is completed|already completed') { return 'HTTP 409: GitHub says it already completed' }
+    'HTTP 409: run is not cancellable'
 }
 
-function Invoke-SweepGh { $out = & $script:GhCommand @args; [pscustomobject]@{ Ok = $LASTEXITCODE -eq 0; Output = $out } }
+function Get-SweepDiagnostic($Call) {
+    $text = (($Call.Output -join ' ') -replace '\s+', ' ' -replace '\p{C}', '').Trim()
+    if ($text.Length -gt 300) { return $text.Substring(0, 300) + ' [truncated]' }
+    $text
+}
+
+function Invoke-SweepGh {
+    $PSNativeCommandUseErrorActionPreference = $false
+    $out = & $script:GhCommand @args 2>&1
+    [pscustomobject]@{ Ok = $LASTEXITCODE -eq 0; Output = @($out | ForEach-Object { [string]$_ }) }
+}
 
 function Invoke-MergeRuleSweep([string]$Repository, [int]$WaitingMaxMinutes, [int]$RunningMaxMinutes, [DateTimeOffset]$Now, [switch]$DryRun,
     [int]$NewestWaitingMaxMinutes = 120, [int]$NewestRunningMaxMinutes = 45, [int]$MaxActions = 15, [int]$MaxJobReads = 20,
@@ -188,15 +201,17 @@ function Invoke-MergeRuleSweep([string]$Repository, [int]$WaitingMaxMinutes, [in
         if ($entry.Unread) { continue }
         $age = ($Now - $entry.Since).TotalMinutes
         if ($dead.ContainsKey($run.id)) {
-            # Dead weight: a plain cancel at any age, the newest too; a refusal is logged, never forced, never a failure.
+            # Dead weight: a plain cancel at any age, the newest too; never force a refused cancel.
             $what = "run $($run.id) ($status, $([int]$age) min, dead weight: $($dead[$run.id]))"
             if ($DryRun) { $lines += "would cancel $what"; continue }
             if ($acted + $failed + $skipped -ge $MaxActions) { $deferred++; continue }
             $call = Invoke-SweepGh api -X POST "repos/$Repository/actions/runs/$($run.id)/cancel"
             if ($call.Ok) { $acted++; $lines += "cancelled $what"; continue }
             $moot = Get-SweepMoot $call
+            $diagnostic = Get-SweepDiagnostic $call
             if ($moot -match 'never queued') { $newGhosts += [long]$run.id }
-            $skipped++; $lines += "warning: $($what): $(if ($moot) { $moot } else { 'the plain cancel was refused' }); skipped"
+            if ($moot) { $skipped++; $lines += "warning: $($what): $moot; skipped; $diagnostic" }
+            else { $failed++; $lines += "FAILED to stop $($what): $diagnostic" }
             continue
         }
         if ($age -le $entry.Limit) { continue }
@@ -210,24 +225,18 @@ function Invoke-MergeRuleSweep([string]$Repository, [int]$WaitingMaxMinutes, [in
         if ($DryRun) { $lines += "would cancel $what"; continue }
         # A bounded budget: at most MaxActions runs acted on per sweep; the rest wait for the next sweep.
         if ($acted + $failed + $skipped -ge $MaxActions) { $deferred++; continue }
-        # A run past twice its limit, or one that refuses a plain cancel, is force-cancelled (only runs past their limit,
-        # re-runs aged by their own attempt, get here). Never queued (the Nov 11 ghosts) or already completed: a warning.
-        $done = $false; $moot = ''
-        if ($age -le 2 * $entry.Limit) {
-            $call = Invoke-SweepGh api -X POST "repos/$Repository/actions/runs/$($run.id)/cancel"
-            $done = $call.Ok; if (-not $done) { $moot = Get-SweepMoot $call }
-            if ($done) { $lines += "cancelled $what" }
-        }
-        if (-not $done -and -not $moot) {
-            $call = Invoke-SweepGh api -X POST "repos/$Repository/actions/runs/$($run.id)/force-cancel"
-            $done = $call.Ok; if (-not $done) { $moot = Get-SweepMoot $call }
-            if ($done) { $lines += "force-cancelled $what" }
-        }
+        # Only age selects force-cancel: a 409 is moot, and every other refusal must fail the sweep.
+        $action = if ($age -le 2 * $entry.Limit) { 'cancel' } else { 'force-cancel' }
+        $call = Invoke-SweepGh api -X POST "repos/$Repository/actions/runs/$($run.id)/$action"
+        $done = $call.Ok
+        $moot = if (-not $done) { Get-SweepMoot $call } else { '' }
+        $diagnostic = if (-not $done) { Get-SweepDiagnostic $call } else { '' }
+        if ($done) { $lines += "$(if ($action -eq 'cancel') { 'cancelled' } else { 'force-cancelled' }) $what" }
         if ($moot) {
             if ($moot -match 'never queued') { $newGhosts += [long]$run.id }
-            $skipped++; $lines += "warning: $($what): $moot; skipped"; continue
+            $skipped++; $lines += "warning: $($what): $moot; skipped; $diagnostic"; continue
         }
-        if ($done) { $acted++ } else { $failed++; $lines += "FAILED to stop $what" }
+        if ($done) { $acted++ } else { $failed++; $lines += "FAILED to stop $($what): $diagnostic" }
     }
     # Remember the ghosts still listed, so the file stays as small as GitHub's own list of them.
     if ($GhostFile -and -not $DryRun) {
@@ -246,3 +255,5 @@ $summary = @("### Merge rule sweep (waiting over $WaitingMaxMinutes min, judging
 $summary | ForEach-Object { Write-Host $_ }
 if ($env:GITHUB_STEP_SUMMARY) { $summary | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8 }
 if ($result.Failed -gt 0) { Write-Host "::error title=merge-rule sweep::$($result.Failed) stuck Merge rule run(s) could not be stopped"; exit 1 }
+# The runner otherwise inherits the last gh exit code, including a handled 409.
+exit 0

@@ -43,6 +43,88 @@ public sealed class CardTests : IAsyncLifetime
 
     QuestionViewModel Question(Question q, IReadOnlyList<string>? caps = null) => new(q, "s1", AgentKind.Copilot, caps ?? connection.Capabilities, deliveries, "Test PC");
 
+    [Fact]
+    public async Task Queue_reads_opt_in_without_replacing_the_sessions_subscription_record()
+    {
+        host.On(Ops.SessionGet, data => Make.Session() with { Queue = new SessionQueue(true, 4, []) });
+        var card = new SessionCardViewModel(Make.Session(), Context());
+        try
+        {
+            await card.Queue.RefreshAsync();
+            Assert.Equal("4", card.Queue.Badge);
+            Assert.Contains("4 queued messages", card.RowLabel);
+            Assert.Null(card.Session.Queue);
+            var sent = Assert.Single(host.Sent(Ops.SessionGet));
+            Assert.Equal(card.Id, sent.GetProperty("id").GetString());
+            Assert.Equal("queue", sent.GetProperty("include").GetString());
+            card.Update(Make.Session());
+            Assert.True(card.Queue.ShowBadge);
+            await connection.CallAsync(FakeHost.Barrier);
+            Assert.Single(host.Sent(Ops.SessionGet));
+        }
+        finally { card.Detach(); }
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("[]")]
+    public async Task Queue_malformed_reads_clear_previous_snapshot_and_allow_explicit_refresh(string malformed)
+    {
+        var snapshot = Make.Session() with
+        {
+            Queue = new SessionQueue(true, 2, [new("request", "Agent", Make.T0, 1, "normal", 4, "Text")])
+        };
+        object response = snapshot;
+        host.On(Ops.SessionGet, _ => response);
+        var card = new SessionCardViewModel(Make.Session(), Context());
+        try
+        {
+            await card.Queue.RefreshAsync();
+            Assert.Equal("2", card.Queue.Badge);
+            Assert.Single(card.Queue.Messages);
+            response = JsonSerializer.Deserialize<JsonElement>(malformed);
+            await card.Queue.RefreshAsync();
+            Assert.False(card.Queue.ShowBadge);
+            Assert.Empty(card.Queue.Messages);
+            Assert.Contains("Couldn't load", card.Queue.Note);
+            response = snapshot;
+            await card.Queue.RefreshAsync();
+            Assert.Equal("2", card.Queue.Badge);
+        }
+        finally { card.Detach(); }
+    }
+
+    [Fact]
+    public async Task Queue_groundwork_does_not_read_or_change_unopted_cards()
+    {
+        host.On(Ops.SessionGet, _ => Make.Session() with { Queue = new SessionQueue(true, 9, []) });
+        var ctx = Context();
+        var current = true;
+        ctx.Current = () => current;
+        var session = Make.Session();
+        var card = new SessionCardViewModel(session, ctx);
+        try
+        {
+            const string label = "A session, Idle, danswett/agent-bridge, 5m, Test PC";
+            Assert.Equal(label, card.RowLabel);
+            await connection.CallAsync(FakeHost.Barrier);
+            Assert.Empty(host.Sent(Ops.SessionGet));
+            foreach (var confirmed in new[] { false, true, true })
+            {
+                current = confirmed;
+                card.Update(session);
+                card.CurrentChanged();
+                clock.Advance(TimeSpan.FromSeconds(1));
+                card.RefreshTimes();
+                await connection.CallAsync(FakeHost.Barrier);
+                Assert.Empty(host.Sent(Ops.SessionGet));
+                Assert.False(card.Queue.ShowBadge);
+                Assert.Equal(label, card.RowLabel);
+            }
+        }
+        finally { card.Detach(); }
+    }
+
     [Theory]
     [InlineData(false, false, false, false, false)]
     [InlineData(false, true, false, false, true)]
@@ -953,6 +1035,23 @@ public sealed class CardTests : IAsyncLifetime
 
         Assert.Contains("didn't arrive as the machine sent it", q.ConfirmEscaped());
         Assert.Empty(host.Sent(Ops.SessionAnswer));
+    }
+
+    [Theory]
+    [InlineData("Write-Output \u2018ready\u2019")]
+    [InlineData("Write-Output \u201Cready\u201D \u2013NoNewline")]
+    public void PowerShell_look_alikes_are_flagged_on_the_card_not_escaped_or_approved_inline(string command)
+    {
+        var question = Make.Approval() with { Message = $"Allow shell?\n\n```\n{command}\n```" };
+        var q = Question(question, [.. connection.Capabilities, Capabilities.SessionsApprove]);
+
+        Assert.Equal(["Contains PowerShell look-alikes"], q.Notes);
+        Assert.Equal(question.Message, q.Message);
+        Assert.True(q.Answerable);
+        Assert.False(NeedsYouEntry.WholePrompt(question));
+        Assert.Empty(Question(Make.Form() with { Message = command }).Notes);
+        Assert.Equal(command, CodeCopy.Drawn(command));
+        Assert.True(NeedsYouEntry.WholePrompt(question with { Message = "Allow shell?\n\n```\nWrite-Output 'ready' -NoNewline\n```" }));
     }
 
     // PowerShell ends a `#` comment at a bare CR, so drawn as an escape on the comment's line this reads

@@ -1,0 +1,5 @@
+{"Order":12,"Args":[],"Code":2,"Text":"::error::self-test shards: expected --results FILE (repeatable) and one --count in 1..3.","Usage":[
+  "  app-self-test-join --results FILE [--results FILE ...] --count N",
+  "      Offline join of explicit published-app self-test JSON results; N is 1..3.",
+  "      Paths are literal (including commas). No app, catalog, or network is used."
+]}

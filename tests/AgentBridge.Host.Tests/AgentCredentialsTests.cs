@@ -11,7 +11,7 @@ using Xunit;
 
 namespace AgentBridge.Host.Tests;
 
-public sealed class AgentCredentialsTests : IDisposable
+public sealed partial class AgentCredentialsTests : IDisposable
 {
     readonly string root = Path.Combine(Path.GetTempPath(), "abcred-" + Guid.NewGuid().ToString("N")[..8]);
     static readonly DateTimeOffset Started = new(2026, 11, 7, 12, 0, 0, TimeSpan.Zero);
@@ -344,6 +344,7 @@ public sealed class AgentCredentialsTests : IDisposable
         public bool TaskLocked(string task) => !Writable.Contains(task);
         public bool FileLocked(string path) => !Writable.Contains(path);
         public string? FileSha256(string path) => Hashes.GetValueOrDefault(path);
+        public bool LoggedOnOnly(string task) => true;
         public static string Sha(string s) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s)));
     }
 
@@ -547,9 +548,50 @@ public sealed class AgentCredentialsTests : IDisposable
         Assert.NotNull(Store().Problem);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_stored_session_record_with_a_missing_or_null_depth_fails_the_whole_store_closed(bool missing)
+    {
+        var token = Store().Mint("sess-1", "launch-1", 100, Started, AgentProtocol.ScopeRead);
+        var saved = JsonNode.Parse(File.ReadAllText(Path.Combine(root, AgentCredentials.FileName)))!;
+        var credential = saved["records"]![0]!["credential"]!.AsObject();
+        if (missing) { Assert.True(credential.Remove("depth")); } else { credential["depth"] = null; }
+        WriteCredential(credential);
+        var store = Store();
+        Assert.NotNull(store.Problem);
+        Assert.Null(store.Check(token, Inside()).Accepted);
+    }
+
+    [Fact]
+    public void A_credential_issued_without_saying_its_depth_is_not_depth_zero()
+    {
+        var store = Store();
+        var minted = store.Mint("sess-1", "launch-1", 100, Started, AgentProtocol.ScopeReadReplyLaunch);
+        Assert.Equal(1, store.Check(minted, Inside()).Accepted!.Depth);
+        var prepared = store.Prepare("sess-2", "launch-2")!;
+        store.Bind("launch-2", 101, Started);
+        Assert.Equal(1, store.Check(prepared, Inside(rootPid: 101)).Accepted!.Depth);
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(-1, false)]
+    public void Only_depth_zero_makes_a_launch_scoped_session_a_grant_subject(int depth, bool allowed)
+    {
+        var store = Store();
+        var token = store.Mint("sess-1", "launch-1", 100, Started, AgentProtocol.ScopeReadReplyLaunch, depth);
+        var caller = store.Check(token, Inside()).Accepted!;
+        var refusal = Record.Exception(() => FleetGrantLaunch.Subject(store, "123", new('a', 32), caller));
+        Assert.Equal(allowed, refusal is null);
+        if (!allowed) { Assert.Equal("policy", refusal!.Message); }
+    }
+
     (string Token, JsonObject Credential) ScriptRecord()
     {
-        var token = Store(new Clock(Started)).Mint("sess-1", "launch-1", 100, Started, AgentProtocol.ScopeRead);
+        var token = Store(new Clock(Started)).Mint("sess-1", "launch-1", 100, Started, AgentProtocol.ScopeRead, depth: 0);
         var saved = JsonNode.Parse(File.ReadAllText(Path.Combine(root, AgentCredentials.FileName)))!;
         var credential = saved["records"]![0]!["credential"]!.AsObject();
         credential["kind"] = "script";
