@@ -394,6 +394,22 @@ On every event that changes it, the keeper publishes one record per session:
 - `backgroundWork` is nonzero between `assistant.idle` and `session.idle`, or while a subagent event with an `agentId` is open.
 - `usage` sums `assistant.usage`. It never depends on `session.usage_checkpoint`, which can be omitted.
 
+### 11.4a Headless transcript (row 16)
+
+Today the adapter uses `session/update` only as turn evidence and stores nothing. It also drops replayed history on load. As a result, `session.history` ([History.cs](../../src/AgentBridge.Protocol/History.cs)) has no source for headless sessions.
+
+- **Where it lives.** The keeper keeps a bounded transcript beside its journal, in the keeper state folder (one file per session). Each turn is mapped to `HistoryTurn`:
+  - `user_message_chunk` or `user.message` becomes the prompt, with `TurnKind.Scheduled` for the §11.2 schedule origin.
+  - `agent_message_chunk` becomes a Response part, `agent_thought_chunk` a Reasoning part, and `tool_call` with its `tool_call_update`s a Tool part keyed by `toolCallId`.
+  - The transcript is served through the existing `session.history` op and capability.
+- **Retention.** The transcript keeps the most recent turns that fit `HistoryLimits` and `HistoryBudget`, the same trimming order as typed sessions, and is written atomically per completed turn.
+  - A running turn is held in memory and flushed at `assistant.turn_end`.
+  - A turn interrupted by a crash is rebuilt by replay, below.
+- **Load replay rebuilds and never appends.** On `session/load`, the keeper builds the replayed `session/update` stream into a fresh transcript, then swaps it in. Replay is the source of truth for everything it covers. Live turns after the load append as usual. Replay never counts as turn evidence (§5), so it cannot mark a message delivered.
+- **Plan part.** A new `HistoryPartKind.Plan` carries the latest ACP `plan` entries for the turn (`{content, status, priority}`, replaced on each update, never appended).
+  - Clients that do not know the kind read it as `Unknown`, which is the existing tolerant path.
+  - FLEETUI and APPUI add rendering.
+
 ### 11.5 Row decisions
 
 Status: **S** = supported today, **P** = planned slice, **O** = owned elsewhere.
@@ -415,7 +431,7 @@ Status: **S** = supported today, **P** = planned slice, **O** = owned elsewhere.
 | 13 | First prompt lost | P | #7803 / #7922. | UPDATES |
 | 14 | End / endWhenIdle / ownership | P | Fix #7791: an ended session releases inbox ownership in the same transaction as the end. `endWhenIdle` waits for `session.idle` **and** an empty schedule ledger; a scheduled session never idle-ends. | NATIVE N14 |
 | 15 | Launch-option parity | O | #7713. | APPUI |
-| 16 | Transcript view | O | Keeper chunks, including runtime-origin turns. | APPUI + FLEETUI |
+| 16 | Transcript view | P | §11.4a: the keeper keeps a transcript served by `session.history`, load replay rebuilds it, and a new Plan part is added. Rendering belongs to the app and fleet UI. | NATIVE N16a transcript, N16b Plan part; APPUI + FLEETUI render |
 | 17 | AGENTS.md/skills/agents | S | Verified to load (§11.1). | NATIVE (no slice) |
 | 18 | Compaction | S | Automatic in the runtime; `/compact` goes through row 2; `usage_update` shows the effect. | NATIVE (covered by N2, N5) |
 | 19 | Roster headless launch | O | Brief as the first prompt, then its `/every` line in a second turn (§11.3). | ROSTER |
@@ -429,7 +445,7 @@ Status: **S** = supported today, **P** = planned slice, **O** = owned elsewhere.
   - gets reads from two families;
   - may land in any order after its dependency.
 - N1a depends on nothing. It must land first because every other row assumes runtime-origin turns are seen and held messages are protected.
-- N1b depends on N1a, as do N2, N5, N9 and N10.
+- N1b depends on N1a, as do N2, N5, N9, N10 and N16a. N16b depends on N16a.
 - N14 depends on N1b.
 - The Fleet Reporter acceptance run happens after N1b, N5 and N14, on a disposable VM:
   1. launch headless;
