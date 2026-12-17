@@ -61,6 +61,16 @@ public sealed class TableReviewRecordStoreTests
         Assert.Equal("stale", (await store.WriteVerdictAsync(Account, Gpt, A, "CLEAN", null)).Error);
     }
 
+    // The two families' reads stay independent: a reader holding one family at a head cannot claim the other.
+    [Fact]
+    public async Task A_reader_holding_one_family_cannot_claim_the_other_at_that_head()
+    {
+        Assert.Null((await Claim(Gpt, A)).Error);
+        Assert.Equal("conflict", (await Claim(Claude, A)).Error);
+        Assert.Null((await Claim(Claude with { Head = Next }, A)).Error); // another head is another review
+        Assert.Null((await Claim(Claude, B)).Error);
+    }
+
     [Fact]
     public async Task A_release_frees_the_claim_and_bad_input_or_a_refused_caller_writes_nothing()
     {
@@ -82,12 +92,73 @@ public sealed class TableReviewRecordStoreTests
     [Fact]
     public async Task A_head_takes_a_bounded_number_of_families_and_an_unreadable_record_is_unavailable()
     {
-        for (var i = 0; i < MaxFamilies; i++) { Assert.Null((await Claim(Gpt with { Family = $"f{i}" }, A)).Error); }
+        for (var i = 0; i < MaxFamilies; i++) { Assert.Null((await Claim(Gpt with { Family = $"f{i}" }, $"device/reader-{i}")).Error); }
         Assert.Equal("too-many", (await Claim(Gpt, A)).Error);
         // A final record whose verdict is outside the vocabulary.
-        Assert.Null((await store.WriteVerdictAsync(Account, Gpt with { Family = "f0" }, A, "CLEAN", null)).Error);
+        Assert.Null((await store.WriteVerdictAsync(Account, Gpt with { Family = "f0" }, "device/reader-0", "CLEAN", null)).Error);
         var row = table.Rows.Single(r => r.Value.GetString("verdict") is not null).Value;
         row["verdict"] = "MAYBE";
         Assert.Equal("unavailable", (await store.ReadAsync(Account, Repo, 7278, Head)).Error);
+    }
+}
+
+// gpt #7379 P1: the seat fence's kill is mirrored onto the review fence before it completes; that fence then refuses row writes.
+public sealed class ReviewRecordKillFenceTests
+{
+    const string Account = "account-a", Reader = "device-a/reader-1";
+    static readonly Key Gpt = new("danswett/agent-bridge", 7278, new('a', 40), "gpt");
+    readonly RoleSeatTestTable seatTable = new(), reviewTable = new();
+    readonly TableRoleSeatStore seats;
+    readonly TableReviewRecordStore reviews;
+
+    public ReviewRecordKillFenceTests()
+    {
+        seats = new(new RoleSeatFence(seatTable, [.. Enumerable.Range(1, 32).Select(i => (byte)i)]));
+        reviews = new(new RoleSeatFence(reviewTable, [.. Enumerable.Range(2, 32).Select(i => (byte)i)]) { RefuseKilled = true });
+        seats.AuthorityChanged = (account, ct) => RoleSeatBackend.MirrorAsync(seats, reviews, account, ct);
+    }
+
+    [Fact]
+    public async Task A_kill_completed_between_a_writes_authorization_and_its_commit_refuses_the_write()
+    {
+        Assert.Null((await reviews.ClaimAsync(Account, Gpt, Reader, "reader-session", "gpt-6.1-sol")).Error);
+        string? killed = "not run";
+        reviewTable.BeforeSubmit = async () => killed = (await seats.KillAsync(Account, "host-a", 1)).Error;
+        Assert.Equal("not-allowed", (await reviews.WriteVerdictAsync(Account, Gpt, Reader, "CLEAN", null)).Error);
+        Assert.Null(killed);
+        Assert.False((await reviews.ReadAsync(Account, Gpt.Repository, Gpt.Pr, Gpt.Head)).Records!.Single().Final);
+        Assert.Equal("not-allowed", (await reviews.ClaimAsync(Account, Gpt with { Family = "claude" }, "device-b/reader-2", "s", "m")).Error);
+        // A person's unkill is mirrored too, and review writes resume.
+        Assert.Null((await seats.UnkillAsync(Account)).Error);
+        Assert.Null((await reviews.WriteVerdictAsync(Account, Gpt, Reader, "CLEAN", null)).Error);
+    }
+
+    // gpt #7288 P1: a revocation's mirrored authority version makes an in-flight write lose its CAS, re-check admission and be refused.
+    [Fact]
+    public async Task A_revocation_completed_between_a_writes_authorization_and_its_commit_refuses_the_write()
+    {
+        var admitted = true;
+        Task<bool> Admitted(CancellationToken _) => Task.FromResult(admitted);
+        Assert.Null((await reviews.ClaimAsync(Account, Gpt, Reader, "reader-session", "gpt-6.1-sol", Admitted)).Error);
+        string? revoked = "not run";
+        reviewTable.BeforeSubmit = async () => { admitted = false; revoked = (await seats.RevokeHostAsync(Account, "device-a")).Error; };
+        Assert.Equal("not-allowed", (await reviews.WriteVerdictAsync(Account, Gpt, Reader, "CLEAN", null, Admitted)).Error);
+        Assert.Null(revoked);
+        Assert.False((await reviews.ReadAsync(Account, Gpt.Repository, Gpt.Pr, Gpt.Head)).Records!.Single().Final);
+    }
+
+    [Fact]
+    public async Task Mirrors_that_cross_settle_on_the_latest_kill_state_and_a_failed_mirror_fails_the_kill()
+    {
+        Assert.True(await reviews.MirrorAuthorityAsync(Account, true, 2));
+        Assert.True(await reviews.MirrorAuthorityAsync(Account, false, 1));                  // older: ignored
+        Assert.Equal("not-allowed", (await reviews.ClaimAsync(Account, Gpt, Reader, "reader-session", "gpt-6.1-sol")).Error);
+
+        var other = new ReviewRecordKillFenceTests();
+        other.seats.AuthorityChanged = (_, _) => Task.FromResult(false);
+        Assert.Equal("unavailable", (await other.seats.KillAsync(Account, "host-a", 1)).Error);
+        other.seats.AuthorityChanged = (account, ct) => RoleSeatBackend.MirrorAsync(other.seats, other.reviews, account, ct);
+        Assert.Null((await other.seats.KillAsync(Account, "host-a", 1)).Error);       // the retry is a no-op on seats and mirrors
+        Assert.Equal("not-allowed", (await other.reviews.ClaimAsync(Account, Gpt, Reader, "reader-session", "gpt-6.1-sol")).Error);
     }
 }

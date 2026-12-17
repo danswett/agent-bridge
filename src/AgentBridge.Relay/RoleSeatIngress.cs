@@ -182,7 +182,7 @@ public sealed class RoleSeatIngress
     }, Json);
 
     // Only listed members, each once. A member name that is not valid UTF-16 (an unpaired surrogate escape) is a bad request.
-    static bool Strict(JsonElement message, string[]? allowed)
+    internal static bool Strict(JsonElement message, string[]? allowed)
     {
         try
         {
@@ -192,7 +192,7 @@ public sealed class RoleSeatIngress
         catch (InvalidOperationException) { return false; }
     }
 
-    static string? Text(JsonElement m, string name)
+    internal static string? Text(JsonElement m, string name)
     {
         if (!m.TryGetProperty(name, out var v) || v.ValueKind != JsonValueKind.String) { return null; }
         try { return v.GetString(); }
@@ -200,5 +200,5 @@ public sealed class RoleSeatIngress
     }
 
     static int? Int(JsonElement m, string name) => m.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) ? n : null;
-    static long? Long(JsonElement m, string name) => m.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : null;
+    internal static long? Long(JsonElement m, string name) => m.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : null;
 }
