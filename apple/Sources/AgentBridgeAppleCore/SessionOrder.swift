@@ -79,6 +79,8 @@ public struct UserDefaultsSessionOrderStorage: SessionOrderStorage {
 /// Kept on this device, saved on each change. Storage that can't be read or written falls back
 /// to Most recent: an order that can't be kept would be lost at the next start. Groups (#767)
 /// are src/AgentBridge.App.Core/SessionGroups.cs's; roaming (#759), Ended and unread are later slices.
+/// A row whose session holds a role seat is kept by the role (#4977 R9b, pwa/js/session-order.js), so
+/// a successor seated in the same role takes its place, pin and group.
 public final class SessionOrder {
     /// Rows remembered whose sessions aren't shown now, bounded so the record never grows without end.
     static let maxKeys = 300
@@ -118,6 +120,10 @@ public final class SessionOrder {
     private var shownSessions: [String] = []
     /// Rows shown whose machine hasn't sent its whole list: they have no place yet.
     private var pending: Set<String> = []
+    /// Role continuity (#4977 R9, RoleSeats): which session (lower case) holds which role now. A held
+    /// role's row is the role's, so its successor inherits its place, pin and group. Every public
+    /// method takes a row's own key (machine, line feed, session).
+    private var holders: [String: String] = [:]
 
     /// storage: where the order is kept, or nil to keep it only while the app runs. now: the clock
     /// a deletion's tombstone and a row's listing time read.
@@ -206,7 +212,52 @@ public final class SessionOrder {
     }
 
     public func isPinned(_ key: String) -> Bool {
-        state.pinned.contains(key)
+        state.pinned.contains(kept(key))
+    }
+
+    /// holders: session id to role id, from RoleSeats.holders. Takes effect at the next arrange;
+    /// whether they changed.
+    @discardableResult
+    public func setHolders(_ holders: [String: String]) -> Bool {
+        guard holders != self.holders else { return false }
+        self.holders = holders
+        return true
+    }
+
+    /// A row's key as kept: its role's, if its session holds one.
+    func kept(_ key: String) -> String {
+        guard let cut = key.firstIndex(of: "\n"), cut > key.startIndex,
+              key[..<cut] != RoleSeats.roleHost,
+              let role = holders[key[key.index(after: cut)...].lowercased()] else { return key }
+        return RoleSeats.roleKey(role)
+    }
+
+    /// A session seen holding a role: the row it had becomes the role's, once, if the role has none
+    /// (its first holder seen here). A role that has a row keeps it, and the session's own goes.
+    private func adopt(_ own: String, as role: String) -> Bool {
+        let had = state.pinned.contains(role) || state.order.contains(role)
+        var changed = false
+        let pin = state.pinned.firstIndex(of: own), row = state.order.firstIndex(of: own)
+        if pin != nil || row != nil {
+            if had {
+                drop(own)
+            } else if let pin {
+                state.pinned[pin] = role
+            } else if let row {
+                state.order[row] = role
+            }
+            changed = true
+        }
+        if let group = rawGroup(own) {
+            if !had, rawGroup(role) == nil {
+                write(member: true, role, group)
+                state.groupListed[role] = state.groupListed[own] ?? nowMs
+            }
+            write(member: true, own, nil)
+            state.groupListed[own] = nil
+            changed = true
+        }
+        return changed
     }
 
     /// The same events as pwa/js/sessions-store.js; a reconnect snapshot is a baseline, not activity.
@@ -249,17 +300,21 @@ public final class SessionOrder {
         for entry in entries {
             observe(entry, snapshot: !settled(entry.machine))
         }
-        let changed = remember(knownLive ?? entries, settled: settled)
+        var adopted = false
+        for entry in entries where settled(entry.machine) && kept(entry.key) != entry.key {
+            adopted = adopt(entry.key, as: kept(entry.key)) || adopted
+        }
+        let changed = remember(knownLive ?? entries, settled: settled) || adopted
         placeNew(entries.filter { settled($0.machine) }, all: entries, changed: changed)
         let placed = Set(state.pinned + state.order)
-        let unplaced = entries.filter { !placed.contains($0.key) }.sorted(by: Self.newer).map(\.key)
-        pending = Set(unplaced)
+        let unplaced = entries.filter { !placed.contains(kept($0.key)) }.sorted(by: Self.newer)
+        pending = Set(unplaced.map(\.key))
         var rank: [String: Int] = [:]
-        for key in unplaced + state.pinned + state.order where rank[key] == nil {
+        for key in unplaced.map({ kept($0.key) }) + state.pinned + state.order where rank[key] == nil {
             rank[key] = rank.count
         }
         func yours(_ lhs: SessionOrderEntry, _ rhs: SessionOrderEntry) -> Bool {
-            rank[lhs.key, default: 0] < rank[rhs.key, default: 0]
+            rank[kept(lhs.key), default: 0] < rank[kept(rhs.key), default: 0]
         }
         func precedes(_ lhs: SessionOrderEntry, _ rhs: SessionOrderEntry) -> Bool {
             switch sort {
@@ -277,8 +332,8 @@ public final class SessionOrder {
             }
         }
         let pins = Set(state.pinned)
-        let pinned = entries.filter { pins.contains($0.key) }.sorted(by: precedes)
-        let rest = entries.filter { !pins.contains($0.key) }.sorted(by: precedes)
+        let pinned = entries.filter { pins.contains(kept($0.key)) }.sorted(by: precedes)
+        let rest = entries.filter { !pins.contains(kept($0.key)) }.sorted(by: precedes)
         shownPinned = pinned.map(\.key)
         shownSessions = rest.map(\.key)
         return SessionArrangement(pinned: pinned, sessions: rest)
@@ -289,11 +344,11 @@ public final class SessionOrder {
     private func placeNew(_ entries: [SessionOrderEntry], all: [SessionOrderEntry], changed: Bool) {
         let placed = Set(state.pinned + state.order)
         var seen = Set<String>()
-        let fresh = entries.filter { !placed.contains($0.key) }.sorted(by: Self.newer).map(\.key)
+        let fresh = entries.filter { !placed.contains(kept($0.key)) }.sorted(by: Self.newer).map { kept($0.key) }
             .filter { seen.insert($0).inserted }
         guard changed || !fresh.isEmpty else { return }
         state.order.insert(contentsOf: fresh, at: 0)
-        let live = Set(all.map(\.key))
+        let live = Set(all.map { kept($0.key) })
         for index in state.order.indices.reversed() where state.order.count + state.pinned.count > Self.maxKeys && !live.contains(state.order[index]) {
             state.order.remove(at: index)
         }
@@ -346,11 +401,11 @@ public final class SessionOrder {
             return false
         }
         if group.indices.contains(index + delta) {
-            insert(key, near: group[index + delta], after: delta > 0)
+            insert(kept(key), near: kept(group[index + delta]), after: delta > 0)
         } else if let cross = crossing(key, by: delta) {
             try? setGroup(key, cross.group)
             if let anchor = cross.anchor {
-                insert(key, near: anchor, after: cross.after)
+                insert(kept(key), near: kept(anchor), after: cross.after)
             }
         }
         return true
@@ -385,7 +440,7 @@ public final class SessionOrder {
         if !isPinned(key), !isPinned(target), groupOf(key) != groupOf(target) {
             return false
         }
-        insert(key, near: target, after: after)
+        insert(kept(key), near: kept(target), after: after)
         return true
     }
 
@@ -412,6 +467,7 @@ public final class SessionOrder {
     /// A pinned row goes to the foot of the pinned ones; an unpinned one to the top of the rest.
     public func setPinned(_ key: String, _ pinned: Bool) {
         guard isPinned(key) != pinned else { return }
+        let key = kept(key)
         drop(key)
         if pinned {
             state.pinned.append(key)
@@ -453,6 +509,11 @@ public extension SessionOrder {
 
     /// A row's group; nil (Sessions) when it has none, or its group was deleted.
     func groupOf(_ key: String) -> String? {
+        rawGroup(kept(key))
+    }
+
+    /// The group of a key as kept (a role's, or a session's that holds none).
+    private func rawGroup(_ key: String) -> String? {
         guard let member = memberRegisters[key], !member.tombstone, let id = member.value,
               let group = groupRegisters[id], !group.tombstone, Self.usable(group.value) else { return nil }
         return id
@@ -511,10 +572,11 @@ public extension SessionOrder {
         if let id {
             try requireGroup(id)
         }
-        guard groupOf(key) != id else { return }
+        let key = kept(key)
+        guard rawGroup(key) != id else { return }
         write(member: true, key, id)
         state.groupListed[key] = id == nil ? nil : nowMs
-        if !isPinned(key) {
+        if !state.pinned.contains(key) {
             state.order.removeAll { $0 == key }
             state.order.insert(key, at: 0)
             project(key)
@@ -525,7 +587,7 @@ public extension SessionOrder {
     /// Its unpinned members return together to the top of the rest, in their order.
     func deleteGroup(_ id: String) throws {
         try requireGroup(id)
-        let members = memberRegisters.keys.filter { groupOf($0) == id }
+        let members = memberRegisters.keys.filter { rawGroup($0) == id }
         let lifted = Set(members)
         state.order = state.order.filter(lifted.contains) + state.order.filter { !lifted.contains($0) }
         for key in members {
@@ -631,10 +693,10 @@ public extension SessionOrder {
     /// last listed, unless its machine hasn't sent its whole list. Whether to save: on a change,
     /// or when listing times have waited a day.
     private func remember(_ entries: [SessionOrderEntry], settled: (String) -> Bool) -> Bool {
-        let live = Set(entries.map(\.key))
+        let live = Set(entries.map { kept($0.key) })
         let stamp = nowMs
         var changed = false
-        for key in memberRegisters.keys where groupOf(key) != nil {
+        for key in memberRegisters.keys where rawGroup(key) != nil {
             let last = state.groupListed[key]
             if live.contains(key) || last == nil {
                 listingDirty = listingDirty || last != stamp
