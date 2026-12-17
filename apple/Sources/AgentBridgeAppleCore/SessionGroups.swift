@@ -32,7 +32,8 @@ struct GroupRegister: Equatable {
     var pinned = false
 
     init(value: String?, counter: Int64, deviceTag: String, tombstone: Bool = false, day: Int64? = nil,
-         pinned: Bool = false) {
+         pinned: Bool = false)
+    {
         (self.value, self.counter, self.deviceTag) = (value, counter, deviceTag)
         (self.tombstone, self.day, self.pinned) = (tombstone, day, pinned)
     }
