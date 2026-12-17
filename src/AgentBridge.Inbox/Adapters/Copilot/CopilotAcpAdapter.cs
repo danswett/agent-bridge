@@ -55,6 +55,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         // For steering held mail: its class and sender, when it was held, and whether a steer was already tried (never twice).
         public bool Urgent, Person, Tried;
         public long HeldAt;
+        // The caller's token: a steer not taken goes back to the FIFO only if it was not cancelled meanwhile, and its withdrawal is re-armed.
+        public CancellationToken Cancel;
     }
     sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End)
     { public readonly CancellationTokenSource Stall = new(); public bool Acted; public readonly List<Op> Steered = []; }
@@ -179,8 +181,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
             // A person's (the owner's) mail is never limited (steering contract V2-5) and does not use up an agent's minute.
             ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, body)
-            { Urgent = f.Class == MessageClass.Urgent, Person = envelope.Origin.Kind == OriginKind.Person, HeldAt = clock.GetTimestamp() };
-            if (op.Urgent && Steers && current is { } running && cancelling != running.Id && Due(op) <= TimeSpan.Zero)
+            { Urgent = f.Class == MessageClass.Urgent, Person = envelope.Origin.Kind == OriginKind.Person, HeldAt = clock.GetTimestamp(), Cancel = ct };
+            if (op.Urgent && CanSteer(out var running) && Due(op) <= TimeSpan.Zero)
             {
                 Steer(op, running);
                 return op.Admission.Task;
@@ -188,13 +190,16 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             held.Add(op);
             ArmSteer();
         }
-        if (ct.CanBeCanceled)
-        {
-            var withdrawal = ct.Register(() => Withdraw(op, "withdrawn-before-prompt"));
-            lock (gate) { if (held.Contains(op)) { op.Withdrawal = withdrawal; } else { withdrawal.Unregister(); } }
-        }
+        Withdrawable(op);
         _ = PumpAsync();
         return op.Admission.Task;
+    }
+    // Outside gate (a callback already due runs at once and takes it): the caller's cancel withdraws the op while it is held.
+    void Withdrawable(Op op)
+    {
+        if (!op.Cancel.CanBeCanceled) { return; }
+        var withdrawal = op.Cancel.Register(() => Withdraw(op, "withdrawn-before-prompt"));
+        lock (gate) { if (held.Contains(op)) { op.Withdrawal = withdrawal; } else { withdrawal.Unregister(); } }
     }
     // Under gate: how long a held op still waits before it may be steered into a running turn. Urgent mail goes at once and normal mail once
     // held HoldBound; an agent's steer also waits out the minute since the last one (a person's is never limited).
@@ -209,7 +214,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     bool CanSteer(out Turn running)
     {
         running = current!;
-        return Steers && !lost && current is not null && cancelling != current.Id;
+        // Never into a turn already lost (no definitive end: it stays current, so dispatch stays blocked): nothing would ever settle the steer.
+        return Steers && !lost && current is not null && !current.Op.Now.Reconciling && cancelling != current.Id;
     }
     void Steer(Op op, Turn running)
     {
@@ -299,26 +305,29 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             op.Admission.TrySetResult(new(Outcome.Unknown, turn.Id, "outcome-unknown:steer-" + e.GetType().Name));
             return;
         }
+        string? refused = null;
         lock (gate)
         {
             if (outcome != "injected")
             {
-                if (lost) { ops.Remove(op.Key.Id); }
+                // Mail cancelled while its steer was answered is withdrawn, never sent as a prompt (its withdrawal was off while it was out of the FIFO).
+                refused = lost ? "acp:transport-closed" : op.Cancel.IsCancellationRequested ? "withdrawn-before-prompt" : null;
+                if (refused is not null) { op.Prompt = null; ops.Remove(op.Key.Id); }
                 else { held.Add(op); }
             }
             else
             {
                 // A turn that ended while this was answered settles it now; a running one settles it at its end.
                 var over = current != turn;
-                (op.Prompt, op.Now) = (null, (ProviderAdmitted, false, over, turn.Id));
+                (op.Prompt, op.Now, op.Cancel) = (null, (ProviderAdmitted, false, over, turn.Id), default);
                 if (!over) { turn.Steered.Add(op); }
                 Emit("steered", turn, ProviderAdmitted, op: op.Key.Id);
             }
         }
         if (outcome != "injected")
         {
-            if (lost) { op.Admission.TrySetResult(new(Outcome.Refused, Reason: "acp:transport-closed", ProvenNoEffect: true)); }
-            else { _ = PumpAsync(); }
+            if (refused is not null) { op.Admission.TrySetResult(new(Outcome.Refused, Reason: refused, ProvenNoEffect: true)); }
+            else { Withdrawable(op); _ = PumpAsync(); }
             return;
         }
         op.Admission.TrySetResult(new(Outcome.Admitted, turn.Id, State: ProviderAdmitted));
@@ -407,7 +416,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (writing is not null || current is not null || holdPrompts > 0 || quiesced || lost || retrying || held.Count == 0) { return; }
             // A prompt going again after an error answer keeps its turn id: its admission, receipt and any cancel all name that one.
             (writing, early) = (turn = new(held[0].Now.Turn ?? $"acp-turn-{++turns}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously)), false);
-            held[0].Withdrawal.Unregister();
+            held[0].Withdrawal.Unregister(); held[0].Cancel = default;
             held.RemoveAt(0);
             (turn.Op.Now.Turn, body, session, turn.Op.Prompt) = (turn.Id, turn.Op.Prompt!, sessionId!, null);
             var old = $"acp-turn-{turns - capacity}"; // bounded per-turn history

@@ -314,6 +314,52 @@ public sealed class CopilotAcpAdapterTests
         await Prompted("c");
         Assert.Equal(Outcome.Admitted, (await c.WaitAsync(HangGuard)).Outcome);
     }
+    // R10 P1: a turn whose prompt response was unreadable is lost (it stays current, never ended), so nothing is steered into it: no urgent
+    // mail, and no steer timer re-arming for held mail against a target that will never settle it.
+    [Fact]
+    public async Task Nothing_is_steered_into_a_lost_turn()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", wait: clock.Wait, time: new Ticks());
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        agent.Reply(await Prompted("first"), """{"unexpected":true}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "unknown"], await Events(3));
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        var normal = adapter.SendAsync(Env("later"), default);
+        Assert.True(await agent.Silent() && !urgent.IsCompleted && !normal.IsCompleted);
+        await Assert.ThrowsAsync<TimeoutException>(() => clock.Pending(CopilotAcpAdapter.HoldBound).WaitAsync(TimeSpan.FromMilliseconds(200)));
+    }
+    // R10 P3: mail cancelled while its steer is being answered is withdrawn when the steer is not taken, never sent later as a prompt.
+    [Theory]
+    [InlineData("promptRequired")]
+    [InlineData("error")]
+    public async Task A_steer_not_taken_after_its_mail_was_cancelled_is_withdrawn_never_prompted(string answer)
+    {
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        using var cts = new CancellationTokenSource();
+        var sent = adapter.SendAsync(Urgent("now"), cts.Token);
+        var steer = await agent.Next();
+        Assert.Equal("_session/steering", steer.GetProperty("method").GetString());
+        cts.Cancel();
+        if (answer == "error") { agent.Say("""{"jsonrpc":"2.0","id":ID,"error":{"code":-32601,"message":"no"}}""".Replace("ID", steer.GetProperty("id").GetInt64().ToString())); }
+        else { agent.Reply(steer, """{"outcome":"promptRequired"}"""); }
+        Assert.Equal((Outcome.Refused, "withdrawn-before-prompt", true), await sent.WaitAsync(HangGuard) is var r ? (r.Outcome, r.Reason, r.ProvenNoEffect) : default);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        Assert.True(await agent.Silent());
+        // Not cancelled, a steer not taken goes back to the FIFO with its withdrawal armed again: a cancel then still withdraws it.
+        await adapter.SendAsync(Env("second"), default);
+        var second = await Prompted("second");
+        using var later = new CancellationTokenSource();
+        var again = adapter.SendAsync(Urgent("again", OriginKind.Person), later.Token);
+        agent.Reply(await agent.Next(), """{"outcome":"promptRequired"}""");
+        Assert.True(await agent.Silent() && !again.IsCompleted);
+        later.Cancel();
+        Assert.Equal((Outcome.Refused, "withdrawn-before-prompt"), await again.WaitAsync(HangGuard) is var w ? (w.Outcome, w.Reason) : default);
+        agent.Reply(second, """{"stopReason":"end_turn"}""");
+        Assert.True(await agent.Silent());
+    }
     // #7800: one line on the runtime's stdout that was not a message ended the reader, and every later prompt read as transport-closed.
     [Theory]
     [InlineData("copilot 1.0.125 starting"), InlineData(""), InlineData("[1,2]"), InlineData("{\"jsonrpc\":")]
