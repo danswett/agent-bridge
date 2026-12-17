@@ -90,11 +90,24 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
         lock (gate) { return held.Find(t => t.Id == id)?.Parts.LastOrDefault(p => p.Kind == HistoryPartKind.Response && !string.IsNullOrEmpty(p.Text)); }
     }
 
+    // A turn changed is a new record in its place, so its replies are joined once for each (#7703 P8):
+    // the card reads them for several properties on every update.
     internal string RepliesFor(string? id)
     {
-        lock (gate) { return string.Join("\n\n", held.Find(t => t.Id == id)?.Parts
-            .Where(p => p.Kind == HistoryPartKind.Response && !string.IsNullOrEmpty(p.Text)).Select(p => p.Text) ?? []); }
+        lock (gate)
+        {
+            var turn = held.Find(t => t.Id == id);
+            if (turn is null) { return ""; }
+            if (!ReferenceEquals(turn, repliesOf))
+            {
+                replies = string.Join("\n\n", turn.Parts.Where(p => p.Kind == HistoryPartKind.Response && !string.IsNullOrEmpty(p.Text)).Select(p => p.Text));
+                repliesOf = turn;
+            }
+            return replies;
+        }
     }
+    HistoryTurn? repliesOf;
+    string replies = "";
 
     internal HistoryPrompt? PromptFor(string? id)
     {

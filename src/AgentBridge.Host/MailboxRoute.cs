@@ -1,11 +1,13 @@
 using System.Collections.Concurrent;
+using System.Globalization;
+using AgentBridge.Host.Core;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
 // Leaf 7 of the doorbell + mailbox design (docs/design/doorbell-mailbox-delivery.md, section 5): which route a
-// message takes, decided once. Nothing calls this yet; live delivery, the migration batch and the doors that
-// advertise a reader (#5932 LocalApi, #5933 CLI, #5935 MCP) wire it in later slices.
+// message takes, decided once. Live lane delivery calls it (#5865, LiteComposition); a successful inbox read or
+// a live MCP registration proves the reader; #6192 also gates the live migration batch.
 internal enum MessageRoute { Typed, Mailbox, Refused }
 
 // Healthy; MailboxUnavailable when only mailbox-specific parts fail (typed is still safe); SharedRefuses when the
@@ -22,6 +24,8 @@ internal interface IInboxReaderAdverts
 {
     event Action<InboxReaderAdvert>? Advertised;
     event Action<DoorbellTarget>? Closed;
+    // Incarnations proven before a gate subscribed (a proof restored at host start).
+    IReadOnlyCollection<DoorbellTarget> Proven => [];
 }
 
 // A session is a proven reader only for the incarnation (session, pid, start time) that advertised
@@ -31,24 +35,168 @@ internal sealed class ProvenReaderGate
 {
     internal const string Capability = "inbox-reader v1";
 
-    readonly ConcurrentDictionary<DoorbellTarget, byte> proven = new();
+    readonly ConcurrentDictionary<DoorbellTarget, long> proven = new();
+    long version;
+    internal event Action<string>? Changed;
 
     internal ProvenReaderGate(IInboxReaderAdverts doors)
     {
         doors.Advertised += a =>
         {
-            if (a.Capability == Capability && a.Verbs.Contains("read")) { proven[a.Incarnation] = 0; }
+            if (a.Capability == Capability && a.Verbs.Contains("read") &&
+                proven.TryAdd(a.Incarnation, Interlocked.Increment(ref version))) { Changed?.Invoke(a.Incarnation.Session); }
         };
         doors.Closed += t => proven.TryRemove(t, out _);
+        // A seed closed between the snapshots is removed again, unless a fresh advert replaced it; one closed later is removed by its event.
+        var seeded = doors.Proven.Select(t => new KeyValuePair<DoorbellTarget, long>(t, Interlocked.Increment(ref version))).ToArray();
+        var added = seeded.Where(s => proven.TryAdd(s.Key, s.Value)).ToArray();
+        var still = doors.Proven;
+        foreach (var s in added.Where(s => !still.Contains(s.Key))) { proven.TryRemove(s); }
     }
 
     internal bool Proven(DoorbellTarget incarnation) => proven.ContainsKey(incarnation);
+    internal long? Version(DoorbellTarget incarnation) => proven.TryGetValue(incarnation, out var value) ? value : null;
+}
+
+// CLI reads and live MCP registrations prove the same incarnation, but closing a registration never revokes a CLI read.
+// Owner P0 (Dec 12): a CLI read's proof is kept in `inbox-readers.json` beside the journal, so a host restart or update does not
+// forget a reader whose process lives on. It is restored only for that exact incarnation (session, pid, start), once the session
+// source shows it; a replaced or ended process drops it. An unreadable file restores nothing.
+internal sealed class InboxReaderAdverts : IInboxReaderAdverts
+{
+    const int MaxKept = 1024;
+    static readonly TimeSpan Retention = TimeSpan.FromDays(7);
+    readonly ISessionSource source;
+    readonly TimeProvider time;
+    readonly string? file;
+    readonly object gate = new();
+    readonly Dictionary<string, (DoorbellTarget Target, bool Read)> proof = new(StringComparer.Ordinal);
+    // A read's proof kept for an incarnation not live now (host start, or a process the source lost for a moment), since when unseen.
+    readonly Dictionary<string, (DoorbellTarget Target, DateTimeOffset At)> restored = new(StringComparer.Ordinal);
+    string? saved;
+    public event Action<InboxReaderAdvert>? Advertised;
+    public event Action<DoorbellTarget>? Closed;
+
+    internal InboxReaderAdverts(ISessionSource source, string? folder = null, TimeProvider? time = null)
+    {
+        this.source = source;
+        this.time = time ?? TimeProvider.System;
+        file = folder is null ? null : Path.Combine(folder, "inbox-readers.txt");
+        foreach (var t in Load()) { restored[t.Target.Session] = t; }
+        source.Changed += (_, _) =>
+        {
+            lock (gate)
+            {
+                foreach (var (session, evidence) in proof.ToArray())
+                {
+                    if (Incarnation(session) is var now && now != evidence.Target)
+                    {
+                        proof.Remove(session); Closed?.Invoke(evidence.Target);
+                        // A process the source cannot see for a moment keeps a read's proof, to restore if that same process returns.
+                        if (now is null && evidence.Read) { restored[session] = (evidence.Target, this.time.GetUtcNow()); }
+                    }
+                }
+                Restore();
+                Save();
+            }
+        };
+        lock (gate) { Restore(); Save(); }
+    }
+
+    public IReadOnlyCollection<DoorbellTarget> Proven { get { lock (gate) { return [.. proof.Values.Select(p => p.Target)]; } } }
+
+    // Under gate: a kept proof whose exact incarnation is live again proves it; a different live process drops it.
+    void Restore()
+    {
+        var stale = time.GetUtcNow() - Retention;
+        foreach (var (session, kept) in restored.ToArray())
+        {
+            var now = Incarnation(session);
+            if (now is null && kept.At > stale) { continue; }
+            restored.Remove(session);
+            if (now == kept.Target) { Prove(kept.Target, read: true); }
+        }
+    }
+
+    // Under gate: written only when it changes, whole and atomically; a failed write keeps the proof in memory.
+    void Save()
+    {
+        if (file is null) { return; }
+        // A live proof is written unseen-since 0 (now, when loaded); a kept one keeps when it went unseen.
+        var lines = proof.Values.Where(p => p.Read).Select(p => (p.Target, At: default(DateTimeOffset)))
+            .Concat(restored.Values.OrderByDescending(p => p.At)).Take(MaxKept)
+            .Select(p => string.Join('\t', p.Target.Session, p.Target.Pid.ToString(CultureInfo.InvariantCulture),
+                p.Target.StartedAt.ToString(CultureInfo.InvariantCulture), p.At.UtcTicks.ToString(CultureInfo.InvariantCulture)))
+            .Order(StringComparer.Ordinal).ToArray();
+        var text = string.Join('\n', lines);
+        if (text == saved) { return; }
+        try
+        {
+            var temp = file + ".tmp";
+            File.WriteAllText(temp, text);
+            File.Move(temp, file, overwrite: true);
+            saved = text;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
+    List<(DoorbellTarget Target, DateTimeOffset At)> Load()
+    {
+        string[] lines;
+        try { lines = file is not null && File.Exists(file) ? File.ReadAllLines(file) : []; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return []; }
+        saved = string.Join('\n', lines);
+        List<(DoorbellTarget, DateTimeOffset)> kept = [];
+        foreach (var line in lines.Take(MaxKept))
+        {
+            if (line.Split('\t') is [var session, var pid, var start, var at] && MailboxStore.ValidSession(session) &&
+                int.TryParse(pid, NumberStyles.None, CultureInfo.InvariantCulture, out var p) && p > 0 &&
+                long.TryParse(start, NumberStyles.None, CultureInfo.InvariantCulture, out var s) && s > 0 &&
+                long.TryParse(at, NumberStyles.None, CultureInfo.InvariantCulture, out var a) && a is >= 0 and <= 3155378975999999999)
+            { kept.Add((new(session, p, s), a == 0 ? time.GetUtcNow() : new(a, TimeSpan.Zero))); }
+        }
+        return kept;
+    }
+
+    internal DoorbellTarget? Incarnation(string session) => source.ProcessOf(session) is { Id: > 0, StartedAt: { } at } p ? new(session, p.Id, at.UtcTicks) : null; // #6191: no start, unknown
+
+    internal void ObserveRegistrations(IInboxReaderAdverts registrations)
+    {
+        registrations.Advertised += a =>
+        {
+            if (a.Capability == ProvenReaderGate.Capability && a.Verbs.Contains("read")) { Prove(a.Incarnation, read: false); }
+        };
+        registrations.Closed += target =>
+        {
+            lock (gate)
+            {
+                if (proof.TryGetValue(target.Session, out var evidence) && evidence.Target == target && !evidence.Read)
+                { proof.Remove(target.Session); Closed?.Invoke(target); }
+            }
+        };
+    }
+
+    // Only while the read's bound incarnation is still the session's: a replacement in between proves nothing.
+    internal void Read(DoorbellTarget bound) { lock (gate) { Prove(bound, read: true); Save(); } }
+
+    void Prove(DoorbellTarget bound, bool read)
+    {
+        lock (gate)
+        {
+            if (Incarnation(bound.Session) != bound) { return; }
+            if (proof.TryGetValue(bound.Session, out var old) && old.Target != bound) { Closed?.Invoke(old.Target); }
+            var wasRead = old.Target == bound && old.Read;
+            proof[bound.Session] = (bound, read || wasRead);
+            if (read) { restored.Remove(bound.Session); }
+            Advertised?.Invoke(new(bound, ProvenReaderGate.Capability, ["read"]));
+        }
+    }
 }
 
 internal static class MailboxRouting
 {
     // messageDelivery.mailbox covers Copilot CLI sessions only; any other mode string is off.
-    static bool Covers(string mode, AgentKind agent, bool fleetLaunched) =>
+    internal static bool Covers(string mode, AgentKind agent, bool fleetLaunched) =>
         agent == AgentKind.Copilot && mode switch
         {
             MessageDeliverySettings.All => true,
@@ -56,8 +204,9 @@ internal static class MailboxRouting
             _ => false,
         };
 
-    // Whether the mode covers a fleet-launched Copilot session, whose launch prompt then asks for one inbox read (#5942).
-    internal static bool CoversFleetCopilot(string mode) => Covers(mode, AgentKind.Copilot, fleetLaunched: true);
+    // Whether the mode covers a new Copilot launch, whose prompt then asks for one inbox read (#5942): under "all" every launch,
+    // under "fleet" a fleet one.
+    internal static bool CoversCopilot(string mode, bool fleetLaunched) => Covers(mode, AgentKind.Copilot, fleetLaunched);
 
     // Whether a session's typed backlog may move to its mailbox: never while the setting excludes it, and never for
     // a session no doorbell can name, or the moved backlog would have no way to reach the reader.

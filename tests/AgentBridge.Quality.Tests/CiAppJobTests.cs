@@ -42,13 +42,14 @@ public sealed class CiAppJobTests
     static string? Field(YamlMappingNode step, string key) => step.Children.TryGetValue(new YamlScalarNode(key), out var value) ? value.ToString() : null;
 
     [Fact]
-    public void CI_installs_the_pinned_stable_feature_band_and_keeps_the_signing_runtime()
+    public void CI_installs_the_pinned_stable_SDK_while_local_builds_allow_newer_majors_and_keeps_the_signing_runtime()
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         using var pin = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "global.json")));
         var sdk = pin.RootElement.GetProperty("sdk");
-        Assert.Equal("10.0.404", sdk.GetProperty("version").GetString());
-        Assert.Equal("latestPatch", sdk.GetProperty("rollForward").GetString());
+        var pinnedVersion = sdk.GetProperty("version").GetString();
+        Assert.Equal("10.0.404", pinnedVersion);
+        Assert.Equal("latestMajor", sdk.GetProperty("rollForward").GetString());
         Assert.False(sdk.GetProperty("allowPrerelease").GetBoolean());
         var stream = new YamlStream();
         stream.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
@@ -57,19 +58,20 @@ public sealed class CiAppJobTests
             .SelectMany(job => ((YamlSequenceNode)job.Children[new YamlScalarNode("steps")]).Children.Cast<YamlMappingNode>())
             .Where(step => Field(step, "uses")?.StartsWith("actions/setup-dotnet@", StringComparison.Ordinal) == true)
             .Select(step => (YamlMappingNode)step.Children[new YamlScalarNode("with")]).ToList();
-        Assert.NotEmpty(setups);
+        Assert.Contains(setups, setup => Field(setup, "dotnet-version") == pinnedVersion);
         foreach (var setup in setups)
         {
             if (Field(setup, "dotnet-version") == "8.0.x")
                 continue;
-            Assert.Equal("global.json", Field(setup, "global-json-file"));
-            Assert.Null(Field(setup, "dotnet-version"));
+            Assert.Equal(pinnedVersion, Field(setup, "dotnet-version"));
+            Assert.Null(Field(setup, "global-json-file"));
         }
         Assert.Single(setups, setup => Field(setup, "dotnet-version") == "8.0.x");
     }
 
     [Theory]
     [InlineData("product")]
+    [InlineData("app-pack")]
     [InlineData("app")]
     [InlineData("app-installer")]
     [InlineData("sign")]
@@ -81,7 +83,7 @@ public sealed class CiAppJobTests
             && Field((YamlMappingNode)step.Children[new YamlScalarNode("with")], "dotnet-version") != "8.0.x");
         Assert.True(setup >= 0);
         var preceding = setup;
-        if (job is "product" or "app")
+        if (job is "product" or "app-pack" or "app")
         {
             preceding = steps.FindIndex(step => Field(step, "run")?.Contains("nuget-mirror-config --mode ab-ci", StringComparison.Ordinal) == true);
             Assert.True(preceding > setup);
@@ -100,7 +102,7 @@ public sealed class CiAppJobTests
     [Fact]
     public void App_builds_the_native_identity_reader_before_checking_either_host()
     {
-        var steps = AppSteps();
+        var steps = JobSteps("app-pack");
         var build = steps.FindIndex(s => Field(s, "run") == "dotnet build tools/AgentBridge.Quality -c Release");
         var identity = steps.FindIndex(s => Field(s, "name") == "Only the publish path builds a release host");
         Assert.True(build >= 0 && identity > build);
@@ -111,7 +113,7 @@ public sealed class CiAppJobTests
     [Fact]
     public void App_checks_both_host_flavors_natively_with_the_same_paths_and_fail_closed_comparisons()
     {
-        var run = Field(AppSteps().Single(s => Field(s, "name") == "Only the publish path builds a release host"), "run")!;
+        var run = Field(JobSteps("app-pack").Single(s => Field(s, "name") == "Only the publish path builds a release host"), "run")!;
         const string reader = "dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll host-build-identity --path ";
         Assert.Contains("$packed = " + reader + "\"${{ matrix.out }}/publish/agent-bridge-host.dll\"; if ($LASTEXITCODE) { exit $LASTEXITCODE }", run);
         Assert.Contains("$release = " + reader + "\"$env:RUNNER_TEMP/release-host/agent-bridge-host.dll\"; if ($LASTEXITCODE) { exit $LASTEXITCODE }", run);
@@ -163,7 +165,7 @@ public sealed class CiAppJobTests
         var retry = Field(steps.Single(s => Field(s, "id") == "selftest-retry"), "run");
         Assert.Equal("./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result \"$env:RUNNER_TEMP/selftest/result.json\"", first);
         Assert.Equal("./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result \"$env:RUNNER_TEMP/selftest-retry/result.json\" -Arm64Retry", retry?.TrimEnd());
-        var sbom = Field(steps.Single(s => Field(s, "name") == "SBOM of the published app (CycloneDX)"), "run");
+        var sbom = Field(JobSteps("app-pack").Single(s => Field(s, "name") == "SBOM of the published app (CycloneDX)"), "run");
         Assert.Equal("dotnet run --project tools/AgentBridge.Quality -c Release -- app-ci-sbom --publish '${{ matrix.out }}/publish' --version $env:APP_VERSION --runtime '${{ matrix.runtime }}' --out \"$env:RUNNER_TEMP/sbom\"", sbom?.TrimEnd());
     }
 
@@ -172,13 +174,18 @@ public sealed class CiAppJobTests
     {
         var steps = AppSteps();
         var retry = steps.Single(s => Field(s, "id") == "selftest-retry");
-        var sbomUpload = steps.FindLastIndex(s => Field(s, "name") is null && Field(s, "uses")?.StartsWith("actions/upload-artifact", StringComparison.Ordinal) == true
+        var packSteps = JobSteps("app-pack");
+        var sbomUpload = packSteps.FindLastIndex(s => Field(s, "name") is null && Field(s, "uses")?.StartsWith("actions/upload-artifact", StringComparison.Ordinal) == true
             && (s.Children[new YamlScalarNode("with")] as YamlMappingNode)?.Children[new YamlScalarNode("name")].ToString().StartsWith("sbom-", StringComparison.Ordinal) == true);
+        var packageUpload = packSteps.FindIndex(s => s.Children.TryGetValue("with", out var options) && options is YamlMappingNode with
+            && Field(with, "name") == "${{ matrix.artifact }}-${{ env.APP_VERSION }}");
         var recorded = steps.FindIndex(s => Field(s, "if") == "steps.selftest-retry.outcome == 'failure'");
 
         Assert.Equal("true", Field(retry, "continue-on-error"));
-        Assert.True(sbomUpload > steps.IndexOf(retry), "the SBOM upload comes after the retry");
-        Assert.True(recorded > sbomUpload, "the failure is recorded after the package, installer input and SBOM uploads");
+        Assert.True(packageUpload >= 0 && sbomUpload > packageUpload, "the producer uploads the package then SBOM before its dependent self-test runs");
+        Assert.Null(Field(packSteps[sbomUpload], "if"));
+        Assert.Null(Field(packSteps[sbomUpload], "continue-on-error"));
+        Assert.True(recorded > steps.IndexOf(retry), "the second failure is explicitly recorded, not swallowed");
         Assert.Contains("exit 1", Field(steps[recorded], "run"), StringComparison.Ordinal);
         // The flake notice means the retry PASSED: with continue-on-error, success() is true even when it failed.
         Assert.Contains("steps.selftest-retry.outcome == 'success'", Field(steps.Single(s => Field(s, "name")?.StartsWith("The win-arm64 self-test passed on retry", StringComparison.Ordinal) == true), "if"), StringComparison.Ordinal);

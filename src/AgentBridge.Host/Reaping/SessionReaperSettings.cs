@@ -15,6 +15,7 @@ public sealed record SessionReaperSettings
     public IReadOnlyList<string> ProtectedNames { get; init; } = [];
     // Dry-run stale planning through the shared supervision reducer; default off, never an effect.
     public bool StalePolicy { get; init; }
+    public bool SupervisorActions { get; init; }
 
     public static SessionReaperSettings Read(JsonElement root)
     {
@@ -23,7 +24,7 @@ public sealed record SessionReaperSettings
         if (section.ValueKind != JsonValueKind.Object || section.EnumerateObject().GroupBy(p => p.Name).Any(group => group.Count() != 1))
             throw new JsonException("reaper must be an unambiguous object");
         if (section.EnumerateObject().Any(p => p.Name is not ("live" or "machineId" or "isVm" or "ownerLaptop"
-            or "approvedReceipt" or "approvedSha256" or "protectedIds" or "protectedNames" or "stalePolicy")))
+            or "approvedReceipt" or "approvedSha256" or "protectedIds" or "protectedNames" or "stalePolicy" or "supervisorActions")))
             throw new JsonException("reaper contains an unknown setting");
         return new()
         {
@@ -32,6 +33,7 @@ public sealed record SessionReaperSettings
             ApprovedReceipt = Text(section, "approvedReceipt"), ApprovedSha256 = Text(section, "approvedSha256"),
             ProtectedIds = Strings(section, "protectedIds"), ProtectedNames = Strings(section, "protectedNames"),
             StalePolicy = Boolean(section, "stalePolicy") ?? false,
+            SupervisorActions = Boolean(section, "supervisorActions") ?? false,
         };
     }
 

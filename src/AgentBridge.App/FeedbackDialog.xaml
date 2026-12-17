@@ -26,6 +26,9 @@
                     AutomationProperties.AutomationId="FeedbackScreenshotProblem" AutomationProperties.Name="Screenshot problem" />
                 <CheckBox x:Name="Turns" IsChecked="False" Checked="OnTurns" Unchecked="OnTurns"
                     AutomationProperties.AutomationId="FeedbackTurns" AutomationProperties.Name="Include session turns" />
+                <CheckBox x:Name="Additional" IsChecked="False" Checked="OnAdditional" Unchecked="OnAdditional"
+                    AutomationProperties.AutomationId="FeedbackAdditional" AutomationProperties.Name="Include additional diagnostic data" />
+                <TextBlock x:Name="AdditionalHelp" TextWrapping="Wrap" AutomationProperties.AutomationId="FeedbackAdditionalHelp" />
                 <Expander x:Name="Included" Header="What's included" IsExpanded="{Binding RowsExpanded, Mode=TwoWay}"
                     AutomationProperties.AutomationId="FeedbackIncluded" AutomationProperties.Name="What's included">
                     <StackPanel Spacing="8">

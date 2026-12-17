@@ -25,6 +25,7 @@ export class ClaimBytesError extends Error {
 const refuse = (code) => { throw new ClaimBytesError(code); };
 const REQUEST = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const NIL_REQUEST = '00000000-0000-0000-0000-000000000000';
+export const isRequestSpelling = (value) => typeof value === 'string' && REQUEST.test(value);
 
 // Printable non-space ASCII (33-126) only, so each character is exactly one byte.
 function text(value, max) {
@@ -48,7 +49,7 @@ function check(claim) {
   const b = claim?.binding;
   if (!b || typeof b !== 'object') refuse('binding');
   if (!account(b.account) || !isId(b.senderHost) || !isId(b.targetHost) || !text(b.targetSession, 256) ||
-    !text(b.targetInstance, 256) || typeof b.request !== 'string' || !REQUEST.test(b.request) ||
+    !text(b.targetInstance, 256) || !isRequestSpelling(b.request) ||
     b.request === NIL_REQUEST || b.version !== 1) refuse('binding');
   const p = claim.principal;
   if (!p || typeof p !== 'object') refuse('principal');
@@ -111,7 +112,7 @@ export function decodeClaim(bytes) {
   const b = parts(top[1], 8, 'binding');
   const p = parts(top[2], 9, 'principal');
   // As in .NET, the request spelling and version are refused before the principal's markers.
-  if (!REQUEST.test(latin1(b[6])) || latin1(b[7]) !== '1') refuse('binding');
+  if (!isRequestSpelling(latin1(b[6])) || latin1(b[7]) !== '1') refuse('binding');
   if (p[8].length !== 1 || p[8][0] !== 0) refuse('principal');
   const claim = {
     binding: {

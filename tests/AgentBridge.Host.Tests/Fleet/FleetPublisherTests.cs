@@ -42,8 +42,8 @@ public sealed partial class FleetPublisherTests
         var publication = new FleetPublication(source, "machine", share: true, name: _ => new string('n', 64), time: time);
         Assert.True(await publication.PollAsync(Put, relayRecordMaxBytes: advertised));
         Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(sent[^1].GetRawText()), 1, budget);
-        Assert.Equal(budget >= 65536, Published(sent[^1]).Length == 64);
         Assert.Equal(budget == 16384, sent[^1].GetProperty("truncated").GetBoolean());
+        Assert.Equal(budget >= 65536, Published(sent[^1]).Length == 64);
         Assert.True(await publication.PollAsync(Put, force: true));
         Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(sent[^1].GetRawText()), 1, 16384);
         Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
@@ -100,7 +100,7 @@ public sealed partial class FleetPublisherTests
     }
 
     [Fact]
-    public async Task Sharing_off_clears_the_roster_even_during_a_hold_but_sharing_on_never_claims_false_absence()
+    public async Task Sharing_off_clears_the_roster_even_during_a_hold_but_sharing_on_keeps_the_rows_and_never_claims_false_absence()
     {
         source.Held = new DiscoveryHeld("private reason", [AgentKind.Copilot]);
         var off = new FleetPublication(source, "machine", share: false, time: time);
@@ -108,10 +108,17 @@ public sealed partial class FleetPublisherTests
         Assert.Empty(Assert.Single(sent).GetProperty("sessions").EnumerateArray());
         Assert.Equal("sharing-off", off.Status.Result);
         var on = new FleetPublication(source, "machine", share: true, time: time);
-        Assert.False(await on.PollAsync(Put));
-        Assert.Equal("discovery-held", on.Status.Result);
-        source.Held = null;
         Assert.True(await on.PollAsync(Put));
+        Assert.Equal("discovery-held", on.Status.Result);
+        Assert.Equal(source.Sessions.Count, sent[^1].GetProperty("sessions").GetArrayLength());
+        Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
+        source.BeforeSnapshot = () => source.Held = null;
+        Assert.True(await on.PollAsync(Put, force: true));
+        Assert.Equal("discovery-held", on.Status.Result);
+        Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
+        source.BeforeSnapshot = null;
+        Assert.True(await on.PollAsync(Put));
+        Assert.Equal("published", on.Status.Result);
         Assert.Equal(source.Sessions.Count, sent[^1].GetProperty("sessions").GetArrayLength());
     }
 
@@ -165,7 +172,7 @@ public sealed partial class FleetPublisherTests
     }
 
     [Fact]
-    public async Task Oversized_snapshots_report_invalid_snapshot_and_back_off_without_ending_the_connection()
+    public async Task Oversized_snapshots_report_explicit_refusal_and_back_off_without_ending_the_connection()
     {
         // Valid session fields are bounded; oversize the fixture header to reach the defensive byte guard.
         var publication = new FleetPublication(source, new string('m', 16 * 1024), share: true, time: time);
@@ -189,16 +196,16 @@ public sealed partial class FleetPublisherTests
     }
 
     [Fact]
-    public async Task A_truncated_total_counts_usable_ids_and_reports_skipped_ids_separately()
+    public async Task All_usable_ids_are_published_and_invalid_ids_are_counted_separately()
     {
         source.Sessions = Enumerable.Range(1, 65).Select(NewSession).ToList();
         source.Sessions.Add(NewSession(66) with { Id = "bad-id" });
         var publication = new FleetPublication(source, "machine", share: true, time: time);
-        Assert.True(await publication.PollAsync(Put));
+        Assert.True(await publication.PollAsync(Put, relaySupportsPages: true));
         var record = Assert.Single(sent);
-        Assert.True(record.GetProperty("truncated").GetBoolean());
-        Assert.Equal(65, record.GetProperty("total").GetInt32());
-        Assert.Equal(64, record.GetProperty("sessions").GetArrayLength());
+        Assert.False(record.GetProperty("truncated").GetBoolean());
+        Assert.False(record.TryGetProperty("total", out _));
+        Assert.Equal(65, record.GetProperty("sessions").GetArrayLength());
         Assert.Equal(1, publication.Status.SkippedInvalidIds);
     }
 
@@ -268,7 +275,7 @@ public sealed partial class FleetPublisherTests
 
     // Stuck-prompt evidence, owner decision A1 (fleet-session-registry.md, "Host-side evidence producer"): attention, openAsks and observedAt from
     // state the host already holds, sent only to a relay that advertises it, never guessed.
-    static Question Ask(QuestionKind kind, int? waiting = null) => new()
+    internal static Question Ask(QuestionKind kind, int? waiting = null) => new()
     { Id = "q1", Kind = kind, Message = "private question text", AskedAt = Fixture.T0, Waiting = waiting };
 
     static JsonElement[] Published(JsonElement record) => record.GetProperty("sessions").EnumerateArray().ToArray();
@@ -349,7 +356,8 @@ public sealed partial class FleetPublisherTests
         source.Sessions.RemoveAt(0);
         time.Advance(TimeSpan.FromMilliseconds(500));
         source.Held = new DiscoveryHeld("discovery incomplete", [AgentKind.Copilot]);
-        Assert.False(await publisher.PublishAsync(Put));
+        Assert.True(await publisher.PublishAsync(Put));
+        Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
         source.Held = null;
         await Assert.ThrowsAsync<IOException>(() => publisher.PublishAsync((_, _) => throw new IOException("put failed")));
         Assert.True(await publisher.PublishAsync(Put));
@@ -359,21 +367,23 @@ public sealed partial class FleetPublisherTests
     }
 
     [Fact]
-    public async Task Truncation_keeps_recent_state_changes_and_a_hold_never_publishes_false_absence()
+    public async Task Every_state_change_is_kept_and_a_hold_never_publishes_false_absence()
     {
         source.Sessions = Enumerable.Range(1, 65).Select(NewSession).ToList();
         var publisher = new FleetPublisher(source, "machine", time: time);
-        Assert.True(await publisher.PublishAsync(Put));
-        Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
-        Assert.Equal(65, sent[^1].GetProperty("total").GetInt32());
-        Assert.Equal(64, sent[^1].GetProperty("sessions").GetArrayLength());
+        Assert.True(await publisher.PublishAsync(Put, relaySupportsPages: true));
+        Assert.False(sent[^1].GetProperty("truncated").GetBoolean());
+        Assert.False(sent[^1].TryGetProperty("total", out _));
+        Assert.Equal(65, sent[^1].GetProperty("sessions").GetArrayLength());
         Assert.Equal(source.Sessions[^1].StatusSince, sent[^1].GetProperty("sessions")[0].GetProperty("since").GetDateTimeOffset());
         Assert.True(System.Text.Encoding.UTF8.GetByteCount(sent[^1].GetRawText()) <= RosterFields.MaxRecordBytes);
         source.Held = new DiscoveryHeld("discovery incomplete", [AgentKind.Copilot]);
         source.Sessions.Clear();
         time.Advance(TimeSpan.FromSeconds(20));
-        Assert.False(await publisher.PublishAsync(Put));
-        Assert.Single(sent);
+        Assert.True(await publisher.PublishAsync(Put));
+        Assert.Empty(sent[^1].GetProperty("sessions").EnumerateArray());
+        Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
+        Assert.False(sent[^1].TryGetProperty("total", out _));
         Assert.True(await publisher.PublishAsync(Put, share: false));
         Assert.Empty(sent[^1].GetProperty("sessions").EnumerateArray());
         Assert.False(sent[^1].GetProperty("truncated").GetBoolean());
@@ -408,6 +418,36 @@ public sealed partial class FleetPublisherTests
         var expired = Assert.Single(await new Roster(registry).ReadAsync(default));
         Assert.False(expired.Online);
         Assert.Empty(expired.Sessions);
+    }
+
+    [Fact]
+    public async Task A_hold_on_one_agent_keeps_the_heartbeat_health_and_every_row_findable_and_marks_the_record_partial()
+    {
+        var registry = new SessionRegistry(time);
+        var claude = NewSession(4) with { Agent = AgentKind.Claude };
+        source.Sessions.Add(claude);
+        source.Held = new DiscoveryHeld("discovery incomplete", [AgentKind.Claude]);
+        var publisher = new FleetPublisher(source, "machine", time: time, health: at => new MachineHealth(new HealthObservation("1.2.3", at), null));
+        async Task Relay(JsonElement record, CancellationToken ct)
+        {
+            await Put(record, ct);
+            Assert.Null(registry.Put("account", "machine", record));
+        }
+        Assert.True(await publisher.PublishAsync(Relay, relaySupportsHealth: true));
+        time.Advance(TimeSpan.FromSeconds(61));
+        source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working, StatusSince = time.GetUtcNow() };
+        Assert.True(await publisher.PublishAsync(Relay, relaySupportsHealth: true));
+        var machine = Assert.Single(await new Roster(registry).ReadAsync(default));
+        Assert.True(machine.Online);
+        Assert.True(machine.Truncated);
+        Assert.Equal(4, machine.Sessions.Count);
+        var record = sent[^1];
+        Assert.True(record.GetProperty("truncated").GetBoolean());
+        Assert.False(record.TryGetProperty("total", out _));
+        Assert.Equal("1.2.3", record.GetProperty("health").GetProperty("hostVersion").GetProperty("value").GetString());
+        // The held kind's live session stays published, so an exact-ID find of it is found, not incomplete.
+        Assert.Contains(Published(record), s => s.GetProperty("node").GetString() == HaContract.NodeId(claude.Id));
+        Assert.Equal("working", Published(record)[0].GetProperty("state").GetString());
     }
 
     [Fact, Trait("Category", "Network")]
@@ -467,6 +507,10 @@ public sealed partial class FleetPublisherTests
         public List<Session> Sessions = Enumerable.Range(1, 3).Select(NewSession).ToList();
         public Func<string, SessionProcess?> Binding = _ => null;
         public SessionProcess? ProcessOf(string id) => Binding(id);
+        // Null, as the interface default, unless a test says which transcripts were read.
+        public Func<string, bool>? TranscriptRead;
+        public SessionStopSafetySnapshot? CaptureStopSafety() => TranscriptRead is null ? null
+            : new(0, Held, [.. Sessions.Select(s => new SessionStopSafety(s, Binding(s.Id), TranscriptRead(s.Id), TranscriptRead(s.Id)))]);
         public DiscoveryHeld? Held { get; set; }
         public readonly HashSet<SessionSubscription> Subscriptions = [];
         public int Snapshots;
@@ -476,6 +520,9 @@ public sealed partial class FleetPublisherTests
         public IReadOnlyList<Session> Snapshot() { BeforeSnapshot?.Invoke(); Snapshots++; return Sessions.ToArray(); }
         public SessionList List(string? cursor = null) => new(Snapshot(), 0);
         public Session? Get(string id) => Sessions.Find(s => s.Id == id);
+        // The form before the client budget, where a test needs it to differ from Get's.
+        public Func<string, Session?>? Unbudgeted { get; set; }
+        public Session? GetUnbudgeted(string id) => Unbudgeted is { } full ? full(id) : Get(id);
         public SessionSubscription Subscribe()
         {
             var subscription = new SessionSubscription(new SubscribeResult(0, Sessions.Count), s => Subscriptions.Remove(s));

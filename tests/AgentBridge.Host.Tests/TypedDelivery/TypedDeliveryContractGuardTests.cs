@@ -39,9 +39,6 @@ public sealed class TypedDeliveryContractGuardTests
         Assert.DoesNotContain(sources, f => f.EndsWith(".md", StringComparison.OrdinalIgnoreCase));
         foreach (var file in sources)
             Assert.Empty(Exclusions(File.ReadAllText(file)).Select(e => $"{Path.GetRelativePath(root.FullName, file)}: {e}"));
-
-        var retry = File.ReadAllText(Path.Combine(root.FullName, "quality", "product-test-retry.ps1"));
-        Assert.Matches(@"\$neverRetried = @\('TypedDeliveryContractTests', 'TypedDeliveryContractGuardTests'\)", retry);
     }
 
     static List<MethodInfo> ContractMethods() =>

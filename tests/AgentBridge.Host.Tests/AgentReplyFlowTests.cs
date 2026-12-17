@@ -13,7 +13,7 @@ using Xunit;
 // the real ReplyService into a fake console that shows a screen, honours KeySend.Expect as the
 // injector does, and plays the agent by writing what it records. The screens are the rows
 // Claude Code 2.1.312 and Codex 0.165 showed live.
-public sealed class AgentReplyFlowTests : IAsyncLifetime
+public sealed partial class AgentReplyFlowTests : IAsyncLifetime
 {
     const string ClaudeId = "c1a0de00-0000-4000-8000-000000000011";
     const string CodexId = "c0de0000-0000-4000-8000-000000000012";
@@ -904,10 +904,11 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
     public async Task A_lane_handoff_reserves_once_before_keys_confirms_only_the_reserved_text_and_never_retries_Enter(string id, bool record, bool parked = false)
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
-        // #5301 review: a lane-parked overlay is presentation only; the lane's own handoff still drains once the box is clear.
+        // A lane park stays separate from session status and still drains once the box is clear.
         if (parked) { source.QueueDeferral = _ => new QueueDeferral("draft", Fixture.T0, Fixture.T0, 0, true) { LaneError = "composer-unverified" }; }
         await source.RefreshAsync();
-        Assert.Equal(parked ? SessionStatus.Errored : SessionStatus.Idle, source.Get(id)!.Status);
+        Assert.Equal(SessionStatus.Idle, source.Get(id)!.Status);
+        Assert.Equal(parked ? "composer-unverified" : null, source.Get(id)!.QueueDeferral?.LaneError);
         console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
         var reserved = 0; var typed = "";
         var frame = "journal envelope q1" + new string('x', 110);
@@ -917,10 +918,11 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
             typed += Typed(plan);
             Assert.StartsWith(typed, frame);
             console.Rows = id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed);
-            var lines = typed.Chunk(8).Select(chars => new string(chars)).ToArray();
+            // Claude Code 2.1.334 reserves four rule cells and keeps a two-cell gutter on continuation rows.
+            var lines = typed.Chunk(id == ClaudeId ? Rule.Length - 4 : 8).Select(chars => new string(chars)).ToArray();
             var row = id == ClaudeId ? 5 : 4;
             console.Rows[row] = (id == ClaudeId ? "> " : "› ") + lines[0];
-            console.Rows.InsertRange(row + 1, lines.Skip(1));
+            console.Rows.InsertRange(row + 1, lines.Skip(1).Select(line => id == ClaudeId ? "  " + line : line));
             if (record && plan.Sends.Any(s => s.Submit != SubmitKey.None))
             { Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(frame) : CodexPrompt(frame)); }
         };
@@ -948,9 +950,25 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
         Assert.True(scheduler.CanResume(id));
         await source.RefreshAsync();
-        Assert.Equal((SessionStatus.Errored, "lane-parked", "composer-unverified"),
-            (source.Get(id)!.Status, source.Get(id)!.Attention?.Code, source.Get(id)!.Attention?.Reason));
+        Assert.Equal((SessionStatus.Idle, null, "composer-unverified"),
+            (source.Get(id)!.Status, source.Get(id)!.Attention, source.Get(id)!.QueueDeferral?.LaneError));
         Assert.StartsWith("unconfirmed: typed-unconfirmed since ", scheduler.Query(queued, id, sender).Reason);
+    }
+    // #6158 F1: a Claude or Codex lane handoff reads the box's geometry too, so the batch trims to it and a summary can ride.
+    [Theory]
+    [InlineData(ClaudeId)]
+    [InlineData(CodexId)]
+    public async Task A_lane_handoff_gives_the_lane_its_read_composer_fit_before_reserving(string id)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        Func<string, bool>? fit = null; var reserved = 0;
+        await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "next", RequireIdle = true,
+            RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => { Assert.NotNull(fit); reserved++; return "next"; },
+            LimitHandoff = fits => { fit = fits; return false; } }, Peer);
+        Assert.Equal(1, reserved); Assert.NotNull(fit);
+        Assert.True(fit("next")); Assert.False(fit(new string('x', 200)));
     }
     // MSGREL-4B (owner Q2, Dec 6): the Copilot own-Enter rule for Claude and Codex lane handoffs.
     [Theory]

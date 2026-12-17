@@ -91,8 +91,10 @@ availability objectives are unresolved proposals, not a deployed service or
 authority for a host principal. No designated machine or machine-specific keeper.
 
 **Where state must live:** protected account-scoped product state behind the
-relay, independent of observer machines. The existing in-memory session registry
-is NOT that store. Local caches cannot be the authoritative incident/dedupe
+relay, independent of observer machines. The session registry, including the
+[Azure recovery checkpoint](../protocol/roster.md#session-registry-each-machines-sessions),
+is NOT that store: it retains bounded session records, not incident/dedupe state.
+Local caches cannot be the authoritative incident/dedupe
 ledger; OneDrive, shared folders and a Fleet checkout cannot substitute.
 
 **When an observer leaves:** another still-admitted observer must be able to

@@ -1,6 +1,6 @@
 # Host-native session supervisor
 
-**Status: proposed design, Dec 1, 2026 PT; no runtime or policy activation.**
+**Status: design with native dry-run evidence; no lifecycle policy activation.**
 Part of [the supervisor umbrella][supervisor] and [HA retirement][retirement].
 The supervisor watches session lifecycle without model tokens or recurring
 coordinator sweeps. The reaper is its first policy, not a second fleet controller.
@@ -147,17 +147,25 @@ that evidence discontinuity rather than supply a fabricated age.
 
 **Reaper dry-run composition:** with `reaper.stalePolicy` (default off), the
 session reaper passes each cycle's verified health facts through the shared dry-run
-planner at a 15-minute threshold on its own cadence, and records the proposed intents
-in its receipt. It performs no probe, mark, notice or end. Until a verified native
-health producer supplies the exact launch and host-run identity, cycles record a
-`staleProblem` and no intents. Disabling the policy, unverified or lost evidence, or
+planner at a 15-minute threshold on the reaper's one-minute cadence. Receipts
+record state, currentness, age, next action and intents; no effects are dispatched.
+Disabling the policy, unverified or lost evidence, or
 a cycle without a written receipt discards the prior states, reconciling the
 discontinuity rather than carrying an age across it.
 
-**Runtime execution remains outside this slice:** there is no verified native fact
-producer and no audited, episode-deduplicated probe/notify executor. Nothing changes
-the wire schema or `fleet.list`'s status `since`/`secondsInState`; no second timer,
-borrowed credential or HA fallback.
+**Native producer:** read-only evidence binds a recorded launch UUID, exact live PID/UTC
+start and stable runtime UUID. Missing/expired/revoked/adopted/unbound credentials,
+incomplete transcripts or unsupported agents stay unknown; work/questions/classified
+parser faults exclude idle, and watchdog/Ending proves neither probe exhaustion nor exit.
+Accepted native boundaries, separate from reduction time, restart but never backdate age.
+Acquisition keeps its start timestamp/two-minute budget, non-overlap and cancellation.
+Probes precede discovery outside credential locks; snapshots revalidate metadata only.
+With stalePolicy off, no health acquisition, probes or health fields.
+Retention caps are 256 files/16 MiB/seven days (about 4.3 hours at one/minute).
+
+**Runtime effects remain outside this slice:** no probe/notice executor, wire or
+`fleet.list` `since`/`secondsInState` changes, second timer, borrowed credential or HA fallback.
+Roster/app visibility, role policies, recovery, backlog supervision and atomic caps remain open.
 
 No automatic agent-error end bypasses an unresolved work-preservation check.
 [Recovery work][recovery-a], [its continuation][recovery-b] and
@@ -182,6 +190,22 @@ Host restart, network loss and uncertain delivery never replay terminal effects
 or spend a second recovery/launch grant. The existing same-process fencing,
 stop confirmation/provenance, legacy-bridge guards and audit remain mandatory.
 This design authorizes neither a fabricated confirmation nor force termination.
+
+**Audited adapter seam:** `SupervisorActionAdapter` is the sole supervisor action
+entry point, with `reaper.supervisorActions` default off and strict boolean parsing.
+Off refuses and logs every request to the host log without consuming shared audit
+quota. On still refuses without a separately
+implemented native boundary: the switch is not provenance, a grant or Stop authority.
+The adapter writes an `AgentAuditLog` intent before dispatch and a correlated
+refused/requested/verified/unknown outcome afterward. A failed intent write blocks
+dispatch; a failed outcome write reports unknown, retaining the intent. Boundary
+exceptions/cancellation remain visible and are audited as unknown, never retried.
+Throwing audit callbacks follow the same failed-write contract; diagnostic log
+failures cannot change an action result or replace the original exception.
+These diagnostic rows are not lifecycle gate receipts or proof of process exit.
+No native boundary implementation or runtime caller ships in this cut. Current
+planners remain dry-run; wiring, durable episode deduplication/reconciliation,
+authority checks and immediate-completion migration remain separately reviewed work.
 
 Recovery/probing has bounded attempts, concurrency and backoff per episode.
 The initial proposal is one probe, at most ten seconds, after 60 seconds of
@@ -236,7 +260,8 @@ arming and merges. A docs merge or green dry-run CI is not live activation.
    atomic receipts, two-minute bounded config/snapshot acquisition, non-overlap
    after timeout and shutdown cancellation. It has no stop adapter, leaves native
    roles/stop intents unproved and keeps every real session, even with live set.
-   Its 15-minute prototype cadence does NOT meet the supervisor timing target.
+   The former 15-minute prototype cadence is now one minute, sharing the same
+   timer; this establishes a dry-run tick, not end-to-end supervisor acceptance.
 3. **Native evidence and common scheduler:** gather verifiable roles, current
    turn/verdict, custody, git/PR state, launch ownership and durable stop intents.
    Move the prototype policy under one supervisor scheduler; do not retain two
@@ -249,6 +274,15 @@ arming and merges. A docs merge or green dry-run CI is not live activation.
    has its own cancellation source, and an overrun or caller cancellation reaches
    each through an independent `CancelAsync`, so a blocking callback cannot hold
    another read, the tick or the caller.
+   An interrupted tick or stopped loop invalidates the published snapshot's
+   currentness, preserving last-known kinds and verification times rather than
+   reporting sessions ended. No age is available while evidence is Unknown.
+   Failed discovery and cancellation still propagate to the caller; invalidation
+   does not advance the last successful tick or its timestamp. A later successful
+   tick can establish Current evidence again.
+   A null discovery collection or null identity is failed discovery, not an empty
+   or partial roster: reject the tick before starting reads and retain the prior
+   sessions as Unknown. An explicitly empty collection remains a valid empty roster.
 4. **Audited action adapter and policy migration:** separately review provenance,
    replay, same-process quiescence and the immediate-completion threshold change;
    include Agent-error/idle-reader Stop cases. Ship default-off with dry-run/live

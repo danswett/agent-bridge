@@ -14,12 +14,13 @@ permissions:
 
 jobs:
   report:
-    # Only this repository's own Full run on main, made by workflow_run or by hand: the branches filter alone also matches a fork's pull request whose
-    # branch is named main. (Full's own event is workflow_run, not push, which main-red's CI-watching guard tests.) The script checks the same.
+    # Only this repository's own Full run on main, made by a push to main or by hand (or, until those finish, by the CI completions that started it
+    # before Dec 13): the branches filter alone also matches a fork's pull request whose branch is named main, which the repository test and the
+    # event test both refuse. The script checks the same.
     if: >-
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.head_branch == 'main' &&
-      (github.event.workflow_run.event == 'workflow_run' || github.event.workflow_run.event == 'workflow_dispatch')
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch' || github.event.workflow_run.event == 'workflow_run')
     # Queued, not dropped: with a plain group GitHub keeps one pending run and drops the rest, and a dropped run is a dropped alert. One at a time, so two runs
     # never race to open the same job's issue. At job level, where the native actionlint-findings command lets actionlint's queue-key error through.
     concurrency:
@@ -40,6 +41,7 @@ jobs:
             quality
             tools/AgentBridge.Quality
             src/AgentBridge.Transport
+            src/AgentBridge.App.Core
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'

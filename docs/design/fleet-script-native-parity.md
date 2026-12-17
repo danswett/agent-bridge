@@ -49,8 +49,8 @@ All native verbs below start with `agent-bridge-host`.
 | [launch-remote.ps1][launch], launch; `launch-lead.ps1` caller | `fleet launch --json <path\|->` with grant/request/target and the complete binding in JSON; alternatively use launch flags, not both forms | Present, grant-gated, not whole-script parity. Preserve role/brief policy in the pack and host admission. Durable scheduling/claims, fencing the legacy ledger and caller handover follow [native-launcher][launcher]; do not import an open implementation head. |
 | Same script, `-Options` / `-List` | `fleet options --target <device-id> --json`; `fleet list --json`; `launches list [--since <minutes>] --json` | Offers, live roster and request history are different views. None alone replaces the legacy launched-session/claim ledger or proves that an uncertain launch failed. |
 | Same script, `-Resolve <request>` | `launches status --request <uuid> --json` | Read on the receiving host/profile. A local status read does not route to a remote target, repair a legacy ledger or authorize relaunch. Unknown/expired records retain uncertainty. |
-| Same script, `-End` | `fleet end --grant <uuid> --request <uuid> --session <id> [--target <device-id>]` | Requires existing grant scope and work-preserving exact-target checks; `-Force` and stale-shell termination are not translated into bypasses. End uncertainty is not confirmed exit and cannot free a live claim. |
-| Same script, `-EndWhenIdle` / shell lifetime | **No operational equivalent established** | Fleet Host/Slipgates adapters refuse this option. Native `--end-when-idle` currently stores intent only; it does not end a session. Never silently omit the requested behavior, detach a surrogate watcher or retry through another transport. |
+| Same script, `-End` | `fleet end [--grant <uuid>] --request <uuid> --session <id> [--target <device-id>]` | Requires existing grant scope, or in Phase 1 no `--grant` (the all-zero grant) with a canonical id for a session the host's launch record shows an agent started (#6409), and work-preserving exact-target checks; `-Force` and stale-shell termination are not translated into bypasses. End uncertainty is not confirmed exit and cannot free a live claim. |
+| Same script, `-EndWhenIdle` / shell lifetime | **No operational equivalent established** | Fleet Host/Slipgates adapters refuse this option. Native `--end-when-idle` ends a session on a target host unless that host states `agents.endWhenIdle.enabled` false (on by default; [fleet-grants-cli.md](fleet-grants-cli.md)); there it stores intent only, and the host log says `end when idle: off (...)`. Never silently omit the requested behavior, detach a surrogate watcher or retry through another transport. |
 | Same script, `-Repair`, claim override and transport switches | **No blanket native equivalent** | Ledger repair is not `launches status`; no `--force` claim takeover or implicit HA retry is proposed. Reconcile retained state through the existing owner's authorized handover before retiring it. |
 
 Use the [direct executable guidance][executable], not `hostw`, another
@@ -59,9 +59,10 @@ failure, not permission to repair the host or modify the user's environment.
 
 ## Caller-visible contracts to preserve
 
-- **Send:** [SendCommands][send-source] returns 0 for `delivered`, 6 for
-  `pending`/`queued`, and 2 for `unconfirmed`/`discarded`; refused/off/undeliverable
-  outcomes return 1. JSON and stderr remain meaningful on nonzero exits.
+- **Send:** [SendCommands][send-source] returns 0 for `acknowledged`, 6 for
+  `queued`, 2 for `unconfirmed`, and 1 for `refused`, including argument errors
+  and `busyExhausted`. See [native send outcomes](../host-replies.md#native-send-outcomes).
+  JSON and stderr remain meaningful on nonzero exits.
   Queue acceptance is not final delivery; never replay 2, 6 or an unknown result.
   Script exits 3 (saved outbox), 7 (unreadable switch), 8 (busy exhausted) and
   9 (ineligible target) are not native exit translations. In particular, script

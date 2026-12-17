@@ -60,6 +60,9 @@ covering the 16-MiB launch history, must land before activation (resetting is no
 still add authorization, `GateLaunchAudit`, dispatch rechecks and exact no-start/exit evidence before any ingress; no
 flag, grant, key, ACL, seat or succession policy changes.
 
+The dormant `FleetRoleLaunchAdapter` has no ingress. Failure indications retain capacity across restart.
+Only proven no-start or exact audited process exit releases it; exits retain hourly spend. Existing activation gates remain.
+
 ## Contract
 
 The person selects "Leads may launch and end builders and reviewers on fleet VMs".
@@ -156,6 +159,22 @@ refusal applies, a resume whose fleet provenance cannot be read is refused with
 with its code. Valid disabled
 policy and non-fleet HA requests retain their existing launch behavior.
 This restriction grants no native authority and enables no native ingress.
+
+## Launch settings from the role catalog (#6862 N8c)
+
+`agent-bridge-host fleet launch --role <class>` and the native MCP `launch_agent_session`
+`role` argument look the class up in the caller's host [role catalog](../host-config.md#role-catalog-fleetroles),
+read afresh, before anything is sent. It fills model (the first option, or the stated model when it
+is one of the options, whose effort and context then apply), effort, context and display role
+(the class's `kind`). A stated value that differs from the class's, an agent other than the
+class's, an unknown class or an unavailable catalog refuses `bad-argument` (CLI exit 2, the
+problem on stderr; an MCP tool error) with no host call. A stated effort or context fills a field
+the class leaves unset. The class is not sent: it is not the worker `role` (`launch.workerMcp`),
+not `coordinatorRole`, records no launch role and grants nothing; admission above is unchanged.
+`--role` cannot be combined with `--json`. Handover limits are not applied here. The class's
+`brief` (#6071, N9) is the launched session's prompt, followed by a blank line and the caller's own
+prompt when one is given; together they must fit the prompt limit, or the launch refuses the same
+way with no host call. The brief is the person's text and grants nothing.
 
 ## Fleet-wide state and succession
 
@@ -290,9 +309,20 @@ intentional storage tradeoff). Batch rows (any `action` letter case) without the
 read as incomplete and are never adopted. First-grant rotation refuses a profile containing batch
 bindings until a separate authenticated batch-history rebind lands; it must not reset those IDs.
 
-The records are internal, not wire DTOs. The unmerged
-[5582 contract](https://github.com/danswett/agent-bridge/issues/5582),
+The internal `FleetStopCommands.HandleBatchRequestAsync` adapter now uses the merged
+[5582 contract](https://github.com/danswett/agent-bridge/issues/5582) for target
+validation and closed per-session results. Its case-sensitive input is
+`{ version: 1, request, grant, sessions, target? }`, at most 16 KiB, with no unknown
+or duplicate fields. It validates before reserving, then uses the durable receiver
+above. Output contains the request, ordered protocol results and a separate nullable
+batch-refusal reason (including `caller` and `journal-full`); only per-session
+refusals have a reason in the protocol result. Uncertainty diagnostics remain in
+the durable audit, and replay uses the same projection without redispatch.
+
+The adapter remains internal and unwired: exposing the permanent journal to
+untrusted callers needs an admission/quota design, and the first-grant history
+rebind prerequisite above remains. This change adds no pipe operation or authority.
 [5584 CLI](https://github.com/danswett/agent-bridge/issues/5584) and
 [5585 remote routing](https://github.com/danswett/agent-bridge/issues/5585)
-remain separate integration prerequisites. No pipe operation, CLI flag, remote
-admission, role permission or live machine is enabled by this foundation.
+remain separate integration work. No CLI flag, remote admission, role permission,
+configuration change or live-machine activation is included.

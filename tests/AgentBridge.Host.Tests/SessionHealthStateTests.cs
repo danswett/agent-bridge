@@ -65,6 +65,7 @@ public sealed class SessionHealthStateTests
     [InlineData("revision")]
     [InlineData("older")]
     [InlineData("future")]
+    [InlineData("future-episode")]
     [InlineData("interval")]
     [InlineData("absent")]
     public void Unknown_evidence_preserves_a_question_and_never_resolves_it(string condition)
@@ -80,6 +81,7 @@ public sealed class SessionHealthStateTests
             "revision" => fact with { CompletedRevision = 3 },
             "older" => fact with { Revision = 0, CompletedRevision = 0 },
             "future" => fact with { At = Now.AddSeconds(1) },
+            "future-episode" => fact with { Since = Now.AddSeconds(1) },
             "interval" => fact with { ValidUntil = Now.AddSeconds(-1) },
             _ => fact with { VerifiedIdle = false },
         };

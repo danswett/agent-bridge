@@ -655,7 +655,7 @@ publish acks, or provide native receipt. Slice a stores it in the host identity 
 from that session's reply pass; the crash window between typing and recording delivery remains (see above).
 
 **Agent sends** use `agent-bridge-host send --session-id <id> --text-file <path|->`, not the retired HA sender.
-Keep its JSON `request`, `outcome` and `code` as correlated evidence: exit 0 is `delivered`, 6 is `queued`/`pending` (accepted, not delivered), 1 is refusal/off/undeliverable, and 2 is unconfirmed/discarded.
+Keep its JSON `request`, `outcome` and `code` as correlated evidence: exit 0 is `acknowledged`, 6 is `queued` (accepted, not delivered), 1 is `refused`, and 2 is `unconfirmed`; see [native send outcomes](host-replies.md#native-send-outcomes).
 Never blindly resend an uncertain result or fall back to HA; a missing request after dispatch is uncertainty, not non-delivery. Existing ID-routing and composer protections remain; see [native messaging](design/native-launcher.md).
 
 **The reply card** publishes `{at, text, images: [{id, name, content_type}], files: [{name,
@@ -770,7 +770,11 @@ card keeps while it asks (`Get-DaemonCardSummary`).
 * What the button holds when the connector first reads it is not a press; a session asking a
   question can be ended like any other.
 
-The graceful budget covers typing admission and `/exit`; a blocked typing slot or provisional
+Typing admission has its own budget and the graceful budget covers `/exit`. A blocked typing slot
+refuses without termination; an occupied or unverified input box refuses without typing, and a
+refusal proven to have sent no key closes its intent as `cancelled` and releases any recovery hold it set. A session this host's
+launch record shows an agent started (`LaunchService.IsAgentLaunched`) is the exception (owner, Dec 12): its occupied or
+unverified box is never typed into but the stop goes on to terminate it, as for a session asking a question. A provisional
 departure exclusion skips typing and forces termination, while a committing or committed departure
 answers Busy. While any failed injector worker (this stop's or an earlier delivery's) is not proven
 exited, a stop never terminates or reports ended: it returns Failed and keeps the PID handle, and its

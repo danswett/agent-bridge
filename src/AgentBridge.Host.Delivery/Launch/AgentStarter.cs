@@ -9,7 +9,19 @@ namespace AgentBridge.Host.Delivery.Launch;
 
 // What to start: the program, its arguments, and where; Environment is added to (or replaces
 // what) the host's own environment the agent inherits. A null value removes a variable.
-public sealed record StartSpec(string Executable, IReadOnlyList<string> Arguments, string WorkingDirectory, IReadOnlyDictionary<string, string?>? Environment = null);
+public sealed record StartSpec(string Executable, IReadOnlyList<string> Arguments, string WorkingDirectory, IReadOnlyDictionary<string, string?>? Environment = null)
+{
+    // S3 row 3: asked after the starter's own waits, before the agent runs; a reason refuses the start (StartLapsedException).
+    public Func<string?>? StillFresh { get; init; }
+    // #7492: asked only when StillFresh lapses: the launcher may prove the slot again once, with a fresh challenge; its reason, or null.
+    public Func<CancellationToken, Task<string?>>? Reprove { get; init; }
+
+    // The starter's last look: null when the agent may run, else why not.
+    public async Task<string?> LapsedAsync(CancellationToken cancellationToken) =>
+        StillFresh?.Invoke() is not { } lapsed ? null : Reprove is { } again ? await again(cancellationToken) : lapsed;
+}
+
+public sealed class StartLapsedException(string reason) : Exception(reason);
 
 internal sealed class SessionConsoleUnavailableException(Exception inner) : IOException($"session console runtime is unavailable ({inner.GetType().Name})", inner);
 
@@ -44,10 +56,15 @@ internal static class ConsoleStartup
         var client = WindowsCommandLine.For(spec.Executable, spec.Arguments, out problem);
         if (client is null) { return null; }
         var conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
-        var helper = caps is null ? Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe") : Runtime(runtime ?? (() => SessionConsoleImage.Executable));
+        // Without caps and a prepared copy (the length check, or a copy that could not be made) it is the installation.
+        var helper = caps is null && runtime is null ? Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe") : Runtime(runtime ?? (() => SessionConsoleImage.Executable));
         var console = WindowsCommandLine.For(conhost, ["-ForceNoHandoff", "--", helper, "--session-console", pipe], out problem);
         return console is { } line ? new(line, client.Value.Application, client.Value.CommandLine, hidden, caps) : null;
     }
+
+    internal static Plan? PreparedCommand(StartSpec spec, string pipe, bool hidden, out string? problem,
+        SessionJobCaps? caps, SessionConsoleImage.Prepared? image) =>
+        Command(spec, pipe, hidden, out problem, caps, image is null ? null : () => image.Executable);
 }
 
 // A started process, by id and start time (which tells it from a later one given the same id),
@@ -67,14 +84,15 @@ public interface IAgentStarter
     Started Start(StartSpec spec);
 
     // Discovery waits only from client creation through register, never for asynchronous setup.
-    Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
+    async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
     {
         creation?.Wait();
         try
         {
+            if (await spec.LapsedAsync(CancellationToken.None) is { } lapsed) { throw new StartLapsedException(lapsed); }
             var started = Start(spec);
             register(started);
-            return Task.FromResult(started);
+            return started;
         }
         finally { creation?.Release(); }
     }
@@ -115,9 +133,12 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
 
     public async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
     {
-        using var image = caps is null ? null : ConsoleStartup.Runtime(SessionConsoleImage.Prepare);
+        // Capped sessions refuse without the copy; others fall back to the installation, which then blocks app updates.
+        using var image = caps is null ? SessionConsoleImage.TryPrepare("session console", Console.Error.WriteLine)
+            : ConsoleStartup.Runtime(SessionConsoleImage.Prepare);
         using var pipe = SessionConsole.Server(out var name);
-        var plan = ConsoleStartup.Command(spec, name, hidden, out var problem, caps) ?? throw new InvalidOperationException(problem);
+        var plan = ConsoleStartup.PreparedCommand(spec, name, hidden, out var problem, caps, image)
+            ?? throw new InvalidOperationException(problem);
         var line = plan.Console;
         var shape = ConsoleStartup.For(hidden);
         var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
@@ -132,7 +153,8 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
             using var exited = new CancellationTokenSource();
             using var process = new ProcessWait(started.Process);
             var wait = ThreadPool.RegisterWaitForSingleObject(process, (_, _) => exited.Cancel(), null, Timeout.Infinite, true);
-            try { return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation); }
+            try { return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation, spec.StillFresh is null ? null : spec.LapsedAsync); }
+            catch (StartLapsedException) { throw; } // the console ends its unresumed agent itself; killing it first would orphan it
             catch { TerminateProcess(started.Process, 1); throw; }
             finally { using var completed = new ManualResetEvent(false); if (wait.Unregister(completed)) { completed.WaitOne(); } CloseHandle(started.Thread); CloseHandle(started.Process); }
         }

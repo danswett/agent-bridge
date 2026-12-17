@@ -115,6 +115,33 @@ public sealed class InboxReadOpsTests : IDisposable
         Assert.All(States(), s => Assert.Equal("read", s));
     }
 
+    // #5865: only a successful fresh read proves the caller's reader; a refusal, replay, commit or read before the lane opens does not.
+    [Fact]
+    public async Task Only_a_successful_read_names_its_session_as_a_proven_reader()
+    {
+        List<string> by = []; MailboxReader? opened = null;
+        var lazy = LocalApi.Handler(null!, null!, null!, logs.Add, mailbox: new InboxReadOps(() => opened) { ReadBy = t => by.Add(t.Session) });
+        Assert.Equal(new InboxReply(Refused: "unavailable"), await Call("inbox.read", new { session = "s1" }, with: lazy));
+        opened = reader;
+        Offer("agent", "words");
+        Assert.Equal(new InboxReply(Refused: "session-mismatch"), await Call("inbox.read", new { session = "s2" }, with: lazy));
+        Assert.Empty(by);
+        var page = await Call("inbox.read", new { session = "s1" }, with: lazy);
+        await Call("inbox.read", new { session = "s1", page = page.Page }, with: lazy);
+        await Call("inbox.commit", new { session = "s1", page = page.Page }, with: lazy);
+        Assert.Equal(["s1"], by);
+    }
+
+    // #6191: the advert names the incarnation the read served, though the roster moves before any second lookup.
+    [Fact]
+    public async Task A_read_names_the_incarnation_it_served_though_the_roster_moves_after()
+    {
+        InboxSession first = new("s1", new(42, started), "account"); var now = first; List<DoorbellTarget> by = []; Offer("agent", "words");
+        var moving = new MailboxReader(store, journal, id => blobs.GetValueOrDefault(id), _ => (now = first with { Process = new(42, started.AddMilliseconds(500)) }) is not null, () => [now], logs.Add);
+        Assert.Null((await Call("inbox.read", new { session = "s1" }, with: LocalApi.Handler(null!, null!, null!, logs.Add, mailbox: new InboxReadOps(moving) { ReadBy = by.Add }))).Refused);
+        Assert.Equal([new DoorbellTarget("s1", 42, started.UtcTicks)], by);
+    }
+
     [Fact]
     public async Task No_reader_a_non_pipe_channel_or_a_malformed_request_is_refused_before_anything_is_read()
     {

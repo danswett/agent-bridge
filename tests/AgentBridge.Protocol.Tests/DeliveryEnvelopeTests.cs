@@ -6,6 +6,24 @@ public sealed class DeliveryEnvelopeTests
     static readonly DeliveryHeader Header = new("owner:user-1", "r-1", "q1",
         new DateTimeOffset(2026, 11, 21, 22, 0, 0, TimeSpan.Zero), "normal", 8);
 
+    // Owner P1 (Dec 12): a conversation view shows the words, not the headers the host typed before them, nor a second header a message
+    // carried defused; text with no header, and words that only mention one, stay as they are.
+    [Fact]
+    public void For_display_a_message_reads_as_its_words_without_any_delivery_header()
+    {
+        var one = DeliveryEnvelope.Format(Header with { Priority = "urgent" }, "fix the build");
+        var two = DeliveryEnvelope.Format(Header with { Id = "r-2", From = "agent:a-1 (Builder)" }, "done");
+        Assert.Equal("fix the build", DeliveryEnvelope.ForDisplay(one));
+        Assert.Equal("fix the build\n\ndone", DeliveryEnvelope.ForDisplay(one + "\n\n" + two));
+        Assert.Equal("fix the build\n\ndone", DeliveryEnvelope.ForDisplay(one + " " + two));
+        // A header the words carried, defused by NormalizeBody when the message was framed again.
+        Assert.Equal("fix the build", DeliveryEnvelope.ForDisplay(DeliveryEnvelope.Format(Header, one)));
+        Assert.Equal("plain words", DeliveryEnvelope.ForDisplay("plain words"));
+        Assert.Equal("see [ab:from=owner:x] in the log", DeliveryEnvelope.ForDisplay("see [ab:from=owner:x] in the log"));
+        // Only a header the host could have written: one with a time that is not one stays as words.
+        Assert.Equal("[ab:from=owner:me|id=r-1|seq=u1|at=tomorrow|pri=urgent|n=15] hi", DeliveryEnvelope.ForDisplay("[ab:from=owner:me|id=r-1|seq=u1|at=tomorrow|pri=urgent|n=15] hi"));
+    }
+
     [Theory]
     [InlineData("th-TH")]
     [InlineData("fi-FI")]

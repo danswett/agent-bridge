@@ -6,5 +6,7 @@
   "      unknown history starts a durable observation clock, never a fabricated merge.",
   "      State is versioned, keyed and atomically updated; warnings repeat no sooner than",
   "      60 minutes. Invalid evidence, corrupt/busy/unwritable state exits 2/HOLD.",
+  "      Optional PullRequests adds overlapping blocker PR counts and exact-head",
+  "      merge-ready-but-unarmed identities; absent details are explicitly unavailable.",
   ""
 ]}

@@ -18,6 +18,9 @@
     <InternalsVisibleTo Include="AgentBridge.Transport.Tests" />
     <!-- The pipe serves requests as a channel does, progress included (ServedRequest). -->
     <InternalsVisibleTo Include="AgentBridge.Local" />
+    <!-- The host composes RelayMessageConnection on its relay socket behind relayMessages.enabled (#5671). -->
+    <InternalsVisibleTo Include="agent-bridge-host" />
+    <InternalsVisibleTo Include="AgentBridge.Host.Tests" />
   </ItemGroup>
 
 </Project>

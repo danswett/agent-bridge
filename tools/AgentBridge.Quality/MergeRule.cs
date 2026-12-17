@@ -19,6 +19,8 @@ sealed class MergeRuleConfig
     public SecurityMarksConfig SecurityMarks { get; set; } = new();
     public CodeQlConfig Codeql { get; set; } = new();
     public List<string> IgnoreWorkflows { get; set; } = [];
+    /// <summary>Workflow files whose runs are left out when they ran main's copy (IgnoredRun).</summary>
+    public List<string> IgnoreWorkflowPaths { get; set; } = [];
     public MainGreenConfig MainGreen { get; set; } = new();
     public Arm64WaiverConfig? Arm64Waiver { get; set; }
     public CodexWaiverConfig? CodexWaiver { get; set; }
@@ -26,6 +28,7 @@ sealed class MergeRuleConfig
     public List<string> SensitivePaths { get; set; } = [];
     public SizeCapConfig? SizeCap { get; set; }
     public OutcomeGuardConfig? OutcomeGuard { get; set; }
+    public AutoArmConfig AutoArm { get; set; } = new();
 
     public static MergeRuleConfig Parse(string yaml)
     {
@@ -37,6 +40,7 @@ sealed class MergeRuleConfig
         var config = deserializer.Deserialize<MergeRuleConfig?>(yaml) ?? throw new FormatException("quality/merge-rule.yml is empty.");
         config.HoldLabels ??= [];
         config.IgnoreWorkflows ??= [];
+        config.IgnoreWorkflowPaths ??= [];
         config.SensitivePaths ??= [];
         config.IndependentReview ??= new();
         config.IndependentReview.Posters ??= [];
@@ -49,6 +53,7 @@ sealed class MergeRuleConfig
         config.MainGreen.Jobs ??= [];
         config.MainGreen.LegFamilies ??= [];
         config.MainGreen.InfraSteps ??= [];
+        config.MainGreen.TrainMayOmit ??= [];
         config.CopilotWaiver ??= new();
         config.CopilotWaiver.Labels ??= [];
         config.CopilotWaiver.OneReviewPaths ??= [];
@@ -69,9 +74,13 @@ sealed class MergeRuleConfig
         if (config.MainGreen.InfraSteps.Any(p => string.IsNullOrWhiteSpace(p.Key)
             || p.Value is null || p.Value.Count == 0 || p.Value.Any(string.IsNullOrWhiteSpace)))
             missing.Add("valid main_green.infra_steps");
+        if (config.MainGreen.TrainMayOmit.Any(n => n is null || !n.Contains(" (", StringComparison.Ordinal) || !config.MainGreen.Jobs.Contains(n, StringComparer.Ordinal)))
+            missing.Add("valid main_green.train_may_omit");
         if (config.MainGreen.RelianceRecordFrom is { } recordFrom && !DateTimeOffset.TryParse(recordFrom, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out _))
             missing.Add("valid main_green.reliance_record_from");
         if (config.SensitivePaths.Count == 0) missing.Add("sensitive_paths");
+        if (config.IgnoreWorkflowPaths.Any(p => p is null || !System.Text.RegularExpressions.Regex.IsMatch(p, @"\A\.github/workflows/[\w.-]+\.ya?ml\z") || p.Contains("..", StringComparison.Ordinal)))
+            missing.Add("valid ignore_workflow_paths");
         // With nowhere to read the second review from, one review would stand in for two on a
         // sensitive change, so the config refuses to load rather than guess.
         if (string.IsNullOrWhiteSpace(config.CopilotWaiver.SecondReview))
@@ -85,6 +94,7 @@ sealed class MergeRuleConfig
             throw new FormatException("codex_waiver needs CODEX_WAIVER and a description with no surrounding spaces.");
         config.SizeCap?.Validate();
         config.OutcomeGuard?.Validate();
+        (config.AutoArm ??= new()).Validate(config);
         return config;
     }
 
@@ -119,6 +129,8 @@ sealed class MainGreenConfig
     public List<string> Jobs { get; set; } = [];
     public List<List<string>> LegFamilies { get; set; } = [];
     public Dictionary<string, List<string>> InfraSteps { get; set; } = [];
+    /// <summary>Pinned matrix legs a push run may leave out while the AB_CI_RELEASE_TRAIN variable is "true", when another leg of their family ran (design §3.10). Present, they count as before.</summary>
+    public List<string> TrainMayOmit { get; set; } = [];
     /// <summary>When main's plan job began recording what each run relied on (#2454): a run created from then on with no record holds main, never "relied on nothing". Unset: relied on nothing.</summary>
     public string? RelianceRecordFrom { get; set; }
 }
@@ -180,7 +192,7 @@ sealed record MainFact(string State, string Reason)
 }
 
 /// <summary>A commit status on the head: GitHub keeps every one posted, newest last by time.</summary>
-sealed record StatusFact(string Context, string State, string? Description, string? Creator, DateTimeOffset CreatedAt);
+sealed record StatusFact(string Context, string State, string? Description, string? Creator, DateTimeOffset CreatedAt, string? TargetUrl = null);
 
 /// <summary>
 /// A submitted review. <c>IsBot</c> is GraphQL's typename, which no user account can claim.
@@ -326,9 +338,9 @@ static class MergeRule
         // independent review's success receipt on the head is the review requirement, and Copilot's
         // review is an optional extra. A change that needs that review needs a second one too, from
         // another model family, unless every sensitive file it touches is one that one review is
-        // enough for. A completed Copilot review is that other family (Quality's choice on #962,
-        // option a), and a Copilot error or timeout is not a verdict either way. The copilot-waived
-        // label is still accepted in the config but changes nothing.
+        // enough for. A completed Copilot review is never that other family (#2677, replacing
+        // Quality's choice on #962, option a). The copilot-waived label is still accepted in the
+        // config but changes nothing.
         var oneReview = config.CopilotWaiver.OneReviewPaths.Select(p => new Glob(p, ignoreCase: true)).ToList();
         var needsSecond = marked || (pr.FullyRead && (!pr.FilesComplete || sensitive.Any(f => !oneReview.Any(g => g.IsMatch(f)))));
         // A reviewer's failure in the second context blocks below whatever else is on the head
@@ -341,9 +353,9 @@ static class MergeRule
             && receipt is { State: "success" } && ModelFamily.IsMatch(receipt.Description ?? "")
             && second is { State: "success" } && string.Equals(second.Description, owner.Description, StringComparison.Ordinal);
         var families = realFamilies || ownerWaived;
-        // Copilot never replaces the first receipt; it only stands in for the second.
+        // Copilot never replaces either receipt (AGENTS.md rule 4: Copilot NEVER counts as a family).
         var waived = receipt?.State == "success"
-            && (!needsSecond || copilot || (second?.State == "success" && families));
+            && (!needsSecond || (second?.State == "success" && families));
         if (!waived)
         {
             if (receipt?.State == "success" && second?.State != "success")
@@ -443,12 +455,12 @@ static class MergeRule
             .Distinct(StringComparer.Ordinal).ToList();
     }
 
-    static bool MarkedSecurity(MergeRuleConfig config, PullRequestFacts pr) =>
+    internal static bool MarkedSecurity(MergeRuleConfig config, PullRequestFacts pr) =>
         (config.SecurityMarks.TitlePrefix.Length > 0 && pr.Title.TrimStart().StartsWith(config.SecurityMarks.TitlePrefix, StringComparison.OrdinalIgnoreCase))
         || pr.Labels.Any(l => config.SecurityMarks.Labels.Contains(l, StringComparer.OrdinalIgnoreCase));
 
     /// <summary>The newest status in this context on the head from one of the review posters.</summary>
-    static StatusFact? LatestReceipt(MergeRuleConfig config, PullRequestFacts pr, string context) =>
+    internal static StatusFact? LatestReceipt(MergeRuleConfig config, PullRequestFacts pr, string context) =>
         string.IsNullOrWhiteSpace(context) ? null : pr.Statuses
             .Where(s => s.Context == context
                 && s.Creator is not null && config.IndependentReview.Posters.Contains(s.Creator, StringComparer.OrdinalIgnoreCase))
