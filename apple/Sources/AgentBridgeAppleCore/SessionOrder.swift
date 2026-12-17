@@ -396,9 +396,9 @@ public final class SessionOrder {
 
 // MARK: - Groups (#767), rule for rule src/AgentBridge.App.Core/SessionGroups.cs
 
-extension SessionOrder {
+public extension SessionOrder {
     /// The groups, in the order they were made.
-    public var groups: [SessionGroup] {
+    var groups: [SessionGroup] {
         groupRegisters.keys.compactMap { id in
             guard let group = groupRegisters[id], !group.tombstone, Self.usable(group.value),
                   let name = group.value else { return nil }
@@ -407,14 +407,14 @@ extension SessionOrder {
     }
 
     /// A row's group; nil (Sessions) when it has none, or its group was deleted.
-    public func groupOf(_ key: String) -> String? {
+    func groupOf(_ key: String) -> String? {
         guard let member = memberRegisters[key], !member.tombstone, let id = member.value,
               let group = groupRegisters[id], !group.tombstone, Self.usable(group.value) else { return nil }
         return id
     }
 
     /// How many of the rows the last arrange showed unpinned are in each group.
-    public func groupCounts() -> [String: Int] {
+    func groupCounts() -> [String: Int] {
         var counts = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, 0) })
         for key in shownSessions {
             if let id = groupOf(key) {
@@ -424,7 +424,7 @@ extension SessionOrder {
         return counts
     }
 
-    static func usable(_ name: String?) -> Bool {
+    internal static func usable(_ name: String?) -> Bool {
         guard let name else { return false }
         return !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && name.unicodeScalars.count <= 40
     }
@@ -432,7 +432,7 @@ extension SessionOrder {
     /// A name trimmed and checked: 1 to 40 characters, not a section's, and not another group's
     /// ignoring case. except: the group being renamed.
     @discardableResult
-    public func validateGroupName(_ name: String, except: String? = nil) throws -> String {
+    func validateGroupName(_ name: String, except: String? = nil) throws -> String {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean.unicodeScalars.count <= 40 else { throw SessionGroupError.nameLength }
         let taken = ["Pinned", "Sessions", "Ended"] + groups.filter { $0.id != except }.map(\.name)
@@ -444,7 +444,7 @@ extension SessionOrder {
 
     /// A new group, listed after the others. Returns its id.
     @discardableResult
-    public func createGroup(_ name: String) throws -> String {
+    func createGroup(_ name: String) throws -> String {
         let clean = try validateGroupName(name)
         guard groups.count < Self.maxGroups else { throw SessionGroupError.tooManyGroups }
         let id = UUID().uuidString.lowercased()
@@ -453,7 +453,7 @@ extension SessionOrder {
         return id
     }
 
-    public func renameGroup(_ id: String, to name: String) throws {
+    func renameGroup(_ id: String, to name: String) throws {
         try requireGroup(id)
         try write(member: false, id, validateGroupName(name, except: id))
         save()
@@ -461,7 +461,7 @@ extension SessionOrder {
 
     /// Puts a row in a group, or in none (nil). A row that changes group goes to the top of the
     /// unpinned rows, as a new one does.
-    public func setGroup(_ key: String, _ id: String?) throws {
+    func setGroup(_ key: String, _ id: String?) throws {
         guard !key.isEmpty else { throw SessionGroupError.emptyKey }
         if let id {
             try requireGroup(id)
@@ -477,7 +477,7 @@ extension SessionOrder {
     }
 
     /// Its unpinned members return together to the top of the rest, in their order.
-    public func deleteGroup(_ id: String) throws {
+    func deleteGroup(_ id: String) throws {
         try requireGroup(id)
         let members = memberRegisters.keys.filter { groupOf($0) == id }
         let lifted = Set(members)
@@ -491,11 +491,11 @@ extension SessionOrder {
     }
 
     /// Collapse is this device's (session-order-roaming.md §3), never in the group registers.
-    public func isGroupCollapsed(_ id: String) -> Bool {
+    func isGroupCollapsed(_ id: String) -> Bool {
         state.collapsedGroups.contains(id) && groups.contains { $0.id == id }
     }
 
-    public func setGroupCollapsed(_ id: String, _ collapsed: Bool) throws {
+    func setGroupCollapsed(_ id: String, _ collapsed: Bool) throws {
         try requireGroup(id)
         state.collapsedGroups.removeAll { $0 == id }
         if collapsed {
