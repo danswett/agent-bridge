@@ -190,7 +190,7 @@ the app offers it the same way, as "The Slipgates agent hook failed" with `Compo
 **Shipped exception ([#6741](https://github.com/danswett/agent-bridge/issues/6741),
 owner P0, December 10).** When the start-up recovery dialog opens, the unchanged
 structured recovery projection (version, stage, times, allowlisted exception type,
-HResult; no frames or log text) is sent once with no click, and closing the dialog
+HResult; no log text; from December 16 the closed frames below) is sent once with no click, and closing the dialog
 does not cancel it. The dialog says it is being sent, or why it was not.
 Durable custody now stores that exact projection before marker cleanup, under the
 profile's run directory: three reports, at most 16 KiB each / 48 KiB total, oldest
@@ -230,11 +230,27 @@ agents, hooks and remote devices cannot enable it or broaden it.
 
 Automatic reports use a strict versioned crash-only projection through the same
 encrypted sender. No raw log tail, note, image, session turn or identifier from
-the general collector is attached. Automatic projection excludes all stack frames,
-including trusted ones, matching
-the optional-diagnostics privacy boundary in
-[Observability](../design.md#510-observability-required-decided-2026-10-27).
-Closed frames remain local or part of a manually previewed report only.
+the general collector is attached.
+
+**Frames in the automatic payload (owner ruling, December 16,
+[#7765](https://github.com/danswett/agent-bridge/issues/7765)).** Until then the automatic
+projection excluded all stack frames, trusted ones included, and every crash group reached
+triage as a type and a code with nothing to tell two apart. The projection now carries
+`Frames`: at most 20 entries, each either the name of one of the product's own methods
+(`AgentBridge.<Type>.<Method>`) or `[external]` for a run of anything else. `CrashFrames`
+names a frame by identity only: its method is declared in an assembly the process handed
+over as its own (the journal's `JournalIdentifiers.Trust`), and the name is that
+type's and method's metadata name. The exception's message, data, `ToString` and stack
+text are never read and no file or line is looked up, so no path, argument, prompt or
+title can be in one. Inner exceptions' frames follow the outer one's within the same 20.
+Nothing is parsed out of the legacy crash string. Read back from the run marker on the next
+start, which may be another version whose own names differ, each entry is checked again by
+grammar and anything else becomes `[external]`; a stored or outgoing bundle whose `Frames`
+is not exactly that is refused. `Frames` is optional when read, so reports stored before it
+stay valid, and it is written only for a crash, never a hang or an unclean exit. The row a
+person reads under "What's included", and the Settings line, say that method names are sent.
+The [Observability](../design.md#510-observability-required-decided-2026-10-27) diagnostics
+tier is unchanged: its events still carry no exception text and no frames.
 The local incident key stays local; only the feedback bundle's random transport
 identity leaves the device. Keep the existing structured recovery projection
 unchanged until an explicit, reviewed schema extension adds other sources.
@@ -305,8 +321,9 @@ for encrypted-upload retention, private plaintext deletion, provider residuals
 and access; seven-day local retention is not a promise of server-side erasure.
 Compliance's lawful-basis and notice review under
 [the tester guide](https://github.com/danswett/agent-bridge/issues/744) must cover
-automatic crash reporting before enablement. The manual attachment notice must
-distinguish locally retained closed frames from the frame-free automatic payload.
+automatic crash reporting before enablement. The notice must say that the automatic
+payload names the product's own methods the error passed through (#7765), and nothing
+else of the error.
 Only fixed outcome codes, counts and durations enter logs or alerts. No report
 content enters agent context, shell output, CI artifacts or public issues.
 
@@ -379,7 +396,7 @@ Use focused test files in the existing test project corresponding to each owner.
     lost response and process-boundary reconciliation. No auto coordinator yet.
 11. **Strict crash projections.** New feedback crash projection/validator,
     sender allowlist, inbox schema acceptance and focused schema tests,
-    depending on slices 1 and 10. Prove frame-free automatic payload, manually
+    depending on slices 1 and 10. Prove the automatic payload's frames are closed names only (#7765), manually
     reviewed closed shapes, unknown-schema refusal and no generic-collector
     fallback. Coordinate with the feedback owner; no recipient/key provisioning.
 12. **Bounded send coordinator.** New App.Core coordinator/quota store and fake
