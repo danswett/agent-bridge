@@ -49,8 +49,8 @@ public sealed class ClaudeStreamJsonAdapterTests
     {
         var n = await Ready();
         Assert.Equal((true, false, Session, null), (n.Capabilities.Allows(Cap.Append) && n.Capabilities.Allows(Cap.NextTurn),
-            new[] { Cap.Steer, Cap.NextEligibleBoundary, Cap.CancelTurn, Cap.CancelScope, Cap.Answer, Cap.Questions, Cap.KeyedIdempotence }.Any(n.Capabilities.Allows), adapter.SessionId, n.Snapshot.TurnId));
-        Assert.Equal(("deferred:claude-steer", "deferred:claude-cancel", "deferred:claude-questions"), (n.Capabilities.Declared[Cap.Steer].Reason, n.Capabilities.Declared[Cap.CancelTurn].Reason, n.Capabilities.Declared[Cap.Questions].Reason));
+            new[] { Cap.Steer, Cap.CancelTurn, Cap.CancelScope, Cap.Answer, Cap.Questions, Cap.KeyedIdempotence }.Any(n.Capabilities.Allows), adapter.SessionId, n.Snapshot.TurnId));
+        Assert.Equal(("claude:no-turn-on-the-wire", "deferred:claude-cancel", "deferred:claude-questions"), (n.Capabilities.Declared[Cap.Steer].Reason, n.Capabilities.Declared[Cap.CancelTurn].Reason, n.Capabilities.Declared[Cap.Questions].Reason));
         foreach (var refused in new[] { await adapter.SteerAsync(Env("now"), default).WaitAsync(Within), await adapter.AnswerAsync(Guid.NewGuid(), Env("yes"), default).WaitAsync(Within),
             await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, A, 0, CancelScope.Turn, default).WaitAsync(Within), await adapter.SendAsync(Env("", pad: 256 * 1024 + 1), default).WaitAsync(Within) })
         {
