@@ -18,7 +18,8 @@ Moving the browser legs takes ~52 job-minutes a run off the hosted pool. Hosted 
 ## Scope
 
 - **On these runners:** `pwa-ui`'s Chromium and WebKit legs only. They need no Docker, no secrets and no service of their own, only npm, Playwright and its browsers.
-- **Stay hosted:** `product (ubuntu-latest)`, `ha-integration` and `pwa-e2e` (Docker, dev stack), `light`, `plan`, the gate and delivery jobs, and everything that ships. A job that needs a secret never runs here.
+- **Stay hosted:** `ha-integration` and `pwa-e2e` (Docker, dev stack), `plan`, the gate and delivery jobs, and everything that ships. A job that needs a secret never runs here.
+- **Since moved (VM7's WSL pool, not these VMs):** Ubuntu product shards 2-4, admitted by idle count, and, on a push to main only, `light-node`, `light-dotnet` and `light-pwa`, unadmitted (Engineering ruling, Dec 14). Both follow `AB_CI_LINUX_PRODUCT`; see [ci-runners.md](ci-runners.md#light-jobs-on-ab-ci-linux).
 
 ## Machines
 
