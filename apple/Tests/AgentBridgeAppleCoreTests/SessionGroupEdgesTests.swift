@@ -35,6 +35,7 @@ private final class TestClock {
     func advance(hours: Int64 = 0, days: Int64 = 0, ms more: Int64 = 0) {
         ms += (days * 24 + hours) * 3_600_000 + more
     }
+
     func make(_ store: EdgeStore) -> SessionOrder {
         SessionOrder(storage: store) { Date(timeIntervalSince1970: Double(self.ms) / 1000) }
     }
@@ -216,7 +217,7 @@ func incompleteSnapshotsDoNotExpireMembersThatHaveNotArrivedYet(reload: Bool) th
     #expect(order.groups.count == 1)
 }
 
-// Windows also checks a seen turn rides the daily save; Apple has no seen turns yet.
+/// Windows also checks a seen turn rides the daily save; Apple has no seen turns yet.
 @Test(arguments: [false, true])
 func listingStampsThrottleSavesButKeepExactRetentionInMemoryAndAfterFlush(reload: Bool) throws {
     let (store, clock) = (EdgeStore(), TestClock())
