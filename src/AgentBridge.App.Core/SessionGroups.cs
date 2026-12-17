@@ -113,8 +113,10 @@ public sealed class SessionGroups
 
     void Write(Dictionary<string, GroupRegister> map, string key, string? value, bool tombstone = false)
     {
-        var counter = checked(groups.Values.Concat(membership.Values).Select(r => r.Counter).DefaultIfEmpty().Max() + 1);
-        map[key] = new(value, counter, deviceTag, tombstone);
+        // Number past every register this device holds, staged ones included, so the edit outlives a staged record's batch.
+        var counter = NextCounter?.Invoke() ?? checked(groups.Values.Concat(membership.Values).Select(r => r.Counter).DefaultIfEmpty().Max() + 1);
+        int? day = tombstone ? (int)(time.GetUtcNow().ToUnixTimeMilliseconds() / 86400000) : null;
+        map[key] = new(value, counter, deviceTag, tombstone, day);
     }
 
     public string Create(string name)

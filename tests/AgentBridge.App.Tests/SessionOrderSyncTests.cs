@@ -102,6 +102,39 @@ public sealed class SessionOrderSyncTests : IDisposable
     }
 
     [Fact]
+    public async Task A_group_edit_made_while_a_record_is_staged_survives_the_batch_and_counts_as_own()
+    {
+        var server = new OrderSyncTests.Relay();
+        Device one = new(server), two = new(server);
+        var id = one.Order.Groups.Create("Builds");
+        await one.Sync.Push();
+        await two.Sync.Pull();
+        two.Sync.ReleaseBatch();
+        one.Order.Groups.Rename(id, "CI");
+        one.Order.Groups.Rename(id, "Nightly");
+        await one.Sync.Push();
+        await two.Sync.Pull();
+        var own = two.Own;
+        two.Order.Groups.Rename(id, "Mine");
+        Assert.Equal(own + 1, two.Own);
+        two.Sync.ReleaseBatch();
+        Assert.Equal([new SessionGroup(id, "Mine")], two.Order.Groups.Items);
+        await two.Sync.Push();
+        await one.Sync.Pull();
+        one.Sync.ReleaseBatch();
+        Assert.Equal([new SessionGroup(id, "Mine")], one.Order.Groups.Items);
+
+        var before = (int)(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 86400000);
+        own = one.Own;
+        one.Order.Groups.Delete(id);
+        var after = (int)(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 86400000);
+        Assert.Equal(own + 1, one.Own);
+        await one.Sync.Push();
+        var day = (int)(await server.Remote())["x"]!["g"]![id]![2]!.GetValue<double>();
+        Assert.InRange(day, before, after);  // the delete's own day, not the store's fallback (20000)
+    }
+
+    [Fact]
     public async Task The_stored_record_survives_a_reload_staged_part_included()
     {
         var path = Path.Combine(folder, "order.json");
