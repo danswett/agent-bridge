@@ -55,6 +55,8 @@ public sealed class RosterOptions
     public IRosterStore? Store { get; set; }
     // Test only: the device log's store, likewise.
     public IRosterStore? DevicesStore { get; set; }
+    // Test only: the session registry's snapshot store (RegistrySnapshot.cs); else the azure backend's Container.
+    public IRosterStore? RegistryStore { get; set; }
 }
 
 // A machine the account has had: always a host, the only kind recorded.
@@ -129,11 +131,12 @@ public sealed class MemoryRosterStore : IRosterStore
 public sealed class AzureRosterStore : IRosterStore
 {
     // A roster of 64 machines is about 10 KiB; anything far bigger was not written by a relay.
-    const long MaxBytes = 256 * 1024;
+    readonly long MaxBytes;
     readonly BlobContainerClient container;
 
-    public AzureRosterStore(RosterOptions o, string? containerName = null)
+    public AzureRosterStore(RosterOptions o, string? containerName = null, long maxBytes = 256 * 1024)
     {
+        MaxBytes = maxBytes;
         TokenCredential credential = string.IsNullOrEmpty(o.ManagedIdentityClientId)
             ? new DefaultAzureCredential()
             : new ManagedIdentityCredential(ManagedIdentityId.FromUserAssignedClientId(o.ManagedIdentityClientId));

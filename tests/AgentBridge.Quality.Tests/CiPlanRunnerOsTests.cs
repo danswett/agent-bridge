@@ -7,14 +7,14 @@ public sealed class CiPlanRunnerOsTests
 
     static string Workflow(string runner, string os) => $$$"""
         concurrency:
-          group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && 'ci-main' || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
+          group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
           cancel-in-progress: ${{ github.event_name == 'pull_request' }}
         jobs:
           plan:
             outputs:
               whole-ring: ${{ steps.whole-ring.outputs.whole-ring }}
               suites: ${{ steps.select.outputs.suites }}
-              product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && (github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
+              product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
               product: ${{ steps.select.outputs.product }}
               app: ${{ steps.select.outputs.app }}
             steps:

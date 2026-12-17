@@ -158,7 +158,7 @@ public sealed class RegistryContractTests
         record["truncated"] = true; record["total"] = 65; record["sig"] = new string('s', 256);
         var sessions = record["sessions"]!.AsArray();
         sessions.Clear();
-        for (var i = 0; i < RosterFields.MaxSessions; i++)
+        for (var i = 0; i < 64; i++)
         {
             sessions.Add(new JsonObject
             {

@@ -26,7 +26,7 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
         service = MakeService();
     }
 
-    SessionService MakeService()
+    SessionService MakeService(Func<bool>? restrictionsOff = null)
     {
         var titles = new SessionTitles(fixture.Root);
         source.DisplayTitle = titles.Get;
@@ -35,6 +35,7 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
             SessionTitles = titles,
             FleetNames = new AgentBridge.Host.Fleet.FleetNames(fixture.Root),
             Time = fixture.Time,
+            RestrictionsOff = restrictionsOff,
         };
     }
 
@@ -54,6 +55,46 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
     });
 
     public async Task DisposeAsync() { await source.DisposeAsync(); fixture.Dispose(); }
+
+    [Fact]
+    public async Task A_headless_session_reads_as_its_fleet_name_and_a_console_one_keeps_its_own_title()
+    {
+        var owned = false;
+        var names = new AgentBridge.Host.Fleet.FleetNames(fixture.Root);
+        source.FleetTitle = names.HeadlessTitle(_ => owned);
+        Assert.True(names.TryNameNew(source, Id, "SG Headless Pilot 4"));
+        await source.RefreshAsync();
+        Assert.Equal("Served session", source.Get(Id)!.Title);
+        owned = true;
+        names.Rename(source, JsonSerializer.SerializeToElement(new { id = Id, name = "SG Headless Pilot 5" }));
+        await WaitForTitle("SG Headless Pilot 5");
+        // Inbox-owned stays so: kept once seen. A cleared fleet name gives the agent's title back.
+        owned = false;
+        names.Rename(source, JsonSerializer.SerializeToElement(new { id = Id, name = "SG Headless Pilot 6" }));
+        await WaitForTitle("SG Headless Pilot 6");
+        names.Rename(source, JsonSerializer.SerializeToElement(new { id = Id, name = "" }));
+        await WaitForTitle("Served session");
+        Assert.Null(source.Get(Id)!.NamedTitle);
+
+        async Task WaitForTitle(string title)
+        {
+            for (var i = 0; i < 200 && source.Get(Id)!.Title != title; i++) { await Task.Delay(10); }
+            Assert.Equal(title, source.Get(Id)!.Title);
+        }
+    }
+
+    [Fact]
+    public async Task A_session_its_Copilot_named_keeps_that_name_as_its_title()
+    {
+        var dir = Path.Combine(fixture.CopilotHome, "session-state", Id);
+        File.AppendAllText(Path.Combine(dir, "workspace.yaml"), "user_named: true\n");
+        await source.RefreshAsync();
+        var names = new AgentBridge.Host.Fleet.FleetNames(fixture.Root);
+        source.FleetTitle = names.HeadlessTitle(_ => true);
+        Assert.True(names.TryNameNew(source, Id, "SG Headless Pilot 4"));
+        await source.RefreshAsync();
+        Assert.Equal(("Served session", "Served session"), (source.Get(Id)!.Title, source.Get(Id)!.NamedTitle));
+    }
 
     [Theory]
     [InlineData(CallerKind.App)]
@@ -202,11 +243,14 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
         public TaskCompletionSource Closing { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task Closed => Closing.Task;
         readonly System.Threading.Channels.Channel<Session> sessions = System.Threading.Channels.Channel.CreateUnbounded<Session>();
+        // Every session event is queued, and an upsert from before a change can still be ahead of it (#7736): skip to the
+        // expected title, failing if it does not arrive in 10 s.
         public async Task ReadSession(string? title)
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            var session = await sessions.Reader.ReadAsync(timeout.Token);
-            Assert.Equal(title, session.DisplayTitle);
+            var last = "(no event)";
+            try { while ((last = (await sessions.Reader.ReadAsync(timeout.Token)).DisplayTitle) != title) { } }
+            catch (OperationCanceledException) { Assert.Fail($"no session event titled {title ?? "(none)"} in 10 s; the last was {last ?? "(none)"}"); }
         }
         public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default)
         {

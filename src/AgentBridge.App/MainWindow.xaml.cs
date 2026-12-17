@@ -106,7 +106,7 @@ public sealed partial class MainWindow : Window
             s.PropertyChanged += (_, _) => DrawSettingsDot(s);
             DrawSettingsDot(s);
             // The first launch with no agent set up opens on Get started (#384).
-            s.GuideWanted += () => DispatcherQueue.TryEnqueue(() => ShowPage("settings"));
+            s.GuideWanted += () => DispatcherQueue.TryEnqueueGuarded(() => ShowPage("settings"));
         }
         SessionsView.ViewModel = viewModel;
         SessionsView.Launch = launch;
@@ -145,7 +145,7 @@ public sealed partial class MainWindow : Window
     void AnnounceUpdate() => AnnounceLive(UpdateReady);
 
     void AnnounceLive(UIElement region) =>
-        DispatcherQueue.TryEnqueue(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(region)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
+        DispatcherQueue.TryEnqueueGuarded(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(region)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
 
     // The Updating screen (#1167) takes the window's content: the rail and the pages under it are
     // collapsed, out of reach of Tab and a screen reader as well as the pointer, and search is
@@ -249,8 +249,49 @@ public sealed partial class MainWindow : Window
         TryShowRecovery();
     }
 
+    // #2756: the other architecture's build, said once on an interactive start when the window is in front; the recovery
+    // offer waits behind it. Continue anyway is the default, and nothing is stopped or blocked either way.
+    readonly StartupNotice<ArchitectureCheck.Mismatch> architectureNotices = new();
+    Action? architectureAnswered;
+
+    internal void OfferArchitectureNotice(ArchitectureCheck.Mismatch notice, Action answered)
+    {
+        architectureAnswered = answered;
+        architectureNotices.Offer(notice);
+        TryShowRecovery();
+    }
+
+    async Task ShowArchitectureNoticeAsync(ArchitectureCheck.Mismatch notice, XamlRoot root)
+    {
+        var answered = false;
+        var dialog = new ContentDialog
+        {
+            XamlRoot = root,
+            Title = "This build is for a different kind of PC",
+            Content = new TextBlock { Text = notice.Message, TextWrapping = TextWrapping.Wrap },
+            PrimaryButtonText = notice.Button,
+            CloseButtonText = "Continue anyway",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        try
+        {
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary) { _ = Windows.System.Launcher.LaunchUriAsync(notice.Installer); }
+            answered = true;
+            architectureAnswered?.Invoke();
+        }
+        catch (Exception e) when (e is COMException or InvalidOperationException) { AppLog.Write($"architecture notice: cannot open dialog: {e.GetType().Name}"); }
+        finally { architectureNotices.Closed(notice, answered)?.Invoke(); }
+    }
+
     internal void TryShowRecovery()
     {
+        if (Root.XamlRoot is { } at && architectureNotices.Take(IsInFront && !closed && !feedbackDialogOpen
+            && VisualTreeHelper.GetOpenPopupsForXamlRoot(at).Count == 0) is { } notice)
+        {
+            _ = ShowArchitectureNoticeAsync(notice, at);
+            return;
+        }
+        if (architectureNotices.Showing) { return; }
         if (createRecoveryDialog is { } create
             && Root.XamlRoot is { } root
             && recoveryOffer.Take(IsInFront, !closed && !feedbackDialogOpen
@@ -268,6 +309,7 @@ public sealed partial class MainWindow : Window
     internal async Task<bool> ShowFeedbackAsync(Func<FeedbackDialog>? create = null)
     {
         if (feedbackDialogOpen) { return false; }
+        if (architectureNotices.Defer(() => _ = ShowFeedbackAsync(create))) { return false; }
         if (Root.XamlRoot is not { } root) { feedbackWhenLoaded |= create is null; return false; }
         feedbackDialogOpen = true;
         var opened = false;
@@ -293,10 +335,18 @@ public sealed partial class MainWindow : Window
         GrantsPane.Opened();
     }
 
+    // Where something may be typed that no session card keeps (#7004): Launch, Settings, Grants, any dialog,
+    // flyout or menu open, or a text box with words in it that has the focus.
+    internal bool EditorOpen => page is "launch" or "settings" || GrantsPane.Visibility == Visibility.Visible || feedbackDialogOpen || SettingsPane.HasDraft
+        || Content?.XamlRoot is { } root && (Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Count > 0
+            || Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(root) is TextBox { Text.Length: > 0 } or AutoSuggestBox { Text.Length: > 0 } or PasswordBox { Password.Length: > 0 } or RichEditBox);
+    string? page;
+
     void OnNavigate(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
         GrantsPane.Visibility = Visibility.Collapsed;
         var tag = (args.SelectedItem as NavigationViewItem)?.Tag as string;
+        page = tag;
         SessionsView.Visibility = Ui.Show(tag == "sessions");
         SyncSessionsOnScreen();
         MachinesPage.Visibility = Ui.Show(tag == "machines");
@@ -332,7 +382,33 @@ public sealed partial class MainWindow : Window
         if (ViewModel.Settings is { Busy: false } s) { _ = s.CheckForUpdatesAsync(); }
     }
     void OnCheckMachine(object sender, RoutedEventArgs e) => RowOf(sender)?.Update?.Check();
-    void OnInstallMachine(object sender, RoutedEventArgs e) => RowOf(sender)?.Update?.Install();
+    async void OnInstallMachine(object sender, RoutedEventArgs e)
+    {
+        if (RowOf(sender)?.Update is { } update) { await ViewModel.InstallMachineUpdateNowAsync(update, ConfirmMachineUpdateAsync); }
+    }
+
+    async Task<bool> ConfirmMachineUpdateAsync(MachineUpdateNowPrompt prompt)
+    {
+        var sheet = prompt.Sheet ?? throw new InvalidOperationException("The update confirmation is no longer available.");
+        var lines = sheet.Sessions.Select(s => $"{s.Name}: {s.State}")
+            .Concat(new[] { sheet.More, sheet.Unknown, sheet.Pause, sheet.Warn, sheet.Policy }.OfType<string>());
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Root.XamlRoot,
+            Title = sheet.Title,
+            Content = new TextBlock { Text = string.Join("\n", lines), TextWrapping = TextWrapping.Wrap },
+            PrimaryButtonText = UpdateNowWords.ConfirmButton,
+            CloseButtonText = UpdateNowWords.CancelButton,
+            DefaultButton = ContentDialogButton.Close,
+        };
+        System.ComponentModel.PropertyChangedEventHandler withdrawn = (_, _) =>
+        {
+            if (prompt.Cancelled) { DispatcherQueue.TryEnqueueGuarded(dialog.Hide); }
+        };
+        prompt.PropertyChanged += withdrawn;
+        try { return !prompt.Cancelled && await dialog.ShowAsync() == ContentDialogResult.Primary; }
+        finally { prompt.PropertyChanged -= withdrawn; }
+    }
     void OnDiagnoseMachine(object sender, RoutedEventArgs e) => RowOf(sender)?.Diagnosis?.Diagnose();
     void OnCopyMachineDiagnosis(object sender, RoutedEventArgs e) => RowOf(sender)?.Diagnosis?.Copy(text => MarkdownView.PutText(text));
     void OnCloseMachineDiagnosis(object sender, RoutedEventArgs e)
@@ -459,7 +535,7 @@ public sealed partial class MainWindow : Window
     // in dcomp.dll: an access violation on x64, a CFG fail fast on Arm64, with no managed
     // exception. With the theme left Legacy, that handler paints nothing.
     void OnColorValuesChanged(Windows.UI.ViewManagement.UISettings sender, object args) =>
-        ui.TryEnqueue(PaintCaptionButtons);
+        ui.TryEnqueueGuarded(PaintCaptionButtons);
 
     internal void PaintCaptionButtons()
     {
@@ -509,9 +585,53 @@ public sealed partial class MainWindow : Window
         if (p.PreferredMinimumHeight != h) { p.PreferredMinimumHeight = h; }
     }
 
-    void Place()
+    // A layout cycle in this run (HOME P0, Dec 14): a saved place and size drove one at every start, leaving the window
+    // blank. Once a run, the window goes to the first start's place and size on the display it opens on, which LayoutReset
+    // also gives the next start. Queued, never inside the failed layout pass.
+    bool placedAfterCycle;
+
+    internal void LayoutCycled()
     {
-        var saved = WindowPlacement.Load(placementFile);
+        RelayoutAfterCycle();
+        if (placedAfterCycle || placementFile is null) { return; }
+        placedAfterCycle = true;
+        DispatcherQueue.TryEnqueueGuarded(DispatcherQueuePriority.Low, () =>
+        {
+            // Never shown or restored for this: a hidden or minimised window waits for a later cycle.
+            if (!AppWindow.IsVisible || AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized })
+            {
+                placedAfterCycle = false;
+                return;
+            }
+            if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Maximized } p) { p.Restore(activateWindow: false); }
+            Place(null);
+            AppLog.Write("layout cycle: the window was placed at its first start's size");
+        });
+    }
+
+    void Place() => Place(WindowPlacement.Load(placementFile));
+
+    // MITIGATION (#7529): a cycle abandons the layout pass it was raised in, and may leave nothing to ask for another, so a
+    // window resized in that pass could keep drawing only the part laid out before it (the rest black). Once the failed
+    // pass has gone, the whole window is measured and arranged again.
+    bool relayoutQueued;
+
+    void RelayoutAfterCycle()
+    {
+        if (relayoutQueued) { return; }
+        relayoutQueued = true;
+        DispatcherQueue.TryEnqueueGuarded(DispatcherQueuePriority.Low, () =>
+        {
+            relayoutQueued = false;
+            if (Content is not UIElement root) { return; }
+            root.InvalidateMeasure();
+            root.InvalidateArrange();
+            AppLog.Write("layout cycle: the window is laid out again");
+        });
+    }
+
+    void Place(WindowPlacement? saved)
+    {
         var areas = DisplayArea.FindAll();
         var displays = new List<Display>();
         for (var i = 0; i < areas.Count; i++) { displays.Add(Of(areas[i])); }
@@ -552,7 +672,7 @@ public sealed partial class MainWindow : Window
         saveSoon.Start();
     }
 
-    void OnSaveSoon(DispatcherQueueTimer sender, object args) => SavePlacement();
+    void OnSaveSoon(DispatcherQueueTimer sender, object args) => UiCallbacks.Guard.Run(SavePlacement);
 
     // Also on hiding to the tray and on quitting.
     internal void SavePlacement()

@@ -191,7 +191,43 @@ public sealed partial class MainViewModel
     public bool HasEnded => Ended.Count > 0;
     public string EndedHeader => $"Ended · {Ended.Count}";
 
-    public string KeyOf(SessionCardViewModel card) => CardKey(owner.TryGetValue(card, out var m) ? m.Key : Machine.LocalKey, card.Id);
+    public string KeyOf(SessionCardViewModel card) => keys.TryGetValue(card, out var key) ? key : CardKey(Machine.LocalKey, card.Id);
+
+    // Each owned card's key, made once: the list asks for it of every row on each arrangement (#6831).
+    readonly Dictionary<SessionCardViewModel, string> keys = [];
+
+    // An update to a row already listed that changes nothing the list is arranged by leaves the rest
+    // alone: arranging walked every row on each update, on the UI thread, which hung it with
+    // hundreds of busy sessions (#6831). Only in Your order, where nothing a host sends moves a row,
+    // with its machine's list read and Needs you's filter off; not when its question (what a
+    // collapsed group and its header show) or its unread dot changed, nor when what the list last
+    // drew is out of date (a header's focus, the open row, a move held while someone typed).
+    bool Unmoved(Machine m, SessionCardViewModel card, AgentBridge.Protocol.Session was)
+    {
+        if (Order.Sort != SessionSort.Yours || Order.Sort != toldSort || !Live(m) || needsYouFilter || WantsNewFocus
+            || drawn != (headerFocus, open, false) || was.Question?.Id != card.Session.Question?.Id) { return false; }
+        var key = KeyOf(card);
+        if (card == open) { Order.MarkSeen(key, card.Session.Activity?.ResponseTurn); }
+        return Order.Unread(key, card.Session.Activity?.ResponseTurn) == card.Unread;
+    }
+
+    // What the last arrangement drew from: a header's focus, the open row, and whether a move was held.
+    ((string Id, string Say)? Focus, SessionCardViewModel? Open, bool HeldBack)? drawn;
+
+    // Updates that do move rows are arranged once the events already raised have been handled: a
+    // burst of them arranges the list once.
+    bool rearrangeSoon;
+
+    void RearrangeSoon()
+    {
+        if (rearrangeSoon) { return; }
+        rearrangeSoon = true;
+        AfterEvents(() =>
+        {
+            rearrangeSoon = false;
+            Rearrange();
+        });
+    }
 
     // Not in a folded group: its neighbours there are not listed, and a move would step over rows nobody sees.
     public bool CanMove(SessionCardViewModel card, int delta) => !Folded(card) && Order.CanMove(KeyOf(card), delta);
@@ -289,6 +325,7 @@ public sealed partial class MainViewModel
         if (want.Count > 0 || Groups.Count > 0) { WantsNewFocus = false; }
         if (rowFocus is { } target && !want.Contains(target)) { ClearRowFocus(); }
         var hold = !chosen && sort != SessionSort.Recent && Sessions.Any(c => c.Editing);
+        var heldBack = false;
         foreach (var gone in Sessions.Except(want).ToList()) { Sessions.Remove(gone); }
         for (var i = 0; i < want.Count; i++)
         {
@@ -296,7 +333,9 @@ public sealed partial class MainViewModel
             var at = Sessions.IndexOf(c);
             if (at < 0) { Sessions.Insert(Math.Min(i, Sessions.Count), c); }
             else if (at != i && !hold) { Sessions.Move(at, i); }
+            else if (at != i) { heldBack = true; }
         }
+        drawn = (headerFocus, open, heldBack);
         var pins = a.Pinned.Select(e => byId[e.Key]).ToHashSet();
         foreach (var c in want)
         {

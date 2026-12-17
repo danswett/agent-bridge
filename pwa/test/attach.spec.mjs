@@ -197,6 +197,21 @@ test.describe('on a phone', () => {
     expect((await typed(page))[0].files.map((f) => f.name)).toEqual(['keep.md']);
   });
 
+  test('a reply over 16 KiB goes whole as reply.md with a note, and leaves the box empty', async ({ page }) => {
+    await openDemo(page);
+    const reply = box(page);
+    const input = reply.getByRole('textbox', { name: 'Reply' });
+    await input.fill('/plan ' + 'x'.repeat(20_000));
+    await expect(reply.locator('.bytes')).toHaveText('19.5 KiB: goes whole as an attached reply.md');
+    await expect(input).not.toHaveAttribute('aria-invalid', 'true');
+    await reply.getByRole('button', { name: 'Send' }).tap();
+    await expect(reply).toHaveAttribute('data-reply', 'delivered');
+    await expect(input).toHaveValue('');
+    const [sent] = await typed(page);
+    expect(sent.files).toEqual([{ name: 'reply.md', type: 'text/markdown', size: 20_006 }]);
+    expect(sent.said).toContain('My reply is 20 KiB, too long to send as text, so it is attached whole as reply.md. Read it in full.');
+  });
+
   test('on a machine without the blob store, a file over 256 KiB is refused with the reason, and a large image is made smaller to fit', async ({ page }) => {
     await openDemo(page, '&blobs=0');
     const reply = box(page);
@@ -268,6 +283,24 @@ test.describe('on a phone', () => {
     await expect(reply).toHaveAttribute('data-reply', 'delivered');
     expect(await ops(page)).toEqual(['attachment.start', 'attachment.chunk', 'attachment.start']);
     expect(await typed(page)).toHaveLength(1);
+  });
+
+  test('a refused long reply lets its reply.md go when a shorter reply replaces it', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => window.agentBridgeDemo.scriptReplies('refused'));
+    const reply = box(page);
+    const input = reply.getByRole('textbox', { name: 'Reply' });
+    await input.fill('x'.repeat(17_000));
+    await reply.getByRole('button', { name: 'Send' }).tap();
+    await expect(reply).toHaveAttribute('data-reply', 'refused');
+    await expect(reply.locator('.attachment')).toHaveCount(0);
+    await input.fill('short now');
+    await reply.getByRole('button', { name: 'Send' }).tap();
+    await expect(reply).toHaveAttribute('data-reply', 'delivered');
+    const log = await page.evaluate(() => window.agentBridgeDemo.host.attachmentLog.map(({ op, attachment }) => ({ op, attachment })));
+    expect(log.map((l) => l.op)).toEqual(['attachment.start', 'attachment.chunk', 'attachment.chunk', 'attachment.discard']);
+    expect(log[3].attachment).toBe(log[0].attachment);
+    expect((await typed(page))[0]).toMatchObject({ said: 'short now', files: [] });
   });
 });
 

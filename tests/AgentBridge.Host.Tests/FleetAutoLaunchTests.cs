@@ -25,20 +25,23 @@ public sealed class FleetAutoLaunchTests
     [InlineData("scope", false)]
     [InlineData("lost", false)]
     [InlineData("disk", false)]
-    public async Task Placement_records_the_best_exact_target_and_never_retries_a_grant_refusal(string? refusal, bool chooseLocal)
+    [InlineData(null, false, true)]
+    [InlineData(null, true, true)]
+    public async Task Placement_records_the_best_exact_target_and_never_retries_a_grant_refusal(string? refusal, bool chooseLocal, bool ungranted = false)
     {
         using var f = new Fixture();
         var credentials = new AgentCredentials(f.Root, Self);
         var now = DateTimeOffset.UtcNow;
-        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, ungranted ? AgentProtocol.ScopeReadReply : AgentProtocol.ScopeReadReplyLaunch, depth: ungranted ? 1 : 0);
         var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
         var link = new Link();
         var requests = LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!;
         var sends = 0;
-        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto",
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), ungranted ? Guid.Empty : Guid.NewGuid(), "worker", "repo", "claude", "auto",
             LaunchProfile: "default", Permissions: "ask");
         var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root), requests,
             (query, _) => { Assert.Equal(input.LaunchProfile, query.LaunchProfile); Assert.Equal(input.Permissions, query.Permissions);
+                Assert.Equal(ungranted, query.Ungranted);
                 return Task.FromResult(Candidate(Self, chooseLocal ? 0 : 2)); }, (_, sent) =>
             {
                 sends++;
@@ -51,6 +54,7 @@ public sealed class FleetAutoLaunchTests
         var receipt = await adapter.RunAsync(caller, input);
         Assert.Equal(input.LaunchProfile, link.Query?.LaunchProfile);
         Assert.Equal(input.Permissions, link.Query?.Permissions);
+        Assert.Equal(ungranted, link.Query?.Ungranted);
         Assert.Equal(chooseLocal ? Self : Peer, receipt.Target);
         Assert.Equal(refusal switch { "lost" => "audit-unavailable", "disk" => "audit-unavailable", _ => refusal }, receipt.Reason);
         if (refusal == "disk") { Assert.Equal(LaunchOutcome.Unconfirmed, receipt.Result.Outcome);
@@ -68,8 +72,9 @@ public sealed class FleetAutoLaunchTests
             (_, _) => throw new Exception("must not observe again"), (_, _) => throw new Exception("must not redispatch"));
         Assert.Equal("duplicate-id", (await restarted.RunAsync(caller, input)).Reason);
         for (var i = 0; i < 4; i++) { Assert.Equal("duplicate-id", (await adapter.RunAsync(caller, input)).Reason); }
-        Assert.Equal("policy", (await adapter.RunAsync(caller, input with { Request = Guid.NewGuid() })).Reason);
-        Assert.Single(requests.All());
+        Assert.Equal(ungranted ? null : "policy", (await adapter.RunAsync(caller, input with { Request = Guid.NewGuid() })).Reason);
+        Assert.Equal(ungranted ? 2 : 1, sends);
+        Assert.Equal(ungranted ? 2 : 1, requests.All().Count);
         var interrupted = input with { Request = Guid.NewGuid() };
         var id = "auto-" + AgentPipeLaunch.Key(credentials.PrincipalOf(caller), interrupted.Request.ToString("D"))[5..];
         requests.Enqueue(id, JsonSerializer.Serialize(interrupted, ProtocolJson.Options));
@@ -91,6 +96,27 @@ public sealed class FleetAutoLaunchTests
         var offered = new LaunchOptions { Defaults = new() { Permissions = "ask" }, Busy = busy,
             Agents = [new() { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }] };
         Assert.Equal(eligible, FleetAutoLaunch.Offers(new("repo", "claude", null, null, null), offered, available, new([], ["claude"], [])));
+    }
+
+    [Fact]
+    public void With_restrictions_off_placement_admits_what_grantless_launch_admits()
+    {
+        var offered = new LaunchOptions { Defaults = new() { Permissions = "ask" },
+            Workspaces = [new() { Label = "repo", Path = "unused", Isolate = true }, new() { Label = "secret", Path = "unused", Isolate = true }],
+            Agents = [new() { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }] };
+        var off = new AgentPolicy { ExcludedWorkspaces = ["secret"] };
+        Assert.Equal((true, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, Ungranted: true), offered, true, off));
+        Assert.Equal((true, false), FleetAutoLaunch.Admits(new("secret", "claude", null, null, null, Ungranted: true), offered, true, off));
+        Assert.Equal((false, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, null, "allowAll", Ungranted: true), offered, true, off));
+        Assert.Equal((false, false), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null), offered, true, off with { Restrictions = true }));
+        var listed = off with { Restrictions = true, InboundLocal = new() { Launch = new(["repo"], ["claude"], [], true) } };
+        Assert.Equal((true, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, null, "allowAll"), offered, true, listed));
+        Assert.Equal((false, false), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null), offered, true, off));
+        // Phase 1 (owner, Dec 13 16:24): an ungranted launch may also use an approved plain workspace; a grant's may not.
+        var plain = offered with { Workspaces = [.. offered.Workspaces, new() { Label = "plain", Path = "unused" }] };
+        Assert.Equal((true, true), FleetAutoLaunch.Admits(new("plain", "claude", null, null, null, Ungranted: true), plain, true, off));
+        Assert.Equal((true, false), FleetAutoLaunch.Admits(new("plain", "claude", null, null, null, null, "allowAll"), plain, true,
+            listed with { InboundLocal = new() { Launch = new(["approved"], ["claude"], [], true) } }));
     }
 
     [Theory]
@@ -136,6 +162,87 @@ public sealed class FleetAutoLaunchTests
         var receipt = await adapter.RunAsync(caller, new(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto"));
         Assert.Equal(LaunchOutcome.Refused, receipt.Result.Outcome);
         Assert.Equal("target-offline", receipt.Reason);
+    }
+
+    // #7793: one host that could not be observed refused the whole placement, though another could take the launch.
+    [Theory]
+    [InlineData("offline", true, null)]
+    [InlineData("untrusted", true, null)]
+    [InlineData("binding", true, null)]
+    [InlineData("local", true, null)]
+    [InlineData("offline", false, "target-offline")]
+    [InlineData("untrusted", false, "peer-not-trusted")]
+    [InlineData("binding", false, "unavailable")]
+    public async Task A_host_that_cannot_be_observed_is_passed_over_and_its_failure_answers_only_when_no_other_host_can_be_chosen(
+        string failure, bool anotherCanTakeIt, string? reason)
+    {
+        using var f = new Fixture();
+        var credentials = new AgentCredentials(f.Root, Self);
+        var now = DateTimeOffset.UtcNow;
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto");
+        var sent = new List<string?>();
+        var log = new List<string>();
+        var local = 0;
+        var adapter = new FleetAutoLaunch(new Link { Failure = failure == "local" ? null : failure }, credentials, new Mode(), new(f.Root),
+            LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!, (_, _) =>
+            {
+                if (failure == "local" && ++local == 1) { throw new InvalidOperationException("fleet placement discovery busy"); }
+                return Task.FromResult(anotherCanTakeIt ? Candidate(Self) : Candidate(Self) with { Load = null });
+            }, (_, launch) =>
+            {
+                sent.Add(launch.Target);
+                return Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1, new(LaunchOutcome.Unconfirmed), null, false, null, null, null));
+            }, log: log.Add);
+
+        var receipt = await adapter.RunAsync(caller, input);
+
+        Assert.Equal(reason, receipt.Reason);
+        Assert.Equal(anotherCanTakeIt ? [failure == "local" ? Peer : Self] : [], sent);
+        Assert.Equal(anotherCanTakeIt ? LaunchOutcome.Unconfirmed : LaunchOutcome.Refused, receipt.Result.Outcome);
+        Assert.Contains(log, line => line.Contains("could not be observed"));
+    }
+
+    // #7834: every presence message is a new snapshot, so a phone coming or going mid-placement refused the launch.
+    [Theory]
+    [InlineData("phone-arrived", true)]
+    [InlineData("same-again", true)]
+    [InlineData("host-left", false)]
+    [InlineData("host-arrived", false)]
+    public async Task A_presence_message_during_placement_refuses_only_when_the_hosts_present_have_changed(string change, bool launches)
+    {
+        using var f = new Fixture();
+        var credentials = new AgentCredentials(f.Root, Self);
+        var now = DateTimeOffset.UtcNow;
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var link = new Link();
+        PresenceEntry host = new(Peer, "fixture", "host", now), phone = new(new('c', 32), "fixture", "client", now);
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto");
+        var sends = 0;
+        var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root),
+            LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!, (_, _) =>
+            {
+                link.Replaced = new(change switch
+                {
+                    "phone-arrived" => [host, phone],
+                    "same-again" => [host],
+                    "host-left" => [phone],
+                    _ => [host, phone with { Kind = "host" }],
+                }, null);
+                return Task.FromResult(Candidate(Self));
+            }, (_, _) =>
+            {
+                sends++;
+                return Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1, new(LaunchOutcome.Unconfirmed), null, false, null, null, null));
+            });
+
+        var receipt = await adapter.RunAsync(caller, input);
+
+        Assert.Equal(launches ? 1 : 0, sends);
+        Assert.Equal(launches ? null : "target-offline", receipt.Reason);
+        Assert.Equal(launches ? LaunchOutcome.Unconfirmed : LaunchOutcome.Refused, receipt.Result.Outcome);
     }
 
     [Theory]
@@ -511,7 +618,8 @@ public sealed class FleetAutoLaunchTests
         public string Account => "fixture-account";
         public bool Connected { get; set; } = true;
         readonly PresenceSnapshot snapshot = new([new(Peer, "fixture", "host", DateTimeOffset.UtcNow)], null);
-        public PresenceSnapshot? AuthenticatedPresence => Connected ? snapshot : null;
+        public PresenceSnapshot? Replaced { get; set; }
+        public PresenceSnapshot? AuthenticatedPresence => Connected ? Replaced ?? snapshot : null;
         public IReadOnlyList<PresenceEntry> Presence => [new(Peer, "fixture", "host", DateTimeOffset.UtcNow)];
         public string? Failure { get; init; }
         public Func<int, FleetPlacementCandidate, FleetPlacementCandidate>? Placement { get; init; }

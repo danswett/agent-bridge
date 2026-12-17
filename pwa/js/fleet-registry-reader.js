@@ -6,11 +6,19 @@ import { frame, utf8 } from './roster/framing.js';
 import { checkRosterSignature, verify } from './roster/p256.js';
 import { isUtc } from './roster/entry.js';
 import { instant, instantOfMs, compareInstants } from './roster/commands.js';
+import { sessionMembers, sessionStates } from './roster/field-catalog.js';
 
-const recordFields = ['v', 'machine', 'epoch', 'seq', 'at', 'truncated', 'total', 'sessions', 'launch', 'health', 'sig'];
-const sessionFields = ['id', 'node', 'name', 'state', 'since', 'startedAt', 'error', 'model', 'contextUse'];
+const recordFields = ['v', 'machine', 'epoch', 'seq', 'at', 'truncated', 'total', 'sessions', 'launch', 'health', 'page', 'pages', 'sig'];
+// Every member the relay admits (generated from RosterFieldCatalog, R-F09 #6407); the relay has checked their values and the
+// host signature covers them. The members below that this reader interprets keep their own checks.
+const sessionFields = sessionMembers;
+const optionId = (v) => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,63}$/.test(v);
+const unavailable = (v) => ['path-unavailable', 'not-a-file', 'not-found', 'access-denied', 'io-error', 'invalid-path'].includes(v);
 const laneError = (v) => members(v, ['kind', 'code', 'reason']) && Object.keys(v).length === 3
   && v.kind === 'not-responding' && v.code === 'lane-parked' && ['composer-unverified', 'foreign-draft'].includes(v.reason);
+// The wait axis (Decision 4): a waiting row's closed form wait, nothing else.
+const wait = (s) => s.state === 'waiting' && members(s.wait, ['kind', 'since']) && Object.keys(s.wait).length === 2
+  && s.wait.kind === 'form' && typeof s.wait.since === 'string' && s.wait.since.length <= 40 && !Number.isNaN(Date.parse(s.wait.since));
 const hex16 = (v) => typeof v === 'string' && /^[0-9a-f]{16}$/.test(v);
 const members = (v, allowed) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).every((k) => allowed.includes(k));
 const contextUse = (v) => members(v, ['windowTokens', 'usedTokens', 'percent', 'coverage']) && Object.keys(v).length === 4
@@ -33,13 +41,20 @@ export const registrySignedBytes = (record) => frame(utf8('agent-bridge fleet re
 function schema(r, machine) {
   return members(r, recordFields) && r.v === 1 && r.machine === machine && hex16(r.epoch)
     && typeof r.seq === 'number' && r.seq >= 1 && typeof r.at === 'string' && isUtc(r.at) && typeof r.truncated === 'boolean'
-    && typeof r.sig === 'string' && r.sig.length <= 256 && Array.isArray(r.sessions) && r.sessions.length <= 64
+    && typeof r.sig === 'string' && r.sig.length <= 256 && Array.isArray(r.sessions)
+    && ((!Object.hasOwn(r, 'page') && !Object.hasOwn(r, 'pages')) || (r.page === 0 && r.pages === 1))
     && (r.total === undefined || (r.truncated && Number.isInteger(r.total) && r.total > r.sessions.length && r.total <= 2147483647))
     && r.sessions.every((s) => members(s, sessionFields) && hex16(s.id) && typeof s.node === 'string'
-      && s.node.startsWith('agent_bridge_') && hex16(s.node.slice(13)) && ['working', 'waiting', 'idle', 'ending', 'errored'].includes(s.state)
-      && (s.error === undefined || laneError(s.error))
+      && s.node.startsWith('agent_bridge_') && hex16(s.node.slice(13)) && sessionStates.includes(s.state)
+      // A durable error (errorSupport present, #6398) has its own closed shape, checked by the relay; only the legacy lane error is read here.
+      && (s.error === undefined || s.errorSupport !== undefined || laneError(s.error))
       && (s.model === undefined || (typeof s.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,63}$/.test(s.model)))
+      && (s.compactions === undefined || (Number.isInteger(s.compactions) && s.compactions >= 0 && s.compactions <= 2147483647))
+      && (s.transcriptBytes === undefined || (Number.isInteger(s.transcriptBytes) && s.transcriptBytes >= 0))
+      && (s.transcriptBytesUnavailable === undefined || (s.transcriptBytes === undefined && unavailable(s.transcriptBytesUnavailable)))
+      && (s.effort === undefined || optionId(s.effort)) && (s.contextTier === undefined || optionId(s.contextTier))
       && (s.contextUse === undefined || contextUse(s.contextUse))
+      && (s.wait === undefined || wait(s))
       && typeof s.since === 'string' && isUtc(s.since)
       && (!Object.hasOwn(s, 'startedAt') || (typeof s.startedAt === 'string' && s.startedAt.length === 20 && isUtc(s.startedAt)))
       && (s.name === undefined || (typeof s.name === 'string' && /^[\x20-\x7e]{1,64}$/.test(s.name))));

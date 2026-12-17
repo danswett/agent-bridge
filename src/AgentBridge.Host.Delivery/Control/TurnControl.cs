@@ -16,6 +16,7 @@ public enum ControlOutcomeKind
     SteeredSuccessor,          // no atomic start-if-idle; the send landed in the person's successor turn
     Uncertain,                 // the effect may have happened and nothing proves either way; never re-issued
     IdentityConflict,          // the control id was reused for a different request
+    Unsupported,               // the runtime cannot guarantee the fence at the effect; nothing was attempted
 }
 
 // ExactFence false: no effect-time fence, so this is a best-effort check (re-check before, verify from events after), not a guarantee.
@@ -56,6 +57,7 @@ public sealed record RuntimeEffect(EffectResult Result, string? TurnId = null, s
 
 // Today's hooks: Copilot's session abort, Claude's interrupt, Codex's turn/interrupt and turn/start. FencesAtEffect
 // is true only for a runtime that itself refuses the effect when the fence no longer holds; none does today (#6431).
+// It must cover both compare-and-cancel and atomic queue-only intake, not a wrapper's precheck.
 public interface ITurnRuntime
 {
     bool FencesAtEffect { get; }
@@ -92,8 +94,9 @@ public sealed class TurnControl(ITurnRuntime runtime, TurnLedger ledger, IContro
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { return Labelled(ControlOutcomeKind.Uncertain); }
             return prior?.Request is { } recorded && recorded != request ? Labelled(ControlOutcomeKind.IdentityConflict) : prior?.Outcome ?? Labelled(ControlOutcomeKind.Uncertain);
         }
-        // Last check before the effect; without an effect-time fence the runtime can still move, and settle labels that.
+        // A precheck cannot protect the person's successor turn from an unfenced runtime call.
         if (blocked(ledger.Snapshot()) is { } refused) { return Settle(request, Labelled(refused)); }
+        if (!runtime.FencesAtEffect) { return Settle(request, Labelled(ControlOutcomeKind.Unsupported)); }
         RuntimeEffect result;
         try { result = await effect(); }
         catch (Exception e) when (e is not OutOfMemoryException) { result = new(EffectResult.Unknown); }
@@ -127,11 +130,12 @@ public sealed class TurnControl(ITurnRuntime runtime, TurnLedger ledger, IContro
         _ => Labelled(ControlOutcomeKind.Uncertain),
     };
 
-    // The outcome is returned even if it cannot be stored; the record then replays as Uncertain, which is still true.
+    // An observed effect is not a durable result until Save succeeds. Keep its scope, but do not
+    // acknowledge settlement on a failed write; the claim still prevents any replayed effect.
     ControlOutcome Settle(ControlRequest request, ControlOutcome outcome)
     {
         try { journal.Save(new(request, outcome)); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return outcome with { Kind = ControlOutcomeKind.Uncertain }; }
         return outcome;
     }
 }
