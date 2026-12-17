@@ -265,3 +265,61 @@ for (const width of [1440, 390]) {
     });
   });
 }
+
+test.describe('dragging onto a group header (#1860)', () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+
+  test('a row dragged onto another group header joins that group; its own header and Escape do nothing', async ({ page }) => {
+    await setup(page);
+    await page.evaluate((id) => {
+      const o = window.agentBridgeDemo.page.view.order;
+      o.setGroup(`demo\n${id}`, o.createGroup('Personal'));
+      window.agentBridgeDemo.page.view.render();
+    }, COPILOT);
+    const personal = page.getByRole('button', { name: /^Personal, 1 session/ });
+    const team = page.getByRole('button', { name: /^Team, / });
+    const grab = async () => {
+      await row(page, CLAUDE).hover();
+      const handle = await row(page, CLAUDE).locator('.drag-handle').boundingBox();
+      await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
+      await page.mouse.down();
+    };
+    const over = async (target) => {
+      const box = await target.boundingBox();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 6 });
+    };
+
+    await grab();
+    await over(team);
+    await expect(team).not.toHaveClass(/\bdrop-into\b/);
+    await over(personal);
+    await expect(personal).toHaveClass(/\bdrop-into\b/);
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    await expect(page.locator('.drop-into, .dragging')).toHaveCount(0);
+    expect(await page.evaluate((id) => window.agentBridgeDemo.page.view.order.groups.find((g) => g.id === window.agentBridgeDemo.page.view.order.groupFor(`demo\n${id}`)).name, CLAUDE)).toBe('Team');
+
+    await grab();
+    await over(personal);
+    await page.mouse.up();
+    await expect(page.locator('.drop-into, .dragging')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /^Personal, 2 sessions/ })).toBeVisible();
+    await expect(row(page, CLAUDE).locator('.row-main')).toBeFocused();
+    await page.reload();
+    await page.waitForSelector('html[data-demo-ready]');
+    await expect(page.getByRole('button', { name: /^Personal, 2 sessions/ })).toBeVisible();
+  });
+
+  test('a long press on touch offers Move to group', async ({ page, browserName }) => {
+    test.skip(browserName !== 'chromium', 'touch long press is emulated in Chromium only');
+    await setup(page);
+    const main = row(page, CLAUDE).locator('.row-main');
+    const box = await main.boundingBox();
+    const cdp = await page.context().newCDPSession(page);
+    const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+    await page.waitForTimeout(800);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect(page.getByRole('menuitem', { name: 'Move to group', exact: true })).toBeVisible();
+  });
+});

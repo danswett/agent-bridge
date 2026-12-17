@@ -896,18 +896,24 @@ export class SessionListView {
     let drop = null;
     const mark = (next) => {
       if (drop?.el === next?.el && drop?.after === next?.after) { return; }
-      drop?.el.classList.remove('drop-before', 'drop-after');
+      drop?.el.classList.remove('drop-before', 'drop-after', 'drop-into');
       drop = next;
-      drop?.el.classList.add(drop.after ? 'drop-after' : 'drop-before');
+      drop?.el.classList.add(drop.into ? 'drop-into' : drop.after ? 'drop-after' : 'drop-before');
     };
+    const key = this.#keyOf(card);
     const move = (ev) => {
       if (ev.pointerId !== e.pointerId) { return; }
       // Rows are a grid of columns on a wide screen: the row under the pointer, in both directions.
-      const over = [...this.container.querySelectorAll(':scope > .session')].find((s) => {
+      const over = [...this.container.querySelectorAll(':scope > .session, :scope > .session-group-toggle')].find((s) => {
         const r = s.getBoundingClientRect();
         return ev.clientX >= r.left - 7 && ev.clientX <= r.right + 7 && ev.clientY >= r.top - 7 && ev.clientY <= r.bottom + 7;
       });
       if (!over || over === el) { mark(null); return; }
+      // A group's header takes the row into that group (ui.md, Groups); its own group's, nothing.
+      if (over.matches('.session-group-toggle')) {
+        mark(over.dataset.group === this.order.groupFor(key) ? null : { el: over, into: true });
+        return;
+      }
       const r = over.getBoundingClientRect();
       mark({ el: over, after: ev.clientY > r.top + r.height / 2 });
     };
@@ -919,7 +925,8 @@ export class SessionListView {
       el.classList.remove('dragging');
       const target = drop;
       mark(null);
-      if (commit && target && this.order.place(this.#keyOf(card), target.el.dataset.key, target.after)) {
+      if (commit && target?.into) { this.#setGroup(card, target.el.dataset.group); return; }
+      if (commit && target && this.order.place(key, target.el.dataset.key, target.after)) {
         this.#moved(el, () => this.render());
         this.#say('Moved');
       }
