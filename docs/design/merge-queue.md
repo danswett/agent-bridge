@@ -127,6 +127,27 @@ default branch's copy:
 4. Concurrency: the group head gets its own `merge-rule-head-<sha>` lock, like any scoped head
    (`merge-rule.yml` evaluate `concurrency`).
 
+Slice 2 as built (`MergeRuleGroupCommand.cs`) settles what step 2 left open:
+
+- **Which entries a group covers.** Each queue entry's `headCommit` is its speculative merge commit, built on every
+  entry ahead of it. The group for head X is therefore the entry whose `headCommit.oid` is X, plus every entry at an
+  earlier `position`. That entry's PR must be the `pr-N` the ref names. The SHA in the ref is checked for shape only.
+- **Green** means arm-check's bar, read in the same single GraphQL call:
+  - the PR is `OPEN` and its entry isn't `UNMERGEABLE`;
+  - its newest commit is its `headRefOid`;
+  - that commit's newest `merge-rule` status is a `SUCCESS` from `status_poster`;
+  - that status's `generation=` tag equals main's `merge-rule-generation` checkpoint.
+- **Anything unprovable posts `failure`**: no checkpoint, more than 100 entries, no entry on X, or a read failure. A
+  failure only drops the group; the queue rebuilds it, and nothing waits on a missing status.
+- The route requires `workflow_run.name == CI`, `event == merge_group`, the same repository and a ref matching
+  `^gh-readonly-queue/main/pr-[0-9]+-[0-9a-f]{40}$`. It overrides the head-lock `--sha` route.
+
+Live-only facts are unproven until the first watched enqueue (§8):
+
+- the entry/`headCommit` semantics;
+- `workflow_run.head_branch` for `merge_group`;
+- an App commit status satisfying the queue's required check.
+
 `merge-rule` keeps its meaning: "this exact commit's PRs passed the merge rule." `quality-gate` keeps its meaning:
 "this exact commit passed R0's selected set."
 
@@ -210,7 +231,7 @@ Until slice 4 is live, the report covers the same measures for direct merges, so
 2. **`merge-rule --merge-group`.** The evaluator mode and a `merge-rule.yml` route for CI runs whose event is
    `merge_group`; the branch name only routes, and authority comes only from the merge queue API (§3.3). It never
    posts `success` on an open PR's own head. Fixtures: entries green, one stale head, a missing PR, a moved head, and
-   fail-closed cases (a zero-entry queue, a short entry read, a PR head pushed to a queue-named branch).
+   fail-closed cases (a zero-entry queue, a short entry read, a PR head pushed to a queue-named branch). Built (§3.3, "Slice 2 as built").
 3. **Auto-arm enqueue and stack top.** `act()` enqueue (with a queue, an enqueue error never falls back to a direct merge, §3.4), dequeue on disarm, `arm-check` stack mode,
    and the snapshot query fields. Also revert-culprit batches (§3.6), if it fits under the cap; else its own slice.
 4. **Report and switch-on.** `merge-queue-report`, this note's status set to Accepted, and the ruleset JSON for the

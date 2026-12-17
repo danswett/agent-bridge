@@ -296,6 +296,8 @@ jobs:
           RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
           RUN_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          RUN_NAME: ${{ github.event.workflow_run.name }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
           LOCKED_HEAD: >-
             ${{ vars.FLEET_MERGERULE != 'off' && vars.MERGE_RULE_HEAD_LOCK != 'off'
             && !(github.event_name == 'pull_request_target' && (github.event.action == 'labeled' || github.event.action == 'unlabeled'))
@@ -323,6 +325,12 @@ jobs:
             # A run holding only its head's lock (concurrency above) judges exactly that head, never a pull request's
             # newer one, and never drains or sweeps.
             if [ -n "$LOCKED_HEAD" ]; then scope=(--sha "$LOCKED_HEAD"); coalescing+=(--head-lock); fi
+          fi
+          # Merge queue slice 2 (docs/design/merge-queue.md §3.3): CI's merge_group run finishing on a queue group judges
+          # that group, on either path: its head holds no pull request, so --sha would post nothing and the queue would stall.
+          if [ "$EVENT" = workflow_run ] && [ "$RUN_NAME" = CI ] && [ "$RUN_EVENT" = merge_group ] && [ "$RUN_REPOSITORY" = "$GITHUB_REPOSITORY" ] \
+            && [[ "$RUN_BRANCH" =~ ^gh-readonly-queue/main/pr-[0-9]+-[0-9a-f]{40}$ ]]; then
+            scope=(--merge-group "$RUN_SHA" --ref "$RUN_BRANCH"); coalescing=()
           fi
           echo "Judging: ${scope[*]}"
           "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" merge-rule "${scope[@]}" \

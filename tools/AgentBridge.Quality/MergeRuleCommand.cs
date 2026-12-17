@@ -212,6 +212,9 @@ static partial class MergeRuleCommand
               meanwhile; after 3 such judgements it holds the head (pending) for a sweep instead.
               --plan FILE (with --all, never --post) writes each open head's verdict for the main generation it
               read, and the publication manifest when that generation's checkpoint is identifiable; posts nothing.
+          merge-rule --merge-group SHA --ref gh-readonly-queue/main/pr-N-SHA [--post] [--slug] [--target-url URL]
+              Judges a merge-queue group: success on SHA only when every queued PR its commit carries is open
+              with a current-generation merge-rule success on its own head; otherwise failure naming the PR.
         """;
 
     // Two reads (#524's review, GITHUB_TOKEN's GraphQL budget): the open list without checks or
@@ -451,9 +454,13 @@ static partial class MergeRuleCommand
         dirty = false;
         var clock = Stopwatch.StartNew();
         var options = ParseOptions(args);
-        var modes = new[] { "pr", "sha", "all" }.Count(options.ContainsKey);
+        var modes = new[] { "pr", "sha", "all", "merge-group" }.Count(options.ContainsKey);
         if (modes != 1)
-            throw new ArgumentException("merge-rule needs exactly one of --pr N, --sha SHA or --all.");
+            throw new ArgumentException("merge-rule needs exactly one of --pr N, --sha SHA, --all or --merge-group SHA.");
+        var group = options.ContainsKey("merge-group");
+        if (group != options.ContainsKey("ref") || group && (!IsCommitSha(options["merge-group"]) || !QueueRef.IsMatch(options["ref"])
+            || new[] { "coalesce", "head-lock", "force-sweep", "if-changed", "plan" }.Any(options.ContainsKey)))
+            throw new ArgumentException("--merge-group takes the group head's 40-hex SHA with --ref gh-readonly-queue/main/pr-N-SHA, and no --coalesce, --head-lock, --force-sweep, --if-changed or --plan.");
         if (options.ContainsKey("if-changed") && !options.ContainsKey("all"))
             throw new ArgumentException("--if-changed requires --all.");
         if (options.ContainsKey("plan") && (!options.ContainsKey("all") || options.ContainsKey("post")))
@@ -480,6 +487,8 @@ static partial class MergeRuleCommand
             output.WriteLine($"::warning::merge-rule: judging with the evaluator and rules from {where}, not origin/{config.Base}'s.");
         }
         var slug = options.GetValueOrDefault("slug") ?? Environment.GetEnvironmentVariable("GITHUB_REPOSITORY") ?? "danswett/agent-bridge";
+        if (group)
+            return RunMergeGroup(options, output, github, config, slug);
         var post = options.ContainsKey("post");
         var coalesce = options.ContainsKey("coalesce");
         if (coalesce && (!post || origin.Dirty || origin.OtherRules || origin.BaseCommit is null || !SameSha(origin.Head, origin.BaseCommit)))
@@ -2213,7 +2222,7 @@ static partial class MergeRuleCommand
     }
 
     static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "post", "all", "allow-non-main", "coalesce", "force-sweep", "if-changed", "head-lock" };
-    static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "pr", "sha", "slug", "config", "target-url", "summary", "plan" };
+    static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "pr", "sha", "slug", "config", "target-url", "summary", "plan", "merge-group", "ref" };
 
     static Dictionary<string, string> ParseOptions(IReadOnlyList<string> args)
     {
