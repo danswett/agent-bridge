@@ -1254,6 +1254,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var liteRegistry = new AgentBridge.Host.Fleet.RelayFleetRoster(accountGate: samePcPin.AccountGate, currentAccount: () => identity.Account?.AccountId,
         verifiedHealth: fleetTrust.VerifiedRoster, checkpointPath: Path.Combine(identity.Folder, "fleet-reader-checkpoint.json")) { ReadMetrics = rosterReads };
     rosterStatsView = () => rosterStats.Read(rosterReads, liteRegistry.PublishedMachines);
+    diagnostics.BindRoster(() => AgentBridge.Host.Fleet.RosterStats.Diagnostics(rosterStats.Read(rosterReads, liteRegistry.PublishedMachines)));
     // One fixed-key line every 10 minutes for the fleet telemetry collector (RosterStats.Line).
     _ = Task.Run(async () =>
     {

@@ -300,6 +300,7 @@ const READS = {
   DiagnosticsReadiness: { read: inSnapshot('readiness') },
   DiagnosticsAgent: { read: (j) => inSnapshot('readiness')({ checkedAt: null, omitted: 0, missing: null, agents: [j] })?.agents[0] ?? null },
   DiagnosticsJournalPart: { read: inSnapshot('journal'), unread: ['entries'] },
+  DiagnosticsRoster: { read: inSnapshot('roster') },
 };
 
 // Records the PWA sends that it checks first, mirroring the host's check word for word.
