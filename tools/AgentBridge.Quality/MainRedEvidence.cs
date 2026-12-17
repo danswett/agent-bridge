@@ -10,6 +10,8 @@ sealed class MainRedEvidence
     readonly IGitHub github;
     readonly string repository, prefix;
     readonly TextWriter warnings;
+    Run[] recent = [];
+    readonly List<Run> attempts = [];
 
     internal MainRedEvidence(IGitHub github, string repository, TextWriter warnings)
     {
@@ -28,7 +30,7 @@ sealed class MainRedEvidence
     static string Text(JsonElement item, string key) => item.GetProperty(key).GetString() ?? "";
     static string Author(JsonElement item) => item.GetProperty("user") is { ValueKind: JsonValueKind.Object } user ? Text(user, "login") : "";
     static bool Same(string? left, string right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
-    static Run ParseRun(JsonElement r) => new(r.GetProperty("id").GetInt64(), r.GetProperty("run_number").GetInt64(),
+    internal static Run ParseRun(JsonElement r) => new(r.GetProperty("id").GetInt64(), r.GetProperty("run_number").GetInt64(),
         r.GetProperty("run_attempt").GetInt32(), r.GetProperty("conclusion").GetString(), Text(r, "head_sha"), Text(r, "status"),
         Text(r, "path"), Text(r, "event"), Text(r, "head_branch"),
         r.GetProperty("head_repository") is { ValueKind: JsonValueKind.Object } repo ? Text(repo, "full_name") : "");
@@ -44,15 +46,27 @@ sealed class MainRedEvidence
 
     internal MainRed.Selection Select(Run trigger)
     {
-        var recent = Read("actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100")
+        recent = Read("actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100")
             .GetProperty("workflow_runs").EnumerateArray().Select(ParseRun).ToArray();
-        var attempts = new List<Run>();
         while (true)
         {
             var selection = MainRed.Select(trigger, repository, recent, attempts);
             if (selection.MissingAttempt is not { } missing) return selection;
             attempts.Add(ReadRun(missing.Id, missing.Attempt));
         }
+    }
+
+    internal Run? GreenBefore(Run run)
+    {
+        foreach (var r in recent.Append(run).Where(r => MainPush(r, repository)).GroupBy(r => r.Id).Select(g => g.MaxBy(r => r.Attempt)!)
+            .Where(r => r.Number <= run.Number).OrderByDescending(r => r.Number))
+            for (var n = r.Id == run.Id ? run.Attempt - 1 : r.Attempt; n >= 1; n--)
+            {
+                var a = attempts.Concat(recent).Append(run).FirstOrDefault(a => a.Id == r.Id && a.Attempt == n);
+                if (a is null) { a = ReadRun(r.Id, n); attempts.Add(a); }
+                if (Same(a.Status, "completed") && Same(a.Conclusion, "success")) return a;
+            }
+        return null;
     }
 
     List<JsonElement> Pages(string path, string? property = null)
@@ -72,7 +86,7 @@ sealed class MainRedEvidence
         Read($"issues?labels=main-red&state={(includeClosed ? "all" : "open")}&per_page=100").EnumerateArray()
             .Where(i => !i.TryGetProperty("pull_request", out _)).Select(ParseIssue).ToArray();
     internal IReadOnlyList<Comment> Comments(int number) => Pages($"issues/{number}/comments").Select(c =>
-        new Comment(Author(c), Text(c, "body"), c.GetProperty("created_at").GetDateTimeOffset())).ToArray();
+        new Comment(Author(c), Text(c, "body"), c.GetProperty("created_at").GetDateTimeOffset(), c.TryGetProperty("id", out var id) ? id.GetInt64() : 0)).ToArray();
 
     internal IReadOnlyList<Job> Jobs(Run run)
     {

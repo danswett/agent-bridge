@@ -61,6 +61,14 @@ sealed class PollClock : TimeProvider, IAsyncDisposable
         armed.Release();
     }
 
+    // A budget run out at once, frozen or not: the service's next look sees it gone. Run() steps time on one look at a time, each
+    // at least a wall-clock timer tick, so a 10 s follow at 25 ms looks took 360 of them and outlasted a 10 s wait on a slow runner (#6834).
+    public void Advance(TimeSpan by)
+    {
+        lock (gate) { Interlocked.Add(ref now, by.Ticks); lastActive = activityTime.GetTimestamp(); }
+        armed.Release();
+    }
+
     public override DateTimeOffset GetUtcNow() => epoch.AddTicks(Interlocked.Read(ref now));
     public override long GetTimestamp() => Interlocked.Read(ref now);
     public override long TimestampFrequency => TimeSpan.TicksPerSecond;

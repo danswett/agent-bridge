@@ -48,6 +48,29 @@ test('only an active host add in the pinned account and generation verifies a re
   assert.deepEqual(await s.read(s.make(), new FleetRegistryReader(s.options)), []);
 });
 
+test('a signed byte-bounded record preserves more than sixty-four session rows', async () => {
+  const s = await setup();
+  const sessions = Array.from({ length: 65 }, (_, i) => ({ id: i.toString(16).padStart(16, '0'),
+    node: `agent_bridge_${i.toString(16).padStart(16, '0')}`, state: 'idle', since: oracle.record.at }));
+  const offered = s.make({ sessions, truncated: false, total: undefined });
+  assert.ok(utf8(JSON.stringify(offered.record)).length < 16384);
+  const accepted = await s.read(offered);
+  assert.equal(accepted.length, 1);
+  assert.deepEqual(accepted[0].sessions, sessions);
+  const oversized = s.make({ sessions: [...sessions, ...sessions, ...sessions], truncated: false, total: undefined, seq: 3 });
+  assert.ok(utf8(JSON.stringify(oversized.record)).length > 16384);
+  assert.ok(utf8(JSON.stringify(oversized)).length <= 24576);
+  assert.deepEqual(await s.read(oversized), []);
+});
+
+test('signed singleton page metadata preserves rows and cannot be stripped', async () => {
+  const s = await setup();
+  const offered = s.make({ page: 0, pages: 1 });
+  const stripped = { ...offered, record: { ...offered.record, page: undefined, pages: undefined } };
+  assert.deepEqual(await s.read(stripped), []);
+  assert.deepEqual((await s.read(offered))[0]?.sessions, offered.record.sessions);
+});
+
 test('signed native launch metadata preserves session rows without granting or exposing launch choices', async () => {
   const s = await setup();
   const offered = s.make({ launch: { v: 1, launchRequest: true,
@@ -70,6 +93,22 @@ test('lane parking errors are signed closed metadata, never prompt text or idle'
   assert.equal((await s.read(s.make({ sessions: [parked] })))[0].sessions[0].state, 'errored');
 });
 
+test('signed session health preserves known zero and positive counters and rejects invalid metadata', async () => {
+  const s = await setup();
+  const base = oracle.record.sessions[0];
+  for (const health of [{ compactions: -1 }, { compactions: 2147483648 }, { transcriptBytes: -1 },
+    { transcriptBytes: '1' }, { transcriptBytesUnavailable: 'private path' }, { effort: 'private text' },
+    { contextTier: 'x'.repeat(65) }, { transcriptBytes: 0, transcriptBytesUnavailable: 'not-found' }]) {
+    assert.deepEqual(await s.read(s.make({ sessions: [{ ...base, ...health }] })), []);
+  }
+  for (const [seq, health] of [[2, { compactions: 0, transcriptBytes: 0, effort: 'medium', contextTier: 'long' }],
+    [3, { compactions: 2147483647, transcriptBytes: 123456789 }],
+    [4, { transcriptBytesUnavailable: 'access-denied' }], [5, {}]]) {
+    const row = { ...base, ...health };
+    assert.deepEqual((await s.read(s.make({ seq, sessions: [row] })))[0]?.sessions, [row]);
+  }
+});
+
 test('tampering, missing signatures, wrong keys and malformed signed schemas are dropped', async () => {
   const s = await setup();
   const bad = s.make(); bad.record.sessions[0].node = 'agent_bridge_0000000000000002';
@@ -79,6 +118,9 @@ test('tampering, missing signatures, wrong keys and malformed signed schemas are
     s.make({}, wrongKey),
     ...oracle.refusedSignatures.map((sig) => ({ ...s.make(), record: { ...s.make().record, sig } })),
     s.make({ extra: 'not allowed' }), s.make({ at: [oracle.record.at] }),
+    ...[{ page: 0 }, { pages: 1 }, { page: null, pages: 1 }, { page: '0', pages: 1 },
+      { page: 0, pages: '1' }, { page: 0, pages: 0 }, { page: -1, pages: 1 },
+      { page: 1, pages: 1 }, { page: 0, pages: 2 }].map((metadata) => s.make(metadata)),
     s.make({ sessions: [{ ...oracle.record.sessions[0], state: 'unknown' }] })]) {
     assert.deepEqual(await s.read(f), []);
   }
@@ -131,6 +173,34 @@ test('model and context share native signing bytes and retain signed session row
       assert.deepEqual(await s.reader.read([utf8(new TextDecoder().decode(bytes).replace('"working"', '"idle"'))]), []);
       assert.deepEqual((await s.reader.read([bytes]))[0]?.sessions, [row]);
     });
+  }
+});
+
+// R-F09 (#6407): every member the relay admits, and every published state, reaches the reader; anything else still refuses.
+test('a production-shaped row with every admitted column group and state verifies', async () => {
+  const s = await setup();
+  const at = oracle.record.at;
+  let seq = 10;
+  const row = {
+    ...oracle.record.sessions[0], sessionId: '12345678-90ab-cdef-1111-111111111111', sessionRole: 'lead', displayRole: 'builder',
+    fieldObservedAt: { state: at }, attention: 'none', openAsks: 0, observedAt: at, startedAt: '2026-11-17T18:00:00Z',
+    activationId: 'a'.repeat(32), errorSupport: 'durable-v1', error: null, screenIdle: true, mainInputReady: true, screenObservedAt: at,
+  };
+  for (const state of ['working', 'waiting', 'idle', 'ending', 'errored', 'awaitingAnswer']) {
+    const accepted = await s.read(s.make({ sessions: [{ ...row, state }], seq: seq++ }));
+    assert.deepEqual(accepted[0]?.sessions, [{ ...row, state }], state);
+  }
+  assert.deepEqual(await s.read(s.make({ sessions: [{ ...row, prompt: 'x' }], seq: seq++ })), []);
+  assert.deepEqual(await s.read(s.make({ sessions: [{ ...row, state: 'busy' }], seq: seq++ })), []);
+});
+
+test('a waiting row keeps its closed form wait and any other wait drops the record', async () => {
+  const s = await setup();
+  const row = { ...oracle.record.sessions[0], state: 'waiting', wait: { kind: 'form', since: oracle.record.at } };
+  assert.deepEqual((await s.read(s.make({ sessions: [row] })))[0].sessions, [row]);
+  for (const changes of [{ state: 'idle' }, { wait: null }, { wait: { kind: 'tool', since: oracle.record.at } },
+    { wait: { kind: 'form' } }, { wait: { kind: 'form', since: 'soon' } }, { wait: { ...row.wait, extra: 1 } }]) {
+    assert.deepEqual(await s.read(s.make({ sessions: [{ ...row, ...changes }] })), []);
   }
 });
 

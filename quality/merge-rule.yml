@@ -12,11 +12,55 @@ base: main
 # WHOLE is additions + deletions in the merge-base...head comparison, not commit totals.
 # Non-sensitive trial to Dec 8; Quality's decision changes only these values.
 size_cap:
-  sensitive: { soft: 400, hard: 460 }
+  # Owner Dec 15 17:2x PT (Chief S54 m166, size-cap analysis): sensitive hard cap 600 -> 520, builder target 460; PRs open at that ruling over 520 are grandfathered below at their current head.
+  sensitive: { soft: 400, hard: 520 }
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
+    - { pr: 7566, head: 074ae9f4ddc9bb97ead75f8f5bcd46482611bc17, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 563 WHOLE, exact head only, void on growth" }
+    - { pr: 6292, head: f39ec37dfd34ec1432ecca5b9604fec2a1b32ad2, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 560 WHOLE, exact head only, void on growth" }
+    - { pr: 5860, head: 4ebdeea9123b545701dc4c3b81ce481e14e1c94a, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 558 WHOLE, exact head only, void on growth" }
+    - { pr: 4493, head: 7e2ecfcbfe6c41d5a04d431b791693c5d1965657, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 590 WHOLE, exact head only, void on growth" }
+    - { pr: 2981, head: ab2513a2aa7fb53e66421ba3195fff60215921d6, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 546 WHOLE, exact head only, void on growth" }
+    - { pr: 7772, head: c310c7185c6645b84c3d20c757b34c43c06fbe34, reason: "Chief S54 Dec 15 size grant (relayed by Quality 20:37 PT; replaces the 97553212b grant) for the exact head: pure deletion, +10/-1913 (HA retire H6a: delete the rehearsal soak driver and its host script): 1923 WHOLE, exact head only, void on growth" }
+    - { pr: 7780, head: ab02b56cd16510f0565c81aa81419178e5daeb72, reason: "Chief S54 Dec 15 size grant (relayed by Quality 20:37 PT) for the exact head: pure deletion, +27/-9222 (HA retire: delete the host shadow comparison and its tooling): 9249 WHOLE, exact head only, void on growth" }
+    - { pr: 7780, head: a09a23d99ce9405aa7cc9025657c5baefdfe08c4, reason: "Chief S54 Dec 15 size grant (m1140, Dec 15 23:29 PT) for the rebased exact head: pure deletion, +41/-9237 (HA retire: delete the host shadow comparison and its tooling), 9278 WHOLE, exact head only, void on growth" }
+    - { pr: 7723, head: 6f28e7d1c1d91bccebee804cabca9db26f48eed0, reason: "Chief S54 size grant for the exact head (sensitive; R7 H3 deletion-heavy), 1485 WHOLE, exact head only, void on growth" }
+    - { pr: 7731, head: d24a5da5abd837df5491a5b4f51f9e9360620487, reason: "Chief S54 size grant for the exact head (mostly deletion), 908 WHOLE, exact head only, void on growth" }
+    - { pr: 7543, head: 8d44e1afda1141dedc64d40af972753a57fe172e, reason: "Chief S54 05:23 PT Dec 15 size grant for the exact head (sensitive; u69 PR2a: long agent sends go whole as a saved file to a session on this host): 873 WHOLE, exact head only, void on growth" }
+    - { pr: 7547, head: dd929ea347b060b000da1d56c21fd72a12ed1dbb, reason: "Chief S54 02:59 PT Dec 15 size grant for the final head (sensitive; both families clean in full; P0 #7455, no split): 934 WHOLE, exact head only, void on growth" }
+    - { pr: 7587, head: 6f364d22d64c57d70b0e9640b6337c136704801c, reason: "Chief S54 06:38 PT Dec 15 size grant (re-pointed from 476 WHOLE at 4f7435d3; valid only with both families clean) for the CI fix-round head (machine names out, protocol vectors regenerated; sensitive; #7427 part 1: attribute unlaunched Copilot sessions by process ancestry): 515 WHOLE, exact head only, void on growth" }
+    - { pr: 7527, head: 0bc7b73aedc8e52dfba0c8938ac2e183cddb081a, reason: "Chief S54 01:38 PT Dec 15 size grant: the overage is deleting the retired merge-rule-sweep.ps1 and its test (719 of 1021 WHOLE); 1021 WHOLE, exact head only, void on growth" }
+    - { pr: 7218, head: 801b145e30e55cdd9877c7373fd4dcdc7a206021, reason: "Owner 16:12 PT Dec 14 ruling (card): ACP pilot lands as one combined PR of ten reviewed heads plus main, Chief size grant; re-pointed after the Eng m141 F1/F2 fix round (429 lines, cap 600); 3707 WHOLE, exact head only, void on growth" }
+    - { pr: 7154, head: 929d61bac8ebe2e36c75613a178c3dd0abfb406e, reason: "Owner 09:14 PT Dec 13 size ceiling <=657 WHOLE (ruling A: R1 full.yml runs beside R0 on every main push; retires the workflow_run trigger), 657 WHOLE, exact head only, void on growth" }
+    - { pr: 7074, head: 31300b804cd8cd69ae4442228c7950edcc0573e7, reason: "Owner 13:06 PT Dec 12 size ceiling <=468 WHOLE (U2 coordinator adapter for the launcher image, not wired; C1), 468 WHOLE, exact head only, void on growth" }
+    - { pr: 7029, head: ac6defa1039f0347a1e8ca5478ec6bb85cf5aea2, reason: "Owner 14:56 PT Dec 12 size ceiling <=658 WHOLE (#7004 slice 2 fix round: per-ask answer slots, recovery custody), 658 WHOLE, exact head only, void on growth" }
+    - { pr: 6848, head: 65445a0b648f8e142368a50a2bd65ef051b521d7, reason: "Owner ~10:45 PT Dec 11 size ceiling <=1250 WHOLE (#4956/#5808 slice 2: deletion-only removal of main-red.ps1, test and fixture), 1174 WHOLE, exact head only, void on growth" }
+    - { pr: 6606, head: 3abed5a1d7e26e3632f915065bd13665979d34c0, reason: "Owner 09:4x PT Dec 11 size ceiling <=700 WHOLE (concurrent fleet end operations, merge-main), 694 WHOLE, exact head only, void on growth" }
+    - { pr: 6725, head: ee35355e297a073280b1254b47c5769e851c2311, reason: "Owner 08:35 PT Dec 11 size ceiling <=600 WHOLE (atomic reservation + retirement), 534 WHOLE, exact head only, void on growth" }
+    - { pr: 6458, head: ed12d05697dd3133907bf338aa1fc95e8dfd0b42, reason: "Owner Dec 10 size ceiling <=500 WHOLE (beta P0 codex launch binding), 500 WHOLE at merge-main head, exact head only, void on growth" }
+    - { pr: 6703, head: 555580e7cb459aecbe85df71869c1eaff00f62eb, reason: "Owner 08:3x PT Dec 10 size ceiling <=1500 WHOLE (single consolidated ci.yml PR), 1205 WHOLE, exact head only, void on growth" }
+    - { pr: 6611, head: ace7921947f60d87d6ba5a6383cd6c14e5689b8c, reason: "Owner 06:5x PT Dec 10 size ceiling <=650 WHOLE re-pointed after merge-main (updates interruption vs owner cancel), 650 WHOLE, exact head only, void on growth" }
+    - { pr: 6425, head: 4cf9435fdc162a84f56fe66122bbdf7dcd6cd0e4, reason: "Owner 07:3x PT Dec 10 size ceiling <=700 WHOLE (grantless native fleet launch, beta P0), 662 WHOLE, exact head only, void on growth" }
+    - { pr: 6611, head: f81bbf6a7be77bb8e251091249734171bcbfdb2e, reason: "Owner 06:5x PT Dec 10 size ceiling <=650 WHOLE (updates interruption vs owner cancel), 650 WHOLE, exact head only, void on growth" }
+    - { pr: 6458, head: 464ced156e87e6234d53d919e19565934b7deacb, reason: "Owner S45 Dec 9 size exception <=500 WHOLE re-pointed (setup registers MCP, beta P0 #5880), 498 WHOLE, exact head only, void on growth" }
+    - { pr: 6425, head: 1dd5cc32c006d97bd29b70cea514fcacd123012f, reason: "Owner 06:5x PT Dec 10 size ceiling <=560 WHOLE (grantless native fleet launch), exact head only, void on growth" }
+    - { pr: 6612, head: 604e30463065f4a339ffff1ac7bfbc02eca0425b, reason: "Owner 06:5x PT Dec 10 size ceiling <=1100 WHOLE (typed pre-key recovery consolidation), exact head only, void on growth" }
+    - { pr: 6461, head: 5e9399e07154e88b2b8445303124a7e4bc2d22de, reason: "Owner 00:1x PT Dec 11 size ceiling <=1191 WHOLE (bound and recover transaction scratch), raised from 1130, 1191 WHOLE, exact head only, void on growth" }
+    - { pr: 6461, head: e9097f628ef86dda8f82a83e7979c3a6c45e606b, reason: "Owner 06:5x PT Dec 10 size ceiling <=1113 WHOLE (bound and recover transaction scratch), exact head only, void on growth" }
+    - { pr: 6611, head: a54c6cabb701695376901c8284db9e2903a4ae72, reason: "Owner 06:5x PT Dec 10 size ceiling <=650 WHOLE (updates interruption vs owner cancel), exact head only, void on growth" }
+    - { pr: 6606, head: 251628ffde3bf64fdeafbf91482e033c8b28ccf5, reason: "Owner standing size ceiling <=690 WHOLE (concurrent fleet end operations), 690 WHOLE, exact head only, void on growth" }
+    - { pr: 6606, head: 47e6cce58e5a9e8c169cbcb63cfa11e569f2ae0d, reason: "Owner 06:5x PT Dec 10 size ceiling <=690 WHOLE (concurrent fleet end operations), exact head only, void on growth" }
+    - { pr: 6426, head: b079e1b58305b6ad5654de4b627c02c64b5bec52, reason: "Owner 06:5x PT Dec 10 size ceiling <=527 WHOLE (inbox readers durable ingest log), exact head only, void on growth" }
+    - { pr: 6190, head: fce994b7f638230a906a262d1ae2b9f7c4c06342, reason: "Owner 06:5x PT Dec 10 size ceiling <=560 WHOLE (agent sender marks for busy prompts), exact head only, void on growth" }
+    - { pr: 6616, head: bc59426fc03889dbb2234f152414e6aafdd4c94d, reason: "Owner S45 Dec 9 size exception <=620 WHOLE (ENG427 R2), 620 WHOLE, exact head only, void on growth" }
+    - { pr: 6644, head: c6230d7df4cca0d954d8aa6327ab93baf2a0ac35, reason: 'Owner S45 Dec 9 size exception <=560 WHOLE (P0 beta MCP wiring #5880), 527 WHOLE, exact head only, void on growth' }
+    - { pr: 6461, head: f5a47e4d77312e18319c98a74921c735cc133aa3, reason: 'Owner S44 Dec 9 test-guard ceiling 1120 WHOLE (ENG397), 1113 WHOLE, exact head only, void on growth' }
+    - { pr: 6389, head: 4fa849eeba6c0a77b915a3a0cc803abdf79398bb, reason: "Owner Dec 9 12:36 PT size exception <=500 WHOLE (494), exact head only, void on growth" }
+    - { pr: 6458, head: ded3815f6aee77f3a0403fd0a0e40b7e06d59d34, reason: "Owner S45 Dec 9 size exception <=500 WHOLE (496 WHOLE), exact head only, void on growth" }
+    - { pr: 6607, head: 8171b2f358b1b1d30ea9f618010efc8ecad9a5a3, reason: 'Owner S44 14:3x PT Dec 9 fix-round ceiling 800 WHOLE (ENG405), 794 WHOLE, exact head only, void on growth' }
     - { pr: 5309, head: a1a6d621e34795b40bc3c0c3e1479961a496face, reason: 'Chief S34 01:40 PT Dec 5 head-specific size exception, up to 713 WHOLE, exact head only, void on growth' }
+    - { pr: 6612, head: 70270426727748e32a5cd2c40971879c958ac159, reason: 'Owner exact-head size exception 964 WHOLE (owner-queue-20261204.txt, Dec 9 14:0x PT; ENG398 Dispatch.cs consolidation replacing 6599, 6446, 6350), exact head only, void on growth' }
 
 # Who posts merge-rule, as GraphQL names it (without REST's "[bot]"): the merge-rule GitHub App
 # (docs/merge-rule-app.md, App ID 5607979), so the evaluator recognises its own earlier post and
@@ -32,6 +76,17 @@ copilot_reviewer: copilot-pull-request-reviewer
 
 # Any of these labels holds a pull request, whatever else it has.
 hold_labels: [hold, do-not-merge]
+
+# Mechanical arming's decision (agent-bridge-quality arm-check, quality/README.md): a pull request
+# with a closing reference arms only with this label. A receipt is clean only when its description
+# starts with its context's prefix, the model's version, then " CLEAN FULL exact head" (Quality's
+# format; Opus and Copilot never count); a sensitive change needs both. The prefixes may only restate
+# Quality's ruling below; any other value refuses to load.
+auto_arm:
+  last_slice_label: last-slice
+  receipt_prefixes:
+    independent-review: gpt-
+    independent-review-2: claude-sonnet-
 
 # The independent review's receipt: a commit status with this context on the exact head, whose
 # latest from one of these accounts is success (AGENTS.md says how to post it). A status binds to
@@ -65,8 +120,12 @@ codeql:
 # Every check run and status on the head must pass too (success, skipped or neutral), not only
 # quality-gate: CodeQL's jobs, Dependencies, Workflow lint, Relay deploy, Perf and the native
 # clients sit outside it. A workflow counts by its latest run on the head. These workflows are
-# left out: the merge rule's own, which are running while it judges.
+# left out: the merge rule's own, which are running while it judges. ignore_workflow_paths leaves out
+# Auto arm, which waits on merge-rule, by its file and only under the events that run main's copy
+# (pull_request_target, workflow_run, schedule): a workflow merely named so, a dispatch (which can run a
+# branch's copy), or a pull_request run of an edited auto-arm.yml, still counts.
 ignore_workflows: [Merge rule]
+ignore_workflow_paths: [.github/workflows/auto-arm.yml]
 
 # Owner decision Nov 22 (#2454), applying the Nov 18 tiered gating: Arm64 jobs run and report but never gate.
 # Exact failures of these three job names only (no pattern): any other failed job, or a cancelled, skipped or
@@ -98,7 +157,7 @@ codex_waiver:
 # Unknown failing steps, more than one failed step and missing/empty step data hold.
 # Cancellation needs proof tests never ran; a step that failed before it needs its own evidence.
 # A bare name covers a dynamic family: at least one entry, and every present instance green.
-# The aggregate quality-gate waits on installer, so only its test inputs are listed.
+# The required quality-gate excludes packaging; both producers and blocking app tests still hold main independently.
 # Installer, sign and publish jobs do not hold, but their results are printed by the evaluator.
 # A pull request with one of these labels is the fix, and skips this check alone: every
 # other requirement, the independent review included, still applies. Adding a label takes triage
@@ -113,8 +172,18 @@ main_green:
     - product
     - product-complete
     - ha-integration
-    - light
+    - light-node
+    - light-dotnet
+    - light-pwa
+    - app-pack (win-x64)
+    - app-pack (win-arm64)
     - app (win-x64)
+    - app (win-arm64)
+  # Release train (docs/design/validation-rings-and-release-train.md §3.10): while the AB_CI_RELEASE_TRAIN variable is "true",
+  # a push run may leave out these pinned legs, which the release dispatch and the daily whole ring run, when another leg of
+  # their family ran. Present, they count as before: a failed Arm64 producer still holds. Unset, every pinned name is owed.
+  train_may_omit:
+    - app-pack (win-arm64)
     - app (win-arm64)
   # Exact job or matrix-family name -> case-sensitive step globs. Never list tests or builds, or
   # source-dependent installs (npm ci, Playwright's pin, its system-packages action), which fail
@@ -131,26 +200,24 @@ main_green:
       - NuGet packages from main's cache
       - Save NuGet packages to main's cache
     ha-integration: *dotnet_infra
+    app-pack: *dotnet_infra
     app: *dotnet_infra
-    light:
+    # light's three parallel jobs (#4340, #6331 R6): their setup and teardown steps, never the checks themselves.
+    light-node: &light_infra
       - Set up job
       - Complete job
       - Run actions/checkout@*
       - Post Run actions/checkout@*
       - Run actions/setup-node@*
-      - .NET for the installer input quality harness
-    # The jobs split out of light (#4340): the same setup and teardown steps, never the checks themselves.
-    design-gen:
+    light-pwa: *light_infra
+    light-dotnet:
       - Set up job
       - Complete job
       - Run actions/checkout@*
       - Post Run actions/checkout@*
+      - Run actions/setup-dotnet@*
       - Run actions/setup-node@*
-    playwright-apt:
-      - Set up job
-      - Complete job
-      - Run actions/checkout@*
-      - Post Run actions/checkout@*
+      - .NET for the native Quality command callers
 
 # The standing rule (owner decision 2026-11-08): Copilot and Codex reviews are optional extras and
 # never block a merge; the independent-review receipts are the gate. A pull request needs a success
@@ -159,7 +226,7 @@ main_green:
 # also needs a success second_review receipt on the same head from a poster, and the two
 # descriptions must each name a model from a different family. Sensitive files under
 # one_review_paths don't call for the second (a status.md row the receipt checked against its
-# decision). A completed Copilot review on the head still counts, as the other family, but never replaces the first receipt. A Copilot
+# decision). A completed Copilot review never counts as either receipt or as the other family (#2677). A Copilot
 # error or timeout review is ignored. A poster's failure in either receipt blocks. Every other
 # requirement stands. labels is still accepted (the older 2026-11-05 label, #955) but changes
 # nothing: no label is needed.
@@ -182,6 +249,7 @@ sensitive_paths:
   - .github/**
   - quality/**
   - tools/AgentBridge.Quality/**
+  - src/AgentBridge.App.Core/SelfTestShard.cs
   - tools/AgentBridge.QualityBootstrap/**
   - tests/AgentBridge.Quality.Tests/**
   - build/**

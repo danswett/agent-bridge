@@ -15,6 +15,11 @@ from R8b's brief, which cites the 18eaece1 write-up (`merge-rule-triggers-propos
 be read from this session, so its figures are quoted and not re-derived.
 The concurrency argument was corrected Dec 7, 2026 PT; no historical counts were remeasured.
 
+The [Dec 9 publication-barrier design](merge-rule-publication-barrier.md) specifies
+Engineering's per-SHA publication-job recovery boundary and accepted old-head
+cancellation residual. It is design only, not a shipped replacement for the
+global lock or new measurements of this historical baseline.
+
 ## Completed-only trigger update
 
 The [completed-only slice](https://github.com/danswett/agent-bridge/issues/6326) deliberately
@@ -127,7 +132,8 @@ tests, not tests run or behavior shipped by this documentation-only PR.
 
 ## Option 2: do less work per run, no group change
 
-Keep the global lock and shorten what each run does. The evaluator is already cached in `merge-rule.yml`, keyed on
+Keep the global lock and shorten what each run does. (Superseded Dec 14 by the shipped (C) below: the key is now
+main's sha, by Engineering's condition.) The evaluator is already cached in `merge-rule.yml`, keyed on
 the build inputs (a key on main's sha would be worse: it would miss on every merge to main). So the cache is not
 the lever. R8b's figure is about 33 seconds a run, of which the **judge step is about 22 seconds** (GitHub reads
 for each pull request); 205e98bd is profiling it, and its numbers are the basis for this option, not mine.
@@ -137,6 +143,19 @@ evaluator" step of 6 to 7 seconds that ran. Its condition is `FLEET_MERGERULE=of
 than `true`; off-mode skips cache restoration and builds regardless of cache state. The runs are few and the
 judge time depends on how many pull requests and checks are open, so I do not set them against 205e98bd's profile;
 neither the mode nor independent cache-hit evidence is established here, so neither run proves a cache miss.
+
+**Shipped Dec 14, 2026 (the interim (C), Chief and Engineering ruling), global lock kept.** Measured that day on
+12 runs: a locked job took 24 to 39 s (checkout 3 to 7, `setup-dotnet` 4 to 13, cache 0 to 2, mint 0 to 1, judge 8
+to 13) while runs waited 36 to 75 minutes. The evaluate job now checks out only `quality/` from main
+(sparse), and on a cache hit runs a self-contained evaluator with no .NET install; a miss checks out main's whole
+tree, installs .NET and publishes it. Engineering's condition overrides the key argument above: the key is main's
+exact sha plus the rules' hash, so a pull request can never change how it is judged; the cost is one build (about
+20 s) per main commit. A head lock stays off until the publication barrier (A) lands
+([publication barrier](merge-rule-publication-barrier.md)).
+
+Thirty-two runs created Dec 7 have stayed `queued` since. The API refuses to cancel them (HTTP 409 "Cannot cancel a
+workflow run that has not been queued yet", force-cancel too) or delete them (HTTP 403); removing them needs a
+GitHub support ticket (SRE, Dec 14).
 
 What this option can reach depends on the profile: the judge's GitHub reads are the part to cut (fewer or batched
 reads, skipping heads whose inputs have not changed). A verdict cache keyed by main's sha, the newest CI run's

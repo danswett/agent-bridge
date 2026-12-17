@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Local;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -36,10 +37,10 @@ public sealed class MailboxPersonCommandsTests : IDisposable
 
     public void Dispose() { journal.Dispose(); if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
 
-    DeliveryQueueItem Offer(string cls, string body, string sender = "peer")
+    DeliveryQueueItem Offer(string cls, string body, string sender = "peer", string priority = "normal")
     {
         var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new(sender, Owner: cls == "owner"), body, "account", new(42, time.GetUtcNow()), time.GetUtcNow());
-        Assert.Equal(MailboxAdmission.Queued, store.Accept(item, cls, "normal"));
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(item, cls, priority));
         return item;
     }
 
@@ -51,12 +52,12 @@ public sealed class MailboxPersonCommandsTests : IDisposable
     [Fact]
     public void Show_lists_counts_and_metadata_and_prints_one_body_even_expired_but_never_marks_read()
     {
-        Offer("agent", "old words"); time.Advance(TimeSpan.FromMinutes(61));
+        Offer("agent", "old words", priority: "fyi"); time.Advance(TimeSpan.FromMinutes(61));
         Offer("agent", "new words"); Offer("owner", "owner words", "dan"); Offer("agent", "other words", "bob");
         Assert.Equal(1, store.Expire(S)); var (before, states) = (lines.Count, States());
         var shown = Run("show").Text!;
         Assert.Contains("class=agent sender=peer expired=1 unread=1", shown); Assert.Contains("class=owner sender=dan unread=1", shown);
-        Assert.Contains("m1 class=agent sender=peer pri=normal state=expired", shown); Assert.DoesNotContain("words", shown);
+        Assert.Contains("m1 class=agent sender=peer pri=fyi state=expired", shown); Assert.DoesNotContain("words", shown);
         Assert.Contains("] old words", Run("show", text: "m1").Text); Assert.Contains("] owner words", Run("show", text: "m3").Text);
         Assert.DoesNotContain("sender=bob", Run("show", sender: "peer").Text); Assert.DoesNotContain("m4 ", Run("show", through: "m3").Text);
         Assert.All(new[] { Run("show", text: "m9"), Run("show", "peer", text: "m3"), Run("show", through: "m2", text: "m3") },
@@ -115,9 +116,20 @@ public sealed class MailboxPersonCommandsTests : IDisposable
     }
 
     [Fact]
+    public void A_short_id_names_the_one_session_with_mail_it_prefixes_and_two_such_sessions_refuse()
+    {
+        Offer("agent", "words"); const string Short = "0f8e2c1a3b4d4e5f";
+        Assert.Contains("m1 class=agent", Run("show", session: Short).Text); Assert.Equal("rung\n", Run("ring", session: Short).Text);
+        Assert.Equal("no messages\n", Run("show", session: "0f8e2c1a3b4d4e50").Text);
+        var twin = new DeliveryQueueItem(Guid.NewGuid(), S[..^1] + "c", S[..^1] + "c", new("peer"), "twin", "account", new(43, time.GetUtcNow()), time.GetUtcNow());
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(twin, "agent", "normal"));
+        Assert.Equal("session-ambiguous", Run("show", session: Short).Refused); Assert.Contains("m1 class=agent", Run("show").Text);
+    }
+
+    [Fact]
     public void A_manual_ring_runs_expiry_first_sparing_served_pages_and_waits_out_a_deferred_expiry_so_a_message_past_its_ttl_never_rings()
     {
-        Offer("agent", "stale"); served.Add(Offer("agent", "served").Request); time.Advance(TimeSpan.FromMinutes(61)); Offer("agent", "fresh");
+        Offer("agent", "stale", priority: "fyi"); served.Add(Offer("agent", "served", priority: "fyi").Request); time.Advance(TimeSpan.FromMinutes(61)); Offer("agent", "fresh");
         Assert.Equal("rung\n", Run("ring").Text); Assert.Equal("dropped:ttl,mailboxed:,mailboxed:", States());
         Assert.Contains(" n=2 seq=m2-m3 ", composer.Typed[^1]);
         Assert.True(ringer.Sighted(new(S, 42, 1234), composer.Typed[^1], 8)); served.Clear(); Assert.Equal("expiry-deferred", Run("ring").Refused);

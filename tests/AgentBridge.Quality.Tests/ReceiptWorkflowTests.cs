@@ -12,7 +12,7 @@ public sealed class ReceiptWorkflowTests
         var yaml = new YamlStream();
         yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
         var workflow = (YamlMappingNode)yaml.Documents[0].RootNode;
-        var light = (YamlMappingNode)((YamlMappingNode)workflow["jobs"])["light"];
+        var light = (YamlMappingNode)((YamlMappingNode)workflow["jobs"])["light-dotnet"];
         var steps = ((YamlSequenceNode)light["steps"]).Children.Cast<YamlMappingNode>().ToList();
         var run = Assert.Single(steps, s => s.Children.TryGetValue("run", out var command) &&
             command.ToString().Contains("FullyQualifiedName~ReceiptCommandTests", StringComparison.Ordinal));
@@ -24,7 +24,7 @@ public sealed class ReceiptWorkflowTests
             s.Children.TryGetValue("if", out var condition) && condition.ToString().Contains("'post-receipt'", StringComparison.Ordinal));
         Assert.Contains("contains(fromJSON(env.SUITES), 'full-red-script')", setup["if"].ToString(), StringComparison.Ordinal);
         Assert.Contains("contains(fromJSON(env.SUITES), 'red-minutes')", setup["if"].ToString(), StringComparison.Ordinal);
-        Assert.Equal("global.json", ((YamlMappingNode)setup["with"])["global-json-file"].ToString());
+        Assert.Equal("10.0.404", ((YamlMappingNode)setup["with"])["dotnet-version"].ToString());
         Assert.True(steps.IndexOf(setup) < steps.IndexOf(run));
         Assert.DoesNotContain("pwsh", run.ToString(), StringComparison.Ordinal);
         Assert.False(run.Children.ContainsKey("continue-on-error"));
@@ -40,7 +40,7 @@ public sealed class ReceiptWorkflowTests
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         var catalog = Catalog.Load(Path.Combine(root, "quality", "catalog.yml"));
         var suite = Assert.Single(catalog.Suites, s => s.Id == "post-receipt");
-        Assert.Equal("ci.yml light", suite.Where);
+        Assert.Equal("ci.yml light-dotnet", suite.Where);
         Assert.Equal("dotnet test tests/AgentBridge.Quality.Tests -c Release --filter \"FullyQualifiedName~ReceiptCommandTests|FullyQualifiedName~ReceiptWorkflowTests\"", suite.Command);
         var selector = new Selector(catalog, ProjectGraph.Load(root));
         foreach (var path in new[] { "tools/AgentBridge.Quality/ReceiptCommand.cs",

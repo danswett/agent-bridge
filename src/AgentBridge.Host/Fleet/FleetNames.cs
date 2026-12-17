@@ -27,6 +27,32 @@ public sealed class FleetNames
 
     public string? Get(string id) { lock (gate) { return names.GetValueOrDefault(id); } }
 
+    // SessionSource.FleetTitle: a headless (inbox-owned) session's fleet name, its title, since its ACP Copilot takes no --name; a
+    // session a console Copilot runs keeps its own title (the fleet name is host state, not a title). Ownership is asked only of a
+    // session with a fleet name, every pass until it is inbox-owned and then kept: a session the inbox owns stays its (inbox-contract §6).
+    public Func<string, string?> HeadlessTitle(Func<string, bool> inboxOwns)
+    {
+        var owned = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+        return id =>
+        {
+            if (Get(id) is not { } name) { return null; }
+            if (owned.ContainsKey(id)) { return name; }
+            if (!inboxOwns(id)) { return null; }
+            owned.TryAdd(id, true);
+            return name;
+        };
+    }
+
+    // The name a session is published under: its fleet name, else the title a person gave it (owner P0, Dec 13 19:05), each only
+    // when it is a valid name. One rule for the publisher and the launch duplicate check.
+    public static string? Published(string? fleetName, string? namedTitle)
+    {
+        var name = fleetName?.Trim();
+        if (name is not null && IsValidName(name)) { return name; }
+        var title = namedTitle?.Trim();
+        return title is not null && IsValidName(title) ? title : null;
+    }
+
     internal IReadOnlyList<string> Find(ISessionSource source, string name)
     {
         // Retain saved labels for resume, but probe only this key's live candidates.
@@ -35,15 +61,31 @@ public sealed class FleetNames
 
     internal bool TryNameNew(ISessionSource source, string id, string name)
     {
+        string named;
         lock (gate)
         {
             if (names.ContainsKey(id) || edited.Contains(id)) { return false; }
-            Rename(source, JsonSerializer.SerializeToElement(new { id, name }));
-            return true;
+            named = Commit(source, JsonSerializer.SerializeToElement(new { id, name })).Id;
         }
+        Shown(source, named);
+        return true;
     }
 
     public object Rename(ISessionSource source, JsonElement data)
+    {
+        var (id, value) = Commit(source, data);
+        Shown(source, id);
+        return new { id, name = value };
+    }
+
+    // The session's title follows its fleet name (SessionSource.FleetTitle): shown again, outside the store gate.
+    static void Shown(ISessionSource source, string id)
+    {
+        try { _ = source.DisplayTitleChangedAsync(id).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted); }
+        catch (NotSupportedException) { }
+    }
+
+    (string Id, string Name) Commit(ISessionSource source, JsonElement data)
     {
         var (id, value) = Validate(source, data);
         lock (gate)
@@ -60,7 +102,7 @@ public sealed class FleetNames
             edited.Add(id);
             Committed?.Invoke();
         }
-        return new { id, name = value };
+        return (id, value);
     }
 
     internal static (string Id, string Name) Validate(ISessionSource source, JsonElement data)

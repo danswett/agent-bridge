@@ -24,6 +24,13 @@ public static class McpEndpoint
         return LocalEndpoint.For(Path.Combine(root, profile));
     }
 
+    // The profile folder the same variables name, whichever pipe is used; null for a profile that is not a profile name.
+    public static string? ProfileFolder(Func<string, string?> env)
+    {
+        var profile = Clean(env("AGENT_BRIDGE_PROFILE")) ?? "default";
+        return ProfileFolders.IsValidProfile(profile) ? Path.Combine(Clean(env("AGENT_BRIDGE_ROOT")) ?? ProfileFolders.DefaultRoot, profile) : null;
+    }
+
     // One pipe name in the local namespace, or \\.\pipe\ plus one. Nothing else: "..\UNC\host\pipe\x" normalises to \\.\UNC\host\pipe\x, a pipe on
     // another machine, so no separator, colon or ".." is accepted.
     static string? WindowsPipeName(string value)
