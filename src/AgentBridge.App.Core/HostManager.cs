@@ -295,26 +295,11 @@ public sealed partial class HostManager
     // onto current. Returns how many were restarted and, for each that was not, why: those move at their next restart.
     public async Task<(int Restarted, IReadOnlyList<string> NotRestarted)> DeactivateSlotsAsync(Func<string?>? guard = null, CancellationToken ct = default)
     {
-        var root = SlotEntry.RootForPayload(layout.AppFolder) ?? throw new HostRefusedException("this copy of the app is not an installation that uses slots");
-        // Held as SlotMigration.Activate and the native installs hold it, so no slot is published meanwhile.
-        var packages = Path.Combine(root, "packages");
-        SlotPreparation.NoLinks(packages);
-        Directory.CreateDirectory(packages);
-        var gate = Path.Combine(packages, ".velopack_lock");
-        SlotPreparation.NoLinks(gate);
-        FileStream held;
-        try { held = new FileStream(gate, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-        catch (IOException e) { throw new HostRefusedException($"an install is under way; turn slots off once it is done ({e.Message})"); }
-        using (held)
+        SwitchSlots(false, guard, root =>
         {
-            // A record that cannot be read is an update in an unknown state: refused as one under way.
-            try { if (new UpdateTransaction(root).Read() is not null) { throw new HostRefusedException("an update is under way; turn slots off once it is done"); } }
-            catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException)
-            { throw new HostRefusedException($"the update record cannot be read, so an update may be under way ({e.Message})"); }
-            if (SlotActivation.Set(root, false, guard) is { } refused) { throw new HostRefusedException($"slots are turned off only by a person ({refused})"); }
             var pointer = new SlotPointer(root);
             if (pointer.Generation() is { } generation) { pointer.RestoreLegacy(generation, Math.Max(generation, pointer.HighWater() ?? 0) + 1); }
-        }
+        });
         Log("slots turned off: the stable entry runs legacy current again");
         var restarted = 0;
         var notRestarted = new List<string>();
@@ -336,6 +321,44 @@ public sealed partial class HostManager
         return (restarted, notRestarted);
     }
 
+    // The person-facing switch turning slot installs on (C6): the same person-only guard, install lock and update-record
+    // refusals as turning them off. It restarts nothing: the next update installs into a new slot beside the running hosts
+    // and headless sessions, which keep running and move at their next start. Already on, it is set again.
+    public Task ActivateSlotsAsync(Func<string?>? guard = null, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        SwitchSlots(true, guard, _ => { });
+        Log("slots turned on: the next update installs beside running hosts and sessions");
+        return Task.CompletedTask;
+    }
+
+    // Resolves the install root (beside current or slots\<version>) and, holding its install lock (as SlotMigration.Activate
+    // and the native installs hold it, so no slot is published meanwhile) with no update recorded, sets the activation.
+    void SwitchSlots(bool on, Func<string?>? guard, Action<string> after)
+    {
+        var verb = on ? "on" : "off";
+        var root = SlotEntry.RootForPayload(layout.AppFolder) ?? throw new HostRefusedException("this copy of the app is not an installation that uses slots");
+        var packages = Path.Combine(root, "packages");
+        SlotPreparation.NoLinks(packages);
+        Directory.CreateDirectory(packages);
+        var gate = Path.Combine(packages, ".velopack_lock");
+        SlotPreparation.NoLinks(gate);
+        FileStream held;
+        try { held = new FileStream(gate, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch (IOException e) { throw new HostRefusedException($"an install is under way; turn slots {verb} once it is done ({e.Message})"); }
+        using (held)
+        {
+            // A record that cannot be read is an update in an unknown state: refused as one under way.
+            try { if (new UpdateTransaction(root).Read() is not null) { throw new HostRefusedException($"an update is under way; turn slots {verb} once it is done"); } }
+            catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException)
+            { throw new HostRefusedException($"the update record cannot be read, so an update may be under way ({e.Message})"); }
+            if (SlotActivation.Set(root, on, guard) is { } refused) { throw new HostRefusedException($"slots are turned {verb} only by a person ({refused})"); }
+            after(root);
+        }
+    }
+
+    // Whether this installation installs updates into slots; false where the app is not an installation.
+    public bool SlotsOn => SlotEntry.RootForPayload(layout.AppFolder) is { } root && SlotActivation.IsOn(root);
     // The unattended-start switch (#1624). Null where it is not offered, which refuses like a laptop.
     public IUnattendedStart? Unattended { get; init; }
     // Why this machine cannot start unattended (a laptop), or null; the default asks Windows.
