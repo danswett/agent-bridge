@@ -387,7 +387,8 @@ public static class ProtocolVectors
             .Valid("unavailable", new(HealthBand.NotMeasured, "unavailable", null, T0));
         f.Record<MachineHealth>(HostToHost)
             .Valid("full", new(new("0.1.200", T0), new("pending", T0)))
-            .Valid("lane-delivery-stopped", new(new("0.1.200", T0), null, new("pump-exception", T0.AddMinutes(-5), T0)));
+            .Valid("lane-delivery-stopped", new(new("0.1.200", T0), null, new("pump-exception", T0.AddMinutes(-5), T0)))
+            .Valid("roster-stats", new(new("0.1.200", T0), null, RosterStats: new("degraded", T0)));
         f.Record<HelloResult>(Host)
             .Valid("full", new HelloResult(1, Machine, [Capabilities.SessionsRead, Capabilities.SessionsAnswer, Capabilities.SessionsReply, Capabilities.SessionsStop, Capabilities.Push, Capabilities.SessionsAttach, Capabilities.SessionsAttachBlob, Capabilities.SessionsApprove, LaunchProtocol.Capability, UsageProtocol.Capability, UpdateProtocol.Capability]))
             .Valid("read-only", new HelloResult(1, new MachineInfo(MachineId, "DEV-LINUX", "linux", "0.1.200"), [Capabilities.SessionsRead]))
@@ -1407,6 +1408,12 @@ public static class ProtocolVectors
             .Valid("two-entries", journal)
             .Valid("not-configured", new DiagnosticsJournalPart([], 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, DiagnosticsMissing.NotConfigured))
             .Valid("its-file-unreadable-at-start", new DiagnosticsJournalPart([], 0, 0, 0, 0, 0, 0, 0, 0, 2, true, 0));
+        var roster = new DiagnosticsRoster(T0.AddHours(-2), Reads: 240, ReadMisses: 3, ReadP95Ms: 180, ListCalls: 41, ListFailed: 1, ListSlow: 2, ListP95Ms: 950,
+            FindCalls: 6, FindP95Ms: 410, Refused: 1, Published: 12, PublishP95Ms: 2600, Machines: 4, Online: 3, StaleMaxS: 75);
+        f.Record<DiagnosticsRoster>(Host)
+            .Valid("figures", roster)
+            .Valid("nothing-measured-or-published", new DiagnosticsRoster(T0, 0, 0, null, 0, 0, 0, null, 0, null, 0, 0, null, null, null, null))
+            .Refused("a-figure-left-out", j => j.Remove("readP95Ms"));
         var snapshot = new DiagnosticsSnapshot(DiagnosticsProtocol.Schema, T0, host, restart, relay, holds, readiness, journal);
         f.Record<DiagnosticsSnapshot>(Host)
             .Valid("a-machine", snapshot)
@@ -1418,6 +1425,7 @@ public static class ProtocolVectors
                 Readiness = new DiagnosticsReadiness(null, [], 0, DiagnosticsMissing.NotStarted),
                 Journal = new DiagnosticsJournalPart([], 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, DiagnosticsMissing.NotConfigured),
             })
+            .Valid("with-roster-figures", snapshot with { Roster = roster })
             .Refused("a-section-left-out", j => j.Remove("holds"));
     }
 }

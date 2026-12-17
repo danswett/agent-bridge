@@ -126,6 +126,12 @@ files each one once. The workflow's concurrency group keeps one writer. It print
 1 (failed: names the exception type only), 2 (usage), 3 (paused: the repository is public) or 4 (unavailable for now:
 pending bundles retry at the next run). It never prints decrypted content, a key or an exception message.
 
+When `FEEDBACK_SCREENSHOTS_DIR` is set and the run's `GITHUB_SERVER_URL`, `GITHUB_REPOSITORY` and `GITHUB_RUN_ID` are
+present, each report it files with a top-level `screenshotPng` (a valid PNG of at most 1 MiB) is written there as
+`<bundle hash>.png`, and its issue gets one comment per run naming the file and linking the run. The workflow uploads that
+folder as the run's short-lived `feedback-screenshots` artifact, so repository readers can view the image with no write
+permission added (slipgates-feedback#49, option 1). A screenshot that cannot be written is skipped; the record keeps it.
+
 ## Dispatch
 
 GitHub drops sub-hourly scheduled runs, so a small Azure Function, `feedback-dispatch` (`src/AgentBridge.FeedbackDispatch`,

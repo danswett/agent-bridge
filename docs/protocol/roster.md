@@ -512,6 +512,10 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   `discoveryHeld` (`{value: "held", since, observedAt}`) says its session discovery has been held since `since`, never why
   (the host's reasons name processes). Both are for the Fleet page; they require `rosterHostStateV1` and are published dark
   (`MachineHealth.PublishHostState`) until every host reads them, like `hostChannel`.
+  Optional `rosterStats` (`{value, observedAt}`) is the host's own roster performance as a band word only: `ok`,
+  `degraded` or `poor` (owner, Dec 15). The figures behind it (read misses, latency percentiles, staleness) never ride the
+  roster; they go over E2E only. A band change wakes a publication; its observation time does not. It requires
+  `rosterStatsV1` and is published dark (`MachineHealth.PublishRosterStats`) until every host reads it, like `hostChannel`.
   Optional `load` (`{value, state, measuredAt?, observedAt}`) is the host's health band ([ui.md](../design/ui.md) §6.6.1):
   `value` is `healthy`, `tight`, `full` or `not-measured`; `state` is the load reading's `fresh`, `partial`, `stale` or
   `unavailable`, always `not-measured` when stale or unavailable; `measuredAt` is when it was sampled, absent only when

@@ -194,9 +194,12 @@ public sealed class CopilotAcpAdapterTests
         agent.Update("current_mode_update");
         var (second, third) = (adapter.SendAsync(Env("second"), default), adapter.SendAsync(Env("third"), default));
         Assert.True(await agent.Silent() && !second.IsCompleted && !third.IsCompleted);
+        // The keeper's watch sees the turn holding them (KeeperWatch).
+        Assert.Equal(("acp-turn-1", 2), adapter.Running is { } r1 ? (r1.Turn, r1.Held) : default);
         agent.Reply(first, """{"stopReason":"end_turn"}""");
         var next = await Prompted("second");
         Assert.Equal(Outcome.Admitted, (await second.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal(("acp-turn-2", 1), adapter.Running is { } r2 ? (r2.Turn, r2.Held) : default);
         Assert.True(await agent.Silent() && !third.IsCompleted);
         agent.Reply(next, """{"stopReason":"max_tokens"}""");
         await Prompted("third");

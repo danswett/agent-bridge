@@ -1162,7 +1162,10 @@ in the existing typed lane for a verified-empty safe point and survives a host r
 the same UUID returns its current queue outcome without a second send.
 This is distinct from `stage: "queued"` (keys already sent to a CLI's native queue).
 The app and PWA show `queued, will type when the session is ready`, without a
-delivered check or an error. A reply to an inbox-owned (headless) session is never
+delivered check or an error. The host sends no word when a queued reply types, so the
+app asks again with the same `request` and words each time the session's status changes
+(for up to an hour from the first send, and only of the host process that queued it),
+and shows the later outcome in place of the queued line. A reply to an inbox-owned (headless) session is never
 typed: the host appends it to the session's inbox and answers `queued` with a
 `reason` starting `inbox:` (`inbox:queued`, `inbox:provider-admitted`), and the app
 and PWA show `queued, delivered to its inbox` instead. They remove only the accepted draft, preserving later
@@ -2280,7 +2283,7 @@ is for disposable evaluation, not production service enrollment.
 | `startedAt` | time? | Omitted when the host cannot prove the session start. Process birth, workspace creation, `statusSince` and subscription cursors are not substitutes, including across resumes and host restarts |
 | `updatedAt` | time | When something a client shows last changed. Events that change nothing visible (hook runs, usage records, model internals) do **not** move it, so they never cause an upsert |
 | `processId` | number? | The agent's process, when known |
-| `transcript_bytes` | integer? | Session event-log file length in bytes, obtained from filesystem metadata only (#2739), never transcript contents or process memory. A measured empty file is zero; absence is unknown, never zero |
+| `transcript_bytes` | integer? | Session event-log file length in bytes, obtained from filesystem metadata only (#2739), never transcript contents or process memory. A measured empty file is zero; absence is unknown, never zero. Read on every pass and sent with any other change; a change of size alone is sent only once the file shrank or grew 1 MiB or more since the size last sent (#7703 P14), so it is never more than 1 MiB behind, and `transcript_observation` dates the size sent |
 | `transcript_bytes_unavailable` | string? | Instead of a size when metadata cannot be read: `path-unavailable`, `not-found`, `not-a-file`, `access-denied`, `io-error` or `invalid-path`. No local path or exception text |
 | `transcript_observation` | object? | With either result: `observed_at` (UTC time), `source: "file-size"`, `host_id` (this host's public machine id). Bound to this session's `id`. Optional for older hosts and identity-free local readers; clients may ignore all three fields |
 | `activity` | Activity | |
