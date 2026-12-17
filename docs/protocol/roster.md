@@ -284,7 +284,8 @@ this member.
 Relays advertise `rosterReplacesV1`. Only on that connection does a host add optional session `replaces`: the canonical full
 session id the launcher said this launch replaces (`fleet launch --replaces`, MCP `replaces`), recorded with the launch and
 published for the process that launch started. It is never a name, never guessed and never inherited by a resume; anything
-other than a canonical session id rejects the record. Nothing acts on it yet. Like `turn` it is never stamped in
+other than a canonical session id rejects the record. A by-id send follows it (`fleet.find` `followSuccessor`, see
+[agent-operations](agent-operations.md)); nothing else acts on it yet. Like `turn` it is never stamped in
 `fieldObservedAt`, `fleet list --json` carries it on the row, and it publishes live; the shard flip's reader floor must
 include this member.
 

@@ -135,6 +135,7 @@ public static class SendCommands
         var (machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo, role) = input;
         var byId = sessionId is not null || role is not null;
         var sent = false;
+        string? redirectedTo = null;
         var busyExhausted = false;
         try
         {
@@ -152,6 +153,8 @@ public static class SendCommands
                 "refused" or "off" or "undeliverable" => 1, _ => throw new JsonException(),
             };
             if (reply.Outcome == "discarded") { reply = reply with { Code = null }; }
+            // Only this send's own lookup says where it went; a host's reply never does.
+            reply = reply with { RedirectedTo = redirectedTo };
             return (reply, exit);
 
             async Task<LiteSendReply> SendAsync()
@@ -179,7 +182,7 @@ public static class SendCommands
                 {
                     var pin = machine;
                     // Hosts before #6328 refuse an absent, stale or offline ID with this one wording; changed wording deliberately fails closed.
-                    var unavailable = $"refused: fleet.find sessionId {JsonSerializer.Serialize(sessionId)} is unknown, stale or offline";
+                    string Unknown() => $"refused: fleet.find sessionId {JsonSerializer.Serialize(sessionId)} is unknown, stale or offline";
                     JsonElement found;
                     try { found = await FindAsync(); }
                     catch (HostErrorException e) when (NoHolder(e))
@@ -206,6 +209,19 @@ public static class SendCommands
                             return new("refused", "badSessionId", "");
                         }
                         (seatId, seatEpoch) = Seat(found);
+                    }
+                    // An ended full id answered by its declared successor (owner S54): from here on the send names the successor,
+                    // so the fresh re-check and the reply marker check that exact execution.
+                    else if (found.TryGetProperty("redirectedFrom", out var from))
+                    {
+                        var successor = found.GetProperty("session").TryGetProperty("sessionId", out var next) && next.ValueKind == JsonValueKind.String ? next.GetString() : null;
+                        if (from.ValueKind != JsonValueKind.String || from.GetString() != sessionId || !FleetSessionId.IsCanonical(successor))
+                        {
+                            error.WriteLine("send: refused; badSessionId: fleet.find redirected without a full successor session id; nothing was sent");
+                            return new("refused", "badSessionId", "");
+                        }
+                        sessionId = redirectedTo = successor;
+                        error.WriteLine($"send: redirected to {successor}");
                     }
                     var target = Target(found);
                     // A registry read that misses during publication answers from remembered activity (RecentFleetActivity): a session
@@ -308,14 +324,14 @@ public static class SendCommands
                     // The first look rides out a host restart or relay blip like `sessions find` (#6877); the fresh re-check reads once.
                     object Selector(bool fresh) => (role, fresh) switch
                     {
-                        (null, false) => new { sessionId, machine = pin, waitMs = FleetList.ClientFindWaitMs },
-                        (null, true) => new { sessionId, machine = pin, fresh = true },
+                        (null, false) => new { sessionId, machine = pin, waitMs = FleetList.ClientFindWaitMs, followSuccessor = true },
+                        (null, true) => new { sessionId, machine = pin, fresh = true, followSuccessor = true },
                         (_, false) => new { role, machine = pin, waitMs = FleetList.ClientFindWaitMs },
                         _ => new { role, machine = pin, fresh = true },
                     };
 
                     // By role the holder's ID is not known up front, so any ID in the host's one wording counts.
-                    bool Unavailable(HostErrorException e) => role is null ? e.Message == unavailable
+                    bool Unavailable(HostErrorException e) => role is null ? e.Message == Unknown()
                         : e.Message.StartsWith("refused: fleet.find sessionId \"", StringComparison.Ordinal) && e.Message.EndsWith("\" is unknown, stale or offline", StringComparison.Ordinal);
 
                     bool NoHolder(HostErrorException e) => role is not null && e.Message.StartsWith("refused: fleet.find role", StringComparison.Ordinal);

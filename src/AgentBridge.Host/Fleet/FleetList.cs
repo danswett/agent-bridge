@@ -605,6 +605,13 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         var sessionId = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("sessionId", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
         // A role is checked here with the other selectors; its seat is read only once every other input has passed.
         var role = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("role", out var named) ? RoleSelector(data, named) : null;
+        var follow = false;
+        if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("followSuccessor", out var f))
+        {
+            if (f.ValueKind is not (JsonValueKind.True or JsonValueKind.False) || f.GetBoolean() && (discovery is not null || role is not null))
+            { throw new InvalidOperationException("refused: fleet.find followSuccessor is a boolean and needs a sessionId"); }
+            follow = f.GetBoolean();
+        }
         var target = JsonSerializer.Serialize(sessionId is { Length: > 64 } ? sessionId[..(char.IsHighSurrogate(sessionId[63]) ? 63 : 64)] + "..." : sessionId ?? "<missing>");
         if (discovery is null && role is null && (sessionId is null || !FleetSessionMatch.IsId(sessionId) || data.TryGetProperty("name", out _) || data.TryGetProperty("machineName", out _)))
         { throw new InvalidOperationException($"refused: fleet.find sessionId {target} needs an exclusive session ID; names never route"); }
@@ -655,7 +662,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                     var snapshot = await read;
                     if (string.IsNullOrWhiteSpace(snapshot.FleetScope)) { throw new InvalidOperationException("refused: fleet.find has no authenticated account scope"); }
                     var pending = "found";
-                    var found = discovery is null ? Find(snapshot, sessionId!, machine, clock.GetUtcNow(), out pending) : Discover(snapshot, discovery);
+                    var found = discovery is null ? Find(snapshot, sessionId!, machine, clock.GetUtcNow(), out pending, follow) : Discover(snapshot, discovery);
                     var result = snapshot.CompleteRead(() => Complete(caller, found));
                     if (result is FindRefusal refused) { throw new InvalidOperationException(refused.Reason); }
                     outcome = discovery is null ? pending : "candidates";
@@ -742,10 +749,49 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             || !e.Message.StartsWith("refused: local fleet registry unavailable: unsupported", StringComparison.Ordinal)
                 && e.Message.StartsWith("refused: local fleet registry unavailable:", StringComparison.Ordinal));
 
-    internal static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine, DateTimeOffset? now = null) =>
-        Find(snapshot, sessionId, machine, now ?? DateTimeOffset.UtcNow, out _);
+    internal static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine, DateTimeOffset? now = null, bool followSuccessor = false) =>
+        Find(snapshot, sessionId, machine, now ?? DateTimeOffset.UtcNow, out _, followSuccessor);
 
-    static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine, DateTimeOffset now, out string outcome)
+    const int MaxSuccessorHops = 8;
+
+    // followSuccessor (owner S54): an exact full id proven ended or absent is answered by the one session that declares it replaced
+    // it (roster replaces), hop by hop through ended successors. Only rows from covering machines count, never a name or short id;
+    // two successors of one id are ambiguous, and a cycle or a chain past the hop cap keeps the original notFound.
+    static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine, DateTimeOffset now, out string outcome, bool followSuccessor)
+    {
+        var answer = FindExact(snapshot, sessionId, machine, now, out outcome);
+        if (!followSuccessor || outcome != "notFound" || !FleetSessionId.IsCanonical(sessionId)) { return answer; }
+        var covering = snapshot.Machines.Where(x => (machine is null || x.Id == machine) && FleetLookupOutcome.Covers(x)).ToList();
+        var visited = new HashSet<string>(StringComparer.Ordinal) { sessionId };
+        var from = sessionId;
+        for (var hop = 0; hop < MaxSuccessorHops; hop++)
+        {
+            var next = covering.SelectMany(x => x.Sessions.Where(s => s.Replaces == from && !FleetSessionMatch.IsStale(s))
+                .Select(s => (Machine: x, Session: s, Id: FleetSessionId.ForNode(s.SessionId, s.Node)))).Where(r => r.Id is not null).ToList();
+            if (next.Count == 0) { return answer; }
+            if (next.Select(r => r.Id).Distinct(StringComparer.Ordinal).Count() >= 2)
+            {
+                outcome = "ambiguous";
+                return new { result = "ambiguous", fleetScope = snapshot.FleetScope, candidates = next.Select(r => Candidate(r.Machine, r.Session)).ToList() };
+            }
+            var id = next[0].Id!;
+            if (!visited.Add(id)) { return answer; }
+            var hit = FindExact(snapshot, id, machine, now, out var reached);
+            if (reached == "notFound") { from = id; continue; }
+            outcome = reached;
+            if (reached != "found" || JsonSerializer.SerializeToNode(hit, ProtocolJson.Options) is not System.Text.Json.Nodes.JsonObject found) { return hit; }
+            found["redirectedFrom"] = sessionId;
+            return found;
+        }
+        outcome = "notFound";
+        return answer;
+    }
+
+    static FindSession Candidate(FleetMachine m, FleetSession s) => new(s.Id ?? s.Node, s.Node, m.Id, s.State, s.Since, m.Online, m.Name, s.Model,
+        SessionId: FleetSessionId.ForNode(s.SessionId, s.Node), Trust: m.MessagingTrust, SessionRole: s.SessionRole, SessionRoleTrust: RoleTrust(m, s.SessionRole),
+        StartedAt: s.StartedAt, Activity: s.Activity, Wait: s.Wait);
+
+    static object FindExact(FleetRosterSnapshot snapshot, string sessionId, string? machine, DateTimeOffset now, out string outcome)
     {
         outcome = "unavailable";
         var fleetScope = snapshot.FleetScope;
@@ -753,8 +799,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         var hits = scope.Select(x => (Machine: x, Sessions: FleetSessionIndex.Find(x.Sessions, sessionId).ToList())).Where(h => h.Sessions.Count > 0).ToList();
         var live = hits.Where(h => h.Machine.Online).ToList();
         if (live.Any(h => !h.Machine.Verified && h.Machine.MessagingTrust != LiteFleetRoster.Trust)) { return new { result = "unverified", fleetScope, machines = live.Select(h => new FindMachine(h.Machine.Id, h.Machine.Name, Online: true)) }; }
-        var cands = live.SelectMany(h => h.Sessions.Select(s => new FindSession(s.Id ?? s.Node, s.Node, h.Machine.Id, s.State, s.Since, true, h.Machine.Name, s.Model, SessionId: FleetSessionId.ForNode(s.SessionId, s.Node), Trust: h.Machine.MessagingTrust,
-            SessionRole: s.SessionRole, SessionRoleTrust: RoleTrust(h.Machine, s.SessionRole), StartedAt: s.StartedAt, Activity: s.Activity, Wait: s.Wait))).ToList();
+        var cands = live.SelectMany(h => h.Sessions.Select(s => Candidate(h.Machine, s))).ToList();
         if (cands.Count >= 2) { outcome = "ambiguous"; return new { result = "ambiguous", fleetScope, candidates = cands }; }
         if (cands.Count == 0)
         {

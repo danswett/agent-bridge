@@ -114,6 +114,33 @@ public sealed class SendCommandsTests
     // S12b (#5658): --expects-reply needs the addressee's full session id, passes it to the host and reports the host's marker id.
     const string FullId = "01234567-89ab-cdef-0123-456789abcdef";
 
+    // Owner S54: a send to an ended id goes to its declared successor, checked again fresh under the successor's own id.
+    [Fact]
+    public async Task A_send_to_an_ended_id_is_delivered_to_its_declared_successor_and_says_so()
+    {
+        const string ended = "fedcba98-7654-4321-8765-0123456789ab";
+        var asked = new List<string?>();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, await SendCommands.RunAsync(["send", "--session-id", ended, "--expects-reply", "--text", "hello"], "unused", output, error, "fixture-only", (op, data) =>
+        {
+            var json = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+            if (op == FleetList.FindOp)
+            {
+                Assert.True(json.GetProperty("followSuccessor").GetBoolean());
+                asked.Add(json.GetProperty("sessionId").GetString());
+                var found = Found(sessionId: FullId).Deserialize<Dictionary<string, JsonElement>>()!;
+                if (asked[^1] == ended) { found["redirectedFrom"] = JsonSerializer.SerializeToElement(ended); }
+                return Task.FromResult(JsonSerializer.SerializeToElement(found));
+            }
+            if (op == LiteAgentSend.Op) { Assert.Equal(FullId, json.GetProperty("sessionId").GetString()); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D"), Guid.NewGuid()), ProtocolJson.Options));
+        }));
+        Assert.Equal([ended, FullId], asked);
+        Assert.Equal(FullId, SingleReply(output).GetProperty("redirectedTo").GetString());
+        Assert.Contains($"send: redirected to {FullId}", error.ToString());
+    }
+
     [Theory]
     [InlineData(true, 0)]
     [InlineData(false, 2)]
