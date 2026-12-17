@@ -208,6 +208,8 @@ public partial class App : Application
         // Usage kept between runs for the account (#172), beside them too.
         main = self = new MainViewModel(localMachine, new UsageViewModel(cache: new UsageCache(Path.Combine(appData, $"{options.Profile}-usage.json"))), settings, new SessionOrder(Path.Combine(appData, $"{options.Profile}-order.json")),
             recovery: options.SelfTest is null ? new SessionRecovery(Path.Combine(appData, $"{options.Profile}-reading.json"), AppLog.Write) : null);
+        // The order-roaming keyring's epoch key, kept beside them (#759 W6), encrypted to the Windows user.
+        main.RoamingKept = new FileKeyValueStore(Path.Combine(appData, $"{options.Profile}-keyring"));
         settings.PreferencesChanged += () => { foreach (var c in main.AllCards) { c.CapabilitiesChanged(); } };
         settings.FleetFlags.Hosts = () => main.AllMachines.Select(m => (m.Name, m.Host.Hello?.Machine, !m.Offline && m.Host.State == LinkState.Connected));
         settings.AgentSwitches.Hosts = () => main.AllMachines.Select(m => (m.Name, m.Key, m.IsLocal, m.Host, !m.Offline && m.Host.State == LinkState.Connected));

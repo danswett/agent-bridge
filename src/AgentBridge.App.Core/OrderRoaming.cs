@@ -110,6 +110,46 @@ public sealed class MemoryKeyValueStore : IKeyValueStore
     public Task DeleteAsync(string key) { values.Remove(key); return Task.CompletedTask; }
 }
 
+// The keyring's kept values across restarts (#759 W6): one file per key in folder, encrypted to the Windows user
+// (DPAPI, CurrentUser) because a value is an epoch key. Elsewhere nothing is written and values last the run.
+// A file that cannot be read or decrypted counts as absent: the keyring unwraps the key again from the relay.
+public sealed class FileKeyValueStore(string folder) : IKeyValueStore
+{
+    static readonly byte[] Entropy = "agent-bridge-account-keyring-v1"u8.ToArray();
+    readonly MemoryKeyValueStore fallback = new();
+
+    string PathOf(string key) => Path.Combine(folder, Codec.Hex(SHA256.HashData(Encoding.UTF8.GetBytes(key)).AsSpan(0, 16)) + ".key");
+
+    public Task<byte[]?> GetAsync(string key)
+    {
+        if (!OperatingSystem.IsWindows()) { return fallback.GetAsync(key); }
+        try { return Task.FromResult<byte[]?>(ProtectedData.Unprotect(File.ReadAllBytes(PathOf(key)), Entropy, DataProtectionScope.CurrentUser)); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException) { return Task.FromResult<byte[]?>(null); }
+    }
+
+    public Task PutAsync(string key, byte[] value)
+    {
+        if (!OperatingSystem.IsWindows()) { return fallback.PutAsync(key, value); }
+        var path = PathOf(key);
+        try
+        {
+            Directory.CreateDirectory(folder);
+            File.WriteAllBytes(path + ".tmp", ProtectedData.Protect(value, Entropy, DataProtectionScope.CurrentUser));
+            File.Move(path + ".tmp", path, overwrite: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException) { }
+        return Task.CompletedTask;
+    }
+
+    public Task DeleteAsync(string key)
+    {
+        if (!OperatingSystem.IsWindows()) { return fallback.DeleteAsync(key); }
+        try { File.Delete(PathOf(key)); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        return Task.CompletedTask;
+    }
+}
+
 public enum OrderRoamState { Off, Waiting, Synced, NotFullySynced, Unavailable }
 
 // Your order roams on Windows (#759 W4), rule for rule pwa/js/order-roam-wire.js: on and connected, the
@@ -161,7 +201,7 @@ public sealed class OrderRoaming
         Timers();
     }
 
-    // identity is null for a device key the TPM keeps: the keyring needs its private half (W2 takes an ECDiffieHellman).
+    // identity is null when there is no device key to give the keyring.
     public void Connected(IAccountRecords records, AccountKeyringIdentity? identity, string? account)
     {
         End();
@@ -210,14 +250,8 @@ public sealed class OrderRoaming
         post(Update);
     }
 
-    static AccountKeyringIdentity? IdentityOf(string deviceId, P256KeyPair key)
-    {
-        if (!key.IsExportable) { return null; }
-        var (d, x, y) = key.Export();
-        var e = ECDiffieHellman.Create();
-        e.ImportParameters(new ECParameters { Curve = ECCurve.NamedCurves.nistP256, D = d, Q = new ECPoint { X = x, Y = y } });
-        return new(deviceId, e);
-    }
+    // Only raw ECDH is asked of the key, never its private half, so a key the TPM keeps serves too (#759 W6).
+    internal static AccountKeyringIdentity IdentityOf(string deviceId, P256KeyPair key) => new(deviceId, key.Public, key.Dh);
 
     async Task Begin()
     {
