@@ -32,6 +32,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // (ACP cannot tell such a turn from a main agent at work, so this adapter never states Background).
     public static readonly TimeSpan HoldBound = TimeSpan.FromMinutes(2);
     long? steeredAt, steerWake;
+    // Steering calls not yet answered. _session/steering names no turn, so no prompt is written meanwhile: a late injection must never
+    // land in a turn that the same message, sent again as a prompt, then also starts (steering contract V2).
+    int steering;
     const string OnePrompt = "acp:one-prompt-per-turn";
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
     {
@@ -233,6 +236,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     void Steer(Op op, Turn running)
     {
         op.Tried = true;
+        steering++;
         if (!op.Person) { steeredAt = clock.GetTimestamp(); }
         _ = SteerUrgent(op, running);
     }
@@ -331,13 +335,15 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         catch (AcpException e) when (e.Message != AcpClient.MalformedResponse) { outcome = null; }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            lock (gate) { (op.Prompt, op.Now) = (null, (ProviderAdmitted, true, false, turn.Id)); }
+            lock (gate) { (op.Prompt, op.Now) = (null, (ProviderAdmitted, true, false, turn.Id)); steering--; }
             op.Admission.TrySetResult(new(Outcome.Unknown, turn.Id, "outcome-unknown:steer-" + e.GetType().Name));
+            _ = PumpAsync();
             return;
         }
         string? refused = null;
         lock (gate)
         {
+            steering--;
             if (outcome != "injected")
             {
                 // Mail cancelled while its steer was answered is withdrawn, never sent as a prompt (its withdrawal was off while it was out of the FIFO);
@@ -363,6 +369,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             return;
         }
         op.Admission.TrySetResult(new(Outcome.Admitted, turn.Id, State: ProviderAdmitted));
+        _ = PumpAsync(); // the turn may have ended while the steer was unanswered
     }
     // An answer selects one option the agent offered for that open question (the payload is its optionId), or for a form gives its fields
     // (the payload is a JSON object of the form's own field names to values, sent as the elicitation's content). Writing it is provider admission
@@ -445,7 +452,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         Turn turn; InboxPromptBody body; string session;
         lock (gate)
         {
-            if (writing is not null || current is not null || holdPrompts > 0 || quiesced || lost || retrying || held.Count == 0) { return; }
+            if (writing is not null || current is not null || steering > 0 || holdPrompts > 0 || quiesced || lost || retrying || held.Count == 0) { return; }
             // A prompt going again after an error answer keeps its turn id: its admission, receipt and any cancel all name that one.
             (writing, early) = (turn = new(held[0].Now.Turn ?? $"acp-turn-{++turns}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously)), false);
             held[0].Withdrawal.Unregister(); held[0].Cancel = default;

@@ -211,6 +211,24 @@ public sealed class CopilotAcpAdapterTests
     static Envelope Urgent(string text, OriginKind from = OriginKind.Agent) => Env(text) is var e
         ? Envelope.Create(e.Fields with { Class = MessageClass.Urgent }, new(from, "pc", from == OriginKind.Agent ? "peer" : null)) : null!;
     const string Steering = """{"steering":{"supported":true}}""";
+    // _session/steering names no turn, so no prompt is written while one is unanswered: a late injection never lands in a turn started meanwhile.
+    [Fact]
+    public async Task No_prompt_is_written_while_a_steer_is_unanswered()
+    {
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var held = adapter.SendAsync(Env("second"), default);
+        var urgent = adapter.SendAsync(Urgent("now"), default);
+        var steer = await agent.Next();
+        Assert.Equal("_session/steering", steer.GetProperty("method").GetString());
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        agent.Reply(steer, """{"outcome":"injected"}""");
+        Assert.Equal(Outcome.Admitted, (await urgent.WaitAsync(HangGuard)).Outcome);
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+    }
     // Urgent mail during a turn goes into it with _session/steering when the agent advertises steering: provider-admitted on that turn, never
     // cancelling it and never claimed ingested. promptRequired (the turn just ended) or an error answer sends it the usual way, as the next prompt.
     [Theory]
