@@ -1,0 +1,199 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Nodes;
+using AgentBridge.Roster;
+
+namespace AgentBridge.App.Core;
+
+// The relay's account records outcome: Error is null, "not-found", "conflict" or a refusal.
+public sealed record RecordResult(string? Error, long Version, byte[]? Body);
+
+public interface IAccountRecords
+{
+    Task<RecordResult> GetAsync(string kind, string id);
+    Task<RecordResult> PutAsync(string kind, string id, long expectedVersion, byte[] body);
+}
+
+// This device's private key-value store; it never roams.
+public interface IKeyValueStore
+{
+    Task<byte[]?> GetAsync(string key);
+    Task PutAsync(string key, byte[] value);
+    Task DeleteAsync(string key);
+}
+
+public sealed record AccountKeyringIdentity(string DeviceId, ECDiffieHellman Key);
+public sealed record AccountEpochKey(byte[] EpochKey, string Epoch);
+public enum AccountKeyringState { Ready, Waiting, Unavailable }
+public sealed record AccountKeyringPull(AccountKeyringState State, AccountEpochKey? Key = null, string? Reason = null);
+public sealed record P1Pending(string Id, string Dh);
+public sealed record P1Manifest(string Account, string Epoch, string Commitment,
+    IReadOnlyList<string> Holders, IReadOnlyList<P1Pending> Pending, int Dropped = 0);
+
+// The account key's Phase 1 grantless keying (account-key.md §6), ported from
+// pwa/js/account-keyring.js. Trust is the relay's same-account person admission.
+public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdentity identity, string account, IKeyValueStore store)
+{
+    public const string ManifestKind = "manifest", KeywrapKind = "keywrap", ManifestId = "p1";
+    public const int MaxHolders = 64, MaxPending = 16;
+    public static readonly string Generation = new('0', 32);
+    static byte[] Label(string name) => Framing.Label($"agent-bridge account p1 {name} v1");
+
+    // The kept value is the 16-byte epoch followed by the 32-byte epoch key.
+    public static string StoreKey(string account) => $"account-key-p1:{account}";
+
+    public static string AddHash(byte[] dh) => Codec.Hex(SHA256.HashData(Framing.F(Label("add"), dh)));
+
+    // Only the fields that never change, so moving an id from pending to holders needs no rewrap.
+    public static string ManifestHash(P1Manifest m) => Codec.Hex(SHA256.HashData(Framing.F(Label("manifest"),
+        Framing.Utf8(m.Account), Convert.FromHexString(m.Epoch), Codec.FromBase64Url(m.Commitment, 32, "commitment"))));
+
+    public static byte[] EncodeManifest(P1Manifest m) => Encoding.UTF8.GetBytes(OrderRecord.Canonical(new JsonObject
+    {
+        ["v"] = "p1", ["account"] = m.Account, ["epoch"] = m.Epoch, ["commitment"] = m.Commitment,
+        ["holders"] = new JsonArray([.. m.Holders.Select(h => (JsonNode?)JsonValue.Create(h))]),
+        ["pending"] = new JsonArray([.. m.Pending.Select(p => (JsonNode?)new JsonObject { ["id"] = p.Id, ["dh"] = p.Dh })]),
+    }));
+
+    static string? Text(JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+    static string Keys(JsonObject o) => string.Join(",", o.Select(p => p.Key).Order(StringComparer.Ordinal));
+
+    // The manifest as stored, or null if it is not one this account can use. A pending entry whose
+    // point is not its id's is dropped, not fatal: holders drop it on their next pass (§6 Flow 3).
+    public static P1Manifest? ReadManifest(byte[]? bytes, string account)
+    {
+        if (bytes is null) return null;
+        try
+        {
+            var text = new UTF8Encoding(false, true).GetString(bytes);
+            if (JsonNode.Parse(text) is not JsonObject v || Keys(v) != "account,commitment,epoch,holders,pending,v") return null;
+            if (Text(v["v"]) != "p1" || Text(v["account"]) != account || Text(v["epoch"]) is not { } epoch || !Codec.IsId(epoch)) return null;
+            if (Text(v["commitment"]) is not { } commitment || !Codec.TryBase64Url(commitment, out var c) || c.Length != 32) return null;
+            if (v["holders"] is not JsonArray h || h.Count is < 1 or > MaxHolders) return null;
+            var holders = h.Select(Text).ToList();
+            if (holders.Any(id => id is null || !Codec.IsId(id)) || holders.Distinct().Count() != holders.Count) return null;
+            if (v["pending"] is not JsonArray pending || pending.Count > MaxPending) return null;
+            if (!pending.All(p => p is JsonObject o && Keys(o) == "dh,id")) return null;
+            if (OrderRecord.Canonical(v) != text) return null;
+            var valid = new List<P1Pending>();
+            foreach (var p in pending)
+            {
+                if (Text(p!["id"]) is not { } id || !Codec.IsId(id) || holders.Contains(id) || valid.Any(q => q.Id == id)) continue;
+                if (Text(p["dh"]) is not { } dh || !Codec.TryBase64Url(dh, out var point) || point.Length != 65
+                    || !P256.IsPoint(point) || Codec.Hex(SHA256.HashData(point).AsSpan(0, 16)) != id) continue;
+                valid.Add(new(id, dh));
+            }
+            return new(account, epoch, commitment, holders!, valid, pending.Count - valid.Count);
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or FormatException
+            or System.Text.Json.JsonException or DecoderFallbackException) { return null; }
+    }
+
+    byte[] Point => AccountKey.PublicPoint(identity.Key);
+    string Me => identity.DeviceId;
+    static AccountKeyringPull Unavailable(string reason) => new(AccountKeyringState.Unavailable, Reason: reason);
+    AccountKeyWrapContext Context(P1Manifest m, string recipient, string add, string hash) =>
+        new(account, Generation, m.Epoch, recipient, add, hash);
+
+    // One pass: Ready with the key, Waiting for a device no holder has wrapped to yet, or Unavailable.
+    public async Task<AccountKeyringPull> PullAsync()
+    {
+        var got = await records.GetAsync(ManifestKind, ManifestId);
+        if (got.Error == "not-found") return await CreateAsync();
+        if (got.Error is not null) return Unavailable(got.Error);
+        if (ReadManifest(got.Body, account) is not { } m) return Unavailable("manifest");
+        var hash = ManifestHash(m);
+        var listed = m.Holders.Contains(Me) || m.Pending.Any(p => p.Id == Me);
+        var key = await KeptAsync(m);
+        if (key is null && listed) key = await UnwrapAsync(m, hash);
+        if (key is null)
+        {
+            if (!listed) await AskAsync(m, got.Version);
+            return new(AccountKeyringState.Waiting);
+        }
+        if (m.Holders.Contains(Me) && (m.Pending.Count > 0 || m.Dropped > 0)) await ServeAsync(m, hash, got.Version, key.EpochKey);
+        return new(AccountKeyringState.Ready, key);
+    }
+
+    Task Keep(string epoch, byte[] epochKey) => store.PutAsync(StoreKey(account), [.. Convert.FromHexString(epoch), .. epochKey]);
+
+    // A kept key counts only for the manifest's epoch and commitment; any other is stale and goes.
+    async Task<AccountEpochKey?> KeptAsync(P1Manifest m)
+    {
+        if (await store.GetAsync(StoreKey(account)) is not { } kept) return null;
+        if (kept.Length == 48 && Codec.Hex(kept.AsSpan(0, 16)) == m.Epoch
+            && Codec.Base64Url(AccountKey.KeyCommitment(kept[16..], new(account, Generation, m.Epoch))) == m.Commitment)
+            return new(kept[16..], m.Epoch);
+        await store.DeleteAsync(StoreKey(account));
+        return null;
+    }
+
+    async Task<AccountEpochKey?> UnwrapAsync(P1Manifest m, string hash)
+    {
+        var wrap = await records.GetAsync(KeywrapKind, Me);
+        if (wrap.Error is not null || wrap.Body?.Length != 163) return null;
+        try
+        {
+            var epochKey = AccountKey.UnwrapEpochKey(identity.Key, Context(m, Me, AddHash(Point), hash),
+                wrap.Body, Codec.FromBase64Url(m.Commitment, 32, "commitment"));
+            await Keep(m.Epoch, epochKey);
+            return new(epochKey, m.Epoch);
+        }
+        catch (Exception e) when (e is AccountKeyException or CryptographicException) { return null; }
+    }
+
+    async Task<AccountKeyringPull> CreateAsync()
+    {
+        var epochKey = RandomNumberGenerator.GetBytes(32);
+        var epoch = Codec.Hex(RandomNumberGenerator.GetBytes(16));
+        var commitment = Codec.Base64Url(AccountKey.KeyCommitment(epochKey, new(account, Generation, epoch)));
+        var m = new P1Manifest(account, epoch, commitment, [Me], []);
+        var put = await records.PutAsync(ManifestKind, ManifestId, 0, EncodeManifest(m));
+        // Another device created it first: its key is the account's, so this candidate goes unused.
+        if (put.Error == "conflict") return await PullAsync();
+        if (put.Error is not null) return Unavailable(put.Error);
+        await Keep(epoch, epochKey);
+        // Its own wrap (§4), so it can recover the key if this device's storage is cleared.
+        await WrapToAsync(m, ManifestHash(m), epochKey, new(Me, Codec.Base64Url(Point)));
+        return new(AccountKeyringState.Ready, new(epochKey, epoch));
+    }
+
+    // A conflict means another device changed it; the next pass reads it again.
+    async Task AskAsync(P1Manifest m, long version)
+    {
+        if (m.Pending.Count >= MaxPending || m.Holders.Count >= MaxHolders) return;
+        await records.PutAsync(ManifestKind, ManifestId, version,
+            EncodeManifest(m with { Pending = [.. m.Pending, new(Me, Codec.Base64Url(Point))] }));
+    }
+
+    async Task<bool> WrapToAsync(P1Manifest m, string hash, byte[] epochKey, P1Pending to)
+    {
+        byte[] wrapped;
+        try
+        {
+            var point = Codec.FromBase64Url(to.Dh, 65, "dh");
+            wrapped = AccountKey.WrapEpochKey(epochKey, Context(m, to.Id, AddHash(point), hash), point);
+        }
+        catch (Exception e) when (e is AccountKeyException or CryptographicException or RosterFormatException) { return false; }
+        var current = await records.GetAsync(KeywrapKind, to.Id);
+        if (current.Error is not null && current.Error != "not-found") return false;
+        return (await records.PutAsync(KeywrapKind, to.Id, current.Error is null ? current.Version : 0, wrapped)).Error is null;
+    }
+
+    // Wraps to every pending device, then moves those it wrapped to into holders (§6 Flow 3).
+    async Task ServeAsync(P1Manifest m, string hash, long version, byte[] epochKey)
+    {
+        var moved = new List<string>();
+        foreach (var p in m.Pending)
+        {
+            if (m.Holders.Count + moved.Count >= MaxHolders) break;
+            // Phase 2 hook: require p.Id's ACTIVE roster admission here before wrapping (account-key.md §6).
+            if (await WrapToAsync(m, hash, epochKey, p)) moved.Add(p.Id);
+        }
+        if (moved.Count == 0 && m.Dropped == 0) return;
+        await records.PutAsync(ManifestKind, ManifestId, version, EncodeManifest(m with
+        {
+            Holders = [.. m.Holders, .. moved], Pending = [.. m.Pending.Where(p => !moved.Contains(p.Id))],
+        }));
+    }
+}
