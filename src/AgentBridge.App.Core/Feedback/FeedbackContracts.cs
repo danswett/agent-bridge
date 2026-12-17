@@ -23,6 +23,10 @@ public static class FeedbackLimits
     public const int MaxWerRecords = 10;
     // Application event-log entries about Slipgates' own programs, newest first, closed fields only (Eng ruling m21).
     public const int MaxEventLogRecords = 10;
+    // The newest lines of the update log (Velopack's), masked like the activity log, and the host's newest state lines
+    // (HostStateLines), each within both bounds (Eng ruling m266: recent update and host state lines).
+    public const int MaxStateLogLines = 200;
+    public const int MaxStateLogBytes = 64 * 1024;
     public const int MaxCrashRecords = 5;
     // The diagnostics journal's records (#737): the newest, within both bounds.
     public const int MaxDiagnosticsEntries = 200;
@@ -181,9 +185,17 @@ public interface IFeedbackSources
     // Application event-log entries (event XML) about Slipgates' own programs, newest first. Raw; the gatherer keeps closed
     // fields (EventLogReport.Fields). Null when the log cannot be read.
     Task<IReadOnlyList<string>?> EventLogRecordsAsync(int max, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<string>?>(null);
+    // The end of the update log and of the host's log. Raw and uncut by lines, so the gatherer masks every entry with what
+    // came before it in view before it keeps the newest. Null when there is no log to read.
+    Task<FeedbackLogTail?> UpdateLogAsync(CancellationToken cancellationToken) => Task.FromResult<FeedbackLogTail?>(null);
+    Task<FeedbackLogTail?> HostLogAsync(CancellationToken cancellationToken) => Task.FromResult<FeedbackLogTail?>(null);
 }
 
 // Records read, newest first, and how many more the journal kept beyond what was read.
 public sealed record FeedbackDiagnostics(IReadOnlyList<JournalEntry> Entries, int Omitted);
 
 public sealed record FeedbackLogWindow(IReadOnlyList<string> Lines, string? LastState);
+
+// A log's whole lines, oldest first; StartsInside when the read began inside the file, so the entry the first line belongs
+// to, or the one before it, was not read.
+public sealed record FeedbackLogTail(IReadOnlyList<string> Lines, bool StartsInside);

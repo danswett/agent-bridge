@@ -275,7 +275,10 @@ public partial class App : Application
                     feedbackMain.AllMachines.Select(m => m.Host.Hello?.Machine.HostVersion).OfType<string>().ToArray()),
                 appData, prefsFile, _ => Task.FromResult(connection.Status?.Agents),
                 (id, limit, ct) => sessionHost is null ? Task.FromResult<HistoryResult?>(null)
-                    : ReadFeedbackHistoryAsync(sessionHost, id, limit, ct)) { Diagnostics = () => CrashLog.Journal.Value, WerFolders = WerFolders(), EventLog = WindowsEventLog.Read };
+                    : ReadFeedbackHistoryAsync(sessionHost, id, limit, ct)) { Diagnostics = () => CrashLog.Journal.Value, WerFolders = WerFolders(), EventLog = WindowsEventLog.Read,
+                        // Velopack names its log after the package id.
+                        UpdateLogFile = Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData), "velopack", "velopack_AgentBridgeApp.log"),
+                        HostLogFile = manager.Layout.LogFile };
             return new FeedbackDialog(new FeedbackBundleSource(sources), sender, selected?.Id, selected?.Title, PickFeedbackScreenshotAsync, recovery);
         }
         // Where Windows Error Reporting keeps reports: the person's, then the machine's.

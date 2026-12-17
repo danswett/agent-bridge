@@ -75,7 +75,10 @@ Slipgates' own programs as closed fields only (time, event type, program,
 versions, fault module, exception code and offset; no paths, modules or UI
 text), and up to 10 Application event-log entries about them as closed fields
 only (time, provider, event id, program, versions, fault module, exception code,
-offset and type; no paths, ids, messages or stacks). Their limits above do not approve their raw
+offset and type; no paths, ids, messages or stacks), the last 200 lines
+of the update log, masked like the wider log (at most 64 KB), and the host
+log's state lines as fixed labels only (time, state, reconnect count, close code,
+exception type; no accounts, devices, ids or messages). Their limits above do not approve their raw
 contents. Replace them with reviewed typed projections and pin their absence of
 private content, an open gap while real reports send for the beta; do not describe the current bundle
 as meeting this target solely because it has a preview or a redactor.

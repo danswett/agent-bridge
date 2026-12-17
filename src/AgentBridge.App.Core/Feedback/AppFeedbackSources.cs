@@ -106,6 +106,37 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
         return Task.FromResult<IReadOnlyList<string>?>([.. events.Where(EventLogReport.IsOwn).Take(Math.Max(0, max))]);
     }
 
+    // Velopack's log for this app (its update steps) and this machine's host log; unset leaves each item unavailable.
+    public string? UpdateLogFile { get; init; }
+    public string? HostLogFile { get; init; }
+
+    // Only this much of a log's end is read.
+    const int MaxTailBytes = 256 * 1024;
+
+    public Task<FeedbackLogTail?> UpdateLogAsync(CancellationToken cancellationToken) => Task.FromResult(Tail(UpdateLogFile));
+
+    public Task<FeedbackLogTail?> HostLogAsync(CancellationToken cancellationToken) => Task.FromResult(Tail(HostLogFile));
+
+    // A log's whole lines in its last MaxTailBytes, oldest first: a line still being written is left out, and so is the first
+    // piece when the read starts inside the file. Null when the file is missing or cannot be read.
+    static FeedbackLogTail? Tail(string? path)
+    {
+        if (path is null) { return null; }
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var start = Math.Max(0, stream.Length - MaxTailBytes);
+            stream.Seek(start, SeekOrigin.Begin);
+            var bytes = new byte[(int)(stream.Length - start)];
+            var read = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+            var pieces = Encoding.UTF8.GetString(bytes, 0, read).TrimStart('\uFEFF').Split('\n');
+            var first = start > 0 ? 1 : 0;
+            if (pieces.Length - 1 <= first) { return new([], start > 0); }
+            return new([.. pieces[first..^1].Select(l => l.TrimEnd('\r')).Where(l => l.Length > 0)], start > 0);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
     // Report.wer is UTF-16 with a byte order mark. Read at most one byte past the bound, so a file still growing cannot pass it.
     // A folder with no Report.wer is skipped; any other read failure sets unreadable.
     static string? ReadWer(string path, ref bool unreadable)

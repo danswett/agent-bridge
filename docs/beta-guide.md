@@ -661,7 +661,8 @@ and your note. A screenshot, the last turns of one session and **Include additio
 data** (up to 2000 earlier lines of the activity log, masked the same way, and up to 10 recent
 Windows error reports of Slipgates' programs: when, the kind of failure, versions and error codes; no
 paths, and up to 10 recent Windows event-log entries about them, with the same kind of fields and no
-messages, stacks or paths) are added only if you choose them. "What's included" lists each part, and the preview shows exactly what is sent.
+messages, stacks or paths, the last 200 lines of the update log, masked like the activity log, and the host's recent state
+changes, such as connected or stopped, with no names or messages) are added only if you choose them. "What's included" lists each part, and the preview shows exactly what is sent.
 
 When the app did not close cleanly, the next launch opens a crash report and sends it once without a
 click. An update closing the app, or Windows shutting down, restarting or signing you out, is a clean close and

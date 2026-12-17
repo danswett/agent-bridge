@@ -129,6 +129,22 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
         var diagnostics = await Safe(c => sources.DiagnosticsAsync(FeedbackLimits.MaxDiagnosticsEntries, c), ct).ConfigureAwait(false);
         var wer = request.IncludeAdditional ? await Safe(c => sources.WerRecordsAsync(FeedbackLimits.MaxWerRecords, c), ct).ConfigureAwait(false) : null;
         var events = request.IncludeAdditional ? await Safe(c => sources.EventLogRecordsAsync(FeedbackLimits.MaxEventLogRecords, c), ct).ConfigureAwait(false) : null;
+        var updateRaw = request.IncludeAdditional ? await Safe(sources.UpdateLogAsync, ct).ConfigureAwait(false) : null;
+        var hostRaw = request.IncludeAdditional ? await Safe(sources.HostLogAsync, ct).ConfigureAwait(false) : null;
+        IReadOnlyList<string>? updateLog;
+        IReadOnlyList<string>? hostLog;
+        // The update log is masked like the activity log, by its own line format, over all that was read and only then cut to
+        // the newest lines; the host log keeps only its state lines as fixed labels (HostStateLines). If masking fails, nothing
+        // is sent (Eng ruling m266).
+        try
+        {
+            updateLog = updateRaw is null ? null : [.. MaskEntries([.. updateRaw.Lines.Select(l => UpdatePath().Replace(l, "<path>"))], UpdateEntryStart(), updateRaw.StartsInside).TakeLast(FeedbackLimits.MaxStateLogLines)];
+            hostLog = hostRaw is null ? null : [.. hostRaw.Lines.Select(HostStateLines.Project).OfType<string>().TakeLast(FeedbackLimits.MaxStateLogLines)];
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            return new FeedbackGatherResult.Refused(FeedbackRefusalReason.RedactionFailed);
+        }
 
         IReadOnlyList<FeedbackSessionTurn>? turns = null;
         if (request.SessionTurnsFor is { } session)
@@ -341,6 +357,16 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
                 items.Add(Item("eventLog", "Windows event log", eventLog is null ? "Unavailable"
                     : $"{eventLog.Count} recent Windows event-log entries about the {Product.Name} programs: when, the event, versions, module, code and error type; no messages or paths",
                     w, buffer, ref mark, true));
+
+                var updates = WriteLog(w, "updateLog", updateLog, FeedbackLimits.MaxStateLogBytes);
+                items.Add(Item("updateLog", "Update log", updateLog is null ? "Unavailable" : updates < 0 ? JournalOmitted
+                    : $"The last {updates} of up to {FeedbackLimits.MaxStateLogLines} lines and {FeedbackLimits.MaxStateLogBytes / 1024} KB of the update log; {MaskedKinds}",
+                    w, buffer, ref mark, true));
+
+                var hostLines = WriteLog(w, "hostLog", hostLog, FeedbackLimits.MaxStateLogBytes);
+                items.Add(Item("hostLog", "Host log", hostLog is null ? "Unavailable" : hostLines < 0 ? JournalOmitted
+                    : $"The last {hostLines} of up to {FeedbackLimits.MaxStateLogLines} state lines of this machine's host: when it started, signed in, connected, disconnected, restarted or stopped; no names, accounts, devices or messages",
+                    w, buffer, ref mark, true));
             }
 
             w.WriteEndObject();
@@ -425,20 +451,23 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
     // can sit on different lines. An entry that names a credential anywhere, even across its lines, is masked in place
     // as one LineMasked line, and so is the entry after it, since a bare value can be logged as its own entry (or on a
     // continuation line that starts with a time). Other entries are masked line by line like the rest (Eng ruling m266).
-    IReadOnlyList<string> MaskEntries(IReadOnlyList<string> lines)
+    // startsInside: the lines begin inside a log, after an entry that was not read and may have named a credential, so the
+    // first entry is masked, and when the first line continues that unread entry, the entry after it too.
+    IReadOnlyList<string> MaskEntries(IReadOnlyList<string> lines, Regex? entryStart = null, bool startsInside = false)
     {
+        entryStart ??= EntryStart();
         if (lines is [JournalOmitted]) { return lines; }
         var kept = new List<string>();
         var start = 0;
-        var afterName = false;
+        var afterName = startsInside;
         while (start < lines.Count)
         {
             var end = start + 1;
-            while (end < lines.Count && !EntryStart().IsMatch(lines[end]) && lines[end] is not (TextOmitted or LineMasked)) { end++; }
+            while (end < lines.Count && !entryStart.IsMatch(lines[end]) && lines[end] is not (TextOmitted or LineMasked)) { end++; }
             // A line the source already masked or left out stands alone.
             if (lines[start] is TextOmitted or LineMasked) { kept.Add(lines[start]); start++; continue; }
             var entry = lines.Skip(start).Take(end - start).ToList();
-            var names = NamesCredential(entry);
+            var names = NamesCredential(entry) || (startsInside && start == 0 && !entryStart.IsMatch(lines[0]));
             if (names || afterName) { kept.Add(LineMasked); }
             else { kept.AddRange(entry.Select(MaskLine)); }
             afterName = names;
@@ -452,6 +481,16 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
 
     [GeneratedRegex(@"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")]
     private static partial Regex EntryStart();
+
+    // Velopack: "[<component>:<process id>] [<HH:mm:ss>] [<level>] <message>".
+    [GeneratedRegex(@"^\[[A-Za-z0-9_-]+:\d+\] \[\d\d:\d\d:\d\d\] ")]
+    private static partial Regex UpdateEntryStart();
+
+    // Velopack logs paths unquoted, and a folder name with spaces in it (a person's name) would be masked a word at a time,
+    // so a path is masked whole first: one in double quotes (which no Windows name holds) to its quote, any other to the end of
+    // its line, since a name can hold an apostrophe.
+    [GeneratedRegex(@"""[A-Za-z]:\\[^""]*""|(?:\\\\|[A-Za-z]:\\).*$")]
+    private static partial Regex UpdatePath();
 
     static DateTimeOffset Min(DateTimeOffset a, DateTimeOffset b) => a < b ? a : b;
 

@@ -138,9 +138,13 @@ public class FeedbackSenderTests
         public IReadOnlyList<FeedbackSessionTurn>? Turns;
         public IReadOnlyList<string>? Wer;
         public IReadOnlyList<string>? Events;
+        public FeedbackLogTail? UpdateLog;
+        public FeedbackLogTail? HostLog;
         public FeedbackEnvironment Environment() => Env;
         public Task<IReadOnlyList<string>?> WerRecordsAsync(int n, CancellationToken ct) => Task.FromResult(Wer);
         public Task<IReadOnlyList<string>?> EventLogRecordsAsync(int n, CancellationToken ct) => Task.FromResult(Events);
+        public Task<FeedbackLogTail?> UpdateLogAsync(CancellationToken ct) => Task.FromResult(UpdateLog);
+        public Task<FeedbackLogTail?> HostLogAsync(CancellationToken ct) => Task.FromResult(HostLog);
         public Task<IReadOnlyList<FeedbackAgent>> DetectAgentsAsync(CancellationToken ct) => Task.FromResult(Agents);
         public Task<IReadOnlyDictionary<string, string>> ConfigAsync(CancellationToken ct) =>
             Task.FromResult(Config);
@@ -170,11 +174,14 @@ public class FeedbackSenderTests
         var (recipient, priv) = NewRecipient();
         var fake = new Fake();
         var sources = new Sources { Wer = [FeedbackBundleTests.WerText(), FeedbackBundleTests.WerText("agent-bridge-host.exe", "AppHangB1")],
-            Events = [FeedbackBundleTests.AppError(), FeedbackBundleTests.RuntimeError()] };
+            Events = [FeedbackBundleTests.AppError(), FeedbackBundleTests.RuntimeError()],
+            UpdateLog = FeedbackBundleTests.UpdateLines(), HostLog = FeedbackBundleTests.HostLines() };
         var gathered = await new FeedbackBundleSource(sources).GatherAsync(new FeedbackRequest { Note = "It crashed.", IncludeAdditional = true }, null, default);
         var bundle = Assert.IsType<FeedbackGatherResult.Ready>(gathered).Bundle;
         Assert.Contains("werRecords", bundle.Text);
         Assert.Contains("Exception Type: System.InvalidOperationException", bundle.Text);
+        Assert.Contains("Package version 0.1.14021 applied successfully.", bundle.Text);
+        Assert.Contains("connected, reconnect 2", bundle.Text);
 
         Assert.IsType<FeedbackSendResult.Sent>(await new FeedbackSender(fake, recipient).SendAsync(bundle, default));
         Assert.Equal(bundle.CanonicalBytes.ToArray(), FeedbackEnvelopeV1.Open(Assert.Single(fake.Uploaded), priv));
