@@ -9,15 +9,21 @@ namespace AgentBridge.Host;
 // if any store has its row. A folder it cannot list or a store it cannot read even that way throws, and ownership refuses typing for every
 // session (fails closed, §6). With no store on disk (a host that never ran the pilot) every session is legacy and nothing is opened.
 // Only folders shaped as stores (InboxStore.IsStoreFolder) count: the keeper's drain-locks beside them is not another account's store.
-// A store fault is host attention (host.status inboxStore), cleared by the next read that finds every store readable.
+// A store fault is host attention (host.status inboxStore), cleared by the next read that finds every store readable. Each change tells
+// host.status subscribers (Changed); a fault is logged when it differs from the last one logged or that log is ten minutes old, so a fault
+// alternating with a clear does not log on every read.
 internal sealed class HostInbox(string root, Func<string?> account, Func<DateTimeOffset> clock, Action<string>? log = null) : IDisposable
 {
     readonly Lock gate = new();
     (string Account, InboxStore Store)? open;
     bool disposed;
     string? attention;
+    readonly Lock raising = new();
+    (string Text, DateTimeOffset At)? logged;
 
     public string? Attention => Volatile.Read(ref attention);
+
+    public event Action? Changed;
 
     public bool Owns(string session)
     {
@@ -59,7 +65,17 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
 
     void Raise(string? now)
     {
-        if (Interlocked.Exchange(ref attention, now) != now && now is not null) { log?.Invoke(now); }
+        bool announce;
+        lock (raising)
+        {
+            if (attention == now) { return; }
+            Volatile.Write(ref attention, now);
+            var at = clock();
+            announce = now is not null && (logged is not { } last || last.Text != now || at - last.At >= TimeSpan.FromMinutes(10));
+            if (announce) { logged = (now!, at); }
+        }
+        if (announce) { log?.Invoke(now!); }
+        Changed?.Invoke();
     }
 
     public InboxStore? OrCreate() => Open(account());

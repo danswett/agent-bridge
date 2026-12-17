@@ -1255,6 +1255,8 @@ async Task<int> ServeAsync(HostHandover handover)
     fleetPublication.Changed += control.Refresh;
     // The roster changing changes who the app's Settings lists (#972).
     personRoster.Changed += control.Refresh;
+    // An inbox store fault raised or cleared (#7788) changes the Settings host line.
+    hostInbox.Changed += control.Refresh;
     LocalServer? local = null;
     var liteLink = new AgentBridge.Host.Lite.RelayLiteLink(service.LiteReceiver, identity.Key.Public, () => identity.Account?.AccountId ?? "");
     // Both readers count into one accumulator, so RosterStats sees every roster read once.

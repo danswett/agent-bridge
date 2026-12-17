@@ -16,7 +16,8 @@ public sealed partial class InboxStore
 
     // #7788: whether a store file, opened read-only by path and never as a store (no key, write, checkpoint or migration), has this
     // session's row. Works for another account's store and for one Open refuses. A store from before the gate (user_version 1-4) owns
-    // nothing; anything unreadable throws, and the caller fails closed.
+    // nothing; a schema this build does not know (a newer one may keep ownership elsewhere) or anything unreadable throws, and the caller
+    // fails closed.
     public static bool HasSessionRow(string file, string logicalSession)
     {
         if (!File.Exists(file)) { throw new FileNotFoundException("no inbox store file", file); }
@@ -26,7 +27,9 @@ public sealed partial class InboxStore
         command.CommandText = "PRAGMA query_only=1";
         command.ExecuteNonQuery();
         command.CommandText = "PRAGMA user_version";
-        if ((long)command.ExecuteScalar()! is >= 1 and <= 4) { return false; }
+        var version = (long)command.ExecuteScalar()!;
+        if (version is >= 1 and <= 4) { return false; }
+        if (version is not (5 or 6)) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
         command.CommandText = "SELECT 1 FROM sessions WHERE session = $s LIMIT 1";
         command.Parameters.AddWithValue("$s", logicalSession);
         return command.ExecuteScalar() is not null;
