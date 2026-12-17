@@ -14,7 +14,8 @@ public static class FleetLaunchCommands
     sealed record View(Guid? Request = null, Guid? Grant = null, long? Generation = null, string? Target = null,
         string Outcome = "refused", string? Session = null, string? SessionId = null, string? Permissions = null,
         bool Registered = false, string? Reason = "bad-argument", bool Uncertain = false,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Remaining? Remaining = null)
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Remaining? Remaining = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PlacementReason = null)
     {
         public int Version => 1;
         public string Action => "launch";
@@ -111,7 +112,7 @@ public static class FleetLaunchCommands
             finally { if (file != "-") { reader.Dispose(); } }
         }
         var launch = FleetGrantLaunch.Parse(data);
-        if (launch.Target is { } target && !(target.Length == 32 && target.All(char.IsAsciiHexDigit)
+        if (launch.Target is { } target && !(target == "auto" || target.Length == 32 && target.All(char.IsAsciiHexDigit)
             || target.Length == 29 && target.StartsWith("agent_bridge_", StringComparison.Ordinal)
                 && target[13..].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))) { Invalid(); }
         return (launch, profile);
@@ -123,6 +124,9 @@ public static class FleetLaunchCommands
         if (receipt is null || receipt.Request != input.Request || receipt.Grant != input.Grant || receipt.Result is null
             || !Enum.IsDefined(receipt.Result.Outcome) || receipt.Generation < 0
             || receipt.Permissions is not (null or "ask" or "allowAll")
+            || input.Target == "auto" && (receipt.Target is not null && !Wire.IsDeviceId(receipt.Target)
+                || receipt.Registered && (receipt.Target is null || string.IsNullOrWhiteSpace(receipt.PlacementReason)))
+            || receipt.PlacementReason is { } placement && (placement.Length > 200 || placement.Any(char.IsControl))
             || receipt.Reason is { } reason && !Reasons.Contains(reason, StringComparer.Ordinal)
             || receipt.Caps is { } caps && (!GrantValidator.Positive(caps) || caps.Hourly > 1000 || caps.Daily > 5000 || caps.Live > 100)
             || receipt.Usage is { } usage && (usage.Hourly < 0 || usage.Daily < 0 || usage.Live < 0))
@@ -143,9 +147,10 @@ public static class FleetLaunchCommands
         var uncertain = outcome == "unconfirmed";
         var remaining = receipt.Caps is { } limit && receipt.Usage is { } spent
             ? new Remaining(Math.Max(0, limit.Hourly - spent.Hourly), Math.Max(0, limit.Daily - spent.Daily), Math.Max(0, limit.Live - spent.Live)) : null;
-        return (new(input.Request, input.Grant, receipt.Generation > 0 ? receipt.Generation : null, input.Target ?? "local",
+        return (new(input.Request, input.Grant, receipt.Generation > 0 ? receipt.Generation : null,
+            input.Target == "auto" ? receipt.Target ?? "auto" : input.Target ?? "local",
             outcome, session is null ? null : Guid.Parse(session).ToString("N")[..16], session, receipt.Permissions,
-            confirmed, confirmed ? null : receipt.Reason ?? "policy", uncertain, remaining),
+            confirmed, confirmed ? null : receipt.Reason ?? "policy", uncertain, remaining, receipt.PlacementReason),
             confirmed ? 0 : uncertain ? 7 : receipt.Reason is "audit-unavailable" or "unavailable" ? 6 : receipt.Reason == "bad-argument" ? 2 : 5);
     }
 

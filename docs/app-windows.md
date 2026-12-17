@@ -11,6 +11,7 @@ The tray also lists its sessions, including hidden consoles, while the app windo
 closed. Each action goes to that session's own machine; it shows the console there,
 not inside the app. A tray notification or inline status reports refusals and partial
 foreground activation. Disconnected or stale sessions cannot be shown.
+Session consoles start at a fixed 160 columns by 50 rows, clamped to the display's largest console window, so hidden launches do not trip Copilot's under-80-column reply Narrow check.
 
 ```
  AgentBridge.exe (WinUI 3, unpackaged)          agent-bridge-host.exe serve
@@ -40,6 +41,18 @@ development copy) opens on Settings once per profile, the first time the host re
 has its hooks connected (`AppPreferences.GuidePending`, `SettingsViewModel.GuideWanted`). It applies
 only to a first install (no settings file existed, so upgraders never see it) and only to a launch that
 shows the window: a start at sign-in or a toast launch leaves it pending for the next one.
+
+## Queue rail badge
+
+Each attached, on-screen Sessions row in a visible list requests one bounded
+`session.get(include="queue")` snapshot. Its accessible count badge and row name
+show only a positive, available, current count; unsupported, unavailable, empty,
+stale or detached snapshots never claim zero. Rows wait for confirmation and read
+once after reconnecting, while hidden rows wait until shown. Ordinary updates and
+clock ticks do not refetch a current snapshot; there is no timer or queue subscription.
+The snapshot stays separate from the subscribed session record. A complete Queue
+inspector/tab and queue actions are not present in this stage
+([queued-messages issue](https://github.com/danswett/agent-bridge/issues/4891)).
 
 ## Local crash evidence
 
@@ -79,6 +92,12 @@ the newest three kept, and `app.log` names the path or says plainly that the dum
 the watchdog never touches the host. `RecordHang` (the run marker's own hang evidence: a thread id and a redacted log tail) is not called by this
 slice; recovery UI and the existing feedback submission remain separate work.
 
+The Core recovery-feedback component can build and validate a strict structured-only
+bundle from an in-memory previous-run snapshot, then use the existing encrypted sender.
+It excludes diagnostic text, names, machine/session identifiers, notes, images and turns.
+No production caller, recovery consent/send UI or ordinary feedback activation is added;
+the Windows app still collects and sends nothing from its feedback dialog.
+
 ## Decisions
 
 Settings' **Reply box** group offers **Return key in replies**: **New line** (the
@@ -113,6 +132,20 @@ No remote paths are probed, no bytes are fetched, and decoded images are held on
 their bubble or viewer is loaded. Preview reads are limited to 32 MiB and 16 million pixels.
 
 ### Local API: a named pipe owned by the host
+
+Settings > **Project folders > Add folder...** opens this machine's folder picker. Review the
+full path, optional label and exact-folder scope, then choose **Approve folder** (Cancel is
+the default). Paths over 1024 characters or containing hidden or line-changing characters
+cannot be shown safely and are not offered for approval. Only this person's local Windows
+app calls the existing `host.workspace.add`;
+there is no terminal step, relay approval or config writer in the app. A disconnected,
+read-only or older host cannot offer approval. Refusals are shown without claiming success.
+If the host rejects the folder details, replace the optional label with a simple name.
+Replies from an earlier host run cannot restore restart guidance after a restart.
+After a saved approval, use **Restart** under **Host on this machine** when safe, then
+reload launch choices; approval does not restart the host or existing sessions for you.
+CLI folder trust, hook trust, permissions and remote trust-answering remain separate,
+person-owned decisions. Listing/removing folders and subfolder scope are not added here.
 
 Settings' **Agents on this machine** section uses the host's shared readiness report
 (`#384` foundation, partial `#231`), with executable/version detection, hook ownership/intake
@@ -884,9 +917,16 @@ controls consume that same contract; this extraction does not disable or remove 
     a holder found then is named, the host is started again and the install refused.
     The cheap check opens each file exclusively for an instant, so a lazy assembly load in that
     instant could see a sharing violation; a shared open would miss holders that allow writes.
-    Each scan has its own two-minute deadline, independent of the two-minute release wait
-    (checks back off to ten seconds). A scan started within that wait may finish afterwards.
-    An unreadable/changing holder list is unknown, never permission to install. A SYSTEM service
+    Confirmed holders retain the two-minute release wait (checks back off to ten seconds).
+    An inconclusive scan (unknown, unreadable or timed out) is retried at most twice per check:
+    the first scan has its existing 120-second deadline, retries have five seconds each,
+    and retries wait one second. Each retry group is bounded to 132 seconds of scan and retry time,
+    using the injected clock. A check begun within the confirmed-holder release wait may finish
+    afterwards, by no more than one retry group. Without a confirmed holder after those attempts, log the inconclusive
+    result and continue with the normal host stop and install, not a file-holder refusal.
+    An inconclusive result invalidates any earlier cached clear scan, so the next gate cannot
+    reuse it even when the locked-file set is unchanged. The fresh gates before stop and handoff still run. A previously
+    confirmed holder remains blocking until a completed clear scan releases it. A SYSTEM service
     is named even when its image is unreadable; refusals include process/service name and PID,
     never the absolute image path. Verify a confirmed external holder's association with one installation file
     before naming that relative path ([holder diagnostics](https://github.com/danswett/agent-bridge/issues/2858));
@@ -894,12 +934,12 @@ controls consume that same contract; this extraction does not disable or remove 
     releases between queries or changes creation time is unknown, never a guessed filename; holders
     already confirmed in the same check stay named beside it.
     Match PID plus creation time throughout. Include non-executable resources such as `.pri`
-    files, not only DLLs and executables. A scan timeout names Restart Manager and 120 s, never
-    claiming a confirmed holder. Quit and the two-minute deadline stop a scan between Restart Manager
+    files, not only DLLs and executables. A scan timeout names Restart Manager and its deadline, never
+    claiming a confirmed holder. Quit and each scan's deadline stop it between Restart Manager
     calls, so it neither bisects further nor names a file (unknown); a call already in flight
     finishes on its own thread holding the scan, so scans never overlap. The first start after an
     update that did not take names holders within the same two-minute budget.
-    Waiting carries no Installing credit; timeout
+    Waiting carries no Installing credit; a confirmed holder that persists
     keeps the old install intact with recovery text and the existing 10/20/40/60-minute backoff.
     This path never stops a service or self-elevates; it does not replace the later slot design.
   * **Usage probes hold ordinary Stop, Restart and nonlocal installs** (#238): before those,
@@ -1224,8 +1264,9 @@ connector's Install button on a machine the dashboard drives.
   `-p:AgentBridgeRelease=true`, so it carries the assembly metadata `AgentBridgeRelease=true`.
   Every pull request and fork packs a dev host. Three checks hold that: `pack-app.ps1` reads the
   host it published (`build/host-identity.ps1`) and stops if it is not the build asked for; the
-  app job asserts the packed host is a release build exactly when the run publishes, and that
-  the property makes one; and `publish-prerelease.ps1` refuses to publish a package whose host
+  app job uses `agent-bridge-quality host-build-identity --path FILE` to assert the packed host
+  is a release build exactly when the run publishes, and that the property makes one;
+  and `publish-prerelease.ps1` refuses to publish a package whose host
   is a dev build (a dry run only says so). What a release build changes, all keyed off the host's
   `IsDevBuild()`:
   * The Home Assistant connector may write to a Home Assistant not marked
@@ -1239,12 +1280,13 @@ connector's Install button on a machine the dashboard drives.
 
   No other runtime behavior reads it: not updates, delivery, migration or the relay.
 
-  The additive offline `agent-bridge-quality host-build-identity --path FILE` command
+  The offline `agent-bridge-quality host-build-identity --path FILE` command used by CI
   prints `release` or `dev` from PE metadata in a supplied DLL or the exact
   `lib/app/agent-bridge-host.dll` entry of a nupkg, without loading or executing it.
   Missing/unreadable inputs and malformed archives/metadata fail visibly with exit 2.
   This is a build-flavor marker, not signing or publisher verification; existing
-  packaging/publishing callers still use `build/host-identity.ps1`.
+  `pack-app.ps1`, `publish-prerelease.ps1` and their script tests still use
+  `build/host-identity.ps1`; only the app job's two direct calls have migrated.
 * A pre-release is unsigned until the owner turns signing on (Signing, below), but attested: once `publish` has uploaded it (not on a
   re-run that finds it already out, whose rebuilt SBOMs would not be of it), CI's `attest` job downloads
   the release's packages back (the full and delta packages, `Setup.exe` and `Portable.zip` of
@@ -1323,7 +1365,7 @@ so a green run publishes its own commit without waiting for the train.
     not count either, so the train waits for a later run that covers it. A run with no record relied on nothing;
   - its commit follows the latest release's commit;
   - its run number, the version's last part, is above every published version;
-  - the **packages and the SBOMs** of both architectures (x64 and Arm64) are all there, unexpired (that commit's FULL run builds them and keeps them 30 days), under the FAST run's number (never FULL's own run number); the version is read from their names. The FULL run is the one for that commit's head_sha, started by a push or a workflow_run on main: a run found any other way, or by branch, does not count.
+  - the **packages, the SBOMs and the installer inputs** of both architectures (x64 and Arm64; the train's verify downloads the inputs) are all there, unexpired (that commit's FULL run keeps the packages and SBOMs 30 days but the installer inputs only **7**, so a commit is publishable for 7 days after its FULL run: **the train must run within 7 days**, and a commit whose input has expired is skipped, never published without it), under the FAST run's number (never FULL's own run number); the version is read from their names. The FULL run is the one for that commit's head_sha, started by a push or a workflow_run on main: a run found any other way, or by branch, does not count.
 
   One that fails a rule is skipped for the next newest. If the first one found is already
   released, nothing is published and the run does nothing, so an hourly run with nothing new is
@@ -1630,9 +1672,13 @@ capture error (win-arm64, main 62c35b0a).
 When the app also wrote its bottom-bounce trace (`result.history-bottom-bounce.json`, beside the
 result), the wrapper prints a bounded summary of it and keeps it in `app-exit-cause.json` as
 `bounceTrace`: the frames sampled, the first one whose surface was not a valid one to judge a
-bounce on, which validity terms it failed (`build/app-self-test-trace.ps1`), and the first and
+bounce on, which validity terms it failed (the native Quality command
+`app-self-test-trace-summary --path FILE`), and the first and
 last few frames. Four checks read that one sticky latch; this names its frame and term, and
 changes no assertion. The clear-button check's message says how long its hold lasted.
+The runner builds the Quality tool on failure before reading the optional trace; a tool failure
+is a warning and cannot replace the app's original failure. The command also accepts
+`--head N` and `--tail N` (defaults 12 and 6) for independent diagnostic windows.
 
 The installer job adds one behavioral assertion against that actual wrapper
 evidence: a failed self-test must have stderr, its exit code and an app-process
@@ -1784,9 +1830,14 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   A pack-only signing operation verifies this bundle without regenerating it or requiring
   restored packages on the credential-bearing signer.
   CI checks the actual portable and full-package entries, and the silently installed copy,
-  byte-for-byte against the notice inventory. `app-self-test-<runtime>` includes
-  `installed/distribution-evidence.json`: the installer and archive SHA-256 values, exact archive
-  file lists, installed file hashes and source identity. The native Quality tool's `app-ci-sbom`
+  byte-for-byte against the notice inventory. Distribution evidence is validated locally
+  in the job by `build/app-notices.ps1`; a mismatch still fails the job. The local
+  `installed/distribution-evidence.json` records the installer and archive SHA-256 values,
+  exact archive file lists, installed file hashes and source identity, but is no longer published.
+  The hosted `app-installer-self-test-<runtime>` artifact contains only `attempt-1.json`,
+  reconstructed by `quality/stage-ci-diagnostics.ps1` with typed `failed`, `exitCode`,
+  `failedCheckCount` and `resultPresent` fields, not the raw self-test or distribution evidence.
+  The native Quality tool's `app-ci-sbom`
   command scans the existing publish folder with Trivy (no PowerShell child), validates its
   notice manifest, paths and SHA-256 inventory, then adds package-declared
   SPDX expressions or verbatim declared licence-file text where present, and the project's

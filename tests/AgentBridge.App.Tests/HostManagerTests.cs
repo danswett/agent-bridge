@@ -91,6 +91,43 @@ public sealed class HostManagerTests : IAsyncLifetime
             process?.Dispose();
         }
     }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_TPM_not_ready_host_is_alive_not_started_twice_and_never_reported_stopped(bool update)
+    {
+        var m = new HostManager(manager.Layout, tasks, processes,
+            _ => throw new HostErrorException("TPM not ready (0x80090030)"), userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        { StopTimeout = TimeSpan.FromMilliseconds(50) };
+        Hermetic(m);
+        Assert.True(await m.IsRunningAsync());
+        await m.StartAsync();
+        Assert.Empty(processes.Started);
+        var applied = false;
+        await Assert.ThrowsAsync<HostRefusedException>(() => update
+            ? m.StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false) : m.StopAsync());
+        Assert.False(applied);
+        Assert.False(File.Exists(Path.Combine(m.Layout.ProfileFolder, HostLauncherContract.StopMarker)));
+    }
+
+    [Fact]
+    public async Task A_TPM_wait_discovered_while_stopping_a_launcher_leaves_it_alone()
+    {
+        var clock = new FakeTimeProvider(Make.T0);
+        var connects = 0;
+        var m = new HostManager(manager.Layout, tasks, processes, _ =>
+        {
+            if (++connects <= 2) { throw new IOException("not listening yet"); }
+            throw new HostErrorException("TPM not ready (0x80090030)");
+        }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001") { Time = clock, Poll = TimeSpan.FromMilliseconds(1) };
+        Hermetic(m);
+        m.SetStartAtSignIn(true);
+        tasks.StillRunningWhile = () => { clock.Advance(TimeSpan.FromSeconds(1)); return true; };
+        await Assert.ThrowsAsync<HostRefusedException>(() => m.StopAsync());
+        Assert.Empty(tasks.Ended);
+        Assert.False(File.Exists(StopMarker));
+    }
+
     [Fact]
     public async Task Uninstall_hook_cleanup_uses_this_apps_host_and_profile_without_guessing_agent_homes()
     {

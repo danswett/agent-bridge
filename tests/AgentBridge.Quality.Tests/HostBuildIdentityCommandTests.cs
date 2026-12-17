@@ -33,7 +33,7 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
     public void Reads_build_flavor_from_metadata_in_a_DLL_and_the_exact_package_entry(
         string? key, string? value, string expected, bool precedingRelease)
     {
-        var dll = Path.Combine(root, "host,fixture.dll");
+        var dll = Path.Combine(root, "host, fixture.dll");
         File.WriteAllBytes(dll, Assembly(key, value, precedingRelease: precedingRelease));
         var package = Path.Combine(root, "fixture.NUPKG");
         using (var zip = ZipFile.Open(package, ZipArchiveMode.Create))
@@ -41,7 +41,7 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
             using var entry = zip.CreateEntry("lib/app/agent-bridge-host.dll").Open();
             entry.Write(File.ReadAllBytes(dll));
         }
-        foreach (var path in new[] { dll, package })
+        foreach (var path in new[] { dll, package, Path.GetFileName(dll), Path.GetFileName(package) })
         {
             using var output = new StringWriter();
             Assert.Equal(0, Program.Run(["host-build-identity", "--path", path], output));
@@ -51,6 +51,7 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
 
     [Theory]
     [InlineData("missing.dll")]
+    [InlineData("missing.nupkg")]
     [InlineData("invalid.dll")]
     [InlineData("invalid.nupkg")]
     [InlineData("wrong-entry.nupkg")]
@@ -76,6 +77,22 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
         Assert.StartsWith("host-build-identity: error:", output.ToString());
         Assert.DoesNotContain("release", output.ToString());
         Assert.DoesNotContain("dev", output.ToString());
+    }
+
+    [Fact]
+    public void A_release_marker_in_a_different_package_entry_does_not_override_the_exact_dev_host()
+    {
+        var package = Path.Combine(root, "decoy.nupkg");
+        using (var zip = ZipFile.Open(package, ZipArchiveMode.Create))
+        {
+            using (var decoy = zip.CreateEntry("other/agent-bridge-host.dll").Open())
+                decoy.Write(Assembly("AgentBridgeRelease", "true"));
+            using var host = zip.CreateEntry("lib/app/agent-bridge-host.dll").Open();
+            host.Write(Assembly(null, null));
+        }
+        using var output = new StringWriter();
+        Assert.Equal(0, Program.Run(["host-build-identity", "--path", package], output));
+        Assert.Equal("dev" + Environment.NewLine, output.ToString());
     }
 
     [Theory]

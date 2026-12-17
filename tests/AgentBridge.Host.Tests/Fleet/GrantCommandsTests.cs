@@ -73,12 +73,16 @@ public sealed class GrantCommandsTests : IDisposable
     [InlineData("issue", false, false, false)]
     [InlineData("issue", true, true, false)]
     [InlineData("list", false, true, false)]
+    [InlineData("priority", false, true, true)]
+    [InlineData("priority", false, false, false)]
+    [InlineData("priority", true, true, false)]
     public void Only_unredirected_desktop_issue_keeps_its_console(string verb, bool redirected, bool desktop, bool expected)
     {
         var shell = new PeerProcess(7, clock.GetUtcNow(), @"C:\Windows\explorer.exe");
         var ancestry = new ProcessAncestry([new PeerProcess(42, clock.GetUtcNow(), @"C:\host.exe"),
             desktop ? shell : new PeerProcess(43, clock.GetUtcNow(), @"C:\pwsh.exe")], true);
-        Assert.Equal(expected, GrantCommands.DesktopIssue(["grants", verb, "document.json"], redirected, ancestry, @"C:\host.exe", shell));
+        string[] args = verb == "priority" ? ["grants", "priority", "issue", "principal", "1", "60"] : ["grants", verb, "document.json"];
+        Assert.Equal(expected, GrantCommands.DesktopIssue(args, redirected, ancestry, @"C:\host.exe", shell));
     }
 
     [Fact]

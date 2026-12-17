@@ -1,0 +1,50 @@
+using AgentBridge.Protocol;
+using AgentBridge.Host.Delivery;
+
+namespace AgentBridge.Host;
+
+internal sealed partial class DeliveryLaneScheduler
+{
+    static readonly TimeSpan ObservationLifetime = TimeSpan.FromSeconds(10);
+    sealed class Deferral
+    {
+        public string? Reason;
+        public DateTimeOffset Since;
+        public long Started;
+        public long Observed;
+        public long? Updated;
+        public QueueDeferral? Snapshot;
+    }
+    readonly Dictionary<string, Deferral> deferrals = new(StringComparer.Ordinal);
+
+    // Called under sync; diagnostics consume the shared verdict, never infer composer contents.
+    void NoteReadiness(string session, (bool? Idle, bool? Empty) box, bool ready)
+    {
+        if (!deferrals.TryGetValue(session, out var state))
+        { if (ready) { return; } deferrals[session] = state = new(); }
+        if (ready) { state.Reason = null; state.Snapshot = null; return; }
+        var reason = SubmitGuard.Cause(box.Idle, box.Empty);
+        var now = time.GetUtcNow();
+        var changed = state.Reason != reason || time.GetElapsedTime(state.Observed) > ObservationLifetime;
+        if (changed) { state.Reason = reason; state.Since = now; state.Started = time.GetTimestamp(); }
+        state.Observed = time.GetTimestamp();
+        var blocked = reason == "composerNotEmpty" && time.GetElapsedTime(state.Started) >= TimeSpan.FromMinutes(2);
+        var refresh = state.Updated is not { } last || time.GetElapsedTime(last) >= TimeSpan.FromMinutes(1);
+        if (changed || refresh || state.Snapshot?.DraftBlocked != blocked)
+        {
+            state.Updated = time.GetTimestamp();
+            var lanes = sessions[session];
+            var oldest = lanes.Urgent.Concat(lanes.Queueable).Min(i => i.Header.At);
+            state.Snapshot = new(reason, state.Since, oldest, Math.Max(0, (long)(now - oldest).TotalSeconds), blocked);
+        }
+    }
+
+    internal QueueDeferral? ReadDeferral(string session)
+    {
+        lock (sync)
+        {
+            return Head(session) is not null && deferrals.GetValueOrDefault(session) is { } state
+                && time.GetElapsedTime(state.Observed) <= ObservationLifetime ? state.Snapshot : null;
+        }
+    }
+}

@@ -477,10 +477,14 @@ public sealed record Session
     public SessionRestored? Restored { get; init; }
     // Opt-in session.get only: not part of list pages or subscriptions.
     public SessionQueue? Queue { get; init; }
+    public QueueDeferral? QueueDeferral { get; init; }
 
     // The list and event form: everything but the tool history.
     public Session WithoutHistory() => Activity.History is null ? this : this with { Activity = Activity with { History = null } };
 }
+
+public sealed record QueueDeferral(string Reason, DateTimeOffset Since, DateTimeOffset OldestPendingAt,
+    long OldestAgeSeconds, bool DraftBlocked);
 
 // session.attention (#800, v1-sessions.md "Attention"). Which fields a kind uses is the spec's;
 // a reader takes whatever is there. Nothing in it is a credential, a sign-in code or a link:
@@ -913,10 +917,24 @@ public sealed record ReplyRequest
     // No production producer until the signed relay ingress and policy land (#804).
     [JsonIgnore]
     public Func<string, string?>? ClearConfirmation { get; init; }
+    // Host-only stable signed-request/pin-generation identity, with live disclosure authority.
+    [JsonIgnore]
+    public ReplyClearAuthorization? ClearAuthorization { get; init; }
     // Host-only lossless composer evidence, never reconstructed from normalized screen rows.
     // No production producer until a trustworthy source of the original draft lands.
     [JsonIgnore]
     public Func<string?>? ClearDraftSource { get; init; }
+    // Host-only, with no ClearDraftSource (#804, owner's option A): the draft is the box as the screen read shows it in the typing slot.
+    // The one loss is outer whitespace (trailing spaces cannot be told from the row's padding); the digest, the confirm sheet and
+    // the returned cleared text are all that same text. Never from a protocol caller.
+    [JsonIgnore]
+    public bool ClearDraftFromScreen { get; init; }
+}
+
+public sealed class ReplyClearAuthorization(object owner, Func<bool> current)
+{
+    public object Owner { get; } = owner;
+    public Func<bool> Current { get; } = current;
 }
 
 public sealed record ClearedComposer(string Text, IReadOnlyList<IReadOnlyList<int>> Marks, bool Truncated = false);

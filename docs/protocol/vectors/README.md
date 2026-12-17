@@ -11,6 +11,9 @@ are generated.
 not request or replay them yet; its Queue view remains deferred to
 https://github.com/danswett/agent-bridge/issues/4891.
 
+`QueueDeferral` covers coarse queue-blocking diagnostics, including a confirmed
+draft block within `Session`. Both C# and the PWA replay these vectors.
+
 **#2468 coverage gap:** `sessions.json` still has the legacy reply vectors. The
 new request/result `mode`, reply `stage` and interim `queued` progress are covered
 by C# `ReplyModeTests`, not new shared vectors or PWA replay coverage. Adding their
@@ -40,13 +43,15 @@ its client reader or rendering ([#2127](https://github.com/danswett/agent-bridge
 | `signed-command.json` | Fixed keys, the commands they sign with the MAC each gives, and commands the machine must refuse; among them Update now's press at its longest, the one body past 2048 characters any action takes (up to 4096, for `update.install.now` only) |
 | `agent-envelope.json` | The signed agent-command envelope (#722, [agent-principals §4.3](../../design/agent-principals.md)): a `hostSign` public key, one valid envelope per action, and envelopes a verifier must refuse, each with its refusal code (a case may carry its own `hostSign`). Only the C# library replays this file so far; the PWA and other implementations do not. ECDSA signatures are not deterministic, so `EnvelopeTests.cs` in `tests/AgentBridge.AgentEnvelope.Tests` replays the committed file and rewrites it only with `UPDATE_PROTOCOL_VECTORS=1` |
 | `fleet-registry-signing.json` | Fixed canonical/framed bytes and public-only hostSign signatures, signed-field mutations and refusal cases (#2370). `FleetRecordSigningTests.cs` replays it in C#; host reader #2371 and PWA #2379 consume the same oracle. The old-sequence signature is authentic but stale, not a cryptographic failure |
+| `fleet-metadata-size.json` | Proposed R1 signed-size bounds, regenerated in memory and checked by `FleetMetadataSizeTests.cs`; not admitted wire records. Empty `records`/`knownDifferences` keep generic replayers compatible. The generator is authoritative; update these measured expectations deliberately when it changes. |
 | `noise-ik-p256.json` | Not records: the channel's Noise IK handshake (#603) with fixed keys (spike S2's), each message and the transport messages after it, byte for byte. `NoiseTests.cs` in `tests/AgentBridge.Transport.Tests` writes it, and `pwa/test/unit/channels.test.mjs` replays it with WebCrypto |
 | `session-patches.json` | The recorded sessions in `tests/fixtures` as a subscriber that asked for patches is sent them: the snapshot's upsert, then each `session.patch` with the session the client must then hold |
 | `role-claim.json` | Not records: a role holder claim's canonical bytes, signing input and refusal codes ([role-ids.md](../../design/role-ids.md), slice 1). `RoleClaimVectorTests.cs` replays it. |
 | `roster.json` | Not records: the signed device roster's encoding ([devices.md](../devices.md), #55): framing, keys, ids, entries and the code each refused one gets, presence assertions, enrollment values, and the v3 (capSign) genesis bytes, T3 transcript and key collisions. `RosterVectorTests.cs` in `tests/AgentBridge.Roster.Tests` writes it, and `pwa/test/unit/roster-vectors.test.mjs` replays it |
 | `roster-state.json` | Not records: the roster's acceptance rule and state ([devices.md](../devices.md), #55): the §10 scenarios as entries offered in order, each verdict and refusal code, and the state a verifier then applies. `RosterStateVectorTests.cs` in `tests/AgentBridge.Roster.Tests` writes it, and `pwa/test/unit/roster-state.test.mjs` replays it through the PWA's port of the rule |
 | `roster-commands.json` | Not records: the roster's vetoes, person commands and head attestations ([devices.md](../devices.md), #55): each case's parser refusal or check code against one roster, and an attestation's key, message and MAC beside a signed command's under the same key. `RosterCommandTests.cs` in `tests/AgentBridge.Roster.Tests` writes it, and `pwa/test/unit/roster-commands.test.mjs` replays it |
-| `order-records.json` | Not records: order plaintext ([order-records.md](../order-records.md), #759 S2) and K2 sealed objects: fixed test key/nonce, header/AAD/ciphertext, name/header/tag/size refusals, writer counters and predecessor hash. `order-record.test.mjs` and `record-seal.test.mjs` replay it; the latter regenerates only the sealed section with `UPDATE_PROTOCOL_VECTORS=1`. |
+| `order-records.json` | Order plaintext and K2 sealed objects ([order-records.md](../order-records.md), #759 S2), replayed by `order-record.test.mjs` and `record-seal.test.mjs`; order writer aging/fit remains next. Marker codec/refusals, max-merge, ended-first fit and worst-case sealed sizing: `marker-record.test.mjs`. With `UPDATE_PROTOCOL_VECTORS=1`, only `record-seal.test.mjs` regenerates both sealed and marker sections in one atomic replacement, preserving the order fixture bytes. |
+| `account-key.json` | Not records: [account-key.md](../account-key.md), #759 K1: epoch manifest signature, record HKDF and ephemeral-static device wrap. WebCrypto reference `pwa/test/unit/account-key.test.mjs` replays the committed bytes; only `UPDATE_PROTOCOL_VECTORS=1` regenerates them. Fixed keys are public test-only values. |
 
 ## Shape
 

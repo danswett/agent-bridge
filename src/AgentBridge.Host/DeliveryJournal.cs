@@ -5,7 +5,7 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
-public enum DeliveryState { Enqueued, Handoff, Typed, Delivered, Acked, Dropped, Unconfirmed, Demoted, Priority }
+public enum DeliveryState { Enqueued, Handoff, Typed, Delivered, Acked, Dropped, Unconfirmed, Demoted, Priority, Refused }
 public sealed record DeliveryJournalRecord(string Session, DeliveryHeader Header, string State,
     DateTimeOffset RecordedAt, string Hmac, int? InjectorResult = null, bool? BoxClear = null, string? Reason = null)
 {
@@ -13,6 +13,7 @@ public sealed record DeliveryJournalRecord(string Session, DeliveryHeader Header
     public string? PriorityReason { get; init; }
     public string? PriorityPrevious { get; init; }
     public string? PriorityBinding { get; init; }
+    public string? TerminalHmac { get; init; }
 }
 
 // Node-bound evidence only: replay metadata, never payloads or key sends.
@@ -23,7 +24,8 @@ public sealed partial class DeliveryJournal : IDisposable
     readonly HMACSHA256 hmac;
     readonly Action<byte[]> append;
     readonly Action<string> log;
-    readonly Dictionary<(string, string), DeliveryJournalRecord> latest = [];
+    readonly TimeProvider time;
+    readonly IDictionary<(string, string), DeliveryJournalRecord> latest;
     readonly Dictionary<(string, string), DeliveryJournalRecord> handoffs = [];
     readonly HashSet<(string, string)> handoffHistory = [];
     readonly HashSet<(string, string)> droppedHistory = [];
@@ -32,9 +34,9 @@ public sealed partial class DeliveryJournal : IDisposable
     readonly HashSet<(string, string)> unverified = [];
     internal bool Uncertain { get; private set; }
 
-    public DeliveryJournal(string diagnosticsFile, Action<string> log)
+    public DeliveryJournal(string diagnosticsFile, Action<string> log, TimeProvider? time = null)
         : this(HostKey(diagnosticsFile), b => Append(JournalFile(diagnosticsFile), b), log,
-            Reservations(JournalFile(diagnosticsFile)), HeadAnchor(diagnosticsFile)) { }
+            Reservations(JournalFile(diagnosticsFile)), HeadAnchor(diagnosticsFile), time: time) { }
 
     // HostKey has already required Windows and made this folder private.
     static IPriorityAnchor HeadAnchor(string diagnosticsFile) => OperatingSystem.IsWindows()
@@ -42,8 +44,11 @@ public sealed partial class DeliveryJournal : IDisposable
         : throw new PlatformNotSupportedException("The priority head requires DPAPI.");
 
     internal DeliveryJournal(byte[] key, Action<byte[]> append, Action<string> log,
-        IEnumerable<DeliveryJournalRecord>? reservations = null, IPriorityAnchor? anchor = null)
+        IEnumerable<DeliveryJournalRecord>? reservations = null, IPriorityAnchor? anchor = null,
+        IDictionary<(string, string), DeliveryJournalRecord>? latestRecords = null, TimeProvider? time = null)
     {
+        this.time = time ?? TimeProvider.System;
+        latest = latestRecords ?? new Dictionary<(string, string), DeliveryJournalRecord>();
         this.anchor = anchor;
         hmac = new HMACSHA256(key);
         CryptographicOperations.ZeroMemory(key);
@@ -53,6 +58,7 @@ public sealed partial class DeliveryJournal : IDisposable
         var facts = records.Where(r => r.State == "priority" && Matches(r, "")).ToArray();
         foreach (var r in records)
         {
+            RememberTerminal(r);
             var validState = Enum.TryParse<DeliveryState>(r.State, true, out var state) && Enum.IsDefined(state);
             var id = (r.Session, r.Header.Id);
             // Quarantine must not erase a possible submission when a later authentic enqueue reappears.
@@ -71,8 +77,7 @@ public sealed partial class DeliveryJournal : IDisposable
             // A MAC-valid zero-body record linked to refused priority evidence is still inert history, never Dropped.
             else if (refused) { unverified.Add(id); }
             else { unverified.Remove(id); }
-            latest[id] = r;
-            laneOrder[id] = ++position;
+            SetLatest(r);
             replayed.Add(id);
             if (state != DeliveryState.Handoff || refused && r.Header.Seq is null) { continue; }
             _ = DeliveryEnvelope.Format(r.Header, "");
@@ -95,6 +100,7 @@ public sealed partial class DeliveryJournal : IDisposable
         lock (gate)
         {
             if (lane is not ('u' or 'q')) { throw new ArgumentException("Invalid delivery lane.", nameof(lane)); }
+            if (terminals.ContainsKey(header.Id)) { throw new InvalidOperationException("Terminal delivery cannot be handed off again."); }
             if (replayed.Contains((session, header.Id))) { throw new InvalidOperationException("Replayed delivery UUID cannot be handed off again."); }
             var next = checked(reserved.GetValueOrDefault((session, lane)) + 1);
             header = header with { Seq = lane + next.ToString(System.Globalization.CultureInfo.InvariantCulture) };
@@ -115,7 +121,8 @@ public sealed partial class DeliveryJournal : IDisposable
 
     internal DeliveryJournalRecord? Find(Guid request)
     {
-        lock (gate) { return latest.Values.SingleOrDefault(r => r.Header.Id == request.ToString("D")); }
+        lock (gate) { return terminals.GetValueOrDefault(request.ToString("D")) ??
+            latest.Values.SingleOrDefault(r => r.Header.Id == request.ToString("D")); }
     }
 
     internal bool MatchesOffer(DeliveryJournalRecord record, string body)
@@ -135,8 +142,16 @@ public sealed partial class DeliveryJournal : IDisposable
             (header, body) = DeliveryEnvelope.Prepare(header, body);
             _ = DeliveryEnvelope.Format(header with { Seq = header.Seq ?? "q1" }, body);
             var id = (session, header.Id);
+            if (terminals.TryGetValue(header.Id, out var terminal))
+            {
+                if (terminal.Session != session || terminal.Header != header || !Matches(terminal, body))
+                { throw new InvalidOperationException("Terminal delivery is bound to another offer."); }
+                if (state != DeliveryState.Acked && state != DeliveryState.Priority && Enum.IsDefined(state))
+                { return Enum.Parse<DeliveryState>(terminal.State, true); }
+            }
             latest.TryGetValue(id, out var prior);
             if (!Enum.IsDefined(state) || state == DeliveryState.Priority || state == DeliveryState.Enqueued && prior is not null ||
+                state is DeliveryState.Dropped or DeliveryState.Refused && (handoffs.ContainsKey(id) || handoffHistory.Contains(id)) ||
                 state == DeliveryState.Handoff && (header.Seq is null || prior?.State is not ("enqueued" or "demoted") ||
                     prior.Header != header with { Seq = prior.Header.Seq } || !Matches(prior, body)) ||
                 state == DeliveryState.Demoted && (prior?.State != "enqueued" || reason is null ||
@@ -148,19 +163,21 @@ public sealed partial class DeliveryJournal : IDisposable
                 throw new InvalidOperationException("Delivery journal transition lacks durable evidence.");
             }
             var record = new DeliveryJournalRecord(session, header, state.ToString().ToLowerInvariant(),
-                DateTimeOffset.UtcNow, "", injectorResult, boxClear, reason);
+                DateTimeOffset.FromUnixTimeMilliseconds(time.GetUtcNow().ToUnixTimeMilliseconds()), "", injectorResult, boxClear, reason);
             record = record with { Hmac = Convert.ToBase64String(Mac(record, body)) };
+            if (state is DeliveryState.Delivered or DeliveryState.Dropped or DeliveryState.Refused)
+            { record = record with { TerminalHmac = Convert.ToBase64String(TerminalMac(record)) }; }
             try { append(JsonSerializer.SerializeToUtf8Bytes(record, ProtocolJson.Options)); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
             {
                 Uncertain = true;
                 log($"delivery journal write failed ({e.GetType().Name}); no success acknowledgement");
                 if (!handoffs.ContainsKey(id)) { throw; }
-                latest[id] = record with { State = "unconfirmed" };
+                SetLatest(record with { State = "unconfirmed" });
                 return DeliveryState.Unconfirmed;
             }
-            latest[id] = record;
-            laneOrder[id] = ++position;
+            RememberTerminal(record);
+            SetLatest(record);
             if (state == DeliveryState.Dropped) { droppedHistory.Add(id); }
             replayed.Remove(id);
             unverified.Remove(id);
@@ -195,7 +212,7 @@ public sealed partial class DeliveryJournal : IDisposable
         }
         try
         {
-            return CryptographicOperations.FixedTimeEquals(Convert.FromBase64String(record.Hmac), Mac(record with { Hmac = "" }, body));
+            return CryptographicOperations.FixedTimeEquals(Convert.FromBase64String(record.Hmac), Mac(record with { Hmac = "", TerminalHmac = null }, body));
         }
         catch (EncoderFallbackException)
         {

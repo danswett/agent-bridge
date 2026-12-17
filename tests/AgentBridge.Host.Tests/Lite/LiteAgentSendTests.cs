@@ -33,6 +33,29 @@ public sealed class LiteAgentSendTests : IDisposable
     const string Device = "33333333333333333333333333333333";
     const string Body = """{"machine":"33333333333333333333333333333333","session":"agent_bridge_0123456789abcdef","text":"hi"}""";
 
+    [Fact]
+    public async Task Urgency_and_reason_reach_the_sender_without_changing_the_authenticated_caller()
+    {
+        await Send(hello, Body[..^1] + ",\"priority\":\"urgent\",\"reason\":\"release blocked\"}");
+        var call = Assert.Single(sender.Calls);
+        Assert.Equal("urgent", call.Input.Priority);
+        Assert.Equal("release blocked", call.Input.Reason);
+    }
+
+    [Theory]
+    [InlineData("\"urgent\"", "null")]
+    [InlineData("\"urgent\"", "\" \"")]
+    [InlineData("\"owner\"", "\"reason\"")]
+    [InlineData("true", "\"reason\"")]
+    [InlineData("\"urgent\"", "\"control\\nreason\"")]
+    [InlineData("\"normal\"", "\"reason\"")]
+    public async Task Invalid_priority_is_rejected_before_sender_or_audit(string priority, string reason)
+    {
+        await Assert.ThrowsAsync<ArgumentException>(() => Send(hello, Body[..^1] + $",\"priority\":{priority},\"reason\":{reason}}}"));
+        Assert.Empty(sender.Calls);
+        Assert.False(Directory.Exists(Path.Combine(root, AgentAuditLog.FolderName)));
+    }
+
     // #4435: a tool that retries a busy send may pass the time of its first request. It is optional and only ever ordering and display:
     // a time more than two minutes ahead, over a day old or not whole Unix seconds is ignored (the send goes as if none was given), never trusted.
     [Fact]
@@ -80,6 +103,46 @@ public sealed class LiteAgentSendTests : IDisposable
 
     JsonElement[] AuditLines() => Directory.GetFiles(Path.Combine(root, AgentAuditLog.FolderName), "agents-*.jsonl")
         .SelectMany(File.ReadAllLines).Select(line => JsonSerializer.Deserialize<JsonElement>(line)).Where(line => line.TryGetProperty("action", out _)).ToArray();
+
+    [Theory]
+    [InlineData(2, true)]
+    [InlineData(3, false)]
+    public async Task Transient_audit_open_failures_retry_before_sending_but_exhaustion_sends_nothing(int failures, bool succeeds)
+    {
+        var opens = 0;
+        var logged = new List<string>();
+        var retrying = new AgentAuditLog(root, log: logged.Add)
+        {
+            OpenAppendStream = (file, options) =>
+            {
+                if (++opens <= failures) { throw new IOException("fixture sharing violation", unchecked((int)0x80070020)); }
+                return new FileStream(file, options);
+            },
+        };
+        sender.BeforeSend = () => Assert.Single(AuditLines());
+        var send = () => LiteAgentSend.HandleAsync(store, sender, hello, Json(), windows: true, appendAttempt: retrying.Append);
+        if (succeeds)
+        {
+            Assert.Equal("delivered", Assert.IsType<LiteSendReply>(await send()).Outcome);
+            Assert.Single(sender.Calls);
+            Assert.Equal(new[] { "attempted", "delivered" }, AuditLines().Select(r => r.GetProperty("outcome").GetString()));
+        }
+        else
+        {
+            Assert.Contains("auditUnwritable", (await Assert.ThrowsAsync<InvalidOperationException>(send)).Message);
+            Assert.Empty(sender.Calls);
+            Assert.Empty(Directory.GetFiles(Path.Combine(root, AgentAuditLog.FolderName), "*.jsonl"));
+        }
+        Assert.Equal(succeeds ? 4 : 3, opens);
+        Assert.Equal(failures, logged.Count(l => l.Contains("append open attempt", StringComparison.Ordinal)));
+        Assert.All(logged.Where(l => l.Contains("IOException", StringComparison.Ordinal)), l =>
+        {
+            Assert.Contains("fixture sharing violation", l);
+            Assert.Contains("0x80070020", l);
+            Assert.DoesNotContain("\"hi\"", l);
+        });
+        if (!succeeds) { Assert.Contains(logged, l => l.Contains("could not write", StringComparison.Ordinal)); }
+    }
 
     [Fact]
     public async Task A_send_writes_a_credential_attributed_attempt_before_delivery_without_the_message_text()

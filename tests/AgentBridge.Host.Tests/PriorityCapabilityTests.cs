@@ -18,7 +18,7 @@ public sealed class PriorityCapabilityTests
         public readonly DeliveryJournal Journal;
         public bool FailWrite;
         public Fake(IEnumerable<DeliveryJournalRecord>? replay = null) =>
-            Journal = new(new byte[32], b => { if (FailWrite) { throw new IOException("full"); } Disk.Add(b); }, _ => { }, replay);
+            Journal = new(new byte[32], b => { if (FailWrite) { throw new IOException("full"); } Disk.Add(b); }, _ => { }, replay) { ReceivingAccount = () => Person.Id };
         public PriorityCapability Cap(int hourly = 3) => new(Guid.NewGuid(), Agent.Id,
             new(Person.Id, Receiver.Device, "verified-person-proof", Clock.GetUtcNow(), new string('b', 64)),
             Receiver, Clock.GetUtcNow(), Clock.GetUtcNow().AddHours(2), hourly);
@@ -68,6 +68,8 @@ public sealed class PriorityCapabilityTests
         Assert.False(f.Journal.PriorityCurrent(id, "other", Agent, Receiver, f.Clock.GetUtcNow()));
         Assert.False(f.Journal.PriorityCurrent(id, "target", new("other"), Receiver, f.Clock.GetUtcNow()));
         Assert.Single(f.Records, r => r.Reason == "consumed");
+        f.Journal.ReceivingAccount = () => "other";
+        Assert.False(f.Journal.PriorityCurrent(id, "target", Agent, Receiver, f.Clock.GetUtcNow()));
     }
 
     [Theory]
@@ -347,11 +349,14 @@ public sealed class PriorityCapabilityTests
         using var f = new Fake();
         var header = new DeliveryHeader(Agent.From, Guid.NewGuid().ToString("D"), null, f.Clock.GetUtcNow(), "normal", 0);
         f.Journal.Write("legacy", header, "", DeliveryState.Dropped);
-        using var valid = new Fake(f.Records);
+        // Strip the additive terminal proof to exercise the historical body-MAC-only format.
+        var legacy = f.Records.Select(r => r with { TerminalHmac = null }).ToArray();
+        using var valid = new Fake(legacy);
         Assert.Equal(DeliveryState.Dropped, valid.Journal.State("legacy", header.Id));
-        Assert.Throws<InvalidDataException>(() => new Fake(f.Records.Select(r => r with { Reason = "spoof" })));
-        f.Journal.Write("legacy", header, "body", DeliveryState.Dropped);
-        using var replay = new Fake(f.Records);
+        Assert.Throws<InvalidDataException>(() => new Fake(legacy.Select(r => r with { Reason = "spoof" })));
+        using var nonempty = new Fake();
+        nonempty.Journal.Write("legacy", header, "body", DeliveryState.Dropped);
+        using var replay = new Fake(legacy.Concat(nonempty.Records.Select(r => r with { TerminalHmac = null })));
         Assert.Equal(DeliveryState.Unconfirmed, replay.Journal.State("legacy", header.Id));
         Assert.Equal("normal", replay.Decide().Priority);
     }

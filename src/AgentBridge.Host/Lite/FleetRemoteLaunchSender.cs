@@ -15,6 +15,7 @@ public interface IFleetLaunchLink
     string Self { get; }
     string Account { get; }
     IReadOnlyList<PresenceEntry> Presence { get; }
+    PresenceSnapshot? AuthenticatedPresence => null;
     Task<JsonElement> RequestAsync(string peerId, string account, string op, JsonElement request, CancellationToken ct);
 }
 

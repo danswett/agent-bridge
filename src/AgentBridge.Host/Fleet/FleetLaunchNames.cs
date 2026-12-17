@@ -14,6 +14,7 @@ public sealed class FleetLaunchNames
     readonly IFleetRoster roster;
     readonly string config;
     readonly Action<string> log;
+    readonly ISessionLauncher launcher;
     int warned;
     sealed record Claim(string Name, string Peer, HashSet<string> Before)
     {
@@ -27,6 +28,7 @@ public sealed class FleetLaunchNames
         this.names = names;
         this.roster = roster;
         this.log = log;
+        this.launcher = launcher;
         config = Path.Combine(folder, HostSettings.FileName);
         launcher.RequestRegistered += Bind;
         launcher.RequestFailed += key => { lock (gate) { pending.Remove(key); } };
@@ -83,12 +85,15 @@ public sealed class FleetLaunchNames
             if (!pending.TryGetValue(key, out var claim) || claim.Saved || claim.Failed) { return; }
             try
             {
-                if (claim.Before.Contains(id) || !names.TryNameNew(source, id, claim.Name)) { throw new ArgumentException("not a new unnamed session"); }
+                if (claim.Before.Contains(id) || !launcher.RegisteredLaunch(key, id, source.ProcessOf(id)))
+                { throw new ArgumentException("not this launch's registered process"); }
+                var captured = names.TryNameNew(source, id, claim.Name);
                 claim.Saved = true;
                 pending.Remove(key);
-                log($"fleet name launch: name={claim.Name}; session={id}; caller={claim.Peer}");
+                log(captured ? $"fleet name launch: name={claim.Name}; session={id}; caller={claim.Peer}"
+                    : $"fleet name launch: person name retained; session={id}; caller={claim.Peer}");
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
             {
                 claim.Failed = true;
                 log($"fleet name launch: name={claim.Name}; session={id}; caller={claim.Peer}; not saved");

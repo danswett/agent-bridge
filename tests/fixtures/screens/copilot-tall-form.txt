@@ -1,0 +1,30 @@
+ [Current]  Sessions   Issues   Pull requests   Gists
+
+ 4. This is a long question drawn the way an agent asks one when it explains its reasoning at length before it asks, so
+ that the form grows taller than the console window that shows it.
+ 5. This is a long question drawn the way an agent asks one when it explains its reasoning at length before it asks, so
+ that the form grows taller than the console window that shows it.
+ 6. This is a long question drawn the way an agent asks one when it explains its reasoning at length before it asks, so
+ that the form grows taller than the console window that shows it.
+ 7. This is a long question drawn the way an agent asks one when it explains its reasoning at length before it asks, so
+ that the form grows taller than the console window that shows it.
+ 8. This is a long question drawn the way an agent asks one when it explains its reasoning at length before it asks, so
+ that the form grows taller than the console window that shows it.
+ 9. This is a long question drawn the way an agent asks one when it explains its reasoning at length before it asks, so
+ that the form grows taller than the console window that shows it.
+ 10. This is a long question drawn the way an agent asks one when it explains its reasoning at length before it asks,
+ so that the form grows taller than the console window that shows it.
+ 11. This is a long question drawn the way an agent asks one when it explains its reasoning at length before it asks,
+ so that the form grows taller than the console window that shows it.
+ 12. This is a long question drawn the way an agent asks one when it explains its reasoning at length before it asks,
+ so that the form grows taller than the console window that shows it.
+
+ [Which approach]  Proceed now   Notes
+
+ Which approach:
+ ❯ first
+   second
+   third
+
+ ↑/↓ select · enter accept · tab next · ctrl+d decline · esc cancel
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────

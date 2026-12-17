@@ -14,16 +14,22 @@ namespace AgentBridge.Quality;
 /// or a runner named by something the workflow doesn't hold (a variable, an input, the event) is a violation. It fails
 /// closed (R8b, Quality B221/B222 on #3831): a value is hosted only when it resolves to a known hosted label, a matrix
 /// only when every value (include: too) does, or it is the one named key, ci.yml product's product-os, whose values
-/// CiRunnerResolutionTests pins to <see cref="ProductRunners"/>. The self-hosted value itself must be a literal.
+/// CiRunnerResolutionTests pins to <see cref="ProductRunners"/>. The self-hosted value is literal, or the pinned
+/// choice among the literal <see cref="ProductPools"/>.
 /// </summary>
 static partial class RunnerRouting
 {
     // The whole guard, as quality/README.md gives it. The repository variable lets one setting flip the pool off.
     internal const string Guard = "vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)";
-    internal const string ProductHybrid = "${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || matrix.shard == '3' || matrix.shard == '4') && "
-        + Guard + ") && fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]') || matrix.os }}";
+    // Main has ab-ci to itself; same-repo PR shards 3-4 join it only while AB_CI_PR_SHARDS is 'true' (owner's switch back).
+    // With AB_CI_RUNNER_POOLS 'true' (#5034), each takes its disjoint pool only for a shard runner-pool saw idle.
+    internal const string ProductPools = "vars.AB_CI_RUNNER_POOLS != 'true' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]'"
+        + " || github.event_name == 'push' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'";
+    internal const string ProductCapacity = "(vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard))";
+    internal const string ProductHybrid = "${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && "
+        + Guard + " && " + ProductCapacity + ") && fromJSON(" + ProductPools + ") || matrix.os }}";
     static readonly string[] Privileged = ["pull_request_target", "workflow_run"];
-    // What plan.ps1 may put in ci.yml product's matrix (CiPlan pins the binding; the test pins plan.ps1 and CiPlan).
+    // What either plan producer may put in ci.yml product's matrix; both source pins hold the ordered map.
     internal static readonly string[] ProductRunners = ["ubuntu-latest", "windows-latest", "windows-11-arm"];
     const string ProductMatrix = "${{ fromJSON(needs.plan.outputs.product-os) }}";
     static readonly HashSet<string> Needed = [.. Conjuncts(Expr.Parse(Guard)).Select(c => c.ToString())];
@@ -33,7 +39,7 @@ static partial class RunnerRouting
     static readonly string GuardOrDispatch = Expr.Parse($"({Guard}) || {Dispatch}").ToString();
 
     // The labels only: not "--deny-self-hosted-runners", which names an option, not a runner.
-    [GeneratedRegex(@"(?<![\w-])(ab-ci|self-hosted)(?![\w-])", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?<![\w-])(ab-ci(?:-main|-pr)?|self-hosted)(?![\w-])", RegexOptions.IgnoreCase)]
     private static partial Regex Label();
     [GeneratedRegex(@"^\s*\$\{\{(.*)\}\}\s*$", RegexOptions.Singleline)]
     private static partial Regex WholeExpression();
@@ -79,7 +85,7 @@ static partial class RunnerRouting
             if (file == "ci.yml" && name == "product" && jobs.ContainsKey("product-complete")
                 && (runsOn is not YamlScalarNode { Value: { } route }
                     || Regex.Replace(route, @"\s+", " ").Trim() != ProductHybrid))
-                problems.Add("ci.yml product must preserve hybrid routing: main on ab-ci, PR shards 1-2 hosted and 3-4 guarded ab-ci, forks and master-off hosted");
+                problems.Add("ci.yml product must preserve hybrid routing: main on ab-ci, PR shards 1-2 hosted and 3-4 on guarded ab-ci only with AB_CI_PR_SHARDS, forks and master-off hosted; with AB_CI_RUNNER_POOLS, disjoint pools, idle shards only, the rest hosted");
             // A merge key (<<) can bring in runs-on, a matrix or a row this check never sees: fail closed (R8b P2).
             if (HasMergeKey(job)) { whys.Add("it uses a YAML merge key (<<), which this check doesn't follow"); }
             if (!booleanDispatch && routes.Any(r => Text(r).Contains("inputs.use_ab_ci", StringComparison.Ordinal)))
@@ -145,9 +151,10 @@ static partial class RunnerRouting
 
     static IEnumerable<Expr> Conjuncts(Expr expr) => expr is Expr.And and ? and.Arms.SelectMany(Conjuncts) : [expr];
 
-    // The self-hosted value: a literal label, or fromJSON of a literal list naming one. Nothing computed.
+    // The self-hosted value: a literal label, fromJSON of a literal list naming one, or the pinned choice among ProductPools' literals.
     static bool PoolLiteral(Expr value) => value is Expr.Literal { Value: string s } && Label().IsMatch(s)
-        || value is Expr.Call { Name: var n, Args: [Expr.Literal { Value: string json }] } && n.Equals("fromJSON", StringComparison.OrdinalIgnoreCase) && Label().IsMatch(json);
+        || value is Expr.Call { Name: var n, Args: [var arg] } && n.Equals("fromJSON", StringComparison.OrdinalIgnoreCase)
+            && (arg is Expr.Literal { Value: string json } && Label().IsMatch(json) || arg.ToString() == Expr.Parse(ProductPools).ToString());
 
     // Whether a value may be anything but a known hosted label. Unknown, unresolved or computed: yes (fail closed).
     static bool MaySelfHost(Expr value, YamlMappingNode job, string name, string file) => value switch
@@ -276,12 +283,11 @@ static partial class RunnerRouting
         return all;
     }
 
-    // plan.ps1's product-os pin (R8b on #4306): quality/product-os-pin.ps1 reads plan.ps1 with the PowerShell parser and
-    // allow-lists the one safe write of product-os, refusing every other write to $outputs, $productOs, $runners or the
-    // output file (computed keys, method writes, splatting, writes by name). Here, the map values it found are held to
-    // ProductRunners, every one a known hosted label.
-    internal static List<string> ProductOsProblems(string repoRoot, string plan)
+    // The native producer is the default source authority. Explicit legacy paths retain their PowerShell AST proof
+    // until the workflow and byte-oracle consumers retire. The parser never executes either target.
+    internal static List<string> ProductOsProblems(string repoRoot, string? plan = null)
     {
+        plan ??= Path.Combine(repoRoot, "tools", "AgentBridge.Quality", "PlanCommand.cs");
         var start = new System.Diagnostics.ProcessStartInfo("pwsh") { RedirectStandardOutput = true, RedirectStandardError = true };
         foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-File", Path.Combine(repoRoot, "quality", "product-os-pin.ps1"), "-Plan", plan }) { start.ArgumentList.Add(arg); }
         using var process = System.Diagnostics.Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
@@ -295,7 +301,7 @@ static partial class RunnerRouting
             static List<string> Strings(JsonElement e) => e.ValueKind == JsonValueKind.Array ? [.. e.EnumerateArray().Select(x => x.GetString() ?? "")] : e.ValueKind == JsonValueKind.String ? [e.GetString()!] : [];
             var problems = Strings(doc.RootElement.GetProperty("problems"));
             var runners = Strings(doc.RootElement.GetProperty("runners"));
-            if (!runners.SequenceEqual(ProductRunners) || !runners.All(r => Hosted().IsMatch(r))) { problems.Add($"plan.ps1's $runners map is [{string.Join(", ", runners)}], not [{string.Join(", ", ProductRunners)}]"); }
+            if (!runners.SequenceEqual(ProductRunners) || !runners.All(r => Hosted().IsMatch(r))) { problems.Add($"{Path.GetFileName(plan)}'s runner map is [{string.Join(", ", runners)}], not [{string.Join(", ", ProductRunners)}]"); }
             return problems;
         }
         catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException) { return [$"quality/product-os-pin.ps1 wrote no readable result: {e.Message}"]; }

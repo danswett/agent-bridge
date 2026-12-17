@@ -121,7 +121,7 @@ public sealed class LaneNoticeSinkTests
         () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = true }, () => true,
         new DeliveryGate(clock), new Replier(),
         new LaneScreens((_, _) => Task.FromResult<(bool? Idle, bool? Empty)>((true, true)), clock),
-        "unused", _ => { }, clock, () => new DeliveryJournal(new byte[32], _ => { }, _ => { }));
+        "unused", _ => { }, clock, () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), () => new(new byte[32], _ => { }, _ => { }));
 
     [Fact]
     public async Task A_real_revoked_drop_reaches_the_sink_through_the_composition_and_a_disposed_sink_hears_nothing_more()

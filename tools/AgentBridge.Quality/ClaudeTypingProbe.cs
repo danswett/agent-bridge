@@ -51,7 +51,7 @@ static class ClaudeTypingProbe
 
     static string B64(string text) => Convert.ToBase64String(Encoding.UTF8.GetBytes(text));
     static string Plan(IEnumerable<string> pieces, int pause) =>
-        "agent-bridge-keys 2\n" + string.Concat(pieces.Select(p => $"send {B64(p)} 0 0 {pause}\n"));
+        "agent-bridge-keys 3\n" + string.Concat(pieces.Select(p => $"send {B64(p)} 0 0 {pause}\n"));
 
     internal static void Execute(int[] sizes, int chunk, int pause, TextWriter output,
         Func<string, bool, IReadOnlyList<string>> inject, Action<int> sleep)

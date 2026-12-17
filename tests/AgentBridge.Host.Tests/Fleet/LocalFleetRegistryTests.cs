@@ -12,7 +12,7 @@ public sealed class LocalFleetRegistryTests
         machine = "M", online = true, record = new { epoch = "0123456789abcdef", seq, at = Now,
             sessions = new[] { new { node = "agent_bridge_aaaaaaaaaaaaaaaa", name = "session", state = "idle", since = Now } } },
     });
-    sealed class Connection : ILocalFleetRegistry
+    internal sealed class Connection : ILocalFleetRegistry
     {
         public string AccountId { get; init; } = "account";
         public RelayRegistrySnapshot? RegistrySnapshot { get; set; } = new("0123456789abcdef", 1, [Frame()]);
@@ -94,6 +94,104 @@ public sealed class LocalFleetRegistryTests
         Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
         reader.Attach(null);
         await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default));
+    }
+
+    [Fact]
+    public async Task Captured_nonfresh_view_stays_fenced_after_same_generation_gap_rebaseline()
+    {
+        var connection = new Connection();
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(connection);
+        using var ordinary = RegistryReads.Scope(false);
+        var captured = await reader.ReadScopedAsync(default);
+        connection.RegistrySnapshot = null;
+        connection.Registry();
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+        connection.RegistrySnapshot = new("0123456789abcdef", 2, [Frame(2)]);
+        connection.Registry();
+
+        var completed = false;
+        var refusal = Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => completed = true));
+        Assert.StartsWith("refused:", refusal.Message);
+        Assert.False(completed);
+        var recovered = await reader.ReadScopedAsync(default);
+        Assert.Same(recovered.Machines, recovered.CompleteRead(() => recovered.Machines));
+        Assert.Equal(2, Assert.Single(recovered.Machines).Order!.Value.Seq);
+        Assert.Equal(1, Assert.Single(captured.Machines).Order!.Value.Seq);
+    }
+
+    [Fact]
+    public async Task Publication_refusal_does_not_allow_an_old_capture_to_complete_after_repair()
+    {
+        var connection = new Connection();
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(connection);
+        using var ordinary = RegistryReads.Scope(false);
+        var captured = await reader.ReadScopedAsync(default);
+        connection.RegistrySnapshot = new("0123456789abcdef", 2,
+            [JsonSerializer.SerializeToElement(new { machine = "M", online = "malformed", record = new { sessions = Array.Empty<object>() } })]);
+        connection.Registry();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadScopedAsync(default));
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+        connection.RegistrySnapshot = new("0123456789abcdef", 3, [Frame(3)]);
+        connection.Registry();
+
+        var completed = false;
+        var refusal = Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => completed = true));
+        Assert.StartsWith("refused:", refusal.Message);
+        Assert.False(completed);
+        var recovered = await reader.ReadScopedAsync(default);
+        Assert.Same(recovered.Machines, recovered.CompleteRead(() => recovered.Machines));
+        Assert.Equal(3, Assert.Single(recovered.Machines).Order!.Value.Seq);
+    }
+
+    [Fact]
+    public async Task Malformed_peer_start_invalidates_the_view_without_faulting_the_registry_callback()
+    {
+        var connection = new Connection();
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(connection);
+        var captured = await reader.ReadScopedAsync(default);
+        var malformed = JsonSerializer.Deserialize<JsonElement>(Frame(2).GetRawText()
+            .Replace("\"state\":\"idle\"", "\"state\":\"idle\",\"startedAt\":42", StringComparison.Ordinal));
+        connection.RegistrySnapshot = new("0123456789abcdef", 2, [malformed]);
+
+        connection.Registry();
+
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default));
+        Assert.Contains("invalid session evidence", refusal.Message);
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+        connection.RegistrySnapshot = new("0123456789abcdef", 3, [Frame(3)]);
+        connection.Registry();
+        Assert.Single((await reader.ReadAsync(default)).Single().Sessions);
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+    }
+
+    [Fact]
+    public async Task Uninterrupted_nonfresh_capture_survives_normal_delta_and_presence_changes()
+    {
+        var connection = new Connection();
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(connection);
+        using var ordinary = RegistryReads.Scope(false);
+        var captured = await reader.ReadScopedAsync(default);
+        connection.RegistrySnapshot = new("0123456789abcdef", 2, [Frame(2)]);
+        connection.Registry();
+        connection.Presence(new([], [new("M", "offline-name", "host", Now)]));
+
+        Assert.Same(captured.Machines, captured.CompleteRead(() => captured.Machines));
+        var old = Assert.Single(captured.Machines);
+        Assert.True(old.Online);
+        Assert.Equal("machine", old.Name);
+        Assert.Equal(1, old.Order!.Value.Seq);
+        var latest = await reader.ReadScopedAsync(default);
+        Assert.False(Assert.Single(latest.Machines).Online);
+        Assert.Equal("offline-name", Assert.Single(latest.Machines).Name);
+        Assert.Equal(2, Assert.Single(latest.Machines).Order!.Value.Seq);
+        using (RegistryReads.Scope(true))
+        {
+            Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+        }
     }
 
     [Fact]

@@ -58,7 +58,8 @@ public static class LaunchStatusCommands
             else { foreach (var r in rows) { output.WriteLine($"{r.Request} {r.Outcome} session={r.Session ?? "-"} permissions={r.Permissions ?? "-"} registered={r.Registered.ToString().ToLowerInvariant()} time={r.Time:o}"); } }
             return list ? 0 : rows[0].Outcome switch { "started" when rows[0].Registered => 0, "unknown" => 3, "failed" or "refused" => 5, _ => 7 };
         }
-        catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or LocalRefusedException or InvalidOperationException)
+        catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or LocalRefusedException
+            or InvalidOperationException or FormatException or ArgumentNullException)
         { error.WriteLine($"launches unavailable: stage={stage} reason={e.GetType().Name}: {e.Message}"); return 6; }
     }
 }

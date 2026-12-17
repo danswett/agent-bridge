@@ -1,6 +1,5 @@
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
-using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace AgentBridge.Host.Delivery.Tests;
@@ -20,7 +19,18 @@ public sealed class AgentLocatorTests : IDisposable
     readonly string root = Directory.CreateTempSubdirectory("agent-locator-").FullName;
     readonly string? savedPath = Environment.GetEnvironmentVariable("PATH");
     readonly string savedDirectory = Directory.GetCurrentDirectory();
-    readonly FakeTimeProvider time = new();
+    readonly LocatorClock time = new();
+
+    sealed class LocatorClock : TimeProvider
+    {
+        long elapsed;
+        DateTimeOffset utc = DateTimeOffset.UnixEpoch;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => elapsed;
+        public override DateTimeOffset GetUtcNow() => utc;
+        public void Advance(TimeSpan duration) { elapsed += duration.Ticks; utc += duration; }
+        public void AdjustTime(DateTimeOffset value) => utc = value;
+    }
 
     public void Dispose()
     {
@@ -163,6 +173,33 @@ public sealed class AgentLocatorTests : IDisposable
 
         time.Advance(TimeSpan.FromSeconds(1));
         Assert.Equal(inTwo, Find(locator));
+    }
+
+    [Theory]
+    [InlineData(-60)]
+    [InlineData(60)]
+    public void PATH_cache_expires_after_one_elapsed_minute_despite_a_wall_clock_change(int minutes)
+    {
+        var one = Dir("one");
+        var two = Dir("two");
+        var inTwo = Touch(two, Agent.Command + Exe);
+        SetPath(one);
+        var locator = new AgentLocator(time);
+        Assert.Null(Find(locator));
+
+        SetPath(two);
+        time.Advance(TimeSpan.FromSeconds(59));
+        time.AdjustTime(time.GetUtcNow().AddMinutes(minutes));
+
+        Assert.Null(Find(locator));
+        Assert.Contains(one, locator.ChildPath().Split(Path.PathSeparator));
+        Assert.DoesNotContain(two, locator.ChildPath().Split(Path.PathSeparator));
+
+        time.Advance(TimeSpan.FromSeconds(1));
+
+        Assert.Equal(inTwo, Find(locator));
+        Assert.Contains(two, locator.ChildPath().Split(Path.PathSeparator));
+        Assert.DoesNotContain(one, locator.ChildPath().Split(Path.PathSeparator));
     }
 
     [Fact]

@@ -6,24 +6,54 @@ namespace AgentBridge.Host;
 // Observation only, for the dispatch pump and status: neither takes work, writes a record or changes a lane.
 internal sealed partial class DeliveryLaneScheduler
 {
-    internal SessionQueue ReadQueue(string session)
+    internal SessionQueue ReadQueue(string session, string? cursor = null, string? request = null)
     {
         lock (sync)
         {
-            if (!sessions.TryGetValue(session, out var lanes)) { return new(true, 0, []); }
-            var count = lanes.Urgent.Count + lanes.Queueable.Count;
+            if (cursor is not null && request is not null ||
+                request is not null && !Guid.TryParseExact(request, "D", out _))
+            { throw new ArgumentException("queueRequest must be a UUID and cannot accompany queueCursor"); }
+            var loaded = sessions.TryGetValue(session, out var lanes)
+                ? lanes.Urgent.Concat(lanes.Queueable).ToDictionary(i => i.Header.Id) : [];
+            var pending = journal.PendingRecords(session);
+            var items = pending.Where(r => loaded.ContainsKey(r.Header.Id))
+                .Select(r => loaded[r.Header.Id]).OrderBy(i => i.Header.Priority == "urgent" ? (int)i.Sender : 3).ToArray();
+            var count = items.Length;
+            var durable = QueueStore is not null && !uncertain && !journal.Uncertain && count == pending.Length &&
+                items.All(i => Guid.TryParse(i.Header.Id, out var id) && recoverable.Contains(id));
+            var stamp = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(
+                session + "\n" + string.Join('\n', items.Select(i => i.Header.Id + ":" + i.Header.Priority)))));
+            string Cursor(int offset) => Convert.ToBase64String(Encoding.ASCII.GetBytes(stamp + ":" + offset.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            var start = 0;
+            if (cursor is not null)
+            {
+                string decoded;
+                try { decoded = Encoding.ASCII.GetString(Convert.FromBase64String(cursor)); }
+                catch (FormatException) { throw new ArgumentException("invalid or stale queue cursor"); }
+                if (!int.TryParse(decoded.Split(':').Last(), out start) || start <= 0 || start >= count || Cursor(start) != cursor)
+                { throw new ArgumentException("invalid or stale queue cursor"); }
+            }
+            var selected = request is null ? items.Skip(start).Take(20).ToArray() :
+                items.Where(i => i.Header.Id == Guid.Parse(request).ToString("D")).ToArray();
+            if (request is not null && selected.Length == 0) { throw new ArgumentException("queued message is no longer pending"); }
             var messages = new List<PendingMessage>();
+            SessionQueue Result() => new(true, count, messages.ToArray(), request is null && start + messages.Count < count)
+            { Durable = durable, Next = request is null && start + messages.Count < count ? Cursor(start + messages.Count) : null };
             var now = time.GetUtcNow();
-            foreach (var item in lanes.Urgent.OrderBy(i => (int)i.Sender).Concat(lanes.Queueable).Take(20))
+            foreach (var item in selected)
             {
                 var h = item.Header;
                 messages.Add(new(h.Id, Limits.KeepStart(h.From, 192)!, h.At,
-                    Math.Max(0, (long)(now - h.At).TotalSeconds), h.Priority, Encoding.UTF8.GetByteCount(item.Body), item.Preview));
+                    Math.Max(0, (long)(now - h.At).TotalSeconds), h.Priority, Encoding.UTF8.GetByteCount(item.Body), item.Preview)
+                    { Text = request is null ? null : item.Body });
                 // Escaped JSON can cost more than the per-field UTF-8 limits.
-                if (ProtocolJson.ByteCount(new SessionQueue(true, count, messages, true)) > 8 * 1024)
-                { messages.RemoveAt(messages.Count - 1); break; }
+                if (ProtocolJson.ByteCount(Result()) > 8 * 1024)
+                {
+                    if (request is not null) { throw new ArgumentException("queued message text exceeds the 8 KiB response limit"); }
+                    messages.RemoveAt(messages.Count - 1); break;
+                }
             }
-            return new(true, count, messages.ToArray(), messages.Count < count);
+            return Result();
         }
     }
 

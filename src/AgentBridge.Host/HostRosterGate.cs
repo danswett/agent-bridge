@@ -36,7 +36,8 @@ internal sealed class HostRosterGate(Func<RosterVerifier?> verifier, IReadOnlySe
         lock (v)
         {
             return v.State.Active.TryGetValue(peerId, out var add) && !v.Held.Contains(peerId)
-                && !v.OnProbation(add) && v.State.Device(peerId) is { IsPerson: true, Presence: Presence.Key };
+                && !v.OnProbation(add) && !v.SignerKeyCollides(add)
+                && v.State.Device(peerId) is { IsPerson: true, Presence: Presence.Key };
         }
     }
 }

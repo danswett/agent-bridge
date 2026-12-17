@@ -17,11 +17,11 @@ public sealed class AgentLocator(TimeProvider? time = null) : IAgentLocator
     readonly TimeProvider time = time ?? TimeProvider.System;
     readonly Lock gate = new();
     IReadOnlyList<string> path = [];
-    DateTimeOffset readAt = DateTimeOffset.MinValue;
+    long? readAt;
 
     public void Refresh()
     {
-        lock (gate) { readAt = DateTimeOffset.MinValue; }
+        lock (gate) { readAt = null; }
     }
 
     public string ChildPath() => string.Join(Path.PathSeparator, SearchPath());
@@ -64,7 +64,7 @@ public sealed class AgentLocator(TimeProvider? time = null) : IAgentLocator
     {
         lock (gate)
         {
-            if (time.GetUtcNow() - readAt < TimeSpan.FromMinutes(1)) { return path; }
+            if (readAt is { } at && time.GetElapsedTime(at) < TimeSpan.FromMinutes(1)) { return path; }
             var entries = new List<string>();
             var sources = new List<string?> { Environment.GetEnvironmentVariable("PATH") };
             if (OperatingSystem.IsWindows())
@@ -83,7 +83,7 @@ public sealed class AgentLocator(TimeProvider? time = null) : IAgentLocator
                 }
             }
             path = entries;
-            readAt = time.GetUtcNow();
+            readAt = time.GetTimestamp();
             return path;
         }
     }

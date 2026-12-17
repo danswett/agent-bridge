@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Threading.Channels;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Transport;
 
@@ -313,7 +314,8 @@ public sealed class RelayClient : IAsyncDisposable
             // challenge after the hello, as always.
             await ws.ConnectAsync(new UriBuilder(SocketUri(relay)) { Query = "admit=1" }.Uri, ct);
             c = new RelayClient(ws, Wire.DeviceId(key.Public), relay);
-            await c.SendTextAsync(new { t = "hello", token, pub = Wire.Hex(key.Public), name, kind, start = StartModes.Clean(start) }, ct);
+            await c.SendTextAsync(new { t = "hello", token, pub = Wire.Hex(key.Public), name, kind, start = StartModes.Clean(start),
+                registry = new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes } }, ct);
             var challenge = await c.ReceiveControlAsync("challenge", ct);
             var eph = Wire.Unhex(challenge.GetProperty("eph").GetString()!);
             var nonce = Wire.Unhex(challenge.GetProperty("nonce").GetString()!);
@@ -462,19 +464,25 @@ public sealed class RelayClient : IAsyncDisposable
         {
             while (ws.State == WebSocketState.Open)
             {
-                var pending = Wire.ReceiveAsync(ws, Wire.MaxFrame, Wire.MaxRosterFrame, default, discardOversizeText: true);
+                // This client advertised RegistryStreamProtocol.MaxFrameBytes in its hello; only
+                // registry and registry-changed text may use it (and the roster reply its own bound).
+                var pending = Wire.ReceiveAsync(ws, RegistryStreamProtocol.MaxFrameBytes, Wire.MaxRosterFrame, default, discardOversizeText: true, recordType: "records.get-result");
                 if (!pending.IsCompleted) { receiving.TrySetResult(); }
                 var frame = await pending;
                 if (frame is null) { break; }
                 var (type, data) = frame.Value;
+                if (type != WebSocketMessageType.Text && data.Length > Wire.MaxFrame) { throw new FrameTooLargeException(); }
                 if (type == WebSocketMessageType.Text)
                 {
                     // Empty: a text frame past even the roster's bound, dropped on the way in.
                     if (data.Length == 0) { continue; }
                     var j = JsonDocument.Parse(data).RootElement;
-                    // Only the roster reply may pass the ordinary bound.
-                    if (data.Length > Wire.MaxFrame && j.GetProperty("t").GetString() != "roster") { throw new FrameTooLargeException(); }
-                    switch (j.GetProperty("t").GetString())
+                    if (j.EnumerateObject().Count(p => p.NameEquals("t")) != 1) { throw new JsonException("invalid control type"); }
+                    var messageType = j.GetProperty("t").GetString();
+                    // Registry, sealed records and the roster have separate bounded control frames.
+                    var bound = messageType switch { "roster" => Wire.MaxRosterFrame, "records.get-result" => Wire.MaxRecordFrame, "registry" or "registry-changed" => RegistryStreamProtocol.MaxFrameBytes, _ => Wire.MaxFrame };
+                    if (data.Length > bound) { throw new FrameTooLargeException(); }
+                    switch (messageType)
                     {
                         case "presence": ApplyPresence(j); break;
                         case "undeliverable": Undeliverable?.Invoke(j.GetProperty("to").GetString()!); break;

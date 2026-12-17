@@ -27,11 +27,18 @@ internal sealed class RelayLocalFleetRegistry(RelayClient client) : ILocalFleetR
 public sealed partial class RelayFleetRoster
 {
     sealed record LocalView(ILocalFleetRegistry Connection, RelayRegistrySnapshot Registry, PresenceSnapshot Presence,
-        ImmutableArray<FleetMachine> Machines, ImmutableDictionary<string, long> Seen);
+        ImmutableArray<FleetMachine> Machines, FleetMachineIndex Index, ImmutableDictionary<string, long> Seen, long InvalidationEpoch);
     LocalView? published;
+    long invalidationEpoch;
     string? publicationError;
     RelayRegistrySnapshot? previousRegistry;
     readonly HashSet<string> removed = new(StringComparer.Ordinal);
+
+    void InvalidatePublication()
+    {
+        Interlocked.Increment(ref invalidationEpoch);
+        Volatile.Write(ref published, null);
+    }
 
     void PresenceUpdated(IReadOnlyList<PresenceEntry> _) => Refresh();
     internal void Refresh()
@@ -40,7 +47,7 @@ public sealed partial class RelayFleetRoster
         {
             var connection = Volatile.Read(ref relay);
             var registry = connection?.RegistrySnapshot;
-            if (connection is null || registry is null) { Volatile.Write(ref published, null); return; }
+            if (connection is null || registry is null) { InvalidatePublication(); return; }
             try
             {
                 var presence = connection.Snapshot;
@@ -55,12 +62,12 @@ public sealed partial class RelayFleetRoster
                 var machines = Read(Reconcile(registry, presence, removed), enforceFreshness: true).ToImmutableArray();
                 var seen = cache.ToImmutableDictionary(p => p.Key, p => p.Value.Seen, StringComparer.Ordinal);
                 publicationError = null;
-                Volatile.Write(ref published, new(connection, registry, presence, machines, seen));
+                Volatile.Write(ref published, new(connection, registry, presence, machines, new(machines), seen, Volatile.Read(ref invalidationEpoch)));
             }
-            catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException or KeyNotFoundException)
+            catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException or KeyNotFoundException or InvalidDataException)
             {
                 publicationError = e.Message;
-                Volatile.Write(ref published, null);
+                InvalidatePublication();
             }
         }
     }
@@ -101,7 +108,13 @@ public sealed partial class RelayFleetRoster
     static string? Text(JsonElement frame, string key) =>
         frame.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
-    Task<FleetRosterSnapshot> ReadViewAsync(ILocalFleetRegistry current, LocalView? view, CancellationToken ct)
+    public Task<FleetRosterSnapshot> ReadForIdAsync(string id, string? machine, CancellationToken ct)
+    {
+        var current = Volatile.Read(ref relay) ?? throw new InvalidOperationException("refused: this host isn't connected to the relay");
+        return ReadViewAsync(current, Volatile.Read(ref published), ct, id, machine);
+    }
+
+    Task<FleetRosterSnapshot> ReadViewAsync(ILocalFleetRegistry current, LocalView? view, CancellationToken ct, string? id = null, string? machine = null)
     {
         ct.ThrowIfCancellationRequested();
         void Check()
@@ -110,7 +123,8 @@ public sealed partial class RelayFleetRoster
             if (string.IsNullOrWhiteSpace(current.AccountId)) { throw new InvalidOperationException("refused: the fleet connection has no authenticated account scope"); }
             if (currentAccount is not null && currentAccount() != current.AccountId) { throw new InvalidOperationException("refused: the host account changed during lookup"); }
             var stream = current.RegistrySnapshot;
-            if (view is null || !ReferenceEquals(view.Connection, current) || stream is null || stream.Generation != view.Registry.Generation)
+            if (view is null || view.InvalidationEpoch != Volatile.Read(ref invalidationEpoch)
+                || !ReferenceEquals(view.Connection, current) || stream is null || stream.Generation != view.Registry.Generation)
             { throw new InvalidOperationException("refused: local fleet registry unavailable: " + (publicationError ?? current.RegistryStreamError ?? "not-ready")); }
             if (RegistryReads.FreshRequested && (!ReferenceEquals(stream, view.Registry) || !ReferenceEquals(current.Snapshot, view.Presence)))
             { throw new InvalidOperationException("refused: local fleet registry update is still being published"); }
@@ -118,7 +132,8 @@ public sealed partial class RelayFleetRoster
         Check();
         var members = signedRoster?.Invoke() is { } roster ? Hosts(roster) : null;
         var now = clock.GetUtcNow();
-        var machines = view!.Machines.Where(m => members?.Contains(m.Id) != false).Select(m =>
+        var selected = id is null ? view!.Machines : view!.Index.Find(id, machine);
+        var machines = selected.Where(m => members?.Contains(m.Id) != false).Select(m =>
             view.Seen.TryGetValue(m.Id, out var seen) && clock.GetElapsedTime(seen) >= CacheAge
                 ? m with { Sessions = [], Online = false, Verified = false, HasRegistryRecord = false }
                 : m.Online && m.HasRegistryRecord && (m.Order is not { } order || (order.At - now).Duration() > FleetRegistryReader.LiveWindow)

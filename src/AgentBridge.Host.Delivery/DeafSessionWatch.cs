@@ -168,7 +168,7 @@ public sealed class DeafSessionWatch
         ConsoleScreen screen;
         try { screen = await injector.ReadScreenAsync(pid); }
         catch (Exception) { log($"{Short(sessionId)} looks deaf ({signal}) but its screen could not be read"); return; }
-        if (screen.Rows is not { } rows || CopilotInputBoxReader.Read(rows).Box is null)
+        if (screen.Rows is not { } rows || SubmitGuard.ReadCopilot(rows).Box is null)
         {
             log($"{Short(sessionId)} looks deaf ({signal}) but its input box is not empty or not readable, so it is left alone");
             return;

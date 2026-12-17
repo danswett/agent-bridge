@@ -13,6 +13,16 @@ const said = (fields) => {
 
 const delegate = (id, fields = {}) => ({ id, kind: 'background', name: `Delegate ${id}`, status: 'working', ...fields });
 
+test('draft queue attention is additive and only for confirmed draft blocking', () => {
+  const s = { status: 'waiting', question: { id: 'q' }, queueDeferral: { reason: 'composerNotEmpty', draftBlocked: true } };
+  assert.equal(said(s).text, 'Waiting on you · Queue blocked by a draft in the input box');
+  assert.equal(said(s).tone, 'needs');
+  for (const queueDeferral of [{ reason: 'busy', draftBlocked: true }, { reason: 'other', draftBlocked: true },
+    { reason: 'composerNotEmpty', draftBlocked: false }, { reason: 'composerNotEmpty', draftBlocked: 'true' }]) {
+    assert.equal(said({ ...s, queueDeferral }).text, 'Waiting on you');
+  }
+});
+
 // The protocol's worked example (docs/protocol/v1-sessions.md, examples/session-subagents.json):
 // a delegate's permission prompt while another delegate works and a nested task has finished.
 const example = {

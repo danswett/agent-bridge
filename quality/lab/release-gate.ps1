@@ -18,7 +18,7 @@ Today all of them are unmet, and #849 and #854 aren't on main, so it always refu
 
 A prerequisite is marked met only by the reviewed change that delivers its receipt, never by a
 parameter, an environment variable, a repository variable or a configuration default: this
-script has no input that can clear it. The nightly's own gate (quality/lab/nightly-gate.ps1)
+script has no input that can clear it. The nightly's own native gate (lab-nightly-gate)
 keeps the lab's prerequisites and refuses again by itself; nightly-cleared below repeats them
 here so that nothing is even called first.
 
@@ -49,7 +49,7 @@ $Prerequisites = @(
     [pscustomobject]@{ Id = 'nightly-landed'; Met = $false; Owner = 'Engineering, Quality'
         Need = 'The lab nightly (#854) merged, and this workflow''s call re-pointed from its pinned #854 commit to main''s own ./.github/workflows/lab-nightly.yml, so the workflow and the scripts its jobs run come from one commit; with proof that a call still runs one lab run at a time.' }
     [pscustomobject]@{ Id = 'nightly-cleared'; Met = $false; Owner = 'owner, Engineering, SRE'
-        Need = 'Every prerequisite of quality/lab/nightly-gate.ps1 met in reviewed source: the owner''s authorization of execution and spend, the bootstrap, S0 snapshots, native Arm64 feasibility, run registration, the expiry sweeper, cost alerts, the lab token and the v1 scenario (#357 B1-B3, #736).' }
+        Need = 'Every prerequisite of lab-nightly-gate met in reviewed source: the owner''s authorization of execution and spend, the bootstrap, S0 snapshots, native Arm64 feasibility, run registration, the expiry sweeper, cost alerts, the lab token and the v1 scenario (#357 B1-B3, #736).' }
     [pscustomobject]@{ Id = 'release-consumer'; Met = $false; Owner = 'SRE, owner'
         Need = 'A reviewed consumer of the verification (SRE''s #590 cut and promotion path, quality/README.md §7): which channel, if any, a verified release may feed. Until then a verification has nowhere to go, and it is never a promotion, a channel move or a Beta 1 count.' }
 )
@@ -66,7 +66,7 @@ if ($Relay -cnotin 'staging', 'ppe') { $refusals.Add("the relay must be staging 
 
 foreach ($dependency in @(
         @{ Path = '.github/workflows/lab-nightly.yml'; From = 'the lab nightly, #854, not on main' }
-        @{ Path = 'quality/lab/nightly-gate.ps1'; From = 'the lab nightly, #854, not on main' }
+        @{ Path = 'tools/AgentBridge.Quality/LabNightlyGateCommand.cs'; From = 'the native lab nightly gate' }
         @{ Path = 'quality/lab/nightly-verdict.ps1'; From = 'the lab nightly, #854, not on main' }
         @{ Path = 'quality/lab/provision.ps1'; From = 'the provisioning draft, #849, not on main' }
         @{ Path = 'quality/lab/run.ps1'; From = 'the shared clean-VM runner, #736, unbuilt' })) {

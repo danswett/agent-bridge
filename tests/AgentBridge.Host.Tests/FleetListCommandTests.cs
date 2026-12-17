@@ -1,0 +1,121 @@
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Local;
+using Xunit;
+
+public sealed class FleetListCommandTests
+{
+    const string A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    static JsonElement Json(object value) => JsonSerializer.SerializeToElement(value);
+    static object Machine(string id, bool complete = true) => new { machine = id, state = "online", machineName = "VM", complete };
+    static object Session(string id, string? name = "SG Lead", string state = "idle", bool online = true, bool stale = false) =>
+        name is null ? new { machine = id, node = "agent_bridge_1234567890abcdef", state, machineOnline = online, stale } :
+        new { machine = id, node = "agent_bridge_1234567890abcdef", name, state, machineOnline = online, stale };
+    static JsonElement Page(object[] sessions, object[] machines, int index = 0, int count = 1, int? rows = null, string snapshot = "fixture") =>
+        Json(new { sessions, machines, page = new { snapshot, index, count, rows = rows ?? sessions.Length, next = index + 1 < count ? "next" : null } });
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Listing_reads_all_pages_once_and_keeps_empty_machines(bool json)
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        var calls = new List<string>();
+        var pages = 0;
+        var args = json ? new[] { "fleet", "list", "--json" } : ["fleet", "list"];
+        var code = await FleetListCommands.ExecuteAsync(args, output, error, "fixture-token", (op, data) =>
+        {
+            calls.Add(op);
+            if (op != "fleet.list") { return Task.FromResult(Json(new { })); }
+            var body = Json(data!);
+            Assert.Equal("content", body.GetProperty("include").GetString());
+            var page = body.GetProperty("page");
+            if (pages++ == 0) { Assert.False(page.TryGetProperty("cursor", out _)); }
+            else { Assert.Equal("next", page.GetProperty("cursor").GetString()); }
+            return Task.FromResult(Page(pages == 1 ? [Session(A, name: null)] : [], [Machine(A), Machine(B)], pages - 1, 2, 1));
+        });
+        Assert.Equal(0, code); Assert.Empty(error.ToString());
+        Assert.Equal(new[] { "hello", "agent.hello", "fleet.list", "fleet.list" }, calls);
+        Assert.Contains(B, output.ToString());
+        if (json)
+        {
+            var lines = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
+            Assert.Equal(2, lines.Length);
+            using var first = JsonDocument.Parse(lines[0]); using var second = JsonDocument.Parse(lines[1]);
+            Assert.Single(first.RootElement.GetProperty("sessions").EnumerateArray());
+            Assert.Empty(second.RootElement.GetProperty("sessions").EnumerateArray());
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false), InlineData(true, false)]
+    [InlineData(false, true), InlineData(true, true)]
+    public async Task Only_the_first_fleet_response_may_omit_page_metadata(bool find, bool later)
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        var pages = 0;
+        Task<JsonElement> Request(string op, object? _)
+        {
+            if (op != "fleet.list") { return Task.FromResult(Json(new { })); }
+            pages++;
+            return Task.FromResult(later && pages == 1 ? Page([], [Machine(A)], count: 2, rows: 1)
+                : Json(new { sessions = new[] { Session(A) }, machines = new[] { Machine(A) } }));
+        }
+        var code = find
+            ? await SessionsFindCommands.ExecuteAsync(["sessions", "find", "--name", "SG Lead", "--json"], output, error, "fixture-token", Request)
+            : await FleetListCommands.ExecuteAsync(["fleet", "list", "--json"], output, error, "fixture-token", Request);
+        Assert.Equal(later ? 6 : 0, code);
+        Assert.Equal(later ? 2 : 1, pages);
+        if (later)
+        {
+            Assert.Equal("error", JsonSerializer.Deserialize<JsonElement>(output.ToString()).GetProperty("result").GetString());
+            Assert.DoesNotContain("SG Lead", output.ToString()); Assert.NotEmpty(error.ToString());
+        }
+        else { Assert.Contains("SG Lead", output.ToString()); Assert.Contains(A, output.ToString()); Assert.Empty(error.ToString()); }
+    }
+
+    [Theory]
+    [InlineData("SG Lead", null, 4, 2)]
+    [InlineData("SG Lead", A, 0, 1)]
+    [InlineData("sg lead", null, 3, 0)]
+    [InlineData("SG L", null, 3, 0)]
+    public async Task Names_are_exact_and_ambiguity_lists_all_live_candidates(string name, string? machine, int expected, int matches)
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        var args = new List<string> { "sessions", "find", "--name", name, "--json" };
+        if (machine is not null) { args.AddRange(["--machine", machine]); }
+        var pages = 0;
+        var code = await SessionsFindCommands.ExecuteAsync(args, output, error, "fixture-token", (op, _) =>
+        {
+            Assert.Contains(op, new[] { "hello", "agent.hello", "fleet.list" });
+            return Task.FromResult(op == "fleet.list"
+                ? Page(pages++ == 0 ? [Session(A), Session(A, state: "dead"), Session(A, stale: true), Session(A, online: false), Session(A, name: null)] : [Session(B)],
+                    [Machine(A), Machine(B)], pages - 1, 2, 6) : Json(new { }));
+        });
+        Assert.Equal(expected, code);
+        var lines = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(matches, lines.Length);
+        foreach (var line in lines) { using var document = JsonDocument.Parse(line); Assert.Equal(name, document.RootElement.GetProperty("name").GetString()); }
+        if (expected == 4) { Assert.Contains(A, output.ToString()); Assert.Contains(B, output.ToString()); Assert.Contains("ambiguous", error.ToString()); }
+    }
+
+    [Theory, InlineData(false, 5), InlineData(true, 6)]
+    public async Task Incomplete_or_changed_snapshots_never_emit_a_unique_name(bool changed, int expected)
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        var pages = 0;
+        var code = await SessionsFindCommands.ExecuteAsync(["sessions", "find", "--name", "SG Lead"], output, error, "fixture-token",
+            (op, _) => Task.FromResult(op == "fleet.list" ? Page([Session(A)], [Machine(A, complete: changed)],
+                pages++, changed ? 2 : 1, changed ? 2 : 1, changed && pages == 2 ? "other" : "fixture") : Json(new { })));
+        Assert.Equal(expected, code); Assert.Empty(output.ToString()); Assert.NotEmpty(error.ToString());
+    }
+
+    [Fact]
+    public async Task Listing_reports_refusals_and_rejects_bad_flags_before_connecting()
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        Assert.Equal(5, await FleetListCommands.ExecuteAsync(["fleet", "list", "--json"], output, error, "fixture-token",
+            (op, _) => op == "fleet.list" ? throw new HostErrorException("refused: off: killed") : Task.FromResult(Json(new { }))));
+        Assert.Contains("killed", error.ToString());
+        Assert.Equal(2, await FleetListCommands.RunAsync(["fleet", "list", "--json", "--json"], Path.GetTempPath(), output, error,
+            _ => throw new Exception("must not connect")));
+    }
+}

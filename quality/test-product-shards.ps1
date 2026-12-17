@@ -187,4 +187,3 @@ finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }
 if ($state.Failures) { throw "$($state.Failures) product shard checks failed." }
-& (Join-Path $PSScriptRoot 'test-product-shard-gate.ps1')

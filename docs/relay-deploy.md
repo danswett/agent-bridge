@@ -66,6 +66,18 @@ At the cutover itself the token key **was rotated** (the copied one had been exp
 session's output), so every host and the PWA signed in again once; the VAPID key was carried
 over unchanged, so push subscriptions survived.
 
+## Public fleet aggregates (not enabled)
+
+`GET`/`HEAD /v1/stats/public/fleet` is default OFF (`Relay:PublicFleet:Enabled=false`).
+Rollout sets `Account` and one HTTPS `AllowedOrigin` in that section; the owner
+enables it by configuration after review and deploy. Exact working-role counts
+are rebuilt at most every 30 seconds from the current in-memory registry, without
+a release delay; generation expires after five minutes. Cost stays unavailable.
+Queries are rejected. Only the redacted DTO is cached; there is no timer, store or
+worker. The existing token bucket bounds global reads and 512 peer budgets; the
+public path uses raw transport peers before forwarded headers (shared ingress
+peers conservatively share a budget), without widening proxy trust.
+
 ## Why one replica
 
 Presence and routing are in memory on the replica a device is connected to. Two replicas

@@ -9,7 +9,7 @@ public sealed class SessionEvidence
     // The relay advertises this in ready.capabilities when its allow-list takes the evidence members; a host sends them only then.
     public const string RelayCapability = "rosterEvidence";
     public static IReadOnlyCollection<string> Members { get; } = Array.AsReadOnly(new[]
-        { "stale", "attention", "openAsks", "unsentLength", "unsentHash", "observedAt", "lastReplyAt", "provenance", "senderVerified", "owner", "pr", "finished" });
+        { "stale", "attention", "openAsks", "unsentLength", "unsentHash", "observedAt", "lastReplyAt", "provenance", "senderVerified", "owner", "pr", "finished", "startedAt" });
     readonly Dictionary<string, JsonElement> fields;
     SessionEvidence(Dictionary<string, JsonElement> fields) => this.fields = fields;
     public Dictionary<string, JsonElement> Copy() => new(fields);
@@ -26,6 +26,9 @@ public sealed class SessionEvidence
                 "stale" => Boolean(v),
                 "openAsks" or "unsentLength" => v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) && n >= 0,
                 "unsentHash" => Hash(v),
+                "startedAt" => v.ValueKind == JsonValueKind.String && v.GetString() is { Length: 20 } started
+                    && DateTimeOffset.TryParseExact(started, "yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out _),
                 "observedAt" or "lastReplyAt" => v.ValueKind == JsonValueKind.String && v.GetString() is { } stamp
                     && (stamp.Length == 20 || stamp.Length is >= 22 and <= 28 && stamp[19] == '.' && stamp[20..^1].All(char.IsAsciiDigit))
                     && DateTimeOffset.TryParseExact(stamp,

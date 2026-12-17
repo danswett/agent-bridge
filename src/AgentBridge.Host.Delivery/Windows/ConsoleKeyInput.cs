@@ -33,6 +33,7 @@ internal static class ConsoleKeyInput
         SubmitKey.None => [],
         SubmitKey.Enter => Text("\r"),
         SubmitKey.Queue => [Key('\u0011', 0x51, 1, 8), Key('\u0011', 0x51, 0, 8)],
+        SubmitKey.Tab => [Key('\t', 0x09, 1), Key('\t', 0x09, 0)],
         _ => throw new ArgumentException("Unknown submit key; no keys are sent.", nameof(key)),
     };
 

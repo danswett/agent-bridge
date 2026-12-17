@@ -36,6 +36,9 @@ export const ATTENTION_RULES = new Set([10, 11, 12]);
 export function sessionStatus(s) {
   const { facts, ...picked } = pick(s);
   const kept = facts.filter(Boolean);
+  if (s.queueDeferral?.reason === 'composerNotEmpty' && s.queueDeferral.draftBlocked === true) {
+    kept.push('Queue blocked by a draft in the input box');
+  }
   const driven = s.driver === 'agent';
   // Rules 10-12 (#800) say what is wrong, which the driven badge doesn't: their words and tone stay.
   const attention = ATTENTION_RULES.has(picked.rule);

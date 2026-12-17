@@ -21,6 +21,38 @@ public sealed class LaunchRequestStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task A_watch_ignores_unrelated_changes_and_cancellation_does_not_change_the_record()
+    {
+        var store = Open();
+        store.Enqueue("one", "prompt");
+        using var stop = new CancellationTokenSource();
+        var canceled = store.WatchAsync("one", _time.GetUtcNow().AddMinutes(1), stop.Token);
+        var watched = store.WatchAsync("one", _time.GetUtcNow().AddMinutes(1));
+        store.Enqueue("two", "other");
+        Assert.False(watched.IsCompleted);
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled);
+        Assert.Equal(LaunchRequestState.Queued, store.Get("one")!.State);
+        store.Refuse("one", "fixture");
+        await watched.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(LaunchRequestState.Refused, store.Get("one")!.State);
+    }
+
+    [Theory]
+    [InlineData("1")]
+    [InlineData("null")]
+    [InlineData("\"text\"")]
+    public void A_non_object_request_is_damage_not_a_startup_exception(string value)
+    {
+        var damaged = "{\"version\":1,\"requests\":[" + value + "]}";
+        File.WriteAllText(FilePath, damaged);
+        var opened = LaunchRequestStore.Open(_folder, _time);
+        Assert.Null(opened.Store);
+        Assert.Contains("damaged", opened.Problem);
+        Assert.Equal(damaged, File.ReadAllText(FilePath));
+    }
+
+    [Fact]
     public void The_same_id_twice_returns_one_record_and_is_not_queued_again()
     {
         var store = Open();

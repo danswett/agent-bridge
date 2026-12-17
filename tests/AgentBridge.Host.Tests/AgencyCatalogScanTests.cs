@@ -4,6 +4,97 @@ using Xunit;
 
 public sealed class AgencyCatalogScanTests
 {
+    const string OlderId = "11111111-1111-4111-8111-111111111111";
+    const string NewerId = "22222222-2222-4222-8222-222222222222";
+    static readonly CommandResult FailedScan = new(true, false, 1, "");
+    static CommandResult Sessions(string? id) => new(true, false, 0,
+        id is null ? """{"sessions":[]}""" : $$"""{"sessions":[{"session_id":"{{id}}","can_resume":true}]}""");
+
+    sealed class OrderedRunner : ICommandRunner
+    {
+        int scans;
+        public readonly TaskCompletionSource[] Started = Enumerable.Range(0, 3)
+            .Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+        public readonly TaskCompletionSource<CommandResult>[] Results = Enumerable.Range(0, 2)
+            .Select(_ => new TaskCompletionSource<CommandResult>(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+
+        public async Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default)
+        {
+            var scan = Interlocked.Increment(ref scans) - 1;
+            Started[scan].SetResult();
+            return scan < Results.Length ? await Results[scan].Task.WaitAsync(cancellationToken) : FailedScan;
+        }
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task An_older_scan_cannot_resurrect_sessions_dropped_by_a_newer_successful_scan(bool foregroundFirst, bool emptyNewer)
+    {
+        var (catalog, foreground) = await CompleteNewerScanFirst(foregroundFirst, Sessions(emptyNewer ? null : NewerId));
+        string[] expected = emptyNewer ? [] : [NewerId];
+        var cached = catalog.CachedSessions("agency");
+        Assert.True(cached.Ready);
+        Assert.Equal(expected, cached.Entries.Select(e => e.Id));
+        Assert.Equal(expected, foreground.Select(e => e.Id));
+        Assert.Equal(expected, (await catalog.SessionsAsync("agency")).Select(e => e.Id));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_newer_failed_scan_does_not_discard_an_older_successful_result(bool foregroundFirst)
+    {
+        var (catalog, foreground) = await CompleteNewerScanFirst(foregroundFirst, FailedScan);
+        var cached = catalog.CachedSessions("agency");
+        Assert.True(cached.Ready);
+        Assert.Equal(OlderId, Assert.Single(cached.Entries).Id);
+        if (foregroundFirst) { Assert.Equal(OlderId, Assert.Single(foreground).Id); }
+        else { Assert.Empty(foreground); }
+    }
+
+    static async Task<(AgencyCatalog Catalog, IReadOnlyList<ResumeEntry> Foreground)> CompleteNewerScanFirst(bool foregroundFirst, CommandResult newer)
+    {
+        var runner = new OrderedRunner();
+        var catalog = new AgencyCatalog(runner);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Task<IReadOnlyList<ResumeEntry>>? foreground = null;
+        try
+        {
+            if (foregroundFirst) { foreground = catalog.SessionsAsync("agency", timeout.Token); }
+            else { catalog.Refresh("agency"); }
+            await runner.Started[0].Task.WaitAsync(timeout.Token);
+            if (foregroundFirst) { catalog.Refresh("agency"); }
+            else { foreground = catalog.SessionsAsync("agency", timeout.Token); }
+            await runner.Started[1].Task.WaitAsync(timeout.Token);
+
+            if (foregroundFirst)
+            {
+                catalog.Refresh("agency");
+                runner.Results[1].SetResult(newer);
+                // The coalesced scan starts only after the background result has been published.
+                await runner.Started[2].Task.WaitAsync(timeout.Token);
+                runner.Results[0].SetResult(Sessions(OlderId));
+            }
+            else
+            {
+                runner.Results[1].SetResult(newer);
+                await foreground!;
+                catalog.Refresh("agency");
+                runner.Results[0].SetResult(Sessions(OlderId));
+                await runner.Started[2].Task.WaitAsync(timeout.Token);
+            }
+            return (catalog, await foreground!);
+        }
+        finally
+        {
+            foreach (var result in runner.Results) { result.TrySetResult(FailedScan); }
+            if (foreground is not null) { await foreground; }
+        }
+    }
+
     sealed class SlowRunner : ICommandRunner
     {
         public int Scans;

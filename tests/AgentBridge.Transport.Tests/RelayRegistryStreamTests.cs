@@ -60,6 +60,29 @@ public sealed class RelayRegistryStreamTests
     }
 
     [Fact]
+    public async Task Sixteen_maximum_registry_changes_during_bootstrap_complete_without_resync()
+    {
+        var f = new Fixture();
+        try
+        {
+            f.Stream.Start(true);
+            var baseline = await f.NextRead();
+            for (var revision = 1; revision <= 16; revision++)
+            {
+                var json = Delta(revision).GetRawText();
+                f.Stream.ApplyChanged(Json(json.Insert(1, new string(' ', AgentBridge.Protocol.RegistryStreamProtocol.MaxFrameBytes - json.Length))));
+            }
+            baseline.SetResult([End()]);
+            Assert.Equal(16L, (await f.NextUpdate())?.Revision);
+            Assert.Null(f.Stream.Error);
+            Assert.False(f.Failed.Task.IsCompleted);
+            Assert.Equal(1, f.Subscriptions);
+            Assert.Equal(1, f.Gets);
+        }
+        finally { await f.Stop(); }
+    }
+
+    [Fact]
     public async Task A_gap_resyncs_once_without_resubscribing_and_disconnect_fences_late_completion()
     {
         var f = new Fixture();

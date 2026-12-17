@@ -78,6 +78,24 @@ public sealed class HostRosterGateTests
         Assert.False(allowed);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Default_folder_trust_refuses_accepted_sibling_adds_with_colliding_keys(bool personFirst)
+    {
+        w.AddV3("P", "G", "P", "B", World.Keys("Q").Sign);
+        w.Add("Q", "G", "Q", "B");
+        var verifier = new RosterVerifier(RosterFixture.Account, RosterFixture.Generation, () => w.Now) { AcceptHostSign = true };
+        Assert.All(w.Feed(verifier, personFirst ? ["G", "B", "P", "Q"] : ["G", "B", "Q", "P"]),
+            offered => Assert.Equal(Verdict.Accepted, offered.Verdict));
+        w.Now += RosterVerifier.Probation + TimeSpan.FromHours(1);
+        var gate = new HostRosterGate(() => verifier);
+        Assert.True(gate.IsPerson(w.Id("G")));
+        Assert.True(gate.IsPerson(w.Id("B")));
+        Assert.False(gate.IsPerson(w.Id("P")));
+        Assert.False(gate.IsPerson(w.Id("Q")));
+    }
+
     [Fact]
     public void A_device_on_probation_is_refused_an_op_that_needs_a_senior_device_and_served_the_rest()
     {

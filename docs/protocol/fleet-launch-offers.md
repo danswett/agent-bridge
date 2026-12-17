@@ -25,7 +25,8 @@ failed discovery reports unavailable with no choices. Failure diagnostics contai
 only the exception type, with retries no sooner than 20 seconds after failure.
 Cached availability is not a live readiness promise; native admission still applies.
 Oversized/invalid offers are omitted with a deduplicated fixed diagnostic,
-never partially advertised. The signed record remains capped at 16 KiB; offers
+never partially advertised. The signed record uses the relay's negotiated 96 KiB
+budget, or exactly 16 KiB without advertising ([negotiation](roster.md#negotiated-registry-caps)); offers
 are removed with a diagnostic before any session rows would be evicted for them.
 
 Offers travel inside the existing account-scoped registry records, so bootstrap,

@@ -112,10 +112,19 @@ jobs:
             try {
               $history = Read-Api "repos/$env:GITHUB_REPOSITORY/actions/workflows/pages.yml/runs?branch=main&event=workflow_dispatch&per_page=100"
               if ($null -eq $history.workflow_runs -or $null -eq $history.total_count) { throw 'rollback-history-unavailable' }
-              $rollback = & quality/pages-rollback.ps1 -Runs @($history.workflow_runs) -TotalCount $history.total_count
             } catch {
               Write-Warning 'rollback-history-unavailable'
-              $rollback = & quality/pages-rollback.ps1 -Unreadable
+              $history = @{ unreadable = $true }
+            }
+            $historyFile = New-TemporaryFile
+            try {
+              $history | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $historyFile.FullName
+              $rollbackJson = & dotnet $quality pages-rollback --history $historyFile.FullName
+              # Exit 2 supplies a loud held decision, not permission to clear the fence.
+              if ($LASTEXITCODE -notin @(0, 2)) { throw 'pages-rollback-evaluation-failed' }
+              $rollback = $rollbackJson | ConvertFrom-Json
+            } finally {
+              Remove-Item -LiteralPath $historyFile.FullName
             }
             Write-Host $rollback.reason
             $rollbackStatus = if ($rollback.held) { '' } else { 'ahead' }
