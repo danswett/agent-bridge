@@ -1,5 +1,7 @@
+using System.Runtime.InteropServices;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
+using Microsoft.Win32.SafeHandles;
 
 namespace AgentBridge.Host;
 
@@ -111,7 +113,8 @@ public sealed class AttachmentThumbnails(string stagingRoot, IThumbnailCodec cod
     {
         try
         {
-            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan);
+            using var stream = OpenStaged(file);
+            if (stream is null) { return NotFound; }
             var head = new byte[64];
             var n = stream.ReadAtLeast(head, head.Length, throwOnEndOfStream: false);
             // Its bytes must be the image its extension says.
@@ -128,6 +131,46 @@ public sealed class AttachmentThumbnails(string stagingRoot, IThumbnailCodec cod
             log?.Invoke($"thumbnail not made: {e.GetType().Name}");
             return NotFound;
         }
+    }
+
+    // The file opened so the checks hold for what is read, not just for the path checked before:
+    // on Windows a reparse point is opened, not followed, and the handle must be a plain file with
+    // one link, within the size cap. Null when it is not.
+    internal static FileStream? OpenStaged(string file)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            var plain = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan);
+            if (plain.Length <= ThumbnailProtocol.MaxSourceBytes && new FileInfo(file).LinkTarget is null) { return plain; }
+            plain.Dispose();
+            return null;
+        }
+        var handle = CreateFile(file, GenericRead, (int)(FileShare.Read | FileShare.Delete), IntPtr.Zero, OpenExisting, OpenReparsePoint | SequentialScan, IntPtr.Zero);
+        if (handle.IsInvalid) { handle.Dispose(); throw new IOException("not opened", Marshal.GetHRForLastWin32Error()); }
+        if (!GetFileInformationByHandle(handle, out var info) || (info.Attributes & (int)(FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0
+            || info.Links != 1 || ((long)info.SizeHigh << 32 | info.SizeLow) > ThumbnailProtocol.MaxSourceBytes)
+        {
+            handle.Dispose();
+            return null;
+        }
+        return new FileStream(handle, FileAccess.Read, 64 * 1024);
+    }
+
+    const uint GenericRead = 0x80000000;
+    const int OpenExisting = 3, OpenReparsePoint = 0x00200000, SequentialScan = 0x08000000;
+
+    [DllImport("kernel32", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFile(string name, uint access, int share, IntPtr security, int disposition, int flags, IntPtr template);
+
+    [DllImport("kernel32", SetLastError = true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileInformation info);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    struct FileInformation
+    {
+        public int Attributes;
+        public long Created, Accessed, Written;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
     }
 
     void Remember(string key, ThumbnailResult result)
