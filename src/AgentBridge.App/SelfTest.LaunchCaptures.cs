@@ -13,11 +13,11 @@ static partial class SelfTest
 {
     static async Task CaptureLaunchState(MainWindow window, string outFile, string state)
     {
-        foreach (var (theme, look) in new[] { (ElementTheme.Light, ""), (ElementTheme.Dark, ".dark") })
+        foreach (var theme in new[] { ElementTheme.Light, ElementTheme.Dark })
         {
             window.RootElement.RequestedTheme = theme;
-            await Task.Delay(300);
-            await Picture(window.RootElement, Path.ChangeExtension(outFile, $".launch-current-{state}{look}.png"));
+            await Task.Delay(400);
+            await Picture(window.RootElement, Path.ChangeExtension(outFile, $".launch-current-{state}.{theme.ToString().ToLowerInvariant()}.png"));
         }
         window.RootElement.RequestedTheme = ElementTheme.Default;
     }

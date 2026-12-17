@@ -361,7 +361,6 @@ static partial class SelfTest
             Resize(window, 1000, 900);
             await Task.Delay(700);
             Check(Fits(window, "LaunchPane"), "fits the Launch page's column in a wide window");
-            var before = main.AllCards.Count();
             launch.Prompt = YoursPrompt;
             await Picture(window.RootElement, Path.ChangeExtension(outFile, ".launch.png"));
             Check(launch.ShowMachines && launch.State == "none", $"captures the Launch page offering two machines, nothing launched yet ({launch.Title})");
@@ -369,6 +368,8 @@ static partial class SelfTest
             await CaptureLaunchOfflineMachine(window, main, launch, demoFleet, Check, outFile);
             launch.Prompt = YoursPrompt;
             await Until(() => ById<Button>(window.RootElement, "LaunchButton") is { IsEnabled: true }, TimeSpan.FromSeconds(10));
+            // Counted again after the other machine's offline excursion, so only the launch's own row counts.
+            var before = main.AllCards.Count();
             if (ById<Button>(window.RootElement, "LaunchButton") is { } go)
             {
                 ((IInvokeProvider)new ButtonAutomationPeer(go).GetPattern(PatternInterface.Invoke)).Invoke();

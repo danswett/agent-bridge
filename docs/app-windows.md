@@ -2055,8 +2055,9 @@ tested yet (no Set up beside "Hooks registered…"), and a removal leaves it to 
 The self-test's `launch` stage draws the current Launch page from the demo's fake machines ("Demo
 machine", "Build server") in Light and Dark, each picture with a check that it shows the state it
 is named for (`SelfTest.LaunchCaptures.cs`). They are written beside the result as
-`<result>.launch-current-<state>.png` and `.dark.png`, matching the PWA baseline's names
-(`pwa/test/renders/launch.render.mjs`). They are pictures, not a pixel gate.
+`<result>.launch-current-<state>.{light,dark}.png`, after the PWA baseline's
+`launch-current-<state>` names (`pwa/test/renders/launch.render.mjs`) where a state is the same;
+`two-machines` has no offline machine, unlike the PWA's `several-machines`. They are pictures, not a pixel gate.
 
 | State | Picture | How the demo reaches it |
 | --- | --- | --- |
