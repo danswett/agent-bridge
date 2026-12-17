@@ -83,12 +83,14 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             || !data.TryGetProperty("signPoint", out var p) || p.ValueKind != JsonValueKind.String
             || (text = t.GetString()) is null || text.Length > MaxText
             || !Codec.TryBase64Url(e.GetString()!, out var bytes) || !Codec.TryBase64Url(p.GetString()!, out var signPoint)) { return Refuse(Malformed); }
+        // Agent attachments (S1): the files the message names, bound into what the envelope signs.
+        if (LiteAttachments.Read(data) is not { } files) { return Refuse(Malformed); }
         try { envelope = Envelope.Parse(bytes); }
         catch (EnvelopeException x) { return Refuse(x.Code, cause: LiteRefusalCause.Envelope); }
 
         var probe = envelope.Body.Action == LiteProfile.ReceiptAction;
-        if (probe && text.Length != 0) { return Refuse(Malformed, envelope.Body.Request); }
-        VerifiedEnvelope verified; try { verified = probe ? LiteProfile.CheckReceipt(envelope, signPoint, channel.Account, time.GetUtcNow().ToUnixTimeSeconds()) : LiteProfile.Check(envelope, signPoint, channel.Account, Encoding.UTF8.GetBytes(text), time.GetUtcNow().ToUnixTimeSeconds()); }
+        if (probe && (text.Length != 0 || files.Count != 0)) { return Refuse(Malformed, envelope.Body.Request); }
+        VerifiedEnvelope verified; try { verified = probe ? LiteProfile.CheckReceipt(envelope, signPoint, channel.Account, time.GetUtcNow().ToUnixTimeSeconds()) : LiteProfile.Check(envelope, signPoint, channel.Account, LiteAttachments.Bind(text, files), time.GetUtcNow().ToUnixTimeSeconds()); }
         catch (EnvelopeException x) { return Refuse(x.Code, cause: LiteRefusalCause.Envelope); }
         // When the sender first asked to send (#4435): additive, optional and unsigned, so it only orders and prints, never authorizes, expires or
         // dedupes. Believed within two minutes after and a day before the envelope's own issuedAt, else ignored and said so.
@@ -146,7 +148,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         {
             if (replyTo is { } marker && (ClaimReply is { } claim ? claim(verified, marker, replay) : "replyUnavailable") is { } refused)
             { if (!replay) { Replays.Record(key, generation, "unconfirmed", refused); } return Refuse(refused, body.Request); }
-            result = replay ? await query!.QueryAsync(verified, text, ct) : await deliver.DeliverAsync(verified, text, ct);
+            result = replay ? await query!.QueryAsync(verified, text, files, ct) : await deliver.DeliverAsync(verified, text, files, ct);
         }
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } throw; }

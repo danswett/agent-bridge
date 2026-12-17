@@ -7,7 +7,8 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 
 // host.workspace.add (docs/protocol/local-pipe.md): the person in the app approves a folder for launching, with no terminal. The same check as
-// `workspace add`, answered as a closed code, every outcome audited. Who may call it is LocalApi's guard. Workspaces are read at start, so it applies after a restart.
+// `workspace add`, answered as a closed code, every outcome audited. Who may call it is LocalApi's guard. The launcher reads launch.workspaces live
+// (LiveWorkspaces), so an approval applies to the next launch without a restart.
 internal static class WorkspaceAddOp
 {
     public const string InvalidRequest = "invalid-request";
@@ -27,7 +28,7 @@ internal static class WorkspaceAddOp
             var added = WorkspaceApproval.Add(folder, path, label, isolate: false, Folders.IsSystemDirectory);
             if (added.Code != WorkspaceApproval.Added) { return Refused(added.Code, log); }
             log($"local pipe: {HostOps.WorkspaceAdd} approved {JsonSerializer.Serialize(added.Label)} at {JsonSerializer.Serialize(added.Path)} by the local app");
-            return new { result = "added", label = added.Label, path = added.Path, restartRequired = true };
+            return new { result = "added", label = added.Label, path = added.Path, restartRequired = false };
         }
         catch (JsonException) { return Refused(ConfigUnreadable, log); }
     }

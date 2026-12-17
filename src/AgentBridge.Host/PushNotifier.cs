@@ -411,7 +411,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         return true;
     }
 
-    public Task NotifyMachine(string exceptDevice, string title, string body)
+    public Task NotifyMachine(string exceptDevice, string title, string body, bool silent = true)
     {
         var sent = new List<Task>();
         lock (gate)
@@ -431,7 +431,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                         Body = body,
                         Navigate = app + (app.Contains('?') ? "&" : "?") + $"host={Uri.EscapeDataString(machine.Id)}",
                         Tag = PushNotice.Tag(machine.Id, MachineNotice),
-                        Silent = true,
+                        Silent = silent,
                         Data = new PushNoticeData { Kind = NoticeKind.Finished, Class = NotificationClass.Done, Machine = machine.Id, Session = "", At = now },
                     },
                 });

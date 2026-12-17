@@ -176,9 +176,14 @@ public sealed class AppUpdateViewModel : Observable
     public static string DidNotInstall(string why, bool again)
     {
         var reason = Reason(why);
-        return $"The update didn't install because {reason}{(again ? "" : $"; {Product.Name} offers it again once it is downloaded")}."
+        var said = $"The update didn't install because {reason}{(again ? "" : $"; {Product.Name} offers it again once it is downloaded")}."
             + (reason == why ? "" : $" Details: {why}");
+        // Another process in the package stops only the legacy install, which replaces current; a slot install does not.
+        return why.Contains(InPackage, StringComparison.Ordinal) ? $"{said.TrimEnd('.')}. {SlotInstallsHint}" : said;
     }
+
+    const string InPackage = "runs from this installation";
+    public const string SlotInstallsHint = "Turn on Install updates beside running sessions in Settings to update without stopping it.";
 
     // What kind of reason the updater gave, as the person is told it.
     public static string Reason(string why) => why switch
