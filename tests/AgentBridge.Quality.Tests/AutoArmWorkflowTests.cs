@@ -262,4 +262,150 @@ public class AutoArmWorkflowTests
         Assert.Equal(succeeds, process.ExitCode == 0);
         Assert.Contains(logged, output, StringComparison.Ordinal);
     }
+
+    const string Moved = "fedcbafedcbafedcbafedcbafedcbafedcbafedc";
+
+    // act() once, as arm_one calls it (the snapshot's main and generation included), against a gh that records each call
+    // and fails the kinds named in failing. A null mergeStep leaves the variable unset.
+    static (string Calls, bool Succeeded, string Output) Act(string? mergeStep, string armed, string state, string verdict,
+        string mainNow = Judged, string failing = "", string error = "GraphQL: refused", string snapshotOid = Oid)
+    {
+        var step = Steps(Jobs).Single(s => s.Step.Children.ContainsKey("name") && Scalar(s.Step, "name").StartsWith("Merge, arm or disarm", StringComparison.Ordinal)).Step;
+        var script = Scalar(step, "run").ReplaceLineEndings("\n");
+        const string Stub = """
+            exec 3>&1
+            gh() {
+              local m
+              case "$*" in *'mergePullRequest('*) m=merge ;; *enablePullRequestAutoMerge*) m=enable ;; *refs/heads/main*) m=ref ;; *) m=disable ;; esac
+              echo "CALL $m $(tr '\n' ' ' <<< "$*")" >&3
+              case " $ACT_FAILING " in *" $m "*) echo "$ACT_ERROR" >&2; return 1 ;; esac
+              [ "$m" != ref ] || echo "$MAIN_NOW"
+            }
+
+            """;
+        var start = new System.Diagnostics.ProcessStartInfo(OperatingSystem.IsWindows()
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true };
+        start.ArgumentList.Add("-c");
+        start.ArgumentList.Add((Stub + script[..script.IndexOf("arm_one() {", StringComparison.Ordinal)]
+            + $"owner=danswett name=agent-bridge; act 7 PR_x {armed} {state} {(verdict.StartsWith("arm: yes", StringComparison.Ordinal) ? 0 : 1)} \"$VERDICT\" {snapshotOid} {Main} {Generation}").ReplaceLineEndings("\n"));
+        foreach (var (key, value) in new Dictionary<string, string> { ["GITHUB_REPOSITORY"] = "danswett/agent-bridge", ["MAIN_NOW"] = mainNow,
+            ["ACT_FAILING"] = failing, ["ACT_ERROR"] = error, ["VERDICT"] = verdict })
+            start.Environment[key] = value;
+        start.Environment.Remove("MERGE_STEP");
+        if (mergeStep is not null) start.Environment["MERGE_STEP"] = mergeStep;
+        using var process = System.Diagnostics.Process.Start(start)!;
+        var output = process.StandardOutput.ReadToEnd();
+        process.WaitForExit();
+        return (string.Join(" ", output.Split('\n').Where(l => l.StartsWith("CALL ", StringComparison.Ordinal)).Select(l => l.Split(' ')[1])), process.ExitCode == 0, output);
+    }
+
+    // The step's merge is one attempt. GitHub refusing it (the head moved since arm-check judged it, a conflict, an outage)
+    // is a warning: no second merge, no arming, and the next Merge rule run or sweep judges the pull request again.
+    [Theory]
+    [InlineData("GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)")]
+    [InlineData("GraphQL: Pull Request is not mergeable (mergePullRequest)")]
+    [InlineData("HTTP 502: Bad Gateway")]
+    public void With_the_merge_step_on_a_refused_merge_is_a_warning_and_is_never_retried_or_armed(string refusal)
+    {
+        var (calls, succeeded, output) = Act("on", "false", "CLEAN", $"arm: yes head={Oid}", failing: "merge", error: refusal);
+
+        Assert.Equal("ref merge", calls);
+        Assert.True(succeeded);
+        Assert.Contains($"::warning::#7 not merged at {Oid}: {refusal}", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("#7 merged", output, StringComparison.Ordinal);
+    }
+
+    // The merge is pinned to the head arm-check judged, whatever head the snapshot's other fields name, so a head that
+    // moved after the verdict is GitHub's to refuse (expectedHeadOid), never merged unjudged.
+    [Fact]
+    public void With_the_merge_step_on_the_merge_names_the_head_arm_check_judged()
+    {
+        var (calls, _, output) = Act("on", "false", "CLEAN", $"arm: yes head={Oid}", snapshotOid: Moved);
+
+        Assert.Equal("ref merge", calls);
+        var merge = Assert.Single(output.Split('\n'), l => l.StartsWith("CALL merge ", StringComparison.Ordinal));
+        Assert.Contains($"-f head={Oid} ", merge, StringComparison.Ordinal);
+        Assert.DoesNotContain(Moved, merge, StringComparison.Ordinal);
+    }
+
+    // An armed pull request the step can't disarm could still be merged by GitHub's auto-merge on a stale success: the step
+    // fails loudly and merges nothing. Nor does an unreadable main fall back to merging or arming.
+    [Theory]
+    [InlineData("true", "disable", "disable")]
+    [InlineData("false", "ref", "ref")]
+    public void With_the_merge_step_on_a_failed_disarm_or_read_of_main_fails_the_step_and_merges_nothing(string armed, string failing, string calls)
+    {
+        var (made, succeeded, _) = Act("on", armed, "CLEAN", $"arm: yes head={Oid}", failing: failing);
+
+        Assert.Equal(calls, made);
+        Assert.False(succeeded);
+    }
+
+    // Only pull requests into main are reached (the event's branch filter, the sweep's list), and arm-check refuses any
+    // other base (ArmCheckTests, Guard0): on that refusal the step calls nothing, so a stacked layer is never merged.
+    [Fact]
+    public void With_the_merge_step_on_a_pull_request_not_into_main_is_never_merged()
+    {
+        var on = (YamlMappingNode)Load("auto-arm.yml")["on"];
+        Assert.Equal(["main"], ((YamlSequenceNode)on["pull_request_target"]["branches"]).Children.Select(b => b.ToString()));
+        Assert.Contains("pullRequests(states: OPEN, baseRefName: \"main\", first: 50, after: $endCursor,", Raw, StringComparison.Ordinal);
+
+        var (calls, succeeded, output) = Act("on", "false", "CLEAN", "arm: no reason=base lane/layer-1 is not main");
+
+        Assert.Equal("", calls);
+        Assert.True(succeeded);
+        Assert.DoesNotContain("merged", output, StringComparison.Ordinal);
+    }
+
+    // A sweep reads every page of open pull requests into main, not the oldest 50: gh follows endCursor only with --paginate.
+    [Fact]
+    public void A_sweep_reads_every_page_of_open_pull_requests() =>
+        Assert.Matches(@"prs=\$\(gh api graphql --paginate [^\n]*\$endCursor: String\)[^\n]*\n[^\n]*after: \$endCursor,[^\n]*pageInfo \{ hasNextPage endCursor \}", Raw.ReplaceLineEndings("\n"));
+
+    // The kill switch: MERGE_STEP unset, empty or anything but `on` is the arming before slice 4, whatever main is now. It
+    // never reads main again, a CLEAN head is merged at once, any other is armed, and a refusal disarms.
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("off")]
+    [InlineData("true")]
+    [InlineData("on ")]
+    public void Without_the_merge_step_it_arms_as_before_and_never_reads_main_again(string? mergeStep)
+    {
+        var moved = Moved + " SUCCESS " + Generation;
+        var clean = Act(mergeStep, "false", "CLEAN", $"arm: yes head={Oid}", moved);
+        Assert.Equal(("merge", true), (clean.Calls, clean.Succeeded));
+        Assert.Contains($"#7 merged at {Oid}\n", clean.Output, StringComparison.Ordinal);
+        var blocked = Act(mergeStep, "false", "BLOCKED", $"arm: yes head={Oid}", moved);
+        Assert.Equal(("enable", true), (blocked.Calls, blocked.Succeeded));
+        Assert.Contains($"#7 armed at {Oid}", blocked.Output, StringComparison.Ordinal);
+        var kept = Act(mergeStep, "true", "BLOCKED", $"arm: yes head={Oid}", moved);
+        Assert.Equal(("", true), (kept.Calls, kept.Succeeded));
+        var refused = Act(mergeStep, "true", "CLEAN", "arm: no reason=hold label 'hold'", moved);
+        Assert.Equal(("disable", true), (refused.Calls, refused.Succeeded));
+        Assert.Contains($"#7 disarmed at {Oid}\n", refused.Output, StringComparison.Ordinal);
+    }
+
+    // A second run for a pull request (its own event, a sweep after Merge rule, the cron, a dispatch) while one is merging
+    // waits in the one merge-step group and is never cancelled mid-merge; without the step each keeps its own group, as before.
+    [Theory]
+    [InlineData("on", "7", null, "merge-step")]
+    [InlineData("on", null, "9", "merge-step")]
+    [InlineData("on", null, null, "merge-step")]
+    [InlineData(null, "7", null, "auto-arm-7")]
+    [InlineData("off", "7", null, "auto-arm-7")]
+    [InlineData(null, null, "9", "auto-arm-9")]
+    [InlineData("off", null, null, "auto-arm-sweep")]
+    public void With_the_merge_step_on_every_run_waits_in_one_group(string? mergeStep, string? number, string? input, string group)
+    {
+        var concurrency = Assert.Single(Jobs.Children.Values.Cast<YamlMappingNode>())["concurrency"];
+        var expression = Scalar(concurrency, "group").Trim();
+        var github = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            { ["vars.MERGE_STEP"] = mergeStep, ["github.event.pull_request.number"] = number, ["inputs.pr"] = input };
+
+        Assert.Equal(group, MergeRuleTests.IfExpression.Value(expression[3..^2], github));
+        Assert.Equal("false", Scalar(concurrency, "cancel-in-progress"));
+        // The workflow, and so main's merges, has no second job or group that could merge beside this one.
+        Assert.False(((YamlMappingNode)Load("auto-arm.yml")).Children.ContainsKey("concurrency"));
+    }
 }
