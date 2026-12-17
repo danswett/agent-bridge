@@ -49,7 +49,7 @@ described separately below.
 | Agents | At most 20 supported agent-kind enums and validated versions; no executable paths, arguments or session names |
 | Configuration | Reviewed setting-name enums and typed enum/boolean/bounded-number values only; never credentials, endpoints, roots, paths or an arbitrary string setting |
 | Journal | At most 200 structured entries of at most 400 characters each: closed stage/outcome/reason codes, bounded durations/counts and validated component versions |
-| Crash summary | At most five structured summaries of at most 8000 characters each; closed failure codes and reviewed numeric/enum fields, not raw dumps, stacks or exception messages |
+| Crash summary | At most five structured summaries of at most 8000 characters each; closed failure codes and reviewed numeric/enum fields, not raw dumps, stack text or exception messages. An automatic crash report also names at most 20 of the app's own methods the error passed through (`Frames`), each held to an identifier grammar and still checked for a credential-shaped value |
 | Note | Tester-authored text, at most 1000 characters, with residual-disclosure warning and final preview |
 | Screenshot | One explicitly selected PNG, at most 1 MiB, shown before Send; never automatic capture |
 | Session turns | Separate, initially unchecked selection of one locally named session; at most 20 turns of 2000 characters each, shown before Send |
