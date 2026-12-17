@@ -69,13 +69,14 @@ public static partial class ClaudeOther
                 }
                 // A description is words under its option. A row numbered like an option, or the footer, where the
                 // next option should be means the list is not the one asked.
-                else if (n == 1 ? row.Length != 0 : Numbered().IsMatch(row) || row.Contains("Esc to cancel", StringComparison.Ordinal)) { return (null, unseen); }
+                else if (n == 1 ? row.Length != 0 : Numbered().IsMatch(row) || row.Contains("esc to cancel", StringComparison.OrdinalIgnoreCase)) { return (null, unseen); }
             }
             if (!found) { return (null, unseen); }
         }
         var other = at - 1;
         for (; at < rows.Count && rows[at].Trim(' ').Length == 0; at++) { }
-        if (at >= rows.Count || !rows[at].Contains("Enter to select", StringComparison.Ordinal) || !rows[at].Contains("Esc to cancel", StringComparison.Ordinal)) { return (null, unseen); }
+        // By words, not by case: 2.1.340 wrote "Enter to select · Esc to cancel", 2.1.341 "enter to select · esc to cancel" (seen live).
+        if (at >= rows.Count || !rows[at].Contains("enter to select", StringComparison.OrdinalIgnoreCase) || !rows[at].Contains("esc to cancel", StringComparison.OrdinalIgnoreCase)) { return (null, unseen); }
         return (new([.. Enumerable.Range(question, at - question + 1).Select(i => new ScreenRow(i, rows[i].TrimEnd(' ')))], other, at, marked!), null);
     }
 
@@ -87,26 +88,69 @@ public static partial class ClaudeOther
     // A send whose rows do not hold types nothing, and the prompt is left as it was for the person at the machine.
     public static (ClaudePlan? Plan, string? Problem) Plan(ClaudeForm form, AnswerRequest answer, ClaudeOtherScreen screen)
     {
-        if (form.Fields is not [{ Multi: false } field]) { return (null, "an answer of your own can be typed only into a question asked by itself; answer at the machine"); }
-        if (answer.Fields is null || !answer.Fields.TryGetValue(field.Name, out var value) || value.ValueKind != JsonValueKind.Object
-            || !value.TryGetProperty("other", out var other) || other.ValueKind != JsonValueKind.String)
-        { return (null, $"\"{field.Name}\": no answer of your own was given"); }
-        var words = InjectableText.Flatten(InjectableText.Collapse(other.GetString()!));
-        if (words.Length == 0) { return (null, $"\"{field.Name}\": the other answer is empty"); }
-        if (words.Length > MaxWords) { return (null, $"\"{field.Name}\": an answer of your own longer than {MaxWords} characters cannot be checked on Claude's screen; shorten it, or answer at the machine"); }
-        // Shown on a row and read back from it: a character with no cell of its own, or one that is not a character, cannot be.
-        if (words.Any(c => char.IsSurrogate(c) || c == '�' || char.GetUnicodeCategory(c) is UnicodeCategory.Format or UnicodeCategory.PrivateUse
-            or UnicodeCategory.OtherNotAssigned or UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark))
-        { return (null, $"\"{field.Name}\": this answer holds characters that cannot be checked on Claude's screen; answer at the machine"); }
+        var (field, words, problem) = Words(form, answer);
+        if (field is null || words is null) { return (null, problem); }
         var row = $"{screen.Marked}{(field.Options.Count + 1).ToString(CultureInfo.InvariantCulture)}. ";
-        ScreenRowCheck[] submits = [new(screen.FooterRow, ScreenCheck.WithAny, ["Enter to submit"]), new(screen.FooterRow, ScreenCheck.WithNone, ["Enter to select"])];
+        // Either case of the footer (above). There is no "contains, ignoring case" check, so the two spellings seen are named.
+        ScreenRowCheck[] submits = [new(screen.FooterRow, ScreenCheck.WithAny, ["Enter to submit", "enter to submit"]), new(screen.FooterRow, ScreenCheck.WithNoneIgnoreCase, ["enter to select"])];
         KeySend[] sends =
         [
             new(string.Concat(Enumerable.Repeat(KeyPlan.Down, field.Options.Count)), false, 0, MoveMs, screen.Rows),
             new(words, false, 0, WordsMs, [new(screen.OtherRow, row + Label)], submits),
             new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs, [new(screen.OtherRow, row + words)], submits),
         ];
-        return (new(new KeyPlan(sends), [(field.Name, words)]), null);
+        return (new(new KeyPlan(sends), [(field.Name, words)]) { SubmitsDirectly = true }, null);
+    }
+
+    // Whether the answer is words of the person's own for a question asked by itself: what AnswerService sends this
+    // way. Anything else (several questions, a list of several choices) goes to ClaudePlanner, which refuses the words.
+    public static bool Asked(ClaudeForm form, AnswerRequest answer) =>
+        form.Fields is [{ Multi: false } field] && answer.Fields is { } given && given.TryGetValue(field.Name, out var value)
+        && value.ValueKind == JsonValueKind.Object && value.TryGetProperty("other", out _);
+
+    // What Claude should record for the words, with no keys: for an answer already typed that is read again later
+    // (a resend, a restart), when there is no screen to plan from and nothing more to type.
+    public static ClaudePlan? Expected(ClaudeForm form, AnswerRequest answer) =>
+        Words(form, answer) is ({ } field, { } words, _) ? new(new KeyPlan([]), [(field.Name, words)]) { SubmitsDirectly = true } : null;
+
+    static (ClaudeField? Field, string? Words, string? Problem) Words(ClaudeForm form, AnswerRequest answer)
+    {
+        if (form.Fields is not [{ Multi: false } field]) { return (null, null, "an answer of your own can be typed only into a question asked by itself; answer at the machine"); }
+        if (answer.Fields is null || !answer.Fields.TryGetValue(field.Name, out var value) || value.ValueKind != JsonValueKind.Object
+            || !value.TryGetProperty("other", out var other) || other.ValueKind != JsonValueKind.String)
+        { return (null, null, $"\"{field.Name}\": no answer of your own was given"); }
+        var words = InjectableText.Flatten(InjectableText.Collapse(other.GetString()!));
+        if (words.Length == 0) { return (null, null, $"\"{field.Name}\": the other answer is empty"); }
+        if (words.Length > MaxWords) { return (null, null, $"\"{field.Name}\": an answer of your own longer than {MaxWords} characters cannot be checked on Claude's screen; shorten it, or answer at the machine"); }
+        // Shown on a row and read back from it, so every character must be exactly one cell: then the row after typing is as
+        // long as the words, and "reads as the words" means what it says. Refused before any key unless that is PROVED, and it
+        // is proved by where the character is, never by a table of widths. Twice a width check stood here and twice it let a
+        // two-cell word through to the keys, with only the read-back to stop it: first by category, then by Composer.Cells,
+        // whose table of wide ranges is partial and took a watch, an umbrella, a hot beverage and the angle brackets U+2329
+        // and U+232A for one cell each (#7986 review, P1, at 85ce16bc4 and again at c85306dff). A missed wide character
+        // admits; so nothing here depends on having listed them all. Composer.Cells stays as a second check only.
+        if (!words.All(OneCell) || AgentReplies.Composer.Cells(words) != words.Length)
+        { return (null, null, $"\"{field.Name}\": this answer holds characters that cannot be checked on Claude's screen; answer at the machine"); }
+        return (field, words, null);
+    }
+
+    // One display cell, for certain: printable ASCII, or a letter, digit, mark of punctuation or symbol in a block that holds
+    // no East Asian Wide or Fullwidth character at all (Latin-1 and Latin Extended-A and -B, Greek, Cyrillic and its
+    // supplement, the dashes, quotes, bullets and ellipsis of General Punctuation up to U+2027, and the currency signs).
+    // Within those, nothing that takes no cell: a combining or enclosing mark, a format character (the soft hyphen), a
+    // space other than the plain one, a control or an unassigned code. Everything else is refused whatever its width:
+    // other scripts, arrows, dingbats, emoji, fullwidth and halfwidth forms, surrogates, private use.
+    // (Some of what is admitted is East Asian "Ambiguous", which a console in an East Asian code page may draw two cells
+    // wide. That is not refused here; the read-back, which every send is held to, is what stops it there.)
+    static bool OneCell(char c)
+    {
+        if (c is >= ' ' and <= '~') { return true; }
+        if (c is not ((>= '¡' and <= 'ɏ') or (>= 'Ͱ' and <= 'Ͽ') or (>= 'Ѐ' and <= 'ԯ') or (>= '‐' and <= '‧') or (>= '₠' and <= '₿'))) { return false; }
+        return char.GetUnicodeCategory(c) is UnicodeCategory.UppercaseLetter or UnicodeCategory.LowercaseLetter or UnicodeCategory.TitlecaseLetter or UnicodeCategory.OtherLetter
+            or UnicodeCategory.ModifierLetter or UnicodeCategory.DecimalDigitNumber or UnicodeCategory.OtherNumber or UnicodeCategory.DashPunctuation
+            or UnicodeCategory.InitialQuotePunctuation or UnicodeCategory.FinalQuotePunctuation or UnicodeCategory.OtherPunctuation or UnicodeCategory.OpenPunctuation
+            or UnicodeCategory.ClosePunctuation or UnicodeCategory.ConnectorPunctuation or UnicodeCategory.MathSymbol or UnicodeCategory.CurrencySymbol
+            or UnicodeCategory.ModifierSymbol or UnicodeCategory.OtherSymbol;
     }
 
     [GeneratedRegex(@"^(> )?\d+\. ", RegexOptions.CultureInvariant)]
