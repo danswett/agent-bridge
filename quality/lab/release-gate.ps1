@@ -67,7 +67,7 @@ if ($Relay -cnotin 'staging', 'ppe') { $refusals.Add("the relay must be staging 
 foreach ($dependency in @(
         @{ Path = '.github/workflows/lab-nightly.yml'; From = 'the lab nightly, #854, not on main' }
         @{ Path = 'tools/AgentBridge.Quality/LabNightlyGateCommand.cs'; From = 'the native lab nightly gate' }
-        @{ Path = 'quality/lab/nightly-verdict.ps1'; From = 'the lab nightly, #854, not on main' }
+        @{ Path = 'tools/AgentBridge.Quality/LabNightlyVerdict.cs'; From = 'the native lab nightly verdict' }
         @{ Path = 'quality/lab/provision.ps1'; From = 'the provisioning draft, #849, not on main' }
         @{ Path = 'quality/lab/run.ps1'; From = 'the shared clean-VM runner, #736, unbuilt' })) {
     if (-not (Test-Path -LiteralPath (Join-Path $Root $dependency.Path) -PathType Leaf)) {

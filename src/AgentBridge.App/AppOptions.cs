@@ -62,13 +62,39 @@ static class Paths
     public static string? DiagnosticRoot { get; set; }
     public static string DataRoot => Identity.DefaultRoot;
     public static string AppData => DiagnosticRoot ?? Path.Combine(DataRoot, "app");
-    public static string Exe => Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "AgentBridge.exe");
+    // The root's stable AgentBridge.exe once a stable entry is installed (#6636, D2), so the Run
+    // entry and toasts outlive a slot switch; this process's own image until then. A stable entry
+    // that cannot be resolved (logged) still names the root's path, never a slot-specific one a
+    // switch would leave behind, and never keeps the app from starting.
+    public static string Exe
+    {
+        get
+        {
+            var own = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "AgentBridge.exe");
+            try
+            {
+                return SlotEntry.StablePath(AppContext.BaseDirectory, "AgentBridge.exe") ?? own;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                AppLog.Write($"stable-entry failed: {e.GetType().Name}: {e.Message}");
+                try { return SlotEntry.RootForPayload(AppContext.BaseDirectory) is { } root ? Path.Combine(root, "AgentBridge.exe") : own; }
+                catch (Exception again) when (again is IOException or UnauthorizedAccessException or InvalidDataException) { return own; }
+            }
+        }
+    }
 }
 
 static class CrashLog
 {
-    // The app's own diagnostics journal (#737) also records only exception type and frames.
-    static readonly Lazy<DiagnosticsJournal> Journal = new(() => new DiagnosticsJournal(TimeProvider.System, Path.Combine(Paths.AppData, "diagnostics-journal.jsonl")));
+    // #7765: the app's own frames are named in a crash report only once the app has handed over its own assembly;
+    // without this they all read as external, here and in the app's journal alike.
+    static CrashLog() => AgentBridge.App.Core.Feedback.CrashFrames.Trust(typeof(CrashLog).Assembly);
+
+    // The app's own diagnostics journal (#737) also records only exception type and frames; this profile's (AppJournal).
+    // Set as the options are read: a Velopack hook or update helper, which has no profile, writes the default one.
+    internal static string Profile { get; set; } = "default";
+    internal static readonly Lazy<DiagnosticsJournal> Journal = new(() => new DiagnosticsJournal(TimeProvider.System, Path.Combine(Paths.AppData, AppJournal.FileName(Profile))));
 
     // A XAML failure surfaces only as 0xC000027B in Microsoft.UI.Xaml.dll with the real
     // exception lost (S3), so every unhandled exception is written down first.
@@ -90,9 +116,28 @@ static class CrashLog
 static class AppLog
 {
     static readonly object Gate = new();
+    static readonly object RecentGate = new();
+    static readonly Queue<string> Recent = new();
+
+    public static IReadOnlyList<string> RecentLines()
+    {
+        lock (RecentGate) { return Recent.ToArray(); }
+    }
 
     public static void Write(string line)
     {
+        var entry = $"{DateTime.Now:O} {FeedbackRedactor.Redact(line)}";
+        var lines = entry.Split('\n').TakeLast(40).Select(l => l.TrimEnd('\r'))
+            .Select(l => l.Length <= 2048 ? l : l[..2048]).ToArray();
+        // The watchdog must not wait for the UI thread's disk write to finish.
+        lock (RecentGate)
+        {
+            foreach (var recent in lines)
+            {
+                Recent.Enqueue(recent);
+                if (Recent.Count > 40) { Recent.Dequeue(); }
+            }
+        }
         try
         {
             lock (Gate)
@@ -100,7 +145,7 @@ static class AppLog
                 Directory.CreateDirectory(Paths.AppData);
                 var file = Path.Combine(Paths.AppData, "app.log");
                 if (File.Exists(file) && new FileInfo(file).Length > 1_000_000) { File.Move(file, file + ".1", overwrite: true); }
-                File.AppendAllText(file, $"{DateTime.Now:O} {FeedbackRedactor.Redact(line)}\n");
+                File.AppendAllText(file, entry + "\n");
             }
         }
         catch (IOException) { }
@@ -121,6 +166,6 @@ sealed class QueueDispatcher(DispatcherQueue queue) : IUiDispatcher
             action();
             return true;
         }
-        return queue.TryEnqueue(() => action());
+        return queue.TryEnqueue(UiCallbacks.Guarded(action));
     }
 }

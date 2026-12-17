@@ -23,6 +23,7 @@ public interface ICallerGuard
     // will do. Managing the host always asks afresh; the session ops, of which an attachment
     // upload sends thousands in a row, do not.
     Caller Classify(IProtocolChannel channel, bool fresh = false);
+    bool IsUpdateReporter(IProtocolChannel channel) => false;
 }
 
 // Design §6.3 invariant 13: no session launched by the bridge, nor any agent process, may stop
@@ -57,6 +58,9 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
     // build/pack-app.ps1 packs beside the host. Not the project's name.
     public const string AppExecutable = "AgentBridge.exe";
 
+    // The stable stdio shim an agent's MCP entry runs (src/AgentBridge.McpShim's AssemblyName).
+    public const string McpShimExecutable = "agent-bridge-mcp.exe";
+
     // How long a connection's classification stands for the session ops. Each one lists every
     // agent process (nine scans), and a 100 MiB attachment is some nine thousand chunks.
     public static readonly TimeSpan MaxAge = TimeSpan.FromSeconds(5);
@@ -67,11 +71,23 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
 
     sealed record Seen(Caller Caller, DateTimeOffset At);
 
+    // LocalServer has already checked the peer's account and elevation. Reporting updater
+    // state needs the canonical app's own image, not its incidental parents or person authority.
+    public bool IsUpdateReporter(IProtocolChannel channel) =>
+        channel is LocalChannel && Ancestry(channel).Processes.FirstOrDefault()?.Image is { } image
+        && Path.IsPathFullyQualified(image) && IsAppImage(image);
+
+    ProcessAncestry Ancestry(IProtocolChannel channel) =>
+        ancestryOf?.Invoke(channel) ?? (channel as LocalChannel)?.Peer?.Ancestry ?? ProcessAncestry.Unknown;
+
+    bool IsAppImage(string? image) => appImage is not null && image is not null
+        && string.Equals(Path.GetFullPath(image), Path.GetFullPath(appImage), StringComparison.OrdinalIgnoreCase);
+
     public Caller Classify(IProtocolChannel channel, bool fresh = false)
     {
         var now = clock.GetUtcNow();
         if (!fresh && seen.TryGetValue(channel, out var last) && now - last.At < MaxAge) { return last.Caller; }
-        var caller = Classify(ancestryOf?.Invoke(channel) ?? (channel as LocalChannel)?.Peer?.Ancestry ?? ProcessAncestry.Unknown);
+        var caller = Classify(Ancestry(channel));
         seen.AddOrUpdate(channel, new Seen(caller, now));
         return caller;
     }
@@ -89,12 +105,15 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
         {
             return new Caller(CallerKind.Other, $"{(AgentAncestry.FileName(self.Image) is { Length: > 0 } partial ? partial : "a process")} (pid {self.Id}), whose ancestry could not be read in full");
         }
-        if (appImage is not null && self.Image is { } image && string.Equals(Path.GetFullPath(image), Path.GetFullPath(appImage), StringComparison.OrdinalIgnoreCase))
+        if (IsAppImage(self.Image))
         {
             return new Caller(CallerKind.App, $"the {Product.App}");
         }
         if (hostImage is not null && self.Image is { } program && string.Equals(Path.GetFullPath(program), Path.GetFullPath(hostImage), StringComparison.OrdinalIgnoreCase))
         {
+            // The MCP shim (#7455) starts the host's server only for an agent above it; with none, it is nobody's command line.
+            if (chain.Count >= 2 && string.Equals(AgentAncestry.FileName(chain[1].Image), McpShimExecutable, StringComparison.OrdinalIgnoreCase))
+            { return new Caller(CallerKind.Other, $"the MCP shim (pid {chain[1].Id}) outside an agent session"); }
             // Shell image/console inheritance cannot distinguish a person from a script, so where it
             // matters the parent must be this desktop's own shell instance (id and start time).
             if (desktopShell is not null && (chain.Count < 2 || desktopShell() is not { StartedAt: not null } shell

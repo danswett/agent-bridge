@@ -13,6 +13,7 @@ public sealed partial class FleetList
 {
     // Under SecureChannel.MaxMessageBytes with room to spare, counted as the whole response.
     const int PageBytes = 60_000;
+    const int MaxPageRows = 256;
     static readonly TimeSpan PageLifetime = TimeSpan.FromSeconds(15);
     readonly ConditionalWeakTable<IProtocolChannel, HeldPages> held = new();
 
@@ -21,7 +22,7 @@ public sealed partial class FleetList
 
     internal sealed record Page(IReadOnlyList<FleetListSession> Sessions, IReadOnlyList<FleetListMachine> Machines, [property: JsonPropertyName("page")] PageInfo Info);
 
-    sealed record HeldPages(string Id, string Credential, long Taken, FleetRosterSnapshot Snapshot, IReadOnlyList<Page> Pages)
+    sealed record HeldPages(string Id, string Credential, long Taken, DateTimeOffset ObservedAt, FleetRosterSnapshot Snapshot, IReadOnlyList<Page> Pages)
     {
         public PageExpiry? Expiry { get; set; }
     }
@@ -78,37 +79,49 @@ public sealed partial class FleetList
         }
     }
 
-    async Task<object> PageAsync(IProtocolChannel channel, JsonElement page, bool withNames, AgentCredential caller, Laps laps, CancellationToken ct)
+    async Task<object> PageAsync(IProtocolChannel channel, JsonElement page, bool withNames, Reader caller, Laps laps, CancellationToken ct)
     {
         if (page.ValueKind != JsonValueKind.Object) { throw new InvalidOperationException("refused: fleet.list page must be an object"); }
         var clock = time ?? TimeProvider.System;
         if (!page.TryGetProperty("cursor", out var cursor))
         {
+            var size = MaxPageRows;
+            if (page.TryGetProperty("size", out var requested)
+                && (requested.ValueKind != JsonValueKind.Number || !requested.TryGetInt32(out size) || size is < 1 or > MaxPageRows))
+            { throw new InvalidOperationException($"refused: fleet.list page size must be an integer from 1 to {MaxPageRows}"); }
             var snapshot = await ReadAsync(ct);
             laps.Lap("read");
             var id = RandomNumberGenerator.GetHexString(16, lowercase: true);
-            var pages = Pack(id, snapshot.Machines, withNames, clock.GetUtcNow());
+            var observedAt = clock.GetUtcNow();
+            var pages = Pack(id, snapshot.Machines, withNames, observedAt, size);
             laps.Lap("project");
             HeldPages? taken = null;
             var first = snapshot.CompleteRead(() =>
             {
-                taken = new(id, caller.Id, clock.GetTimestamp(), snapshot, pages);
-                return Complete(caller, Recheck(taken.Pages[0], snapshot));
+                taken = new(id, caller.Key, clock.GetTimestamp(), observedAt, snapshot, pages);
+                return Complete(caller, Recheck(taken.Pages[0], snapshot, observedAt));
             });
             laps.Lap("complete");
             HoldPages(channel, taken!, clock);
             return first;
         }
+        if (page.TryGetProperty("size", out _))
+        { throw new InvalidOperationException("refused: fleet.list page size belongs on the first request, not a cursor"); }
         // A cursor is good only on the connection and credential that took the snapshot, and only briefly.
         var text = cursor.ValueKind == JsonValueKind.String ? cursor.GetString() : null;
         var kept = KeptPages(channel, clock);
-        var index = kept is null || kept.Credential != caller.Id ? -1
+        var index = kept is null || kept.Credential != caller.Key ? -1
             : Enumerable.Range(1, kept.Pages.Count - 1).FirstOrDefault(i => Cursor(kept.Id, i) == text, -1);
         if (index < 0) { throw new InvalidOperationException("refused: fleet.list page cursor is unknown or expired; ask for the first page again"); }
         // The same fence as the first read (own-account mode and account unchanged); a refusal ends the snapshot.
         try
         {
-            var next = kept!.Snapshot.CompleteRead(() => Complete(caller, Recheck(kept.Pages[index], kept.Snapshot)));
+            var next = kept!.Snapshot.CompleteRead(() =>
+            {
+                if (clock.GetElapsedTime(kept.Taken) >= PageLifetime)
+                { throw new InvalidOperationException("refused: fleet.list page cursor is unknown or expired; ask for the first page again"); }
+                return Complete(caller, Recheck(kept.Pages[index], kept.Snapshot, kept.ObservedAt));
+            });
             laps.Lap("complete");
             return next;
         }
@@ -117,24 +130,31 @@ public sealed partial class FleetList
 
     static string Cursor(string id, int index) => $"{id}.{index}";
 
-    Page Recheck(Page page, FleetRosterSnapshot snapshot) =>
-        page with { Machines = page.Machines.Zip(ProjectMachines(snapshot.Machines, (time ?? TimeProvider.System).GetUtcNow()),
-            (kept, current) => kept with { Health = current.Health is null ? null : kept.Health?.Fresh((time ?? TimeProvider.System).GetUtcNow()) }).ToList() };
+    Page Recheck(Page page, FleetRosterSnapshot snapshot, DateTimeOffset observedAt) =>
+        page with { Machines = page.Machines.Zip(ProjectMachines(snapshot.Machines, (time ?? TimeProvider.System).GetUtcNow(), observedAt),
+            (kept, current) => kept with
+            {
+                Health = current.Health is null ? null : kept.Health?.Fresh((time ?? TimeProvider.System).GetUtcNow()),
+                SessionsByState = current.SessionsByState,
+            }).ToList() };
 
-    // Keep fitting machines whole; split only oversized machines, retaining the unpaged order.
-    internal static IReadOnlyList<Page> Pack(string id, IReadOnlyList<FleetMachine> roster, bool withNames, DateTimeOffset now)
+    // Keep machines whole when both bounds permit; otherwise split their rows in the unpaged order.
+    internal static IReadOnlyList<Page> Pack(string id, IReadOnlyList<FleetMachine> roster, bool withNames, DateTimeOffset now, int pageSize = MaxPageRows)
     {
         var (sessions, machines) = Project(roster, withNames, now);
+        var widestMachines = machines.Select(m => m.SessionsByState is null ? m : m with
+        { SessionsByState = m.SessionsByState.ToDictionary(p => p.Key, _ => int.MaxValue) }).ToList();
         // Sized with the widest numbers and cursor, so filling them in later cannot grow a page.
         var widest = new PageInfo(id, int.MaxValue, int.MaxValue, int.MaxValue, Cursor(id, int.MaxValue));
-        var budget = PageBytes - ProtocolJson.ByteCount(new { re = long.MinValue, ok = true, result = (object)new Page([], machines, widest) });
+        var budget = PageBytes - ProtocolJson.ByteCount(new { re = long.MinValue, ok = true, result = (object)new Page([], widestMachines, widest) });
         if (budget < 0) { throw new InvalidOperationException("refused: fleet.list page machine summaries exceed the response budget"); }
         var cut = new List<List<FleetListSession>> { new() };
         var used = 0;
         void Append(List<FleetListSession> rows, int bytes)
         {
             if (bytes > budget) { throw new InvalidOperationException("refused: fleet.list page session exceeds the response budget"); }
-            if (cut[^1].Count > 0 && (long)used + 1 + bytes > budget) { cut.Add([]); used = 0; }
+            if (cut[^1].Count > 0 && (cut[^1].Count + rows.Count > pageSize || (long)used + 1 + bytes > budget))
+            { cut.Add([]); used = 0; }
             used += bytes + (cut[^1].Count > 0 ? 1 : 0);
             cut[^1].AddRange(rows);
         }
@@ -142,7 +162,7 @@ public sealed partial class FleetList
         {
             var rows = machine.ToList();
             var bytes = ProtocolJson.ByteCount(rows) - 2;
-            if (bytes <= budget) { Append(rows, bytes); }
+            if (rows.Count <= pageSize && bytes <= budget) { Append(rows, bytes); }
             else { foreach (var row in rows) { Append([row], ProtocolJson.ByteCount(row)); } }
         }
         return cut.Select((rows, i) => new Page(rows, machines, new(id, i, cut.Count, sessions.Count, i + 1 < cut.Count ? Cursor(id, i + 1) : null))).ToList();

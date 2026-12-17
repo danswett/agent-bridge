@@ -97,6 +97,87 @@ public sealed partial class FleetListTests
         Assert.Equal(3, Directory.EnumerateFiles(Path.Combine(root, "audit"), "agents-*.jsonl").SelectMany(File.ReadAllLines).Count(l => l.Contains("fleet.list")));
     }
 
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Bounded_pages_keep_the_original_rows_when_sessions_are_inserted_or_removed(bool insert)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var sessions = Enumerable.Range(0, 7).Select(i => new FleetSession($"node-{i}", $"session {i}", "working", Started)).ToList();
+        roster.Machines = [new FleetMachine(Device, true, sessions)];
+        var expected = sessions.Select(s => s.Node).ToArray();
+        var op = PagingOp(); var chan = Hello(AgentProtocol.ScopeRead);
+        var first = await List(op, chan, """{"include":"content","page":{"size":2}}""");
+        Assert.Equal(2, first.GetProperty("sessions").GetArrayLength());
+        var cursor = first.GetProperty("page").GetProperty("next").GetString()!;
+        if (insert)
+        {
+            sessions.Insert(0, new FleetSession("inserted-before", "new", "idle", Started));
+            sessions.Insert(5, new FleetSession("inserted-after", "new", "idle", Started));
+        }
+        else
+        {
+            sessions.RemoveAt(0);
+            sessions.RemoveAt(3);
+        }
+        var pages = new List<JsonElement> { first };
+        while (pages[^1].GetProperty("page").GetProperty("next").GetString() is { } next)
+        {
+            pages.Add(await List(op, chan, Next(next)));
+        }
+        Assert.Equal(4, pages.Count);
+        Assert.All(pages, p =>
+        {
+            Assert.InRange(p.GetProperty("sessions").GetArrayLength(), 1, 2);
+            Assert.InRange(MessageBytes(p), 1, 60_000);
+            Assert.Equal(7, p.GetProperty("page").GetProperty("rows").GetInt32());
+            Assert.Equal(first.GetProperty("page").GetProperty("snapshot").GetString(), p.GetProperty("page").GetProperty("snapshot").GetString());
+        });
+        Assert.Equal(expected, pages.SelectMany(p => p.GetProperty("sessions").EnumerateArray()).Select(s => s.GetProperty("node").GetString()));
+        Assert.Equal(pages[1].GetRawText(), (await List(op, chan, Next(cursor))).GetRawText());
+        Assert.Single(roster.SeenFresh);
+    }
+
+    [Theory, InlineData("0"), InlineData("-1"), InlineData("257"), InlineData("1.5"), InlineData("\"2\""), InlineData("null")]
+    public async Task An_invalid_page_size_is_refused_before_reading_the_roster(string size)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await Refused(PagingOp(), Hello(AgentProtocol.ScopeRead), """{"page":{"size":""" + size + "}}");
+        Assert.Empty(roster.SeenFresh);
+    }
+
+    [Fact]
+    public async Task A_cursor_cannot_change_the_held_page_size()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        roster.Machines = BigFleet();
+        var op = PagingOp(); var chan = Hello(AgentProtocol.ScopeRead);
+        var first = await List(op, chan, """{"page":{"size":1}}""");
+        var cursor = first.GetProperty("page").GetProperty("next").GetString()!;
+        await Refused(op, chan, JsonSerializer.Serialize(new { page = new { cursor, size = 2 } }));
+        Assert.Single((await List(op, chan, Next(cursor))).GetProperty("sessions").EnumerateArray());
+    }
+
+    [Fact]
+    public void The_default_page_bound_splits_a_machine_even_when_its_rows_fit_the_byte_budget()
+    {
+        var sessions = Enumerable.Range(0, 257).Select(i => new FleetSession($"node-{i}", null, "idle", Started)).ToList();
+        var pages = FleetList.Pack("fixture", [new FleetMachine(Device, true, sessions)], false, Started);
+        Assert.Equal([256, 1], pages.Select(p => p.Sessions.Count));
+        Assert.Equal(sessions.Select(s => s.Node), pages.SelectMany(p => p.Sessions).Select(s => s.Node));
+        Assert.All(pages, p => Assert.InRange(ProtocolJson.ByteCount(new { re = long.MinValue, ok = true, result = p }), 1, 60_000));
+    }
+
+    [Fact]
+    public void Whole_machine_groups_cannot_exceed_the_remaining_row_budget()
+    {
+        var sessions = Enumerable.Range(0, 4).Select(i => new FleetSession($"node-{i}", null, "idle", Started)).ToList();
+        var pages = FleetList.Pack("fixture", [
+            new FleetMachine(Device, true, sessions.Take(2).ToList()),
+            new FleetMachine(OtherDevice, true, sessions.Skip(2).ToList()),
+        ], false, Started, pageSize: 3);
+        Assert.Equal([2, 2], pages.Select(p => p.Sessions.Count));
+        Assert.Equal(sessions.Select(s => s.Node), pages.SelectMany(p => p.Sessions).Select(s => s.Node));
+    }
+
     [Fact]
     public async Task A_cursor_expires_fifteen_seconds_after_the_first_page()
     {
@@ -108,6 +189,69 @@ public sealed partial class FleetListTests
         await List(op, chan, Next(next));
         time.Elapsed = TimeSpan.FromSeconds(15);
         await Refused(op, chan, Next(next));
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
+    public async Task A_cursor_expiring_while_entering_its_completion_fence_is_refused()
+    {
+        roster.Machines = BigFleet();
+        var time = new StepTime();
+        var expire = false;
+        roster.Completion = build =>
+        {
+            if (expire) { time.Elapsed = TimeSpan.FromSeconds(15); }
+            return build();
+        };
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var next = (await List(op, chan, First)).GetProperty("page").GetProperty("next").GetString()!;
+        time.Elapsed = TimeSpan.FromSeconds(14.9);
+        expire = true;
+
+        await Refused(op, chan, Next(next));
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
+    public async Task A_fresh_cursor_refuses_a_changed_local_view_and_discards_the_held_snapshot()
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);
+        var frame = JsonSerializer.SerializeToElement(new
+        {
+            machine = "M",
+            online = true,
+            record = new
+            {
+                epoch = "0123456789abcdef",
+                seq = 1,
+                at = Started,
+                sessions = Enumerable.Range(0, 2).Select(i => new
+                {
+                    node = $"node-{i}",
+                    state = "idle",
+                    since = Started,
+                }),
+            },
+        });
+        var connection = new LocalFleetRegistryTests.Connection
+        {
+            RegistrySnapshot = new("0123456789abcdef", 1, [frame]),
+            Snapshot = new([new("M", "machine", "host", Started)], []),
+        };
+        var local = new RelayFleetRoster(time: time);
+        local.AttachRegistry(connection);
+        var op = new FleetList(store, local, time, new AgentAuditLog(root));
+        var chan = Hello(AgentProtocol.ScopeRead);
+        var first = await List(op, chan, """{"page":{"size":1}}""");
+        var next = first.GetProperty("page").GetProperty("next").GetString()!;
+        connection.RegistrySnapshot = new("0123456789abcdef", 2, [frame]);
+        connection.Registry();
+        await List(op, chan, Next(next));
+
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            op.HandleAsync(chan, Body(JsonSerializer.Serialize(new { fresh = true, page = new { cursor = next } }))));
+        Assert.Contains("still being published", refusal.Message);
+        await Refused(op, chan, Next(next));
+        Assert.Equal(1, (await List(op, chan, """{"fresh":true,"page":{"size":1}}"""))
+            .GetProperty("sessions").GetArrayLength());
     }
 
     [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]

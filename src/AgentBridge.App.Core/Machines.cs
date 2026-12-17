@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -157,6 +158,8 @@ public interface IFleetLink : IAsyncDisposable
     (IReadOnlyList<FleetHost> Hosts, IReadOnlyList<KnownMachine>? Offline) Snapshot => (Hosts, Offline);
     // Asks the relay to forget one of them: null when it has, or why not (OfflineMachineViewModel.Explain).
     Task<string?> ForgetAsync(string machineId, CancellationToken ct) => Task.FromResult<string?>("unsupported");
+    // The account's role seats (seat-read's seats, RoleSeats.HoldersFrom); null from a relay that keeps none, or none at all.
+    Task<JsonElement?> SeatsAsync(CancellationToken ct) => Task.FromResult<JsonElement?>(null);
 
     // A folder-trust answer (launch.trust.answer), signed by this app as a person's device for the
     // machine asking (machinePublic, whose device id is machine), for exactly that question, choice
@@ -170,6 +173,8 @@ public interface IFleetLink : IAsyncDisposable
     // shown, and what the confirmation showed (accept, null on a quiet machine). uncheckedPolicy:
     // the person confirmed PolicyLine (#3307). Null when it cannot be signed now. None in a stand-in.
     SignedCommand? SignUpdateNow(byte[]? machinePublic, string machine, string release, UpdateBusy? accept, string request, bool uncheckedPolicy = false) => null;
+    // A manage.agents.set press (Phase 1, #6382), signed as for SignTrust, for that machine alone with those args. None in a stand-in.
+    SignedCommand? SignAgents(byte[]? machinePublic, string machine, JsonElement args, string request) => null;
     // This app's own device id on the relay, which a machine approves to answer folder-trust
     // questions from; and the people's devices (the PWA, this app elsewhere) the relay lists now.
     string? DeviceId => null;
@@ -271,8 +276,39 @@ public sealed class Fleet : IAsyncDisposable
         if (signed is not null) { main.MachineOf(machine)?.NowPresses.Add(request); }
         return signed;
     }
+    public SignedCommand? SignAgents(byte[]? machinePublic, string machine, JsonElement args, string request) => link.SignAgents(machinePublic, machine, args, request);
     public string? DeviceId => link.DeviceId;
     public IReadOnlyList<FleetHost> People => link.People;
+
+    // How long after a change that may move a role's seat (the link coming up, a session started or gone) the seats
+    // are read again: a burst of them reads once. A seat taken by a successor moves the role's row to it.
+    public static readonly TimeSpan SeatsDelay = TimeSpan.FromSeconds(1);
+    bool seatsUp;
+    bool seatsDue;
+
+    // On the UI thread.
+    public void ReadSeatsSoon()
+    {
+        if (disposed || !seatsUp || seatsDue) { return; }
+        seatsDue = true;
+        _ = ReadSeatsAsync();
+    }
+
+    async Task ReadSeatsAsync()
+    {
+        JsonElement? seats = null;
+        try
+        {
+            await Task.Delay(SeatsDelay, time).ConfigureAwait(false);
+            // Due again from here: a change while the seats are read reads them once more after.
+            ui.Post(() => seatsDue = false);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            seats = await link.SeatsAsync(cts.Token).ConfigureAwait(false);
+        }
+        // A read that fails leaves the holders as they were; the next change reads again.
+        catch (Exception) { ui.Post(() => seatsDue = false); return; }
+        if (seats is { } s) { ui.Post(() => { if (!disposed) { main.SetRoleHolders(RoleSeats.HoldersFrom(s)); } }); }
+    }
 
     // This machine's own host reached through the relay, as a device reaches it, for what the pipe
     // does not carry: a session transfer is only ever launched on a channel through the relay
@@ -331,6 +367,8 @@ public sealed class Fleet : IAsyncDisposable
         var from = link.AccountId;
         var hosts = present.Where(h => h.Id != me).ToDictionary(h => h.Id, StringComparer.Ordinal);
         if (link.Account != now || link.State != state) { return; }
+        var up = state == FleetState.Connected;
+        if (up != seatsUp || now != account) { seatsUp = up; if (up) { ReadSeatsSoon(); } }
         var presence = string.Join(',', present.Select(h => h.Id).Order(StringComparer.Ordinal));
         if (presence != Presence) { Presence = presence; PresenceChanged?.Invoke(); }
         // The account's machines changed (one came or went, was added or forgotten): a host that
@@ -570,6 +608,15 @@ public sealed class RelayFleetLink : IFleetLink
     public async Task<string?> ForgetAsync(string machineId, CancellationToken ct) =>
         current is { } c ? await c.Relay.ForgetAsync(machineId, ct) : "unreachable";
 
+    // As a person's device, which may read every seat of its account (RoleSeatIngress).
+    public async Task<JsonElement?> SeatsAsync(CancellationToken ct)
+    {
+        if (current is not { } c || !c.Relay.Capabilities.Contains(RoleSeats.Capability)) { return null; }
+        var r = await c.Relay.SeatRequestAsync(id => new { t = "seat-read", id }, ct);
+        if (r.TryGetProperty("error", out var e) && e.ValueKind != JsonValueKind.Null) { return null; }
+        return r.TryGetProperty("seats", out var seats) ? seats : null;
+    }
+
     public IReadOnlyList<FleetHost> People => current is { } c
         ? [.. c.Relay.Presence.Where(p => p.Kind is "pwa" or "app").Select(p => new FleetHost(p.Id, p.Name))]
         : [];
@@ -675,7 +722,7 @@ public sealed class RelayFleetLink : IFleetLink
                 catch (OperationCanceledException) { break; }
                 continue;
             }
-            await WaitAsync(backoff.Next(endedWith, endedWhy), ct);
+            await WaitAsync(backoff.Next(), ct);
         }
     }
 
@@ -782,6 +829,9 @@ public sealed class RelayFleetLink : IFleetLink
         machinePublic is { } k && Wire.DeviceId(k) == machine
             ? Transfers.SignUpdateNow(key, k, release, accept, DateTimeOffset.UtcNow, request, uncheckedPolicy)
             : null;
+
+    public SignedCommand? SignAgents(byte[]? machinePublic, string machine, JsonElement args, string request) =>
+        machinePublic is { } k && Wire.DeviceId(k) == machine ? Transfers.SignAgents(key, k, args, DateTimeOffset.UtcNow, request) : null;
 
     public async ValueTask DisposeAsync()
     {

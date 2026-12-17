@@ -16,11 +16,11 @@ public sealed class MergeStallAlarmTests
     {
         public readonly Dictionary<string, AlarmWindow> Windows = [];
         public bool Fail;
-        public T Update<T>(string key, Func<AlarmWindow?, (AlarmWindow State, T Result)> change)
+        public T Update<T>(string key, Func<AlarmWindow?, (AlarmWindow? State, T Result)> change)
         {
             var next = change(Windows.GetValueOrDefault(key));
             if (Fail) throw new IOException("store unavailable");
-            Windows[key] = next.State;
+            if (next.State is not null) Windows[key] = next.State;
             return next.Result;
         }
     }

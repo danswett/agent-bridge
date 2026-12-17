@@ -19,18 +19,42 @@ public sealed class LaneDeliveryFlagTests : IDisposable
         return AgentMessagingSettings.Read(doc.RootElement).Settings.LaneDelivery;
     }
 
+    // #6160: beta messaging is on by default (#5879), so an upgraded host whose config never named the key gets the host queue
+    // a fresh install gets; only a person's explicit false, or messaging itself off, keeps it off.
     [Theory]
     [InlineData(null)]
     [InlineData("{}")]
     [InlineData("""{"remote":"own-account"}""")]
-    public void Lane_delivery_is_off_unless_the_key_is_set(string? json) => Assert.False(Lane(json));
+    [InlineData("""{"scope":"same-person"}""")]
+    [InlineData("""{"laneDelivery":true}""")]
+    public void Lane_delivery_is_on_when_messaging_is_on_and_the_key_is_absent_or_true(string? json) => Assert.True(Lane(json));
+
+    [Theory]
+    [InlineData("""{"laneDelivery":false}""")]
+    [InlineData("""{"remote":"own-account","laneDelivery":false}""")]
+    [InlineData("""{"remote":"off"}""")]
+    [InlineData("""{"scope":"off","laneDelivery":true}""")]
+    [InlineData("""{"remote":"off","laneDelivery":true}""")]
+    public void Lane_delivery_is_off_when_the_person_set_it_false_or_messaging_is_off(string json) => Assert.False(Lane(json));
 
     [Fact]
-    public void Lane_delivery_is_on_only_with_an_explicit_own_account_remote_and_a_true_value()
+    public void An_upgraded_profile_whose_config_never_named_the_key_has_lane_delivery_on_with_no_write()
     {
-        Assert.True(Lane("""{"remote":"own-account","laneDelivery":true}"""));
-        Assert.False(Lane("""{"laneDelivery":true}"""));
-        Assert.False(Lane("""{"remote":"off","laneDelivery":true}"""));
+        var config = Path.Combine(root, HostSettings.FileName);
+        Assert.True(HostSettings.CurrentAgentMessaging(root).LaneDelivery);
+        const string json = """{"version":1,"name":"kept","agentMessaging":{"allowAllTargets":false}}""";
+        File.WriteAllText(config, json);
+        Assert.True(HostSettings.CurrentAgentMessaging(root).LaneDelivery);
+        Assert.Equal(json, File.ReadAllText(config));
+    }
+
+    [Fact]
+    public void A_section_with_a_problem_and_no_remote_or_scope_keeps_lane_delivery_off()
+    {
+        using var doc = JsonDocument.Parse("""{"allowAllTargetSessions":"s"}""");
+        var (settings, problems) = AgentMessagingSettings.Read(doc.RootElement);
+        Assert.NotEmpty(problems);
+        Assert.False(settings.LaneDelivery);
     }
 
     [Theory]

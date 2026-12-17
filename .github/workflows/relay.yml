@@ -1,12 +1,13 @@
 name: Relay deploy
 
 # Builds the relay image once per commit, rolls it onto staging, smoke-tests it there, and
-# then automatically deploys it to production. Failed production smoke restores the validated
+# deploys it to production on the 4-hour train or a dispatch (gate, below). Failed production smoke restores the validated
 # digest it replaced, smoke-tests the restored version, and leaves the run failed.
 # Manual rollback remains a workflow_dispatch to a digest production ran before (infra/rollback-target.sh).
 # No long-lived Azure secret is stored anywhere: every job that touches Azure signs in with GitHub
 # OIDC, and each environment has its own principal with rights over its own app only.
-# Infra itself (infra/) is applied by a person with infra/deploy.ps1; see docs/relay-deploy.md.
+# Infra itself (infra/) is applied by infra-deploy.yml (staging on merge, production by hand with approval), and by a person
+# with infra/deploy.ps1 for what that doesn't cover; see docs/relay-deploy.md.
 on:
   push:
     branches: [main]
@@ -29,6 +30,9 @@ on:
       - 'infra/**'
       - 'nuget.config'
       - '.github/workflows/relay.yml'
+  # The train: production follows it, never a push (gate, below).
+  schedule:
+    - cron: '23 */4 * * *'
   workflow_dispatch:
     inputs:
       rollback_to:
@@ -41,6 +45,12 @@ on:
 # the templates, mint an Azure OIDC token too (#360).
 permissions:
   contents: read
+
+# Main's train and deploy dispatches run one at a time, end to end, so a later one's gate reads the version
+# the earlier one deployed, never the same stale one. A push, pull request or rollback is never held.
+concurrency:
+  group: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && inputs.rollback_to == '') && 'relay-train' || format('relay-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 env:
   RESOURCE_GROUP: rg-agent-bridge-relay
@@ -62,6 +72,8 @@ jobs:
           persist-credentials: false
       - name: A rollback goes only to an image production ran before
         run: bash infra/test-rollback-target.sh
+      - name: infra-deploy.yml applies only the target's own resources, behind its what-if
+        run: bash infra/test-ci-apply.sh
       - name: Production's relay gets its Application Insights connection string from infra
         run: |
           az bicep install
@@ -70,6 +82,45 @@ jobs:
           az bicep install
           az bicep build -f infra/main.bicep --stdout > /dev/null
           az bicep build-params -f infra/regions/westus2.bicepparam --stdout > /dev/null
+
+  # Owner ruling Dec 12 (17:1x PT): every production rollout drops each connected host (1012), and a
+  # push touching Transport (shared with the host) rolled it nine times that day. So production
+  # follows the 4-hour train or a dispatch, never a push, and only when a path above changed since
+  # the commit production reports on its public /healthz. A push still builds, scans and stages.
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      deploy: ${{ steps.gate.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          HEALTHZ: https://agent-bridge-relay.icyflower-4f71155d.westus2.azurecontainerapps.io/healthz
+        run: |
+          set -euo pipefail
+          case "$EVENT" in
+            schedule|workflow_dispatch) ;;
+            *) echo "deploy=false" >> "$GITHUB_OUTPUT"; echo "Production waits for the train ($EVENT)."; exit 0 ;;
+          esac
+          running=$(curl -fsS --max-time 20 "$HEALTHZ" | sed -n 's/.*"version":"\([0-9a-f]\{40\}\)".*/\1/p') || running=""
+          # Unreadable, or not a commit here: production's version is unknown, so this one deploys.
+          if [ -z "$running" ] || ! git cat-file -e "$running^{commit}" 2> /dev/null; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"; echo "Production's version is unknown here; deploying $GITHUB_SHA."; exit 0
+          fi
+          if git diff --quiet "$running" "$GITHUB_SHA" -- src/AgentBridge.Relay src/AgentBridge.Transport \
+            tools/AgentBridge.RelaySmoke infra nuget.config .github/workflows/relay.yml; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"; echo "No relay change since production's $running."
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"; echo "Relay changes since production's $running; deploying $GITHUB_SHA."
+          fi
 
   build:
     # RELAY_DEPLOY (a repository variable) is set once Azure and OIDC are configured; a fresh
@@ -87,8 +138,9 @@ jobs:
       vars.RELAY_DEPLOY == 'true' && inputs.rollback_to == '' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
       github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' &&
-      !startsWith(github.head_ref || github.ref_name, 'dependabot/')
-    needs: infra
+      !startsWith(github.head_ref || github.ref_name, 'dependabot/') &&
+      (github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' || needs.gate.outputs.deploy == 'true')
+    needs: [infra, gate]
     runs-on: ubuntu-latest
     environment: staging
     permissions:
@@ -208,9 +260,11 @@ jobs:
       name: staging
       url: ${{ steps.roll.outputs.url }}
     concurrency:
-      # One rollout at a time on the shared staging app; a newer one waits, never cancels.
+      # One rollout at a time on the shared staging app; a newer one waits, never cancels. queue: max
+      # keeps every waiting one: a push's staging must never replace a waiting train's, which production needs.
       group: relay-staging
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       id-token: write # azure/login's OIDC sign-in
@@ -249,8 +303,8 @@ jobs:
             --relay "$RELAY_URL" --origin "$PWA_ORIGIN" --expect-version "$GITHUB_SHA" --expect-push --expect-blobs --wait 300
 
   production:
-    needs: [build, staging]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [build, staging, gate]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.gate.outputs.deploy == 'true'
     runs-on: ubuntu-latest
     # Main only; no required reviewer (owner decision Dec 1, 2026, 10:51 PT).
     environment:

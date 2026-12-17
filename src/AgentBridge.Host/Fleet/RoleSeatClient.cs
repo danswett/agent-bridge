@@ -1,0 +1,211 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using AgentBridge.Transport;
+
+namespace AgentBridge.Host.Fleet;
+
+// The host's side of roleSeatsV1 (#6866 step 4): a session launched into a catalog role claims that role's seat, opening it if
+// it does not exist yet (owner, Dec 12), and this client renews the binding every 20 seconds, inside the 60-second lease, until
+// the session ends. It answers "unavailable" while there is no relay offering roleSeatsV1. A claim is refused "not-allowed"
+// until this host's published registry carries the session, so the launch hook retries it after publication. A binding is
+// given up only when it is lost for good (stale, closed, killed) or when no renewal has succeeded for a whole lease; a
+// "not-allowed" renewal (the registry not yet republished after a reconnect) is retried, never treated as loss.
+public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
+{
+    public const string Capability = "roleSeatsV1";
+    public static readonly TimeSpan RenewEvery = TimeSpan.FromSeconds(20);
+    // The relay's seat lease (RoleSeatRegistry.Lease).
+    public static readonly TimeSpan Lease = TimeSpan.FromSeconds(60);
+    // The relay answers at most this many seat requests in flight per connection; more are refused unavailable at once.
+    const int MaxInFlight = 2;
+
+    // Ending: seat-end was asked for and not yet confirmed; it is no longer renewed, and EndAsync retries it.
+    // RenewSent: the renewal in flight. MaybeRenewedAt: when the latest renewal whose outcome stayed unknown (no reply, or
+    // "unknown") came back; it may have extended the relay's lease up to then, and a later refusal does not undo that.
+    sealed record Binding(string RoleId, string SessionId, string ActivationId, int Epoch, DateTimeOffset RenewedAt, bool Ending = false,
+        DateTimeOffset? RenewSent = null, DateTimeOffset? MaybeRenewedAt = null)
+    {
+        // A whole lease has passed since the last renewal that did or may have reached the relay.
+        public bool Lapsed(DateTimeOffset now) =>
+            now - new[] { RenewedAt, RenewSent ?? RenewedAt, MaybeRenewedAt ?? RenewedAt }.Max() >= Lease;
+    }
+
+    readonly ConcurrentDictionary<string, Binding> held = new(StringComparer.Ordinal);
+    // Claim and end of one role run one at a time, so an end waits for a claim in flight and then ends what it bound.
+    readonly ConcurrentDictionary<string, SemaphoreSlim> gates = new(StringComparer.Ordinal);
+    readonly SemaphoreSlim inFlight = new(MaxInFlight, MaxInFlight);
+    int renewing;
+    readonly TimeProvider time;
+    readonly Action<string>? log;
+    readonly ITimer timer;
+    // Test seam: answers a request in place of the relay connection.
+    readonly Func<Func<long, object>, CancellationToken, Task<JsonElement?>>? send;
+    RelayClient? relay;
+
+    public RoleSeatClient(TimeProvider? time = null, Action<string>? log = null) : this(time, log, null) { }
+
+    internal RoleSeatClient(TimeProvider? time, Action<string>? log, Func<Func<long, object>, CancellationToken, Task<JsonElement?>>? send)
+    {
+        this.time = time ?? TimeProvider.System;
+        this.log = log;
+        this.send = send;
+        timer = this.time.CreateTimer(_ => _ = RenewAllAsync(), null, RenewEvery, RenewEvery);
+    }
+
+    public void Attach(RelayClient? connection) => Volatile.Write(ref relay, connection);
+
+    public async Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default)
+    {
+        var roleId = RoleSeatId.For(roleName);
+        var gate = Gate(roleId);
+        await gate.WaitAsync(ct);
+        try { return await ClaimLockedAsync(roleId, roleClass, sessionId, activationId, ct); }
+        catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { return new("unavailable", roleId, 0); }
+        finally { gate.Release(); }
+    }
+
+    SemaphoreSlim Gate(string roleId) => gates.GetOrAdd(roleId, _ => new SemaphoreSlim(1, 1));
+
+    async Task<SeatClaim> ClaimLockedAsync(string roleId, string roleClass, string sessionId, string activationId, CancellationToken ct)
+    {
+        var opened = await RequestAsync(id => new { t = "seat-open", id, roleId, roleClass }, ct);
+        if (Error(opened) is { } refused) { return new(refused, roleId, 0); }
+        // A claim names the epoch it saw; a race with another claim or a removal is stale, so read and try once more.
+        for (var attempt = 0; ; attempt++)
+        {
+            var read = await RequestAsync(id => new { t = "seat-read", id, roleId }, ct);
+            if (Error(read) is { } unread) { return new(unread, roleId, 0); }
+            var seat = read!.Value.GetProperty("seat");
+            var epoch = seat.GetProperty("holderEpoch").GetInt32();
+            var binding = seat.GetProperty("binding");
+            if (binding.GetProperty("state").GetString() == "active" && binding.GetProperty("holderSessionId").GetString() == sessionId
+                && binding.GetProperty("activationId").GetString() == activationId)
+            {
+                // Adopted only if this host can renew it: the relay checks that this host claimed it and still hosts the session.
+                var renewed = await RequestAsync(id => new { t = "seat-renew", id, roleId, epoch, holderSessionId = sessionId, activationId }, ct);
+                if (Error(renewed) is { } foreign) { return new(foreign, roleId, 0); }
+                held[roleId] = new(roleId, sessionId, activationId, epoch, time.GetUtcNow());
+                return new(null, roleId, epoch);
+            }
+            var claimed = await RequestAsync(id => new { t = "seat-claim", id, roleId, epoch, holderSessionId = sessionId, activationId }, ct);
+            if (Error(claimed) is not { } failed)
+            {
+                var now = claimed!.Value.GetProperty("seat").GetProperty("holderEpoch").GetInt32();
+                held[roleId] = new(roleId, sessionId, activationId, now, time.GetUtcNow());
+                return new(null, roleId, now);
+            }
+            if (failed != "stale" || attempt == 1) { return new(failed, roleId, 0); }
+        }
+    }
+
+    // Who holds the role now, by the relay's store time; the holder's host is never shown (resolve it from the fleet registry).
+    public async Task<SeatHolder> ReadAsync(string roleName, CancellationToken ct = default)
+    {
+        var roleId = RoleSeatId.For(roleName);
+        var read = await RequestAsync(id => new { t = "seat-read", id, roleId }, ct);
+        if (Error(read) is { } refused) { return new(refused, roleId, null, 0); }
+        try
+        {
+            var seat = read!.Value.GetProperty("seat");
+            var binding = seat.GetProperty("binding");
+            return new(null, roleId, binding.GetProperty("state").GetString() == "active" ? binding.GetProperty("holderSessionId").GetString() : null,
+                seat.GetProperty("holderEpoch").GetInt32());
+        }
+        catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { return new("unavailable", roleId, null, 0); }
+    }
+
+    // The session ended: its binding is removed (seat-end). Until the relay confirms it (or the binding is gone for good), the
+    // binding is kept, no longer renewed, so calling EndAsync again retries the end rather than answering stale.
+    public async Task<string?> EndAsync(string roleName, string sessionId, CancellationToken ct = default)
+    {
+        var roleId = RoleSeatId.For(roleName);
+        var gate = Gate(roleId);
+        await gate.WaitAsync(ct);
+        try
+        {
+            if (!held.TryGetValue(roleId, out var b) || b.SessionId != sessionId) { return "stale"; }
+            Change(b, current => current with { Ending = true });
+            var error = Error(await RequestAsync(id => new { t = "seat-end", id, roleId, epoch = b.Epoch, holderSessionId = b.SessionId, activationId = b.ActivationId }, ct));
+            Change(b, current => error is null or "stale" or "closed" or "killed" || current.Lapsed(time.GetUtcNow()) ? null : current);
+            return error;
+        }
+        finally { gate.Release(); }
+    }
+
+    internal async Task RenewAllAsync()
+    {
+        // One pass at a time: a slow relay never stacks renewals. Within a pass the seats renew concurrently, bounded by the
+        // relay's in-flight cap, so one slow reply does not use up another seat's lease.
+        if (Interlocked.Exchange(ref renewing, 1) == 1) { return; }
+        try
+        {
+            // An end never confirmed is forgotten once its lease has passed: the relay has expired the binding by then.
+            foreach (var b in held.Values.Where(b => b.Ending)) { Change(b, current => current.Lapsed(time.GetUtcNow()) ? null : current); }
+            await Task.WhenAll(held.Values.Where(b => !b.Ending).Select(RenewAsync));
+        }
+        finally { Volatile.Write(ref renewing, 0); }
+    }
+
+    async Task RenewAsync(Binding b)
+    {
+        // Timed when handed to the connection, not when queued behind the in-flight limit.
+        var started = default(DateTimeOffset);
+        var (reply, sent) = await SendAsync(id => new { t = "seat-renew", id, roleId = b.RoleId, epoch = b.Epoch, holderSessionId = b.SessionId, activationId = b.ActivationId }, default,
+            () => { started = time.GetUtcNow(); Change(b, current => current with { RenewSent = started }); });
+        var error = Error(reply);
+        var now = time.GetUtcNow();
+        // Sent and unanswered, or answered unknown, may still have renewed at the relay: keep counting it. A refusal, or a request
+        // that never left, did not.
+        var ambiguous = sent && reply is null || error == "unknown";
+        // A renewal that succeeded counts even if the binding began ending meanwhile: the relay's lease was extended.
+        if (error is null) { Change(b, current => current with { RenewedAt = now, RenewSent = null }); return; }
+        // Lost for good: another holder or a removal, the seat closed, or the account killed. A refusal that can pass (not-allowed
+        // while the registry is republished, unavailable, busy) is retried until a whole lease has gone without a renewal.
+        if (Change(b, current => current with
+            {
+                RenewSent = null,
+                // The relay sets a renewed lease from when it processes the request, at the latest when its outcome came back.
+                MaybeRenewedAt = ambiguous && (current.MaybeRenewedAt is not { } maybe || maybe < now) ? now : current.MaybeRenewedAt,
+            } is var next && (error is "stale" or "closed" or "killed" || next.Lapsed(now)) ? null : next) is null)
+        { log?.Invoke($"role seat: binding lost ({error})"); }
+    }
+
+    // Applies change to the role's current binding if it is still the same binding (role, session, activation, epoch), retrying
+    // against concurrent updates; null removes it. Returns the binding as left, or null when it is gone or was replaced.
+    Binding? Change(Binding same, Func<Binding, Binding?> change)
+    {
+        while (held.TryGetValue(same.RoleId, out var current) && current.SessionId == same.SessionId
+            && current.ActivationId == same.ActivationId && current.Epoch == same.Epoch)
+        {
+            var next = change(current);
+            if (next is null ? held.TryRemove(new(same.RoleId, current)) : next == current || held.TryUpdate(same.RoleId, next, current)) { return next; }
+        }
+        return null;
+    }
+
+    async Task<JsonElement?> RequestAsync(Func<long, object> message, CancellationToken ct) => (await SendAsync(message, ct)).Reply;
+
+    // Sent: the request was handed to a connection, so a missing reply leaves its outcome unknown.
+    async Task<(JsonElement? Reply, bool Sent)> SendAsync(Func<long, object> message, CancellationToken ct, Action? handedOff = null)
+    {
+        await inFlight.WaitAsync(ct);
+        var sent = false;
+        try
+        {
+            if (send is not null) { sent = true; handedOff?.Invoke(); return (await send(message, ct), true); }
+            if (Volatile.Read(ref relay) is not { } r || !r.Capabilities.Contains(Capability)) { return (null, false); }
+            sent = true;
+            handedOff?.Invoke();
+            return (await r.SeatRequestAsync(message, ct), true);
+        }
+        catch (Exception e) when (e is TimeoutException or IOException or System.Net.WebSockets.WebSocketException or ObjectDisposedException
+            || e is OperationCanceledException && !ct.IsCancellationRequested) { return (null, sent); }
+        finally { inFlight.Release(); }
+    }
+
+    // A seat-result always carries error, null or a code; anything else is not a confirmation of anything.
+    static string? Error(JsonElement? reply) => reply is not { ValueKind: JsonValueKind.Object } r || !r.TryGetProperty("error", out var e) ? "unavailable"
+        : e.ValueKind switch { JsonValueKind.Null => null, JsonValueKind.String => e.GetString(), _ => "unavailable" };
+
+    public void Dispose() => timer.Dispose();
+}

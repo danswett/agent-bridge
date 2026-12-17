@@ -38,6 +38,13 @@ public static class AgentCommands
         {
             // L6: no pipe needed. The running host reads the epoch file afresh, stops its sends and tells the other hosts.
             var epoch = new Lite.LiteKill(folder, error.WriteLine).Kill();
+            // The running host pushes only the saved epoch, so an unsaved one would tell no other machine.
+            if (Lite.LiteKill.RecordedEpoch(folder) < epoch)
+            {
+                var here = Lite.LiteKill.IsOn(folder) ? "messaging is still on here; set agentMessaging.remote off" : "this machine is off";
+                error.WriteLine($"agent-bridge-host: kill epoch {epoch} could not be saved, so no other machine will be told; {here}, then fix the folder and run the kill again");
+                return 1;
+            }
             // The running host stays off only through the setting, so a failed write is a failed kill here.
             if (Lite.LiteKill.IsOn(folder)) { error.WriteLine($"agent-bridge-host: kill epoch {epoch} saved, but agentMessaging.remote is still on; set it off"); return 1; }
             output.WriteLine($"own-agents messaging killed on this machine (epoch {epoch}); turning it on again takes config set agentMessaging.remote own-account here.");

@@ -180,6 +180,14 @@ public sealed class TestRelay : IAsyncDisposable
         return self;
     }
 
+    // roleSeatsV1 on over an in-memory seat table, for host-side tests that cannot reach the relay's internals.
+    public static Task<TestRelay> StartWithSeatsAsync() => StartAsync(o =>
+    {
+        o.TokenKey = Convert.ToBase64String(new byte[32]);
+        o.RoleSeats.Enabled = true;
+        o.RoleSeats.Table = new RoleSeatTestTable();
+    });
+
     // An account token as the relay issues after sign-in, without the device flow.
     public string TokenFor(long id, string login) =>
         App.Services.GetRequiredService<Tokens>().Issue(new Account(id.ToString(), login)).Token;
@@ -193,10 +201,10 @@ public sealed class TestRelay : IAsyncDisposable
     public Task<SignInResult> SignInAsync(GitHubUser user) =>
         SignIn.DeviceFlowAsync(Http, Url, (code, _) => GitHub.Approve(code, user));
 
-    public async Task<Device> ConnectAsync(string token, string name,     string kind = "test", P256KeyPair? key = null, string? start = null)
+    public async Task<Device> ConnectAsync(string token, string name,     string kind = "test", P256KeyPair? key = null, string? start = null, bool registryShards = false)
     {
         key ??= P256KeyPair.Generate();
-            var relay = await RelayClient.ConnectAsync(Url, token, key, name, kind, start: start);
+            var relay = await RelayClient.ConnectAsync(Url, token, key, name, kind, start: start, registryShards: registryShards);
         var hub = new ChannelHub(relay, key, name, kind) { Handler = (_, op, data) => Demo(op, data) };
         var d = new Device(key, relay, hub);
         devices.Add(d);

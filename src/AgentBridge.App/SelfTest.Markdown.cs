@@ -13,6 +13,47 @@ namespace AgentBridge.App;
 // `[](` linearly (#681).
 static partial class SelfTest
 {
+    static async Task CheckMarkdownTables(MainWindow window, Action<bool, string> check, string outFile)
+    {
+        const string sentence = "Every word of this deliberately long table cell stays available at the right edge, including the final word: complete.";
+        var root = (Panel)window.RootElement;
+        foreach (var width in new[] { 420, 1000 })
+        foreach (var columns in new[] { 2, 7 })
+        {
+            var cells = columns == 2 ? new[] { "Result", sentence }
+                : Enumerable.Range(1, columns).Select(i => $"Column-{i}-{new string('w', 48)}").ToArray();
+            var markdown = $"| {string.Join(" | ", cells.Select((_, i) => $"Column {i + 1}"))} |\n| {string.Join(" | ", cells.Select(_ => "---"))} |\n| {string.Join(" | ", cells)} |";
+            var md = new MarkdownView { Reading = true, Markdown = markdown };
+            var column = new ReadingColumn { MaxWidth = (double)Application.Current.Resources["AbLayoutReadingMax"], Padding = new Thickness(24) };
+            column.Children.Add(md);
+            var host = new Border { Width = width, Child = column, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
+            root.Children.Add(host);
+            try
+            {
+                host.UpdateLayout();
+                var scroll = Find<ScrollViewer>(md).Single();
+                await Until(() => scroll.ScrollableWidth > 0, TimeSpan.FromSeconds(5));
+                check(scroll.ActualWidth <= width - 48 + 1 && scroll.ViewportWidth > 0 && scroll.ScrollableWidth > 0
+                    && scroll.HorizontalScrollBarVisibility == ScrollBarVisibility.Visible && scroll.VerticalScrollMode == ScrollMode.Disabled,
+                    $"contains a {columns}-column table in its own horizontal viewport at {width}px");
+                check(scroll.IsTabStop && scroll.Focus(FocusState.Keyboard),
+                    $"the keyboard reaches a {columns}-column table without links at {width}px");
+                var body = Find<RichTextBlock>(md).Skip(columns).ToList();
+                foreach (var cell in body) { cell.SelectAll(); }
+                check(body.Select(c => c.SelectedText).SequenceEqual(cells),
+                    $"a {columns}-column table retains every cell's full text at {width}px");
+                scroll.ChangeView(scroll.ScrollableWidth, null, null, disableAnimation: true);
+                await Until(() => scroll.HorizontalOffset >= scroll.ScrollableWidth - 1, TimeSpan.FromSeconds(5));
+                var last = body[^1];
+                var edge = last.TransformToVisual(scroll).TransformPoint(new Windows.Foundation.Point(last.ActualWidth, 0)).X;
+                check(scroll.HorizontalOffset > 0 && edge <= scroll.ActualWidth + 1,
+                    $"the last cell of a {columns}-column table scrolls fully into view at {width}px");
+                await Picture(host, Path.ChangeExtension(outFile, $".table-{columns}-{width}.png"));
+            }
+            finally { root.Children.Remove(host); }
+        }
+    }
+
     static async Task CheckUnparsableMarkdown(MainWindow window, Action<bool, string> check)
     {
         static string Repeat(string s, int n) => string.Concat(Enumerable.Repeat(s, n));

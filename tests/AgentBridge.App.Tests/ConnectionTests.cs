@@ -698,6 +698,12 @@ public sealed class ConnectionTests : IAsyncLifetime
         fresh.On(Ops.Hello, _ => readOnly with { Machine = readOnly.Machine with { ReadOnly = Reason } });
         await fresh.SendAsync(Events.HelloChanged, new { });
         await Wait.UntilAsync(() => watching.Hello?.Machine.ReadOnly == Reason, "the new read-only reason");
+
+        // Only the host's own fleet flags read changed (#6873): taken up too, so the app shows what the host reads now.
+        var flags = new FleetFlagsRead("set", 2, "off", "on", "0123456789abcdef0123456789abcdef");
+        fresh.On(Ops.Hello, _ => readOnly with { Machine = readOnly.Machine with { ReadOnly = Reason, FleetFlags = flags } });
+        await fresh.SendAsync(Events.HelloChanged, new { });
+        await Wait.UntilAsync(() => watching.Hello?.Machine.FleetFlags == flags, "the new fleet flags read");
     }
 
     [Fact]

@@ -8,13 +8,17 @@ public sealed class UnixPeerTests : IDisposable
 {
     // Short: a Unix socket path must fit about 100 bytes.
     readonly string folder = Path.Combine(Path.GetTempPath(), "abp-" + Guid.NewGuid().ToString("N")[..8]);
+    // The accept continuation adds on a pool thread, and on the refused path it can land during Dispose: guard the list.
     readonly List<IDisposable> owned = [];
+    bool disposed;
 
     public UnixPeerTests() => Directory.CreateDirectory(folder);
 
     public void Dispose()
     {
-        foreach (var o in owned) { o.Dispose(); }
+        IDisposable[] all;
+        lock (owned) { disposed = true; all = [.. owned]; }
+        foreach (var o in all) { o.Dispose(); }
         try { Directory.Delete(folder, recursive: true); } catch (IOException) { }
     }
 
@@ -48,12 +52,19 @@ public sealed class UnixPeerTests : IDisposable
     {
         var endpoint = LocalEndpoint.For(folder);
         var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-        owned.Add(listener);
+        Own(listener);
         listener.Bind(new UnixDomainSocketEndPoint(endpoint.Address));
         listener.Listen(1);
-        _ = listener.AcceptAsync().ContinueWith(t => { if (t.IsCompletedSuccessfully) { owned.Add(t.Result); } }, TaskScheduler.Default);
+        _ = listener.AcceptAsync().ContinueWith(t => { if (t.IsCompletedSuccessfully) { Own(t.Result); } }, TaskScheduler.Default);
         await Task.Yield();
         return endpoint;
+    }
+
+    // Owned until Dispose; a socket accepted after Dispose is disposed at once.
+    void Own(IDisposable o)
+    {
+        lock (owned) { if (!disposed) { owned.Add(o); return; } }
+        o.Dispose();
     }
 
     [Fact]

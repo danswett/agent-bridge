@@ -71,6 +71,8 @@
   <ItemGroup>
     <!-- The host's own reader of the release list (#530, #927), so the app and the host read releases one way. -->
     <Compile Include="..\AgentBridge.Host\DiscoveredGithubSource.cs" Link="DiscoveredGithubSource.cs" />
+    <!-- D3c: started from a slot, the app's installed identity is the slot's own, read one way with the host. -->
+    <Compile Include="..\AgentBridge.Host\SlotVelopackLocator.cs" Link="SlotVelopackLocator.cs" />
     <Compile Include="..\AgentBridge.Host\ReleaseEligibility.cs" Link="ReleaseEligibility.cs" />
   </ItemGroup>
 

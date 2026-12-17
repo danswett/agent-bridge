@@ -21,6 +21,9 @@ public sealed class UpdateReporter : IDisposable
     readonly Queue<string> order = new();
     readonly HashSet<string> taken = new(StringComparer.Ordinal);
     readonly SemaphoreSlim sending = new(1, 1);
+    readonly CancellationTokenSource stop = new();
+    readonly ITimer retry;
+    int disposed;
     // What the connection it went to was last sent, so an unchanged state is not sent again and a
     // new connection is sent it at once: the host forgets the app when its connection closes, a
     // pipe dropped under a host that kept running included, so the host's run alone is not
@@ -35,6 +38,7 @@ public sealed class UpdateReporter : IDisposable
         this.host = host;
         this.updater = updater;
         this.log = log;
+        retry = host.Time.CreateTimer(_ => host.Ui.Post(Report), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         host.Changed += OnHost;
         if (updater is not null) { updater.StateChanged += Report; }
         OnHost();
@@ -56,12 +60,17 @@ public sealed class UpdateReporter : IDisposable
                 if (!UpdateProtocol.IsRequest(ask.Request)) { continue; }
                 if (updater is null || taken.Contains(ask.Request)) { listed |= updater is not null; continue; }
                 taken.Add(ask.Request);
-                order.Enqueue(ask.Request);
+                if (!order.Contains(ask.Request)) { order.Enqueue(ask.Request); }
                 while (order.Count > Remembered) { taken.Remove(order.Dequeue()); }
                 fresh.Add(ask);
             }
         }
-        foreach (var ask in fresh) { _ = updater!.Ask(ask.Kind, ask.Request, ask.At, ask.Now, ask.By); }
+        foreach (var ask in fresh)
+        {
+            try { _ = updater!.Ask(ask.Kind, ask.Request, ask.At, ask.Now, ask.By); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { lock (taken) { taken.Remove(ask.Request); } log($"update: acceptance not saved; will retry: {e.Message}"); }
+        }
         if (fresh.Count > 0 || listed || Connection() != Volatile.Read(ref triedTo)) { Report(); }
     }
 
@@ -74,33 +83,51 @@ public sealed class UpdateReporter : IDisposable
         await sending.WaitAsync();
         try
         {
-            if (host.State != LinkState.Connected || host.Status is not { } status) { return; }
+            if (Volatile.Read(ref disposed) != 0 || host.State != LinkState.Connected || host.Status is not { } status) { return; }
             var instance = Connection();
             Volatile.Write(ref triedTo, instance);
             List<string> done;
-            lock (taken) { done = [.. (status.UpdateAsks ?? []).Select(a => a.Request).Where(taken.Contains)]; }
+            lock (taken) { done = [.. (status.UpdateAsks ?? []).Select(a => a.Request).Where(r => taken.Contains(r) && updater?.HasTaken(r) == true)]; }
             // Carries Update now (#1159) wherever it updates at all: the host then offers it, and
             // hands this app the presses (an older app says nothing, and is told old-app).
             var report = new UpdateReport(State, done.Count > 0 ? done : null, CarriesUpdateNow: updater is not null);
             var json = JsonSerializer.Serialize(report, ProtocolJson.Options);
             if (instance == sentTo && json == sent) { return; }
-            await host.CallAsync(HostOps.UpdateReport, report, TimeSpan.FromSeconds(10));
+            await host.CallAsync(HostOps.UpdateReport, report, TimeSpan.FromSeconds(10), stop.Token);
             (sentTo, sent, failed) = (instance, json, false);
+            ScheduleRetry(Timeout.InfiniteTimeSpan);
         }
-        // An older host without the op, or one going away: tried again at the next change. Said
-        // once, not at every one.
+        // A refusal is not a lost report: wait for a state/connection change. Transport faults
+        // retry the latest state even if nothing else changes, without acknowledging a failed send.
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or ObjectDisposedException or OperationCanceledException or InvalidOperationException)
         {
+            if (Volatile.Read(ref disposed) != 0) { return; }
             if (!failed) { log($"update: the host was not told the updater's state: {e.Message}"); }
             failed = true;
+            if (e is not HostErrorException) { sent = null; }
+            ScheduleRetry(e is HostErrorException ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(5));
         }
         finally { sending.Release(); }
+    }
+
+    void ScheduleRetry(TimeSpan due)
+    {
+        lock (retry)
+        {
+            if (Volatile.Read(ref disposed) == 0) { retry.Change(due, Timeout.InfiniteTimeSpan); }
+        }
     }
 
     string Connection() => $"{host.ConnectionNumber}:{host.HostInstance}";
 
     public void Dispose()
     {
+        lock (retry)
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0) { return; }
+            retry.Dispose();
+        }
+        stop.Cancel();
         host.Changed -= OnHost;
         if (updater is not null) { updater.StateChanged -= Report; }
     }

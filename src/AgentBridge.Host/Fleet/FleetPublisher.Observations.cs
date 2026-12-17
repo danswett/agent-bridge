@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using AgentBridge.Host.Core;
 using AgentBridge.Protocol;
 
@@ -16,8 +18,8 @@ public sealed partial class FleetPublisher
         foreach (var (s, state, form, since) in sessions)
         {
             var process = source.ProcessOf(s.Id);
-            var displayName = name?.Invoke(s.Id)?.Trim();
-            displayName = displayName is not null && FleetNames.IsValidName(displayName) ? displayName : null;
+            // No fleet name: the title a person gave the session, so it is found by that name (owner P0, Dec 13 19:05).
+            var displayName = FleetNames.Published(name?.Invoke(s.Id), s.NamedTitle);
             var role = withSessionRole ? SessionRoles.Known(sessionRole?.Invoke(s.Id, process)) : null;
             var display = withDisplayRole ? DisplayRoles.Known(displayRole?.Invoke(s.Id, process)) : null;
             var old = observations.TryGetValue(s.Id, out var previous) && previous.Process == process ? previous : null;
@@ -32,5 +34,17 @@ public sealed partial class FleetPublisher
         observations.Clear();
         foreach (var (id, fields) in captured) { observations.Add(id, fields); }
         return captured;
+    }
+
+    // Widened observations (rosterFieldObservedAtV2, Decision 1): every catalog member this publish re-read is stamped with the
+    // publish time, while `since` stays the time the value last changed. Stamped only on what is sent, never on the compared
+    // content, so it adds no republish. A member the host could not re-read is absent, so its stamp is too.
+    static JsonElement Stamped(JsonElement row, string stamp)
+    {
+        var fields = JsonObject.Create(row)!;
+        var stamps = new JsonObject();
+        foreach (var (member, _) in fields) { if (RosterFieldObservedAt.Stampable(member)) { stamps[member] = stamp; } }
+        fields["fieldObservedAt"] = stamps;
+        return JsonSerializer.SerializeToElement(fields, ProtocolJson.Options);
     }
 }

@@ -21,6 +21,249 @@ public sealed class GroupMenuTests
     }
 
     static SessionCardViewModel Card(MainViewModel main, string id) => main.AllCards.Single(c => c.Id == id);
+    static GroupHeader Header(MainViewModel main, string id) => main.Sessions.SelectMany(c => c.GroupHeaders).Concat(main.TrailingGroupHeaders).Single(h => h.Id == id);
+
+    [Fact]
+    public async Task A_row_moved_or_unpinned_into_a_collapsed_group_sends_focus_to_its_header_which_names_the_group()
+    {
+        await using var local = Host();
+        var main = Show(local, "a", "b", "c");
+        var work = main.CreateGroup("Work");
+        main.SetGroupCollapsed(work, true);
+        var a = Card(main, "a");
+        a.WantsRowFocus = true;
+        a.Row!.MoveToGroup(work);
+        Assert.False(a.WantsRowFocus);
+        Assert.Equal("Moved to Work", Header(main, work).Focus);
+        Header(main, work).Actions!.TookFocus();
+        main.SetPinned(Card(main, "b"), true);  // anything that draws the list again: the request is gone
+        Assert.Null(Header(main, work).Focus);
+        main.MoveToGroup(Card(main, "b"), work);  // pinned, so still shown
+        var b = Card(main, "b");
+        b.WantsRowFocus = true;
+        b.Row!.TogglePin();
+        Assert.False(b.WantsRowFocus);
+        Assert.Equal("Unpinned into Work", Header(main, work).Focus);
+    }
+
+    [Fact]
+    public async Task A_header_that_took_focus_keeps_it_through_updates_until_focus_leaves_and_its_row_is_named_to_bring_it_into_view()
+    {
+        await using var local = Host();
+        var main = Show(local, "a", "b", "c");
+        var work = main.CreateGroup("Work");
+        main.SetGroupCollapsed(work, true);
+        var a = Card(main, "a");
+        a.WantsRowFocus = true;
+        a.Row!.MoveToGroup(work);
+        Assert.Same(main.Sessions.Single(c => c.GroupHeaders.Any(h => h.Id == work)), main.HeaderFocusRow);  // drawn, if far off
+        Header(main, work).Actions!.TookFocus();
+        local.Sessions.Upsert(Make.Session("c", response: "news"));  // drawn again: focus stays, not said again
+        Assert.Equal("", Header(main, work).Focus);
+        Header(main, work).Actions!.LostFocus();
+        local.Sessions.Upsert(Make.Session("c", response: "more"));
+        Assert.Null(Header(main, work).Focus);
+        Assert.Null(main.HeaderFocusRow);
+    }
+
+    [Fact]
+    public async Task A_stale_header_snapshot_cannot_request_focus_after_focus_leaves_without_a_redraw()
+    {
+        await using var local = Host();
+        var main = Show(local, "a", "b");
+        var work = main.CreateGroup("Work");
+        main.SetGroupCollapsed(work, true);
+        var a = Card(main, "a");
+        a.WantsRowFocus = true;
+        a.Row!.MoveToGroup(work);
+        var snapshot = Header(main, work);
+        var actions = snapshot.Actions!;
+        Assert.True(actions.FocusRequested);
+        Assert.Equal("Moved to Work", actions.TookFocus());
+        Assert.Equal("", actions.TookFocus());  // queued again from the same snapshot: no repeated announcement
+        actions.LostFocus();
+        Assert.Same(snapshot, Header(main, work));  // a recycled view still holds this record
+        Assert.NotNull(snapshot.Focus);
+        Assert.False(actions.FocusRequested);
+        Assert.Null(actions.TookFocus());
+    }
+
+    [Fact]
+    public async Task Rename_from_the_header_uses_the_new_group_rules_and_allows_its_own_name()
+    {
+        await using var local = Host();
+        var main = Show(local, "a");
+        var work = main.CreateGroup("Work");
+        main.CreateGroup("Home");
+        var actions = Header(main, work).Actions!;
+        Assert.NotNull(actions.RenameProblem("home"));
+        Assert.NotNull(actions.RenameProblem("  "));
+        Assert.Null(actions.RenameProblem("WORK"));
+        actions.Rename(" Team ");
+        Assert.Equal(("Team · 0", ""), (Header(main, work).Text, Header(main, work).Focus));  // it keeps focus as it is drawn again
+    }
+
+    [Fact]
+    public async Task Delete_from_the_header_moves_its_rows_to_Sessions_keeps_pins_and_gives_focus_to_the_first_moved_row()
+    {
+        await using var local = Host();
+        var main = Show(local, "a", "b", "c", "d");
+        var work = main.CreateGroup("Work");
+        foreach (var id in new[] { "c", "b", "a" }) { main.MoveToGroup(Card(main, id), work); }
+        main.SetPinned(Card(main, "c"), true);
+        Assert.Equal("Work deleted. 2 sessions moved to Sessions", Header(main, work).Actions!.Delete());
+        Assert.Empty(main.Groups);
+        Assert.Equal(["c", "a", "b", "d"], main.Sessions.Select(c => c.Id));
+        Assert.True(Card(main, "c").Pinned);
+        Assert.True(Card(main, "a").WantsRowFocus);
+        Assert.Equal(4, main.AllCards.Count());  // no session ends
+    }
+
+    [Fact]
+    public async Task Deleting_a_collapsed_group_publishes_its_moved_row_for_scrolling_and_consumes_focus_once_taken()
+    {
+        await using var local = Host();
+        var main = Show(local, "a", "b", "c");
+        var work = main.CreateGroup("Work");
+        var other = main.CreateGroup("Other");
+        var a = Card(main, "a");
+        main.MoveToGroup(a, work);
+        main.MoveToGroup(Card(main, "b"), other);
+        main.SetGroupCollapsed(work, true);
+        Assert.DoesNotContain(a, main.Sessions);
+        SessionCardViewModel? requested = null;
+        main.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(main.RowFocusRow)) { requested = main.RowFocusRow; } };
+        Header(main, work).Actions!.Delete();
+        Assert.Equal(["b", "a", "c"], main.Sessions.Select(c => c.Id));
+        Assert.Same(a, requested);
+        Assert.Same(a, main.RowFocusRow);
+        a.WantsRowFocus = false;  // the realized row took focus
+        Assert.Null(main.RowFocusRow);
+        local.Sessions.Upsert(Make.Session("c", response: "news"));
+        Assert.Null(main.RowFocusRow);
+        Assert.False(a.WantsRowFocus);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_post_delete_focus_request_is_dropped_when_its_row_leaves_the_list(bool filtered)
+    {
+        await using var local = Host();
+        var main = Show(local, "a", "b");
+        var work = main.CreateGroup("Work");
+        var a = Card(main, "a");
+        main.MoveToGroup(a, work);
+        Header(main, work).Actions!.Delete();
+        Assert.True(a.WantsRowFocus);
+        if (filtered) { main.NeedsYouFilter = true; }
+        else
+        {
+            local.Sessions.BeginSnapshot();
+            local.Sessions.Upsert(Make.Session("b"));
+            local.Sessions.EndSnapshot();
+        }
+        Assert.Null(main.RowFocusRow);
+        Assert.False(a.WantsRowFocus);
+        main.NeedsYouFilter = false;
+        Assert.False(a.WantsRowFocus);
+    }
+
+    [Fact]
+    public async Task Deleting_the_last_empty_group_requests_New_and_a_new_group_invalidates_that_request()
+    {
+        await using var local = Host();
+        var main = Show(local);
+        var empty = main.CreateGroup("Empty");
+        var last = main.CreateGroup("Last");
+        Assert.Equal("Empty deleted", Header(main, empty).Actions!.Delete());
+        Assert.False(main.WantsNewFocus);
+        var requested = false;
+        main.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(main.WantsNewFocus)) { requested = main.WantsNewFocus; } };
+        Assert.Equal("Last deleted", Header(main, last).Actions!.Delete());
+        Assert.True(requested);
+        Assert.True(main.WantsNewFocus);
+        Assert.Null(main.RowFocusRow);
+        Assert.Null(main.HeaderFocusRow);
+        var replacement = main.CreateGroup("Replacement");
+        Assert.False(main.WantsNewFocus);
+        Header(main, replacement).Actions!.Delete();
+        Assert.True(main.WantsNewFocus);
+        main.NewTookFocus();
+        Assert.False(main.WantsNewFocus);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Deleting_the_last_empty_group_without_launch_focuses_Sort_and_consumes_only_successful_requests(bool sortTakesFocus)
+    {
+        await using var local = Host();
+        var main = Show(local);
+        var launch = new LaunchViewModel(main, ui);
+        Assert.False(launch.Available);
+        Header(main, main.CreateGroup("Last")).Actions!.Delete();
+        List<string> attempts = [];
+        main.FocusNewOrSort(launch.Available,
+            () => { attempts.Add("New"); return false; },
+            () => { attempts.Add("Sort"); return sortTakesFocus; });
+        Assert.Equal(["Sort"], attempts);
+        Assert.Equal(!sortTakesFocus, main.WantsNewFocus);
+        main.FocusNewOrSort(false, () => throw new InvalidOperationException("New is hidden"), () => true);
+        Assert.False(main.WantsNewFocus);
+        main.FocusNewOrSort(false, () => throw new InvalidOperationException("Consumed"), () => throw new InvalidOperationException("Consumed"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Deleting_the_last_empty_group_prefers_visible_New_and_tries_Sort_only_if_New_cannot_focus(bool newTakesFocus)
+    {
+        await using var local = Host();
+        var main = Show(local);
+        Header(main, main.CreateGroup("Last")).Actions!.Delete();
+        List<string> attempts = [];
+        main.FocusNewOrSort(true,
+            () => { attempts.Add("New"); return newTakesFocus; },
+            () => { attempts.Add("Sort"); return true; });
+        Assert.Equal(newTakesFocus ? ["New"] : new[] { "New", "Sort" }, attempts);
+        Assert.False(main.WantsNewFocus);
+    }
+
+    [Fact]
+    public async Task Deleting_the_last_empty_group_focuses_the_adjacent_row_or_header_not_an_earlier_pin()
+    {
+        await using var local = Host();
+        var main = Show(local, "p", "a", "b", "u");
+        var first = main.CreateGroup("First");
+        var last = main.CreateGroup("Last");
+        main.SetPinned(Card(main, "p"), true);
+        main.MoveToGroup(Card(main, "a"), first);
+        main.MoveToGroup(Card(main, "b"), first);
+        Header(main, last).Actions!.Delete();
+        Assert.Same(Card(main, "u"), main.RowFocusRow);
+        last = main.CreateGroup("Last");
+        main.MoveToGroup(Card(main, "u"), first);
+        Header(main, last).Actions!.Delete();
+        Assert.Same(Card(main, "a"), main.RowFocusRow);
+        last = main.CreateGroup("Last");
+        main.SetGroupCollapsed(first, true);
+        Header(main, last).Actions!.Delete();
+        Assert.NotNull(Header(main, first).Focus);
+        Assert.Null(main.RowFocusRow);
+        Assert.True(Card(main, "p").Pinned);
+    }
+
+    [Fact]
+    public async Task Deleting_an_empty_group_gives_focus_to_the_next_header()
+    {
+        await using var local = Host();
+        var main = Show(local, "a");
+        var empty = main.CreateGroup("Empty");
+        var next = main.CreateGroup("Next");
+        Assert.Equal("Empty deleted", Header(main, empty).Actions!.Delete());
+        Assert.NotNull(Header(main, next).Focus);
+    }
 
     [Fact]
     public async Task Move_to_group_lists_every_group_with_its_count_and_the_current_one_marked_and_moves_the_row()

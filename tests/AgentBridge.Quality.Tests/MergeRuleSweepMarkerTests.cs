@@ -10,6 +10,7 @@ public partial class MergeRuleTests
         public FakeGitHub Inner { get; }
         public string? Marker { get; set; }
         public string MarkerState { get; set; } = "success";
+        public string MarkerContext { get; set; } = "merge-rule-sweep";
         public string Creator { get; set; } = "github-actions[bot]";
         public DateTimeOffset? At { get; set; } = MainNow;
         public string Statuses { get; set; } = "[]";
@@ -21,6 +22,7 @@ public partial class MergeRuleTests
         public bool FailMarkerRead { get; set; }
         public bool FailCheckpointRead { get; set; }
         public bool FailMainRead { get; set; }
+        public int OldMarkerStatuses { get; set; }
         public int HeadStatusReads { get; private set; }
         public int MarkerPosts { get; private set; }
         public SweepGitHub(bool red = false, bool cut = false)
@@ -53,12 +55,20 @@ public partial class MergeRuleTests
             {
                 if (FailMarkerRead) { FailMarkerRead = false; throw new InvalidOperationException("fake marker read failure"); }
                 if (FailCheckpointRead) { FailCheckpointRead = false; throw new InvalidOperationException("fake checkpoint read failure"); }
-                using var checkpoints = Inner.Rest(path);
+                using var checkpoints = Inner.Rest(path.Split('?')[0]);
                 var rows = checkpoints.RootElement.EnumerateArray().Select(s => s.Clone()).Cast<object>().ToList();
                 if (Marker is not null)
-                    rows.Insert(0, new { context = "merge-rule-sweep", state = MarkerState, description = Marker,
+                {
+                    rows.Insert(0, new { context = MarkerContext, state = MarkerState, description = Marker,
                         created_at = At?.ToString("O"), creator = new { login = Creator } });
+                    for (var i = 1; i < OldMarkerStatuses + MarkerPosts; i++) rows.Add(rows[0]);
+                }
                 if (FullMarkerStatuses) while (rows.Count < 100) rows.Add(rows[^1]);
+                if (path.Contains("&page=", StringComparison.Ordinal))
+                {
+                    var page = int.Parse(path[(path.LastIndexOf('=') + 1)..], System.Globalization.CultureInfo.InvariantCulture);
+                    rows = rows.Skip((page - 1) * 100).Take(100).ToList();
+                }
                 return JsonDocument.Parse(JsonSerializer.Serialize(rows));
             }
             if (!path.Contains("/statuses", StringComparison.Ordinal)) return Inner.Rest(path);
@@ -74,6 +84,7 @@ public partial class MergeRuleTests
                 Inner.PostStatus(slug, sha, state, context, description, targetUrl); return;
             }
             if (FailPost) throw new InvalidOperationException("fake marker post failure");
+            if (OldMarkerStatuses + MarkerPosts >= 1000) throw new InvalidOperationException("GitHub status limit reached");
             Assert.Equal(MainCommit, sha);
             Marker = description; MarkerState = state; At = MainNow; MarkerPosts++;
         }
@@ -241,5 +252,31 @@ public partial class MergeRuleTests
         JudgeSweep(github, ["--all", "--if-changed", "--allow-non-main"], checkout: _ => new(Head, MainCommit, false));
         Assert.Null(github.Marker);
         Assert.DoesNotContain(github.Inner.RestPaths, p => p.Contains($"/commits/{Head}/statuses", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(999, "success", true, false)]
+    [InlineData(1000, "pending", true, false)]
+    [InlineData(1000, "success", false, false)]
+    [InlineData(999, "success", true, true)]
+    [InlineData(1000, "pending", true, true)]
+    public void Sweep_checkpoint_budget_retains_pending_without_appending_completions(int used, string state, bool invalidates, bool uppercase)
+    {
+        var github = new SweepGitHub();
+        Assert.Equal(0, JudgeSweep(github).Code);
+        github.OldMarkerStatuses = used - github.MarkerPosts;
+        github.MarkerState = state;
+        if (uppercase) github.MarkerContext = "MERGE-RULE-SWEEP";
+        var posts = github.MarkerPosts;
+        var result = JudgeSweep(github, ["--all", "--coalesce", "--force-sweep"]);
+        Assert.Equal(invalidates ? 0 : 1, result.Code);
+        Assert.Contains("merge-rule-sweep status budget", result.Text, StringComparison.Ordinal);
+        Assert.Equal(posts + (used == 999 ? 1 : 0), github.MarkerPosts);
+        Assert.Equal(invalidates ? "pending" : "success", github.MarkerState);
+        posts = github.MarkerPosts;
+        result = JudgeSweep(github, ["--all", "--coalesce", "--force-sweep"]);
+        Assert.Equal(invalidates ? 0 : 1, result.Code);
+        Assert.Equal(posts, github.MarkerPosts);
+        Assert.DoesNotContain("not judging", result.Text, StringComparison.Ordinal);
     }
 }

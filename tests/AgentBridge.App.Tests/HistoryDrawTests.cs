@@ -35,6 +35,17 @@ public sealed class HistoryDrawTests
         Assert.Equal(["t1"], rows.Select(r => r.Id));
     }
 
+    // Owner P1 (Dec 12): a stored prompt the host delivered reads as its words, and still matches the live card's words.
+    [Fact]
+    public void A_delivered_prompt_is_drawn_without_its_delivery_header_and_still_matches_the_live_one()
+    {
+        var typed = DeliveryEnvelope.Format(new DeliveryHeader("owner:me", "r-1", "u1", T0, "urgent", 0), "prompt 2");
+        var delivered = Turn(2, "two") with { Prompt = new HistoryPrompt { Text = typed } };
+
+        Assert.Equal("prompt 2", HistoryDraw.Rows([Turn(1, "one"), delivered], null)[1].Prompt);
+        Assert.Equal(["t1"], HistoryDraw.Rows([Turn(1, "one"), delivered], "prompt 2").Select(r => r.Id));
+    }
+
     [Fact]
     public void Repeated_prompt_text_does_not_hide_a_different_turn_or_duplicate_the_live_turn()
     {

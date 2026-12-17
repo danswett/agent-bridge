@@ -609,6 +609,40 @@ public sealed class LifecycleCoordinatorTests
         Assert.NotNull(admitted);
     }
 
+    // D3c's slot install (CheckQuiet) looks at the lease again after the conditions, as the commit's TryCommit does: one
+    // that runs out while they are read refuses, and the lease is left to its holder.
+    [Fact]
+    public async Task A_slot_install_check_refuses_a_lease_that_runs_out_while_its_conditions_are_read()
+    {
+        var time = new FakeTimeProvider();
+        var expire = false;
+        var condition = new Condition(DepartureBlocker.Ineligible, () => { if (expire) { time.Advance(LifecycleCoordinator.LeaseLifetime + TimeSpan.FromSeconds(1)); } return false; });
+        var coordinator = new LifecycleCoordinator(new DeliveryGate(time), Conditions(condition), time: time);
+        using var lease = (await coordinator.TryAcquireQuiet(TimeSpan.Zero, DeparturePurpose.Update)).Value!;
+
+        Assert.Null(coordinator.CheckQuiet(lease));
+        Assert.True(lease.IsCurrent);
+        expire = true;
+        Assert.NotNull(coordinator.CheckQuiet(lease));
+        Assert.Equal(2, condition.Calls);
+    }
+
+    // Only the condition named is skipped; every other still refuses.
+    [Fact]
+    public async Task A_slot_install_check_skips_only_the_condition_it_names()
+    {
+        var time = new FakeTimeProvider();
+        var ineligible = false;
+        var coordinator = new LifecycleCoordinator(new DeliveryGate(time),
+            Conditions(new Condition(DepartureBlocker.OtherHostRunning, () => true), new Condition(DepartureBlocker.Ineligible, () => ineligible)), time: time);
+        using var lease = (await coordinator.TryAcquireQuiet(TimeSpan.Zero, DeparturePurpose.Update)).Value!;
+
+        Assert.Equal(DepartureBlocker.OtherHostRunning, coordinator.CheckQuiet(lease));
+        Assert.Null(coordinator.CheckQuiet(lease, skip: DepartureBlocker.OtherHostRunning));
+        ineligible = true;
+        Assert.Equal(DepartureBlocker.Ineligible, coordinator.CheckQuiet(lease, skip: DepartureBlocker.OtherHostRunning));
+    }
+
     sealed class Condition(DepartureBlocker kind, Func<bool> blocking) : IDepartureCondition
     {
         public DepartureBlocker Kind => kind;

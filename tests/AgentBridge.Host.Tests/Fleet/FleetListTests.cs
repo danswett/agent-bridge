@@ -32,7 +32,7 @@ public sealed partial class FleetListTests : IDisposable
     }
 
     FleetList Op(Func<string, bool>? launchReadReady = null) => new(store, roster, new FixedTime(Started.AddSeconds(90)), new AgentAuditLog(root))
-    { AuditFleetList = audited.Add, LaunchReadReady = launchReadReady };
+    { AuditFleetList = audited.Add, LaunchReadReady = launchReadReady, LookupRetryDelay = (_, _) => Task.CompletedTask, LogLookup = _ => { } };
 
     static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
@@ -72,6 +72,24 @@ public sealed partial class FleetListTests : IDisposable
         Assert.Contains("my project", named);
     }
 
+    // RosterStats (owner, Dec 15): every listing counts, refused ones included, so a slow or failed call is a rate.
+    [Fact]
+    public async Task Every_listing_and_find_is_counted_with_its_outcome()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        roster.Machines = Frames("build-box");
+        var stats = new RosterStats(TimeProvider.System);
+        var op = Op();
+        op.Stats = stats;
+        await op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body("{}"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => op.HandleAsync(Hello(AgentProtocol.ScopeNone), Body("{}")));
+        // A find refused before any lookup (here, its credential's scope) counts too.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(Hello(AgentProtocol.ScopeNone), Body("""{"sessionId":"agent_bridge_aaaaaaaaaaaaaaaa"}""")));
+        var view = stats.Read(new RosterReadMetrics(_ => { }), null);
+        Assert.Equal((2L, 1L), (view.FleetList.Total, view.FleetList.Ok));
+        Assert.Equal((1L, 1L), (view.FleetFind.Total, view.FleetFind.Outcomes["refused"]));
+    }
+
     static IReadOnlyList<FleetMachine> Frames(object? name, bool includeName = true)
     {
         var frame = new Dictionary<string, object?>
@@ -84,6 +102,261 @@ public sealed partial class FleetListTests : IDisposable
     }
 
     static IReadOnlyList<FleetMachine> RoutingFrames(object? name) => Frames(name).Select(m => m with { Id = Device, Sessions = m.Sessions.Select(s => s with { Node = Node }).ToList() }).ToList();
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(",\"state\":null")]
+    [InlineData(",\"state\":false")]
+    public void Missing_or_partial_session_state_reads_unknown_instead_of_idle(string state)
+    {
+        var frame = Body($$$"""
+            {"machine":"m2","online":true,"record":{"sessions":[
+              {"node":"n1","since":"2026-11-07T12:00:00Z"{{{state}}}}
+            ]}}
+            """);
+        Assert.Equal("unknown", Assert.Single(Assert.Single(RelayFleetRoster.Parse([frame])).Sessions).State);
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("Fleet reads use Windows credential attribution")]
+    public async Task Legacy_idle_and_unrecognised_states_are_unknown_capacity_not_idle_slots()
+    {
+        roster.Machines = [new FleetMachine("m2", true,
+            [new("n1", null, "idle", Started), new("n2", null, "future-state", Started)],
+            HasRegistryRecord: true, Order: ("aaaaaaaaaaaaaaaa", 1, Started.AddSeconds(90)))];
+        var reply = JsonSerializer.SerializeToElement(await Op().HandleAsync(Hello(AgentProtocol.ScopeRead), Body("{}")), Web);
+        var counts = Assert.Single(reply.GetProperty("machines").EnumerateArray()).GetProperty("sessionsByState");
+        Assert.Equal(0, counts.GetProperty("idle").GetInt32());
+        Assert.Equal(2, counts.GetProperty("unknown").GetInt32());
+        Assert.Equal(2, counts.EnumerateObject().Sum(p => p.Value.GetInt32()));
+    }
+
+    // #6646, #6397 slice 6: a durable-v1 row from a widened-stamp publisher needs no observations envelope; the reader builds
+    // one from its stamps, so it counts as its state. A row without durable support stays unknown, and so does a stale stamp.
+    [AgentBridge.Transport.Tests.WindowsFact("Fleet reads use Windows credential attribution")]
+    public async Task SessionsByState_counts_a_durable_v1_row_as_its_state()
+    {
+        string Stamp(int seconds) => Started.AddSeconds(seconds).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'");
+        string Row(string node, string state, string error, int seconds = 89, bool durable = true)
+        {
+            var at = Stamp(seconds);
+            var stamps = durable ? $"{{\"state\":\"{at}\",\"since\":\"{at}\",\"activationId\":\"{at}\",\"errorSupport\":\"{at}\",\"error\":\"{at}\"}}" : $"{{\"state\":\"{at}\"}}";
+            var support = durable ? $",\"activationId\":\"{new string('a', 32)}\",\"errorSupport\":\"durable-v1\",\"error\":{error}" : "";
+            return $"{{\"node\":\"{node}\",\"state\":\"{state}\",\"since\":\"2026-11-07T12:00:00Z\"{support},\"fieldObservedAt\":{stamps}}}";
+        }
+        var failure = $"{{\"kind\":\"error\",\"category\":\"rate\",\"code\":\"rate\",\"since\":\"{Stamp(60)}\"}}";
+        var rows = string.Join(",", Row("n1", "working", "null"), Row("n2", "idle", failure), Row("n3", "idle", "null", durable: false),
+            Row("n4", "working", "null", seconds: 20), Row("n5", "awaitingAnswer", "null"),
+            Row("n6", "waiting", "null").Replace(",\"fieldObservedAt\"", $",\"wait\":{{\"kind\":\"form\",\"since\":\"{Stamp(80)}\"}},\"fieldObservedAt\""));
+        roster.Machines = RelayFleetRoster.Parse([Body($"{{\"machine\":\"m2\",\"online\":true,\"record\":{{\"epoch\":\"aaaaaaaaaaaaaaaa\",\"seq\":3,\"at\":\"{Stamp(90)}\",\"truncated\":false,\"sessions\":[{rows}]}}}}")]);
+        var reply = JsonSerializer.SerializeToElement(await Op().HandleAsync(Hello(AgentProtocol.ScopeRead), Body("{}")), Web);
+        var counts = Assert.Single(reply.GetProperty("machines").EnumerateArray()).GetProperty("sessionsByState");
+        Assert.Equal(1, counts.GetProperty("working").GetInt32());
+        // Decision 4: the legacy alias counts exactly as the waiting row with a form wait.
+        Assert.Equal(2, counts.GetProperty("waiting").GetInt32());
+        Assert.Equal(1, counts.GetProperty("errored").GetInt32());
+        Assert.Equal(2, counts.GetProperty("unknown").GetInt32());
+        Assert.Equal(0, counts.GetProperty("idle").GetInt32());
+    }
+
+    // A far-future stamp is no observation: the row counts unknown and the read never fails.
+    [AgentBridge.Transport.Tests.WindowsFact("Fleet reads use Windows credential attribution")]
+    public async Task A_stamp_too_late_to_carry_its_lifetime_counts_unknown_without_failing_the_read()
+    {
+        const string far = "9999-12-31T23:59:59.999Z";
+        var row = $"{{\"node\":\"n1\",\"state\":\"idle\",\"since\":\"2026-11-07T12:00:00Z\",\"activationId\":\"{new string('a', 32)}\",\"errorSupport\":\"durable-v1\",\"error\":null,"
+            + $"\"fieldObservedAt\":{{\"state\":\"{far}\",\"since\":\"{far}\",\"activationId\":\"{far}\",\"errorSupport\":\"{far}\",\"error\":\"{far}\"}}}}";
+        roster.Machines = RelayFleetRoster.Parse([Body($"{{\"machine\":\"m2\",\"online\":true,\"record\":{{\"epoch\":\"aaaaaaaaaaaaaaaa\",\"seq\":3,\"at\":\"2026-11-07T12:01:30.000Z\",\"truncated\":false,\"sessions\":[{row}]}}}}")]);
+        var reply = JsonSerializer.SerializeToElement(await Op().HandleAsync(Hello(AgentProtocol.ScopeRead), Body("{}")), Web);
+        var counts = Assert.Single(reply.GetProperty("machines").EnumerateArray()).GetProperty("sessionsByState");
+        Assert.Equal(1, counts.GetProperty("unknown").GetInt32());
+    }
+
+    // F8 (#6878): the first page of a paged fleet.list, end to end through the operation (auth, audit, read, projection,
+    // completion and serialization), at 1500 and 5000 sessions. p95 under 300 ms; every row stays reachable by cursor.
+    [Theory]
+    [InlineData(1500)]
+    [InlineData(5000)]
+    public async Task The_first_page_meets_its_latency_target_end_to_end_at_scale(int total)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        roster.Machines = FleetFindTests.LargeRoster(total, Started);
+        var op = Op();
+        var samples = new List<double>();
+        JsonElement first = default;
+        for (var i = 0; i < 21; i++)
+        {
+            var chan = Hello(AgentProtocol.ScopeRead);
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            first = JsonSerializer.SerializeToElement(await op.HandleAsync(chan, Body("""{"page":{},"include":"content"}""")), Web);
+            timer.Stop();
+            // The first sample warms the JIT and caches; it is not a steady-state read.
+            if (i > 0) { samples.Add(timer.Elapsed.TotalMilliseconds); }
+        }
+        samples.Sort();
+        var p95 = samples[(int)Math.Ceiling(samples.Count * 0.95) - 1];
+        Assert.True(p95 < 300, $"first page sessions={total} p95={p95:F2} ms max={samples[^1]:F2} ms");
+        var info = first.GetProperty("page");
+        Assert.Equal(total, info.GetProperty("rows").GetInt32());
+        Assert.True(info.GetProperty("count").GetInt32() > 1);
+    }
+
+    static JsonElement DecisionRow(string state = "idle", string quality = "known", int age = 0,
+        string error = "null", bool support = true, string extra = "", string? stateQuality = null, int expiresIn = 60, string errorSource = "host-observed")
+    {
+        var observed = new { quality, revision = 1, source = "host-observed",
+            observedAt = Started.AddSeconds(90 - age).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"),
+            expiresAt = Started.AddSeconds(90 + expiresIn).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") };
+        var observations = JsonSerializer.Serialize(new { state = observed with { quality = stateQuality ?? quality }, errorSupport = observed, error = observed with { source = errorSource },
+            finished = observed, unsentLength = observed, senderVerified = observed });
+        return Body($$"""
+            {"node":"{{Node}}","since":"2026-11-07T12:00:00Z","stale":false,"state":{{JsonSerializer.Serialize(state)}},"errorSupport":{{(support ? "\"durable-v1\"" : "\"unknown\"")}},
+             "error":{{error}},"finished":{"state":"known","value":false},"unsentLength":0,"senderVerified":false,
+             "observations":{{observations}}{{extra}}}
+            """);
+    }
+
+    static FleetDecisionFields DecisionFields(string state = "idle", string quality = "known", int age = 0,
+        string error = "null", bool support = true, string extra = "", string? stateQuality = null) =>
+        FleetDecisionFields.Read(DecisionRow(state, quality, age, error, support, extra, stateQuality));
+
+    [Theory]
+    [InlineData("host-observed", "idle")]
+    [InlineData("relay-supplied", "unknown")]
+    [InlineData("person-verified", "unknown")]
+    [InlineData("provider-verified", "unknown")]
+    public void No_error_must_be_host_observed_before_a_session_counts_as_idle(string source, string expected)
+    {
+        var now = Started.AddSeconds(90);
+        var fields = FleetDecisionFields.Read(DecisionRow(errorSource: source));
+        Assert.Equal(expected, fields.State(now));
+        Assert.Equal(source == "host-observed", fields.Get("error", now).HasValue);
+        var error = """{"kind":"error","category":"quota","code":"quota","since":"2026-11-07T12:00:00Z"}""";
+        Assert.Equal("errored", FleetDecisionFields.Read(DecisionRow(error: error, errorSource: source)).State(now));
+    }
+
+    [Theory]
+    [InlineData(true, "idle")]
+    [InlineData(false, "unknown")]
+    public void Declared_decision_error_support_is_parsed_without_legacy_error_validation(bool support, string expected)
+    {
+        var frame = JsonSerializer.SerializeToElement(new
+        { machine = "m2", online = true, record = new { sessions = new[] { DecisionRow(support: support) } } });
+        var session = Assert.Single(Assert.Single(RelayFleetRoster.Parse([frame])).Sessions);
+        Assert.Equal(expected, session.Decisions!.State(Started.AddSeconds(90)));
+        Assert.False(session.Evidence!.Copy().ContainsKey("error"));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(",\"errorSupport\":\"future-v2\"")]
+    public void Undeclared_decision_error_support_preserves_legacy_error_validation(string support)
+    {
+        var frame = Body($$$"""
+            {"machine":"m2","online":true,"record":{"sessions":[
+              {"node":"n1","since":"2026-11-07T12:00:00Z","error":null{{{support}}}}
+            ]}}
+            """);
+        Assert.Throws<InvalidDataException>(() => RelayFleetRoster.Parse([frame]));
+    }
+
+    [Theory]
+    [InlineData("known", 0, true)]
+    [InlineData("partial", 0, false)]
+    [InlineData("unknown", 0, false)]
+    [InlineData("known", 60, false)]
+    [InlineData("known", -1, false)]
+    public void Decision_fields_preserve_known_false_and_zero_but_never_default_unknown_fields(string quality, int age, bool known)
+    {
+        var fields = DecisionFields(quality: quality, age: age);
+        var now = Started.AddSeconds(90);
+        Assert.Equal(known, fields.Get("finished", now).HasValue);
+        if (known)
+        {
+            Assert.False(fields.Get("finished", now)!.Value.GetProperty("value").GetBoolean());
+            Assert.Equal(0, fields.Get("unsentLength", now)!.Value.GetInt32());
+            Assert.False(fields.Get("senderVerified", now)!.Value.GetBoolean());
+        }
+        Assert.Null(fields.Get("owner", now));
+        Assert.Null(fields.Get("not-a-roster-field", now));
+        Assert.Equal(known ? "idle" : "unknown", fields.State(now));
+        Assert.Equal(known, fields.Get("unsentLength", now).HasValue);
+        Assert.Equal(known, fields.Get("senderVerified", now).HasValue);
+    }
+
+    [Fact]
+    public void Duplicate_expired_missing_and_short_lived_field_observations_stay_unknown()
+    {
+        var now = Started.AddSeconds(90);
+        Assert.Null(DecisionFields(extra: ",\"finished\":{\"state\":\"known\",\"value\":true}").Get("finished", now));
+        Assert.Null(DecisionFields(extra: ",\"stale\":true").Get("finished", now));
+        Assert.Null(FleetDecisionFields.Read(Body("""{"stale":false,"finished":{"state":"known","value":false}}""")).Get("finished", now));
+        Assert.Null(DecisionFields().Get("finished", Started.AddSeconds(150)));
+        Assert.Null(DecisionFields(age: 3).Get("unsentLength", now));
+        Assert.Null(DecisionFields(age: 3).Get("senderVerified", now));
+        Assert.Equal("unknown", DecisionFields(support: false).State(now));
+        Assert.Equal("unknown", DecisionFields(extra: ",\"error\":null").State(now));
+        Assert.Equal("unknown", DecisionFields(state: "future-state").State(now));
+    }
+
+    [Fact]
+    public void An_explicit_early_expiry_makes_young_decision_evidence_unknown()
+    {
+        var fields = FleetDecisionFields.Read(DecisionRow(expiresIn: 10));
+        Assert.True(fields.Get("finished", Started.AddSeconds(99)).HasValue);
+        Assert.Equal("idle", fields.State(Started.AddSeconds(99)));
+        Assert.Null(fields.Get("finished", Started.AddSeconds(100)));
+        Assert.Equal("unknown", fields.State(Started.AddSeconds(100)));
+        Assert.Null(fields.Get("finished", Started.AddSeconds(120)));
+        Assert.Equal("unknown", fields.State(Started.AddSeconds(120)));
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
+    public async Task Decision_counts_separate_errored_unknown_and_idle_and_recheck_held_pages()
+    {
+        var error = """{"kind":"error","category":"quota","code":"quota","since":"2026-11-07T12:00:00Z"}""";
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started.AddSeconds(90));
+        var rows = new[]
+        { DecisionRow(age: 55), DecisionRow(age: 55, error: error), DecisionRow(quality: "partial"), DecisionRow(age: -5) }
+            .Select((row, i) =>
+            {
+                var fields = row.EnumerateObject().ToDictionary(p => p.Name, p => p.Value);
+                fields["node"] = JsonSerializer.SerializeToElement($"n{i}");
+                fields["name"] = JsonSerializer.SerializeToElement(i < 2 ? new string('a', 30_000) : null);
+                return JsonSerializer.SerializeToElement(fields);
+            }).ToArray();
+        roster.Machines = [.. RelayFleetRoster.Parse([JsonSerializer.SerializeToElement(new
+        {
+            machine = "m2", online = true,
+            record = new { epoch = "aaaaaaaaaaaaaaaa", seq = 1, at = clock.GetUtcNow(), sessions = rows },
+        })]), new FleetMachine("zfuture", true, [], HasRegistryRecord: true,
+            Order: ("aaaaaaaaaaaaaaaa", 1, clock.GetUtcNow().AddSeconds(65)))];
+        var op = new FleetList(store, roster, clock, new AgentAuditLog(root));
+        var chan = Hello(AgentProtocol.ScopeRead);
+        var first = JsonSerializer.SerializeToElement(await op.HandleAsync(chan, Body("""{"page":{"size":1},"include":"content"}""")), Web);
+        Assert.Single(first.GetProperty("sessions").EnumerateArray());
+        var counts = first.GetProperty("machines")[0].GetProperty("sessionsByState");
+        Assert.Equal(1, counts.GetProperty("idle").GetInt32());
+        Assert.Equal(1, counts.GetProperty("errored").GetInt32());
+        Assert.Equal(2, counts.GetProperty("unknown").GetInt32());
+        Assert.False(first.GetProperty("machines")[1].TryGetProperty("sessionsByState", out _));
+        Assert.DoesNotContain("\"error\":", first.GetRawText());
+        Assert.Equal("errored", DecisionFields(error: error, stateQuality: "partial").State(clock.GetUtcNow()));
+        Assert.Equal("unknown", DecisionFields(error: error.Replace("\"quota\",\"since\"", "\"auth\",\"since\"", StringComparison.Ordinal)).State(clock.GetUtcNow()));
+        clock.Advance(TimeSpan.FromSeconds(10));
+        var cursor = first.GetProperty("page").GetProperty("next").GetString();
+        Assert.NotNull(cursor);
+        var next = JsonSerializer.SerializeToElement(await op.HandleAsync(chan, Body(JsonSerializer.Serialize(new { page = new { cursor } }))), Web);
+        Assert.Single(next.GetProperty("sessions").EnumerateArray());
+        var expired = next.GetProperty("machines")[0].GetProperty("sessionsByState");
+        Assert.Equal(0, expired.GetProperty("idle").GetInt32());
+        Assert.Equal(0, expired.GetProperty("errored").GetInt32());
+        Assert.Equal(4, expired.GetProperty("unknown").GetInt32());
+        Assert.False(next.GetProperty("machines")[1].TryGetProperty("sessionsByState", out _));
+        Assert.True(MessageBytes(next) <= 60_000);
+        roster.Machines = roster.Machines.Select(m => m with { Truncated = true }).ToList();
+        var incomplete = JsonSerializer.SerializeToElement(await op.HandleAsync(chan, Body("{}")), Web);
+        Assert.False(incomplete.GetProperty("machines")[0].TryGetProperty("sessionsByState", out _));
+    }
 
     [Theory]
     [InlineData("build-box", "build-box")]
@@ -182,7 +455,7 @@ public sealed partial class FleetListTests : IDisposable
         Assert.Equal("ambiguous", ambiguous.GetProperty("result").GetString());
         Assert.All(ambiguous.GetProperty("candidates").EnumerateArray(), c => Assert.Equal("build-box", c.GetProperty("machineName").GetString()));
         roster.Machines = [machine with { Online = false }];
-        Assert.Contains(Node, (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Device))).Message);
+        Assert.Equal("refused: targetUnreachable", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Device))).Message);
         roster.Machines = RoutingFrames(null);
         Assert.False((await Find(Device)).GetProperty("machines")[0].TryGetProperty("machineName", out _));
     }
@@ -407,7 +680,7 @@ public sealed partial class FleetListTests : IDisposable
         Assert.False(Assert.Single(reply.GetProperty("machines").EnumerateArray()).TryGetProperty("lastSeen", out _));
         Assert.Equal(before, JsonSerializer.Serialize(await op.FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = Node }))), Web));
         roster.Machines = ExpiredFrames();
-        Assert.Contains(Node, (await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = Node }))))).Message);
+        Assert.Equal("refused: coverageUnknown", (await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = Node }))))).Message);
     }
 
     [Theory]
@@ -525,7 +798,8 @@ public sealed partial class FleetListTests : IDisposable
         public string PeerName => "fixture";
         public string PeerKind => "fixture";
         public bool IsOpen => true;
-        public Task Closed => Task.Delay(Timeout.Infinite);
+        public TaskCompletionSource Gone { get; } = new();
+        public Task Closed => Gone.Task;
         public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
     }
 }

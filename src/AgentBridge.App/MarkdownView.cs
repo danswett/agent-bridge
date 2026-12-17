@@ -365,13 +365,16 @@ public sealed class MarkdownView : StackPanel
                 grid.Children.Add(cell);
             }
         }
-        return new ScrollViewer
+        var scroll = new ScrollViewer
         {
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Visible,
             VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            HorizontalScrollMode = ScrollMode.Auto,
+            HorizontalScrollMode = ScrollMode.Enabled,
             VerticalScrollMode = ScrollMode.Disabled,
+            IsTabStop = true,
             Content = grid,
         };
+        AutomationProperties.SetName(scroll, "Scrollable table");
+        return scroll;
     }
 }

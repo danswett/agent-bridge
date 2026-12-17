@@ -91,6 +91,36 @@ public sealed class NativeInputSetupTests
         Assert.Equal(inconclusive, NativeInputSetup.CanQuarantineHistoryForeground(
             hostedArm64, foregroundMatches, DateTimeOffset.Parse(now, System.Globalization.CultureInfo.InvariantCulture)));
 
+    [Theory]
+    [InlineData(true, true, "2026-12-16T07:59:59Z", true)]
+    [InlineData(true, false, "2026-12-16T07:59:59Z", false)]
+    [InlineData(false, true, "2026-12-16T07:59:59Z", false)]
+    [InlineData(true, true, "2026-12-16T08:00:00Z", false)]
+    public void Bottom_bounce_is_inconclusive_only_for_a_hosted_arm64_blank_burst_before_expiry(
+        bool hostedArm64, bool blankOnly, string now, bool inconclusive) =>
+        Assert.Equal(inconclusive, NativeInputSetup.CanQuarantineBlankBurst(
+            hostedArm64, blankOnly, DateTimeOffset.Parse(now, System.Globalization.CultureInfo.InvariantCulture)));
+
+    // Each sample: shape intact (viewport, extent floors, offset, rows), history drawn, and content in view.
+    [Theory]
+    [InlineData("SDV,S--,SDV", true)]    // a blank stretch with its shape intact: #4301
+    [InlineData("S--", true)]
+    [InlineData("SD-", true)]            // history drawn but nothing in view
+    [InlineData("SDV,SDV", false)]       // never blank
+    [InlineData("SDV,S--,-DV", false)]   // blank, then the extent shrank or rows went missing with content still in view
+    [InlineData("-DV", false)]           // shape broken, content in view
+    [InlineData("---,S--", false)]       // shape broken with nothing in view counts as the other failure
+    [InlineData("S-V", false)]           // something in view but no drawn history: not blank
+    [InlineData("S--,S-V", false)]
+    public void Only_a_burst_whose_every_bad_sample_was_a_blank_view_with_its_shape_intact_is_blank_only(string samples, bool blankOnly)
+    {
+        var evidence = new NativeInputSetup.BlankBurstEvidence();
+        foreach (var sample in samples.Split(','))
+            evidence.Observe(shape: sample[0] == 'S', drawnHistory: sample[1] == 'D', inView: sample[2] == 'V');
+
+        Assert.Equal(blankOnly, evidence.BlankOnly);
+    }
+
     [Fact]
     public void A_background_window_fails_before_any_later_input()
     {

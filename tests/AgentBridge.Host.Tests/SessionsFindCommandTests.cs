@@ -26,6 +26,33 @@ public sealed class SessionsFindCommandTests
         Assert.Equal("", error.ToString());
     }
 
+    // R2 (#6866): find by catalog role asks fleet.find { role } and matches the holder's published ID.
+    [Fact]
+    public async Task A_role_finds_its_seat_holder_and_a_bad_role_never_connects()
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var row = Session.Replace("\"state\"", $"\"sessionId\":\"{Uuid}\",\"state\"", StringComparison.Ordinal);
+        var code = await SessionsFindCommands.ExecuteAsync(["sessions", "find", "--role", "chief", "--json"], output, error, "fixture-token", (op, data) =>
+        {
+            if (op != "fleet.find") { return Task.FromResult(Json("{}")); }
+            var sent = JsonSerializer.SerializeToElement(data);
+            Assert.Equal("chief", sent.GetProperty("role").GetString());
+            Assert.False(sent.TryGetProperty("sessionId", out _));
+            return Task.FromResult(Json("{\"result\":\"found\",\"fleetScope\":\"account\",\"session\":" + row + "}"));
+        });
+        Assert.Equal(0, code);
+        Assert.Contains(Node, output.ToString());
+
+        var other = row.Replace("1234567890abcdef\",\"machine\":\"aaaaaaaa", "1234567890abcdef\",\"machine\":\"bbbbbbbb", StringComparison.Ordinal).Replace("aaaaaaaaaaaaaaaaaaaaaaaa\"", "bbbbbbbbbbbbbbbbbbbbbbbb\"", StringComparison.Ordinal);
+        Assert.Equal(4, await SessionsFindCommands.ExecuteAsync(["sessions", "find", "--role", "chief", "--json"], output, error, "fixture-token", (op, _) =>
+            Task.FromResult(op != "fleet.find" ? Json("{}") : Json("{\"result\":\"ambiguous\",\"fleetScope\":\"account\",\"candidates\":[" + row + "," + other + "]}"))));
+
+        foreach (var args in new[] { new[] { "sessions", "find", "--role", "not a role" }, ["sessions", "find", "--role", "chief", "--session-id", Node] })
+        {
+            Assert.Equal(2, await SessionsFindCommands.ExecuteAsync(args, output, error, "fixture-token", (_, _) => throw new Xunit.Sdk.XunitException("must not connect")));
+        }
+    }
     static JsonElement Json(string json) => JsonSerializer.Deserialize<JsonElement>(json);
     const string Node = "agent_bridge_1234567890abcdef";
     const string Device = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

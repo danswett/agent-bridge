@@ -32,6 +32,29 @@ public class SessionPatchTests
     // As a client receives it: the patch on the wire, read as a host record is.
     static SessionPatch Wire(SessionPatch patch) => Received.Read<SessionPatch>(JsonSerializer.SerializeToElement(patch, ProtocolJson.Options));
 
+    [Theory]
+    [InlineData("\"A shared title\"", "A shared title")]
+    [InlineData("null", null)]
+    [InlineData("7", null)]
+    [InlineData("\"bad\\u200btitle\"", null)]
+    [InlineData("\"bad\\ntitle\"", null)]
+    public void Display_titles_are_optional_plain_text_and_patches_set_and_clear_them(string value, string? expected)
+    {
+        var held = SessionPatches.Json(Base());
+        var changed = held.DeepClone().AsObject();
+        changed["displayTitle"] = JsonNode.Parse(value);
+        var read = SessionPatches.Json(Received.Read<Session>(JsonSerializer.SerializeToElement(changed)));
+        Assert.Equal(expected, read["displayTitle"]?.GetValue<string>());
+        if (expected is null) { return; }
+        var patch = SessionPatches.Diff(held, 41, read)!;
+        var applied = SessionPatches.Apply(held, 41, Wire(patch));
+        Assert.Equal(expected, applied["displayTitle"]!.GetValue<string>());
+        var clear = SessionPatches.Diff(applied, 42, held)!;
+        Assert.False(SessionPatches.Apply(applied, 42, Wire(clear)).ContainsKey("displayTitle"));
+        changed["displayTitle"] = new string('x', 121);
+        Assert.Null(SessionPatches.Json(Received.Read<Session>(JsonSerializer.SerializeToElement(changed)))["displayTitle"]);
+    }
+
     [Fact]
     public void A_patch_to_a_subscriber_that_asked_for_handles_names_the_session_by_its_handle_and_carries_no_id()
     {

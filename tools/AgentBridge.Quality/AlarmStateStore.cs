@@ -8,11 +8,12 @@ namespace AgentBridge.Quality;
 
 sealed record AlarmWindow([property: JsonRequired] DateTimeOffset FirstSeenAt,
     [property: JsonRequired] DateTimeOffset? LastMergeAt = null,
-    [property: JsonRequired] DateTimeOffset? LastWarningAt = null);
+    [property: JsonRequired] DateTimeOffset? LastWarningAt = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Inactive = false);
 
 interface IAlarmStateStore
 {
-    T Update<T>(string key, Func<AlarmWindow?, (AlarmWindow State, T Result)> change);
+    T Update<T>(string key, Func<AlarmWindow?, (AlarmWindow? State, T Result)> change);
 }
 
 sealed class FileAlarmStateStore(string path, Action<string, string>? replace = null,
@@ -43,7 +44,7 @@ sealed class FileAlarmStateStore(string path, Action<string, string>? replace = 
         catch (JsonException e) { throw new InvalidDataException("Invalid alarm state JSON.", e); }
     }
 
-    public T Update<T>(string key, Func<AlarmWindow?, (AlarmWindow State, T Result)> change)
+    public T Update<T>(string key, Func<AlarmWindow?, (AlarmWindow? State, T Result)> change)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
         var fullPath = Path.GetFullPath(path);
@@ -53,6 +54,8 @@ sealed class FileAlarmStateStore(string path, Action<string, string>? replace = 
         using var lease = new FileStream(fullPath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         var document = Read(fullPath);
         var next = change(document.Windows.GetValueOrDefault(key));
+        // Null requests no write, so observing an unseen ineligible head cannot grow the store.
+        if (next.State is null) return next.Result;
         Validate(next.State);
         document.Windows[key] = next.State;
         var temporary = $"{fullPath}.{Guid.NewGuid():N}.tmp";

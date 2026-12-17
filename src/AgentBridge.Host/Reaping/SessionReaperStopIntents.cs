@@ -8,7 +8,7 @@ internal sealed record SessionReaperStopHistory(IReadOnlyList<AuditCommands.Row>
 internal static class SessionReaperStopIntents
 {
     internal static IReadOnlyList<string>? Read(AgentAuditLog audit, Action<string> log) =>
-        Read(() => Load(audit), () => audit.PendingUnauditedHa, log, DateTimeOffset.UtcNow);
+        Read(() => Load(audit), () => audit.PendingUnaudited, log, DateTimeOffset.UtcNow);
 
     internal static IReadOnlyList<string>? Read(Func<SessionReaperStopHistory> read, Func<int> pendingUnaudited,
         Action<string> log, DateTimeOffset now)

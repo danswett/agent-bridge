@@ -1,0 +1,93 @@
+using System.Diagnostics;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery.AgentReplies;
+using AgentBridge.Protocol;
+
+namespace AgentBridge.Host.Delivery;
+
+// Mailbox readers beyond Copilot (PR3), slice A: the one composer guard's keys for Claude Code and Codex, under the rules the reply
+// path's handoff already uses for them, typed only through this guard's own Inject. Paste only into a positively empty box (Claude's
+// suggested prompt cannot be told from typed words) at idle with no question, whose rows pass the handoff's dialog and turn checks, and
+// only words whose ring and cursor fit the first input row. Enter only on a fresh read that shows exactly the doorbell's own words on one
+// row (ReplyService.AgentExact), under the same checks. Every key also holds idle, the bound process and the reply path's final effect
+// fence. Off unless constructed with `agents`, and mailbox routing still covers Copilot CLI only, so nothing rings through it yet.
+internal sealed partial class CopilotDoorbellComposer
+{
+    (SessionProcess Process, AgentKind Agent)? AgentBound(string session) =>
+        agents && target(session) is { Agent: AgentKind.Claude or AgentKind.Codex, ProcessId: { } id } now
+        && process(session) is { StartedAt: not null } p && p.Id == id ? (p, now.Agent) : null;
+
+    bool AgentIdle(string session, SessionProcess p) =>
+        process(session) == p && target(session) is { Status: SessionStatus.Idle, Question: null } now && now.ProcessId == p.Id;
+
+    Func<bool> AgentHeld(string session, SessionProcess p, Func<bool> fence, bool paste) =>
+        () => fence() && AgentIdle(session, p) && (effect?.Invoke(session, p, paste) ?? true);
+
+    static Composer? AgentFind(AgentKind agent, IReadOnlyList<string> rows, int? max = null, string? reserved = null) =>
+        agent == AgentKind.Claude ? ClaudeComposer.Find(rows, max, reserved) : CodexComposer.Find(rows, max, reserved);
+
+    // Enter needs an exact one-row readback (AgentExact), so the words and the cursor must fit the first input row, not merely the box.
+    static bool AgentOneRow(AgentKind agent, IReadOnlyList<string> rows, Composer box, string text) =>
+        (agent == AgentKind.Claude ? box.Rows[^1].Text.TrimEnd().Length - 4 : rows.Max(r => r.TrimEnd().Length) - 3) is var columns
+        && columns > 0 && text.Length + 1 <= columns && box.Fit(agent, rows)?.Invoke(text) == true;
+
+    (SessionProcess, Composer)? AgentReady(string session, string text)
+    {
+        if (text.Length == 0 || text.IndexOfAny(['\n', '\r']) >= 0 || AgentBound(session) is not ({ } p, var agent) || !AgentIdle(session, p)
+            || ReadRows(p.Id) is not { } rows || AgentFind(agent, rows) is not { Empty: true } box || !SubmitGuard.ComposerReady(agent, box, strictClaude: true)
+            || !AgentOneRow(agent, rows, box, text)) { return null; }
+        var pinned = box.ForHandoff(agent, rows, requireIdle: true);
+        return pinned.Checks!.All(c => c.Passes(rows)) ? (p, pinned) : null;
+    }
+
+    bool? AgentFits(string session, string text) =>
+        AgentBound(session) is ({ } p, var agent) && ReadRows(p.Id) is { } rows && AgentFind(agent, rows) is { } box ? AgentOneRow(agent, rows, box, text) : null;
+
+    DoorbellKeys AgentType(string session, string text, Func<bool> paste, Func<bool> enter)
+    {
+        owned.TryRemove(session, out _);
+        if (AgentReady(session, text) is not ({ } p, { } box) || AgentBound(session) is not (_, var agent)) { return DoorbellKeys.NotTyped; }
+        var typed = Inject(p.Id, new KeySend(text, SubmitKey.None, 0, 0, box.Rows, box.Checks), AgentHeld(session, p, paste, paste: true));
+        bool Whole(InjectionResult r) => r.TextWritten == text.Length && r.TextFingerprint == InjectionResult.Fingerprint(text);
+        if (typed?.Status != InjectionStatus.Typed)
+        {
+            if (typed is { Status: InjectionStatus.Interrupted } && (typed.SubmitWritten ?? typed.EnterWritten) == false && Whole(typed)) { owned[session] = (p, text); }
+            return typed?.Status switch { InjectionStatus.NothingTyped => DoorbellKeys.NotTyped, InjectionStatus.Interrupted => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain };
+        }
+        var sent = AgentSubmit(session, p, agent, text, enter, recovery: false);
+        if (sent is { Status: not InjectionStatus.Typed } && !ReferenceEquals(sent, Lost) && (sent.Status == InjectionStatus.NothingTyped || (sent.SubmitWritten ?? sent.EnterWritten) == false)
+            && Whole(typed)) { owned[session] = (p, text); }
+        return sent?.Status switch { InjectionStatus.Typed => DoorbellKeys.Submitted, InjectionStatus.NothingTyped => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain };
+    }
+
+    bool? AgentSubmitOwnPrefix(string session, string text, Func<bool> enter)
+    {
+        if (AgentBound(session) is not ({ } p, var agent) || !owned.TryGetValue(session, out var mine) || mine != (p, text)) { return false; }
+        var sent = AgentSubmit(session, p, agent, text, enter, recovery: true);
+        if (sent?.Status != InjectionStatus.NothingTyped || ReferenceEquals(sent, Lost)) { owned.TryRemove(session, out _); }
+        return sent?.Status switch { InjectionStatus.Typed => true, InjectionStatus.NothingTyped => false, _ => null };
+    }
+
+    // Unheld: no Enter sent, the words still ours; Lost: a whole read of the box without them. A box still empty or drawing the start of
+    // the words is read again up to Redraw (the agent may not have drawn the paste yet, and Codex takes keys in slowly while it streams);
+    // recovery reads once.
+    InjectionResult? AgentSubmit(string session, SessionProcess p, AgentKind agent, string text, Func<bool> enter, bool recovery)
+    {
+        var started = Stopwatch.GetTimestamp();
+        IReadOnlyList<string>? rows; Composer? found;
+        while ((rows = ReadRows(p.Id)) is not null && (found = AgentFind(agent, rows, rows.Count, text)) is not null && !recovery
+            && (found.Empty || found.Begins(text)) && Stopwatch.GetElapsedTime(started) < Redraw) { Thread.Sleep(50); }
+        if (rows is null || AgentFind(agent, rows, rows.Count, text) is not { } box) { return recovery ? Lost : Unheld; }
+        if (box.Empty || !box.Holds(text)) { return box.Begins(text) ? Unheld : Lost; }
+        if (!ReplyService.AgentExact(agent, box, text)) { return Unheld; }
+        var pinned = box.ForHandoff(agent, rows, requireIdle: true);
+        if (pinned.Checks!.Any(c => !c.Passes(rows))) { return Unheld; }
+        return Inject(p.Id, new KeySend("", SubmitKey.Enter, 0, 0, pinned.Rows, pinned.Checks), AgentHeld(session, p, enter, paste: false));
+    }
+
+    IReadOnlyList<string>? ReadRows(int id)
+    {
+        try { return Task.Run(() => injector.ReadScreenAsync(id)).GetAwaiter().GetResult().Rows; }
+        catch (Exception) { return null; }
+    }
+}

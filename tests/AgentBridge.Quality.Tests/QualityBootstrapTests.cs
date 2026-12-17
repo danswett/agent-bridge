@@ -10,6 +10,44 @@ public class QualityBootstrapTests
     const string Commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const string Pin = "1.3.6.1.4.1.311.97.1.2.3.4";
 
+    [Fact]
+    public void The_offline_mirror_command_uses_the_same_generator_without_delivery_inputs()
+    {
+        var root = Fixture.ScratchFolder();
+        try
+        {
+            const string source = "HTTPS://PACKAGEFEEDPROXY.MICROSOFT.IO/a/../nuget/v3/index.json\r\n";
+            var native = Path.Combine(root, "native.config");
+            var bootstrap = Path.Combine(root, "bootstrap.config");
+            Assert.Equal(0, NugetMirrorConfigCommand.Run(["--mode", "ab-ci", "--out", native],
+                new StringWriter(), new StringReader(source)));
+            Assert.Equal(0, BootstrapProgram.RunCommand(["nuget-mirror-config", "--mode", "ab-ci", "--out", bootstrap],
+                new StringWriter(), new StringReader(source)));
+            Assert.Equal(File.ReadAllBytes(native), File.ReadAllBytes(bootstrap));
+            Assert.Equal(2, BootstrapProgram.RunCommand(["nuget-mirror-config", "--mode", "ab-ci", "--out", bootstrap],
+                new StringWriter(), new StringReader(source)));
+        }
+        finally { Fixture.Delete(root); }
+    }
+
+    [Theory]
+    [InlineData("nuget-mirror-config", "https://synthetic:secret@packagefeedproxy.microsoft.io/feed")]
+    [InlineData("nuget-mirror-config", "")]
+    [InlineData("unknown", "https://packagefeedproxy.microsoft.io/feed")]
+    public void Offline_command_refusals_never_create_a_config_or_disclose_input(string command, string source)
+    {
+        var root = Fixture.ScratchFolder();
+        try
+        {
+            using var output = new StringWriter();
+            Assert.Equal(2, BootstrapProgram.RunCommand([command, "--mode", "ab-ci", "--out", Path.Combine(root, "refused.config")],
+                output, new StringReader(source)));
+            Assert.DoesNotContain("synthetic", output.ToString());
+            Assert.Empty(Directory.GetFileSystemEntries(root));
+        }
+        finally { Fixture.Delete(root); }
+    }
+
     sealed class Fake(string scenario) : IBootstrapSource
     {
         public int Downloads;

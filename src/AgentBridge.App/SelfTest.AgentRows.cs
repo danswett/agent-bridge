@@ -47,6 +47,9 @@ static partial class SelfTest
         // Codex is set up and the host can't test it yet (#705 review): nothing to do, so no verb, and
         // "Not tested yet" where a result would be.
         var untested = view.AgentStatusOf("codex");
+        var mcp = Find<Button>(rows).FirstOrDefault(b => AutomationProperties.GetAutomationId(b) == "SetUpMcpAgent_codex");
+        check(mcp is { Visibility: Visibility.Visible, Content: "Set up MCP" } && FrameworkElementAutomationPeer.CreatePeerForElement(mcp)?.GetName() == "Set up MCP for Codex",
+            "offers MCP separately from Codex's completed hooks without losing its untested status");
         check(verbs.SequenceEqual(new[] { "SetUpAgent_copilot: Set up", "SetUpAgent_claude: Repair" }) && codexVerb is null or { Visibility: Visibility.Collapsed }
             && untested is { Text: "Not tested yet", Visibility: Visibility.Visible },
             $"shows one verb for each agent's hooks, and none for one set up and not tested yet ({string.Join(", ", verbs)}; Codex's {(codexVerb is null ? "absent" : codexVerb.Visibility.ToString())}, \"{untested?.Text}\")");

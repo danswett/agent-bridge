@@ -44,11 +44,11 @@ public sealed class MailboxReaderTests : IDisposable
     ProcessAncestry Caller(params PeerProcess[] above) => new([new(900, started, "pwsh.exe"), .. above], true);
     ProcessAncestry InS1 => Caller(new PeerProcess(42, started, "node.exe"));
 
-    DeliveryQueueItem Offer(string cls, string body, string sender = "peer", string account = "account", DateTimeOffset? at = null, int pid = 42)
+    DeliveryQueueItem Offer(string cls, string body, string sender = "peer",     string account = "account", DateTimeOffset? at = null, int pid = 42, string priority = "normal")
     {
         var item = new DeliveryQueueItem(Guid.NewGuid(), "s1", "s1", new(sender, Owner: cls == "owner"), body, account,
             new(pid, at ?? started), time.GetUtcNow());
-        Assert.Equal(MailboxAdmission.Queued, store.Accept(item, cls, "normal"));
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(item, cls, priority));
         return item;
     }
 
@@ -90,6 +90,48 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Equal(count, lines.Count);
         Assert.Equal(["mailboxed"], States());
         Assert.All(logs, l => Assert.DoesNotContain("secret", l));
+    }
+
+    [Fact]
+    public void A_refused_or_ancestry_ambiguous_commit_never_advances_the_read_and_an_advance_is_logged_by_seq()
+    {
+        Offer("agent", "first secret"); Offer("agent", "second secret"); Offer("owner", "third secret");
+        var page = reader.Read("s1", InS1, "m3");
+        Assert.Equal("m3", page.Through);
+        var count = lines.Count;
+        (string Session, ProcessAncestry Caller, string Reason)[] refused =
+        [
+            ("s1", Caller(new PeerProcess(42, started, "a"), new PeerProcess(43, started, "b")), "ancestry-ambiguous"),
+            ("s1", Caller(new PeerProcess(42, null, "node.exe")), "ancestry-unreadable"),
+            ("s1", InS1 with { Complete = false }, "ancestry-unreadable"),
+            ("s2", InS1, "session-mismatch"),
+        ];
+        foreach (var (session, caller, reason) in refused) { Assert.Equal(reason, reader.Commit(session, caller, page.Page!).Refused); }
+        Assert.Equal("page", reader.Commit("s1", InS1, "p0000000000000000").Refused);
+        Assert.Equal(count, lines.Count); Assert.Equal(["mailboxed", "mailboxed", "mailboxed"], States());
+        Assert.DoesNotContain(logs, l => l.StartsWith("inbox read advanced", StringComparison.Ordinal));
+
+        Assert.Equal(page.Page, reader.Commit("s1", InS1, page.Page!).Page);
+        Assert.Equal(["read", "read", "read"], States());
+        Assert.Single(logs, $"inbox read advanced: session=s1 through=m3 read=m1,m2,m3 reported=0 page={page.Page}");
+        Assert.Equal(page.Page, reader.Commit("s1", InS1, page.Page!).Page);
+        Assert.Single(logs, l => l.StartsWith("inbox read advanced", StringComparison.Ordinal));
+        Assert.All(logs, l => Assert.DoesNotContain("secret", l));
+    }
+
+    [Fact]
+    public void A_short_id_binds_like_the_full_id_and_a_wrong_short_id_is_refused_naming_only_the_live_session()
+    {
+        const string Full = "0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b";
+        live.Add(new(Full, new(44, started), "account"));
+        var item = new DeliveryQueueItem(Guid.NewGuid(), Full, Full, new("peer"), "hello", "account", new(44, started), time.GetUtcNow());
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(item, "agent", "normal"));
+        var caller = Caller(new PeerProcess(44, started, "node.exe"));
+        Assert.Contains("hello", reader.Read("0f8e2c1a3b4d4e5f", caller).Text);
+        Assert.Equal("session-mismatch", reader.Read("0f8e2c1a3b4d4e50", caller).Refused);
+        Assert.Equal("session-mismatch", reader.Read("0F8E2C1A3B4D4E5F", caller).Refused);
+        Assert.Equal("session-mismatch", reader.Read("0f8e2c1a3b4d4e5f", InS1).Refused);
+        Assert.Contains(logs, l => l.Contains("session=" + Full + " ancestry=s1", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -207,16 +249,16 @@ public sealed class MailboxReaderTests : IDisposable
     [Fact]
     public void A_message_served_whole_and_split_by_a_later_summary_is_served_in_parts_past_its_ttl()
     {
-        Offer("system", "x");
+        Offer("agent", "x", priority: "fyi");
         var probe = reader.Read("s1", InS1);
         Assert.Null(reader.Commit("s1", InS1, probe.Page!).Refused);
         // Within 16 bytes of the page budget; the summary line below is longer.
-        var x = Offer("system", new string('"', (ProtocolJson.MaxMessageBytes - Wire(probe)) / 2 - 8)); Offer("system", "late", sender: "late");
+        var x = Offer("agent", new string('"', (ProtocolJson.MaxMessageBytes - Wire(probe)) / 2 - 8), priority: "fyi"); Offer("agent", "late", sender: "late", priority: "fyi");
         var whole = reader.Read("s1", InS1);
         Assert.DoesNotContain("|part=", whole.Text); Assert.Contains($"|id={x.Request:D}|", whole.Text);
         time.Advance(TimeSpan.FromMinutes(61));
         var split = reader.Read("s1", InS1);
-        Assert.Contains("expired from=system count=1", split.Text);
+        Assert.Contains("expired from=late count=1", split.Text);
         Assert.Contains($"|id={x.Request:D}|", split.Text); Assert.Contains("|part=1/", split.Text);
     }
 
@@ -428,6 +470,26 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.DoesNotContain(lines, l => Encoding.UTF8.GetString(l).Contains("words"));
     }
 
+    // #6417: held messages are counted by closed reason on the page, and a page of only held messages never reads as empty;
+    // the count is live state, so a committed page still replays after a restart.
+    [Fact]
+    public void Held_messages_are_counted_by_reason_and_a_page_of_only_held_ones_never_reads_as_empty()
+    {
+        var missing = Offer("agent", "missing words"); blobs.Remove(missing.Request);
+        Offer("agent", "good words");
+        var page = reader.Read("s1", InS1);
+        Assert.Contains("good words", page.Text);
+        Assert.Contains("[ab:held=1|unloadable=1]", page.Text);
+        Assert.Null(reader.Commit("s1", InS1, page.Page!).Refused);
+        Offer("agent", "gone words", sender: "gone"); revoked.Add("gone");
+        var held = reader.Read("s1", InS1);
+        Assert.StartsWith("[ab:held=2|unloadable=1|authority=1]", held.Text);
+        Assert.DoesNotContain("No unread messages.", held.Text);
+        Assert.DoesNotContain("words", held.Text);
+        Assert.Equal(false, held.More);
+        Assert.Contains("good words", Restart().Replay("s1", InS1, page.Page!).Text);
+    }
+
     [Fact]
     public void A_changed_binding_drops_its_unread_messages_once_with_a_closed_reason_after_its_pages_grace_and_a_retry_writes_nothing()
     {
@@ -504,7 +566,7 @@ public sealed class MailboxReaderTests : IDisposable
     [Fact]
     public void A_first_read_after_the_ttl_never_shows_the_stale_body_even_while_its_expiry_waits_and_its_sender_sees_expired()
     {
-        var first = Offer("agent", "first words"); var stale = Offer("agent", "stale words", sender: "late"); Offer("owner", "owner words");
+        var first = Offer("agent", "first words", priority: "fyi"); var stale = Offer("agent", "stale words", sender: "late", priority: "fyi"); Offer("owner", "owner words");
         time.Advance(TimeSpan.FromMinutes(61));
         // A TTL batch already closed in this journal millisecond defers the read's own expiry.
         store.Commit("s1", [new(first.Request, "dropped", "ttl")]);
@@ -522,7 +584,7 @@ public sealed class MailboxReaderTests : IDisposable
     [Fact]
     public void Expiry_and_the_sweep_never_drop_a_message_on_a_served_uncommitted_page()
     {
-        Offer("agent", "served words"); var page = reader.Read("s1", InS1); Offer("agent", "idle words");
+        Offer("agent", "served words", priority: "fyi"); var page = reader.Read("s1", InS1); Offer("agent", "idle words", priority: "fyi");
         time.Advance(TimeSpan.FromMinutes(61));
         Assert.Equal((1, 0), (store.Sweep(), store.Expire("s1")));
         Assert.Equal(["mailboxed", "dropped"], States());
@@ -530,7 +592,7 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Null(reader.Commit("s1", InS1, page.Page!).Refused);
         Assert.Equal(["read", "dropped"], States());
         // Once its session ends, the sweep alone ages the page out after the grace and then expires its message.
-        Offer("agent", "orphan words"); reader.Read("s1", InS1); live.Clear(); time.Advance(TimeSpan.FromMinutes(61));
+        Offer("agent", "orphan words", priority: "fyi"); reader.Read("s1", InS1); live.Clear(); time.Advance(TimeSpan.FromMinutes(61));
         Assert.Equal(0, store.Sweep());
         time.Advance(TimeSpan.FromSeconds(30));
         Assert.Equal(1, store.Sweep());
