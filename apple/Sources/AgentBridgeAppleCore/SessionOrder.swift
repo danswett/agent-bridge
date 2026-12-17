@@ -126,6 +126,9 @@ public final class SessionOrder {
     private var holders: [String: String] = [:]
     /// Each held role shown at the last arrange, to the own key of the row showing it.
     private var holding: [String: String] = [:]
+    /// Told of each of this device's own changes, never a roamed record's (onChange in pwa/js/session-order.js).
+    public var onChange: (() -> Void)?
+    private var applyingRecord = false
 
     /// storage: where the order is kept, or nil to keep it only while the app runs. now: the clock
     /// a deletion's tombstone and a row's listing time read.
@@ -178,6 +181,7 @@ public final class SessionOrder {
     private func save() {
         // As SessionGroups.Saved(): the daily listing clock restarts whether or not the write lands.
         (listingDirty, listingSavedAt) = (false, now())
+        if !applyingRecord { onChange?() }
         // A failed read left fallback state, not the person's saved order. Never overwrite it.
         guard failure != .loadFailed, let storage else { return }
         let live = Set(groups.map(\.id))
@@ -791,6 +795,8 @@ extension SessionOrder {
         }
         storeRows(merged.rows)
         (state.pinned, state.order) = OrderRows.arrangeRows(merged.rows, pinned: state.pinned, order: state.order)
+        applyingRecord = true
+        defer { applyingRecord = false }
         save()
     }
 }
