@@ -643,7 +643,10 @@ async Task<int> ServeAsync(HostHandover handover)
                 start.Environment, start.Directory);
             return keeper.Process;
         }, log: Log, alive: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open is { HasExited: false }; },
-        terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; });
+        terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; },
+        // X4: a headless Codex launch has its own executable and its own switch (agents.headless.codex, off unless stated).
+        codex: () => Launchers.Find("codex") is { } codexLauncher ? agentLocator.Find(codexLauncher, settings.Launch.Agent(codexLauncher.Id)) : null,
+        codexEnabled: () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCodex: true });
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
     headless.Recover();
     // L5 activation cut 2: replies, lane mail and the first prompt to an inbox-owned session are inbox appends, and its keeper is woken.

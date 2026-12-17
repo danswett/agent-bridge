@@ -51,6 +51,93 @@ public sealed class HeadlessLauncherTests : IDisposable
         return (key, nonce, launching);
     }
 
+    // X4 (K3c): a headless Codex launch. Its own switch, its own executable, and what the launch chose on the keeper's command line.
+    bool codexOn = true;
+    string? codexPath = @"C:\fake\codex.exe";
+    HeadlessLauncher WithCodex() => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+        (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, codex: () => codexPath, codexEnabled: () => codexOn)
+    { CommitWait = TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) });
+    static HeadlessStart CodexStart(Guid key, bool plan = false, bool allowAll = true, string? model = "gpt-6.1-sol") =>
+        new(new LaunchRequest { Request = key.ToString("D"), Agent = "codex", Workspace = "App", Headless = true, Plan = plan ? true : null, Prompt = "hello" },
+            key, "phone", @"C:\work", @"C:\fake\codex.exe", model, allowAll, new Dictionary<string, string?> { ["AGENT_BRIDGE_TOKEN"] = "agent-token" }) { Agent = "codex", Plan = plan };
+
+    [Fact]
+    public void A_Codex_launch_spawns_its_keeper_for_codex_with_plan_mode_only_when_asked_and_the_ack_names_the_codex()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = WithCodex();
+
+        _ = headless.LaunchAsync(CodexStart(Guid.NewGuid(), plan: true), CancellationToken.None);
+        _ = headless.LaunchAsync(CodexStart(Guid.NewGuid(), model: null), CancellationToken.None);
+        _ = headless.LaunchAsync(Start(Guid.NewGuid()), CancellationToken.None);
+
+        Assert.Equal(3, spawned.Count);
+        var planned = AgentBridge.Inbox.Keeper.KeeperArguments.Parse(spawned[0].Arguments);
+        Assert.Equal((AgentBridge.Inbox.Keeper.KeeperArguments.Codex, true, "allowAll", "gpt-6.1-sol", @"C:\work"), (planned.Agent, planned.Plan, planned.Permissions, planned.Model, planned.WorkingDirectory));
+        var plain = AgentBridge.Inbox.Keeper.KeeperArguments.Parse(spawned[1].Arguments);
+        Assert.Equal((AgentBridge.Inbox.Keeper.KeeperArguments.Codex, false, (string?)null), (plain.Agent, plain.Plan, plain.Model));
+        // A Copilot launch beside them is spawned exactly as it always was: no agent, no mode on its command line.
+        Assert.DoesNotContain(spawned[2].Arguments, a => a is "--agent" or "--mode");
+        Assert.Equal(new KeeperHostDetails("acct", root, @"C:\fake\copilot.exe", @"C:\fake\codex.exe"), headless.Details());
+    }
+
+    public static TheoryData<string, string> CodexNotStarted => new()
+    {
+        { "off", HeadlessLauncher.CodexOff },
+        { "missing", HeadlessLauncher.CodexMissing },
+        { "relative", HeadlessLauncher.CodexMissing },
+        { "cmd", HeadlessLauncher.CodexShim },
+        { "bat", HeadlessLauncher.CodexShim },
+        { "ask", HeadlessLauncher.CodexNeedsAllowAll },
+    };
+
+    [Theory, MemberData(nameof(CodexNotStarted))]
+    public async Task A_Codex_launch_this_host_cannot_serve_is_refused_by_name_with_nothing_held_or_started(string how, string why)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        (codexOn, codexPath) = (how != "off", how switch { "missing" => null, "relative" => "codex.exe", "cmd" => @"C:\Users\x\AppData\Roaming\npm\codex.cmd", "bat" => @"C:\tools\CODEX.BAT", _ => @"C:\fake\codex.exe" });
+        var headless = WithCodex();
+
+        var result = await headless.LaunchAsync(CodexStart(Guid.NewGuid(), allowAll: how != "ask"), CancellationToken.None);
+
+        Assert.Equal((LaunchOutcome.Refused, why), (result.Outcome, result.Reason));
+        Assert.Empty(spawned);
+        Assert.Empty(held);
+        // A codex a keeper cannot run is never named to one.
+        if (how is "missing" or "relative" or "cmd" or "bat") { Assert.Null(headless.Details()!.Codex); }
+    }
+
+    [Fact]
+    public async Task Each_agents_switch_is_its_own()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        // Copilot's off, Codex's on: a Codex launch is still served, a Copilot one refused by Copilot's own words.
+        on = false;
+        var headless = WithCodex();
+        Assert.Equal((LaunchOutcome.Refused, HeadlessLauncher.Off), (await headless.LaunchAsync(Start(Guid.NewGuid()), CancellationToken.None)) is var c ? (c.Outcome, c.Reason) : default);
+        _ = headless.LaunchAsync(CodexStart(Guid.NewGuid()), CancellationToken.None);
+        Assert.Single(spawned);
+        // And a launcher composed without Codex at all (as every host was) refuses one as off.
+        var none = Open();
+        Assert.Equal(HeadlessLauncher.CodexOff, (await none.LaunchAsync(CodexStart(Guid.NewGuid()), CancellationToken.None)).Reason);
+        Assert.Null(none.Details()?.Codex);
+    }
+
+    // The kept spawn record names no agent and a keeper cannot resume a Codex thread yet: a Codex spawn is not kept, so it is
+    // never resumed as Copilot after an app update.
+    [Fact]
+    public void A_Codex_spawn_is_not_kept_for_a_resume_and_a_Copilot_spawn_still_is()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = WithCodex();
+        var (codex, copilot) = (Guid.NewGuid(), Guid.NewGuid());
+
+        _ = headless.LaunchAsync(CodexStart(codex), CancellationToken.None);
+        _ = headless.LaunchAsync(Start(copilot), CancellationToken.None);
+
+        Assert.False(File.Exists(Path.Combine(root, "launches", codex.ToString("N") + ".json")));
+        Assert.True(File.Exists(Path.Combine(root, "launches", copilot.ToString("N") + ".json")));
+    }
     [Fact]
     public async Task A_launch_starts_one_keeper_and_answers_started_with_the_session_its_keeper_named()
     {

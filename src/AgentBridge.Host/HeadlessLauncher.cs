@@ -18,12 +18,21 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 {
     public const string Off = "agents.headless.copilot is off on this host";
     public const string NotComposed = "this host cannot yet deliver a headless session's first prompt, so no headless session was started";
+    // X4: a headless Codex launch, each refusal before anything is held or started.
+    public const string CodexOff = "agents.headless.codex is off on this host";
+    public const string CodexMissing = "Codex was not found on this host, so no headless Codex session was started";
+    // A keeper starts its runtime as a process and speaks to it over its own stdio; a script shim (npm's codex.cmd) is not that.
+    public const string CodexShim = "Codex on this host is a script shim (.cmd or .bat), which a keeper cannot run; install the Codex executable or set its path, then try again";
+    // Nothing answers Codex's approval requests yet, so its turn would wait for ever (KeeperArguments.CodexNeedsAllowAll).
+    public const string CodexNeedsAllowAll = "a headless Codex session can only be started with permissions allowAll for now: nothing answers its approval requests yet";
 
     readonly Func<bool> enabled;
     readonly Func<InboxStore?> store;
     readonly Func<string?> account;
     readonly string root;
     readonly Func<string?> copilot;
+    readonly Func<string?> codex;
+    readonly Func<bool> codexEnabled;
     readonly Func<HeadlessStart, IReadOnlyList<string>, KeeperProcess> startKeeper;
     readonly Func<KeeperProcess, bool>? alive;
     // Ends a keeper given up unnamed (F25 #7807); true when it was ended. Null: a keeper is only ever watched, never ended.
@@ -79,10 +88,15 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // store: the signed-in account's store, opened on demand; copilot: the Copilot CLI this host launches; startKeeper: starts
     // `agent-bridge-host keeper <arguments>` for a launch and returns the process it started (KeeperProcesses.Start); alive: whether that
     // keeper still runs (null: not known, so a launch that never names a session is not given up); terminate: ends that keeper.
+    // codex: the Codex executable this host launches, and codexEnabled: the person's agents.headless.codex (X4); without both, no
+    // headless Codex launch is admitted and the keeper's ack names no codex.
     public HeadlessLauncher(Func<bool> enabled, Func<InboxStore?> store, Func<string?> account, string root, Func<string?> copilot,
         Func<HeadlessStart, IReadOnlyList<string>, KeeperProcess> startKeeper, Func<DateTimeOffset>? clock = null, Action<string>? log = null,
-        Func<KeeperProcess, bool>? alive = null, Func<int, ProcessAncestry>? ancestry = null, Func<KeeperProcess, bool>? terminate = null)
+        Func<KeeperProcess, bool>? alive = null, Func<int, ProcessAncestry>? ancestry = null, Func<KeeperProcess, bool>? terminate = null,
+        Func<string?>? codex = null, Func<bool>? codexEnabled = null)
     {
+        this.codex = codex ?? (() => null);
+        this.codexEnabled = codexEnabled ?? (() => false);
         this.enabled = enabled;
         this.store = store;
         this.account = account;
@@ -118,9 +132,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
     }
 
-    // Made on demand only while the switch is on; off, only a store a launch already made is read. A host that never ran the pilot gets none.
+    // Made on demand only while a switch is on (Copilot's, or Codex's own: X4); off, only a store a launch already made is read. A host that
+    // never ran the pilot gets none. Codex's switch is off unless stated, so a host that never stated it is exactly as it was.
     InboxStore? Existing() =>
-        enabled() || account() is { Length: > 0 } signedIn && File.Exists(InboxStore.FileOf(root, signedIn)) ? store() : null;
+        enabled() || codexEnabled() || account() is { Length: > 0 } signedIn && File.Exists(InboxStore.FileOf(root, signedIn)) ? store() : null;
 
     // At host start: composes over a store a launch already made (never making one, whatever the switch: an empty store of an account later
     // signed out would make HostInbox.Owns fail closed), so a restart's starting rows are swept even if nothing launches or registers afterwards.
@@ -158,8 +173,23 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public KeeperRegistration? Registration() => Compose()?.Registration;
 
     // What a registered keeper is told (none of it secret), known after a host restart so a keeper that outlived it registers again.
+    // The codex path is named only when it is one a keeper can run (CodexRunnable): never a shim, never a guess.
     public KeeperHostDetails? Details() =>
-        account() is { Length: > 0 } signedIn && copilot() is { Length: > 0 } cli ? new(signedIn, root, cli) : null;
+        account() is { Length: > 0 } signedIn && copilot() is { Length: > 0 } cli ? new(signedIn, root, cli, CodexRunnable(codex())) : null;
+
+    // The Codex executable, when it is one: a full path to something that is not a script shim.
+    internal static string? CodexRunnable(string? path) =>
+        path is { Length: > 0 } && Path.IsPathFullyQualified(path) && !IsShim(path) ? path : null;
+    static bool IsShim(string path) => Path.GetExtension(path) is var e && (e.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || e.Equals(".bat", StringComparison.OrdinalIgnoreCase));
+
+    // Why a headless Codex launch cannot be started on this host now; null when it can.
+    string? CodexRefusal(HeadlessStart start) =>
+        !codexEnabled() ? CodexOff
+        : codex() is not { Length: > 0 } path ? CodexMissing
+        : IsShim(path) ? CodexShim
+        : CodexRunnable(path) is null ? CodexMissing
+        : !start.AllowAll ? CodexNeedsAllowAll
+        : null;
 
     public string? Named(Guid key) => Existing()?.Launch(key) is { Session: { } named } ? named : null;
 
@@ -186,7 +216,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     public async Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
     {
-        if (!enabled()) { return new(LaunchOutcome.Refused, Off); }
+        // Each agent has its own switch: Codex's never borrows Copilot's, nor the other way.
+        if (start.Agent == KeeperArguments.Codex) { if (CodexRefusal(start) is { } why) { return new(LaunchOutcome.Refused, why); } }
+        else if (!enabled()) { return new(LaunchOutcome.Refused, Off); }
         if (Launch() is not { } headless) { return new(LaunchOutcome.Refused, "this host is not signed in to an account, so no headless session was started"); }
         // A replay of a launch whose keeper already named its session answers with it, read before anything of this attempt is started.
         if (store()?.Launch(start.Key) is { Session: { } named }) { return new(LaunchOutcome.Started) { Session = named }; }
@@ -265,7 +297,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         if (!pending.TryGetValue(request, out var waiting)) { throw new InvalidOperationException("no launch is waiting for this keeper"); }
         var start = waiting.Start;
-        var arguments = new KeeperArguments(request, nonce, start.Directory, start.AllowAll ? AcpPermissions.AllowAll : AcpPermissions.Ask, start.Model, waiting.Resume);
+        var arguments = new KeeperArguments(request, nonce, start.Directory, start.AllowAll ? AcpPermissions.AllowAll : AcpPermissions.Ask, start.Model, waiting.Resume,
+            start.Agent == KeeperArguments.Codex ? KeeperArguments.Codex : KeeperArguments.Copilot, start.Agent == KeeperArguments.Codex && start.Plan);
         // The source's slot proof, checked again last thing: stale now, no keeper is started and the launch is refused (it answers that itself,
         // so it is not told Ended, which means a keeper that was started) (#7338 follow-up).
         if (start.StillFresh?.Invoke() is { } stale && pending.TryRemove(new(request, waiting)))
@@ -288,7 +321,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             throw;
         }
         keepers[request] = keeper;
-        if (waiting.Resume is null) { KeepSpawn(start.Key, start.Directory, start.Model, start.AllowAll, start.Depth); }
+        // A Codex spawn is not kept: a keeper cannot resume a Codex thread yet (KeeperArguments.CodexResumeUnsupported), and the kept
+        // record names no agent, so one kept would be resumed as Copilot. One not kept is not resumed, which is the truth for now.
+        if (waiting.Resume is null && start.Agent != KeeperArguments.Codex) { KeepSpawn(start.Key, start.Directory, start.Model, start.AllowAll, start.Depth); }
         try { start.Spawned?.Invoke(keeper.Pid, keeper.StartedAt); }
         catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told the keeper started: {e.GetType().Name}"); }
         return waiting.Keeper = keeper;

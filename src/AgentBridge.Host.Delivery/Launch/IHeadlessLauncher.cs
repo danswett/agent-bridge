@@ -53,4 +53,8 @@ public sealed record HeadlessStart(LaunchRequest Request, Guid Key, string Peer,
     public Func<string?>? StillFresh { get; init; }
     // The session's agent depth (an agent's launch 1, a person's 0), kept with the spawn so a resume issues its credential at the same depth.
     public int Depth { get; init; }
+    // X4: the runtime the keeper runs, "copilot" unless said. For "codex" the executable above is Codex's, and Plan starts its turns in
+    // Plan mode (an explicit launch choice, never a default).
+    public string Agent { get; init; } = "copilot";
+    public bool Plan { get; init; }
 }
