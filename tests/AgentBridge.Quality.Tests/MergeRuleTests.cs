@@ -4137,7 +4137,7 @@ public partial class MergeRuleTests
         var writer = (YamlMappingNode)job.Children[new YamlScalarNode("concurrency")];
         string Scalar(YamlMappingNode node, string key) => node.Children[new YamlScalarNode(key)].ToString();
         var group = Scalar(admission, "group");
-        Assert.StartsWith("merge-rule-admit-${{", group, StringComparison.Ordinal);
+        Assert.StartsWith("merge-rule-admit-v2-${{", group, StringComparison.Ordinal);
         var cancel = Scalar(admission, "cancel-in-progress").Replace("${{", "").Replace("}}", "");
         var writerGroup = Scalar(writer, "group").Trim();
         var judgeStep = ((YamlSequenceNode)job.Children[new YamlScalarNode("steps")]).Cast<YamlMappingNode>()
@@ -4289,8 +4289,8 @@ public partial class MergeRuleTests
         var cron = Run("schedule", "run-cron");
         var dispatch = Run("workflow_dispatch", "run-dispatch");
 
-        Assert.Equal(["merge-rule-admit-sweep", "merge-rule-admit-backstop", "merge-rule-admit-dispatch"],
-            new[] { main, cron, dispatch }.Select(r => "merge-rule-admit-" + Slot(r)));
+        Assert.Equal(["merge-rule-admit-v2-sweep", "merge-rule-admit-v2-backstop", "merge-rule-admit-v2-dispatch"],
+            new[] { main, cron, dispatch }.Select(r => "merge-rule-admit-v2-" + Slot(r)));
         Assert.All(new[] { main, cron, dispatch }, run => Assert.False(IfExpression.Evaluate(cancel, run)));
         Assert.Equal(Slot(main), Slot(Run("workflow_run", "run-main-2")));
     }
