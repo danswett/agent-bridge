@@ -79,7 +79,8 @@ public class CriticalReleaseTests
 
     static Dictionary<string, string> Green() => new()
     {
-        ["ci.yml/runs?head_sha="] = "success", ["full.yml/runs"] = "success", ["event=schedule"] = "success",
+        ["ci.yml/runs?head_sha="] = "success", ["full.yml/runs"] = "success", ["event=schedule"] = "9 success",
+        ["runs/9/jobs"] = "product (ubuntu-latest, 2/4)",
         ["/releases?"] = "v0.1.100", ["/commits/v0.1.100"] = new string('b', 40),
         ["event=workflow_dispatch"] = "101 completed success\n102 in_progress null\n103 completed success",
     };
@@ -101,7 +102,7 @@ public class CriticalReleaseTests
     [InlineData("ci.yml/runs?head_sha=", "none", "train", "R0 (ci.yml's push run) for")]
     [InlineData("full.yml/runs", "none", "train", "R1 (full.yml, Full")]
     [InlineData("full.yml/runs", "failure", "dev", "R1 (full.yml, Full")]
-    [InlineData("event=schedule", "failure", "train", "the latest daily whole ring is failure")]
+    [InlineData("event=schedule", "9 failure", "train", "the latest daily whole ring is failure")]
     [InlineData("/commits/v0.1.100", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "train", "is already released as v0.1.100")]
     [InlineData("/commits/v0.1.100", "", "dev", "v0.1.100's commit is '', not a commit")]
     [InlineData("event=workflow_dispatch", "101 completed success\n102 queued null\n103 completed success\n104 in_progress null", "dev", "4 dev or critical releases in the last 24 hours")]
@@ -112,6 +113,22 @@ public class CriticalReleaseTests
         if (answer is null) api.Remove(read); else api[read] = answer;
         var (code, output) = RunGuard("false", "", "refs/heads/main", release: release, api: api);
         Assert.True(code != 0, output);
+        Assert.Contains(says, output, StringComparison.Ordinal);
+    }
+
+    // The permanent win-arm64 waiver (#2454): Dec 15, one app-installer (win-arm64) failure in the daily ring held the train 20 hours.
+    [Theory]
+    [InlineData("app-installer (win-arm64)\nproduct (windows-11-arm)", true, "daily ring waived")]
+    [InlineData("app-installer (win-arm64)\nproduct (ubuntu-latest, 2/4)", false, "the latest daily whole ring is failure")]
+    [InlineData("", false, "the latest daily whole ring is failure")]
+    [InlineData(null, false, "couldn't read the daily ring's jobs")]
+    public void A_daily_ring_red_only_on_the_waived_arm64_legs_does_not_hold_a_release(string? failedJobs, bool passes, string says)
+    {
+        var api = Green();
+        api["event=schedule"] = "9 failure";
+        if (failedJobs is null) api.Remove("runs/9/jobs"); else api["runs/9/jobs"] = failedJobs;
+        var (code, output) = RunGuard("false", "", "refs/heads/main", release: "train", api: api);
+        Assert.True(passes == (code == 0), output);
         Assert.Contains(says, output, StringComparison.Ordinal);
     }
 

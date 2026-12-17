@@ -110,6 +110,9 @@ public sealed class SwitchCompletionTests : IDisposable
         Assert.Equal("committed", await Drive(Run(record, Hosts())));
         Assert.Null(TransactionNow);
         Assert.Empty(recovered);
+        // The switch is closed: its handoff and its exited helper's intent go too, so the next update is not refused.
+        Assert.False(File.Exists(Path.Combine(root, "baseline-handoff.json")));
+        Assert.False(File.Exists(Path.Combine(root, "writer-intent.json")));
     }
 
     [Fact]
@@ -121,6 +124,8 @@ public sealed class SwitchCompletionTests : IDisposable
         Assert.Equal("recovered", await Drive(Run(record, Hosts())));
         Assert.Equal(["stop", "start", "account"], recovered);
         Assert.Null(TransactionNow);
+        Assert.False(File.Exists(Path.Combine(root, "baseline-handoff.json")));
+        Assert.False(File.Exists(Path.Combine(root, "writer-intent.json")));
         Assert.True(time.GetUtcNow() < record.UpdateDeadline - Reserve);
     }
 
@@ -182,6 +187,20 @@ public sealed class SwitchCompletionTests : IDisposable
         Assert.Equal("recovered", await Drive(Run(record, hosts, time.GetUtcNow().AddSeconds(exitSeconds))));
         Assert.Equal(["stop", "start", "account"], recovered);
         Assert.True(time.GetUtcNow() < record.UpdateDeadline);
+    }
+
+    // Sleep or a reboot past the whole deadline before it ran: the old pair was never asked to leave, so that is no
+    // evidence against the release; recovery gets its own reserve and charges nothing.
+    [Fact]
+    public async Task A_switch_first_run_past_its_deadline_recovers_uncharged()
+    {
+        var record = Published();
+        Healthy();
+        time.Advance(WriterIntent.UpdateBudget + TimeSpan.FromSeconds(1));
+
+        Assert.Equal("recovered", await Drive(Run(record, Hosts())));
+        Assert.Equal(["stop", "start"], recovered);
+        Assert.Null(TransactionNow);
     }
 
     [Fact]

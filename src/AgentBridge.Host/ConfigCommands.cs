@@ -231,11 +231,7 @@ public static class ConfigCommands
             return false;
         }
         var temp = Path.Combine(folder, $".{HostSettings.FileName}.{Guid.NewGuid():N}.tmp");
-        try
-        {
-            File.WriteAllText(temp, text);
-            File.Move(temp, path, overwrite: true);
-        }
+        try { DurableText.Replace(temp, path, text); }
         finally { File.Delete(temp); }
         return true;
     }

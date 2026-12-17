@@ -495,6 +495,78 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(log, l => l.Contains("not restarting it again for this release", StringComparison.Ordinal));
     }
 
+    // #7819: with slots on, the move onto the installed slot is the slot install's own: the host stopped by the marker and
+    // started again through the stable entry, never host.restart (which a legacy launcher answers from its own folder), with
+    // automatic updates off and outside the update window. Slots off, those still hold it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [Trait("Category", "Network")]
+    public async Task With_slots_on_the_host_is_switched_by_stop_and_start_whatever_the_automatic_setting_or_window(bool slots)
+    {
+        DefaultWindow();
+        prefs = prefs with { AutoUpdate = false };
+        updater.KeepsHostRunning = slots;
+        await StartOldHostAsync();
+        processes.OnStart = () => host.Start();
+
+        await QuietTicksAsync();
+        await Wait.UntilAsync(() => !slots || processes.Started.Count == 1, "the host started again", TimeSpan.FromSeconds(30));
+
+        Assert.Empty(host.Sent(HostOps.Restart));
+        Assert.Equal(slots ? 1 : 0, host.Sent(HostOps.Stop).Count);
+        Assert.Equal(slots ? 1 : 0, processes.Started.Count);
+        Assert.False(updater.Applied);
+        Assert.True(time.GetUtcNow() < WindowOpens);
+    }
+
+    // A slot switch whose stop went through but whose start failed is not left with the host down: the start is tried
+    // again after the backoff, though no host is connected for the heal to look at; a stop since (a person's) ends that.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_slot_switch_whose_start_failed_starts_the_host_again_later_unless_stopped_since(bool stoppedSince)
+    {
+        updater.KeepsHostRunning = true;
+        await StartOldHostAsync();
+        processes.OnStart = () => throw new InvalidOperationException("the launch failed");
+
+        await QuietTicksAsync();
+        await Wait.UntilAsync(() => processes.Started.Count == 1, "the first start", TimeSpan.FromSeconds(30));
+        Assert.Single(host.Sent(HostOps.Stop));
+
+        processes.OnStart = () => host.Start();
+        if (stoppedSince) { await manager.StopAsync(); }
+        time.Advance(UpdateBackoff.Cap);
+        await QuietTicksAsync();
+        if (stoppedSince)
+        {
+            await QuietTicksAsync(3);
+            Assert.Single(processes.Started);
+            return;
+        }
+        await Wait.UntilAsync(() => processes.Started.Count == 2, "the start tried again", TimeSpan.FromSeconds(30));
+
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Empty(host.Sent(HostOps.Restart));
+        Assert.Contains(log, l => l.Contains("is started again", StringComparison.Ordinal));
+    }
+
+    // The slot switch still waits for the quiet moment: a turn running holds it.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task With_slots_on_a_running_turn_still_holds_the_switch()
+    {
+        updater.KeepsHostRunning = true;
+        await StartOldHostAsync(sessions: Make.Session("s1", SessionStatus.Working));
+
+        await QuietTicksAsync(4);
+
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Empty(host.Sent(HostOps.Restart));
+    }
+
     async Task StartAsync(HostStatus? status = null, params Session[] sessions)
     {
         host.Status = status ?? FakeHost.StatusOf();
@@ -2828,7 +2900,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         held.SetResult("another profile's host (pid 77) runs from this installation");
         await press;
 
-        Assert.Equal("The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation", banner.Message);
+        Assert.Equal("The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation. " + AppUpdateViewModel.SlotInstallsHint, banner.Message);
         Assert.Equal(("Try again", "", true), (banner.ActionLabel, banner.ActionStatus, banner.Failed));
     }
 
@@ -2843,7 +2915,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
         Assert.Equal(refusal, await banner.RestartAsync(null));
 
-        Assert.Equal($"The update didn't install because {refusal}.", banner.Message);
+        Assert.Equal($"The update didn't install because {refusal}. {AppUpdateViewModel.SlotInstallsHint}", banner.Message);
         Assert.True(banner.Failed);
         Assert.Equal("Try again", banner.ActionLabel);
     }
@@ -2877,7 +2949,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
-        Assert.Equal("The update didn't install because bridge profile 'work' host (pid 4242) runs from this installation.", banner.Message);
+        Assert.Equal("The update didn't install because bridge profile 'work' host (pid 4242) runs from this installation. " + AppUpdateViewModel.SlotInstallsHint, banner.Message);
         Assert.Equal("Try again", banner.ActionLabel);
     }
 
@@ -2894,7 +2966,9 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     public void A_failed_install_keeps_its_summary_and_shows_the_exact_refusal(string why, string kind)
     {
         var said = AppUpdateViewModel.DidNotInstall(why, again: true);
-        Assert.Equal($"The update didn't install because {kind}. Details: {why}", said);
+        // Only a process running from the package (which only the legacy install refuses for) is told of slot installs.
+        var hint = why.Contains("runs from this installation", StringComparison.Ordinal) ? $". {AppUpdateViewModel.SlotInstallsHint}" : "";
+        Assert.Equal($"The update didn't install because {kind}. Details: {why}{hint}", said);
     }
     // Copilot on #709 (r4487867309), folded into #719: a check answered from the machine's shared
     // copy of GitHub's list, overlapping one that fetched it afresh, was given the fresh fetch's
@@ -7621,7 +7695,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
         Assert.Equal(1, restarts);
         Assert.Equal((true, true), (banner.Shown, banner.CanRestart));
-        Assert.Equal("The update didn't install because another bridge profile is running from this installation. Details: " + why, banner.Message);
+        Assert.Equal("The update didn't install because another bridge profile is running from this installation. Details: " + why + ". " + AppUpdateViewModel.SlotInstallsHint, banner.Message);
 
         // Another release ready since: that failure is old news.
         ready = "0.3.0";
@@ -7665,7 +7739,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         banner.Changed();
 
         Assert.Equal(["Version 0.2.0 is ready. Restart to update.", "Restarting to update\u2026", "during: Restarting to update\u2026",
-            "The update didn't install because another bridge profile is running from this installation. Details: " + why], said);
+            "The update didn't install because another bridge profile is running from this installation. Details: " + why + ". " + AppUpdateViewModel.SlotInstallsHint], said);
     }
 
     [Fact]

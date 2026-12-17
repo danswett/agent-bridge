@@ -54,6 +54,9 @@ public sealed partial class SessionView
     // than the view): brought in, the block's start leaving the edge, until B rules on #829.
     static readonly TabLanding Landing = TabLanding.FocusVisible;
 
+    // The reply as it streams: each update reads only what it added past the blocks already closed.
+    readonly MarkdownModel.Growing reply = new();
+
     void ShowResponse(bool reset)
     {
         var card = Card;
@@ -61,7 +64,7 @@ public sealed partial class SessionView
         if (!reset && card == blocksOf && from == blocksFrom) { return; }
         blocksOf = card;
         blocksFrom = from;
-        IReadOnlyList<MdBlock> next = from is null ? [] : MarkdownModel.Parse(from);
+        IReadOnlyList<MdBlock> next = from is null ? [] : reply.Read(from);
         var atEnd = !reset && HistoryAtEnd();
         var offset = ConversationScroll?.VerticalOffset ?? 0;
         var reading = reset || atEnd ? null : ReadingHistory();
