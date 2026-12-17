@@ -77,6 +77,7 @@ public sealed class HostControlOptions
     public Func<string?> Disk { get; init; } = () => null;
     public Func<string?> PathWarning { get; init; } = () => null;
     public Func<string?> SenderCustody { get; init; } = () => null;
+    public Func<string?> InboxStore { get; init; } = () => null;
     public AgentReadinessService? Agents { get; init; }
     public AgentSetupService? AgentSetup { get; init; }
     public AgentInstallService? AgentInstall { get; init; }
@@ -246,6 +247,7 @@ public sealed class HostControl
             Disk = options.Disk(),
             PathWarning = options.PathWarning(),
             SenderCustody = options.SenderCustody(),
+            InboxStore = options.InboxStore(),
             DevBox = options.DevBox(),
             Agents = options.Agents?.Snapshot,
             AgentInstallation = options.AgentInstall?.Snapshot,
