@@ -86,7 +86,7 @@ public final class SessionOrder {
     static let maxKeys = 300
     /// Vacant roles' rows, kept apart from that trim for their successors, are bounded on their own.
     static let maxRoles = 100
-    static let storageKey = "agent-bridge.app.order"
+    public static let storageKey = "agent-bridge.app.order"
     static let maxGroups = 32
     static let day: TimeInterval = 86400
 
@@ -548,6 +548,32 @@ public final class SessionOrder {
             return false
         }
         insert(kept(key), near: kept(target), after: after)
+        return true
+    }
+
+    /// Rows on screen rearranged among the slots they already hold, as welshofer's visible-row moves
+    /// (#7921, on #7871) write them: `to` is `from` reordered, each row shown and placed, none crossing
+    /// Pinned's edge. Rows not shown keep their slots.
+    @discardableResult
+    public func permute(_ from: [String], to: [String]) -> Bool {
+        let (old, new) = (from.map { kept($0) }, to.map { kept($0) })
+        guard sort == .yours, from != to, Set(old).count == old.count, Set(old) == Set(new),
+              from.allSatisfy({ shownGroup($0) != nil && !pending.contains($0) }),
+              from.map({ isPinned($0) }) == to.map({ isPinned($0) }) else { return false }
+        let moving = Set(old)
+        func fill(_ list: inout [String]) {
+            let members = Set(list)
+            var next = new.filter { members.contains($0) }.makeIterator()
+            for index in list.indices where moving.contains(list[index]) {
+                list[index] = next.next() ?? list[index]
+            }
+        }
+        fill(&state.pinned)
+        fill(&state.order)
+        for (was, row) in zip(old, new) where was != row {
+            project(row)
+        }
+        save()
         return true
     }
 
