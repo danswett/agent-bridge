@@ -44,8 +44,9 @@ permissions:
 
 # A newer push to a pull request cancels that pull request's older run: only the latest head's
 # result counts, and a superseded run only holds runners other work is queued for. Every push to
-# main runs at once, in a group of its own (its run id), never replaced or cancelled: sharing one
+# main runs at once, in a group of its own (its run id), never replaced: sharing one
 # group made each merge wait for the whole previous run (18 minutes on Dec 12; owner P0). With
+# AB_CI_COALESCE true, a later main push whose diff covers it cancels it while none of its product shards has started (coalesce job). With
 # AB_CI_RUNNER_POOLS, a shard no idle ab-ci-main runner can take runs hosted instead of waiting. GitHub promises no
 # order between them, so nothing here relies on one: each run plans from the last commit main's CI
 # passed on and the latest published release, so untested and unpaid app changes reach a later run, merge-rule
@@ -120,6 +121,8 @@ jobs:
       known-flakes: ${{ steps.known-flakes.outputs.known-flakes }}
       # 'true' when ab-ci-main is backed up and this main push's product shards and product-complete run hosted (main-spill step).
       main-spill: ${{ steps.main-spill.outputs.main-spill }}
+      # Earlier main-push run ids the coalesce job cancels (main-coalesce step); empty elsewhere.
+      coalesce: ${{ steps.main-coalesce.outputs.coalesce }}
     steps:
       # On the release pool's Windows runners, bash must be Git's, not WSL's launcher in System32 (as in product-complete).
       - name: Git's bash for the release check
@@ -254,6 +257,7 @@ jobs:
           SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
           RELEASE_TRAIN: ${{ vars.AB_CI_RELEASE_TRAIN }}
+          COALESCE: ${{ vars.AB_CI_COALESCE }}
         run: |
           $roots = '^src/AgentBridge\.Transport/ProfileFolders\.cs$|^src/AgentBridge\.App\.Core/SelfTestShard\.cs$|^(\.github|quality|tools/AgentBridge\.Quality(?:Bootstrap)?|tests/AgentBridge\.Quality\.Tests|build)/|(^|/)(Directory\.[^/]+\.(props|targets)|[^/]+\.slnx?|global\.json|nuget\.config)$'
           $odd = '^"|[\x00-\x1f\x7f\uFFFD]'
@@ -265,18 +269,25 @@ jobs:
             # push), so this run may test only its own diff, and then records the parent as what it relied on (the judges then count this run green only if
             # that parent is). A parent still running after 2 hours is a zombie, not relied on; one that failed or was cancelled carries its change
             # forward through the passed base below, as before. The parent replaces that base only when the published release is the parent (below).
+            # With AB_CI_COALESCE true, only once one of the parent's product shards has left the queue: one that hasn't may be cancelled by this
+            # run's coalesce job (MainCoalesce), so this run diffs from the passed base and covers the parent's change itself. Unreadable: not relied on.
             $relied = $null
             $reliedOn = 'none'
             $parent = git rev-parse HEAD^1
             if ($LASTEXITCODE -eq 0 -and $parent -cmatch '^[0-9a-f]{40}$') {
-              $parentRuns = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$parent&per_page=20" --jq '.workflow_runs[] | [.status, .created_at] | @tsv')
+              $parentRuns = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$parent&per_page=20" --jq '.workflow_runs[] | [.status, .created_at, .id] | @tsv')
               if ($LASTEXITCODE) {
                 "::warning title=plan::couldn't read the first parent's CI runs, so this run doesn't rely on them"
               } else {
                 foreach ($row in $parentRuns) {
-                  $state, $created = $row -split "`t"
+                  $state, $created, $parentRun = $row -split "`t"
                   $at = [datetimeoffset]::MinValue
-                  if ($state -ceq 'in_progress' -and [datetimeoffset]::TryParse($created, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref] $at) -and ([datetimeoffset]::UtcNow - $at) -le [timespan]::FromHours(2)) { $relied = $parent }
+                  if ($state -ceq 'in_progress' -and [datetimeoffset]::TryParse($created, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref] $at) -and ([datetimeoffset]::UtcNow - $at) -le [timespan]::FromHours(2)) {
+                    if ($env:COALESCE -ne 'true') { $relied = $parent; continue }
+                    if ($parentRun -cnotmatch '^[0-9]+$') { continue }
+                    $started = @(gh api "repos/$env:REPO/actions/runs/$parentRun/jobs?filter=latest&per_page=100" --jq '[.jobs[] | select((.name | startswith("product (")) and .status != "queued" and .status != "waiting" and .status != "pending" and .status != "requested")] | length')
+                    if ($LASTEXITCODE -eq 0 -and $started.Count -eq 1 -and $started[0] -cmatch '^[1-9][0-9]*$') { $relied = $parent }
+                  }
                 }
               }
             }
@@ -392,6 +403,11 @@ jobs:
         run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q --disable-build-servers
       - name: The catalog is complete
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll check
+      # Fleet machine names in the lines this change adds (Chief rule, Dec 15): a minute in, with each file:line, not in a
+      # product shard 20 minutes later; a main push doesn't select the machine-name tests at all. Those tests stay the backstop.
+      - name: No fleet machine names in this change
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll machine-name-scan --base HEAD^1 --head HEAD
       # Read once here, so the shards need no token. A failed read only means no known-flake retry on
       # this run; rerun-known-flakes.yml stays the fallback (quality/README.md §5).
       - name: Open flaky issues for the known-flake retry
@@ -421,6 +437,18 @@ jobs:
         if: steps.main-spill.outputs.main-spill == 'true'
         timeout-minutes: 1
         run: echo "main-spill=true"
+      # Merge-burst coalescing (docs/design/ci-runners.md, "Burst coalescing"): with AB_CI_COALESCE true, list the earlier main-push
+      # runs this run's diff covers whose product shards haven't started and that no run left running relied on. Plan's token stays
+      # read-only; the coalesce job cancels them. A failed read lists none.
+      - name: Earlier main runs this run covers
+        id: main-coalesce
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_COALESCE == 'true' && steps.whole-ring.outputs.base-known == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_BASE: ${{ steps.whole-ring.outputs.base }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll main-coalesce
       - name: Shadow PR-result reuse (never skips tests)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
@@ -495,6 +523,33 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { throw "The native plan failed (exit $LASTEXITCODE)." }
 
+  coalesce:
+    # Cancels the earlier main-push runs plan's main-coalesce step listed, each read again first: one that is no first-attempt
+    # main push still going, or whose product shards have left the queue since, is left alone. Its own job, so plan's token stays
+    # read-only. Never part of the verdict: outside quality-gate's needs, and every failure only warns.
+    needs: plan
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.coalesce != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    continue-on-error: true
+    permissions:
+      actions: write # read the listed runs and their jobs, and cancel them; nothing else
+    steps:
+      - name: Cancel the earlier main runs this run covers
+        env:
+          IDS: ${{ needs.plan.outputs.coalesce }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for id in $IDS; do
+            if ! [[ "$id" =~ ^[1-9][0-9]*$ ]] || (( id >= GITHUB_RUN_ID )); then echo "::warning::skipping '$id'"; continue; fi
+            run=$(gh api "repos/$REPO/actions/runs/$id" --jq 'select(.status != "completed" and .event == "push" and .head_branch == "main" and .run_attempt == 1 and .path == ".github/workflows/ci.yml") | .id') || { echo "::warning::couldn't read run $id"; continue; }
+            [ "$run" = "$id" ] || { echo "run $id: no longer a first-attempt main push still going" >> "$GITHUB_STEP_SUMMARY"; continue; }
+            started=$(gh api "repos/$REPO/actions/runs/$id/jobs?filter=latest&per_page=100" --jq '[.jobs[] | select((.name | startswith("product (")) and .status != "queued" and .status != "waiting" and .status != "pending" and .status != "requested")] | length') || { echo "::warning::couldn't read run $id's jobs"; continue; }
+            [ "$started" = 0 ] || { echo "run $id: a product shard has started; left running" >> "$GITHUB_STEP_SUMMARY"; continue; }
+            gh api -X POST "repos/$REPO/actions/runs/$id/cancel" >/dev/null || { echo "::warning::couldn't cancel run $id"; continue; }
+            echo "run $id: cancelled, this run covers its commit" >> "$GITHUB_STEP_SUMMARY"
+          done
   runner-pool:
     name: runner pool
     # #5034: which Windows product shards the reserved self-hosted pools can take now (docs/design/ci-runners.md).
@@ -622,6 +677,31 @@ jobs:
             $ubuntu = @(2..4 | Select-Object -First $linux)
             $shards = @($eligible | Select-Object -First ([Math]::Max(0, [Math]::Min($admitted, $counts[$pool] - $kept))))
             $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count -and $admitted -lt $counts[$pool] - $kept) { "per-VM cap ($cap)" } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
+            # While a release of main (a ci.yml dispatch run-named Release dev, train or critical) is queued or running, a pull
+            # request's Windows shards all wait for ab-ci-pr rather than take the hosted runners the release's own hosted jobs need.
+            # Only with at least 3 ab-ci-pr runners online, and only for a release started in the last 3 hours (a stuck one doesn't hold
+            # every PR); a failed read holds nothing. The 100 newest dispatches span days, far more than those 3 hours.
+            # Only when the cap admitted every idle ab-ci-pr runner: one it held back would take a waiting shard at once.
+            if ($env:EVENT -eq 'pull_request' -and $shards.Count -lt $eligible.Count -and $admitted -ge $counts[$pool]) {
+              $online = @($pages.runners | Where-Object {
+                $labels = @($_.labels.name)
+                $_.status -eq 'online' -and @('self-hosted', 'windows', 'x64', 'ab-ci', 'ab-ci-pr').Where({ $_ -notin $labels }).Count -eq 0
+              }).Count
+              if ($online -ge 3) {
+                try {
+                  $env:GH_TOKEN = $env:RUN_TOKEN
+                  $runs = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?event=workflow_dispatch&branch=main&per_page=100")
+                  if ($LASTEXITCODE -eq 0) {
+                    $since = [DateTimeOffset]::UtcNow.AddHours(-3)
+                    $releases = @((($runs -join "`n") | ConvertFrom-Json).workflow_runs | Where-Object {
+                      $_.status -ne 'completed' -and "$($_.display_title)" -match '^Release (dev|train|critical) ' -and
+                        [DateTimeOffset]$(if ($_.run_started_at) { $_.run_started_at } else { $_.created_at }) -gt $since
+                    })
+                    if ($releases.Count) { $shards = $eligible; $reason = 'none (a release is in flight: every Windows shard waits for ab-ci-pr)' }
+                  }
+                } catch { }
+              }
+            }
           } catch { $shards = @(); $ubuntu = @(); '::warning title=runner pool::Runner inventory unavailable; inventory-admitted shards stay hosted' }
           "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
           "ubuntu-product=$(ConvertTo-Json -InputObject @($ubuntu) -Compress)" >> $env:GITHUB_OUTPUT
@@ -854,8 +934,9 @@ jobs:
           exit $LASTEXITCODE
         # Run 47587453357/job 145914666824: Host.Tests passed 3407 tests in 16m56s;
         # the 20m step cap stopped Quality.Tests/Roster.Tests before they started.
-        # Windows runs nine shards of quality/test-shards-windows.json, generated Dec 12 from main run 49075774981:
-        # 844/833/807/829/1048/805/891/875/807 s serial per shard (Linux keeps quality/test-shards.json's four).
+        # Windows runs nine shards of quality/test-shards-windows.json, regenerated Dec 15 from main runs 49695853555
+        # and 49692295258: 796/781/764/749/923/761/772/739/842 s serial per shard, the two runs' mean (Dec 12's plan
+        # gave 683-1067 s on the same runs). Linux keeps quality/test-shards.json's four.
         # Keep the per-test 5m hang timeout.
         timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || 20 }}
         env:

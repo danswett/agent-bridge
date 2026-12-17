@@ -503,7 +503,11 @@ different account cannot read it. Completed baselines, including empty ones, rep
 An offline machine appears in the list (name, `online: false`, last seen) so a reader can say
 "machine is off". Its sessions are not served as live: the relay drops them from memory when the
 host goes offline. A reconnecting host can appear online before its full snapshot arrives;
-no sessions are invented in that interval.
+no sessions are invented in that interval, and `fleet.list` marks a machine in the relay's presence `connecting: true` until its current signed
+record is in (its `state` is as before: `online`, or `offline` while only cached history is shown). A machine not in presence that said how it
+starts carries `start` (`boot` or `logon`) from the relay's roster. Both are for the Fleet page,
+which reads the roster only (owner, Dec 15); a machine's launch offers stay on `fleet.list`
+`launchOptions`.
 
 A reader may keep its last copy of a machine's record as a **cache**, with a maximum age of 24 h
 measured on a monotonic clock (then deleted; a wall-clock correction does not change it, #3262). Cached records are always marked `stale: true` and `online: false` in `fleet.list`

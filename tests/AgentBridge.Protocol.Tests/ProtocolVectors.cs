@@ -380,6 +380,8 @@ public static class ProtocolVectors
             .Valid("host-version", new("0.1.200", T0));
         f.Record<LaneDeliveryStop>(HostToHost)
             .Valid("journal", new("journal", T0.AddMinutes(-5), T0));
+        f.Record<HeldSince>(HostToHost)
+            .Valid("held", new("held", T0.AddMinutes(-5), T0));
         f.Record<MachineHealth>(HostToHost)
             .Valid("full", new(new("0.1.200", T0), new("pending", T0)))
             .Valid("lane-delivery-stopped", new(new("0.1.200", T0), null, new("pump-exception", T0.AddMinutes(-5), T0)));

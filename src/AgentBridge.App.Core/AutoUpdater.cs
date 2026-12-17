@@ -1337,7 +1337,8 @@ public sealed class AutoUpdater
                 catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
                 {
                     var held = CheckHeld(e, out var retryAt, out var limited);
-                    Journalled(UpdateStepCode.Check, checkStarted, null, held ? JournalOutcome.Refused : null, e);
+                    // Only the feed's rate limit refused the check; a held discovery failure (TLS, unreachable) failed it.
+                    Journalled(UpdateStepCode.Check, checkStarted, null, held && limited ? JournalOutcome.Refused : null, e);
                     if (held)
                     {
                         relayChanged = false;

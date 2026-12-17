@@ -43,6 +43,8 @@ internal sealed partial class DeliveryLaneScheduler
     public Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch { private get; init; }
     public Func<IDisposable>? BeginFence { private get; init; }
     public Func<string, string?>? TargetFailure { private get; init; }
+    // Re-reads the screen the `screen` snapshot answers from; awaited by the dispatcher once its typing turn has come.
+    public Func<string, Task>? RefreshScreen { private get; init; }
     internal DeliveryQueueStore? QueueStore { private get; init; }
     internal Func<string, AgentKind> Adapter { private get; init; } = _ => AgentKind.Copilot;
     // #5865: null, or messageDelivery.mailbox off, leaves every offer on the typed route exactly as before.
@@ -93,11 +95,12 @@ internal sealed partial class DeliveryLaneScheduler
             { return new(DeliveryOfferState.Refused, $"Target {target}: a reply cannot start with / or !; type commands at the machine.", "commandText"); }
             var revokedProof = new RevocationLatch(revoked);
             bool Revoked() => revokedProof.Probe();
-            DeliveryOfferStatus Refuse(string reason, string code)
+            DeliveryOfferStatus Refuse(string reason, string code, bool mailbox = false)
             {
                 LatchJournalUncertainty();
                 if (uncertain) { throw new InvalidOperationException("The delivery journal is uncertain; no refusal can be saved."); }
-                try { journal.Write(target, header, body, DeliveryState.Refused, reason: code); }
+                try { journal.Write(target, header, body, DeliveryState.Refused, null, null, code,
+                    mailbox ? Core.Diagnostics.DeliveryLaneCode.Mailbox : null); }
                 finally { LatchJournalUncertainty(); }
                 return new(DeliveryOfferState.Refused, $"Target {target}: {reason}.", code);
             }
@@ -124,7 +127,7 @@ internal sealed partial class DeliveryLaneScheduler
             var ownerUnfit = durable is { Owner: not null } && sender.Owner && Mailbox is not null && Unfit();
             var choice = durable is { Owner: null } || ownerUnfit ? Mailbox?.Choose(durable!) : null;
             var filed = (sender.Owner || priority?.Priority != "urgent") && choice?.Route == MessageRoute.Mailbox;
-            if (choice is { Code: { } full }) { return Refuse("the shared store refuses this offer", full); }
+            if (choice is { Code: { } full }) { return Refuse("the shared store refuses this offer", full, mailbox: true); }
             if (!filed && (ownerUnfit || Unfit()))
             {
                 return Refuse($"the message is too large to verify in the target's visible composer (about {Room(composerFit!, Sized, DeliveryEnvelope.NormalizeBody(body))} " +
@@ -158,7 +161,7 @@ internal sealed partial class DeliveryLaneScheduler
                 var sent = MailboxSenderClass.Of(sender);
                 MessageRoute route;
                 try { route = mail.Route(durable!, chosen, sent, sent == DeliveryClass.Owner ? "urgent" : header.Priority, current, Revoked, out var code, admissionCurrent: admission);
-                    if (route == MessageRoute.Refused) { return Refuse("the mailbox store refuses this offer", code!); } }
+                    if (route == MessageRoute.Refused) { return Refuse("the mailbox store refuses this offer", code!, mailbox: true); } }
                 finally { LatchJournalUncertainty(); }
                 if (route == MessageRoute.Mailbox) { return Query(request, target, sender); }
             }
@@ -523,7 +526,7 @@ internal sealed partial class DeliveryLaneScheduler
                 RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
                 RequireEmptyBox = true, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
                 Urgent = item.Header.Priority == "urgent",
-                StillCurrent = Current, OwnerWaiting = OwnerWaiting, HandoffText = Handoff, HandoffSummary = () => summary, KeysGoing = KeysGoing,
+                StillCurrent = Current, RefreshStillCurrent = RefreshScreen is { } refresh ? () => refresh(session) : null, OwnerWaiting = OwnerWaiting, HandoffText = Handoff, HandoffSummary = () => summary, KeysGoing = KeysGoing,
                 LimitHandoff = fits => { lock (sync) { geometry = fits; batch = BatchFor(session, item, batch, fits, checkAuthority: false);
                     // #6158: trimmed members may be superseded again; Claude's and Codex's fit is advisory, never too large.
                     inFlight.ExceptWith(admitted.Where(a => !batch.Any(member => member.Header.Id == a.Item2)));
