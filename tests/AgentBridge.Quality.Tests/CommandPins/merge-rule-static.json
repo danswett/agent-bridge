@@ -1,6 +1,7 @@
 {"Order":100,"Args":[],"Code":null,"Text":"Give --repository OWNER/REPO --pr N --head-sha SHA","Usage":[
-  "  merge-rule-static --repository OWNER/REPO --pr N --head-sha SHA",
-  "      The merge rule's static rules on GitHub's compare of main...SHA, with",
+  "  merge-rule-static --repository OWNER/REPO --pr N --head-sha SHA [--base-ref BRANCH]",
+  "      The merge rule's static rules on GitHub's compare of main...SHA (or",
+  "      BRANCH...SHA for a stack layer whose base is BRANCH), with",
   "      main's quality/merge-rule.yml: size_cap fails (exit 1) as merge-rule",
   "      would, over soft is a notice; outcome_guard only warns, as the",
   "      description, which merge-rule reads, can satisfy it. A read that fails",

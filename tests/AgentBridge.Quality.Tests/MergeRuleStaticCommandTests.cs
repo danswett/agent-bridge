@@ -25,7 +25,12 @@ public sealed class MergeRuleStaticCommandTests : GitRepoTestBase
             : path == $"repos/{Slug}/contents/quality/merge-rule.yml?ref=main"
                 ? JsonDocument.Parse(JsonSerializer.Serialize(new { content = Convert.ToBase64String(Encoding.UTF8.GetBytes(MainConfig)) }))
             : path.StartsWith($"repos/{Slug}/compare/main...", StringComparison.Ordinal) ? JsonDocument.Parse(Compare)
+            : path.StartsWith($"repos/{Slug}/compare/", StringComparison.Ordinal) && LayerCompare is { } layer ? Read(path, layer)
             : throw new InvalidOperationException($"unexpected read {path}");
+        /// <summary>The compare of a stack layer's own change, base branch...head.</summary>
+        public string? LayerCompare { get; init; }
+        public List<string> Reads { get; } = [];
+        JsonDocument Read(string path, string answer) { Reads.Add(path); return JsonDocument.Parse(answer); }
         public void PostStatus(string slug, string sha, string state, string context, string description, string? targetUrl) => throw new InvalidOperationException("never posts");
     }
 
@@ -35,12 +40,38 @@ public sealed class MergeRuleStaticCommandTests : GitRepoTestBase
             : new { filename = f.Name, additions = f.Added, deletions = 0, previous_filename = f.Previous }),
     });
 
-    static (int Code, string Text) Run(FakeGitHub github, int pr = 42, string head = Head)
+    static (int Code, string Text) Run(FakeGitHub github, int pr = 42, string head = Head, string? baseRef = null)
     {
         using var output = new StringWriter { NewLine = "\n" };
-        var code = MergeRuleStaticCommand.Run(["--repository", Slug, "--pr", pr.ToString(), "--head-sha", head], output, github);
+        string[] args = baseRef is null ? ["--repository", Slug, "--pr", pr.ToString(), "--head-sha", head]
+            : ["--repository", Slug, "--pr", pr.ToString(), "--head-sha", head, "--base-ref", baseRef];
+        var code = MergeRuleStaticCommand.Run(args, output, github);
         return (code, output.ToString());
     }
+
+    [Fact]
+    public void A_stack_layer_is_measured_on_its_base_branch_not_on_main()
+    {
+        // #7849 at 26719ea8: main...head counted the three layers below it (644 sensitive, over hard); its own change is 228.
+        var github = new FakeGitHub { Compare = Files(("AGENTS.md", 644, null)), LayerCompare = Files(("AGENTS.md", 228, null)) };
+        var (code, output) = Run(github, baseRef: "builder/lane-messaging-append-ack");
+        Assert.Equal(0, code);
+        Assert.Contains("size WHOLE=228", output, StringComparison.Ordinal);
+        Assert.Contains("measured as a stack layer on builder/lane-messaging-append-ack...head", output, StringComparison.Ordinal);
+        Assert.Equal([$"repos/{Slug}/compare/builder%2Flane-messaging-append-ack...{Head}"], github.Reads);
+        // Its own change over the cap still fails; a PR into main (or no base, as on a push) is measured on main...head as before.
+        Assert.Equal(1, Run(new FakeGitHub { LayerCompare = Files(("AGENTS.md", 700, null)) }, baseRef: "builder/x").Code);
+        Assert.Equal(1, Run(new FakeGitHub { Compare = Files(("AGENTS.md", 644, null)) }, baseRef: "main").Code);
+        Assert.Equal(1, Run(new FakeGitHub { Compare = Files(("AGENTS.md", 644, null)) }, baseRef: "").Code);
+    }
+
+    [Theory]
+    [InlineData("-x")]
+    [InlineData("a..b")]
+    [InlineData("a b")]
+    [InlineData("a?b")]
+    public void A_base_ref_that_isnt_a_plain_branch_name_is_refused(string baseRef) =>
+        Assert.Throws<ArgumentException>(() => Run(new FakeGitHub(), baseRef: baseRef));
 
     [Theory]
     [InlineData("docs/notes.md", 10, 0, "OK: ")]

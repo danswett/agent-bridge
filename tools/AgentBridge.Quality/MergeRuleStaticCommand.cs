@@ -10,12 +10,15 @@ namespace AgentBridge.Quality;
 /// than from merge-rule's status. The facts are merge-rule's own: main's current quality/merge-rule.yml (never the PR's tree, so a
 /// pull request can't loosen its own check, and a grant that lands on main counts on a rerun) and GitHub's compare of main...head,
 /// read by MergeRuleCommand.CompareFiles, with the evaluators MergeRule.StaticRules. A failed read only warns: merge-rule stays the gate.
+/// A native stack layer (--base-ref names its base PR's branch, not main) is measured on base...head, its own change: main...head would
+/// count every layer below it, each of which is judged on its own and lands first (docs/design/stacked-layer-ci.md).
 /// </summary>
 static class MergeRuleStaticCommand
 {
     const string Usage = """
-          merge-rule-static --repository OWNER/REPO --pr N --head-sha SHA
-              The merge rule's static rules on GitHub's compare of main...SHA, with
+          merge-rule-static --repository OWNER/REPO --pr N --head-sha SHA [--base-ref BRANCH]
+              The merge rule's static rules on GitHub's compare of main...SHA (or
+              BRANCH...SHA for a stack layer whose base is BRANCH), with
               main's quality/merge-rule.yml: size_cap fails (exit 1) as merge-rule
               would, over soft is a notice; outcome_guard only warns, as the
               description, which merge-rule reads, can satisfy it. A read that fails
@@ -29,20 +32,29 @@ static class MergeRuleStaticCommand
     internal static int Run(IReadOnlyList<string> args, TextWriter output, IGitHub github)
     {
         if (args is ["--help"] or ["-h"]) { output.WriteLine(Usage); return 0; }
-        if (args is not ["--repository", var slug, "--pr", var pr, "--head-sha", var head]
+        var (slug, pr, head, baseRef) = args switch
+        {
+            ["--repository", var s, "--pr", var p, "--head-sha", var h] => (s, p, h, ""),
+            ["--repository", var s, "--pr", var p, "--head-sha", var h, "--base-ref", var b] => (s, p, h, b),
+            _ => (null, null, null, null),
+        };
+        // An empty --base-ref (a push, where there's no base) means main.
+        if (slug is null || pr is null || head is null || baseRef is null
             || !Regex.IsMatch(slug, @"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z")
             || !int.TryParse(pr, NumberStyles.None, CultureInfo.InvariantCulture, out var number) || number <= 0
-            || !Regex.IsMatch(head, @"\A[0-9a-fA-F]{40}\z"))
-            throw new ArgumentException("Give --repository OWNER/REPO --pr N --head-sha SHA (40 hex).");
+            || !Regex.IsMatch(head, @"\A[0-9a-fA-F]{40}\z")
+            || baseRef.Length > 0 && (!Regex.IsMatch(baseRef, @"\A[A-Za-z0-9_][A-Za-z0-9_./-]*\z") || baseRef.Contains("..", StringComparison.Ordinal)))
+            throw new ArgumentException("Give --repository OWNER/REPO --pr N --head-sha SHA (40 hex) [--base-ref BRANCH].");
         PullRequestFacts facts;
         MergeRuleConfig config;
         try
         {
             using (var file = github.Rest($"repos/{slug}/contents/quality/merge-rule.yml?ref=main"))
                 config = MergeRuleConfig.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(file.RootElement.GetProperty("content").GetString()!)));
-            using var compare = github.Rest(MergeRuleCommand.ComparePath(slug, config.Base, head));
+            var measuredFrom = baseRef.Length > 0 ? baseRef : config.Base;
+            using var compare = github.Rest(MergeRuleCommand.ComparePath(slug, measuredFrom, head));
             var (files, complete, whole) = MergeRuleCommand.CompareFiles(compare.RootElement);
-            facts = new PullRequestFacts(number, "OPEN", false, config.Base, head, [], files, complete, [], [], null, null) { Whole = whole };
+            facts = new PullRequestFacts(number, "OPEN", false, measuredFrom, head, [], files, complete, [], [], null, null) { Whole = whole };
         }
         catch (Exception e) when (e is InvalidOperationException or JsonException or FormatException or KeyNotFoundException or YamlDotNet.Core.YamlException
             or System.ComponentModel.Win32Exception)
@@ -59,7 +71,8 @@ static class MergeRuleStaticCommand
             output.WriteLine($"::warning title={Title}::{warning}");
         if (failures.Count > 0)
             return 1;
-        output.WriteLine($"OK: the merge rule's static rules pass on {MergeRule.Short(head)} (size WHOLE={facts.Whole}, {facts.Files.Count} paths).");
+        var layer = facts.BaseRef == config.Base ? "" : $", measured as a stack layer on {MergeRule.Printable(facts.BaseRef)}...head";
+        output.WriteLine($"OK: the merge rule's static rules pass on {MergeRule.Short(head)} (size WHOLE={facts.Whole}, {facts.Files.Count} paths{layer}).");
         return 0;
     }
 
