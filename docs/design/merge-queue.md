@@ -52,8 +52,8 @@ Sources: [managing a merge queue](https://docs.github.com/en/repositories/config
 ### 3.1 The ruleset rule
 
 Ruleset 26510567 "main: the merge rule" keeps everything it has: required `quality-gate` (Actions) and `merge-rule`
-(the merge-rule App), squash only, resolved threads, extra approval for unattributed changes, admin bypass. We add one
-`merge_queue` rule:
+(the merge-rule App), squash only, resolved threads, extra approval for unattributed changes (its bypass: §5). We
+add one `merge_queue` rule:
 
 | Parameter | Value | Why |
 |---|---|---|
@@ -103,15 +103,23 @@ default branch's copy:
 1. CI's `merge_group` run completes. `merge-rule.yml` already wakes on `workflow_run` of CI, with
    `head_branch = gh-readonly-queue/main/...`. Today that path takes the scoped `--sha` route and finds no open PR on
    that head, so it posts nothing.
-2. A new evaluator mode, `merge-rule --merge-group <head sha> --ref <head_branch>`, does the following:
-   - reads `repository.mergeQueue(branch: "main").entries` (state, position, PR, headRefOid);
-   - takes the entries whose group commit is this head;
-   - posts `success` on the group head **only when** every one of those PRs is still open and queued, and its current
-     head has a current-generation `merge-rule` success (the same check `arm-check` makes);
-   - otherwise it posts `failure` naming the PR.
+2. A new evaluator mode, `merge-rule --merge-group <head sha> --ref <head_branch>`, runs only for a `workflow_run` of
+   CI whose event is `merge_group`, in this repository, on a `gh-readonly-queue/main/pr-<n>-<base sha>` branch. The
+   branch name only routes the run; it never grants anything. Authority comes only from the merge queue API:
+   - it reads `repository.mergeQueue(branch: "main").entries` (state, position, PR, headCommit, headRefOid);
+   - an entry's `headCommit` must be this head, and that entry's PR must be the ref's `pr-<n>`;
+   - its group is that entry and every entry ahead of it;
+   - it posts `success` on the group head **only when** every one of those PRs is still open, not unmergeable in the
+     queue, and its current head has a current-generation `merge-rule` success (the same check `arm-check` makes);
+   - otherwise it posts `failure` naming the reason. It **fails closed**: no current generation, no queue, an empty
+     entry set, no entry built on this head (for example, a PR head pushed to a branch named like a queue branch), a
+     PR that differs from the ref's, or an entry count that differs from the entries read all post `failure`.
+     Fixtures pin each case.
 
    It does not judge `main_green` again: each PR's own verdict already carried it when the PR entered. A main that
-   goes red after enqueue reaches the group through the PRs' own re-judged verdicts on main's CI completion.
+   goes red after enqueue reaches the group through the PRs' own re-judged verdicts on main's CI completion. A group
+   run grants no waiver of its own: the flake and Arm64 waivers count only through each PR's own verdict. A red
+   group run removes the group, as GitHub does.
 3. To get under five minutes, the verdict should not wait on the group's CI. **[decision]** Either add `requested` to
    the CI `workflow_run` types for `merge_group` runs only (the #4104 objection was a sweep per start, and this is one
    head), or accept about one extra minute after CI completes. The default is to wait for completion: one more minute,
@@ -127,9 +135,10 @@ default branch's copy:
 `auto-arm.yml` `act()` changes only its last step. `arm-check` stays the authority, with the same head pin and
 disarming:
 
-- CLEAN or UNSTABLE: `enqueuePullRequest(pullRequestId, expectedHeadOid)` in place of `mergePullRequest`. When the
-  queue is not required (the rule is off), GitHub rejects the enqueue, and auto-arm falls back to today's merge once.
-  The ruleset is then the only switch.
+- CLEAN or UNSTABLE: `enqueuePullRequest(pullRequestId, expectedHeadOid)` in place of `mergePullRequest`. The switch
+  is the snapshot's `mergeQueue(branch: "main")`, never an error message: when it is null (the rule is off), auto-arm
+  merges as today; when it exists, an enqueue error is a warning and nothing merges directly. The ruleset is then the
+  only switch.
 - Otherwise: `enablePullRequestAutoMerge` as today. With a queue it means "enqueue when ready".
 - On disarm: if `isInMergeQueue`, `dequeuePullRequest(id)` as well as `disablePullRequestAutoMerge`.
 - The sweep query adds `isInMergeQueue` so queued PRs are re-checked, and are dequeued if a hold label lands.
@@ -142,7 +151,7 @@ A native stack lands when its **top** PR is enqueued: GitHub queues the whole co
   `arm-check` on its own head, and only the last slice carries `Fixes <url>` (`quality/merge-rule.yml`
   `last-slice`). PRs below the top are never enqueued on their own.
 - Auto-arm then enqueues the top. When `enqueuePullRequest` is refused for a stack (stack auto-merge still rolling
-  out), it uses the stack-capable REST merge endpoint that GitHub recommends for API callers.
+  out), it warns and leaves the stack for a person, who lands it by its top through the stack merge endpoint.
 - The `"not supported for stacked pull requests"` branch stays only as the fallback when the rule is off.
 
 ### 3.6 When the batch turns main red
@@ -186,7 +195,11 @@ Until slice 4 is live, the report covers the same measures for direct merges, so
 - `merge-rule` on a group commit is posted only by main's workflow with the App key, judging that commit's PRs. A PR
   whose head moved after enqueue is removed by GitHub (the head no longer matches the entry), and the evaluator
   refuses a moved head too.
-- Admin bypass stays. A bypassing merge skips the queue, and is visible on the PR timeline and in the report.
+- Bypass follows `quality/README.md` (decision 5, §4.9): the ruleset has no bypass, and
+  `quality/rulesets/main-merge-queue.json` lists no bypass actor. The live ruleset today also lets the repository admin
+  role bypass in `pull_request` mode; applying the file drops that unless the owner keeps it **[decision]**. No
+  session or workflow ever bypasses. A bypassing merge would skip the queue, and is visible on the PR timeline and in
+  the report.
 - The ruleset rule is the kill switch. Removing it restores today's flow, since auto-arm's fallback is the old merge.
 
 ## 6. Slices (native stack, each under 520 changed lines; the last says `Fixes <issue>`)
@@ -227,3 +240,5 @@ Until slice 4 is live, the report covers the same measures for direct merges, so
 2. Wait for group CI to complete before posting `merge-rule` (+1 min), or answer on CI `requested` (§3.3).
    Recommended: wait.
 3. A dedicated self-hosted pool label for `merge_group` runs if hosted queueing exceeds 1 minute (§8).
+4. Keep or drop the live ruleset's admin `pull_request` bypass when applying the queue rule (§5). Recommended: drop,
+   as `quality/README.md` §4.9 already says.
