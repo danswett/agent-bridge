@@ -224,6 +224,7 @@ public sealed partial class HostManager
         this.userSid = userSid ?? CurrentUserSid();
         OtherProfiles = ProfilesBeside;
         PackageHosts = HostsFromApp;
+        PackageKeepers = () => [.. NativeHostProcesses.Keepers(layout.AppFolder, NativeHostProcesses.Running()).Select(p => p.Pid)];
     }
 
     public TimeSpan StartTimeout { get; init; } = TimeSpan.FromSeconds(20);
@@ -853,6 +854,25 @@ public sealed partial class HostManager
         }
     }
 
+    // Every host stopped for the update has suspended its headless keepers and asked them to end (inbox-contract §7.6); the install goes
+    // ahead only once they have exited, so Update.exe never ends one mid-turn. One still running past the wait refuses the install: the hosts
+    // come back, and the sessions resume. True when one was waited for.
+    async Task<bool> KeepersEndedAsync(CancellationToken ct)
+    {
+        var until = Time.GetUtcNow() + KeeperWait;
+        var waited = false;
+        while (PackageKeepers() is { Count: > 0 } running)
+        {
+            waited = true;
+            if (Time.GetUtcNow() >= until)
+            {
+                throw new HostBusyException($"a headless session's keeper (pid {running.First()}) did not end for the update within {FormatWait(KeeperWait)}, so nothing was installed; try again");
+            }
+            await Task.Delay(TimeSpan.FromMilliseconds(250), Time, ct);
+        }
+        return waited;
+    }
+
     internal bool InstallationOwnsProbes()
     {
         var hosts = PackageHosts();
@@ -943,7 +963,8 @@ public sealed partial class HostManager
                         // On the thread pool and as the update's stop, so Quit waits for it.
                         updateStop = participants = Task.Run(() => StopParticipantsAsync(recovery, abandonUsageProbes, quit.Token));
                     }
-                    if (!await participants) { break; }
+                    // Keepers left by the stopped hosts are waited for here, so the files and hosts are looked at again after.
+                    if (!await participants && !await KeepersEndedAsync(quit.Token)) { break; }
                     continue;
                 }
                 if (!await ReconcileInstallHostAsync(recovery, reconcileUntil, quit.Token, abandonUsageProbes))
@@ -1338,6 +1359,9 @@ public sealed partial class HostManager
     public Func<string, CancellationToken, Task<LocalChannel>> ConnectTo { get; init; } =
         (folder, ct) => LocalClient.ConnectAsync(LocalEndpoint.For(folder), TimeSpan.FromSeconds(1), ct);
     public Func<IReadOnlyCollection<int>> PackageHosts { get; init; }
+    // The headless keepers running from this installation (NativeHostProcesses.Keepers), and how long the install waits for them to exit.
+    public Func<IReadOnlyCollection<int>> PackageKeepers { get; init; }
+    public TimeSpan KeeperWait { get; init; } = TimeSpan.FromSeconds(30);
 
     IEnumerable<string> ProfilesBeside()
     {

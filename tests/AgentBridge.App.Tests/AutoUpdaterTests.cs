@@ -1342,7 +1342,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     [Theory]
     [InlineData("mcp", false, true)]
     [InlineData("mcp", true, false)]
-    [InlineData("keeper --profile work", true, true)]
+    [InlineData("keeper --profile work", false, true)]
+    [InlineData("keeper --profile work", true, false)]
     [InlineData("\"mcp\"", true, true)]
     [InlineData("serve --profile work", true, true)]
     public void The_update_host_inventory_keeps_unreadable_or_noncanonical_clients(string args, bool image, bool started)
@@ -1351,6 +1352,43 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             $"\"agent-bridge-host.exe\" {args}", started ? Make.T0 : null);
         Assert.Contains(8181, HostManager.HostsFromApp(app, [observed]));
         Assert.Empty(HostManager.HostsFromApp(app, [observed with { Image = Path.Combine(app + "-other", "agent-bridge-host.exe") }]));
+    }
+
+    // The stopped host suspended its keepers and asked them to end (inbox-contract §7.6): the install waits for them, and refuses if one stays.
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)] // a host started while the keepers were waited for is looked at before anything is installed
+    public async Task An_update_installs_only_once_this_installations_keepers_have_exited(bool exits, bool hostArrives)
+    {
+        await StartAsync();
+        var checks = 0;
+        var arrived = false;
+        var updating = Manager(packageNow: () => Volatile.Read(ref arrived) ? [7070] : [], keepers: () =>
+        {
+            if (!exits)
+            {
+                held.Advance(TimeSpan.FromSeconds(31));
+                return [9090];
+            }
+            if (++checks > 1) { Volatile.Write(ref arrived, hostArrives); return []; }
+            // The wait polls on the held clock: move it on until the keeper is checked again.
+            _ = Task.Run(async () => { while (Volatile.Read(ref checks) < 2) { await Task.Delay(10); held.Advance(TimeSpan.FromMilliseconds(250)); } });
+            return [9090];
+        });
+        var applied = false;
+
+        if (exits && !hostArrives)
+        {
+            await updating.StopAndApplyAsync(() => { }, () => applied = true);
+            Assert.True(applied);
+            return;
+        }
+        processes.OnStart = () => host.Start();
+        var busy = await Assert.ThrowsAsync<HostBusyException>(() => updating.StopAndApplyAsync(() => { }, () => applied = true));
+        Assert.Contains(hostArrives ? "(pid 7070) was not one held" : "keeper (pid 9090) did not end", busy.Message, StringComparison.Ordinal);
+        Assert.False(applied);
     }
 
     [Fact]
@@ -1424,7 +1462,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(host.Sent(HostOps.Stop));
     }
 
-    HostManager Manager(IReadOnlyList<string>? others = null, IReadOnlyCollection<int>? package = null, TimeSpan? callTimeout = null, Func<IReadOnlyCollection<int>>? packageNow = null, TimeSpan? probeWait = null, TimeSpan? connectTimeout = null, bool startsKnown = true)
+    HostManager Manager(IReadOnlyList<string>? others = null, IReadOnlyCollection<int>? package = null, TimeSpan? callTimeout = null, Func<IReadOnlyCollection<int>>? packageNow = null, TimeSpan? probeWait = null, TimeSpan? connectTimeout = null, bool startsKnown = true,
+        Func<IReadOnlyCollection<int>>? keepers = null)
     {
         // This profile's host's start time is known when an update reads it, before the package's.
         if (startsKnown) { processes.StartTimes.TryAdd(4242, Make.T0); }
@@ -1446,6 +1485,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
                 if (startsKnown) { foreach (var pid in hosts) { processes.StartTimes.TryAdd(pid, Make.T0); } }
                 return hosts;
             },
+            PackageKeepers = keepers ?? (() => []),
             Elevated = () => false,
             // As the fixture's manager: no wait runs out under a test on a slow runner, and one a
             // test needs to run out is advanced by hand.
