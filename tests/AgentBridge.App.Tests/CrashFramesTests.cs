@@ -100,6 +100,57 @@ public sealed class CrashFramesTests : IDisposable
         Assert.False(CrashFrames.IsName("AgentBridge." + new string('x', 400)));
     }
 
+    // #7981 review, P2: the sender refuses a whole report, never to retry, when any string in it reads like the name of a
+    // secret, and a method of ours may honestly be named so. Such a name is sent as "[app]": ours, unnamed.
+    const string NamedLikeASecret = "AgentBridge.App.Core.AuthState.RefreshToken";
+
+    [Fact]
+    public void A_name_of_ours_the_sender_would_take_for_a_secrets_name_is_sent_as_app_and_never_as_external()
+    {
+        Assert.Equal(["AgentBridge.App.Core.RunMarker.Start", CrashFrames.Unnamed, CrashFrames.External, "AgentBridge.App.Core.RunMarker..ctor"],
+            CrashFrames.Kept(["AgentBridge.App.Core.RunMarker.Start", NamedLikeASecret, "AgentBridge.App.Core.SignIn.<StorePassword>b__3_0", "System.String.Concat", "AgentBridge.App.Core.RunMarker..ctor"]));
+        // One stored as "[app]" by the run that crashed stays so; a run of them is one; and only markers is nothing worth sending.
+        Assert.Equal([CrashFrames.Unnamed, "AgentBridge.App.Core.RunMarker.Start"], CrashFrames.Kept([CrashFrames.Unnamed, CrashFrames.Unnamed, "AgentBridge.App.Core.RunMarker.Start"]));
+        Assert.Null(CrashFrames.Kept([NamedLikeASecret, "System.String.Concat", CrashFrames.Unnamed]));
+        // What is sent is exactly what Kept writes: the marker is allowed, the name it stands for is not.
+        using var withheld = JsonDocument.Parse("""["AgentBridge.App.Core.RunMarker.Start","[app]"]""");
+        using var named = JsonDocument.Parse($$"""["AgentBridge.App.Core.RunMarker.Start","{{NamedLikeASecret}}"]""");
+        Assert.True(CrashFrames.IsAllowed(withheld.RootElement));
+        Assert.False(CrashFrames.IsAllowed(named.RootElement));
+    }
+
+    sealed class Uplink : IFeedbackUplink
+    {
+        public int Uploads;
+        public long MaxBytes => 8 * 1024 * 1024;
+        public Task<string> RequestSlotAsync(long storedSize, CancellationToken ct) => Task.FromResult("/v1/feedback/x");
+        public Task UploadAsync(string slotUrl, byte[] stored, CancellationToken ct) { Uploads++; return Task.CompletedTask; }
+    }
+
+    [Fact]
+    public async Task A_crash_that_passed_through_a_method_named_like_a_secret_is_still_reported()
+    {
+        var dir = Path.Combine(root, "run");
+        using (var crashed = RunMarker.Start(dir, "1.2.3")) { crashed.RecordCrash(Crash()); }
+        using var next = RunMarker.Start(dir, "1.2.3");
+        var previous = next.Previous with { Frames = ["AgentBridge.App.Core.RunMarker.Start", NamedLikeASecret, "AgentBridge.App.Core.RunMarker..ctor"] };
+        using var key = NSec.Cryptography.Key.Create(NSec.Cryptography.KeyAgreementAlgorithm.X25519);
+        var recipient = new FeedbackRecipient("test", key.PublicKey.Export(NSec.Cryptography.KeyBlobFormat.RawPublicKey));
+
+        var bundle = Assert.IsType<FeedbackGatherResult.Ready>(RecoveryFeedback.Build(previous, DateTimeOffset.UnixEpoch)).Bundle;
+        var text = Encoding.UTF8.GetString(bundle.CanonicalBytes.Span);
+        Assert.DoesNotContain("RefreshToken", text, StringComparison.Ordinal);
+        Assert.Contains("\"[app]\"", text, StringComparison.Ordinal);
+        var uplink = new Uplink();
+        Assert.IsType<FeedbackSendResult.Sent>(await new FeedbackSender(uplink, recipient).SendAsync(bundle, default));
+        Assert.Equal(1, uplink.Uploads);
+
+        // The premise, so this cannot pass by the sender having stopped looking: the same report with the name in it is refused for good.
+        var named = RecoveryFeedback.Restore(Encoding.UTF8.GetBytes(text.Replace("\"[app]\"", $"\"{NamedLikeASecret}\"", StringComparison.Ordinal)), bundle.BundleId.ToArray(), DateTimeOffset.UnixEpoch, frames: true);
+        var refused = Assert.IsType<FeedbackSendResult.Failed>(await new FeedbackSender(uplink, recipient).SendAsync(named, default));
+        Assert.Equal((FeedbackFailureReason.BadRequest, FeedbackRetry.Never), (refused.Reason, refused.Retry));
+        Assert.Equal(1, uplink.Uploads);
+    }
     [Fact]
     public void A_crash_recorded_by_one_run_reaches_the_next_runs_report_as_frames_and_says_so_to_the_person()
     {
@@ -154,5 +205,64 @@ public sealed class CrashFramesTests : IDisposable
         Assert.Equal(allowed, RecoveryFeedback.IsAllowed(doc.RootElement));
         using var tooMany = JsonDocument.Parse(json.Replace(frames, "[" + string.Join(",", Enumerable.Range(0, CrashFrames.Max + 1).Select(n => $"\"AgentBridge.App.Type{n}.Method\"")) + "]"));
         Assert.False(RecoveryFeedback.IsAllowed(tooMany.RootElement));
+    }
+
+    // #5847: a layout cycle has no frames of ours, so the report says which page the app was on, as a fixed nav tag only.
+    [Theory]
+    [InlineData("launch", "launch")]
+    [InlineData("the title was " + Canary, CrashPage.Other)]
+    [InlineData(null, null)]
+    public void A_crash_report_names_the_page_the_app_was_showing_and_nothing_else_of_it(string? tag, string? page)
+    {
+        var dir = Path.Combine(root, "paged");
+        using (var crashed = RunMarker.Start(dir, "1.2.3"))
+        {
+            crashed.NotePage("sessions");
+            if (tag is null) { crashed.NotePage(""); } else { crashed.NotePage(tag); }
+            crashed.RecordCrash(Crash());
+        }
+        using var next = RunMarker.Start(dir, "1.2.3");
+        Assert.Equal(page, next.Previous.Page);
+
+        var text = Encoding.UTF8.GetString(Assert.IsType<FeedbackGatherResult.Ready>(RecoveryFeedback.Build(next.Previous, DateTimeOffset.UnixEpoch)).Bundle.CanonicalBytes.Span);
+        NoCanary(text);
+        using var doc = JsonDocument.Parse(text);
+        Assert.Equal(page, doc.RootElement.GetProperty("recovery").TryGetProperty("Page", out var shown) ? shown.GetString() : null);
+        Assert.True(RecoveryFeedback.IsAllowed(doc.RootElement));
+        // A marker edited on disk is checked again as it is read.
+        var edited = next.Previous with { Page = Canary };
+        using var again = JsonDocument.Parse(Assert.IsType<FeedbackGatherResult.Ready>(RecoveryFeedback.Build(edited, DateTimeOffset.UnixEpoch)).Bundle.CanonicalBytes);
+        Assert.Equal(CrashPage.Other, again.RootElement.GetProperty("recovery").GetProperty("Page").GetString());
+    }
+
+    [Theory]
+    [InlineData("\"settings\"", true)]
+    [InlineData("\"other\"", true)]
+    [InlineData("\"Settings\"", false)]
+    [InlineData("\"C:\\\\Users\\\\someone\"", false)]
+    [InlineData("null", false)]
+    [InlineData("7", false)]
+    public void A_stored_or_outgoing_report_is_refused_unless_its_page_is_a_nav_tag_or_other(string page, bool allowed)
+    {
+        var json = $$$"""{"schema":"{{{FeedbackLimits.Schema}}}","bundleId":"AAAAAAAAAAAAAAAAAAAAAA","createdAt":"2026-11-18T12:00:00Z","recovery":{"Version":"1.2.3","Stage":"crash","StartedAt":null,"HangAt":null,"SecondsStalled":null,"ExceptionType":"System.InvalidOperationException","HResult":null,"Page":{{{page}}}}}""";
+        using var doc = JsonDocument.Parse(json);
+        Assert.Equal(allowed, RecoveryFeedback.IsAllowed(doc.RootElement));
+    }
+
+    [Fact]
+    public void The_app_notes_each_page_it_navigates_to_and_the_allowed_pages_are_exactly_its_nav_tags()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(dir!.FullName, "AgentBridge.slnx"))) { dir = dir.Parent; }
+        var app = Path.Combine(dir.FullName, "src", "AgentBridge.App");
+        var onNavigate = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(app, "MainWindow.xaml.cs"))).GetRoot()
+            .DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "OnNavigate");
+        Assert.Contains(onNavigate.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.ExpressionStatementSyntax>(),
+            call => call.ToString() == "Program.Marker?.NotePage(tag);");
+
+        var tags = System.Xml.Linq.XDocument.Load(Path.Combine(app, "MainWindow.xaml")).Descendants()
+            .Where(e => e.Name.LocalName == "NavigationViewItem").Select(e => (string?)e.Attribute("Tag")).OfType<string>();
+        Assert.Equal(tags.Order(), CrashPage.Tags.Order());
+        Assert.Contains("which page the app was showing", File.ReadAllText(Path.Combine(app, "SettingsView.xaml")), StringComparison.Ordinal);
     }
 }
