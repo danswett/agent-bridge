@@ -274,9 +274,12 @@ state, verdicts and durable stop intents remain unproved; every native session i
 Builders require clean, unstashed, non-operation git state and HEAD contained in
 the fresh same-name origin branch; no tracking upstream is required. Reviewers
 need explicit CLEAN, or NOT CLEAN at least 60 minutes old, and 60 idle minutes.
-The host runs one dry-run cycle when serving, then every 15 minutes; shutdown
-cancels it. This prototype cadence does not meet the
-[session supervisor](https://github.com/danswett/agent-bridge/issues/4887)'s
+The host runs one dry-run cycle when serving; shutdown cancels it. After a
+settled cycle the next one runs when a session changes, when the earliest idle
+or verdict threshold falls due, or after 15 minutes at most, for config, git and
+PR state that raise no event. Cycles never run more than once a minute; a failed
+or partial cycle, or `stalePolicy`, keeps the one-minute pass. This does not yet
+meet the [session supervisor](https://github.com/danswett/agent-bridge/issues/4887)'s
 within-minutes target. The 30-minute builder/60-minute reviewer idle thresholds
 and one-local-reviewer reserve are unchanged.
 It ships with the host, without a separate task or machine-specific
@@ -307,7 +310,7 @@ same native evidence and verified host-enforced stop path in a later slice;
 display state alone never authorizes ending.
 `reaper.stalePolicy` (default false; any non-boolean value is refused) composes
 the shared stale planner into each reaper cycle at a 15-minute threshold on the
-reaper's own cadence, with no second timer. When on, the receipt adds `stale`
+reaper's own one-minute pass, with no second timer. When on, the receipt adds `stale`
 (the planner's proposed intents per session, with state, revision and entry time)
 and a sanitized `staleProblem` for rejected health observations, retaining valid
 sessions' proposals; when off, the receipt is unchanged. It never probes, marks,
