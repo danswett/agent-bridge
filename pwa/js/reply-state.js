@@ -81,7 +81,8 @@ export class ReplyState {
           this.storage.removeItem(key(this.account, entry));
           saved = null;
         }
-        if (saved) { return saved; }
+        // A queued one is the host's to type now: a new send replaces it, with its own request.
+        if (saved && !saved.queued) { return saved; }
         const record = {
           hostId: entry.hostId, sessionId: entry.sessionId, questionId: '', request: uuid(),
           text: entry.text, attachments: entry.attachments.map((file) => file.id), firstSentAt: this.now(),
@@ -114,6 +115,9 @@ export class ReplyState {
         // A queued reply keeps its identity too: asked about again, the host answers from its record of it.
         if (saved?.request === entry.request && (discard || !['unconfirmed', 'queued'].includes(entry.outcome) || this.expired(saved))) {
           this.storage.removeItem(key(this.account, entry));
+        }
+        else if (saved?.request === entry.request && entry.outcome === 'queued' && !saved.queued) {
+          this.storage.setItem(key(this.account, entry), JSON.stringify({ ...saved, queued: true }));
         }
       });
     } catch { console.error('The saved reply could not be cleared; its identity is still required before another send.'); }

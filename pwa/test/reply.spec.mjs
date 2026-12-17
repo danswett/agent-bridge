@@ -321,6 +321,22 @@ test.describe('outcomes', () => {
     expect(new Set(requests).size).toBe(1);
   });
 
+  test('a reply sent after a queued one goes with its own words and request', async ({ page }) => {
+    await openDemo(page);
+    await script(page, { outcome: 'queued' }, 'delivered');
+    const reply = box(page, IDLE);
+    const input = reply.getByRole('textbox', { name: 'Reply' });
+    await input.fill('first');
+    await reply.getByRole('button', { name: 'Send' }).click();
+    await expect(reply).toHaveAttribute('data-reply', 'queued');
+    await input.fill('second');
+    await reply.getByRole('button', { name: 'Send' }).click();
+    await expect(reply).toHaveAttribute('data-reply', 'delivered');
+    const sent = await log(page);
+    expect(sent.map((r) => r.text)).toEqual(['first', 'second']);
+    expect(new Set(sent.map((r) => r.request)).size).toBe(2);
+  });
+
   test('unconfirmed keeps the words and says to check the conversation before sending again', async ({ page }) => {
     await openDemo(page);
     await script(page, { outcome: 'unconfirmed', reason: 'the session did not record the reply within 60 seconds' });

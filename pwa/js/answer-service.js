@@ -228,6 +228,8 @@ export class AnswerService {
   }
 
   #set(entry, change) {
+    // One a newer submit replaced (its recheck still out) neither shows nor clears anything of the newer one's.
+    if (this.#entries.get(entry.key) !== entry) { return; }
     Object.assign(entry, change);
     if (change.state === 'done' && this.marks) { finished(entry.request, entry.outcome, entry.detail?.timings ?? null); }
     const snap = this.#snapshot(entry);

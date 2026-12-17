@@ -246,3 +246,38 @@ test('a queued reply past the reply memory lets its identity go and still reads 
   assert.equal(replies.get('h1', 's1').outcome, 'queued');
   assert.equal(f.pending(), null);
 });
+
+test('a new send after a queued reply goes with its own text and a new request', async () => {
+  const f = fixture(), replies = f.make();
+  f.script.push({ outcome: 'queued' }, { outcome: 'delivered' });
+  await replies.submit({ ...slot, text: 'A' });
+  await flush();
+  assert.equal(f.pending().queued, true);
+  await replies.submit({ ...slot, text: 'B' });
+  await flush();
+  assert.deepEqual(f.calls.map((c) => [c.text, c.request]), [['A', 'request-1'], ['B', 'request-2']]);
+  assert.equal(replies.get('h1', 's1').outcome, 'delivered');
+  assert.equal(f.pending(), null);
+});
+
+test('a late answer about a replaced queued reply changes nothing of the new one', async (t) => {
+  const f = fixture(), replies = f.make(), seen = [];
+  let late;
+  f.script.push({ outcome: 'queued' }, new Promise((resolve) => { late = resolve; }), { outcome: 'queued' });
+  await replies.submit({ ...slot, text: 'A' });
+  await flush();
+  replies.recheck('h1', 's1', '');
+  await flush();
+  await replies.submit({ ...slot, text: 'B' });
+  await flush();
+  replies.watch('h1', 's1', (e) => seen.push(e.request));
+  late({ outcome: 'refused', reason: 'session ended' });
+  await flush();
+  assert.deepEqual(seen, []);
+  assert.equal(replies.get('h1', 's1').request, 'request-2');
+  assert.equal(replies.get('h1', 's1').outcome, 'queued');
+  assert.equal(f.pending().request, 'request-2');
+  t.mock.timers.tick(8 * 60 * 1000 + 2);
+  await flush();
+  assert.equal(f.pending(), null);
+});
