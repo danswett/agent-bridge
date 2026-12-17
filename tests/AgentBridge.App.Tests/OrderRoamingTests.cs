@@ -220,4 +220,43 @@ public sealed class OrderRoamingTests
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
+
+    // Settings' line under the switch (#759 W5), state by state.
+    [Theory]
+    [InlineData(false, true, OrderRoamState.Synced, 0, "Off")]
+    [InlineData(true, false, OrderRoamState.Unavailable, -1, "Unavailable: the account keys could not be read")]
+    [InlineData(true, true, OrderRoamState.Unavailable, -1, "Unavailable: the account keys could not be read")]
+    [InlineData(true, false, OrderRoamState.Synced, 2, "Waiting for the relay")]
+    [InlineData(true, true, OrderRoamState.Off, -1, "Syncing…")]
+    [InlineData(true, true, OrderRoamState.Waiting, -1, "Waiting for another of your devices")]
+    [InlineData(true, true, OrderRoamState.NotFullySynced, -1, "Not fully synced")]
+    [InlineData(true, true, OrderRoamState.Synced, 0, "Synced just now")]
+    [InlineData(true, true, OrderRoamState.Synced, 2, "Synced 2 min ago")]
+    [InlineData(true, true, OrderRoamState.Synced, 125, "Synced 2 h ago")]
+    [InlineData(true, true, OrderRoamState.Synced, 3000, "Synced 2 d ago")]
+    public void Settings_says_what_the_roaming_is_doing(bool enabled, bool linked, OrderRoamState state, int minutesAgo, string text)
+    {
+        var now = Make.T0;
+        DateTimeOffset? at = minutesAgo < 0 ? null : now.AddMinutes(-minutesAgo);
+        Assert.Equal(text, SettingsViewModel.OrderRoamText(enabled, linked, state, at, now));
+    }
+
+    [Fact]
+    public async Task The_roaming_tells_Settings_when_it_synced_and_when_it_lost_the_relay()
+    {
+        var a = new Device(time);
+        var changes = 0;
+        a.Roaming.Changed += () => changes++;
+        a.Roaming.SetEnabled(true);
+        a.Connect(records);
+        Assert.True(a.Roaming.Linked);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        Assert.Equal(time.GetUtcNow(), a.Roaming.SyncedAt);
+        var seen = changes;
+        time.Advance(OrderRoaming.PullEvery);
+        await Until(() => a.Roaming.SyncedAt == time.GetUtcNow() && changes > seen);
+        seen = changes;
+        a.Roaming.Disconnected();
+        Assert.Equal((false, seen + 1), (a.Roaming.Linked, changes));
+    }
 }
