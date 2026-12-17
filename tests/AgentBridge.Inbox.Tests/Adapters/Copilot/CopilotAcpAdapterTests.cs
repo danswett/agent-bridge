@@ -269,6 +269,51 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(Outcome.Admitted, (await adapter.SendAsync(Urgent("idle"), default).WaitAsync(HangGuard)).Outcome);
         await Prompted("idle");
     }
+    sealed class Ticks : TimeProvider
+    {
+        public long Now;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref Now);
+        public void Add(TimeSpan by) => Interlocked.Add(ref Now, by.Ticks);
+    }
+    async Task<JsonElement> Steered(string text, string answer = "injected")
+    {
+        var steer = await agent.Next();
+        Assert.Equal(("_session/steering", text), (steer.GetProperty("method").GetString(), steer.GetProperty("params").GetProperty("prompt")[0].GetProperty("text").GetString()));
+        agent.Reply(steer, $$"""{"outcome":"{{answer}}"}""");
+        return steer;
+    }
+    // Nothing waits on a turn held open by background agents: an agent's urgent mail limited inside the minute is steered once the minute is
+    // up, and normal mail once held HoldBound, each at most one a minute. A steer not injected is never tried again: it goes as the next prompt.
+    [Fact]
+    public async Task Held_mail_is_steered_into_a_running_turn_when_due_at_most_one_a_minute()
+    {
+        var time = new Ticks();
+        adapter = new(new AcpClient(agent), @"C:\work", wait: clock.Wait, time: time);
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var a = adapter.SendAsync(Urgent("a"), default);
+        await Steered("a");
+        Assert.Equal(Outcome.Admitted, (await a.WaitAsync(HangGuard)).Outcome);
+        var b = adapter.SendAsync(Urgent("b"), default);
+        var minute = await clock.Pending(CopilotAcpAdapter.SteerEvery);
+        Assert.True(await agent.Silent() && !b.IsCompleted);
+        time.Add(CopilotAcpAdapter.SteerEvery);
+        minute.SetResult();
+        await Steered("b");
+        Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await b.WaitAsync(HangGuard) is var r ? (r.Outcome, r.State) : default);
+        var c = adapter.SendAsync(Env("c"), default);
+        var bound = await clock.Pending(CopilotAcpAdapter.HoldBound);
+        Assert.True(await agent.Silent() && !c.IsCompleted);
+        time.Add(CopilotAcpAdapter.HoldBound);
+        bound.SetResult();
+        await Steered("c", "promptRequired");
+        Assert.True(await agent.Silent() && !c.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("c");
+        Assert.Equal(Outcome.Admitted, (await c.WaitAsync(HangGuard)).Outcome);
+    }
     // #7800: one line on the runtime's stdout that was not a message ended the reader, and every later prompt read as transport-closed.
     [Theory]
     [InlineData("copilot 1.0.125 starting"), InlineData(""), InlineData("[1,2]"), InlineData("{\"jsonrpc\":")]

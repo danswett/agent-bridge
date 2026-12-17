@@ -9,8 +9,8 @@ namespace AgentBridge.Inbox.Adapters.Copilot;
 
 // §5/§8 Copilot over ACP (`copilot --acp`). ACP v1 runs one session/prompt per session at a time: a turn ends only when the agent answers
 // the prompt with a stopReason, and only then may the client prompt again (https://agentclientprotocol.com/protocol/v1/prompt-turn).
-// So a send during a turn is held in this adapter's FIFO, never refused or typed, and becomes the next session/prompt. The one exception
-// is urgent mail when the agent's initialize advertised _meta.steering: it goes into the running turn with _session/steering (SteerUrgent).
+// So a send during a turn is held in this adapter's FIFO, never refused or typed, and becomes the next session/prompt. The exception is when the
+// agent's initialize advertised _meta.steering: urgent mail at once, and normal mail held HoldBound, go into the running turn with _session/steering (SteerUrgent).
 // resume: a session to load (ACP session/load) rather than one to start; see ResumeFailure.
 // forms: offer elicitation forms (clientCapabilities.elicitation.form), which is what makes Copilot give its model ask_user; each
 // elicitation/create is then an open question, answered with its fields. Off, the agent has no ask_user and never sends one.
@@ -27,7 +27,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     readonly TimeProvider clock = time ?? TimeProvider.System;
     // At most one urgent steer a minute per session, as the typed path limits urgent steers: an injected message lands mid-work.
     public static readonly TimeSpan SteerEvery = TimeSpan.FromMinutes(1);
-    long? steeredAt;
+    // Normal mail held this long behind a running turn is steered into it too, so nothing waits on a turn held open by background agents.
+    public static readonly TimeSpan HoldBound = TimeSpan.FromSeconds(90);
+    long? steeredAt, steerWake;
     const string OnePrompt = "acp:one-prompt-per-turn";
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
     {
@@ -50,6 +52,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public CancellationTokenRegistration Withdrawal;
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
+        // For steering held mail: its class and sender, when it was held, and whether a steer was already tried (never twice).
+        public bool Urgent, Person, Tried;
+        public long HeldAt;
     }
     sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End)
     { public readonly CancellationTokenSource Stall = new(); public bool Acted; public readonly List<Op> Steered = []; }
@@ -95,7 +100,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public bool CanLoadSession { get; private set; }
     // promptCapabilities.image from initialize: whether an attached image may go inline rather than as a link to its staged copy.
     public bool TakesImages { get; private set; }
-    // _meta.steering.supported from initialize (Copilot CLI 1.0.128; the pre-standard ACP steering extension): urgent mail may join a running turn.
+    // _meta.steering.supported from initialize (Copilot CLI 1.0.128; the pre-standard ACP steering extension): held mail may join a running turn.
     public bool Steers { get; private set; }
     // The agent's session id from session/new (or the loaded one); null until negotiated, and after a failed load. The keeper reports it to
     // the host (keeper.session) before any prompt.
@@ -172,17 +177,16 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             // At the cap a settled identity makes room; unsettled work is never evicted, so new work is refused without effect instead.
             if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
-            ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, body);
             // A person's (the owner's) mail is never limited (steering contract V2-5) and does not use up an agent's minute.
-            var person = envelope.Origin.Kind == OriginKind.Person;
-            if (f.Class == MessageClass.Urgent && Steers && current is { } running && cancelling != running.Id
-                && (person || steeredAt is not { } at || clock.GetElapsedTime(at) >= SteerEvery))
+            ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, body)
+            { Urgent = f.Class == MessageClass.Urgent, Person = envelope.Origin.Kind == OriginKind.Person, HeldAt = clock.GetTimestamp() };
+            if (op.Urgent && Steers && current is { } running && cancelling != running.Id && Due(op) <= TimeSpan.Zero)
             {
-                if (!person) { steeredAt = clock.GetTimestamp(); }
-                _ = SteerUrgent(op, running);
+                Steer(op, running);
                 return op.Admission.Task;
             }
             held.Add(op);
+            ArmSteer();
         }
         if (ct.CanBeCanceled)
         {
@@ -191,6 +195,54 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         _ = PumpAsync();
         return op.Admission.Task;
+    }
+    // Under gate: how long a held op still waits before it may be steered into a running turn. Urgent mail goes at once and normal mail once
+    // held HoldBound; an agent's steer also waits out the minute since the last one (a person's is never limited).
+    TimeSpan Due(Op op)
+    {
+        var wait = op.Urgent ? TimeSpan.Zero : HoldBound - clock.GetElapsedTime(op.HeldAt);
+        if (!op.Person && steeredAt is { } at && SteerEvery - clock.GetElapsedTime(at) is var limit && limit > wait) { wait = limit; }
+        return wait;
+    }
+    // Under gate. Never a prompt waiting to go again after an error, nor one whose steer was already tried (an unknown steer is never retried).
+    static bool Steerable(Op op) => op.Prompt is not null && op.Now.Turn is null && !op.Tried;
+    bool CanSteer(out Turn running)
+    {
+        running = current!;
+        return Steers && !lost && current is not null && cancelling != current.Id;
+    }
+    void Steer(Op op, Turn running)
+    {
+        op.Tried = true;
+        if (!op.Person) { steeredAt = clock.GetTimestamp(); }
+        _ = SteerUrgent(op, running);
+    }
+    // Under gate: wakes when the soonest held op is due, so held mail never waits on a turn held open by background agents.
+    void ArmSteer()
+    {
+        if (!CanSteer(out _) || !held.Any(Steerable)) { return; }
+        var wait = held.Where(Steerable).Min(Due);
+        if (wait < TimeSpan.Zero) { wait = TimeSpan.Zero; }
+        var at = clock.GetTimestamp() + (long)(wait.TotalSeconds * clock.TimestampFrequency);
+        if (steerWake is { } armed && armed <= at) { return; }
+        steerWake = at;
+        _ = SteerLater(wait, at);
+    }
+    async Task SteerLater(TimeSpan wait, long at)
+    {
+        await (wait > TimeSpan.Zero ? after(wait, CancellationToken.None) : Task.Run(() => { }));
+        lock (gate)
+        {
+            if (steerWake != at) { return; }
+            steerWake = null;
+            if (CanSteer(out var running) && held.Where(o => Steerable(o) && Due(o) <= TimeSpan.Zero).OrderBy(o => o.Urgent ? 0 : 1).FirstOrDefault() is { } due)
+            {
+                held.Remove(due);
+                due.Withdrawal.Unregister();
+                Steer(due, running);
+            }
+            ArmSteer();
+        }
     }
     // At most this much of a prompt's images goes inline, each at most InlineImageBytes (under common model image limits); the rest are linked.
     internal const long InlineImageBytes = 3 * 1024 * 1024, InlineBytes = 15 * 1024 * 1024;
@@ -371,6 +423,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         {
             (current, writing, turn.Op.Now.State) = (turn, null, early ? RuntimeIngested : ProviderAdmitted);
             Emit("turn-start", turn, ProviderAdmitted); if (early) { Emit("ingested", turn, RuntimeIngested); Recovered(); }
+            ArmSteer();
         }
         turn.Op.Admission.TrySetResult(new(Outcome.Admitted, turn.Id, State: ProviderAdmitted));
         _ = Watch(turn);
