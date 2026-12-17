@@ -146,4 +146,24 @@ public sealed class InboxRepliesTests : IDisposable
         Assert.Empty(store!.Outbox(0));
         Assert.Empty(woken);
     }
+
+    // FABLE-TURNS-REVIEW step 7: a host-admitted cancel is one metadata-only CancelTurn fenced on the reported turn and runtime epoch, as its
+    // sender; the keeper is woken; a retry of its key is the same operation and another turn under that key is refused.
+    [Fact]
+    public void A_turn_cancel_is_one_fenced_cancel_record_and_a_retry_is_the_same_operation()
+    {
+        var replies = Replies();
+        var (key, epoch, lead) = (Guid.NewGuid(), Guid.NewGuid(), new Origin(OriginKind.Agent, "local", "chief"));
+
+        Assert.Equal(new ReplyResult(AnswerOutcome.Queued, "inbox:cancel-requested"), replies.Cancel("ls", key, "acp-turn-1", epoch, lead));
+        now = now.AddSeconds(5);
+        Assert.Equal(new ReplyResult(AnswerOutcome.Queued, "inbox:cancel-requested"), replies.Cancel("ls", key, "acp-turn-1", epoch, lead));
+        Assert.Equal(new ReplyResult(AnswerOutcome.Refused, "identity-conflict"), replies.Cancel("ls", key, "acp-turn-2", epoch, lead));
+
+        var sent = store!.Load(key)!;
+        Assert.Equal((Verb.CancelTurn, "acp-turn-1", 0L, 0), (sent.Fields.Verb, sent.Fields.ExpectedTurnId, sent.Fields.ExpectedOwnerRevision, sent.Fields.Payload.Length));
+        Assert.Equal(new Destination("ls", AddressMode.Exact, epoch), sent.Fields.Destination);
+        Assert.Equal(lead, sent.Origin);
+        Assert.Equal(["ls", "ls"], woken);
+    }
 }

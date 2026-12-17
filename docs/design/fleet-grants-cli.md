@@ -149,11 +149,21 @@ workspace and no unpushed or uncommitted work; otherwise its log says
 `lead` it refuses `bad-argument` (exit 2) before contacting the host; given twice it
 also exits 2.
 
+Headless is the default (owner, Dec 15): a grantless launch that names neither `--headless` nor `--typed` is
+started headless by the host whenever it can take it (Copilot, a new session in a plain workspace, no worker role,
+agent scope, attachments, asked-for effort or context, or launch profile, the headless path composed,
+`agents.headless.copilot` on, the host signed in and its headless launch store with room), and typed otherwise, with the
+reason in the host's log. All of it is checked before anything is persisted or started, so it is not refused for being
+headless (only a store filled by another launch in between still refuses). An effort or context only the host's own
+defaults for the agent give is not applied (the headless runtime applies only the model), said in one log line (owner,
+Dec 15). The headless launch store keeps its 128 launch rows (no reclaim yet), so a host that has used them all starts
+these launches typed. `--typed` (`"headless": false` in `--json`) starts a typed session, on any route. An older host refuses `--typed`
+`bad-argument`; it launches typed anyway, so leave the flag off there.
 `--headless` (`"headless": true` in `--json`) takes no value and asks for a headless
 Copilot session: it runs under a keeper over ACP and its input is inbox-owned
 ([session-adoption.md section 4](session-adoption.md)). It needs the all-zero grant,
-`--agent copilot` and no `--isolated`; otherwise, or as `"headless": false` or given
-twice, it refuses `bad-argument` (exit 2) before contacting the host. The host still
+`--agent copilot` and no `--isolated`; otherwise, or given with `--typed` or twice, it refuses `bad-argument` (exit 2)
+before contacting the host. The host still
 refuses it unless `agents.headless.copilot` is on and its headless path is composed,
 the workspace is a plain approved one, and no worker `role` (launch.workerMcp) or
 agent scope is asked for. A remote (`--target`) headless launch runs its source's
