@@ -111,6 +111,12 @@ CHANGES for the owner's approval (none is approved by the relayed "Finish it"):
   slot beside the running hosts, keepers and headless sessions, which keep running and move at
   their next start. Set again while on, it stays on. A legacy install refused because another
   process runs from the installation says to turn it on.
+- **From a terminal** (#8071's follow-up), `agent-bridge-hostw.exe slots on|off|status`, from the install root or
+  `current\`, calls the same two methods, so it has the same guard and refusals; `status` prints on or off, the
+  install root and the active slot. Exit 0 done, 4 refused (nothing written), 2 usage, 1 failed. In hostw because
+  the host does not carry App.Core; hostw joins its parent's console, and a pipe makes PowerShell wait for the exit code.
+  While it runs it is a launcher to `PackageProcesses.StateHolder` (it writes installation state); the host's verb
+  classifier (`NativeHostProcesses`) never sees it, as it reads only `agent-bridge-host` processes.
 
 Convergence of a running host onto newer installed files is `VersionSkewHeal`, not section E (E
 is the retry only): detection #2888, the pure decision #3981, the banner #4078 (merged Nov 23),
