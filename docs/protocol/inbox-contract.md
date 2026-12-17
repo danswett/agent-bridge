@@ -337,6 +337,105 @@ New files go in `src/AgentBridge.Inbox/` and `tests/AgentBridge.Inbox.Tests/`; o
 
 Migration follows #6432 A-F: import only never-handed-off work, converge one provider at a time, never dual-deliver. Each row records legacy-lane or new-inbox ownership. Runtime qualification and relay tests run only on disposable Azure.
 
+## 11. Headless/typed parity
+
+Owner rule ([#8288](https://github.com/danswett/agent-bridge/issues/8288)): a headless session has the same support as a typed one. Acceptance: the Fleet Reporter is launched headless with its brief and hourly schedule and runs through an installed update with nothing typed. This section covers Copilot (`copilot --acp`). Claude and Codex parity is row 20.
+
+### 11.1 Runtime evidence
+
+These results come from probing Copilot CLI 1.0.128 the way the keeper launches it: `copilot --acp --model m` in the session cwd, with `session/new(cwd, mcpServers:[])` and every runtime event opted in.
+
+| Probe | Result |
+|---|---|
+| `/every 2m P`, `/after 1m P` as `session/prompt` | Each returns at once with `end_turn` and the text "Scheduled #n ...". The runtime then emits `sessionEvent session.schedule_created {id, intervalMs, prompt, recurring, origin}`. |
+| Scheduled firing | The turn arrives with no client request. It is a run of notifications only: `user.message` ("[Scheduled prompt #n]\n P"), `assistant.turn_start`, `usage_update`, message chunks, `assistant.usage`, `assistant.turn_end`, `session.usage_checkpoint`, `assistant.idle`, `session.idle`. There is no `session/prompt`, no JSON-RPC id and no live `user_message_chunk`. |
+| Restart, then `session/load` | The history replays, including the scheduled turn. **No schedule fires again**: schedules live only in process memory. |
+| `available_commands_update` | Sent after `session/new`: 44 commands plus skills. `/compact` runs. `/model` replies that its picker is interactive-only. |
+| `mcpServers:[]` | User-configured MCP servers still load. Every session streams a "Connected Connectors could not be loaded" warning as a message chunk. |
+| Instructions, skills, agents | The cwd `AGENTS.md`, user and built-in skills, and built-in custom agents all load. |
+| `configOptions` | `mode`, `model`, `reasoning_effort`, `contextTier` and `allow_all` are all settable via `session/set_config_option`. Changing the model changes the effort and context domains. |
+| Usage | The `session/prompt` result `usage`; `usage_update {used,size}`; `assistant.usage` per call. `session.usage_checkpoint` is sent as `{omitted:"too-large"}` above 32 KiB. |
+
+The adapter therefore always opts in to the `github.com/copilot.events` meta: `user.message`, `assistant.turn_start`, `assistant.turn_end`, `assistant.usage`, `assistant.idle`, `session.idle`, `session.schedule_created` and `session.usage_checkpoint`. Without them, a turn the keeper did not start has no visible start or end.
+
+### 11.2 Runtime-origin turns
+
+A turn that the keeper did not start with `session/prompt` is **runtime-origin**: a schedule firing, background-work completion or Autopilot. The keeper must handle these exactly like its own turns:
+
+1. On a `user.message` or `assistant.turn_start` with no outstanding `session/prompt`, open turn `acp-run-N` with origin `schedule` (when the text starts with `[Scheduled prompt #`) or `runtime`.
+2. Report it through `keeper.turn` (§6) with an `origin` field, and stream its chunks to the transcript the same way.
+3. While it runs, do **not** send `session/prompt`, because a second prompt replaces the running turn (§5a). Queued messages stay held until `assistant.idle`; urgent ones use `_session/steering`. If steering returns `noRunningTurn` during a runtime-origin turn, the message stays held and is not delivered by `session/prompt`.
+4. The turn ends at `assistant.turn_end` followed by `assistant.idle`; `aborted` marks it interrupted. The session is idle only at `session.idle`.
+
+### 11.3 Durable schedules (row 1)
+
+The runtime runs the schedule; the keeper makes it survive a restart.
+
+- **Ledger.** The keeper journal records each `session.schedule_created` as `{runtimeId, intervalMs, prompt, recurring, origin, createdAt, lastFiredAt}`. A `user.message` carrying `[Scheduled prompt #id]` updates `lastFiredAt`. A one-off (`recurring:false`) entry is deleted after it fires.
+- **Re-arm.** After `session/load` on a keeper restart (crash, update suspend/resume, or #7782 resume), the keeper re-arms each entry in a keeper-origin turn before releasing held messages:
+  - If the entry is overdue, the keeper first sends its prompt once as a normal turn, then `/every <interval> <prompt>`.
+  - Otherwise it sends `/after <remaining> <prompt>`, followed after that fire by `/every`.
+  - The new runtime id replaces the old one in the same journal write. A restart can therefore cost at most one missed fire, never a double fire.
+- **Cancel.** Before slice N1b, the slice must probe for the runtime's schedule cancel or list command and its event. Until that event is observed, a cancel sent through the inbox removes the ledger entry in the same write that forwards the command.
+- **No host scheduler.** A schedule is session state. Copilot's own scheduler, made durable by the ledger, gives typed and headless sessions the same `/every` semantics. A host-side timer would be a second source of truth.
+- **Required tests.** Fakes cover each of these:
+  - the keeper is killed between the journal write and the re-arm, and between re-arm and ack, with exactly one live schedule afterwards;
+  - an overdue fire happens on restart;
+  - a one-off schedule that already fired is not re-armed;
+  - a held message waits behind a scheduled turn.
+
+### 11.4 Session state record (rows 9, 10, 21)
+
+On every event that changes it, the keeper publishes one record per session:
+
+`{turn: idle|running(origin), backgroundWork, openQuestion, schedules[], commands[], config{model,mode,effort,contextTier,allowAll}, usage{used,size,lastCall}}`
+
+- The host session source feeds the record into `SessionState`/`SessionTracker` and an `IUsageCollector`, so the list, PWA and HA consume it without changes.
+- `backgroundWork` is nonzero between `assistant.idle` and `session.idle`, or while a subagent event with an `agentId` is open.
+- `usage` sums `assistant.usage`. It never depends on `session.usage_checkpoint`, which can be omitted.
+
+### 11.5 Row decisions
+
+Status: **S** = supported today, **P** = planned slice, **O** = owned elsewhere.
+
+| # | Capability | St | Decision | Owner / slice |
+|---|---|---|---|---|
+| 1 | Scheduler | P | §11.2 runtime-origin turns plus the §11.3 durable ledger. | NATIVE N1a relay, N1b ledger and re-arm |
+| 2 | Slash commands | P | Publish `available_commands_update` in `commands[]`. A prompt whose first token is a listed command goes out as `session/prompt` only when the session is idle, never as steering, because steering skips slash commands. Interactive-only replies such as `/model` stay visible; the app uses row 5 controls instead. | NATIVE N2 |
+| 3 | MCP servers | S | User MCP servers load with `mcpServers:[]`, the same as typed sessions. The connectors warning is a runtime message and is not filtered. Per-launch servers are not a typed feature either. | NATIVE (verify in N2 tests) |
+| 4 | Steering | P | Land the stack #8088 > #8134 > #8143, and add the §11.2 rule for runtime-origin turns. | NATIVE + Fable; MESSAGING for delivery semantics |
+| 5 | Model/mode/effort/context | P | Apply launch options after `session/new`/`load` through `session/set_config_option`. App changes use the same call. Each `config_option_update` refreshes `config`, and the domain is reread after a model change. A refused context shrink is shown, not retried. | NATIVE N5 + APPUI |
+| 6 | ask_user | S/P | Forms are already negotiated. N6 checks the elicitation schema and makes `openQuestion` drive the phone/HA prompt (row 8). | NATIVE N6 |
+| 7 | Permissions/folder trust | S/P | Keep the #5144 rule. Send `interactive:false` explicitly and opt in to `approveReadOnlyShellCommands`. Map the launch `--allow-all` to the `allow_all` config option. | NATIVE N7 |
+| 8 | Hooks → HA bridge | P | N8 first probes whether `preToolUse`/`agentStop` hooks run under ACP. If they do, nothing is added. If not, the keeper emits the bridge events from `assistant.idle`, elicitation and permission requests, **exactly once** per event, keyed by turn and request. | NATIVE N8 |
+| 9 | Background agents/async shells | P | §11.4 `backgroundWork`; subagent events carry an `agentId`. | NATIVE N9 + SESSIONLIST |
+| 10 | Usage | P | §11.4 `usage` into `IUsageCollector`. | NATIVE N10 + SESSIONLIST |
+| 11 | Launch attachments | P | Stop refusing them. Attachments become resource content blocks in the first `session/prompt`, journaled with it so the #7803 hold covers them. | NATIVE N11 + APPUI |
+| 12 | Resume/transfer | P | Keeper `session/load` already works. Launch resume follows #7782 option (a) under the #7992 fence, and §11.3 re-arms schedules. | NATIVE (#7782), UPDATES |
+| 13 | First prompt lost | P | #7803 / #7922. | UPDATES |
+| 14 | End / endWhenIdle / ownership | P | Fix #7791: an ended session releases inbox ownership in the same transaction as the end. `endWhenIdle` waits for `session.idle` **and** an empty schedule ledger; a scheduled session never idle-ends. | NATIVE N14 |
+| 15 | Launch-option parity | O | #7713. | APPUI |
+| 16 | Transcript view | O | Keeper chunks, including runtime-origin turns. | APPUI + FLEETUI |
+| 17 | AGENTS.md/skills/agents | S | Verified to load (§11.1). | NATIVE (no slice) |
+| 18 | Compaction | S | Automatic in the runtime; `/compact` goes through row 2; `usage_update` shows the effect. | NATIVE (covered by N2, N5) |
+| 19 | Roster headless launch | O | Brief as the first prompt, then its `/every` line in a second turn (§11.3). | ROSTER |
+| 20 | Claude/Codex headless | O | #8105, #8142; #8278 question seam. They use the same §11.2 and §11.4 contract with provider evidence. | Fable + MESSAGING |
+| 21 | Session list/attention | O | Consumes §11.4. | SESSIONLIST |
+
+### 11.6 Slices
+
+- Every slice:
+  - stays within 520 lines and is red-first against the ACP fake;
+  - gets reads from two families;
+  - may land in any order after its dependency.
+- N1a depends on nothing. It must land first because every other row assumes runtime-origin turns are seen and held messages are protected.
+- N1b depends on N1a, as do N2, N5, N9 and N10.
+- N14 depends on N1b.
+- The Fleet Reporter acceptance run happens after N1b, N5 and N14, on a disposable VM:
+  1. launch headless;
+  2. install an update mid-schedule;
+  3. confirm the next fire reports.
+
 ## References
 
 - R1: Copilot SDK steering/queueing [L35-68](https://github.com/microsoft/copilot-sdk/blob/67f6efd7da86747f2abbe2c2f5f816a40b19d02c/docs/features/steering-and-queueing.md#L35-L68), [L262-275](https://github.com/microsoft/copilot-sdk/blob/67f6efd7da86747f2abbe2c2f5f816a40b19d02c/docs/features/steering-and-queueing.md#L262-L275).
