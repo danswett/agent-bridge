@@ -1440,8 +1440,41 @@
         {
           "name": "versioned",
           "json": {
-            "agents": [],
-            "workspaces": [],
+            "agents": [
+              {
+                "id": "copilot",
+                "label": "Copilot CLI",
+                "kind": "copilot",
+                "models": [
+                  "claude-opus-5.5",
+                  "gpt-5.6-sol"
+                ],
+                "efforts": [
+                  "low",
+                  "high"
+                ],
+                "contexts": [
+                  "1m"
+                ],
+                "profiles": [
+                  "work"
+                ],
+                "defaults": {
+                  "model": "claude-opus-5.5",
+                  "effort": "high",
+                  "context": "1m",
+                  "profile": "work"
+                },
+                "attachments": true
+              }
+            ],
+            "workspaces": [
+              {
+                "label": "agent-bridge",
+                "path": "C:\\src\\agent-bridge",
+                "isolate": true
+              }
+            ],
             "resumable": [],
             "defaults": {
               "agent": "copilot",
