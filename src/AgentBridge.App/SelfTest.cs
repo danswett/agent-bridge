@@ -1015,6 +1015,17 @@ static partial class SelfTest
         var idleCard = idle is null ? null : Card(idle.Name);
         check(idleCard is not null && ById<TextBlock>(idleCard, "RunningLine")?.Text == "No sessions running" && Drawn(idleCard) == 0 && ById<Button>(idleCard, "RunningShowAll") is not { Visibility: Visibility.Visible },
             $"says No sessions running on a machine with none (rule 13; {idle?.Name}: {(idleCard is null ? null : ById<TextBlock>(idleCard, "RunningLine")?.Text)})");
+        // Can run (rule 4): drawn with its line and every agent when reported, hidden where not (the spare reports none).
+        int Agents(FrameworkElement? card) => card is null ? -1 : Find<FrameworkElement>(card).Count(e => AutomationProperties.GetAutomationId(e) == "CanRunAgent" && e.ActualHeight > 0);
+        var offers = main.FleetCards.FirstOrDefault(c => c.HasCanRun);
+        await Until(() => offers is not null && Agents(Card(offers.Name)) == offers.CanRunAgents.Count, TimeSpan.FromSeconds(3));
+        var offersCard = offers is null ? null : Card(offers.Name);
+        check(offersCard is not null && ById<TextBlock>(offersCard, "CanRunLine")?.Text == offers!.CanRunLine && offers.CanRunLine.Length > 0
+            && Agents(offersCard) == offers.Card.CanRun!.Agents.Count && ById<DisclosureButton>(offersCard, "CanRunDisclosure") is { ActualHeight: >= 44 },
+            $"draws Can run with its line and every agent ({offers?.Name}: {offers?.CanRunLine}, {Agents(offersCard)} agents)");
+        var unreported = main.FleetCards.FirstOrDefault(c => c.Online && !c.HasCanRun);
+        check(unreported is not null && Card(unreported.Name) is { } uc && ById<FrameworkElement>(uc, "MachineCanRun") is not { Visibility: Visibility.Visible },
+            $"hides Can run on a machine that reports none ({unreported?.Name})");
         var away = main.FleetCards.FirstOrDefault(c => !c.Online);
         var awayCard = away is null ? null : Card(away.Name);
         check(awayCard is not null && ById<TextBlock>(awayCard, "MachineStatus")?.Text == "Offline" && ById<FrameworkElement>(awayCard, "MachineHealth") is { } health && AutomationProperties.GetName(health) == away!.HealthText && away.HealthText.Contains("ago", StringComparison.Ordinal),

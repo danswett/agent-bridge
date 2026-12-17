@@ -10,7 +10,7 @@ namespace AgentBridge.App.Core.FleetView
     // on the card comes from them (owner rule, Dec 15).
     public sealed class FleetCardViewModel(FleetCard card, bool narrow) : Observable
     {
-        bool runningOpen = !narrow, showAll;
+        bool runningOpen = !narrow, canRunOpen = !narrow, showAll;
         MachineRowViewModel? actions;
 
         public FleetCard Card
@@ -50,6 +50,19 @@ namespace AgentBridge.App.Core.FleetView
         }
 
         public MachineRowViewModel? Actions { get => actions; internal set => Set(ref actions, value); }
+
+        // Can run (rule 4): hidden when not reported; a disclosure like Running, closed by default under 760 px.
+        public bool HasCanRun => card.CanRun is not null;
+        public string CanRunLine => card.CanRun?.Line ?? "";
+
+        public bool CanRunOpen
+        {
+            get => canRunOpen;
+            set { if (Set(ref canRunOpen, value)) { Raise(nameof(CanRunAgents)); Raise(nameof(CanRunName)); } }
+        }
+
+        public IReadOnlyList<FleetCanRunAgent> CanRunAgents => canRunOpen && card.CanRun is { } c ? c.Agents : [];
+        public string CanRunName => $"Can run, {CanRunLine}, {(canRunOpen ? "expanded" : "collapsed")}";
     }
 
     // The page's equal-width grid by the page's width (ui.md §6.6.1 rules 10 and 11): one column under 760 px, at most 640 px wide,
@@ -76,6 +89,7 @@ namespace AgentBridge.App.Core
 
         // The last roster read whole, and whether the latest read was. A failed read keeps the machines, every figure unconfirmed.
         FleetRoster? fleetRoster;
+        IReadOnlyDictionary<string, FleetCanRun>? fleetCanRun;
         bool rosterCurrent;
         int rosterReading;
         bool fleetShown;
@@ -109,6 +123,8 @@ namespace AgentBridge.App.Core
                     data = new { page = new { cursor = next.GetString() } };
                 }
                 read = FleetRoster.Read([.. pages]);
+                // Can run is read only with a roster: a failed read keeps the last answer, as what a host can run rarely changes.
+                fleetCanRun = await ReadCanRunAsync(ct) ?? fleetCanRun;
             }
             catch (Exception e) when (e is HostErrorException or IOException or TimeoutException or InvalidOperationException or JsonException or OperationCanceledException) { }
             finally { Volatile.Write(ref rosterReading, 0); }
@@ -119,12 +135,31 @@ namespace AgentBridge.App.Core
             if (shown != FleetCardsShown) { Raise(nameof(FleetCardsShown)); }
         }
 
+        // fleet.list canRun, every page (#7654). Null when it fails: a host from before it refuses the request.
+        async Task<IReadOnlyDictionary<string, FleetCanRun>?> ReadCanRunAsync(CancellationToken ct)
+        {
+            try
+            {
+                var pages = new List<JsonElement>();
+                object data = new { canRun = true };
+                for (var i = 0; i < MaxRosterPages; i++)
+                {
+                    var reply = (await host.CallAsync("fleet.list", data, ct: ct)).Clone();
+                    pages.Add(reply);
+                    if (!reply.TryGetProperty("next", out var next) || next.ValueKind != JsonValueKind.String) { break; }
+                    data = new { canRun = true, cursor = next.GetString() };
+                }
+                return FleetViewModel.CanRun(pages);
+            }
+            catch (Exception e) when (e is HostErrorException or IOException or TimeoutException or InvalidOperationException or JsonException) { return null; }
+        }
+
         // The cards in the page's order; a card keeps its disclosure state, and takes its machine's actions from its row.
         void SyncFleetCards()
         {
             var source = fleetRoster is null ? FleetRoster.Empty : rosterCurrent ? fleetRoster
                 : new FleetRoster([.. fleetRoster.Machines.Select(m => m.Online ? m with { Complete = false, HostVersion = null, SessionsByState = null } : m)], []);
-            var page = FleetViewModel.Build(source, Time.GetUtcNow(), LocalMachineId);
+            var page = FleetViewModel.Build(source, Time.GetUtcNow(), LocalMachineId, fleetCanRun);
             var want = page.Cards.Select(card =>
             {
                 var vm = FleetCards.FirstOrDefault(c => c.Id == card.Id) ?? new FleetCardViewModel(card, FleetNarrow);

@@ -294,6 +294,44 @@
                                                         <FontIcon Glyph="{x:Bind HealthIcon, Mode=OneWay}" FontSize="14" Foreground="{ThemeResource AbText2}" AutomationProperties.AccessibilityView="Raw" />
                                                         <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" Text="{x:Bind HealthText, Mode=OneWay}" />
                                                     </StackPanel>
+                                                    <!-- Can run: the host's agents, models, efforts and contexts; hidden when not reported (rule 4). -->
+                                                    <StackPanel Spacing="2" Margin="0,4,0,0" AutomationProperties.AutomationId="MachineCanRun" Visibility="{x:Bind local:Ui.Show(HasCanRun), Mode=OneWay}">
+                                                        <local:DisclosureButton
+                                                            HorizontalAlignment="Stretch"
+                                                            HorizontalContentAlignment="Left"
+                                                            MinHeight="44"
+                                                            Margin="-4,0,0,0"
+                                                            Padding="4,4"
+                                                            BorderThickness="0"
+                                                            Background="{ThemeResource SubtleFillColorTransparentBrush}"
+                                                            Foreground="{ThemeResource AbText}"
+                                                            CornerRadius="{StaticResource AbRadiusControl}"
+                                                            AutomationProperties.AutomationId="CanRunDisclosure"
+                                                            AutomationProperties.Name="{x:Bind CanRunName, Mode=OneWay}"
+                                                            IsExpanded="{x:Bind CanRunOpen, Mode=TwoWay}">
+                                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                                <ContentControl Style="{StaticResource AbIconChevron}" Width="16" Height="16" VerticalAlignment="Center" Foreground="{ThemeResource AbText2}" RenderTransformOrigin="0.5,0.5" AutomationProperties.AccessibilityView="Raw">
+                                                                    <ContentControl.RenderTransform>
+                                                                        <RotateTransform Angle="{x:Bind local:Ui.Turn(CanRunOpen), Mode=OneWay}" />
+                                                                    </ContentControl.RenderTransform>
+                                                                </ContentControl>
+                                                                <TextBlock VerticalAlignment="Center" Style="{StaticResource AbTypeRow}" Text="Can run" />
+                                                                <TextBlock VerticalAlignment="Center" Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" AutomationProperties.AutomationId="CanRunLine" Text="{x:Bind CanRunLine, Mode=OneWay}" />
+                                                            </StackPanel>
+                                                        </local:DisclosureButton>
+                                                        <ItemsControl ItemsSource="{x:Bind CanRunAgents, Mode=OneWay}" IsTabStop="False" AutomationProperties.AutomationId="CanRunAgents">
+                                                            <ItemsControl.ItemTemplate>
+                                                                <DataTemplate x:DataType="fleet:FleetCanRunAgent">
+                                                                    <StackPanel Padding="22,4,0,4" Spacing="2" AutomationProperties.AutomationId="CanRunAgent">
+                                                                        <TextBlock Style="{StaticResource AbTypeRow}" TextTrimming="CharacterEllipsis" Text="{x:Bind Name}" />
+                                                                        <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" TextWrapping="Wrap" Text="{x:Bind Models}" Visibility="{x:Bind local:Ui.Some(Models), FallbackValue=Collapsed}" />
+                                                                        <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" TextWrapping="Wrap" Text="{x:Bind Efforts}" Visibility="{x:Bind local:Ui.Some(Efforts), FallbackValue=Collapsed}" />
+                                                                        <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" TextWrapping="Wrap" Text="{x:Bind Contexts}" Visibility="{x:Bind local:Ui.Some(Contexts), FallbackValue=Collapsed}" />
+                                                                    </StackPanel>
+                                                                </DataTemplate>
+                                                            </ItemsControl.ItemTemplate>
+                                                        </ItemsControl>
+                                                    </StackPanel>
                                                     <!-- Running: a disclosure (closed by default under 760 px), the first five rows, then Show all N in place. -->
                                                     <StackPanel Spacing="2" Margin="0,4,0,0" AutomationProperties.AutomationId="MachineRunning" Visibility="{x:Bind local:Ui.Show(HasRunning), Mode=OneWay}">
                                                         <local:DisclosureButton
