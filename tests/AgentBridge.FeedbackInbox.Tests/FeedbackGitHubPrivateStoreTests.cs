@@ -270,6 +270,53 @@ public sealed class FeedbackGitHubPrivateStoreTests
         Assert.Equal(3, api.Comments.Count);
     }
 
+    // #7765: what tells two crashes of one type and code apart is in the title and the header, not only in the record.
+    [Fact]
+    public void A_crash_reports_frames_are_listed_and_its_first_own_method_is_in_the_title()
+    {
+        var crash = """{"createdAt":"2026-12-16T05:09:12Z","recovery":{"Version":"0.1.14443","Stage":"crash","StartedAt":"2026-12-16T00:39:03Z","ExceptionType":"System.InvalidOperationException","HResult":-2146233079,"Frames":["[external]","AgentBridge.App.TranscriptView.<DrawEarlier>b__12_0","AgentBridge.App.TranscriptView.KeepPlace","[app]","[external]"]}}""";
+
+        var (title, header) = FeedbackIssueSummary.Of(Record(crash));
+
+        // The first named frame is a lambda, so the title takes nothing from it rather than a compiler's name.
+        Assert.Equal("[crash] 0.1.14443 · 2026-12-16 05:09Z · InvalidOperationException 0x80131509", title);
+        Assert.Contains("- **Frames:** 2 of the app's own methods, listed below", header);
+        Assert.Contains("\n\n```text\n[external]\nAgentBridge.App.TranscriptView.<DrawEarlier>b__12_0\nAgentBridge.App.TranscriptView.KeepPlace\n[app]\n[external]\n```\n\n", header);
+
+        var plain = FeedbackIssueSummary.Of(Record(crash.Replace("\"AgentBridge.App.TranscriptView.<DrawEarlier>b__12_0\",", "")));
+        Assert.Equal("[crash] 0.1.14443 · 2026-12-16 05:09Z · InvalidOperationException 0x80131509 · at TranscriptView.KeepPlace", plain.Title);
+        // No frames sent (an older app, or a crash with none of ours in it): nothing is said of them.
+        Assert.DoesNotContain("Frames", FeedbackIssueSummary.Of(Record(crash[..crash.IndexOf(",\"Frames\"", StringComparison.Ordinal)] + "}}")).Header);
+    }
+
+    public static TheoryData<string, string> FramesOutOfShape => new()
+    {
+        { "a path", """["AgentBridge.App.Run","C:\\Users\\someone\\secret.txt"]""" },
+        { "markdown", """["AgentBridge.App.Run","[link](http://x)"]""" },
+        { "a mention", """["AgentBridge.App.Run","@someone"]""" },
+        { "a name that is not ours", """["System.IO.File.ReadAllText"]""" },
+        { "a name with a space", """["AgentBridge.App.Run now"]""" },
+        { "a backtick", """["AgentBridge.App.`Run"]""" },
+        { "a number", """["AgentBridge.App.Run",7]""" },
+        { "not a list", "\"AgentBridge.App.Run\"" },
+        { "an empty list", "[]" },
+        { "more than the app sends", "[" + string.Join(",", Enumerable.Repeat("\"AgentBridge.App.Run\"", 21)) + "]" },
+        { "an undecodable string", """["AgentBridge.App.Run","\uD800"]""" },
+    };
+
+    [Theory, MemberData(nameof(FramesOutOfShape))]
+    public void Frames_not_in_the_shape_the_app_sends_show_none_of_their_text(string what, string frames)
+    {
+        var crash = """{"createdAt":"2026-12-16T05:09:12Z","recovery":{"Version":"0.1.14443","Stage":"crash","ExceptionType":"System.InvalidOperationException","Frames":FRAMES}}""".Replace("FRAMES", frames);
+
+        var (title, header) = FeedbackIssueSummary.Of(Record(crash));
+
+        Assert.True(title == "[crash] 0.1.14443 · 2026-12-16 05:09Z · InvalidOperationException", what);
+        Assert.Contains("- **Frames:** present but not in the shape the app sends; see the record", header);
+        Assert.DoesNotContain("AgentBridge.App.Run", header);
+        Assert.DoesNotContain("```", header);
+    }
+
     [Fact]
     public async Task A_note_is_fenced_and_no_sender_text_reaches_the_title()
     {
