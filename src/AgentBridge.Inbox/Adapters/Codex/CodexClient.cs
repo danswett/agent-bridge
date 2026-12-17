@@ -68,11 +68,17 @@ public sealed class CodexClient(IAcpLines lines)
         finally { writes.Release(); }
     }
 }
-public sealed record CodexInitialize(CodexClientInfo ClientInfo);
+// Capabilities is sent only to ask for the experimental API, which Plan mode is part of (collaborationMode on turn/start).
+public sealed record CodexInitialize(CodexClientInfo ClientInfo, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CodexCapabilities? Capabilities = null);
+public sealed record CodexCapabilities(bool ExperimentalApi);
 public sealed record CodexClientInfo(string Name, string Title, string Version);
-public sealed record CodexThreadStart(string Cwd);
+public sealed record CodexThreadStart(string Cwd, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Model = null);
 public sealed record CodexText(string Type, string Text);
-public sealed record CodexTurnStart(string ThreadId, IReadOnlyList<CodexText> Input);
+public sealed record CodexTurnStart(string ThreadId, IReadOnlyList<CodexText> Input, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CodexCollaborationMode? CollaborationMode = null);
+// EXPERIMENTAL in the app-server protocol (TurnStartParams.collaborationMode, read from the generated schema and run live Dec 16).
+// The settings' own names are snake_case on the wire; a null effort or instructions means the mode's built-in ones.
+public sealed record CodexCollaborationMode(string Mode, CodexModeSettings Settings);
+public sealed record CodexModeSettings(string Model, [property: JsonPropertyName("reasoning_effort")] string? ReasoningEffort = null, [property: JsonPropertyName("developer_instructions")] string? DeveloperInstructions = null);
 public sealed record CodexInterrupt(string ThreadId, string TurnId);
 [JsonSerializable(typeof(CodexInitialize)), JsonSerializable(typeof(CodexThreadStart)), JsonSerializable(typeof(CodexTurnStart)), JsonSerializable(typeof(CodexInterrupt))]
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
