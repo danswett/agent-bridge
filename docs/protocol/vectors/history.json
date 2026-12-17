@@ -252,6 +252,64 @@
         }
       ]
     },
+    "PlanEntry": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "in-progress",
+          "json": {
+            "content": "Fix the parser",
+            "priority": "medium",
+            "status": "inProgress"
+          }
+        },
+        {
+          "name": "only-its-content",
+          "json": {
+            "content": "Tidy up"
+          }
+        },
+        {
+          "name": "an-unknown-status-or-priority-reads-as-unknown",
+          "json": {
+            "content": "Ship it",
+            "priority": "urgent",
+            "status": "blocked"
+          },
+          "reads": {
+            "content": "Ship it",
+            "priority": "unknown",
+            "status": "unknown"
+          }
+        },
+        {
+          "name": "missing-content",
+          "json": {
+            "priority": "medium",
+            "status": "inProgress"
+          },
+          "reads": {
+            "content": "",
+            "priority": "medium",
+            "status": "inProgress"
+          }
+        },
+        {
+          "name": "wrong-type-content",
+          "json": {
+            "content": 42,
+            "priority": "medium",
+            "status": "inProgress"
+          },
+          "reads": {
+            "content": "",
+            "priority": "medium",
+            "status": "inProgress"
+          }
+        }
+      ],
+      "refused": []
+    },
     "HistoryPart": {
       "direction": "host",
       "valid": [
@@ -620,6 +678,31 @@
               "askedAt": "2026-10-28T04:22:43.182Z"
             },
             "outcome": "unknown"
+          }
+        },
+        {
+          "name": "a-plan",
+          "json": {
+            "id": "Fi8Uj2Aq5Vb9Cy3M.0",
+            "kind": "plan",
+            "at": "2026-10-28T04:22:43.182Z",
+            "plan": [
+              {
+                "content": "Read the failing test",
+                "priority": "high",
+                "status": "completed"
+              },
+              {
+                "content": "Fix the parser",
+                "priority": "medium",
+                "status": "inProgress"
+              },
+              {
+                "content": "Run the suite",
+                "priority": "low",
+                "status": "pending"
+              }
+            ]
           }
         },
         {
@@ -2386,5 +2469,14 @@
       "refused": []
     }
   },
-  "knownDifferences": []
+  "knownDifferences": [
+    {
+      "vector": "HistoryPart/a-plan",
+      "issue": 8288,
+      "differs": "pwa",
+      "step": "read",
+      "csharp": "reads it as a plan part with its latest entries",
+      "pwa": "reads the kind as unknown, which a view skips, until APPUI renders plans"
+    }
+  ]
 }

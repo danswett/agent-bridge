@@ -54,5 +54,8 @@ public static class KnownDifferences
         .. Constraints.Select(v => new KnownDifference($"AnswerRequest/{v}", 766, "pwa", "check",
             "Answers.Check refuses it: outside the field's constraints",
             "checkAnswer takes it: it does not check constraints yet")),
+        new("HistoryPart/a-plan", 8288, "pwa", "read",
+            "reads it as a plan part with its latest entries",
+            "reads the kind as unknown, which a view skips, until APPUI renders plans"),
     ];
 }
