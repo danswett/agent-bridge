@@ -97,7 +97,7 @@ public sealed class OrderRoamingTests
         var a = new Device(time);
         Assert.Equal(AccountKeyringState.Ready, (await a.Keyring(records)).State);
         var b = new Device(time);
-        b.Roaming.SetEnabled(true);
+        b.Roaming.SetOptedIn([Account]);
         b.Connect(records);
         Assert.Equal(OrderRoamState.Waiting, b.Roaming.State);
         Assert.Equal("Waiting for another of your devices", b.Roaming.Line);
@@ -110,7 +110,7 @@ public sealed class OrderRoamingTests
     public async Task Own_edits_are_pushed_once_a_second_after_the_last()
     {
         var a = new Device(time);
-        a.Roaming.SetEnabled(true);
+        a.Roaming.SetOptedIn([Account]);
         a.Connect(records);
         await Until(() => a.Roaming.State == OrderRoamState.Synced);
         var puts = records.OrderPuts;
@@ -130,7 +130,7 @@ public sealed class OrderRoamingTests
     {
         Device a = new(time), b = new(time);
         await a.Keyring(records); await b.Keyring(records); await a.Keyring(records);
-        a.Roaming.SetEnabled(true); b.Roaming.SetEnabled(true);
+        a.Roaming.SetOptedIn([Account]); b.Roaming.SetOptedIn([Account]);
         a.Connect(records); b.Connect(records);
         await Until(() => (a.Roaming.State, b.Roaming.State) == (OrderRoamState.Synced, OrderRoamState.Synced));
         var puts = records.OrderPuts;
@@ -153,12 +153,12 @@ public sealed class OrderRoamingTests
     public async Task Turning_off_or_signing_out_forgets_the_key_and_stops_the_timers(bool signOut)
     {
         var a = new Device(time);
-        a.Roaming.SetEnabled(true);
+        a.Roaming.SetOptedIn([Account]);
         a.Connect(records);
         await Until(() => a.Roaming.State == OrderRoamState.Synced);
         a.Order.SetPinned(K("b"), true);
         Assert.True(a.HoldsKey && a.Roaming.Running);
-        if (signOut) { a.Roaming.SignedOut(); } else { a.Roaming.SetEnabled(false); }
+        if (signOut) { a.Roaming.SignedOut(); } else { a.Roaming.SetOptedIn([]); }
         var (calls, puts) = (records.Calls, records.OrderPuts);
         time.Advance(TimeSpan.FromMinutes(1));
         Assert.Equal((false, false, calls, puts), (a.HoldsKey, a.Roaming.Running, records.Calls, records.OrderPuts));
@@ -169,7 +169,7 @@ public sealed class OrderRoamingTests
     public async Task Another_account_never_gets_this_accounts_order_and_it_comes_back_with_its_account()
     {
         var a = new Device(time);
-        a.Roaming.SetEnabled(true);
+        a.Roaming.SetOptedIn([Account]);
         a.Connect(records);
         await Until(() => a.Roaming.State == OrderRoamState.Synced);
         var group = a.Order.Groups.Create("Private");
@@ -178,10 +178,17 @@ public sealed class OrderRoamingTests
         var puts = records.OrderPuts;
         time.Advance(OrderRoaming.PushDelay);
         await Until(() => records.OrderPuts > puts);
-        a.Roaming.SignedOut();
 
+        // Straight to another account, which has not chosen to sync: nothing reaches its relay and the switch reads off for it.
         Records other = new();
         a.Roaming.Connected(other, a.Identity, "67890");
+        a.Order.SetPinned(K("a"), true);
+        time.Advance(OrderRoaming.PullEvery * 2);
+        await Task.Delay(50);
+        Assert.Equal((false, OrderRoamState.Off, false, 0), (a.Roaming.Enabled, a.Roaming.State, a.Roaming.Running, other.Calls));
+        Assert.Empty(a.Order.Groups.Items);
+
+        a.Roaming.SetOptedIn([Account, "67890"]);
         await Until(() => a.Roaming.State == OrderRoamState.Synced);
         Assert.Empty(a.Order.Groups.Items);
         var x = SessionOrder.KeyOf("h2", "x");
@@ -197,10 +204,25 @@ public sealed class OrderRoamingTests
         Assert.DoesNotContain(group, uploaded);
 
         a.Roaming.SignedOut();
+        Assert.False(a.Roaming.Enabled);
         a.Connect(records);
+        Assert.True(a.Roaming.Enabled);
         await Until(() => a.Roaming.State == OrderRoamState.Synced);
         Assert.Equal(("Private", group, true, false), (Assert.Single(a.Order.Groups.Items).Name, a.Order.Groups.GroupOf(K("b")), a.Order.IsPinned(K("c")), a.Order.IsPinned(x)));
         Assert.DoesNotContain("h2", await a.Uploaded(records, Account));
+    }
+
+    // A cycle still in flight when the account switches must not read or stage the next account's registers.
+    [Fact]
+    public void A_sync_store_made_for_one_account_refuses_another()
+    {
+        var o = new SessionOrder(null);
+        o.UseAccount(Account);
+        var store = o.SyncStore();
+        var text = store.Read();
+        o.UseAccount("67890");
+        Assert.Equal("account", Assert.Throws<OrderRecordException>(store.Read).Code);
+        Assert.Equal("account", Assert.Throws<OrderRecordException>(() => store.Write(text)).Code);
     }
 
     // An order kept before roaming knew accounts may be anyone's who used this profile: it stays on this device.
@@ -209,7 +231,7 @@ public sealed class OrderRoamingTests
     {
         var a = new Device(time, bound: null);
         a.Order.SetPinned(K("b"), true);
-        a.Roaming.SetEnabled(true);
+        a.Roaming.SetOptedIn([Account]);
         a.Connect(records);
         await Until(() => a.Roaming.State == OrderRoamState.Synced);
         Assert.Equal(("|a,b,c", 1), (a.View(), a.Redraws));
@@ -220,7 +242,7 @@ public sealed class OrderRoamingTests
         var uploaded = await a.Uploaded(records, Account);
         Assert.Contains("\"0\\nc\"", uploaded);
         Assert.DoesNotContain("\\nb", uploaded);
-        a.Roaming.SetEnabled(false);
+        a.Roaming.SetOptedIn([]);
         Assert.Equal(("b|a,c", 2), (a.View(), a.Redraws));
     }
 
@@ -256,7 +278,7 @@ public sealed class OrderRoamingTests
         Assert.False(key.IsExportable);
         var identity = OrderRoaming.IdentityOf(Codec.Hex(SHA256.HashData(point).AsSpan(0, 16)), key);
         var b = new OrderRoaming(new SessionOrder(null), time, () => true, () => { }, kept: new MemoryKeyValueStore());
-        b.SetEnabled(true);
+        b.SetOptedIn([Account]);
         b.Connected(records, identity, Account);
         await Until(() => b.State == OrderRoamState.Waiting);
         await a.Keyring(records);
@@ -315,7 +337,7 @@ public sealed class OrderRoamingTests
         var a = new Device(time);
         var changes = 0;
         a.Roaming.Changed += () => changes++;
-        a.Roaming.SetEnabled(true);
+        a.Roaming.SetOptedIn([Account]);
         a.Connect(records);
         Assert.True(a.Roaming.Linked);
         await Until(() => a.Roaming.State == OrderRoamState.Synced);

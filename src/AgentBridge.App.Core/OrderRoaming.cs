@@ -155,7 +155,7 @@ public enum OrderRoamState { Off, Waiting, Synced, NotFullySynced, Unavailable }
 // Your order roams on Windows (#759 W4), rule for rule pwa/js/order-roam-wire.js: on and connected, the
 // keyring, then a pull now and every PullEvery, an own edit pushed PushDelay after the last, and what
 // arrives drawn only while the list is quiet. Off or signed out forgets the key and the floors. Each account roams
-// its own order, and off draws this device's own again (SessionOrder.UseAccount, #759 W7). Timers
+// its own order, only once that account chose it, and off draws this device's own again (SessionOrder.UseAccount, #759 W7). Timers
 // fire off the UI thread, so their work goes through post. The relay sends no record-change push yet,
 // so OnChanged is not wired: the periodic pull stands in for it.
 public sealed class OrderRoaming
@@ -170,6 +170,7 @@ public sealed class OrderRoaming
     readonly IKeyValueStore kept;
     (IAccountRecords Records, AccountKeyringIdentity? Identity, string? Account)? where;
     string? last;
+    HashSet<string> optedIn = [];
     OrderFloors? floors;
     OrderSync? sync;
     int run;
@@ -196,15 +197,23 @@ public sealed class OrderRoaming
     public DateTimeOffset? SyncedAt { get; private set; }
     public event Action? Changed;
 
-    public void SetEnabled(bool on)
+    // The account this roaming follows: the connected one, kept while reconnecting, none once signed out.
+    public string? Account => last;
+
+    // The accounts that chose to sync (#759 W7): it is on only for the account connected, so one account's choice never
+    // pulls into or pushes from another's.
+    public void SetOptedIn(IEnumerable<string> accounts)
     {
-        if (on == Enabled) { return; }
-        Enabled = on;
-        if (on && where is not null) { _ = Begin(); }
-        else if (!on) { End(); Report(OrderRoamState.Off); _ = Stop(); Draw(order.UseAccount(null)); }
+        optedIn = [.. accounts];
+        if (Consented() == Enabled) { return; }
+        Enabled = !Enabled;
+        if (Enabled && where is not null) { _ = Begin(); }
+        else if (!Enabled) { End(); Report(OrderRoamState.Off); _ = Stop(); Draw(order.UseAccount(null)); }
         Timers();
         Changed?.Invoke();
     }
+
+    bool Consented() => last is { } a && optedIn.Contains(a);
 
     // identity is null when there is no device key to give the keyring.
     public void Connected(IAccountRecords records, AccountKeyringIdentity? identity, string? account)
@@ -212,6 +221,9 @@ public sealed class OrderRoaming
         End();
         if (account != last) { floors = null; }
         (where, last) = ((records, identity, account), account ?? last);
+        var on = Consented();
+        if (!on) { if (Enabled) { Report(OrderRoamState.Off); } Draw(order.UseAccount(null)); }
+        Enabled = on;
         if (account is null || identity is null) { Report(Enabled ? OrderRoamState.Unavailable : OrderRoamState.Off); }
         else if (Enabled) { _ = Begin(); }
         Timers();
@@ -220,7 +232,12 @@ public sealed class OrderRoaming
 
     public void Disconnected() { End(); where = null; Timers(); Changed?.Invoke(); }
 
-    public void SignedOut() { End(); where = null; _ = Stop(); last = null; Timers(); Changed?.Invoke(); }
+    public void SignedOut()
+    {
+        End(); where = null; _ = Stop(); last = null;
+        if (Enabled) { Enabled = false; Report(OrderRoamState.Off); Draw(order.UseAccount(null)); }
+        Timers(); Changed?.Invoke();
+    }
 
     public void Tick()
     {

@@ -187,9 +187,10 @@ the TPM. W7 scopes the roamed order to its account: pins, order, groups and memb
 stashed per account in the profile's order file, and roaming starts only on the connected account's
 own (empty if new), so signing in to another account never uploads the last one's order. Its order
 comes back when it signs in again. Switching off draws this device's own order again. An order
-saved before W7 is this device's own and is never uploaded. The switch stays global, which is safe
-because the swap happens before any sync. The app starts following the relay here, now that the
-order is scoped. Known gaps:
+saved before W7 is this device's own and is never uploaded. The switch is each account's own choice
+(`SyncOrderAccounts`): it is on only while an account that chose it is connected, and the old global
+setting counts for no account. The app starts following the relay here, now that the order is
+scoped. Known gaps:
 - The relay has no record-change push yet, so `OnChanged` is not wired.
 - The floors are kept in memory only; the clock keeps a restarted device's counters ahead.
 

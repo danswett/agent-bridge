@@ -183,8 +183,14 @@ public sealed class SessionOrder
 
     sealed class Store(SessionOrder o, Func<int> nowDay) : IOrderStore
     {
+        // Bound to the account drawn when made (#759 W7): a cycle still in flight after a switch fails rather than reading or
+        // staging another account's registers.
+        readonly string? account = o.Account;
+        void Mine() { if (o.Account != account) { throw new OrderRecordException("account"); } }
+
         public string Read()
         {
+            Mine();
             var all = o.All();
             foreach (var map in new[] { "rows", "membership" })
             {
@@ -198,6 +204,7 @@ public sealed class SessionOrder
 
         public void Write(string text)
         {
+            Mine();
             o.Kept();
             o.state.Staged = OrderMerge.MergeOrder(o.state.Staged, OrderRecord.ToMergeForm(OrderRecord.ParseOrder(text)));
             o.Save();
@@ -206,6 +213,7 @@ public sealed class SessionOrder
 
         public void ApplyBatch(string text)
         {
+            Mine();
             o.Kept();
             var s = o.state;
             var merged = OrderMerge.MergeOrder(OrderMerge.MergeOrder(o.Drawn(), s.Staged), OrderRecord.ToMergeForm(OrderRecord.ParseOrder(text)));
