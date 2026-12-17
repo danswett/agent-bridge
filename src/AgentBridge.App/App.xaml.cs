@@ -45,6 +45,7 @@ public partial class App : Application
         this.options = options;
         this.single = single;
         this.installed = installed;
+        SentThumbnails.Start();
         UnhandledException += (_, e) =>
         {
             CrashLog.Write(e.Exception);
