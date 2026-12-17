@@ -29,6 +29,7 @@ public sealed class InboxHost : IDisposable
     public const string Dispatching = "dispatching", PossibleEffect = "reconciling:host-restart";
     public const string Updating = "pending: host-updating", Overdue = "pending: host-updating-overdue", Held = "held: ";
     public const int MaxNoEffectRetries = 3;
+    public static readonly TimeSpan CancelWait = TimeSpan.FromSeconds(60);
 
     readonly InboxStore store;
     readonly string account;
@@ -140,29 +141,33 @@ public sealed class InboxHost : IDisposable
 
     async Task<HostReply> DispatchOwned(Guid operationId, CancellationToken ct)
     {
-        if (store.Outcome(operationId) is not { Receipt: { State: Queued, Reconciling: false } r, Revision: var revision }
-            || store.Load(operationId) is not { Fields.Verb: Verb.Append or Verb.Answer } env || !Mine(env)) { return Reply(operationId); }
+        if (store.Outcome(operationId) is not { Receipt: { State: Queued or CancelRequested, Reconciling: false } r, Revision: var revision }
+            || store.Load(operationId) is not { Fields.Verb: Verb.Append or Verb.Answer or Verb.CancelTurn } env || !Mine(env)
+            || (env.Fields.Verb == Verb.CancelTurn) != (r.State == CancelRequested)) { return Reply(operationId); }
         var f = env.Fields;
-        var answer = f.Verb == Verb.Answer;
-        if (f.ExpiresAt <= clock()) { return Settle(operationId, revision, r.Move(Expired)); }
+        var (answer, cancel) = (f.Verb == Verb.Answer, f.Verb == Verb.CancelTurn);
+        // Only notices carry an expiry (Envelope.Validate); a cancel that somehow does is stale, since cancel-requested cannot expire.
+        if (f.ExpiresAt <= clock()) { return Settle(operationId, revision, cancel ? r.Move(RejectedStale, "stale:expired") : r.Move(Expired)); }
         if (r.Reason?.StartsWith(Held, StringComparison.Ordinal) == true) { return Reply(operationId); }
         // Keep claim, completion, a restart mark and a forward reconcile below the cap, so the terminal revision always remains.
         if (revision > InboxStore.MaxRevisions - 5) { return Settle(operationId, revision, r with { Reason = Held + "revision-limit" }) with { Refused = "revision-limit" }; }
         if (f.SenderSequence - 1 > store.Watermark(f.StreamId, f.StreamEpoch) || await Negotiate(ct) is not { } n) { return Reply(operationId); }
         // Headless ask_user Q2: an answer is fenced by epoch, turn and open question here and again by the adapter under its own lock. The durable
         // owner revision is cut g's, so until then an answer's expected revision is taken as current; Envelope.Validate keeps it person-only.
-        var state = new FenceState(n.RuntimeEpoch, n.Snapshot.TurnId, answer ? f.ExpectedOwnerRevision ?? 0 : 0, n.Snapshot.OpenQuestions);
+        var state = new FenceState(n.RuntimeEpoch, n.Snapshot.TurnId, answer || cancel ? f.ExpectedOwnerRevision ?? 0 : 0, n.Snapshot.OpenQuestions);
         if (Fence.Check(env, state, null) is { } stale) { return Settle(operationId, revision, r.Move(RejectedStale, stale)); }
         if (n.Capabilities.Missing(env) is { } unsupported) { return unsupported == r.Reason ? Reply(operationId) : Settle(operationId, revision, r with { Reason = unsupported }); }
         Fault?.Invoke("before-claim");
         // The claim commits under the gate, so Quiesce either follows it (an in-flight handoff to finish) or precedes it (no new handoff).
         lock (gate)
         {
-            if (phase is not (HostPhase.Starting or HostPhase.Running) || store.Transition(operationId, revision, r.Uncertain(Dispatching)) is not null) { return Reply(operationId); } // quiesced, or another claim or settle won
+            // A cancel's claim keeps cancel-requested: Uncertain would read as cancel-unknown before session/cancel was even sent.
+            var claim = cancel ? r with { Reconciling = true, Reason = Dispatching } : r.Uncertain(Dispatching);
+            if (phase is not (HostPhase.Starting or HostPhase.Running) || store.Transition(operationId, revision, claim) is not null) { return Reply(operationId); } // quiesced, or another claim or settle won
         }
         Fault?.Invoke("after-claim");
         AdapterResult result;
-        try { result = answer ? await adapter.AnswerAsync(f.QuestionId!.Value, env, ct) : await adapter.SendAsync(env, ct); }
+        try { result = answer ? await adapter.AnswerAsync(f.QuestionId!.Value, env, ct) : cancel ? await Cancel(f, n, ct) : await adapter.SendAsync(env, ct); }
         catch (Exception error) when (error is not OutOfMemoryException) { result = new(Outcome.Unknown, Reason: "outcome-unknown:" + error.GetType().Name); }
         Fault?.Invoke("after-call");
         var next = result switch
@@ -170,11 +175,23 @@ public sealed class InboxHost : IDisposable
             { Outcome: Outcome.Admitted } => r.Move(ProviderAdmitted, result.NativeId),
             // Writing an answer is provider admission; answer-resolved needs the runtime's correlated evidence, reached by reconciliation.
             { Outcome: Outcome.Answered } when answer => r.Move(result.State is AnswerResolved ? AnswerResolved : ProviderAdmitted, result.NativeId),
+            { Outcome: Outcome.Cancelled } when cancel => r.Move(Cancelled, result.Reason),
+            { Outcome: Outcome.AlreadyCompleted } when cancel => r.Move(AlreadyCompleted, result.Reason),
             { Outcome: Outcome.Stale, ProvenNoEffect: true } => r.Move(RejectedStale, result.Reason),
             { Outcome: Outcome.Refused or Outcome.Unsupported, ProvenNoEffect: true } => NoEffect(r, result.Reason ?? "refused"),
             _ => r.Uncertain(result.Reason ?? "outcome-unknown:" + result.Outcome),
         };
         return Settle(operationId, revision + 1, next, result.ProvenNoEffect);
+    }
+
+    // FABLE step 7: the scope is the adapter's declared one (ACP's session/cancel is session-scoped). The wait for the turn's end is bounded, so
+    // a runtime that never ends the turn leaves the cancel unknown rather than stalling the answers sweep it shares.
+    async Task<AdapterResult> Cancel(EnvelopeFields f, Negotiation n, CancellationToken ct)
+    {
+        var scope = n.Capabilities.Declared.GetValueOrDefault(Cap.CancelScope)?.Reason == "session" ? CancelScope.Session : CancelScope.Turn;
+        using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        bound.CancelAfter(CancelWait);
+        return await adapter.CancelAsync(f.OperationId, n.RuntimeEpoch, f.ExpectedTurnId!, f.ExpectedOwnerRevision ?? 0, scope, bound.Token);
     }
 
     // A proven no-effect refusal clears intent and counts in the durable reason; the last allowed one holds the operation visibly, still in

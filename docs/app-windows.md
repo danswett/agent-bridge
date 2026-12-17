@@ -898,7 +898,8 @@ controls consume that same contract; this extraction does not disable or remove 
   without stopping the host or closing anything. Below them, "Install updates beside running
   sessions" (per installation, person-only; `HostManager.ActivateSlotsAsync` and
   `DeactivateSlotsAsync`, docs/design/update-coordinator.md) installs into a new slot so running
-  hosts and headless sessions keep running and move at their next start. Then **When an update is ready**, a two-choice
+  hosts and headless sessions keep running and move at their next start (from a terminal:
+  `& <install root>\agent-bridge-hostw.exe slots on|off|status | Out-Host`). Then **When an update is ready**, a two-choice
   picker kept per machine and profile (`whenUpdateReady`, unset meaning the default,
   `AppPreferences.DefaultWhenReady`), says what happens:
   * **Restart to update** (*For a machine you use*), the default for a new install and any
@@ -1240,6 +1241,9 @@ controls consume that same contract; this extraction does not disable or remove 
     host launchers are identified by a held process handle, creation time, executable folder and
     command-line profile, never a cached host PID alone: this
     profile's host/launcher pair is not another profile, even without a connected host PID.
+    Session consoles and headless keepers run from a runtime copy outside the installation
+    ([host-launch.md](host-launch.md)), so they are not in the package and do not block an update;
+    they run the old version until their next start.
     Leftover profile markers alone never block; unreadable process identity still refuses,
     unless the host's own profile pipe (user-checked) proves it (#6497): this profile's host, or
     another profile's signed in to the same account (or both signed out), whose launcher then goes

@@ -71,7 +71,7 @@ public sealed class CodexAppServerAdapterTests
     public async Task Negotiation_declares_turn_scoped_cancel_only_and_a_send_while_idle_starts_one_turn_through_completion()
     {
         var caps = (await Ready()).Capabilities;
-        Assert.Equal((true, false), (caps.Allows(Cap.Append) && caps.Allows(Cap.NextTurn), caps.Allows(Cap.Steer) || caps.Allows(Cap.Answer) || caps.Allows(Cap.Questions)));
+        Assert.Equal((true, false), (caps.Allows(Cap.Append) && caps.Allows(Cap.NextTurn), caps.Allows(Cap.Steer) || caps.Allows(Cap.Answer) || caps.Allows(Cap.AnswerResolution)));
         Assert.Equal((Support.Qualified, "turn", "cancel-unknown-only"), (caps.Declared[Cap.CancelScope].Level, caps.Declared[Cap.CancelScope].Reason, caps.Declared[Cap.CancelTurn].Reason));
         Assert.Equal((Outcome.Unsupported, true), await adapter.SteerAsync(Env("now"), default) is var s ? (s.Outcome, s.ProvenNoEffect) : default);
         Assert.Equal((Outcome.Unsupported, true, "unsupported:max-input-bytes"), await adapter.SendAsync(Env("", pad: 256 * 1024 + 1), default) is var big ? (big.Outcome, big.ProvenNoEffect, big.Reason) : default);
