@@ -268,7 +268,7 @@ public sealed class TypedDeliveryContractTests
     [Fact]
     public async Task A_recovery_look_at_a_half_drawn_box_keeps_ownership()
     {
-        var reads = 2; var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.ScreenChangePartway, settled: c => { c.Redraw(reads); reads = 0; }, passes: 3);
+        var reads = 2; var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.ScreenChangePartway, settled: c => { c.Redraw(reads); reads = 0; }, passes: 4, between: AgentBridge.Host.Delivery.ReplyService.SettleTime);
         Assert.True(end.MeetsContract && end.Recorded, end.ToString());
     }
 
@@ -572,7 +572,7 @@ public sealed class TypedDeliveryContractTests
     }
 
     static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault, DeliveryJournalRecord[]? history = null, DeliverySender? from = null,
-        string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2, bool frame = true)
+        string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2, bool frame = true, TimeSpan? between = null)
     {
         using var fixture = new Fixture();
         var (id, transcript) = Session(fixture, agent);
@@ -621,7 +621,10 @@ public sealed class TypedDeliveryContractTests
             Assert.Equal(DeliveryOfferState.Pending, offered.State);
             await Pass();
             for (var pass = 1; pass < passes; pass++)
-            { console.Settle(); settled?.Invoke(console); if (scheduler.HasPending(id) || scheduler.CanResume(id)) { await Pass(); } }
+            {
+            if (between is { } wait) { await Task.Delay(wait, clock); }
+            console.Settle(); settled?.Invoke(console); if (scheduler.HasPending(id) || scheduler.CanResume(id)) { await Pass(); }
+        }
         }
         await source.RefreshAsync();
         var shown = source.Get(id);

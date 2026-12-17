@@ -245,6 +245,8 @@ namespace AgentBridge.App
         public void TakeAnchorForProbe(double top) { anchor = new(0, top); anchorAt = Scroller.VerticalOffset; anchorHeld = false; }
         public void LaidOutForProbe(bool widthChanged = false) => KeepAnchoredBlock(widthChanged);
         public bool TryWidthAnchorForProbe() => KeepAnchoredBlock(widthChanged: true);
+        // What the app runs a turn after every layout: the end if it is followed, else the block at the top edge.
+        public void AfterLayoutForProbe() => CorrectAfterLayout();
         public double BlockTopForProbe { set => ConversationList.BlockTop = value; }
         public void DrainForProbe() => DispatcherQueue.Drain();
         public Microsoft.UI.Dispatching.DispatcherQueueTimer DispatcherTimersForProbe => DispatcherQueue.Timers[^1];
