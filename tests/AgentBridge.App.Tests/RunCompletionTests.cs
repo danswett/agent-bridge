@@ -185,10 +185,12 @@ public sealed class RunCompletionTests : IDisposable
             static class SlotInstall {
                 public static bool On(string root) => State.Slots;
                 public static PackageDigest Digest(DownloadMark mark, string version, string source) => new(PackageDigest.Sha256, "00");
-                public static (IDisposable, System.Diagnostics.ProcessStartInfo) Stage(CoordinatorHandoff handoff, UpdateCoordinatorRequest request,
+                public static (SlotCopy, System.Diagnostics.ProcessStartInfo) Stage(CoordinatorHandoff handoff, UpdateCoordinatorRequest request,
                     string installedHostw, Action<string, string, PackageDigest> prepareSlot) =>
-                    State.Fail ? throw new InvalidOperationException() : (null, new System.Diagnostics.ProcessStartInfo("coordinator", ["--apply"]));
+                    State.Fail ? throw new InvalidOperationException() : (new(), new System.Diagnostics.ProcessStartInfo("coordinator", ["--apply"]));
             }
+            // CoordinatorHandoff.Copy's shape: a deferred hand-over discards the copy rather than only releasing it.
+            class SlotCopy : IDisposable { public void Dispose() { } public void Discard() { } }
             class CoordinatorHandoff { public static string RuntimeTarget => ""; public CoordinatorHandoff(string folder, string runtimeTarget) { } }
             class SlotMigration { public SlotMigration(string root, string runtimeTarget) { } public void Prepare(string package, string version, PackageDigest digest) { } }
             class RunKey { public RunKey(string exe) { } public bool Enabled => false; public void Set(bool on) { } }
