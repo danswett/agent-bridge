@@ -225,7 +225,9 @@ its description the bare generation (what arm-check and every writer match), its
 `carried-from=M&pr=N&generation=`; the pull request's number is only named there. It is never a verdict on main's CI:
 when main's CI says something new the generation changes, nothing more is carried, and the sweep that follows records
 the new one. Between that last read and the post, only a writer outside the lock could write C's checkpoint: a
-cancelled writer's request still in flight (the accepted cancellation residual above) or a post made by hand.
+cancelled writer's request still in flight, or a post made by hand. That is an OPEN residual, awaiting Engineering's
+disposition, and not the accepted one above: that acceptance covers an obsolete verdict on a head that has moved, while
+a late C/G1 post landing after C/G2 is a checkpoint on a commit that is still main's head.
 ## Code slice and activation boundary
 
 The safe implementation is not a concurrency-expression-only edit. Moving the
