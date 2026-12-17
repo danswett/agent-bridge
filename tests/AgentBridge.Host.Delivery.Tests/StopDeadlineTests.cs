@@ -232,6 +232,34 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         { Writes++; throw new InvalidOperationException("an inbox-owned session must never be typed into"); }
     }
 
+    // review-records.md S4b-3 (Eng, Dec 14): a review reader stuck on a tool approval, or still working, at the host's limit for it is
+    // ended untyped, where an agent's ordinary end asks for a person. Only through beforeDispatch, and never with a person's confirmation.
+    [Theory, InlineData("permission"), InlineData("working")]
+    public async Task A_deadline_end_terminates_an_asking_or_working_session_untyped_only_through_its_dispatch_check(string state)
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, Pid);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2));
+        if (state == "permission") { Fixture.Append(events, Copilot.Permission("r1", "c1", Copilot.Prompts["commands"], 3)); }
+        f.Processes.Run(AgentKind.Copilot, Pid, startedAt: Started);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var injector = new StalledInjector { Keys = true };
+        var control = new Control(f);
+        var stopper = new StopService(new DeliveryGate(), source, f.Processes, new NoBridge(), injector, control,
+            new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound }) { AgentLaunched = id => id == Id };
+        StopRequest Request() => new() { Id = Id, Request = Guid.NewGuid().ToString("D") };
+        var allow = false;
+        Assert.Equal("person-required", (await stopper.StopAuditedAsync(Request(), (_, _) => true, personConfirmation: false)).Reason);
+        Assert.Equal("person-required", (await stopper.StopAuditedAsync(Request(), null, personConfirmation: false, hostLimit: true)).Reason);
+        Assert.Equal("person-required", (await stopper.StopAuditedAsync(Request(), (_, _) => true, hostLimit: true)).Reason);
+        Assert.Equal(StopOutcome.Refused, (await stopper.StopAuditedAsync(Request(), (_, _) => allow, personConfirmation: false, hostLimit: true)).Outcome);
+        Assert.Equal((0, 0, 0), (injector.Writes, control.Terminations, control.Handles));
+        allow = true;
+        var result = await stopper.StopAuditedAsync(Request(), (_, _) => allow, personConfirmation: false, hostLimit: true);
+        Assert.Equal((StopOutcome.Ended, true, 0, 1), (result.Outcome, result.Forced, injector.Writes, control.Terminations));
+    }
+
     async Task CheckDeadlineAsync(bool agentError, bool? faultedProof = null, bool typingBusy = false, string? otherWorker = null,
         bool unknownException = false, bool departureBlocked = false, bool committed = false, bool queued = false)
     {

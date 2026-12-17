@@ -93,7 +93,17 @@ Quality or the Chief watcher arms or merges.
   hold (no session id has a `:`), so the reader carries `LaunchedBy` and the host's idle-reviewer end covers it. Only the review
   consumer reaches it, for a family its coordinator has just claimed and only while that coordinator still holds this host's
   `chief` seat, checked before the launch and again at dispatch. It starts only a `reviewer` (`copilot`, ending when idle, with
-  `ask` permissions), only with that family's `review.models` model, only in `review.workspace`, and at most 16 times in any rolling
-  hour on top of the 8 running at once. A start still unconfirmed is awaited on its own request record for the 10-minute handover
-  window. Without `review.workspace` no reader starts and every coordinator claim is released as in S4a-2.
+  `ask` permissions and a brief to use read-only tools only), only with that family's `review.models` model, only in
+  `review.workspace`, and at most 16 times an hour on top of the 8 running at once: a start counts for its hour and then for as long
+  as its reader still runs, so readers stuck on approvals cannot pile up. The idle end skips a reader stuck on a tool approval, so
+  each reader also has a hard limit: 3 hours after its start the host ends it, untyped, whether it is working or asking, through
+  StopService's `hostLimit` mode (an agent end with no person confirmation that skips only the working and asking refusals, keeping
+  every process, hold and probe check). It is audited under `host:review-reader` before anything is terminated, only while that
+  reader request's own launch binds the session's current process, and is tried again every 5 minutes while the reader runs.
+  The starts are kept in the profile's `review-readers.txt`, and the limit is a sweep at the host's start and every 5 minutes over
+  it, finding each reader by its launch provenance, so a restart keeps both caps and every limit and a reader that registers late
+  is still ended; a reader is taken as gone only from a whole discovery pass with nothing held. A start not yet registered counts
+  as running for 40 minutes, as the launcher counts any fleet reservation, and a ledger that cannot be read or written starts no
+  reader. Not covered: a host restart between a reader's process start and its registration leaves its launch record with no
+  process, so, like any fleet launch so stranded, nothing on the host can end it until that record is bound (a launcher follow-up). A start still unconfirmed is awaited on its own request record for the 10-minute handover window. Without `review.workspace` no reader starts and every coordinator claim is released as in S4a-2.
 - Later: retention (pruning old heads).

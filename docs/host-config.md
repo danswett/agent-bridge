@@ -1037,8 +1037,9 @@ Then restart `serve`. It logs `launching sessions is on: 1 workspace(s) approved
 * `review.workspace` (S4b-3): an approved `launch.workspaces` label the host starts each claimed family's reader in,
   as a Copilot `reviewer` with that family's model, `ask` permissions, ending when idle. The reader starts through the
   ordinary fleet launch checks (kill switch, `agents.launch.enabled`, `agents.restrictions` off), only while the claiming
-  session still holds this host's chief seat, at most 8 at once and 16 an hour. Absent, the host launches nothing and
-  releases each claim.
+  session still holds this host's chief seat, at most 8 at once and 16 an hour (a start counts until its hour has passed and its
+  reader has ended; kept in the profile's `review-readers.txt` across restarts). A reader still running 3 hours after its start is ended by the host, even if it is waiting on an approval.
+  Absent, the host launches nothing and releases each claim.
 
 The GitHub read token is the agent-accounts vault's `review.readToken`, read at use. This build has no
 store for it yet, so every hint is dropped as unreadable and nothing is claimed. Any value the host cannot

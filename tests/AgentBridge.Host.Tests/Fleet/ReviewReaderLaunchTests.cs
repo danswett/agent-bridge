@@ -4,21 +4,37 @@ using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
-public sealed class ReviewReaderLaunchTests
+public sealed class ReviewReaderLaunchTests : IDisposable
 {
     const string Head = "0123456789abcdef0123456789abcdef01234567";
     readonly FakeTimeProvider time = new(DateTimeOffset.UnixEpoch);
     readonly List<(FleetLaunchInput Input, Func<string?> Holds)> launches = [];
     readonly List<(Guid Request, DateTimeOffset Until)> watched = [];
+    readonly string root = Path.Combine(Path.GetTempPath(), "abrrl-" + Guid.NewGuid().ToString("N")[..8]);
+    readonly Dictionary<Guid, string> bound = [];
+    readonly List<(Guid Request, string Session)> ends = [];
+    bool unknown;
     string? chief = "chief-1";
     FleetLaunchReceipt receipt = Receipt(LaunchOutcome.Started, "reader-1", registered: true);
 
     static FleetLaunchReceipt Receipt(LaunchOutcome outcome, string? session, bool registered, string? reason = null) =>
         new(Guid.NewGuid(), Guid.Empty, 0, new(outcome) { Session = session }, null, registered, null, null, reason);
 
-    ReviewReaderLaunch Make() => new((input, holds) => { launches.Add((input, holds)); return Task.FromResult(receipt); },
+    public ReviewReaderLaunchTests() => Directory.CreateDirectory(root);
+    public void Dispose() => Directory.Delete(root, recursive: true);
+    string Ledger => Path.Combine(root, ReviewReaderLaunch.LedgerFile);
+
+    ReviewReaderLaunch Make(bool tracked = false, string? ledger = null) => new((input, holds) => { launches.Add((input, holds)); return Task.FromResult(receipt); },
         (request, until, _) => { watched.Add((request, until)); return Task.FromResult<string?>("reader-late"); },
-        () => chief, "reviews", new Dictionary<string, string> { ["gpt"] = "gpt-6.1-sol", ["claude"] = "claude-sonnet-5.5" }, time);
+        () => chief, "reviews", new Dictionary<string, string> { ["gpt"] = "gpt-6.1-sol", ["claude"] = "claude-sonnet-5.5" }, time,
+        ledger: tracked ? ledger ?? Ledger : null,
+        readerOf: tracked ? request => { lock (bound) { return unknown ? throw new InvalidOperationException() : bound.GetValueOrDefault(request); } } : null,
+        end: tracked ? (request, session, _) => { lock (ends) { ends.Add((request, session)); } return Task.FromResult(false); } : null);
+
+    void Bind(int launch, string session) { lock (bound) { bound[launches[launch].Input.Request] = session; } }
+    void Unbind() { lock (bound) { bound.Clear(); } }
+    int Ends() { lock (ends) { return ends.Count; } }
+    Guid[] Kept() => [.. File.ReadAllLines(Ledger).Select(l => Guid.Parse(l.Split(' ')[0]))];
 
     static ReviewReaders.Launch Reader(string family = "gpt", string model = "gpt-6.1-sol", string coordinator = "chief-1") =>
         new("danswett/agent-bridge", 7400, Head, family, model, "read it", coordinator);
@@ -69,6 +85,93 @@ public sealed class ReviewReaderLaunchTests
         Assert.Null(await launch.LaunchAsync(Reader(), default));
         time.Advance(TimeSpan.FromMinutes(1));
         Assert.NotNull(await launch.LaunchAsync(Reader(), default));
+    }
+
+    [Fact]
+    public async Task A_start_stays_counted_past_its_hour_while_its_reader_still_runs()
+    {
+        var launch = Make(tracked: true);
+        await launch.LaunchAsync(Reader(), default);
+        await launch.LaunchAsync(Reader(), default);
+        Bind(0, "reader-1");
+        time.Advance(TimeSpan.FromMinutes(61));
+        await launch.LaunchAsync(Reader(), default);
+        Assert.Equal([launches[0].Input.Request, launches[2].Input.Request], Kept());
+        // Unknown is kept; once it is known gone, it goes.
+        unknown = true;
+        time.Advance(TimeSpan.FromMinutes(1));
+        await launch.SweepAsync(default);
+        Assert.Equal(2, Kept().Length);
+        unknown = false;
+        Unbind();
+        await launch.SweepAsync(default);
+        Assert.Equal([launches[2].Input.Request], Kept());
+    }
+
+    [Fact]
+    public async Task At_most_MaxReaders_run_at_once_counting_starts_not_yet_registered()
+    {
+        var launch = Make(tracked: true);
+        for (var i = 0; i < ReviewReaders.MaxReaders; i++) { Assert.NotNull(await launch.LaunchAsync(Reader(), default)); }
+        Assert.Null(await launch.LaunchAsync(Reader(), default));
+        Bind(0, "reader-1");
+        time.Advance(TimeSpan.FromMinutes(39));
+        Assert.Null(await launch.LaunchAsync(Reader(), default));
+        time.Advance(TimeSpan.FromMinutes(1));
+        for (var i = 1; i < ReviewReaders.MaxReaders; i++) { Assert.NotNull(await launch.LaunchAsync(Reader(), default)); }
+        Assert.Null(await launch.LaunchAsync(Reader(), default));
+        Assert.Equal(2 * ReviewReaders.MaxReaders - 1, launches.Count);
+    }
+
+    [Fact]
+    public async Task A_reader_still_running_at_its_limit_is_ended_each_round_until_it_has_gone()
+    {
+        var launch = Make(tracked: true);
+        await launch.LaunchAsync(Reader(), default);
+        await launch.LaunchAsync(Reader(), default);
+        Bind(0, "reader-1");
+        time.Advance(ReviewReaderLaunch.Longest - TimeSpan.FromMinutes(1));
+        await launch.SweepAsync(default);
+        Assert.Equal(0, Ends());
+        time.Advance(TimeSpan.FromMinutes(1));
+        await launch.SweepAsync(default);
+        await launch.SweepAsync(default);
+        Assert.Equal([(launches[0].Input.Request, "reader-1"), (launches[0].Input.Request, "reader-1")], ends);
+        unknown = true;
+        await launch.SweepAsync(default);
+        unknown = false;
+        Unbind();
+        await launch.SweepAsync(default);
+        Assert.Equal(2, Ends());
+    }
+
+    [Fact]
+    public async Task A_restart_keeps_the_caps_and_ends_a_reader_that_registered_after_its_launch_was_followed()
+    {
+        receipt = Receipt(LaunchOutcome.Unconfirmed, null, registered: false);
+        var before = Make(tracked: true);
+        for (var i = 0; i < ReviewReaders.MaxReaders; i++) { await before.LaunchAsync(Reader(), default); }
+        Bind(3, "reader-late-1");
+        var after = Make(tracked: true);
+        Assert.Null(await after.LaunchAsync(Reader(), default));
+        Assert.Equal(ReviewReaders.MaxReaders, launches.Count);
+        time.Advance(ReviewReaderLaunch.Longest);
+        using var stop = new CancellationTokenSource();
+        var running = after.RunAsync(stop.Token);
+        for (var i = 0; i < 500 && Ends() == 0; i++) { await Task.Delay(10); }
+        stop.Cancel();
+        await running;
+        Assert.Equal((launches[3].Input.Request, "reader-late-1"), Assert.Single(ends));
+    }
+
+    [Fact]
+    public async Task No_reader_starts_when_the_ledger_cannot_be_read_or_written()
+    {
+        File.WriteAllText(Ledger, "not a start\n");
+        Assert.Null(await Make(tracked: true).LaunchAsync(Reader(), default));
+        Assert.Equal("not a start\n", File.ReadAllText(Ledger));
+        Assert.Null(await Make(tracked: true, Path.Combine(root, "absent", ReviewReaderLaunch.LedgerFile)).LaunchAsync(Reader(), default));
+        Assert.Empty(launches);
     }
 
     [Fact]

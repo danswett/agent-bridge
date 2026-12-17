@@ -179,7 +179,8 @@ public sealed partial class ReviewReaders(Func<Func<long, object>, CancellationT
     // when not the default so the verdict reaches this host.
     internal static string Prompt(string repository, int pr, string head, string family, string profile = "default") =>
         $"You are the {family} reader for pull request {repository}#{pr} at head {head}. Read that pull request's full change at exactly "
-        + "this head; if its head has moved on, stop without a verdict. Change nothing and post nothing on GitHub. When you are done, record "
+        + "this head; if its head has moved on, stop without a verdict. Change nothing and post nothing on GitHub. Use read-only tools only, "
+        + "apart from writing your summary file: do not edit the repository, build, run tests or start other agents. When you are done, record "
         + $"your verdict once with: agent-bridge-host review verdict --repository {repository} --pr {pr} --head {head}{(profile == "default" ? "" : " --profile " + profile)} --verdict CLEAN "
         + "(or --verdict \"NOT CLEAN\") --summary-file <file>, where the file holds at most 4 KB of findings with no source text and no "
         + "secrets. Then end your turn; this session ends once it is idle.";
