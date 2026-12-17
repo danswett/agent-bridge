@@ -95,7 +95,7 @@ public static class KeeperCommand
                         // Headless ask_user Q3: forms are offered, and each one opened is reported to the host (keeper.question) to be answered through the inbox.
                         var copilot = new CopilotAcpAdapter(new AcpClient(runtime), launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
                         (adapter, sessionId, resumeFailure) = (copilot, () => copilot.SessionId, () => copilot.ResumeFailure);
-                        forms = new KeeperQuestionReports(launch.RequestId, sessionId, copilot.RuntimeEpoch, () => link.Current, error.WriteLine);
+                        forms = new KeeperQuestionReports(launch.RequestId, sessionId, copilot.RuntimeEpoch, () => link.Current, error.WriteLine, adapter: copilot);
                         // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent.
                         _ = KeeperWatch.RunAsync(() => copilot.Running, () => DateTimeOffset.UtcNow, error.WriteLine, KeeperWatch.Every, KeeperWatch.After, linked.Token);
                         turns = () => copilot.TurnReport;
@@ -117,8 +117,10 @@ public static class KeeperCommand
                         // Each connection the session is named on (reconnects too) is told the forms still open.
                         (session, c) => link.NameAsync(async (over, c2) =>
                         {
-                            if (Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed") is { } refused) { return refused; }
-                            if (forms is not null) { await forms.ReportAllAsync(over, c2); }
+                            var ack = await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2);
+                            if (Refusal(ack, "committed") is { } refused) { return refused; }
+                            // This connection's host says in its ack whether it takes what a form asks, and closes (KeeperQuestionReports).
+                            if (forms is not null) { await forms.ReportAllAsync(over, c2, KeeperQuestionReports.TakesContent(ack)); }
                             return null;
                         }, c),
                         session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
