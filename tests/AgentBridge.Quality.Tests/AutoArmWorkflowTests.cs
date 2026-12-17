@@ -46,6 +46,26 @@ public class AutoArmWorkflowTests
         }
     }
 
+    // Engineering, Dec 17: this job may name the merge-step environment (the automation App's key) only because it never
+    // checks out, fetches or runs a pull request's code. Its three actions are pinned, its one checkout is main's, no git or
+    // gh command brings a pull request's tree in, and no expression is written into a script (pull-request data arrives as
+    // environment text and through the API), so nothing a pull request controls runs beside the key.
+    [Fact]
+    public void Nothing_of_a_pull_requests_is_checked_out_fetched_or_written_into_a_script()
+    {
+        var steps = Steps(Jobs).Select(s => s.Step).ToList();
+
+        Assert.All(steps.Where(s => s.Children.ContainsKey("uses")), s => Assert.Matches(@"\Aactions/(checkout|setup-dotnet|create-github-app-token)@[0-9a-f]{40}\z", Scalar(s, "uses")));
+        var checkout = (YamlMappingNode)Assert.Single(steps, s => Uses(s, "actions/checkout"))["with"];
+        Assert.Equal(["persist-credentials", "ref"], checkout.Children.Keys.Select(k => k.ToString()).Order(StringComparer.Ordinal));
+        Assert.Equal("${{ github.event.repository.default_branch }}", Scalar(checkout, "ref"));
+        Assert.DoesNotMatch(@"github\.head_ref|pull_request\.head\.(sha|ref|label)|refs/pull|\bgh pr (checkout|diff)|\bgit (fetch|checkout|clone|pull|switch|worktree|apply)\b|\b(curl|wget)\b", Raw);
+        var scripts = steps.Where(s => s.Children.ContainsKey("run")).Select(s => Scalar(s, "run")).ToList();
+        Assert.Equal(2, scripts.Count);
+        Assert.All(scripts, script => Assert.DoesNotContain("${{", script, StringComparison.Ordinal));
+        Assert.All(steps, s => Assert.False(s.Children.ContainsKey("working-directory") || s.Children.ContainsKey("shell")));
+    }
+
     [Fact]
     public void It_checks_out_main_only_and_never_a_pull_requests_ref()
     {

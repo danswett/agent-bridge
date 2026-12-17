@@ -2094,8 +2094,8 @@ main has since left), and it merges itself (`mergePullRequest`, SQUASH, `expecte
 `arm: yes` (so a success tagged with main's current generation), `mergeStateStatus` `CLEAN` or `UNSTABLE`, and main's
 head and its `merge-rule-generation` checkpoint, read again in one query just before the merge, still the commit and
 generation the snapshot judged (`repository.main`) and still posted by the `status_poster` (another writer's
-checkpoint under that name merges nothing and is named in the summary). Its runs share one group (`merge-step`), so its merges never race
-each other. Anything else merges nothing until the next Merge rule run or sweep; an unreadable main fails the step.
+checkpoint under that name merges nothing and is named in the summary). Its runs share one group (`merge-step`), so
+its merges never race each other. Anything else merges nothing until the next Merge rule run or sweep; an unreadable main fails the step.
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
@@ -2128,7 +2128,12 @@ which evaluate names) never contains the merge key: an environment's secrets rea
 creates `merge-step` deploying from main only, as `merge-rule` does, before putting the automation App's key there and
 before this lands (GitHub creates a missing environment unprotected); the job's first step refuses any other. It checks out main's `quality/` only, restores (never saves) the evaluator evaluate caches per main
 commit, building main on a miss, and mints the automation App's token after that; this workflow's job names the same
-environment and reads the same key, and no other job does. Its timeout is 5 minutes, and `merge-rule-sweep` force-cancels a run whose merge job it has
+environment and reads the same key, and no other job does. Engineering allowed that (Dec 17) on two conditions, both
+pinned by tests: auto-arm.yml never checks out, fetches or runs a pull request's code (it checks out main only and
+reads the pull request through the API; `AutoArmWorkflowTests`), and exactly these two jobs name `merge-step`, neither
+referring to the merge-rule App's key. Before `MERGE_STEP` is turned on, CI's `runner-pool` job must stop using the
+automation App's key (the static-shard change) and the repository's copy of that key must be deleted: while it
+exists, the key resolves outside the environment and the split protects nothing. Its timeout is 5 minutes, and `merge-rule-sweep` force-cancels a run whose merge job it has
 seen queued for a runner on sweeps 10 minutes apart (a merge is atomic; the next run reads everything again).
 `MergeStepTests` and `MergeJobWorkflowTests` pin this.
 
