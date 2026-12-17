@@ -523,6 +523,12 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   `discoveryHeld` (`{value: "held", since, observedAt}`) says its session discovery has been held since `since`, never why
   (the host's reasons name processes). Both are for the Fleet page; they require `rosterHostStateV1` and are published dark
   (`MachineHealth.PublishHostState`) until every host reads them, like `hostChannel`.
+  Optional `load` (`{value, state, measuredAt?, observedAt}`) is the host's health band ([ui.md](../design/ui.md) §6.6.1):
+  `value` is `healthy`, `tight`, `full` or `not-measured`; `state` is the load reading's `fresh`, `partial`, `stale` or
+  `unavailable`, always `not-measured` when stale or unavailable; `measuredAt` is when it was sampled, absent only when
+  unavailable. Never a figure: CPU, memory and the heaviest sessions stay on the end-to-end load channel
+  ([v1-machine-load.md](v1-machine-load.md); owner, Dec 15). Absent while the host's load sharing (`load.enabled`) is off.
+  It requires `rosterLoadBandV1` and is published dark (`MachineHealth.PublishLoadBand`), like `viewOnly`.
   The publisher reserves signature room before signing once, retaining health inside
   its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,

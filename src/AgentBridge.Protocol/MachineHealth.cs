@@ -19,10 +19,21 @@ public sealed record LaneDeliveryStop(string Value, DateTimeOffset Since, DateTi
 // roster says only that, never the reasons, which name processes. Value is always "held".
 public sealed record HeldSince(string Value, DateTimeOffset Since, DateTimeOffset ObservedAt);
 
+// The machine's health band (ui.md §6.6.1): Value is healthy, tight, full or not-measured; State is the load measurement's, fresh, partial,
+// stale or unavailable; MeasuredAt is when it was sampled, absent when it never was. Never a figure: the figures stay on the end-to-end
+// load channel (owner and Chief S54, Dec 15). Stale and unavailable are always not-measured.
+public sealed record HealthBand(string Value, string State, DateTimeOffset? MeasuredAt, DateTimeOffset ObservedAt)
+{
+    public const string Healthy = "healthy", Tight = "tight", Full = "full", NotMeasured = "not-measured";
+    public static bool IsValid(string value, string state, bool measured) =>
+        (value is Healthy or Tight or Full or NotMeasured) && (state is "fresh" or "partial" or "stale" or "unavailable")
+        && (state is not ("stale" or "unavailable") || value == NotMeasured) && measured == (state != "unavailable");
+}
+
 // Informational only: never a grant or an update command. HostChannel: release or dev (the host's build); HostArch: x64, arm64 or x86
 // (owner, Dec 15: the fleet view shows each machine's host version, channel and architecture, from the roster only).
 public sealed record MachineHealth(HealthObservation? HostVersion, HealthObservation? UpdateState, LaneDeliveryStop? LaneDelivery = null, HealthObservation? DevBoxKeepAwake = null,
-    HealthObservation? HostChannel = null, HealthObservation? HostArch = null, HealthObservation? ViewOnly = null, HeldSince? DiscoveryHeld = null)
+    HealthObservation? HostChannel = null, HealthObservation? HostArch = null, HealthObservation? ViewOnly = null, HeldSince? DiscoveryHeld = null, HealthBand? Load = null)
 {
     // ViewOnly: why this host takes no answers, replies or launches from other devices, as a fixed code (ViewOnlyCodes); absent when
     // it does. DiscoveryHeld: see HeldSince. Both for the Fleet page, from the roster only (owner, Dec 15).
@@ -31,6 +42,9 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
     // every host reads them (as PublishHostBuild).
     public const string HostStateCapability = "rosterHostStateV1";
     public const bool PublishHostState = false;
+    // Load: see HealthBand. rosterLoadBandV1, and dark for the same reason.
+    public const string LoadBandCapability = "rosterLoadBandV1";
+    public const bool PublishLoadBand = false;
     public const string RelayCapability = "rosterMachineHealthV1";
     // Older relays refuse an unknown health member, so the host sends laneDelivery only to relays that offer this.
     public const string LaneDeliveryCapability = "rosterLaneDeliveryV1";
@@ -57,6 +71,7 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
         HealthObservation? version = null, update = null, devBox = null, channel = null, arch = null, viewOnly = null;
         LaneDeliveryStop? lane = null;
         HeldSince? held = null;
+        HealthBand? band = null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var p in value.EnumerateObject())
         {
@@ -67,6 +82,21 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
                     || p.Value.GetProperty("value") is not { ValueKind: JsonValueKind.String } heldWord || heldWord.GetString() != "held"
                     || Stamp(p.Value.GetProperty("since")) is not { } heldSince || Stamp(p.Value.GetProperty("observedAt")) is not { } heldSeen) { return null; }
                 held = new("held", heldSince, heldSeen);
+                continue;
+            }
+            if (p.Name == "load")
+            {
+                if (!seen.Add(p.Name) || p.Value.ValueKind != JsonValueKind.Object) { return null; }
+                var names = p.Value.EnumerateObject().Select(f => f.Name).Order(StringComparer.Ordinal).ToArray();
+                var measured = names.Contains("measuredAt");
+                if (!names.SequenceEqual(measured ? ["measuredAt", "observedAt", "state", "value"] : ["observedAt", "state", "value"])
+                    || p.Value.GetProperty("value") is not { ValueKind: JsonValueKind.String } bandWord
+                    || p.Value.GetProperty("state") is not { ValueKind: JsonValueKind.String } stateWord
+                    || !HealthBand.IsValid(bandWord.GetString()!, stateWord.GetString()!, measured)
+                    || Stamp(p.Value.GetProperty("observedAt")) is not { } bandSeen) { return null; }
+                var sampled = measured ? Stamp(p.Value.GetProperty("measuredAt")) : null;
+                if (measured && sampled is null) { return null; }
+                band = new(bandWord.GetString()!, stateWord.GetString()!, sampled, bandSeen);
                 continue;
             }
             if (p.Name == "laneDelivery")
@@ -116,7 +146,7 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
                 devBox = new(word, at);
             }
         }
-        return seen.Count == 0 ? null : new(version, update, lane, devBox, channel, arch, viewOnly, held);
+        return seen.Count == 0 ? null : new(version, update, lane, devBox, channel, arch, viewOnly, held, band);
     }
 
     static DateTimeOffset? Stamp(JsonElement stamp) =>
@@ -128,8 +158,9 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
             observation is not null && (observation.ObservedAt - now).Duration() <= LiveWindow ? observation : null;
         var lane = LaneDelivery is not null && (LaneDelivery.ObservedAt - now).Duration() <= LiveWindow ? LaneDelivery : null;
         var held = DiscoveryHeld is not null && (DiscoveryHeld.ObservedAt - now).Duration() <= LiveWindow ? DiscoveryHeld : null;
-        var fresh = new MachineHealth(Keep(HostVersion), Keep(UpdateState), lane, Keep(DevBoxKeepAwake), Keep(HostChannel), Keep(HostArch), Keep(ViewOnly), held);
+        var band = Load is not null && (Load.ObservedAt - now).Duration() <= LiveWindow ? Load : null;
+        var fresh = new MachineHealth(Keep(HostVersion), Keep(UpdateState), lane, Keep(DevBoxKeepAwake), Keep(HostChannel), Keep(HostArch), Keep(ViewOnly), held, band);
         return fresh.HostVersion is null && fresh.UpdateState is null && fresh.LaneDelivery is null && fresh.DevBoxKeepAwake is null
-            && fresh.HostChannel is null && fresh.HostArch is null && fresh.ViewOnly is null && fresh.DiscoveryHeld is null ? null : fresh;
+            && fresh.HostChannel is null && fresh.HostArch is null && fresh.ViewOnly is null && fresh.DiscoveryHeld is null && fresh.Load is null ? null : fresh;
     }
 }
