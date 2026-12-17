@@ -22,9 +22,9 @@ public sealed class KeeperDrain : IDisposable
     readonly string session;
     readonly FileStream held;
     readonly SemaphoreSlim pass = new(1, 1), reconciling = new(1, 1);
-    readonly Sweep answering = new(Kind.Answer), urging = new(Kind.Urgent);
+    readonly Sweep answering = new(Kind.Control), urging = new(Kind.Urgent);
     int again;
-    enum Kind { Ordered, Answer, Urgent }
+    enum Kind { Ordered, Control, Urgent }
     sealed class Sweep(Kind kind) { public readonly Kind Kind = kind; public readonly SemaphoreSlim Gate = new(1, 1); public int Again; }
 
     KeeperDrain(InboxHost host, InboxStore store, string session, FileStream held) => (this.host, this.store, this.session, this.held) = (host, store, session, held);
@@ -152,6 +152,7 @@ public sealed class KeeperDrain : IDisposable
     // Not awaited: an urgent message held until the turn ends (no steering) never holds back the caller or the ordered pass.
     void Urge(CancellationToken ct) => _ = SweepAsync(urging, ct).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
 
+    // Controls are answers at queued and turn cancels at cancel-requested (FABLE step 7): both must reach a turn the ordered pass waits behind.
     IEnumerable<Guid> Queued(Kind kind)
     {
         var latest = new Dictionary<Guid, ReceiptState>();
@@ -161,9 +162,16 @@ public sealed class KeeperDrain : IDisposable
             if (!latest.ContainsKey(op)) { order.Add(op); }
             latest[op] = state;
         }
-        return order.Where(op => latest[op] == ReceiptState.Queued && store.Load(op) is { } env && env.Fields.Destination.LogicalSessionId == session
-            && (env.Fields.Verb == Verb.Answer ? Kind.Answer : env.Fields is { Verb: Verb.Append, Class: MessageClass.Urgent } ? Kind.Urgent : Kind.Ordered) == kind).ToList();
+        return order.Where(op => latest[op] is ReceiptState.Queued or ReceiptState.CancelRequested && store.Load(op) is { } env && env.Fields.Destination.LogicalSessionId == session && Of(env.Fields, latest[op]) == kind).ToList();
     }
+    static Kind? Of(EnvelopeFields f, ReceiptState state) => state switch
+    {
+        ReceiptState.CancelRequested when f.Verb == Verb.CancelTurn => Kind.Control,
+        ReceiptState.Queued when f.Verb == Verb.Answer => Kind.Control,
+        ReceiptState.Queued when f is { Verb: Verb.Append, Class: MessageClass.Urgent } => Kind.Urgent,
+        ReceiptState.Queued => Kind.Ordered,
+        _ => null,
+    };
 
     public void Dispose()
     {
