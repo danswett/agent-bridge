@@ -20,7 +20,7 @@ import { replyAccount } from '../reply-state.js';
 import { StopService } from '../stop-service.js';
 import { LaunchService } from '../launch-service.js';
 import { LaunchOptionsCache } from '../launch-options-cache.js';
-import { LAUNCH, TRUST } from '../launch.js';
+import { LAUNCH, TRUST, readLaunchOptionsChanged } from '../launch.js';
 import { TRANSFER } from '../transfer.js';
 import { Capabilities } from '../protocol.js';
 import { AttachmentLimits } from '../attachments.js';
@@ -353,6 +353,11 @@ export class SessionsPage {
       this.launchOptions.stale(id);
       this.refresh();
       this.launchPanel.reopened(id);
+    });
+    // A machine announcing a change to what it can launch (#7707): asked again at once while its
+    // choices show, otherwise when they next do. Never on a timer.
+    hosts.onEvent?.((id, m) => {
+      if (m?.ev === LAUNCH.changed && this.launchOptions.changed(id, readLaunchOptionsChanged(m.data).version)) { this.launchPanel.noticed(id); }
     });
     hosts.onChange(() => this.refresh());
     if (shell) {
@@ -1081,7 +1086,7 @@ export class SessionsPage {
     const pick = hosts.all ? [this.#launchHost, this.#read(LAUNCH_HOST), panel.hostId].find(has) ?? can[0]?.id ?? null : can[0]?.id ?? null;
     // Every machine that launches and is open is asked in the background, so its form is ready before it is picked.
     // Raw ask, not launchTarget().load: that one goes through the cache, which would wait on itself.
-    this.launchOptions.sync(launches.filter((l) => l.phase === 'open').map((l) => ({ hostId: l.id, load: () => this.#askMachine(l.id) })));
+    this.launchOptions.sync(launches.filter((l) => l.phase === 'open').map((l) => ({ hostId: l.id, load: () => this.#askMachine(l.id), notice: l.capabilities.includes(LAUNCH.notice) })));
     panel.setMachines(hosts.all ? can.map((l) => ({ hostId: l.id, name: hosts.nameOf(l.id) ?? l.id.slice(0, 8) })) : null, pick);
     panel.setTarget(pick ? this.launchTarget(pick) : null);
     // The others shown only for their questions: a question on one lights the Launch way too.
@@ -1126,6 +1131,8 @@ export class SessionsPage {
       // Through the cache: one ask at a time per machine, and its answer is kept for the next time the page shows.
       load: ({ fresh = false } = {}) => this.launchOptions.ask(id, () => this.#askMachine(id), { fresh }),
       cached: () => this.launchOptions.get(id),
+      // Whether that answer is what it offers now, by its own change notices (#7707).
+      current: () => !held && this.launchOptions.current(id),
     };
     if (link && !this.#launches(link) && this.#inspectOnly(link)) {
       return { ...base, transfers: null, trust: null, inspectOnly: true, readOnly: link.phase === 'open' ? link.machine?.readOnly ?? null : panel.readOnly };

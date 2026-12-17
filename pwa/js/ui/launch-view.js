@@ -284,8 +284,25 @@ export class LaunchPanel {
     if (!open) { this.#follow.stop(); this.#cancelJump(); }
     // Every time it opens: a workspace approved, a session ended, or a folder-trust question
     // begun at the machine since. The form is already on screen from the cache; this only
-    // renews it, so nothing waits on it.
-    if (open && this.#target && !this.#loading) { this.refresh({ join: true }); }
+    // renews it, so nothing waits on it. Not when its host announces changes and has announced
+    // none since the answer shown (#7707): that answer is what it offers now.
+    if (open && this.#target && !this.#loading) {
+      // The other machines' sessions it could bring are theirs to change: those are asked again either way.
+      if (this.#current()) { this.#askRemotes(this.#target); } else { this.refresh({ join: true }); }
+    }
+  }
+
+  // The machine said what it can launch changed (launch.options.changed, #7707): asked again at
+  // once while its choices show or are being asked for, superseding an ask already on its way;
+  // otherwise when they next show.
+  noticed(hostId) {
+    if ((this.#open || this.#loading) && this.#target?.hostId === hostId && !this.#target.held) { this.refresh(); }
+  }
+
+  // What shows is the machine's kept answer, and its host has said nothing changed since (#7707).
+  // Not an answer to an ask the cache dropped, which may be older than the one kept.
+  #current() {
+    return !!this.#options && !!this.#target?.current?.() && this.#target.cached?.()?.options === this.#options;
   }
 
   // The machines it can launch on, when there is a choice: [{ hostId, name }], or null; picked:
@@ -635,9 +652,10 @@ export class LaunchPanel {
     e.note.hidden = !e.note.textContent;
     // Its machine's channel down, or its list not yet current (#269): nothing goes until it is.
     this.#busy(this.#target?.held || (o.busy ? `${name} is busy: ${sentence(o.busy)}` : ''));
+    // Current (#7707): the machine has said nothing changed since, so the answer's age says nothing.
     this.#age(this.#loading ? `Choices as of ${ago(new Date(this.#optionsAt).toISOString())}, checking for newer ones…` : this.#error
       ? `Choices as of ${ago(new Date(this.#optionsAt).toISOString())}. Couldn't get newer ones from ${name}: ${sentence(this.#error)} The machine checks every launch itself.`
-      : `Choices as of ${ago(new Date(this.#optionsAt).toISOString())}.`);
+      : this.#current() ? '' : `Choices as of ${ago(new Date(this.#optionsAt).toISOString())}.`);
     this.#drawTrust();
     this.#drawCount();
     this.#show(this.#target ? this.service.get(this.#target.hostId) : null);

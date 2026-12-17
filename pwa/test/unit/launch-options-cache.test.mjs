@@ -97,3 +97,64 @@ test('a machine marked stale is not answered from an ask already on its way, and
   assert.equal(calls, 2);
   assert.equal(cache.get('a').options.calls, 2);
 });
+// #7707: a host that announces changes keeps its answer current until it names another version.
+test('an answer from a host that announces changes is current until a notice names another version', async () => {
+  const cache = new LaunchOptionsCache();
+  cache.sync([{ hostId: 'a', load: async () => ({ version: 3 }), notice: true }]);
+  await settle(); await settle();
+  assert.equal(cache.current('a'), true);
+  assert.equal(cache.changed('a', 3), false);
+  assert.equal(cache.current('a'), true);
+  assert.equal(cache.changed('a', 4), true);
+  assert.equal(cache.current('a'), false);
+  await cache.ask('a', async () => ({ version: 4 }), { fresh: true });
+  assert.equal(cache.current('a'), true);
+  // A restarted host may count again from the start: any other version is a change.
+  assert.equal(cache.changed('a', 1), true);
+});
+
+test('an answer from a host without the notice, without a version, or after a failed ask is never current', async () => {
+  const cache = new LaunchOptionsCache();
+  cache.sync([{ hostId: 'a', load: async () => ({ version: 1 }) }, { hostId: 'b', load: async () => ({}), notice: true }]);
+  await settle(); await settle(); await settle(); await settle();
+  assert.equal(cache.current('a'), false);
+  assert.equal(cache.current('b'), false);
+  assert.equal(cache.current('none'), false);
+  const c = new LaunchOptionsCache();
+  c.sync([{ hostId: 'a', load: async () => ({ version: 1 }), notice: true }]);
+  await settle(); await settle();
+  await assert.rejects(c.ask('a', async () => { throw new Error('timed out'); }, { fresh: true }));
+  assert.equal(c.current('a'), false);
+});
+
+test('a channel that opened again drops currency, and an answer asked for before then never restores it', async () => {
+  const cache = new LaunchOptionsCache();
+  const open = (load) => [{ hostId: 'a', load, notice: true }];
+  cache.sync(open(async () => ({ version: 1 })));
+  await settle(); await settle();
+  let release;
+  const late = cache.ask('a', () => new Promise((r) => { release = r; }), { fresh: true });
+  await settle();
+  cache.stale('a');
+  assert.equal(cache.current('a'), false);
+  release({ version: 1 });
+  await late;
+  assert.equal(cache.current('a'), false);
+  cache.sync(open(async () => ({ version: 2 })));
+  await settle(); await settle();
+  assert.equal(cache.current('a'), true);
+});
+
+test('an ask on its way when a change is announced is not joined by the next one', async () => {
+  const cache = new LaunchOptionsCache();
+  let release;
+  const first = cache.ask('a', () => new Promise((r) => { release = r; }));
+  await settle();
+  assert.equal(cache.changed('a', 2), true);
+  let calls = 0;
+  const second = cache.ask('a', async () => { calls += 1; return { version: 2 }; });
+  release({ version: 1 });
+  await Promise.all([first, second]);
+  assert.equal(calls, 1);
+  assert.equal(cache.get('a').options.version, 2);
+});

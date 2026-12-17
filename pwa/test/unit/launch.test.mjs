@@ -123,6 +123,9 @@ test('launch options leave out launchers this app does not know and anything unr
   assert.equal(readLaunchOptions(undefined).defaults.agent, null);
   assert.equal(o.headless, false);
   assert.equal(readLaunchOptions({ headless: true }).headless, true);
+  assert.equal(o.version, undefined);
+  assert.equal(readLaunchOptions({ version: 4 }).version, 4);
+  assert.equal(readLaunchOptions({ version: '4' }).version, undefined);
   assert.equal(readLaunchOptions({ headless: 'true' }).headless, false);
 });
 

@@ -174,6 +174,8 @@ export class DemoHost {
   launchLog = [];
   #launchScript = [];
   launchOptions = demoLaunchOptions();
+  // What launch.options answers is at this version, from a host that announces changes (noticing).
+  launchOptionsVersion = 1;
   // The other machine's sessions, as it offers them for a transfer.
   remote = { hostId: '3f9a2c71b0de4a5f8c6d7e8f9a0b1c2d', machineName: 'Studio PC', resumable: demoRemoteResumable() };
   // How long Studio PC takes to say what it offers, for a test of a slow machine.
@@ -241,12 +243,13 @@ export class DemoHost {
   // diagnosticsReason: why this channel does not offer it, absent when it does (#1947).
   // history: false plays a host from before session.history (#292), which does not offer it.
   // inbox: true, one that offers #5868's person inbox verbs to this device (#5891).
-  constructor(fixture, { readOnly = null, machineId = 'demo', machineName = 'Demo machine', answerDelayMs = 700, answering = true, replying = answering, attaching = replying, large = attaching, stopping = answering, approving = answering, confirming = approving, stopWindowMs = 10000, usage = true, launching = answering, transferring = launching, trusting = launching, updating = false, updatingNow = false, signingIn = false, progress = true, diagnosing = false, diagnosticsReason = null, history = true, inbox = false } = {}) {
+  // noticing: true, one that announces each change to what launch.options answers (#7698).
+  constructor(fixture, { readOnly = null, machineId = 'demo', machineName = 'Demo machine', answerDelayMs = 700, answering = true, replying = answering, attaching = replying, large = attaching, stopping = answering, approving = answering, confirming = approving, stopWindowMs = 10000, usage = true, launching = answering, transferring = launching, trusting = launching, updating = false, updatingNow = false, signingIn = false, progress = true, diagnosing = false, diagnosticsReason = null, history = true, inbox = false, noticing = false } = {}) {
     this.machine = { id: machineId, name: machineName, os: 'windows', hostVersion: '0.1.0', dev: true, ...(readOnly ? { readOnly } : {}), ...(!diagnosing && diagnosticsReason ? { diagnosticsReason } : {}) };
     this.usage = demoUsage();
     this.answerDelayMs = answerDelayMs;
     this.stopWindowMs = stopWindowMs;
-    this.capabilities = ['sessions.read', ...(answering ? ['sessions.answer'] : []), ...(answering && approving ? ['sessions.approve'] : []), ...(answering && confirming ? [ESCAPED_CAPABILITY] : []), ...(replying ? ['sessions.reply'] : []), ...(replying && attaching ? ['sessions.attach'] : []), ...(replying && attaching && large ? ['sessions.attach.blob'] : []), ...(stopping ? ['sessions.stop'] : []), ...((answering || replying) && progress ? ['sessions.progress'] : []), ...(usage ? [USAGE.capability] : []), ...(launching ? [LAUNCH.capability] : []), ...(launching && transferring ? [TRANSFER.capability] : []), ...(launching && trusting ? [TRUST.capability] : []), ...(updating ? [UPDATE.capability] : []), ...(signingIn && answering ? [SIGN_IN.capability] : []), ...(diagnosing ? [DIAGNOSTICS.capability] : []), ...(history ? [HISTORY.capability] : []), ...(inbox ? [INBOX.capability] : [])];
+    this.capabilities = ['sessions.read', ...(answering ? ['sessions.answer'] : []), ...(answering && approving ? ['sessions.approve'] : []), ...(answering && confirming ? [ESCAPED_CAPABILITY] : []), ...(replying ? ['sessions.reply'] : []), ...(replying && attaching ? ['sessions.attach'] : []), ...(replying && attaching && large ? ['sessions.attach.blob'] : []), ...(stopping ? ['sessions.stop'] : []), ...((answering || replying) && progress ? ['sessions.progress'] : []), ...(usage ? [USAGE.capability] : []), ...(launching ? [LAUNCH.capability] : []), ...(launching && noticing ? [LAUNCH.notice] : []), ...(launching && transferring ? [TRANSFER.capability] : []), ...(launching && trusting ? [TRUST.capability] : []), ...(updating ? [UPDATE.capability] : []), ...(signingIn && answering ? [SIGN_IN.capability] : []), ...(diagnosing ? [DIAGNOSTICS.capability] : []), ...(history ? [HISTORY.capability] : []), ...(inbox ? [INBOX.capability] : [])];
     if (diagnosing) { this.diagnostics = demoDiagnostics(); }
     if (updating) {
       this.update = { current: '0.1.0', installer: true, available: '0.2.0', notes: 'Updates from your phone', checkedAt: now(), phase: 'idle', automatic: false };
@@ -348,7 +351,7 @@ export class DemoHost {
       case LAUNCH.options:
         // A read-only host still says what waits on it (a folder-trust question), as a real one does.
         if (!this.capabilities.includes(LAUNCH.capability) && !this.machine.readOnly) { break; }
-        return reply(clone(this.launchOptions));
+        return reply({ ...clone(this.launchOptions), ...(this.capabilities.includes(LAUNCH.notice) ? { version: this.launchOptionsVersion } : {}) });
       case LAUNCH.launch:
         if (!this.capabilities.includes(LAUNCH.capability)) { break; }
         return this.#launch(data, reply);
@@ -980,6 +983,12 @@ export class DemoHost {
   setUsage(report) {
     this.usage = report;
     for (const t of this.transports) { if (t.usageSubscribed) { this.#event(t, USAGE.update, report); } }
+  }
+
+  // What launch.options answers changes, announced as a noticing host does (launch.options.changed).
+  changeLaunchOptions(patch) {
+    this.launchOptions = { ...this.launchOptions, ...patch };
+    if (this.capabilities.includes(LAUNCH.notice)) { this.#broadcast(LAUNCH.changed, { version: ++this.launchOptionsVersion }); }
   }
 
   #broadcast(ev, data) {

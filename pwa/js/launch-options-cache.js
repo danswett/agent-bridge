@@ -7,6 +7,10 @@
 // learning of it, its channel opening again, a launch outcome from it, a person's Reload), never
 // on a timer (#1511). The age is only computed when a draw asks for it. Memory only: a page
 // reload starts empty and fills again from the background asks.
+//
+// A machine whose host offers launch.options.notice (#7698) says when its answer changes, so its
+// answer is current (current()) until a notice names another version, its channel opens again,
+// or its events had a gap (stale()); only then is it asked when the page opens (#7707).
 
 export class LaunchOptionsCache {
   #entries = new Map();
@@ -39,6 +43,7 @@ export class LaunchOptionsCache {
     const pending = e.pending = Promise.resolve().then(load).then((options) => {
       if (gen === e.gen) {
         e.options = options;
+        e.answered = gen;
         e.at = this.#now();
         e.error = null;
       }
@@ -55,15 +60,38 @@ export class LaunchOptionsCache {
     return pending;
   }
 
-  // The machines that launch, as handed in on every draw: [{ hostId, load }] for those open now.
+  // Whether the answer kept is what the machine offers now, as far as it has said: its host
+  // announces changes, the answer came on the channel open now and names the version its last
+  // notice did (or none came since), and the last ask did not fail. False for a host without
+  // the notice, which is asked each time the page opens, as before.
+  current(hostId) {
+    const e = this.#entries.get(hostId);
+    if (!e?.notice || !e.options || e.answered <= e.dropped || e.away || e.error !== null || !Number.isSafeInteger(e.options.version)) { return false; }
+    return e.announced === null || e.announced === e.options.version;
+  }
+
+  // launch.options.changed from the machine: true when the answer kept is now out of date. Any
+  // version but the answer's is a change (a host restart may start again).
+  changed(hostId, version) {
+    const e = this.#entry(hostId);
+    if (!Number.isSafeInteger(version)) { return false; }
+    e.announced = version;
+    if (e.options?.version === version) { return false; }
+    // An ask still on its way may answer from before the change: the next one is not joined to it.
+    if (e.pending) { e.fenced = true; }
+    return true;
+  }
+
+  // The machines that launch, as handed in on every draw: [{ hostId, load, notice }] for those open now.
   // One never asked is asked in the background, one machine at a time so a loaded host or
   // relay is not hit by every machine's scan together; one that came back after a gap
   // (away(), then here again) is asked again. Machines not listed are marked away.
   sync(open) {
     const here = new Set(open.map((m) => m.hostId));
     for (const [id, e] of this.#entries) { if (!here.has(id)) { e.away = true; } }
-    for (const { hostId, load } of open) {
+    for (const { hostId, load, notice = false } of open) {
       const e = this.#entry(hostId);
+      e.notice = notice;
       if ((e.pending && !e.fenced) || e.queued) { continue; }
       if (e.asked && !e.away) { continue; }
       e.asked = true;
@@ -73,13 +101,14 @@ export class LaunchOptionsCache {
     }
   }
 
-  // Its channel opened again, or something it said makes its choices suspect: the next sync asks,
-  // and an ask still on its way (on the old channel) is not joined by the next one.
-  stale(hostId) { const e = this.#entry(hostId); e.away = true; e.fenced = true; }
+  // Its channel opened again, its events had a gap, or something it said makes its choices suspect:
+  // the next sync asks, an ask still on its way (on the old channel) is not joined by the next one,
+  // and neither the answer kept nor a notice heard before says what the machine offers now.
+  stale(hostId) { const e = this.#entry(hostId); e.away = true; e.fenced = true; e.announced = null; e.dropped = e.gen; }
 
   #entry(hostId) {
     let e = this.#entries.get(hostId);
-    if (!e) { this.#entries.set(hostId, e = { options: null, at: 0, error: null, pending: null, asked: false, away: false, queued: false, fenced: false, gen: 0 }); }
+    if (!e) { this.#entries.set(hostId, e = { options: null, at: 0, error: null, pending: null, asked: false, away: false, queued: false, fenced: false, gen: 0, notice: false, announced: null, answered: 0, dropped: 0 }); }
     return e;
   }
 }
