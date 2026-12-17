@@ -120,6 +120,32 @@ public sealed class ClaudeStreamJsonAdapterTests
         Assert.Equal("turn-end:success", (await Events(7))[6]);
         Assert.Equal((Outcome.Evidence, S.Processed, b.Uuid), await Query(b.Env));
     }
+    // This slice writes only "later", but the runtime decides what a turn reads: the capture's one result named two messages.
+    [Fact]
+    public async Task A_message_the_runtime_starts_inside_an_open_turn_shares_that_turn_and_its_one_result()
+    {
+        await Ready();
+        var (a, b) = (await Admitted("first"), await Admitted("second"));
+        claude.Lifecycle(a.Uuid, "started");
+        claude.Lifecycle(b.Uuid, "started");
+        claude.Result("success", [a.Uuid, b.Uuid]);
+        Assert.Equal([("negotiated", null), ("turn-start", a.Uuid), ("ingested", a.Uuid), ("ingested", a.Uuid), ("turn-end:success", a.Uuid), ("turn-end:success", a.Uuid)],
+            await adapter.SubscribeAsync(0, default).Take(6).Select(e => (e.Kind, e.TurnId)).ToListAsync().AsTask().WaitAsync(Within));
+        Assert.Equal(((Outcome.Evidence, S.Processed, a.Uuid), (Outcome.Evidence, S.Processed, b.Uuid), null), (await Query(a.Env), await Query(b.Env), await Turn()));
+    }
+    // Any line naming the message proves the runtime had it, so it admits even when the "queued" line was never read; it proves no more.
+    [Theory]
+    [InlineData("started", S.RuntimeIngested)]
+    [InlineData("cancelled", S.ProviderAdmitted)]
+    [InlineData("result", S.ProviderAdmitted)]
+    public async Task Evidence_past_queued_admits_a_message_whose_queued_line_was_never_seen_and_claims_no_more_than_it_shows(string evidence, S state)
+    {
+        await Ready();
+        var a = await Sent("unannounced");
+        if (evidence == "result") { claude.Result("error_during_execution", [a.Uuid], isError: true, reason: "aborted_tools"); } else { claude.Lifecycle(a.Uuid, evidence); }
+        Assert.Equal((Outcome.Admitted, a.Uuid, S.ProviderAdmitted), await a.Admission.WaitAsync(Within) is var r ? (r.Outcome, r.NativeId, r.State) : default);
+        Assert.Equal((Outcome.Evidence, (S?)state, a.Uuid), await Query(a.Env));
+    }
     [Theory]
     [InlineData(true, false, S.RuntimeIngested)] // cancelled after it started: the turn ends without processed
     [InlineData(true, true, S.RuntimeIngested)] // a result that says success but is an error proves no more than a turn
