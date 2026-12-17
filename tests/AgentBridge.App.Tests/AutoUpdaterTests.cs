@@ -889,7 +889,10 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         time.Advance(AutoUpdater.SettleFor);
         if (automatic) { await auto.TickAsync(); }
         else { await auto.Ask(UpdateAskKind.Install, Press, time.GetUtcNow()); }
-        await Wait.UntilAsync(() => updater.Applied, "the admitted install handoff", FakeHost.Patience);
+        // Three patiences: on a loaded Arm runner the looks themselves went unscheduled for up to 19 s, so the 60 s
+        // wall-clock watchdog of one patience ended the wait after only 6 looks (#8025,
+        // https://github.com/danswett/agent-bridge/issues/8025). Its 180 s still ends before --blame-hang's 5 min.
+        await Wait.UntilAsync(() => updater.Applied, "the admitted install handoff", FakeHost.Patience * 3);
 
         Assert.True(changed);
         if (stage == "vet") { Assert.True(changedBeforeProbe); }
