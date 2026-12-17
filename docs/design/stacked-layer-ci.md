@@ -180,8 +180,8 @@ CI run is complete (so nothing is cancelled). Letting main's merge-rule do R1 it
 Conditions (Eng Lead, D5): (a) before closing, check that the pull request is not the base of an
 open stacked layer; if it is, refresh only the stack's bottom. (b) Reopening drops any
 auto-merge arm, so LANE-CI R4 re-arms only with `--match-head-commit` at the same head, and only
-once the new run is green. Auto-arm's sweep may arm first; that is equivalent, because it also
-pins the head (`expectedHeadOid`). Until it is re-armed the pull request is on the slow unarmed
+once the new run is green, explicitly; it does not rely on auto-arm's sweep (Eng Lead 10:04).
+Until it is re-armed the pull request is on the slow unarmed
 path (about 80 min against 15 armed), so the re-arm is part of the refresh, not optional.
 (c) (Fable) Never on a pull request whose run is still going, and never in bulk: one pull request
 at a time, each on its own stale refusal. The Dec 16 close/reopen sweeps made duplicate runs.
@@ -220,7 +220,7 @@ at a time, each on its own stale refusal. The Dec 16 close/reopen sweeps made du
 - D4: no freshness exemption for `fixes-main`. Eng Lead and Fable: agreed.
 - D5: refresh by close and reopen (C6 R1), by LANE-CI R4 only. Eng Lead: agreed with C6's
   conditions (a) and (b). Fable: agreed as the interim (10:04), with C6's load count and
-  condition (c). Quality: pending.
+  condition (c). Eng Lead: agreed to all three checks (10:04). Quality: pending.
 - B2 reuse rule: Eng Lead agreed as written (equal tested trees, checked only through the API).
   It stays off until Quality R8 agrees in writing; Option 1 leaves it off.
 - D6: may the gate refresh by itself? Fable: yes, later, in one place: the merge job (S-B),
@@ -228,7 +228,7 @@ at a time, each on its own stale refusal. The Dec 16 close/reopen sweeps made du
   refresh per head per freshness window, only when everything else for merging is satisfied,
   logged in the job summary, behind its own switch. It starts a run from a workflow, so it needs
   the Chief's exception to the standing rule; Fable asks for it when S-B lands, not now. Until
-  then D5 as written.
+  then D5 as written. Eng Lead: yes in principle, on the same terms (10:04).
 
 ## 8. Metrics, reported each Chief tick in Fable's one line
 
