@@ -5,7 +5,12 @@ import Foundation
 public struct AccountKeyFailure: Error, Equatable, Sendable { public let code: String }
 
 /// A wrap's context (account-key.md §4): the recipient's device id, its add hash and the manifest hash, in lowercase hex.
-public struct AccountKeyWrapContext: Sendable, Equatable { public var key: AccountKeyContext, recipient: String, add: String, manifestHash: String }
+public struct AccountKeyWrapContext: Sendable, Equatable {
+    public var key: AccountKeyContext
+    public var recipient: String
+    public var add: String
+    public var manifestHash: String
+}
 
 /// The epoch key's commitment and wraps (account-key.md §3-4), as pwa/js/account-key.js.
 public enum AccountKey {
@@ -80,11 +85,19 @@ public enum AccountKey {
 }
 
 /// A pending device in a P1 manifest: its id and base64url P-256 point.
-public struct AccountKeyPending: Sendable, Equatable { public let id: String, dh: String }
+public struct AccountKeyPending: Sendable, Equatable {
+    public let id: String
+    public let dh: String
+}
 
 /// The P1 manifest (record `manifest/p1`); as read, `dropped` counts pending entries whose point is not their id's.
 public struct AccountKeyManifest: Sendable, Equatable {
-    public var account: String, epoch: String, commitment: String, holders: [String], pending: [AccountKeyPending], dropped = 0
+    public var account: String
+    public var epoch: String
+    public var commitment: String
+    public var holders: [String]
+    public var pending: [AccountKeyPending]
+    public var dropped = 0
 }
 
 /// The account key's Phase 1 grantless profile (account-key.md §6), as pwa/js/account-keyring.js.
@@ -141,7 +154,15 @@ public enum AccountKeyP1 {
 }
 
 /// A relay account record outcome: `error` is nil, `not-found`, `conflict` (version is the winner's) or a refusal.
-public struct AccountRecordResult: Sendable, Equatable { public var error: String?, version: Int64, body: Data? }
+public struct AccountRecordResult: Sendable, Equatable {
+    public var error: String?
+    public var version: Int64
+    public var body: Data?
+
+    public init(error: String? = nil, version: Int64 = 0, body: Data? = nil) {
+        (self.error, self.version, self.body) = (error, version, body)
+    }
+}
 
 /// Account records (devices.md "Sealed record client operations"); a put's expected version 0 means absent.
 public protocol AccountRecords: Sendable {
@@ -175,9 +196,14 @@ public enum AccountKeyringPull: Sendable, Equatable { case ready(epochKey: Data,
 
 /// Phase 1 grantless keying (account-key.md §6), from pwa/js/account-keyring.js; trust is the relay's same-account admission.
 public actor AccountKeyring {
-    private let records: any AccountRecords, device: NoiseKeyPair, account: String, store: any AccountKeyStore
+    private let records: any AccountRecords
+    private let device: NoiseKeyPair
+    private let account: String
+    private let store: any AccountKeyStore
 
-    public init(records: any AccountRecords, device: NoiseKeyPair, account: String, store: any AccountKeyStore) { (self.records, self.device, self.account, self.store) = (records, device, account, store) }
+    public init(records: any AccountRecords, device: NoiseKeyPair, account: String, store: any AccountKeyStore) {
+        (self.records, self.device, self.account, self.store) = (records, device, account, store)
+    }
 
     private func keyContext(_ epoch: String) -> AccountKeyContext { AccountKeyContext(account: account, generation: AccountKeyP1.generation, epoch: epoch) }
 
