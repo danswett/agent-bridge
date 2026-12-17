@@ -182,6 +182,7 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
             return;
         }
         if (armed && fault == ComposerFault.EnterSwallowed) { armed = false; return; }
+        if (SwallowEnter) { SwallowEnter = false; return; }
         // A turn still running does not take the prompt, so the host's words stay in the box unrecorded.
         if (Box.Length == 0 || turn) { return; }
         var taken = Box;
@@ -200,6 +201,9 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     }
 
     public Action<Action>? LateRecord { get; set; }
+
+    // Swallows the next Enter whatever the fault, for a fault that is not itself a swallowed Enter.
+    public bool SwallowEnter { get; set; }
 
     static string ClaudePrompt(string text, int s)
     {
