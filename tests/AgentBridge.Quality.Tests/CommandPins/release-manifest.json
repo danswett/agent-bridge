@@ -1,0 +1,11 @@
+{
+  "Order": 100,
+  "Args": ["--help"],
+  "Code": 0,
+  "Text": "release-manifest",
+  "Usage": [
+    "  release-manifest --release-json FILE --repository OWNER/REPO --out FILE [--publish]",
+    "      Generate beta-release.json offline; --publish uploads once or verifies existing bytes.",
+    ""
+  ]
+}

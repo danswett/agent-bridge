@@ -12,6 +12,11 @@ function Check([string]$name, [scriptblock]$body) {
 }
 function Assert($c, $m) { if (-not $c) { throw $m } }
 
+Check 'the PWA driver refuses unsafe inputs and requires host-side answer delivery offline' {
+    node --test (Join-Path $PSScriptRoot 'accept-pwa.test.mjs')
+    Assert ($LASTEXITCODE -eq 0) 'PWA acceptance driver checks failed'
+}
+
 Check 'the simulated agent writes a transcript with the question and runs the hook for each event' {
     $scratch = Join-Path ([IO.Path]::GetTempPath()) "accept-sim-$([guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory $scratch | Out-Null

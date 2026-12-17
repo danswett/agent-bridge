@@ -801,6 +801,8 @@ export class LaunchPanel {
     // Sent, and its response lost: only that same command again, which the machine answers with
     // its first outcome, whether or not the question can still be answered afresh.
     const retry = answer?.state === 'failed' && !!answer.data;
+    // Listed after its machine stopped reading the window (#4742): never answered from here.
+    const unread = q.wasAskingAt ? new Date(q.wasAskingAt) : null;
     const canAnswer = q.answerable && this.#live.has(q.id) && !!this.#target?.trust && !settled && !retry;
     const shown = answer ? describeTrust(answer, q) : null;
     // Not confirmed, for a question the machine no longer lists: its words stay, in neutral tone.
@@ -810,12 +812,12 @@ export class LaunchPanel {
       return h('section', { class: 'trust-question', dataset: { question: q.id, trust: 'gone' }, 'aria-label': `${q.label} folder trust` },
         h('p', { class: 'note trust-gone', role: 'status' }, `${this.#target?.machineName || 'The machine'} no longer lists this question.`));
     }
-    return h('section', { class: 'trust-question', dataset: { question: q.id, trust: answer ? (answer.state === 'done' ? answer.result.outcome : answer.state) : 'waiting' }, 'aria-label': `${q.label} folder trust` },
-      h('h3', { class: 'trust-title' }, `${q.label} on ${name} is asking whether to trust a folder`),
+    return h('section', { class: 'trust-question', dataset: { question: q.id, trust: answer ? (answer.state === 'done' ? answer.result.outcome : answer.state) : 'waiting' }, 'aria-label': unread ? `${q.label} waiting at a question` : `${q.label} folder trust` },
+      h('h3', { class: 'trust-title' }, unread ? `${q.label} is waiting at a question: answer at the machine ${name}` : `${q.label} on ${name} is asking whether to trust a folder`),
       h('p', { class: 'trust-line' }, h('span', { class: 'launch-label' }, 'Folder'), h('code', { class: 'trust-path trust-folder' }, q.folder)),
       q.root ? h('p', { class: 'trust-line' }, h('span', { class: 'trust-root-note' }, q.rootNote ?? 'Trusting applies to the repository root:'), h('code', { class: 'trust-path trust-root' }, q.root)) : null,
       q.warning ? h('p', { class: 'trust-warning' }, q.warning) : null,
-      canAnswer
+      unread ? h('p', { class: 'note warn trust-at-machine' }, `It was asking at ${unread.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}. Its window is no longer read, so it can't be answered from here.`) : canAnswer
         ? h('div', { class: 'row' },
           h('button', { type: 'button', class: 'button trust-yes', disabled: pending, onclick: () => this.#answerTrust(q, TRUST.trust) }, 'Trust'),
           h('button', { type: 'button', class: 'button secondary trust-no', disabled: pending, onclick: () => this.#answerTrust(q, TRUST.quit) }, 'Quit'))

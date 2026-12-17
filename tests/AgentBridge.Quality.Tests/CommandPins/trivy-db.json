@@ -1,0 +1,4 @@
+{"Order":10,"Args":["--cache-dir",""],"Code":null,"Text":"trivy-db needs --cache-dir or TRIVY_CACHE_DIR.","Usage":[
+  "  trivy-db [--cache-dir DIR] [--fallback-dir DIR] [--trivy EXE] [--output FILE]",
+  "      Download the vulnerability database, falling back to a saved database under 48 hours old."
+]}

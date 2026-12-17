@@ -96,6 +96,17 @@ public class ProtocolVectorTests
         Assert.True(missing.Count == 0, $"no valid vectors for {string.Join(", ", missing)}: add them to {ProtocolVectors.Generator}");
     }
 
+    [Theory]
+    [InlineData(nameof(ShowWindowRequest))]
+    [InlineData(nameof(ShowWindowResult))]
+    public void Show_window_records_have_valid_and_refused_vectors(string record)
+    {
+        var entry = VectorFiles.Read("sessions.json")["records"]![record];
+        Assert.NotNull(entry);
+        Assert.NotEmpty(entry["valid"]!.AsArray());
+        Assert.NotEmpty(entry["refused"]!.AsArray());
+    }
+
     [Fact]
     public void Every_known_difference_names_a_vector_of_its_file_and_an_issue()
     {

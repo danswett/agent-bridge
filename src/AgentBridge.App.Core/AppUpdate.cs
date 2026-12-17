@@ -82,6 +82,7 @@ public sealed class AppUpdateViewModel : Observable
     readonly Func<Func<string, Task<bool>>?, Task<string?>> restart;
     readonly Func<string?> updating;
     readonly Func<(string? App, string? Host)> versions;
+    readonly Action<string>? refused;
     string? problem;
     bool restarting;
 
@@ -94,15 +95,16 @@ public sealed class AppUpdateViewModel : Observable
     // versions: the app's release and its host's (AutoUpdater.Versions), for the skew note, which only
     // shows while no release is ready.
     public AppUpdateViewModel(Func<string?> ready, Func<Func<string, Task<bool>>?, Task<string?>> restart, Func<string?>? updating = null,
-        Func<(string? App, string? Host)>? versions = null)
+        Func<(string? App, string? Host)>? versions = null, Action<string>? refused = null)
     {
         this.ready = ready;
         this.restart = restart;
         this.updating = updating ?? (() => null);
         this.versions = versions ?? (() => (null, null));
+        this.refused = refused;
     }
 
-    public static AppUpdateViewModel For(AutoUpdater auto) => new(() => auto.Ready, auto.RestartToUpdateAsync, () => auto.Updating, () => auto.Versions);
+    public static AppUpdateViewModel For(AutoUpdater auto) => new(() => auto.Ready, auto.RestartToUpdateAsync, () => auto.Updating, () => auto.Versions, auto.LogManualRefusal);
 
     // The Updating screen (#1167): the window's content while the release is handed to Velopack,
     // only where the window was open when the install began. Its words are the screen's whole say:
@@ -164,12 +166,14 @@ public sealed class AppUpdateViewModel : Observable
     // The bar's words, and Settings' (ui.md §8: what it is and the next step, nothing to explain).
     public static string Ready(string version) => $"Version {version} is ready. Restart to update.";
 
-    // An install that failed, in one sentence: a known profile blocker includes its name and PID;
-    // other reasons stay a kind, never a path or an error's own text. While the release is still
-    // ready the bar's button, Try again, is the next step; otherwise the background download that
-    // offers it again (Creative on #719, 6675195544).
-    public static string DidNotInstall(string why, bool again) =>
-        $"The update didn't install because {Reason(why)}{(again ? "" : $"; {Product.Name} offers it again once it is downloaded")}.";
+    // Keep the summary, but show the exact refusal too (#2869): a generic error alone left a
+    // person's press impossible to diagnose. This is the machine's authenticated update UI.
+    public static string DidNotInstall(string why, bool again)
+    {
+        var reason = Reason(why);
+        return $"The update didn't install because {reason}{(again ? "" : $"; {Product.Name} offers it again once it is downloaded")}."
+            + (reason == why ? "" : $" Details: {why}");
+    }
 
     // What kind of reason the updater gave, as the person is told it.
     public static string Reason(string why) => why switch
@@ -219,7 +223,12 @@ public sealed class AppUpdateViewModel : Observable
         // takes it (RestartToUpdateAsync adopts it), so Settings' press must reach the updater even
         // with no version here; the banner's button shows only with one (Engineering's
         // Claude-family review of #719, 6677216492).
-        if (restarting) { return "an update is already being installed"; }
+        if (restarting)
+        {
+            const string busy = "an update is already being installed";
+            refused?.Invoke(busy);
+            return busy;
+        }
         restarting = true;
         problem = null;
         couldNot = null;

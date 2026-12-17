@@ -17,30 +17,31 @@ public sealed record SetupStep(string Id, string Title, SetupStepState State, st
     };
     public string Line => $"{Title} · {Mark} · {Detail}";
     public string AccessibleName => $"{Mark}, step {Position} of {Total}, {Title}. {Detail}";
-    // Nothing left for the app to say: only Done, Yours to check or Optional remain.
+    // A settled instruction is not Finish evidence; SetupReadiness owns that gate.
     public bool Settled => State is SetupStepState.Done or SetupStepState.Yours or SetupStepState.Optional;
 }
 
-// "Get started" on Settings › Agents (#384 slice 1): what a first-time person does next, read from the
-// rows the page already shows. It adds no state and no host operation, so Settings stays the one place
-// that changes anything, and a step is Done only on the host's evidence, never because a button was
-// pressed. CLI sign-in is not evidence the host has (#691), so it is said as the person's own step and
-// is never marked Done.
+// Read-only instructions over the selected configuration and current host evidence.
+// Opening CLI sign-in never proves access; Settings keeps that as the person's own step.
 public static class SetupGuide
 {
-    public static IReadOnlyList<SetupStep> Steps(bool hostRunning, IReadOnlyList<AgentReadinessRow> agents, bool signedIn, IReadOnlyList<AgentVerificationReport>? verifications = null)
+    public static IReadOnlyList<SetupStep> Steps(bool hostRunning, IReadOnlyList<AgentReadinessRow> agents, bool signedIn,
+        IReadOnlyList<AgentVerificationReport>? verifications = null, SetupSelection? selection = null,
+        DateTimeOffset? now = null, string? unavailable = null)
     {
-        var installed = agents.Where(a => a.IsInstalled).ToList();
+        selection ??= new([.. agents.Where(a => a.IsInstalled).Select(a => a.Id)]);
+        var chosen = agents.Where(a => selection.Agents.Contains(a.Id, StringComparer.Ordinal)).ToList();
+        var installed = chosen.Where(a => a.IsInstalled).ToList();
         var toSetUp = installed.Where(a => a.ShowSetUp || a.Offered).ToList();
-        var connected = installed.Any(a => a.Setup == HookSetup.Completed || a.HooksWorking);
-        // A passed new-session test (#715) is the host's own evidence that a hook arrived from a session it opened.
-        var verified = verifications?.Any(v => v.State == VerificationState.Verified && installed.Any(a => a.Id == v.Agent)) == true;
-        var tested = installed.Any(a => a.HooksWorking) || verified;
+        var allInstalled = selection.Agents.Count > 0 && selection.Agents.All(id => installed.Any(a => a.Id == id));
+        var connected = allInstalled && installed.All(a => a.Setup == HookSetup.Completed || a.HooksWorking);
+        var readiness = SetupReadinessReducer.Reduce(selection, hostRunning, agents, verifications ?? [], now ?? DateTimeOffset.UtcNow, unavailable);
+        var verificationDetail = string.Join(" ", readiness.Checks.Where(c => c.Selected && c.Id != "host").Select(c => $"{c.State}: {c.Detail}"));
 
         var steps = new List<(string Id, string Title, bool Done, string Todo, string Done_)>
         {
             ("bridge", "Start the bridge", hostRunning, "Settings can't reach this machine's bridge yet; wait a moment or choose Start under This machine.", "Running"),
-            ("install", "Install an agent's CLI", installed.Count > 0,
+            ("install", "Install an agent's CLI", allInstalled,
                 agents.Any(a => a.ShowInstall) ? "Choose Install CLI on one of the agents below." : "Install Copilot CLI, Claude Code or Codex on this machine, then Check agents again.",
                 $"{Names(installed)} found"),
             ("hooks", "Connect its hooks", connected,
@@ -62,12 +63,16 @@ public static class SetupGuide
         result.Add(new("cli-signin", "Sign in to the CLI itself", SetupStepState.Yours,
             signInRow is null ? "Open the CLI once in a terminal and sign in if it asks. Settings can't see this yet."
                 : $"Choose Sign in on the {signInRow.Label} row below and finish in the window it opens. Settings can't see this yet."));
-        result.Add(tested
-            ? new("session", "Start a new session", SetupStepState.Done, verified ? "A test session on this machine sent its hook" : "A hook arrived from a session on this machine")
-            : new("session", "Start a new session", nextTaken ? SetupStepState.Waiting : SetupStepState.Next,
-                "Restart the bridge if Settings asks, then start a session in the CLI; its first hook shows here as working."));
-        result.Add(new("account", $"Sign in to {Product.Name} for your phone", signedIn ? SetupStepState.Done : SetupStepState.Optional,
-            signedIn ? "Signed in" : "Only needed to reach this machine from another device; use Sign in below."));
+        result.Add(readiness.AgentsVerified
+            ? new("session", "Verify selected agents", SetupStepState.Done, "Every selected agent passed a fresh new-session test.")
+            : new("session", "Verify selected agents", nextTaken ? SetupStepState.Waiting : SetupStepState.Next,
+                verificationDetail.Length > 0 ? verificationDetail : "Select an agent, then explicitly confirm its new-session test below."));
+        result.Add(new("account", readiness.LocalOnly ? $"Sign in to {Product.Name} for your phone" : "Verify selected remote paths",
+            readiness.LocalOnly ? signedIn ? SetupStepState.Done : SetupStepState.Optional
+                : nextTaken || !readiness.AgentsVerified ? SetupStepState.Waiting : SetupStepState.Next,
+            (signedIn ? "Signed in. " : "Use Sign in below for another device. ")
+            + (readiness.LocalOnly ? "Local-only setup; relay and phone are not selected or verified."
+                : string.Join(" ", readiness.Checks.Where(c => c.Selected && c.Id is "relay" or "phone").Select(c => c.Detail)))));
         return [.. result.Select((s, i) => s with { Position = i + 1, Total = result.Count })];
     }
 

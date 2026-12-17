@@ -1,0 +1,5 @@
+{"Order":2,"Args":["--vector-path"],"Code":null,"Text":"--vector-path needs a value.","Usage":[
+  "  payload-sizes [--vector-path DIR] [--repo DIR]",
+  "      Prints ordinal TSV minimum/maximum compact UTF-8 bytes and counts for valid/refused",
+  "      protocol vectors. Defaults to docs/protocol/vectors in the repository."
+]}

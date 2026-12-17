@@ -1,8 +1,9 @@
 // The approving device A (device-approval.md section 4.1 steps 2 and 4). The person types code 1 (never compares and taps), may edit the
-// name, and only then sees code 2. Approving needs a presence proof; without one this ends in cannot-approve and neither asks the proof
+// name before confirming code 1, and only then sees code 2. Approving needs a presence proof; without one this ends in cannot-approve and neither asks the proof
 // nor signs. The banner is plain text from the device: a screen must draw it with textContent, never as HTML. The model never signs: with a
 // proof it hands the transcript, the name and the proof to `sign`, the caller's one signing path.
 import { EnrollmentTexts } from './device-approval.js';
+import { hasHidden, stripHidden } from './hidden-text.js';
 
 export const ApproveTexts = {
   CANNOT_APPROVE: 'This device cannot approve yet.',
@@ -15,13 +16,11 @@ export const ApproveTexts = {
 };
 
 const MAX_NAME_SCALARS = 64;
-// C0 and C1 controls (the Windows app's char.IsControl) and the characters that hide or reorder text: zero-width and direction marks,
-// line and paragraph separators, direction overrides and isolates, and the byte order mark.
-const HIDDEN = '\\u0000-\\u001f\\u007f-\\u009f\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u2069\\ufeff';
-const HAS_HIDDEN = new RegExp(`[${HIDDEN}]`, 'u');
-const HIDDEN_ALL = new RegExp(`[${HIDDEN}]`, 'gu');
+// The shared hidden set keeps tabs and newlines; roster names must also remove all C0/C1 controls.
+const CONTROLS = /[\u0000-\u001f\u007f-\u009f]/u;
+const CONTROLS_ALL = /[\u0000-\u001f\u007f-\u009f]/gu;
 // What a device calls itself, made safe to show and to sign: nothing hidden, at most 64 characters, never empty.
-const cleanName = (value) => [...(typeof value === 'string' ? value : '').replace(HIDDEN_ALL, '').trim()].slice(0, MAX_NAME_SCALARS).join('').trim() || 'unnamed device';
+const cleanName = (value) => [...stripHidden(typeof value === 'string' ? value : '').replace(CONTROLS_ALL, '').trim()].slice(0, MAX_NAME_SCALARS).join('').trim() || 'unnamed device';
 
 export class ApproveViewModel {
   // waiting-for-code-1 | code-2-shown | ready-to-approve | cannot-approve | approved | ended | locked. Only the model moves these.
@@ -44,22 +43,24 @@ export class ApproveViewModel {
   get statusText() { return this.#statusText; }
   get name() { return this.#name; }
   get pending() { return this.#pending; }
-  get canApprove() { return this.#proof.kind === 'key' || this.#proof.kind === 'webauthn'; }
+  get canApprove() { const kind = this.#proof?.kind; return kind === 'key' || kind === 'webauthn'; }
   // The id is what the device said: only hex is shown as an id, anything else as a fixed placeholder.
   get idShown() { return typeof this.#pending.id === 'string' && /^[0-9a-f]{16,}$/i.test(this.#pending.id) ? EnrollmentTexts.groups(this.#pending.id.slice(0, 16)) : 'unknown'; }
   get banner() {
     const p = this.#pending;
     return `A new device wants to join: ${cleanName(p.name)}, says it is ${ApproveTexts.kindText(p.kind, p.platform)}, id ${this.idShown}, `
-      + `signed in ${ApproveTexts.ago(this.#now() - p.signedInAt)}`;
+      + `signed in ${ApproveTexts.ago(Number.isFinite(p.signedInAt) ? this.#now() - p.signedInAt : NaN)}`;
   }
 
   // Code 2, for the person to type at the joining device: null until code 1 has matched.
   get code2() { return this.#approver.code2Shown ?? null; }
 
-  // One to sixty-four characters, nothing hidden. False keeps the old name.
+  // One to sixty-four characters, nothing hidden. The name freezes once code 1 matches; a later edit needs a fresh exchange.
   setName(value) {
+    if (typeof value !== 'string' || hasHidden(value) || CONTROLS.test(value)) return false;
     const trimmed = value.trim();
-    if (trimmed === '' || [...trimmed].length > MAX_NAME_SCALARS || HAS_HIDDEN.test(trimmed)) return false;
+    if (trimmed === '' || [...trimmed].length > MAX_NAME_SCALARS) return false;
+    if (trimmed !== this.#name && this.#state !== 'waiting-for-code-1') return false;
     this.#name = trimmed;
     return true;
   }

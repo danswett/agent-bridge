@@ -46,7 +46,7 @@ export const Outcomes = Object.freeze(['delivered', 'unconfirmed', 'stale', 'bus
 const tolerant = (known, fallback) => (v) => (known.includes(v) ? v : fallback);
 export const readAgent = tolerant(['copilot', 'claude', 'codex'], 'unknown');
 // ending: the host is ending the session (session.stop).
-export const readStatus = tolerant(['working', 'waiting', 'idle', 'ending'], 'idle');
+export const readStatus = tolerant(['working', 'waiting', 'idle', 'ending', 'errored'], 'idle');
 export const readToolStatus = tolerant(['running', 'done', 'failed'], 'done');
 export const readQuestionKind = tolerant(['form', 'approval'], 'form');
 export const readFieldType = tolerant(['choice', 'multi', 'boolean', 'text', 'number'], 'text');
@@ -333,6 +333,15 @@ export function readSession(raw) {
     // What is wrong with it (#800): it needs sign-in, its turn ended on an error, or it stopped
     // answering. Shown over status (status.js); read where every name for it is kept.
     attention: readAttention(s.attention),
+    queueDeferral: obj(s.queueDeferral) ? {
+      reason: str(s.queueDeferral.reason),
+      draftBlocked: s.queueDeferral.draftBlocked === true,
+      laneError: ['composer-unverified', 'foreign-draft'].includes(s.queueDeferral.laneError) ? s.queueDeferral.laneError : null,
+      pendingCount: num(s.queueDeferral.pendingCount),
+      since: str(s.queueDeferral.since),
+      oldestPendingAt: str(s.queueDeferral.oldestPendingAt),
+      oldestAgeSeconds: num(s.queueDeferral.oldestAgeSeconds),
+    } : null,
   };
 }
 

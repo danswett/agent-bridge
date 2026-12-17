@@ -54,7 +54,7 @@ public sealed class GrantAuthorityTests
     [Fact]
     public void Offset_times_near_maximum_return_lifetime_refusals_on_all_paths()
     {
-        var issued = DateTimeOffset.Parse("9999-12-31T23:00:00+14:00");
+        var issued = DateTimeOffset.Parse("9999-12-31T23:00:00+01:00");
         var grant = Grant() with { Issuer = Grant().Issuer with { IssuedAt = issued }, NotBefore = issued };
         Assert.Equal(GrantRefusal.Lifetime, Validate(grant).Reason);
         Assert.Equal(GrantRefusal.Lifetime, Parse(JsonSerializer.Serialize(grant, new JsonSerializerOptions(JsonSerializerDefaults.Web))).Reason);
@@ -110,13 +110,38 @@ public sealed class GrantAuthorityTests
         Assert.Equal(GrantRefusal.Caps, Validate(Grant() with { Caps = new(cap, 10, 6) }).Reason);
 
     [Fact]
-    public void Lifetime_defaults_to_eight_hours_and_never_exceeds_twenty_four()
+    public void Lifetime_defaults_to_eight_hours_but_explicit_expiry_has_no_duration_ceiling()
     {
         Assert.False(GrantEvaluator.Evaluate(Grant(), Policy(), Request(), Now.AddHours(8)).Allowed);
-        Assert.False(Validate(Grant() with { ExpiresAt = Now.AddHours(24).AddTicks(1) }).Valid);
-        Assert.True(Validate(Grant() with { ExpiresAt = Now.AddHours(24) }).Valid);
-        Assert.Equal(GrantRefusal.Lifetime, GrantEvaluator.Evaluate(Grant() with { ExpiresAt = Now.AddHours(24).AddTicks(1) },
-            Policy(), Request(), Now).Reason);
+        var grant = Grant() with { ExpiresAt = DateTimeOffset.MaxValue };
+        Assert.True(Validate(grant).Valid);
+        Assert.True(GrantEvaluator.Evaluate(grant, Policy(), Request(), Now.AddYears(10)).Allowed);
+        Assert.Equal(GrantRefusal.Expired, GrantEvaluator.Evaluate(grant, Policy(), Request(), DateTimeOffset.MaxValue).Reason);
+    }
+
+    [Fact]
+    public void Until_revoked_is_explicit_and_never_weakens_other_authority_checks()
+    {
+        var grant = Grant() with { UntilRevoked = true };
+        Assert.True(Parse(JsonSerializer.Serialize(grant, new JsonSerializerOptions(JsonSerializerDefaults.Web))).Valid);
+        Assert.True(GrantEvaluator.Evaluate(grant, Policy(), Request(), DateTimeOffset.MaxValue).Allowed);
+        Assert.Equal(GrantRefusal.Policy, GrantEvaluator.Evaluate(grant, Policy() with { LaunchAllowed = false },
+            Request(), Now.AddYears(10)).Reason);
+        Assert.Equal(GrantRefusal.Lifetime, Validate(grant with { ExpiresAt = Now.AddDays(1) }).Reason);
+        var nearMax = grant with { Issuer = grant.Issuer with { IssuedAt = DateTimeOffset.MaxValue },
+            NotBefore = DateTimeOffset.MaxValue };
+        Assert.True(Validate(nearMax).Valid);
+        Assert.Equal(GrantRefusal.Lifetime, Validate(nearMax with { UntilRevoked = false }).Reason);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("\"true\"")]
+    [InlineData("1")]
+    public void Malformed_until_revoked_never_becomes_indefinite_authority(string value)
+    {
+        var json = Json(); json["untilRevoked"] = JsonNode.Parse(value);
+        Assert.Equal(GrantRefusal.Malformed, Parse(json.ToJsonString()).Reason);
     }
 
     [Theory]
@@ -322,6 +347,6 @@ public sealed class GrantAuthorityTests
         Assert.False(Validate(Grant() with { Roles = [new("Builder", Subject with { Credential = "AQ" })] }).Valid);
         Assert.False(Validate(Grant() with { Scope = Scope with { Models = ["unknown-model"] } }).Valid);
         Assert.True(Parse(Json().ToJsonString()).Valid);
-        Assert.False(Validate(Grant() with { NotBefore = Now.AddHours(24), ExpiresAt = Now.AddHours(25) }).Valid);
+        Assert.False(Validate(Grant() with { NotBefore = Now.AddHours(25), ExpiresAt = Now.AddHours(24) }).Valid);
     }
 }

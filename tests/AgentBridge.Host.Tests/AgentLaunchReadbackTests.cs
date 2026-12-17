@@ -95,13 +95,15 @@ public sealed class AgentLaunchReadbackTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
-    [Fact]
-    public async Task The_options_readback_lists_only_offered_agents_models_and_workspace_labels_without_paths()
+    [Theory]
+    [InlineData("claude")]
+    [InlineData("copilot")]
+    public async Task The_options_readback_lists_only_offered_agents_models_and_workspace_labels_without_paths(string agentId)
     {
         File.WriteAllText(Path.Combine(f.Root, HostSettings.FileName), """
             {"agents":{"enabled":true,"inbound":{"local":{"launch":{
-              "workspaces":["App"],"permissions":"ask","agents":["claude"]}}}}}
-            """);
+              "workspaces":["App"],"permissions":"ask","agents":["AGENT"]}}}}}
+            """.Replace("AGENT", agentId));
         locator.Installed["claude"] = @"C:\fake\claude.exe";
         var launcher = Launcher(Config(c => c with { Workspaces = [new("App", app, true), new("API", api, true)] }));
         var (handle, _, channel) = Pipe(launcher);
@@ -109,7 +111,8 @@ public sealed class AgentLaunchReadbackTests : LaunchFlowFixture
         var options = JsonSerializer.SerializeToElement(await handle(channel, LaunchProtocol.Options, Body(new LaunchRequest { Request = "unused" })), ProtocolJson.Options);
 
         var agent = Assert.Single(options.GetProperty("agents").EnumerateArray());
-        Assert.Equal("claude", agent.GetProperty("id").GetString());
+        Assert.Equal(agentId, agent.GetProperty("id").GetString());
+        Assert.False(agent.TryGetProperty("oneShot", out _));
         Assert.NotEmpty(agent.GetProperty("models").EnumerateArray());
         Assert.Equal("App", Assert.Single(options.GetProperty("workspaces").EnumerateArray()).GetProperty("label").GetString());
         Assert.DoesNotContain("path", options.GetRawText(), StringComparison.OrdinalIgnoreCase);

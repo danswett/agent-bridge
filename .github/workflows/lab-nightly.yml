@@ -4,7 +4,7 @@ name: Lab nightly (held)
 # Windows 11 x64 and native Windows 11 Arm64, against one cut. Nothing in it can run today: its
 # first job, gate, refuses every run, and every other job needs gate.
 #
-# Why it can't run, and what lets it (quality/lab/nightly-gate.ps1 is the list):
+# Why it can't run, and what lets it (LabNightlyGateCommand.cs is the list):
 #  - The provisioner (#849) and shared runner interface (#1115), quality/lab/provision.ps1 and
 #    run.ps1, have landed, but both are nonexecuting drafts whose -Apply refuses. The v1 scenario,
 #    AgentSim and transport/evidence (#736) remain unbuilt. This workflow carries no second
@@ -14,7 +14,7 @@ name: Lab nightly (held)
 #    the expiry sweeper and cost alerts (#357 B1-B3) remain unverified for this nightly.
 #  - Each role's fresh VM needs owner-only Slipgates-lab-bot device flow within its original
 #    expiry. No lab token is provisioned as a CI or vault secret, and no signed-in image is reused.
-# Each is a constant in gate's script, marked met only by the reviewed change that delivers its
+# Each is a constant in the native gate, marked met only by the reviewed change that delivers its
 # receipt. No input, variable or secret clears one: a dispatch runs the same gate, and the only
 # inputs are the relay and the cut.
 #
@@ -101,6 +101,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: NuGet packages from main's cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/nuget-packages
+          key: nuget-product-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/Directory.*', '**/nuget.config', '.config/dotnet-tools.json', '**/global.json') }}
+      - name: Build the native gate
+        env:
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Refuse the run unless the lab may run
         id: gate
         shell: pwsh
@@ -113,10 +125,10 @@ jobs:
           GH_RUN_ID: ${{ github.run_id }}
           GH_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
-          $gate = ./quality/lab/nightly-gate.ps1 -Relay "$env:RELAY" -Cut "$env:CUT" -EventName "$env:EVENT" -Ref "$env:REF" `
-            -Repository "$env:REPO" -GitHubRunId "$env:GH_RUN_ID" -RunAttempt "$env:GH_RUN_ATTEMPT"
-          "cleared=true" >> $env:GITHUB_OUTPUT
-          "run-id=$($gate.RunId)" >> $env:GITHUB_OUTPUT
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll lab-nightly-gate `
+            --root . --relay "$env:RELAY" --cut "$env:CUT" --event-name "$env:EVENT" --ref "$env:REF" `
+            --repository "$env:REPO" --github-run-id "$env:GH_RUN_ID" --run-attempt "$env:GH_RUN_ATTEMPT"
+          exit $LASTEXITCODE
 
   cut:
     needs: gate

@@ -1,0 +1,5 @@
+{"Order":100,"Args":[],"Code":1,"Text":"Missing --code","Usage":[
+  "  ha-contract-publish --code 0|1|2 --out-dir DIR --repository OWNER/REPO [--run-url URL] [--dry-run]",
+  "      Create/update/close the exact-title parity issue using recorded drift artifacts.",
+  "      Dry-run still lists issues but never writes GitHub. Refusals exit 1; success exits 0."
+]}

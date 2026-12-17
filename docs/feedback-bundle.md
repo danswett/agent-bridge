@@ -1,7 +1,7 @@
 # Feedback bundle (Windows)
 
 What the Windows app gathers for "Send feedback" (#738), before it is sealed ([feedback.md](protocol/feedback.md))
-and uploaded. Code: `src/AgentBridge.App.Core/Feedback`. It has no UI; the review screen shows
+and uploaded. Code: `src/AgentBridge.App.Core/Feedback`; `FeedbackDialog` is the Windows UI. The review screen shows
 `FeedbackBundle.Text` and the sender seals `FeedbackBundle.CanonicalBytes`, which are the same bytes.
 
 ## Contents
@@ -48,10 +48,12 @@ promise to catch every secret, which is why the person sees the exact bytes firs
 There is no offline queue and nothing is written to disk. The window keeps the note and the reviewed preview in memory for a manual Try again (the bundle is sealed again with a fresh key) and clears them on close. Failure results carry no report content.
 
 ## Review step (Windows)
+Settings and the tray open the same review/send dialog. It says "encrypted on this device, processed automatically", offers a note and an optional PNG screenshot (1 MiB), and keeps "What's included" collapsed until expanded. The expanded view shows the bundle rows and the exact redacted text. The separate session-turns checkbox names the selected session and starts off; without a selected session it is disabled. Send is disabled while gathering. Sending holds edits; Failed shows its message and manual Try again when permitted (with the retry time when delayed), Sent shows confirmation, and TooLarge or Refused shows why nothing was sent. Close cancels outstanding work and clears the in-memory note, preview and screenshot. Every interactive control has an automation id and accessible name.
+
 `FeedbackReviewViewModel` drives the review before sending. It gathers through `IFeedbackBundleSource` and hands each bundle to `FeedbackSendViewModel.Ready`; `Rows` has one entry per bundle item (label, summary, optional), and `RowsExpanded` starts collapsed. Session turns are a separate option, off by default, named after the session. Changing the note, the screenshot or that option gathers again with a new `FeedbackRequest`, cancels the earlier gather, and drops any gather that finishes after a newer request or after Close. A refusal (`FeedbackRefusalReason`) or a failed gather shows through the send view model (`TooLarge` for `BundleTooLarge`, `Refused` for the rest, `Failed` for an error). Nothing is sent until `SendAsync` is called.
 
 ## Sources and availability (Windows)
 
 `AppFeedbackSources` reads what the bundle holds: the last 200 lines of `app.log` (with `app.log.1` before it), the last five records of `crash.log` (newest first, stack lines kept), the app's settings scalars, the host's agent report, and a session's `session.history`. Reads are read-only and share the files with the running app; a missing, locked or malformed file leaves that part empty. An unknown session reads as not found; a host that cannot answer reads as unavailable.
 
-`FeedbackSenderFactory.Availability` says whether sending is possible: `Available`, `UploadOff`, `NoRecipientKey`, `NoRelay` or `RelayNotAccepting`. The feedback key id and public key are compiled in (`FeedbackSenderFactory.ProductionKeyId` and `ProductionPublicKey`, empty until the production values are issued, which keeps feedback unavailable). The app settings `feedbackKeyId` and `feedbackPublicKey` override them for staging, only when both are set; `feedbackUpload` turns feedback off. When unavailable the dialog is read-only with Send disabled and shows "Sending feedback isn't available right now". There is no plaintext or email fallback.
+`FeedbackSenderFactory.Availability` says whether sending is possible: `Available`, `UploadOff`, `NoRecipientKey`, `NoRelay` or `RelayNotAccepting`. The feedback key id and public key are compiled in (`FeedbackSenderFactory.ProductionKeyId` and `ProductionPublicKey`, empty until the production values are issued, which keeps feedback unavailable). The app settings `feedbackKeyId` and `feedbackPublicKey` override them for staging, only when both are set; `feedbackUpload` turns feedback off. When unavailable the dialog hides the review controls and Send button and shows "Sending feedback isn't available right now", with Close only. There is no plaintext or email fallback.

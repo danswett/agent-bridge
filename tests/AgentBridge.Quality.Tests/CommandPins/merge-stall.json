@@ -1,0 +1,10 @@
+{"Order":100,"Args":[],"Code":2,"Text":"HOLD","Usage":[
+  "  merge-stall --snapshot FILE --state FILE",
+  "      Offline one-shot merge-stall warning claim; no GitHub reads, routing or authority.",
+  "      Snapshot requires Repository (owner/repo), MergeReady (boolean), LastMergeAt",
+  "      (ISO timestamp or explicit null). Warn after 60 minutes without a merge when ready;",
+  "      unknown history starts a durable observation clock, never a fabricated merge.",
+  "      State is versioned, keyed and atomically updated; warnings repeat no sooner than",
+  "      60 minutes. Invalid evidence, corrupt/busy/unwritable state exits 2/HOLD.",
+  ""
+]}

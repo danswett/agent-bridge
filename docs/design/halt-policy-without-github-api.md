@@ -141,7 +141,11 @@ come from `github.com` and must match the listed digest, and an older release ne
 one. This is the same class of risk as the relay withholding an update. It relaxes this document's
 "a compromised CDN cannot renew freshness" rule only inside that grace, and only when GitHub's own policy read fails.
 
-**The signed anchor** (slices 2 and 3 below) stays the real fix and removes this path.
+**The signed anchor** (slices 2 and 3 below) stays the proposed real fix. [halt-list-signing.md](halt-list-signing.md)
+([#3893](https://github.com/danswett/agent-bridge/issues/3893)) compares this accepted existing-signer direction with an
+unapproved pinned-key v2 alternative; it does not replace the no-new-key decision. The owner's
+[Later hold](https://github.com/danswett/agent-bridge/pull/3934#issuecomment-7107227181) keeps the digest path and 72-hour cap
+in place; no signing implementation or activation is authorized.
 
 ## Choice: A, signed browser-download policy, with a fixed current anchor
 
@@ -270,6 +274,64 @@ Separate policy retry state from legacy API backoff; unrelated API quota cannot
 suppress browser-policy refresh. Bounded Retry-After/backoff schedules transport
 retries but never extends signature validity.
 
+## Reconciliation of the earlier signed-policy carry
+
+The earlier [design](https://github.com/danswett/agent-bridge/pull/3327) and
+[verifier](https://github.com/danswett/agent-bridge/pull/3326) for
+[issue 3307](https://github.com/danswett/agent-bridge/issues/3307) proposed ES256
+keys before the existing-signer/fixed-anchor decision. This reconciliation
+supersedes their design intent **in part**, not their implementation or key
+proposal. It admits no code, new key, activation or release of the Later hold.
+The retained findings map to the accepted catalog v1 direction as follows:
+
+1. **Final-boundary expiry.** Recheck signed `issuedAt <= now < expiresAt`
+   and known halts at the final download/install/departure commit boundary,
+   not just when constructing a snapshot. A receipt younger than six hours
+   cannot make an expired or future-issued signed body fresh. Preserve this
+   distinction in future wiring tests; the legacy digest path is unchanged.
+   [Expiry finding](https://github.com/danswett/agent-bridge/pull/3326#discussion_r4635074519).
+2. **Trusted order, including concurrent writers.** Catalog v1 has one
+   publisher sequence, not per-key sequence domains. Merge under the same
+   installation lock using that verified sequence, never response arrival or
+   app release number. A lower sequence cannot replace a newer snapshot;
+   equal-sequence/different-body equivocation retains known halts and makes
+   protection unavailable. Tests must include a delayed lower-sequence writer.
+   [Arrival-order finding](https://github.com/danswett/agent-bridge/pull/3326#discussion_r4635829463)
+   and [cross-process finding](https://github.com/danswett/agent-bridge/pull/3326#discussion_r4635829573).
+3. **Halt content and floors are one state.** Keep the verified body, sequence,
+   signed validity, known halts and channel floors together in the existing
+   `halt-policy-state.json`, under the installation lock/atomic replacement.
+   Do not revive a floor-only file or put signed policy back in the legacy
+   `release-discovery.json`, where digest-only writers can replace it.
+   Failed persistence establishes no freshness; retained halts still refuse
+   in the current process. Restart recovers only saved state: this does **not**
+   promise preservation of unsaved halts/observations, or change the documented
+   lost/malformed-state-as-new-install boundary.
+   [Failed-save finding](https://github.com/danswett/agent-bridge/pull/3326#discussion_r4635829530)
+   and [legacy-writer finding](https://github.com/danswett/agent-bridge/pull/3327#discussion_r4635822618).
+4. **Unreadable is not verified.** An untrusted catalog signer or unsupported
+   policy format renews nothing and cannot be treated as an empty checked
+   policy. Retain known halts within the saved/in-process boundary above;
+   a person's exception never overrides a known halt. Do not promise that an
+   older binary can authenticate a successor key it does not know, or claim
+   rollback resistance against arbitrary same-user binary/state replacement.
+   [Unknown-key rollback finding](https://github.com/danswett/agent-bridge/pull/3327#discussion_r4636903790).
+5. **Recovery is not a sequence reset.** The accepted v1 publisher uses one
+   monotonically increasing sequence; expiry, receipt time and signer changes
+   cannot lower a saved floor. Exhaustion holds publication for an explicit
+   Engineering/owner recovery ruling, never wraparound or a counter reset.
+   A compromised authorized signer can poison sequence/discovery floors or
+   deny service; this carry makes no guaranteed recovery-availability claim.
+   [Recovery finding](https://github.com/danswett/agent-bridge/pull/3327#discussion_r4635082699)
+   and [rollback-writer finding](https://github.com/danswett/agent-bridge/pull/3327#discussion_r4635082740).
+
+**Parked until owner lifts Later / authorizes a new key:** per-key slot ranking,
+unknown-successor-key predecessor barriers and key-specific recovery/epoch
+transitions from the old ES256 proposal. They are not catalog v1 requirements
+or permission to add keys, epochs, a new anchor or migration code.
+[halt-list-signing.md](halt-list-signing.md) remains an unapproved alternative;
+implementation and any supported-binary migration require separate admission.
+
 ## Publishing authority and owner decisions
 
 Halt edits remain reviewed `ops/halts.json` changes landed by Quality. Only the
@@ -296,7 +358,9 @@ No key rotation/new key or relay deployment is authorized by this design.
 
 **Where sequences live.** The client's highest accepted sequence lives in its
 installation state beside `release-discovery.json`, under the same lock. Lost or
-replaced state is a new install: no anchor, at most six hours of exposure. The
+replaced state is a new install: no anchor, at most six hours of exposure. Malformed state counts as lost, a
+state file with the same property twice (two `win/prerelease` floors) included, rejected as the policy body's parser rejects it: the
+verdict is `Unavailable` and a later verified policy starts the install over, never an exception out of the check (#3701). The
 publisher's sequence is the anchor's own verified sequence plus one, never a
 counter reset, so clients that reject lower sequences cannot be locked out.
 

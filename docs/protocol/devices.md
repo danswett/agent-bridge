@@ -34,7 +34,7 @@ bytes.
 |---|---|
 | `agent-bridge roster entry v1` | `sig`: `by`'s signature over `F(label, bodyBytes)` |
 | `agent-bridge roster cosign v1` | `cosig`: the cosigner's signature over `F(label, bodyBytes)` |
-| `agent-bridge presence v1` | A presence assertion's challenge: `SHA-256(F(label, role, bodyBytes))`, `role` being `by` or `cosigner` for an entry, `veto` for a veto and `command` for a person command |
+| `agent-bridge presence v1` | A presence assertion's challenge: `SHA-256(F(label, role, bodyBytes))`, `role` being `by` or `cosigner` for an entry, `veto` for a veto, `command` for a person command, and `account-key` for an [account epoch manifest](account-key.md) |
 | `agent-bridge enroll commit v1` | `C = SHA-256(F(label, h, nN))` |
 | `agent-bridge enroll v1` | `T = SHA-256(F(label, account, h, nA, nN))` |
 | `agent-bridge enroll code1 v1`, `… code2 v1` | `codeN = U32(SHA-256(F(label, T))) mod 10⁶`, six digits, zero-padded |
@@ -217,6 +217,23 @@ the hour plus the lock, so a replay never ends a lock early. The relay keeps no 
 
 Not here: the channel, the relay's `pending` list and its 8-pending and 20-attempts limits (R2),
 the QR paths (§4.3), signing the `add`, and any screen.
+
+## Enrollment refusals
+
+When an enrollment is refused, the refusing side answers with a `refusal` member holding one of these codes (`{ "value": null, "refusal": "wrong-code" }`, the shape the host's enrollment answers already use), and the other side is told the same code, so both ends can say why. `EnrollmentRefusal` (`src/AgentBridge.Roster/EnrollmentRefusal.cs`) and `pwa/js/roster/enrollment-refusal.js` hold the same list, and tests compare each with this table. The host's own step errors (`attempt-store`, `no-attempt`, `locked`, and so on) are not on it and are not shown to a person as a reason; a code a client does not know is shown as a generic refusal.
+
+| Code | When |
+|---|---|
+| `wrong-code` | The code typed does not match (§4.2); three in a row end the attempt (§4.4) |
+| `expired` | The attempt is over its 5 minutes |
+| `already-approved` | The joining key is already active in the roster; a missing account-key pin uses the [post-enrollment first-pin exchange](account-key.md#21-post-enrollment-first-pin), not re-enrollment |
+| `removed` | A signed removal of this key is in the roster: "this device was removed; sign out and in again to make a new key" |
+| `unknown-kind` | The kind is not one of `host`, `app`, `pwa`, `phone` |
+| `roster-limit` | The roster already holds the most active devices it can (64) |
+| `approver-probation` | The approver is on probation (§3.4) or held by one |
+| `no-presence` | The approver is not in the roster, or cannot prove a person is present (`presence: none`, §4.6) |
+
+`EnrollmentRefusal.Check(verifier, approver, joiner, kind)` gives the first of the roster-based reasons, in this order: `unknown-kind`, `already-approved`, `removed`, `roster-limit`, `approver-probation`, `no-presence`. `wrong-code` and `expired` come from the exchange itself. Nothing here changes who may approve: it names the refusals the rules already make.
 
 ### Host descriptor foundation (#2289)
 
@@ -558,6 +575,39 @@ Both messages are text frames from an admitted device of any kind, counted again
 * The log is bounded at 224 KiB stored; an append that would pass it is refused `cap`.
 * The relay judges time by its own clock. That is defence in depth: a host applies the same rules on its own clock.
 
+## Sealed record client operations
+
+These are relay text frames, outside Noise, on the signed-in device's existing socket.
+The account comes only from its validated token, and the device id only from the DH
+key proved during admission; body-supplied identity fields confer no authority.
+Both operations require `enforce` and an active, served person device in the relay's
+verified signed roster, checked anew per request. `off`, `observe`, missing or invalid
+rosters, held devices, hosts (even claiming a person kind), and agent/script keys
+cannot read or write. Nothing here changes the account's mode or enables client sync.
+The relay retains authenticated acceptance history per account and generation on a
+monotonic running clock; requests do not restart probation, but a relay restart does.
+
+```json
+{"t":"records.get","request":1,"kind":"order","id":"default"}
+{"t":"records.get-result","request":1,"error":null,"version":3,"size":4,"time":"2026-12-02T17:00:00+00:00","body":"AAECAw=="}
+{"t":"records.put","request":2,"kind":"order","id":"default","expectedVersion":3,"body":"AAECAw=="}
+{"t":"records.put-result","request":2,"error":null,"version":4,"size":null,"time":null,"body":null}
+```
+
+`request` is an optional int64 correlation number (default 0); `id` names the record,
+not the request. `body` is standard base64 of opaque sealed bytes, at most 65536 decoded
+bytes. `expectedVersion` is a nonnegative int64; 0 creates an absent record.
+Refusals use the same result type with `error`: `bad-request`, `not-found`, `too-large`,
+`needs-device-approval`, `unavailable`, or `conflict` with the current `version`.
+Refusals and successful puts have null body/size/time; only gets return stored bytes.
+Storage failures are `unavailable`, never exception text. Requests run serially per
+socket under its existing frame rate. Large puts/gets must start with the exact compact
+`{"t":"records.put"` / `{"t":"records.get-result"` prefix and fit 525328 UTF-8 bytes
+(including worst-case JSON escaping of base64); the decoded body is still limited to 65536 bytes;
+other text/binary frame bounds are unchanged. Logs contain only sizes and closed codes.
+Clients reject duplicate `t` members and recheck the bound against the parsed type.
+The per-account 1 MiB total and 30-writes/minute limit are the next slice, not implemented here.
+
 ## Pinned person devices
 
 A read-only query over a verifier (`PinnedDevices.Query`), for #972 slice 2 and Daily's lists. It returns each person device the verifier serves (active, §3.5, and not held, §3.4; hosts are left out), in id order, as `id`, `name`, `kind`, `platform`, `presence`, `confirmed` and `quarantined`. `presence` is the declared level; only `key` and `webauthn` prove a person verified (§4.6), and `none` is listed so a client can say why a device cannot be offered. A Windows device stays `none` until R4 proves its mechanism. The query changes nothing and enforces nothing; the host verifier (OFF mode, next section) is what feeds it.
@@ -574,7 +624,7 @@ In `enforce` the relay tags each connecting key from its own verified copy of th
 
 A roster append that adds or removes a key re-tags the account's connected devices at once (an approved device stops being pending; a removed one is closed with 4030). Enforce does not fail open. The relay latches an account in memory once it has seen or set `enforce` (the mode only moves one way). For a latched account, a store that cannot answer (an error, a timeout, a body that does not read, a roster that has gone missing, a mode that has gone back) closes the connecting device with `1012` (`try-later`, a fixed reason that carries no error text) and it reconnects with the usual backoff; a re-tag that cannot read the store keeps every connected device's current tag, so a transient error never un-pends one. The latch is memory only and is lost when the relay restarts: until its first good read after a restart, an account that is in `enforce` is served as `observe` through a store outage. It is not persisted, on purpose: a persisted latch would live in the same store that failed. A stored mode that reads back as anything but `enforce` for a latched account (`observe`, `off`, a value the relay does not know) is refused the same way. An account the relay has never seen in `enforce` is served as before through an outage. The hosts' own gate (`security.roster enforce`) is still the one that counts. Accounts in `observe` are unchanged byte for byte.
 
-Not in this part: the pending list and bound kinds in approvers' presence, invite hints, the pending and attempt limits, enforce at a new account's genesis, generation hold and veto, bound tokens and the administration reset.
+An account in `enforce` holds at most 8 pending devices connected at once; the next is closed with `4029` (`too-many-devices`). Not in this part: the pending list and bound kinds in approvers' presence, invite hints, the 20-attempts-an-hour limit and the hour cap on a pending socket, enforce at a new account's genesis, generation hold and veto, bound tokens and the administration reset.
 
 ## The host's verifier (OFF mode)
 

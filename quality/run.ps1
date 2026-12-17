@@ -38,7 +38,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-. (Join-Path $PSScriptRoot 'dotnet-test-command.ps1')
 $project = Join-Path $root 'tools/AgentBridge.Quality/AgentBridge.Quality.csproj'
 $tool = Join-Path $root 'tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll'
 
@@ -114,7 +113,9 @@ foreach ($s in $selection.suites) {
         continue
     }
     # The selector adds ring 0's test filter (in-process tests only); see RingCommand.cs.
-    $command = Add-DotnetCrashBlame $s.runCommand
+    $command = dotnet $tool dotnet-test-command $s.runCommand
+    if ($LASTEXITCODE) { throw 'Building the crash-diagnostic suite command failed.' }
+    $command = $command | ConvertFrom-Json
     Write-Host ""
     Write-Host "== $($s.id): $command" -ForegroundColor Cyan
     $watch = [System.Diagnostics.Stopwatch]::StartNew()

@@ -14,6 +14,7 @@ public static class AgentProtocol
     public const string Adopt = "agent.adopt";
     public const string Revoke = "agent.revoke";
     public const string Credential = "agent.credential";
+    public const string Renew = "agent.renew";
 
     // How long an adoption waits for its session to ask, before it lapses unused.
     public const int AdoptionMinutes = 10;
@@ -46,7 +47,10 @@ public sealed record AgentHelloRequest
     public required string Token { get; init; }
 }
 
-public sealed record AgentHelloResult(string Principal, string Scope);
+public sealed record AgentHelloResult(string Principal, string Scope, DateTimeOffset? ExpiresAt = null);
+
+// agent.renew carries no data: it extends the credential this connection said hello with. Never a token.
+public sealed record AgentRenewResult(string Principal, string Scope, DateTimeOffset ExpiresAt, bool Renewed);
 
 // agent.adopt: the person's choice, for one session the host found. Scope defaults to read.
 public sealed record AgentAdoptRequest
