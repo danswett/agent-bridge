@@ -20,16 +20,17 @@ namespace AgentBridge.Inbox.Adapters.Claude;
 // message, and the "next" message was then started in a turn of its own. So a steered message has the turn id of whichever turn its
 // "started" falls in. Delivered once either way; never lost, never twice. Priority "now" (which interrupts) and the interrupt
 // request are never written.
-// Questions (C3a): an AskUserQuestion request is an open question bound to its turn, with what it asks as data. It is shown, and
-// closed when its turn ends, the runtime withdraws it (control_cancel_request) or the adapter goes down. It is not answered yet.
-// KNOWN GAP until the answers slice: no can_use_tool control request (an AskUserQuestion, or a permission the owner's own rules do
-// not already allow, which is not even opened yet) is answered or refused here, so the turn that asked waits on it for good and every
-// message queued behind that turn waits with it. Nothing is allowed or denied on a person's behalf; only ending the runtime clears it.
+// Questions and permissions (C3): every can_use_tool request is an open question bound to its turn, closed when its turn ends, the
+// runtime withdraws it (control_cancel_request) or the adapter goes down. An AskUserQuestion carries what it asks as data. Any other
+// tool's request is a permission question with exactly two answers, Allow and Deny. Both are answered only by a person, through
+// AnswerAsync, with the request's own control_response. NOTHING IS EVER ANSWERED WITHOUT A PERSON: no allow or deny by default, by
+// rule or after a wait, so a turn that asks waits until someone answers, and every message queued behind it waits with it. The
+// runtime's permission_suggestions (such as switching the session to accept edits) are never offered and never applied.
 public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionId, int capacity = ClaudeStreamJsonAdapter.Capacity) : IInboxAdapter
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     static readonly Capability Cancel = new(Support.Unsupported, "deferred:claude-cancel"),
-        Answers = new(Support.Unsupported, "deferred:claude-answers");
+        ByResponse = new(Support.Qualified, "claude:can-use-tool-response");
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
     {
         [Cap.Append] = Capability.Supported, [Cap.NextTurn] = Capability.Supported,
@@ -43,7 +44,8 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         [Cap.ConcurrentOwnerInput] = new(Support.Unsupported, "claude:not-observed"), [Cap.BackgroundPhase] = new(Support.Unsupported, "claude:no-background-signal"),
         [Cap.KeyedIdempotence] = new(Support.Unsupported, "claude:uuid-dedup-unproven"), [Cap.DurableIngestionQuery] = new(Support.Unsupported, "adapter-lifetime-only"),
         [Cap.StateEvents] = new(Support.Qualified, "claude:lifecycle-started-result"),
-        [Cap.Answer] = Answers, [Cap.AnswerResolution] = Answers, [Cap.Questions] = new(Support.Qualified, "claude:ask-user-question-only"),
+        // Resolution is the tool result the runtime writes for the same tool call, saying what was decided about it.
+        [Cap.Answer] = ByResponse, [Cap.Questions] = ByResponse, [Cap.AnswerResolution] = new(Support.Qualified, "claude:tool-result-permission-decision"),
     }, MaxInputBytes);
     sealed class Op(Guid id, string fingerprint, ReadOnlyMemory<byte> payload)
     {
@@ -62,7 +64,22 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     readonly Dictionary<Guid, Op> ops = [];
     readonly List<Op> held = []; // not yet written: behind the write in progress, or quiesced. Never held for a turn.
     // An open AskUserQuestion request: the runtime's request id (to answer it by, next slice), its turn, and what it asks.
-    sealed record Asked(string Turn, ClaudeQuestion Question);
+    // Input: the request's input as written, to go back unchanged in an allow. It is never rendered into the question here.
+    sealed record Asked(string Turn, ClaudeQuestion Question, JsonElement Input);
+    // Answer operations: reserved before the response is written, so a retry shares the one attempt and another fingerprint conflicts.
+    readonly Dictionary<Guid, (string Fingerprint, Task<AdapterResult> Result)> answers = [];
+    readonly HashSet<Guid> answerResolved = [];
+    // An answered request, by request id, awaiting the tool result that names its tool call with the decision this answer gave. Gone: its
+    // request was withdrawn or its turn ended before the answer was written, so it must not be. Seen: that tool result was read.
+    sealed class Answered(Guid question, Guid op, string turn, string tool, string decision)
+    {
+        public readonly Guid Question = question, Op = op;
+        public readonly string Turn = turn, Tool = tool, Decision = decision;
+        public bool Written, Seen, Gone;
+    }
+    readonly Dictionary<string, Answered> resolving = [];
+    public const string Denied = "The owner of this session did not allow this.";
+    static readonly ClaudeOption[] AllowOrDeny = [new("Allow", "Let this tool call run as asked."), new("Deny", "Refuse this tool call.")];
     readonly Dictionary<Guid, Asked> questions = [];
     // Questions opened and since closed, so a request the runtime repeats never reopens one. Past the cap nothing new opens.
     readonly HashSet<Guid> retired = [];
@@ -100,7 +117,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     async Task<Negotiation> NegotiateOnceAsync()
     {
         client.Lifecycle += OnLifecycle; client.Result += OnResult; client.TurnInit += OnTurnInit; client.Closed += OnClosed;
-        client.Requested += OnRequested; client.Withdrawn += OnWithdrawn;
+        client.Requested += OnRequested; client.Withdrawn += OnWithdrawn; client.ToolResult += OnToolResult;
         _ = client.RunAsync();
         await client.InitializeAsync(default);
         lock (gate) { negotiated = true; Emit("negotiated", null, null); }
@@ -126,6 +143,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             // The same envelope shares its attempt. So does the same payload by the other door: a message whose steer was written
             // (admitted, or unknown) is answered by that attempt when sent, and the reverse, and is never written again. A steer that was
             // stale or withdrawn is not here, so the keeper may then send that message.
+            if (answers.ContainsKey(f.OperationId)) { return Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
             if (ops.TryGetValue(f.OperationId, out var old))
             {
                 return old.Key.Fingerprint == envelope.Fingerprint || (old.Into is null) == steer && old.Digest.Equals(f.PayloadDigest, StringComparison.OrdinalIgnoreCase)
@@ -141,7 +159,130 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         _ = PumpAsync();
         return op.Admission.Task;
     }
-    public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope envelope, CancellationToken ct) => Done(Outcome.Unsupported, Capabilities.Unsupported(Cap.Answer));
+    // The answer is the request's own control_response; no key is typed and no screen read. Only a person answers, and only an open
+    // question (one whose turn ended or that was withdrawn is closed, so it is stale). The payload is a JSON object naming every question
+    // of the request and no other, by its text. Writing the response is provider admission only; resolution is the runtime's tool result
+    // for that tool call. The operation and its question are claimed together under the gate, so a retry shares the one attempt and no
+    // second answer reaches the same request.
+    public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope envelope, CancellationToken ct)
+    {
+        var op = envelope.Fields.OperationId;
+        Asked asked; Answered claim; string response; TaskCompletionSource<AdapterResult> attempt;
+        lock (gate)
+        {
+            if (answers.TryGetValue(op, out var known)) { return known.Fingerprint == envelope.Fingerprint ? known.Result : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
+            if (ops.ContainsKey(op)) { return Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
+            if (envelope.Origin.Kind != OriginKind.Person) { return Done(Outcome.Refused, "answer-requires-person"); }
+            if (envelope.Fields.QuestionId != questionId || !questions.TryGetValue(questionId, out asked!)) { return Done(Outcome.Stale, "stale:question", RejectedStale); }
+            if (Response(envelope.Fields.Payload.Span, asked) is not var (built, decision)) { return Done(Outcome.Refused, "answer:not-the-questions-answers"); }
+            if (answers.Count >= capacity && answers.FirstOrDefault(a => a.Value.Result.IsCompleted) is { Value.Result: not null } done) { answers.Remove(done.Key); answerResolved.Remove(done.Key); }
+            if (answers.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
+            questions.Remove(questionId); retired.Add(questionId); // claimed: no second answer can respond to the same request
+            resolving[asked.Question.RequestId] = claim = new(questionId, op, asked.Turn, asked.Question.ToolUseId, decision);
+            (response, attempt) = (built, new(TaskCreationOptions.RunContinuationsAsynchronously));
+            answers[op] = (envelope.Fingerprint, attempt.Task);
+        }
+        return Written();
+
+        async Task<AdapterResult> Written()
+        {
+            AdapterResult result; Op[] dropped = [];
+            var tool = asked.Question.ToolUseId;
+            // The request may be withdrawn, or its turn end, while this answer waits behind another write. Asked at the moment of
+            // writing: an answer to a request already settled is not written.
+            bool Still() { lock (gate) { return !claim.Gone && !claim.Seen; } }
+            try
+            {
+                result = await client.RespondAsync(asked.Question.RequestId, response, CancellationToken.None, Still) ? new(Outcome.Answered, tool, State: ProviderAdmitted)
+                    : new(Outcome.Stale, tool, "stale:question-settled", ProvenNoEffect: true, State: RejectedStale);
+            }
+            catch (Exception e) when (e is not OutOfMemoryException) { result = new(Outcome.Unknown, tool, "outcome-unknown:" + e.GetType().Name); }
+            lock (gate)
+            {
+                Emit(result.Outcome switch { Outcome.Answered => "question-answered", Outcome.Stale => "question-closed", _ => "question-unknown" }, null, result.State, questionId, op);
+                // Part of a line may be on the stream: nothing more is written, as after a failed send.
+                if (result.Outcome == Outcome.Unknown) { dropped = Broken(); }
+                if (result.Outcome != Outcome.Answered) { resolving.Remove(asked.Question.RequestId); }
+                else if (claim.Seen) { Resolved(claim); }
+                else { claim.Written = true; }
+            }
+            foreach (var never in dropped) { Withdraw(never, "claude:write-failed"); }
+            attempt.TrySetResult(result);
+            return result;
+        }
+    }
+    // Caller holds the gate.
+    void Resolved(Answered a)
+    {
+        resolving.Remove(resolving.First(r => r.Value == a).Key);
+        if (answers.ContainsKey(a.Op)) { answerResolved.Add(a.Op); }
+        Emit("question-resolved", null, AnswerResolved, a.Question, a.Op);
+    }
+    // The runtime's tool result for a tool call we answered, deciding what that answer said (accept for an allow, reject for a deny),
+    // in this session: the correlated evidence that the runtime took the answer. Any other tool call's, or another decision, is nothing.
+    void OnToolResult(ClaudeToolResult t)
+    {
+        lock (gate)
+        {
+            if (t.SessionId != sessionId || resolving.Values.FirstOrDefault(a => a.Tool == t.ToolUseId && a.Decision == t.Decision) is not { } a) { return; }
+            if (a.Written) { Resolved(a); } else { a.Seen = true; }
+        }
+    }
+    // A write failed and may have left part of a line: nothing more is written. Caller holds the gate; returns what was never written.
+    Op[] Broken() { down ??= "claude:write-failed"; CloseQuestions(null); return [.. held]; }
+    // The response for a payload that answers exactly this request, with the decision it gives the runtime; or null. Written by a JSON
+    // writer: nothing of the payload reaches the line unescaped, and what the runtime sent goes back as it was written.
+    // A permission: its one question answered "Allow" (the input back unchanged) or "Deny" (a fixed message); nothing else.
+    // AskUserQuestion: the input back as written, plus answers keyed by question text. One answer: a non-blank string, an offered label
+    // or the person's own words (the runtime takes free text for any question; it has no flag for it, unlike Codex's isOther).
+    // Several: a list of one or more offered labels, none twice.
+    static (string Json, string Decision)? Response(ReadOnlySpan<byte> payload, Asked asked)
+    {
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(payload.ToArray()); }
+        catch (JsonException) { return null; }
+        using (doc)
+        {
+            var (given, q, deny) = (doc.RootElement, asked.Question, false);
+            if (given.ValueKind != JsonValueKind.Object || given.EnumerateObject().Count() != q.Questions.Count) { return null; }
+            using var buffer = new MemoryStream();
+            using (var w = new Utf8JsonWriter(buffer))
+            {
+                w.WriteStartObject();
+                if (q.Tool != "AskUserQuestion")
+                {
+                    if (Text(given, q.Questions[0].Text) is not { } choice || choice is not ("Allow" or "Deny")) { return null; }
+                    deny = choice == "Deny";
+                    w.WriteString("behavior", deny ? "deny" : "allow");
+                    if (deny) { w.WriteString("message", Denied); } else { w.WritePropertyName("updatedInput"); w.WriteRawValue(asked.Input.GetRawText()); }
+                }
+                else
+                {
+                    w.WriteString("behavior", "allow");
+                    w.WriteStartObject("updatedInput");
+                    foreach (var member in asked.Input.EnumerateObject().Where(m => m.Name != "answers")) { w.WritePropertyName(member.Name); w.WriteRawValue(member.Value.GetRawText()); }
+                    w.WriteStartObject("answers");
+                    foreach (var a in q.Questions)
+                    {
+                        if (a.MultiSelect)
+                        {
+                            if (Prop(given, a.Text) is not { ValueKind: JsonValueKind.Array } chosen || chosen.GetArrayLength() == 0) { return null; }
+                            var labels = chosen.EnumerateArray().Select(c => c.ValueKind == JsonValueKind.String ? c.GetString()! : "").ToList();
+                            if (labels.Distinct().Count() != labels.Count || labels.Any(l => a.Options.All(o => o.Label != l))) { return null; }
+                            w.WriteStartArray(a.Text);
+                            foreach (var label in labels) { w.WriteStringValue(label); }
+                            w.WriteEndArray();
+                        }
+                        else if (Text(given, a.Text) is { } answer && !string.IsNullOrWhiteSpace(answer)) { w.WriteString(a.Text, answer); }
+                        else { return null; }
+                    }
+                    w.WriteEndObject(); w.WriteEndObject();
+                }
+                w.WriteEndObject();
+            }
+            return (Encoding.UTF8.GetString(buffer.ToArray()), deny ? "reject" : "accept");
+        }
+    }
     public Task<AdapterResult> CancelAsync(Guid controlId, Guid runtimeEpoch, string expectedTurnId, long expectedOwnerRevision, CancelScope scope, CancellationToken ct) =>
         Done(Outcome.Unsupported, Capabilities.Unsupported(Cap.CancelTurn));
     // One write at a time, in the order sent. The caller's token is not passed on: a write that has begun is never abandoned part-way.
@@ -170,8 +311,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
                 Op[] dropped;
                 lock (gate)
                 {
-                    (writing, down, dropped) = (false, down ?? "claude:write-failed", [.. held]);
-                    CloseQuestions(null);
+                    (writing, dropped) = (false, Broken());
                     if (op.Now.State == Queued) { op.Now.Reconciling = true; Emit("unknown", op, null); }
                 }
                 op.Admission.TrySetResult(new(Outcome.Unknown, Reason: "outcome-unknown:" + e.GetType().Name));
@@ -227,17 +367,25 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         Emit("turn-end:" + status, op, processed ? Processed : null);
         if (open is not null && op.Now.Turn == open.Uuid) { CloseQuestions(open.Uuid); open = null; }
     }
-    // A can_use_tool request for AskUserQuestion is one question, bound to the turn that is open (ours: with none open it is not
-    // opened, since nothing here could ever close it). The request line names no session, so it is taken as this one's. Its identity
-    // includes the turn and the request id. Opened only when it can be shown whole: one or more questions, each a text, the texts
+    // A can_use_tool request is one question, bound to the turn that is open (ours: with none open it is not opened, since nothing
+    // here could ever close it). The request line names no session, so it is taken as this one's. Its identity includes the turn and
+    // the request id. An AskUserQuestion is opened only when it can be shown whole: one or more questions, each a text, the texts
     // distinct (the text is the key its answer is given under), options a list, each option a label, and for a question taking several
-    // answers at least one option. Anything else, any other tool's request, or one past the cap, opens nothing and is left unanswered.
+    // answers at least one option. Any other tool's request is a permission: one question, Allow or Deny, whose text is the tool's
+    // display name and the runtime's own description of the call. Nothing else of its input is shown here (no file contents, no
+    // command): the input is kept as written for a later slice to show. Anything that cannot be shown, or is past the cap, opens
+    // nothing and is left unanswered.
     void OnRequested(ClaudeControlRequest r)
     {
         var (p, asked) = (r.Request, new List<ClaudeAsked>());
-        if (r.Subtype != "can_use_tool" || Text(p, "tool_name") is not "AskUserQuestion" || Text(p, "tool_use_id") is not { Length: > 0 } tool) { return; }
-        if (Prop(Prop(p, "input"), "questions") is not { ValueKind: JsonValueKind.Array } list) { return; }
-        foreach (var q in list.EnumerateArray())
+        if (r.Subtype != "can_use_tool" || Text(p, "tool_name") is not { Length: > 0 } name || Text(p, "tool_use_id") is not { Length: > 0 } tool) { return; }
+        if (Prop(p, "input") is not { ValueKind: JsonValueKind.Object } input) { return; }
+        if (name != "AskUserQuestion")
+        {
+            var shown = Text(p, "display_name") is { Length: > 0 } display ? display : name;
+            asked.Add(new(Text(p, "description") is { Length: > 0 } what ? $"{shown}: {what}" : shown, "Permission", AllowOrDeny, false));
+        }
+        foreach (var q in name != "AskUserQuestion" ? [] : Prop(input, "questions") is { ValueKind: JsonValueKind.Array } list ? list.EnumerateArray().ToArray() : [])
         {
             if (Text(q, "question") is not { Length: > 0 } text || asked.Any(a => a.Text == text) || Prop(q, "options") is not { ValueKind: JsonValueKind.Array } offered) { return; }
             if (Prop(q, "multiSelect") is not { ValueKind: JsonValueKind.True or JsonValueKind.False or JsonValueKind.Undefined } several) { return; }
@@ -256,17 +404,26 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             if (down is not null || open is null) { return; }
             var qid = new Guid(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes($"{RuntimeEpoch:N}|{sessionId}|{open.Uuid}|{r.RequestId}")).AsSpan(0, 16));
             if (questions.ContainsKey(qid) || retired.Contains(qid) || questions.Count + retired.Count >= capacity) { return; }
-            questions[qid] = new(open.Uuid, new(qid, r.RequestId, tool, "AskUserQuestion", asked));
+            questions[qid] = new(open.Uuid, new(qid, r.RequestId, tool, name, asked), input);
             Emit("question", open, null, qid);
         }
     }
     // The runtime withdrew its request: that question is closed for good. A request id that is not an open question's is ignored.
     void OnWithdrawn(string requestId)
     {
-        lock (gate) { if (questions.Values.FirstOrDefault(q => q.Question.RequestId == requestId) is { } gone) { Close(gone); } }
+        lock (gate)
+        {
+            if (questions.Values.FirstOrDefault(q => q.Question.RequestId == requestId) is { } gone) { Close(gone); }
+            if (resolving.TryGetValue(requestId, out var claimed)) { claimed.Gone = true; if (claimed.Written) { resolving.Remove(requestId); } }
+        }
     }
     // The questions of a turn that is over, or all of them once the adapter is down: closed for good. Caller holds the gate.
-    void CloseQuestions(string? turn) { foreach (var q in questions.Values.Where(q => turn is null || q.Turn == turn).ToArray()) { Close(q); } }
+    void CloseQuestions(string? turn)
+    {
+        foreach (var q in questions.Values.Where(q => turn is null || q.Turn == turn).ToArray()) { Close(q); }
+        // An answer not yet written must not be now; one written and still unresolved will see no tool result after its turn.
+        foreach (var (request, a) in resolving.Where(r => turn is null || r.Value.Turn == turn).ToArray()) { a.Gone = true; if (a.Written) { resolving.Remove(request); } }
+    }
     void Close(Asked q)
     {
         questions.Remove(q.Question.Id); retired.Add(q.Question.Id);
@@ -284,7 +441,10 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         }
     }
     // The native id is the message's uuid from admission on, so the keeper journal's check of evidence against its admission holds.
-    public Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct) { lock (gate) { return Task.FromResult(!ops.TryGetValue(operationId, out var op)
+    public Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct) { lock (gate) { return Task.FromResult(answers.TryGetValue(operationId, out var answer)
+        ? !answer.Result.IsCompleted ? new AdapterResult(Outcome.Unknown, Reason: "reconciling") : answer.Result.Result.Outcome != Outcome.Answered ? answer.Result.Result
+            : new(Outcome.Evidence, answer.Result.Result.NativeId, State: answerResolved.Contains(operationId) ? AnswerResolved : ProviderAdmitted)
+        : !ops.TryGetValue(operationId, out var op)
         ? new AdapterResult(Outcome.Unknown, Reason: "unknown-operation") : new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Uuid, op.Now.Reconciling ? "reconciling" : null, State: op.Now.State)); } }
     public Task QuiesceAsync(CancellationToken ct) { lock (gate) { quiesced = true; } return Task.CompletedTask; }
     public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => runtimeEpoch != RuntimeEpoch ? throw new InvalidOperationException("stale:runtime-epoch") : Resume();
@@ -320,9 +480,9 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         lock (gate) { if (!held.Remove(op)) { return; } ops.Remove(op.Key.Id); op.Payload = null; }
         op.Admission.TrySetResult(new(Outcome.Refused, Reason: reason, ProvenNoEffect: true));
     }
-    void Emit(string kind, Op? op, ReceiptState? state, Guid? question = null)
+    void Emit(string kind, Op? op, ReceiptState? state, Guid? question = null, Guid? answer = null)
     {
-        log.Add(new(++cursor, kind, op?.Key.Id, op?.Now.Turn, question, state));
+        log.Add(new(++cursor, kind, answer ?? op?.Key.Id, op?.Now.Turn, question, state));
         if (log.Count > capacity) { log.RemoveAt(0); }
         Interlocked.Exchange(ref changed, new(TaskCreationOptions.RunContinuationsAsynchronously)).SetResult();
     }
