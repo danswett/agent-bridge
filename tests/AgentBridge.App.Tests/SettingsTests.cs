@@ -1785,6 +1785,18 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Empty(Directory.GetFiles(app, "*.tmp"));
     }
 
+    [Fact]
+    public void Turning_off_automatic_crash_reports_is_kept_across_restarts_and_an_older_settings_file_defaults_on()
+    {
+        var file = Path.Combine(app, "crash-settings.json");
+        File.WriteAllText(file, "{\"autoUpdate\":true}");
+        Assert.True(AppPreferences.Load(file).AutoSendCrashReports);
+
+        (prefs with { AutoSendCrashReports = false }).Save(file);
+
+        Assert.False(AppPreferences.Load(file).AutoSendCrashReports);
+    }
+
     [Theory]
     [InlineData("set up and not tested yet")]
     [InlineData("setup that did not finish")]
@@ -2183,17 +2195,16 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.False(settings.CanSignIn);
     }
 
-    // Only a saved production name gives way to the build's relay; any other saved relay (staging, self-hosted, a
-    // lookalike host) stays, shown as such, so a release build never signs in to production silently.
+    // There is one relay (owner, Dec 15): whatever relay was saved (an old production name, staging, self-hosted, a lookalike, or
+    // text that is no address), a release build signs in to its own.
     [Theory]
-    [InlineData("https://relay.bad-duck.com", "https://relay.slipgates.com", "")]
-    [InlineData("https://RELAY.Bad-Duck.com/", "https://relay.slipgates.com", "")]
-    [InlineData("https://relay.slipgates.com", "https://relay.slipgates.com", "")]
-    [InlineData("https://staging.relay.example", "https://staging.relay.example", "This install uses staging.relay.example")]
-    [InlineData("https://relay.slipgates.com.evil.example", "https://relay.slipgates.com.evil.example", "This install uses relay.slipgates.com.evil.example")]
-    [InlineData("https://staging.relay.example:8443", "https://staging.relay.example:8443", "This install uses staging.relay.example:8443")]
-    [InlineData("not an address", "not an address", "This install uses not an address")]
-    public async Task A_release_build_replaces_a_saved_production_relay_and_keeps_any_other(string saved, string signedInTo, string note)
+    [InlineData("https://relay.bad-duck.com")]
+    [InlineData("https://relay.slipgates.com")]
+    [InlineData("https://staging.relay.example")]
+    [InlineData("https://relay.slipgates.com.evil.example")]
+    [InlineData("https://staging.relay.example:8443")]
+    [InlineData("not an address")]
+    public async Task A_release_build_signs_in_to_its_own_relay_whatever_was_saved(string saved)
     {
         host.On(HostOps.SignIn, _ => new SignInStatus(SignInState.Pending));
         prefs = prefs with { Relay = saved };
@@ -2204,14 +2215,12 @@ public sealed partial class SettingsTests : IAsyncLifetime
         await release.SignInAsync();
 
         Assert.False(release.RelayEditable);
-        Assert.Equal(note, release.RelayNote);
-        Assert.Equal(signedInTo, Assert.Single(host.Sent(HostOps.SignIn)).GetProperty("relay").GetString());
-        Assert.Equal(saved, prefs.Relay);
+        Assert.Equal("https://relay.slipgates.com", Assert.Single(host.Sent(HostOps.SignIn)).GetProperty("relay").GetString());
     }
 
-    // A host that signed in to a staging relay keeps it in relay.txt, and an app with no saved relay of its own must not move it to production.
+    // Nor does a host's relay.txt from a staging sign-in move a release build's next sign-in off its own relay.
     [Fact]
-    public void A_release_build_keeps_the_relay_the_host_last_signed_in_to_and_names_its_port()
+    public void A_release_build_signs_in_to_its_own_relay_whatever_the_host_last_used()
     {
         var folder = Path.Combine(host.Folder, "test");
         Directory.CreateDirectory(folder);
@@ -2219,47 +2228,8 @@ public sealed partial class SettingsTests : IAsyncLifetime
 
         var release = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.slipgates.com", relayEditable: false);
 
-        Assert.Equal("https://staging.relay.example:8443/", release.RelayUrl);
-        Assert.Equal("This install uses staging.relay.example:8443", release.RelayNote);
-        Assert.Equal("Sign in with GitHub to staging.relay.example:8443", release.SignInLabel);
-    }
-    // Keep the host's refusal, but make its token remedy usable without the executable on PATH.
-    [Fact]
-    public async Task Home_Assistant_refusal_banner_gives_the_installed_token_command_and_pipe_form_and_clears()
-    {
-        await Connected();
-        Assert.False(settings.HasHomeAssistantRefused);
-        var told = new List<(string? Said, bool Shown)>();
-        settings.PropertyChanged += (_, e) =>
-        {
-            if (e.PropertyName is "" or null or nameof(SettingsViewModel.HomeAssistantRefused) or nameof(SettingsViewModel.HasHomeAssistantRefused))
-            {
-                lock (told) { told.Add((settings.HomeAssistantRefused, settings.HasHomeAssistantRefused)); }
-            }
-        };
-        bool Told((string?, bool) seen) { lock (told) { return told.Contains(seen); } }
-
-        const string command = """& "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe" ha token set""";
-        const string banned = "Home Assistant has banned this machine's address; see docs/ha-connector.md, Troubleshooting";
-        foreach (var (said, banner) in new[]
-        {
-            ("Home Assistant rejected the token: run `agent-bridge-host ha token set`, then restart the host. Stopped after 3 refused attempts with it",
-             $"Home Assistant rejected the token: run `{command}` (or pipe it: `Get-Clipboard | {command}`), then restart the host. Stopped after 3 refused attempts with it"),
-            (banned, banned),
-        })
-        {
-            host.Status = FakeHost.StatusOf() with { HomeAssistant = said };
-            await host.SendAsync(HostOps.StatusEvent, host.Status);
-            await Wait.UntilAsync(() => Told((banner, true)), "the refusal, announced");
-            Assert.Equal(banner, settings.HomeAssistantRefused);
-            Assert.True(settings.HasHomeAssistantRefused);
-        }
-
-        host.Status = FakeHost.StatusOf();
-        await host.SendAsync(HostOps.StatusEvent, host.Status);
-        await Wait.UntilAsync(() => Told((null, false)), "the refusal gone, announced");
-        Assert.Null(settings.HomeAssistantRefused);
-        Assert.False(settings.HasHomeAssistantRefused);
+        Assert.Equal("https://relay.slipgates.com", release.RelayUrl);
+        Assert.Equal("Sign in with GitHub to relay.slipgates.com", release.SignInLabel);
     }
 
     [Fact]
@@ -2974,6 +2944,19 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.True(host.Sent(HostOps.Settings)[3].GetProperty("remoteFolderTrust").GetBoolean());
     }
 
+    // Install updates beside running sessions: a copy of the app that is not an installation says why and stays off.
+    [Fact]
+    public async Task Slot_installs_switched_on_outside_an_installation_says_why_and_stays_off()
+    {
+        await Connected();
+        await Wait.UntilAsync(() => !settings.Busy, "nothing under way");
+
+        settings.SlotInstalls = true;
+        await Wait.UntilAsync(() => !settings.Busy, "the switch answered");
+
+        Assert.False(settings.SlotInstalls);
+        Assert.Contains("not an installation", settings.Error, StringComparison.Ordinal);
+    }
     [Fact]
     public async Task A_switch_set_to_what_it_already_says_installs_or_sends_nothing()
     {
@@ -3506,46 +3489,52 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Equal($"The update didn't download. {Product.Name} will try again at {observed.RetryAt!.Value.ToLocalTime():t}.", page.Error);
     }
 
-    // When an update is ready (#689, 6674007815): Restart to update unless this machine was set
+    // When an update is ready (#689, 6674007815; owner, Dec 14 15:09): Install between turns unless this machine was set
     // otherwise, kept per machine and profile, each choice saying what it does.
     [Fact]
-    public async Task When_an_update_is_ready_starts_at_Restart_to_update_and_keeps_Install_between_turns_once_chosen()
+    public async Task When_an_update_is_ready_starts_at_Install_between_turns_and_keeps_Restart_to_update_once_chosen()
     {
         await Connected();
-        Assert.Equal(0, settings.WhenReadyIndex);
-        Assert.Equal(SettingsViewModel.WhenReadyRestart, settings.WhenReadyNote);
+        Assert.Equal(1, settings.WhenReadyIndex);
+        Assert.Equal(SettingsViewModel.WhenReadyBetweenTurns, settings.WhenReadyNote);
         Assert.Null(prefs.WhenUpdateReady);
 
-        settings.WhenReadyIndex = 1;
+        settings.WhenReadyIndex = 0;
 
-        Assert.Equal(UpdateWhenReady.InstallBetweenTurns, prefs.WhenUpdateReady);
-        Assert.Equal(SettingsViewModel.WhenReadyBetweenTurns, settings.WhenReadyNote);
-        Assert.DoesNotContain("at the machine", settings.WhenReadyNote, StringComparison.Ordinal);
+        Assert.Equal(UpdateWhenReady.RestartToUpdate, prefs.WhenUpdateReady);
+        Assert.Equal(SettingsViewModel.WhenReadyRestart, settings.WhenReadyNote);
     }
 
-    // #4468 slice 2: when this machine installs by itself, per machine and profile: the update window (02:00-05:00 Pacific
-    // Time unless set), any time, or a hold. A person's own Restart to update is never limited, and each choice says so.
+    // #4468 slice 2: when this machine installs by itself, per machine and profile: any time (the default; owner, Dec 13
+    // 10:27 PT), the update window (02:00-05:00 Pacific Time as offered), or a hold. A person's own Restart to update is
+    // never limited, and each choice says so.
     [Fact]
-    public async Task The_update_window_starts_at_02_to_05_Pacific_Time_and_says_what_it_does()
+    public async Task The_default_installs_at_any_time_and_choosing_the_window_offers_02_to_05_Pacific_Time()
     {
         await Connected();
 
-        Assert.Equal(0, settings.InstallWhenIndex);
+        Assert.Equal(1, settings.InstallWhenIndex);
+        Assert.False(settings.InstallWindowEditable);
+        Assert.Equal("Installs by itself at any hour. Restart to update is never limited.", settings.InstallWhenNote);
+        Assert.Equal(((string?)null, (string?)null, false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
+
+        settings.InstallWhenIndex = 0;
+
         Assert.True(settings.InstallWindowEditable);
+        Assert.Equal(("02:00", "05:00"), (prefs.InstallWindowStart, prefs.InstallWindowEnd));
         Assert.Equal(new TimeSpan(2, 0, 0), settings.InstallWindowStartTime);
         Assert.Equal(new TimeSpan(5, 0, 0), settings.InstallWindowEndTime);
         Assert.Equal("Installs by itself only from 02:00 to 05:00 Pacific Time. Restart to update is never limited.", settings.InstallWhenNote);
-        Assert.False(prefs.InstallHold);
-        Assert.Null(prefs.InstallWindowStart);
     }
 
     [Fact]
     public async Task Each_install_choice_is_kept_for_the_machine_and_a_new_page_shows_it()
     {
         await Connected();
+        settings.InstallWhenIndex = 0;
 
         settings.InstallWhenIndex = 1;
-        Assert.Equal(("00:00", "00:00", false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
+        Assert.Equal(((string?)null, (string?)null, false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
         Assert.True(InstallWindow.Of(prefs).IsOpen(Make.T0));
         Assert.False(settings.InstallWindowEditable);
         Assert.Equal("Installs by itself at any hour. Restart to update is never limited.", settings.InstallWhenNote);
@@ -3558,9 +3547,9 @@ public sealed partial class SettingsTests : IAsyncLifetime
         var again = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
         Assert.Equal(2, again.InstallWhenIndex);
 
-        // Back to the window: the default hours return, not the all day it was.
+        // Back to the window: the offered hours, not the all day it was.
         settings.InstallWhenIndex = 0;
-        Assert.Equal(((string?)null, (string?)null, false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
+        Assert.Equal(("02:00", "05:00", false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
         Assert.Equal(0, settings.InstallWhenIndex);
         Assert.Equal(new TimeSpan(2, 0, 0), settings.InstallWindowStartTime);
     }
@@ -3660,6 +3649,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
     public async Task A_hold_keeps_the_hours_the_person_set_for_when_it_is_turned_off()
     {
         await Connected();
+        settings.InstallWhenIndex = 0;
         settings.InstallWindowStartTime = new TimeSpan(1, 30, 0);
         settings.InstallWindowEndTime = new TimeSpan(4, 0, 0);
         Assert.Equal(("01:30", "04:00"), (prefs.InstallWindowStart, prefs.InstallWindowEnd));
@@ -3680,11 +3670,12 @@ public sealed partial class SettingsTests : IAsyncLifetime
     public async Task A_window_time_that_is_the_other_end_or_not_a_time_of_day_is_refused_and_the_picker_told(int hours, int minutes)
     {
         await Connected();
+        settings.InstallWhenIndex = 0;
         var told = new List<string?>();
         settings.PropertyChanged += (_, e) => told.Add(e.PropertyName);
         var before = prefs;
 
-        // Start 02:00 is the default, so an end of 02:00 would make it all day, and 05:00 as a start the same.
+        // The chosen window starts 02:00, so an end of 02:00 would make it all day, and 05:00 as a start the same.
         if (hours == 5) { settings.InstallWindowStartTime = new TimeSpan(hours, minutes, 0); } else { settings.InstallWindowEndTime = new TimeSpan(hours, minutes, 0); }
 
         Assert.Equal(before, prefs);
@@ -3701,6 +3692,12 @@ public sealed partial class SettingsTests : IAsyncLifetime
         var clock = new FakeTimeProvider(Make.T0);
         var page = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default", time: clock);
         Assert.False(page.HasInstallWaitNote);
+
+        // The default, any time: a ready update waits for nothing.
+        updater.Ready = "0.2.0";
+        Assert.Equal("", page.InstallWaitNote);
+        updater.Ready = null;
+        prefs = prefs with { InstallWindowStart = "02:00", InstallWindowEnd = "05:00" };
 
         // 21:00 Pacific, outside 02:00-05:00.
         updater.Ready = "0.2.0";
@@ -3798,7 +3795,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
 
         await page.InstallUpdateAsync(_ => Task.FromResult(true));
 
-        const string refused = "The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation";
+        var refused = "The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation. " + AppUpdateViewModel.SlotInstallsHint;
         Assert.Equal((true, true, "Try again", refused), (banner.Shown, banner.Failed, banner.ActionLabel, banner.Message));
         // The banner above Settings says it; Settings doesn't repeat it (Creative, 6677102646),
         // and its Restart to update stays.

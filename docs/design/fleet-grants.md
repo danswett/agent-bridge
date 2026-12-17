@@ -575,7 +575,9 @@ after a host start the receiver refuses all `fleet.launch` envelopes until 120 s
 launches to be refused with `warming-up` (before #6839, `policy`) for about 2.5 minutes after a host restart; a
 malformed, mismatched or replayed envelope is still `policy`. The sending host retries `warming-up` automatically (every 60 s for up to 180 s, at most one refusal per launch per minute so concurrent launches stay under the receiver's rate cap,
 each time with every pre-send check made again and a fresh envelope with a new nonce and the SAME request id), so the caller normally sees the launch
-about 2.5 minutes later; a plain `fleet launch --target` waits up to 8 minutes for it. Only if the budget runs out does the caller get `warming-up`, and
+about 2.5 minutes later; a plain `fleet launch` (any target, this host included) waits up to 12 minutes for its answer (each attempt's relay request waits up to 90 s for the
+target's start and ready wait; Chief P0, Dec 13: at 30 s a 20 s ready wait lost the answer). The sending host logs each attempt with fixed codes
+(request, short target, attempt, outcome, reason code or failure type). Only if the budget runs out does the caller get `warming-up`, and
 after a REFUSAL the caller may retry with a fresh envelope and the SAME request id (never a new request id: that would be a new operation and could double-launch); an UNCONFIRMED result is never retried or resent, it is resolved with `launches status`. No store or new file is added. Noted alternative, not chosen: a durable (sourceDevice, nonce)
 file that survives restart and removes the pause, at the cost of a private atomic store and its recovery rules.
 The sender's envelope `generation` is diagnostic only: the receiver fences on its own grant generation (as local launches do).
@@ -588,14 +590,18 @@ documented reasons and has no side effect. The lite kill (`ILiteMode.On`, the sw
 Wire operation, end case (G10). `fleet.end` follows the same rules. Its receiver (`FleetRemoteEnd`) takes a required `ILiteMode` (no default) and refuses
 `kill-switch` before any parse or side effect. Nothing is written for a peer whose envelope did not verify; from verification on, every refusal (replay,
 a subject the grant does not name, a revoked or expired grant, a refusal of the shared stop gate) writes one refused audit row for the peer device, through
-the same function and hourly limiter as every other refused stop, and is `audit-unavailable` if that row cannot be written. A remote end always names a grant:
-ending on the host's own launch record alone is local-only. The receiver is dormant until the sender slice wires it; that wiring adds exactly one shared
-instance, reachable from the relay channel only.
+the same function and hourly limiter as every other refused stop, and is `audit-unavailable` if that row cannot be written. Phase 1 is grantless
+(owner, Dec 13): `fleet end --target <another host>` with no grant is sent by the source host (`FleetRemoteLaunchSender.SendEndAsync`) with the caller's
+subject stated beside the envelope, as for an ungranted launch, and the receiver believes it only when it hashes to the signed subject digest for this
+account and the authenticated peer. The target then ends by its own record under the same rule as a local agent's end (owner, Dec 15): any session
+whose process it knows, only a working one needing `force`; its kill switches, read-only and audit still apply. No Chief attestation is sent (`chiefOverride` is dropped by the sender), there being no standing to override. The source keeps its own `agents.restrictions`, as a local end does: while they are on (or unreadable) only a depth-0, non-adopted `read+reply+launch` caller may send one, checked before and after signing. An `ended` receipt counts only when it names the session asked for; otherwise the end is `unconfirmed`. Only rejects are rate-capped, the stop path's grantless refusals included (a peer past the cap is refused `policy`); an end that goes ahead spends nothing. Exactly one shared receiver instance is
+wired, reachable from the relay channel only.
 
 Sender gates (G9c2), copied from `AgentLiteSender`, not a new check. The sending host checks `ILiteMode.On` (it reads the `agentMessaging.remote` setting and any
 recorded lite kill, the same switch lite messaging uses) before AND after signing, and rechecks the agent credential after the signer returns, so a kill, the setting
 turned off or a lapsed caller signs and sends nothing. A kill while waiting for the reply, or a cancel, after the send is `unconfirmed` (exit 7), never a refusal and
-never a resend. The source host audits its own refusals before anything is sent, with the same row and hourly limiter as every other refused launch (the caller is the local agent principal; the receiver's own refusal row belongs to #4170, not this slice), and the refusal is
+never a resend. A remote end does the same (it carries no Chief attestation). An end
+cancelled, killed or no longer held by the time its answer is back is `unconfirmed` even if the link completed it. The source host audits its own refusals before anything is sent, with the same row and hourly limiter as every other refused launch or stop (the caller is the local agent principal; the receiver's own refusal row belongs to #4170, not this slice), and the refusal is
 `audit-unavailable` if it cannot be written. The peer's receipt is rebuilt from fixed fields only: a reason outside the CLI refusal table becomes the one generic code `policy`, and no free-text reason, peer cwd or trust question is shown.
 
 Receiver order:

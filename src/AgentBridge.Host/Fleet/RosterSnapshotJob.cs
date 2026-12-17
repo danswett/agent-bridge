@@ -129,7 +129,8 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
                 short_id = shortId, name, state, since = Stamp(session.Since), minutes_in_state = minutes,
                 idle_minutes = state == "idle" ? (long?)minutes : null,
                 machine = machine.Name is { } label && Matches(label, @"\A[A-Za-z0-9._-]{1,40}\z") ? label : null,
-                model = (string?)null, compactions = (int?)null,
+                // The same model and compactions fleet.list projects (#6398); a bad model reads as null, never as text.
+                model = RosterModelContext.ValidModel(session.Model) ? session.Model : null, compactions = session.HealthData?.Compactions,
             });
         }
         // Empty only when a live machine's complete record says so (#6407); no live record is no evidence, and the old file stays.

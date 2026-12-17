@@ -10,6 +10,8 @@ internal sealed class RoleSeatTestTable : ISessionLogTable
     public readonly Dictionary<(string Partition, string Row), TableEntity> Rows = new();
     public DateTimeOffset Now = new(2026, 12, 12, 18, 0, 0, TimeSpan.Zero);
     public Func<Task>? BeforeSubmit;
+    // Runs before each prefix query: a writer committing between a read's fence capture and its rows (pages, in Azure).
+    public Func<Task>? BeforeQuery;
     public bool Lost;
     public int Submits;
     int version;
@@ -17,9 +19,11 @@ internal sealed class RoleSeatTestTable : ISessionLogTable
     public Task<(TableEntity? Row, DateTimeOffset Now)> GetAsync(string partition, string row, CancellationToken ct) =>
         Task.FromResult((Rows.TryGetValue((partition, row), out var e) ? Copy(e) : null, Now));
 
-    public Task<IReadOnlyList<TableEntity>> QueryAsync(string partition, string prefix, CancellationToken ct) =>
-        Task.FromResult<IReadOnlyList<TableEntity>>([.. Rows.Where(r => r.Key.Partition == partition && r.Key.Row.StartsWith(prefix, StringComparison.Ordinal))
-            .Select(r => Copy(r.Value))]);
+    public async Task<IReadOnlyList<TableEntity>> QueryAsync(string partition, string prefix, CancellationToken ct)
+    {
+        if (BeforeQuery is { } racing) { await racing(); }
+        return [.. Rows.Where(r => r.Key.Partition == partition && r.Key.Row.StartsWith(prefix, StringComparison.Ordinal)).Select(r => Copy(r.Value))];
+    }
 
     public async Task SubmitAsync(IReadOnlyList<TableTransactionAction> actions, CancellationToken ct)
     {
@@ -33,6 +37,7 @@ internal sealed class RoleSeatTestTable : ISessionLogTable
             if (action.ActionType == TableTransactionActionType.Add && found) { throw new RequestFailedException(409, "EntityAlreadyExists"); }
             if (action.ActionType != TableTransactionActionType.Add && (!found || action.ETag != ETag.All && action.ETag != current!.ETag))
             { throw new RequestFailedException(found ? 412 : 404, "UpdateConditionNotSatisfied"); }
+            if (action.ActionType == TableTransactionActionType.Delete) { next.Remove((row.PartitionKey, row.RowKey)); continue; }
             next[(row.PartitionKey, row.RowKey)] = new TableEntity(row) { ETag = new ETag($"W/\"{++version}\"") };
         }
         Rows.Clear();

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace AgentBridge.Quality;
 
@@ -6,9 +7,10 @@ static class ReleaseFullRunCommand
 {
     internal const string Usage = """
           release-full-run --sha SHA [--repository OWNER/REPO] [--rows JSON]
-              Without rows, prints the bounded FULL-run API path scoped to repository and SHA.
-              With a JSON array of TSV rows, prints the first exact-SHA main push, workflow_run
-              or workflow_dispatch row that was not skipped as JSON (Id, Conclusion), or null.
+              Without rows, prints the bounded API path of the repository's newest 100 FULL runs on main.
+              With a JSON array of TSV rows, prints the first main push, workflow_run or
+              workflow_dispatch row that tested SHA and was not skipped or cancelled as JSON
+              (Id, Conclusion), or null. A run's title names the commit it tested.
               No network or publish.
         """;
 
@@ -37,7 +39,8 @@ static class ReleaseFullRunCommand
             {
                 if (string.IsNullOrWhiteSpace(repository))
                     throw new ArgumentException();
-                output.WriteLine($"repos/{repository}/actions/workflows/full.yml/runs?head_sha={sha}&per_page=20");
+                // By the commit a run TESTED (its title), not its head_sha, so one page of main's newest runs, past skipped ones.
+                output.WriteLine($"repos/{repository}/actions/workflows/full.yml/runs?branch=main&per_page=100");
                 return 0;
             }
             var rows = JsonSerializer.Deserialize<string?[]>(json) ?? throw new JsonException();
@@ -46,10 +49,12 @@ static class ReleaseFullRunCommand
                 var fields = (row ?? "").Split('\t');
                 if (fields.Length < 5 || (fields.Length > 5 && fields[5].Length != 0 && fields[5] != repository))
                     continue;
-                // A skipped run tested nothing: full.yml skips every job for a CI completion that wasn't a push (#2567).
-                if (fields[1] == "skipped")
+                // A skipped or cancelled run tested nothing to the end: full.yml skips every job for a CI completion that wasn't a push (#2567).
+                if (fields[1] is "skipped" or "cancelled")
                     continue;
-                if (fields[2] == sha && fields[3] is "push" or "workflow_run" or "workflow_dispatch" && fields[4] == "main")
+                // A workflow_run's head_sha is main's tip when it started, not the commit it tested: only its title (full.yml's run-name) says that.
+                var tested = Tested(fields.Length > 6 ? fields[6] : null) ?? (fields[3] == "workflow_run" ? null : fields[2]);
+                if (tested == sha && fields[3] is "push" or "workflow_run" or "workflow_dispatch" && fields[4] == "main")
                 {
                     output.WriteLine(JsonSerializer.Serialize(new { Id = fields[0], Conclusion = fields[1] }));
                     return 0;
@@ -64,4 +69,6 @@ static class ReleaseFullRunCommand
             return 2;
         }
     }
+
+    internal static string? Tested(string? title) => Regex.Match(title ?? "", @"\AFull (\S+)\z") is { Success: true } m ? m.Groups[1].Value : null;
 }

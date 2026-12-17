@@ -6,7 +6,7 @@ namespace AgentBridge.Quality.Tests;
 public class PrConcurrencyTests
 {
     [Fact]
-    public void Main_pushes_replace_only_the_pending_slot_and_reruns_keep_their_own_group()
+    public void Every_main_push_runs_in_its_own_group_and_is_never_cancelled()
     {
         var concurrency = Load("ci.yml");
         var context = Context("push", "");
@@ -15,11 +15,11 @@ public class PrConcurrencyTests
         var first = Group(concurrency, context);
         context["github.sha"] = "second";
         context["github.run_id"] = "new-run";
-        Assert.Equal(first, Group(concurrency, context));
+        Assert.NotEqual(first, Group(concurrency, context));
         Assert.False(Cancels(concurrency, context));
         Assert.False(concurrency.Children.ContainsKey("queue"));
         context["github.run_attempt"] = "2";
-        Assert.NotEqual(first, Group(concurrency, context));
+        Assert.False(Cancels(concurrency, context));
     }
 
     [Theory]

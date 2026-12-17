@@ -1,0 +1,83 @@
+using System.Diagnostics;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace AgentBridge.Quality;
+
+/// <summary>
+/// Carries a stacked layer's receipts across a rebase (post-receipt --carry-from): when the layer's own
+/// diff (old base..old head) has the same verbatim patch-id as its new one (new base..new head), the old
+/// head's clean receipts are re-posted on the new head, marked as carried. Any change to the layer's
+/// own diff needs fresh reads. Merge-rule and arm-check still read receipts on the exact head only.
+/// </summary>
+static class ReceiptCarry
+{
+    internal static readonly string[] Contexts = ["independent-review", "independent-review-2"];
+
+    /// <summary>Runs git with arguments and optional standard input; returns its exit code and output.</summary>
+    internal delegate (int Code, string Output) Git(IReadOnlyList<string> args, string? input = null);
+
+    /// <summary>Null when the layer's own diff is unchanged; otherwise why nothing may be carried.</summary>
+    internal static string? CheckDiff(Git git, string oldBase, string oldHead, string newBase, string newHead)
+    {
+        if (oldHead == newHead) return "the old and new heads are the same commit";
+        if (git(["merge-base", "--is-ancestor", oldBase, oldHead]).Code != 0) return "the old base is not an ancestor of the old head";
+        if (git(["merge-base", "--is-ancestor", newBase, newHead]).Code != 0) return "the new base is not an ancestor of the new head";
+        var before = PatchId(git, oldBase, oldHead);
+        var after = PatchId(git, newBase, newHead);
+        if (before is null || after is null) return "a diff or patch-id could not be computed (are all four commits fetched?)";
+        return before == after ? null : $"the layer's own diff changed (patch-id {before[..12]} became {after[..12]}); fresh reads needed";
+    }
+
+    static string? PatchId(Git git, string from, string to)
+    {
+        var diff = git(["diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", from, to]);
+        if (diff.Code != 0 || diff.Output.Length == 0) return null;
+        var id = git(["patch-id", "--verbatim"], diff.Output);
+        var token = id.Output.Split(' ', 2)[0].Trim();
+        return id.Code == 0 && Regex.IsMatch(token, "\\A[0-9a-f]{40,64}\\z") ? token : null;
+    }
+
+    /// <summary>
+    /// The receipts to re-post: for each context, the newest status from a poster on the old head. Null
+    /// with a reason when any is not success, none exists, one links outside this PR, or the new head
+    /// already has a poster's status in either context (a reader's verdict there is never overwritten).
+    /// </summary>
+    internal static (List<(string Context, string Description, string Url)>? Posts, string? Refusal) Plan(
+        JsonElement oldStatuses, JsonElement newStatuses, IReadOnlyCollection<string> posters, string repo, int pr, string oldHead)
+    {
+        static string Creator(JsonElement s) => s.TryGetProperty("creator", out var c) && c.ValueKind == JsonValueKind.Object
+            && c.GetProperty("login").GetString() is { } login ? (login.EndsWith("[bot]", StringComparison.Ordinal) ? login[..^5] : login) : "";
+        IEnumerable<JsonElement> Receipts(JsonElement statuses, string context) => statuses.EnumerateArray()
+            .Where(s => s.GetProperty("context").GetString() == context && posters.Contains(Creator(s), StringComparer.OrdinalIgnoreCase))
+            .OrderByDescending(s => s.GetProperty("created_at").GetDateTimeOffset());
+        if (oldStatuses.GetArrayLength() >= 100 || newStatuses.GetArrayLength() >= 100) return (null, "too many statuses to read in one page");
+        if (Contexts.Any(c => Receipts(newStatuses, c).Any())) return (null, "the new head already has a receipt");
+        var suffix = $" (carried from {oldHead[..8]})";
+        var url = new Regex("\\Ahttps://github\\.com/" + Regex.Escape(repo) + "/pull/" + pr + "#issuecomment-[0-9]+\\z", RegexOptions.CultureInvariant);
+        var posts = new List<(string, string, string)>();
+        foreach (var context in Contexts)
+        {
+            if (Receipts(oldStatuses, context).FirstOrDefault() is not { ValueKind: JsonValueKind.Object } latest) continue;
+            var description = latest.GetProperty("description").GetString() ?? "";
+            var target = latest.TryGetProperty("target_url", out var t) ? t.GetString() ?? "" : "";
+            if (latest.GetProperty("state").GetString() != "success") return (null, $"{context} on the old head is not success");
+            if (!url.IsMatch(target)) return (null, $"{context} on the old head does not link a comment on PR {pr}");
+            posts.Add((context, (description.Length + suffix.Length > 140 ? description[..(140 - suffix.Length)] : description) + suffix, target));
+        }
+        return posts.Count == 0 ? (null, "the old head has no receipt to carry") : (posts, null);
+    }
+
+    internal static Git Runner(string directory) => (args, input) =>
+    {
+        var start = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = input is not null, UseShellExecute = false };
+        start.ArgumentList.Add("-C"); start.ArgumentList.Add(directory);
+        foreach (var arg in args) start.ArgumentList.Add(arg);
+        using var process = Process.Start(start) ?? throw new InvalidOperationException("git did not start.");
+        var error = process.StandardError.ReadToEndAsync();
+        if (input is not null) { process.StandardInput.Write(input); process.StandardInput.Close(); }
+        var text = process.StandardOutput.ReadToEnd();
+        process.WaitForExit(); _ = error.GetAwaiter().GetResult();
+        return (process.ExitCode, text);
+    };
+}

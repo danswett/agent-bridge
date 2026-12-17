@@ -16,7 +16,7 @@ namespace AgentBridge.Relay;
 // and a removal already committed is a no-op. Phase 1: no grants, permission or succession (#6381). Not registered: dark.
 // A mutation's `authorized` check runs after F is captured and before each decision, the retry after a lost race included, so
 // a caller's admission or hosting that a revocation committed first is seen before anything commits.
-internal sealed class TableRoleSeatStore(RoleSeatFence fence)
+internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
 {
     internal const int MaxSeats = 64;
     // Expired bindings committed per transaction: bounded so a read stays one small write, whatever the account holds.
@@ -116,22 +116,25 @@ internal sealed class TableRoleSeatStore(RoleSeatFence fence)
         }, ct);
     }
 
-    // The account kill with the host's kill epoch: applied once (killEpoch watermark), vacates every held seat and refuses
-    // claims and renewals until a person unkills. An equal or older epoch, retried or delayed, is a no-op.
-    public Task<Result> KillAsync(string account, long killEpoch, Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
+    // The account kill issued by one host (hostDevice, the sending socket's device) with that host's kill epoch. Kill epochs are
+    // host-local (LiteKill: the host's clock or its last epoch + 1), so each is compared only with that host's last applied one:
+    // an equal or older epoch from the same host, retried or delayed, is a no-op and cannot undo an unkill, while a new kill from
+    // any host applies whatever other hosts' clocks say. Applying vacates every held seat and refuses claims and renewals until a
+    // person unkills.
+    public Task<Result> KillAsync(string account, string hostDevice, long killEpoch, Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
     {
-        if (Bad(account) || killEpoch <= 0) { return Refused("bad-request"); }
+        if (Bad(account) || string.IsNullOrEmpty(hostDevice) || killEpoch <= 0) { return Refused("bad-request"); }
         return RunAsync(account, (s, rows, writes, setFence) =>
         {
-            if (killEpoch <= s.Fence.KillEpoch) { return new(null); }
+            if (killEpoch <= s.Fence.KillEpochs.GetValueOrDefault(hostDevice)) { return new(null); }
             foreach (var row in rows.Values.Where(r => r.Seat.Holder is not null))
             { writes.Add(Update(Vacated(row.Seat), null, row.ETag)); }
-            setFence(s.Fence with { Generation = s.Fence.Generation + 1, Killed = true, KillEpoch = killEpoch });
+            setFence(s.Fence with { Generation = s.Fence.Generation + 1, Killed = true, KillEpochs = s.Fence.KillEpochs.SetItem(hostDevice, killEpoch) });
             return new(null);
         }, ct, authorized);
     }
 
-    // A person clears the kill; the watermark stays, so an old kill cannot apply again.
+    // A person clears the kill; every host's watermark stays, so an old kill cannot apply again.
     public Task<Result> UnkillAsync(string account, Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
     {
         if (Bad(account)) { return Refused("bad-request"); }
@@ -171,18 +174,25 @@ internal sealed class TableRoleSeatStore(RoleSeatFence fence)
     // rewrites F, so it is strictly ordered with every end, kill and revocation: no send is admitted to a holder after its
     // removal commits, and a send is already started once its admission commits. Anything short of a committed admission
     // (killed, closed, no active holder, busy, unknown store time, unavailable store) refuses; there is no unadmitted fallback.
-    public async Task<(string? Error, Binding? Holder)> AdmitAsync(string account, string roleId, CancellationToken ct = default)
+    // A role-addressed send names the binding it resolved and sealed its capsule for (epoch, holder session, host): only that
+    // exact binding, still active, is admitted, else stale and the sender resolves again. authorized is the sender's admission,
+    // asked in each fenced attempt.
+    public async Task<(string? Error, Binding? Holder)> AdmitAsync(string account, string roleId, CancellationToken ct = default,
+        int? epoch = null, string? holderSessionId = null, string? hostDevice = null, Func<CancellationToken, Task<bool>>? authorized = null)
     {
         if (Bad(account) || Id(roleId) is not { } id) { return ("bad-request", null); }
+        if (epoch is not null && (Id(holderSessionId) is null || string.IsNullOrEmpty(hostDevice))) { return ("bad-request", null); }
         var result = await RunAsync(account, (s, rows, writes, setFence) =>
         {
             if (s.Fence.Killed) { return new("killed"); }
             if (!rows.TryGetValue(id, out var row)) { return new("bad-request"); }
             if (row.Seat.State != SeatState.Open) { return new("closed", row.Seat); }
-            if (Routing(row.Seat, s.Now, s.Fence).Holder is null) { return new("no-holder", row.Seat); }
+            if (Routing(row.Seat, s.Now, s.Fence).Holder is not { } holder) { return new("no-holder", row.Seat); }
+            if (epoch is { } e && (row.Seat.HolderEpoch != e || holder.HolderSessionId != Id(holderSessionId) || row.HostDevice != hostDevice))
+            { return new("stale", row.Seat); }
             setFence(s.Fence);
             return new(null, row.Seat);
-        }, ct);
+        }, ct, authorized);
         return (result.Error, result.Error is null ? result.Seat?.Holder : null);
     }
 

@@ -446,6 +446,7 @@ public partial class MergeRuleTests
         File.AppendAllText(config, SizeYaml);
         try
         {
+            RecordMain(github, config);
             var output = new StringWriter();
             MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post"], output, github, OnMain);
             Assert.Contains($" {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
@@ -456,6 +457,17 @@ public partial class MergeRuleTests
     }
 
     static readonly MainFact MainGreen = new("success", "main's CI 2222222 passed");
+
+    // Barrier slice 3: merge-rule posts success only on a main generation recorded by a checkpoint. A sweep of no pull
+    // requests over the same main records it; a scoped test that expects success starts from that record.
+    static List<(string Sha, string State, string Generation)> RecordMain(FakeGitHub github, string config, string? mainRuns = null)
+    {
+        var seed = new FakeGitHub(GraphQLPullRequest(Head), listed: [], mainRuns: mainRuns);
+        MergeRuleCommand.Run(["--all", "--coalesce", "--force-sweep", "--post", "--config", config], new StringWriter(), seed, OnMain);
+        Assert.NotEmpty(seed.Checkpoints);
+        github.Checkpoints.AddRange(seed.Checkpoints);
+        return seed.Checkpoints;
+    }
 
     // Bodies as Copilot posted them on this repository's pull requests.
     const string GenuineReview = """
@@ -1043,7 +1055,7 @@ public partial class MergeRuleTests
     [Theory]
     [InlineData("light-node", new[] { "Set up job", "Complete job", "Run actions/checkout@*", "Post Run actions/checkout@*", "Run actions/setup-node@*" })]
     [InlineData("light-pwa", new[] { "Set up job", "Complete job", "Run actions/checkout@*", "Post Run actions/checkout@*", "Run actions/setup-node@*" })]
-    [InlineData("light-dotnet", new[] { "Set up job", "Complete job", "Run actions/checkout@*", "Post Run actions/checkout@*", "Run actions/setup-dotnet@*", ".NET for the native Quality command callers" })]
+    [InlineData("light-dotnet", new[] { "Set up job", "Complete job", "Run actions/checkout@*", "Post Run actions/checkout@*", "Run actions/setup-dotnet@*", "Run actions/setup-node@*", ".NET for the native Quality command callers" })]
     public void The_jobs_split_out_of_light_excuse_only_their_setup_and_teardown_steps(string job, string[] steps)
     {
         var config = MergeRuleConfig.Load(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
@@ -1283,10 +1295,12 @@ public partial class MergeRuleTests
         var config = WriteConfig();
         try
         {
+            RecordMain(github, config);
             var dry = new StringWriter();
             Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config], dry, github, OnMain));
             Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post"], new StringWriter(), github, OnMain));
             var changed = new FakeGitHub(GraphQLPullRequest(Head, mergeRule: ("pending", "Waiting for a Copilot review of abcdef0")));
+            RecordMain(changed, config);
             Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post", "--target-url", "https://run"], new StringWriter(), changed, OnMain));
 
             Assert.Contains("dry run, not posted", dry.ToString(), StringComparison.Ordinal);
@@ -1294,7 +1308,7 @@ public partial class MergeRuleTests
             Assert.Contains($"repos/danswett/agent-bridge/compare/main...{Head}", github.RestPaths);
             Assert.Contains("sensitive: docs/old.md", dry.ToString(), StringComparison.Ordinal);
             Assert.Empty(github.Posted);
-            Assert.Equal([$"{Head} success merge-rule Copilot reviewed abcdef0; every check passed; independent review on file https://run"], changed.Posted);
+            Assert.Matches($"^{Head} success merge-rule Copilot reviewed abcdef0; every check passed; independent review on file https://run\\?generation=[0-9a-f]{{16}}$", Assert.Single(changed.Posted));
         }
         finally
         {
@@ -1652,6 +1666,43 @@ public partial class MergeRuleTests
             facts.Checks.Select(c => $"{c.Name} {c.State}").Order(StringComparer.Ordinal));
     }
 
+    // Dec 15 (#7337 and armed others held on failure): a newer CI run, cancelled, never hides an older run of the same
+    // workflow that finished otherwise (here its green re-run); a newer run still going does, and with every run cancelled
+    // the newest counts.
+    [Theory]
+    [InlineData("COMPLETED", "CANCELLED", "COMPLETED", "SUCCESS", "product success")]
+    [InlineData("COMPLETED", "CANCELLED", "COMPLETED", "FAILURE", "CI failure, product failure")]
+    [InlineData("IN_PROGRESS", null, "COMPLETED", "SUCCESS", "CI pending, product pending")]
+    [InlineData("COMPLETED", "CANCELLED", "COMPLETED", "CANCELLED", "CI failure, product failure")]
+    [InlineData("COMPLETED", "FAILURE", "COMPLETED", "SUCCESS", "CI failure, product failure")]
+    public void A_newer_cancelled_run_never_hides_an_older_runs_result(string newerStatus, string? newerConclusion, string olderStatus, string olderConclusion, string expected)
+    {
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head,
+            extraSuites:
+            [
+                Suite("github-actions", Workflow(30, "CI"), olderStatus, olderConclusion, Job(300, "product", olderStatus, olderConclusion)),
+                Suite("github-actions", Workflow(31, "CI"), newerStatus, newerConclusion, Job(310, "product", newerStatus, newerConclusion)),
+            ]));
+
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
+
+        Assert.Equal(expected, string.Join(", ", facts.Checks.Where(c => c.Name is "CI" or "product").Select(c => $"{c.Name} {c.State}").Order(StringComparer.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData("CANCELLED", "SUCCESS")]
+    [InlineData("SUCCESS", "SUCCESS")]
+    [InlineData("FAILURE", "FAILURE")]
+    public void A_newer_cancelled_codeql_run_never_hides_an_older_runs_result(string newer, string judged)
+    {
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head, extraSuites:
+            [Suite("github-actions", Workflow(9000, "CodeQL"), "COMPLETED", "SUCCESS"), Suite("github-actions", Workflow(9001, "CodeQL"), "COMPLETED", newer)]));
+
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
+
+        Assert.Equal(judged, facts.CodeQlRun!.Conclusion);
+    }
+
     [Fact]
     public void The_second_review_receipt_is_judged_as_a_receipt_not_counted_as_a_check()
     {
@@ -1711,16 +1762,19 @@ public partial class MergeRuleTests
     //   Main red                    workflow_run, completed CI on main only. A workflow_run run belongs to the default
     //                               branch's tip, never a pull request's head, and it cannot be dispatched.
     //   Re-run known flakes         the same trigger, the same reason.
-    //   Full red                    workflow_run, completed Full on main only (Full is itself a workflow_run of CI on main), the same reason.
+    //   Full red                    workflow_run, completed Full on main only, the same reason.
+    //   Full                        push to main (owner ruling A, Dec 13: R1 beside R0) and dispatch; its trigger refuses a dispatch at an
+    //                               open pull request's head, and the FULL lane never gates a merge.
     //   Attest PR test results       workflow_run only; its run belongs to the default branch, never the source PR head.
     //   Signed Quality tool         push to main only, no dispatch; every run sits on a main commit,
     //                               never a pull request's head.
     //   Playwright browser cache    the same push-to-main-only trigger, the same reason.
     //   Upload release halt policy  push to main and dispatch; its one job runs only on refs/heads/main, so a dispatch
     //                               on a pull request's branch ends skipped, which the judge counts as passing.
+    //   Infra deploy                the same: push to main and dispatch, every job only on refs/heads/main.
     // None of them posts a commit status or a check by API (no statuses: write or checks: write). A workflow that is not
     // here and not listed in merge-rule.yml fails A_finished_run_of_every_other_workflow_has_the_merge_rule_judge_again.
-    static readonly string[] CannotReachAPullRequestHead = ["Attest PR test results", "Full red", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
+    static readonly string[] CannotReachAPullRequestHead = ["Attest PR test results", "Full", "Full red", "Infra deploy", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
 
     // The second set: workflows with no pull_request, pull_request_target or push trigger, only schedule, workflow_call, a
     // workflow_run of CI on main, or workflow_dispatch. Their scheduled and workflow_run runs sit on the default branch's tip,
@@ -1733,16 +1787,15 @@ public partial class MergeRuleTests
     //   Merge rule sweep (schedule every 15 min, dispatch; it only cancels stuck Merge rule runs, so its runs change no
     //   verdict and a finished one needn't re-judge anything, #2454),
     //   Release feed deploy (dispatch only, main only: it deploys the release feed Worker and judges no pull request).
-    //   Full (S2, #4104: workflow_run of CI on main and dispatch; the FULL lane never gates a merge, so a finished run needn't re-judge anything).
     //   FULL app preparation (uncalled workflow_call only, main-guarded; never gates a merge).
     //   ab-ci smoke (dispatch only: proves an ab-ci runner's environment by hand, judges no pull request, #4104).
     //   Stale PWA alarm (schedule every 4 h and dispatch, on main: reads the served site and main's history, judges no pull request, #4369).
-    //   Publish pending release (schedule every 5 min, dispatch: re-runs a deferred publish job of main's, judges no pull
+    //   Publish pending release (schedule every 5 min, CI-on-main workflow_run, dispatch: re-runs a deferred publish job of main's, judges no pull
     //   request; docs/app-windows.md, "Spacing").
     static readonly string[] OnlyOnTheDefaultBranchOrByHand =
     [
         "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Beta acceptance", "Flake hunt", "Lab nightly (held)", "Lab release verification (held)",
-        "Full", "FULL app preparation", "Merge rule sweep", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
+        "FULL app preparation", "Merge rule sweep", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
     ];
 
     static YamlMappingNode LoadWorkflow(string file)
@@ -1791,7 +1844,7 @@ public partial class MergeRuleTests
             var workflow = LoadWorkflow(file!);
             var on = (YamlMappingNode)workflow.Children[new YamlScalarNode("on")];
             var triggers = on.Children.Keys.Select(k => k.ToString()).Order(StringComparer.Ordinal).ToArray();
-            if (name == "Upload release halt policy")
+            if (name is "Upload release halt policy" or "Infra deploy")
             {
                 Assert.All(triggers, t => Assert.Contains(t, new[] { "push", "workflow_dispatch" }));
                 var push = (YamlMappingNode)on.Children[new YamlScalarNode("push")];
@@ -1803,6 +1856,15 @@ public partial class MergeRuleTests
             else if (name is "Signed Quality tool" or "Playwright browser cache")
             {
                 RequirePushToMainOnly(on);
+            }
+            else if (name == "Full")
+            {
+                // R1 runs for each push to main (owner ruling A, Dec 13), and by hand only where its trigger refuses an open pull request's head.
+                Assert.All(triggers, t => Assert.Contains(t, new[] { "push", "workflow_dispatch" }));
+                var push = (YamlMappingNode)on.Children[new YamlScalarNode("push")];
+                Assert.Equal(["branches"], push.Children.Keys.Select(k => k.ToString()));
+                Assert.Equal(["main"], ((YamlSequenceNode)push.Children[new YamlScalarNode("branches")]).Children.Select(n => n.ToString()));
+                Assert.Contains("is an open pull request's head", File.ReadAllText(file!), StringComparison.Ordinal);
             }
             else
             {
@@ -1954,7 +2016,14 @@ public partial class MergeRuleTests
         YamlMappingNode Step(string name) => steps.Single(s => s.Children.ContainsKey(new YamlScalarNode("name")) && Scalar(s, "name") == name);
         var concurrency = (YamlMappingNode)job.Children[new YamlScalarNode("concurrency")];
 
-        Assert.Equal("merge-rule", Scalar(concurrency, "group"));
+        // Off, every writer, scoped or not, takes the one global group again.
+        var group = Scalar(concurrency, "group").Trim();
+        Assert.Contains("format('merge-rule-head-{0}'", group, StringComparison.Ordinal);
+        Assert.Equal("merge-rule", IfExpression.Value(group[3..^2], new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["vars.FLEET_MERGERULE"] = "off", ["github.event_name"] = "pull_request_target", ["github.event.pull_request.head.sha"] = Head,
+            ["github.repository"] = "danswett/agent-bridge",
+        }));
         Assert.Equal("false", Scalar(concurrency, "cancel-in-progress"));
         Assert.Contains("vars.FLEET_MERGERULE == 'off'", Scalar(Step("Let a burst of events settle"), "if"), StringComparison.Ordinal);
         Assert.Contains("vars.FLEET_MERGERULE != 'off'", Scalar(Step("Restore main's built evaluator"), "if"), StringComparison.Ordinal);
@@ -2391,13 +2460,14 @@ public partial class MergeRuleTests
         start.ArgumentList.Add("-c");
         start.ArgumentList.Add(script[..script.IndexOf("echo \"Judging:", StringComparison.Ordinal)] + "printf '%s\\n' \"${scope[@]}\" \"${coalescing[@]}\"");
         foreach (var (key, value) in new Dictionary<string, string> { ["FAST"] = "true", ["EVENT"] = "workflow_run",
-            ["RUN_BRANCH"] = "main", ["RUN_REPOSITORY"] = "someone/fork", ["GITHUB_REPOSITORY"] = "danswett/agent-bridge", ["RUN_SHA"] = Head })
+            ["RUN_BRANCH"] = "main", ["RUN_REPOSITORY"] = "someone/fork", ["GITHUB_REPOSITORY"] = "danswett/agent-bridge", ["RUN_SHA"] = Head,
+            ["LOCKED_HEAD"] = Head })
             start.Environment[key] = value;
         using var process = System.Diagnostics.Process.Start(start)!;
         var args = process.StandardOutput.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries);
         process.WaitForExit();
         Assert.Equal(0, process.ExitCode);
-        Assert.Equal(["--sha", Head, "--coalesce"], args);
+        Assert.Equal(["--sha", Head, "--coalesce", "--head-lock"], args);
     }
 
     [Theory]
@@ -3404,6 +3474,23 @@ public partial class MergeRuleTests
         Assert.DoesNotContain("skipped unreadable run 7", posted, StringComparison.Ordinal);
     }
 
+    // The first pass over runs still going is optional: a running run whose jobs can't be read leaves the decision to the walk, which
+    // never reads one, so a main the walk finds green stays green.
+    [Fact]
+    public void A_running_run_whose_jobs_cannot_be_read_leaves_a_green_main_green()
+    {
+        var runs = MainRunsAged(MainNow, (7, "in_progress", null, 1, 4), (6, "completed", "success", 1, 80));
+        var github = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: runs, unreadableRuns: new Dictionary<long, string> { [7] = "404" },
+            unreadableTimes: new Dictionary<long, int> { [7] = 10 });
+        var config = WriteConfig();
+        try
+        {
+            MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain, utcNow: () => MainNow);
+            Assert.Contains(" success merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+        }
+        finally { File.Delete(config); }
+    }
+
     // #4704: only a read an earlier walk left is thrown away. One the walk had just started could finish before the walk looked at it, as on
     // a busy runner, and was then read again: an unreadable run that answered the third time was not skipped, and a fresh run's failure was
     // lost. Here every read has finished by the time it is looked at.
@@ -4052,7 +4139,10 @@ public partial class MergeRuleTests
         var group = Scalar(admission, "group");
         Assert.StartsWith("merge-rule-admit-${{", group, StringComparison.Ordinal);
         var cancel = Scalar(admission, "cancel-in-progress").Replace("${{", "").Replace("}}", "");
-        Assert.Equal("merge-rule", Scalar(writer, "group"));
+        var writerGroup = Scalar(writer, "group").Trim();
+        var judgeStep = ((YamlSequenceNode)job.Children[new YamlScalarNode("steps")]).Cast<YamlMappingNode>()
+            .Single(s => s.Children.TryGetValue(new YamlScalarNode("name"), out var n) && n.ToString() == "Judge and post merge-rule");
+        var lockedHead = ((YamlMappingNode)judgeStep.Children[new YamlScalarNode("env")]).Children[new YamlScalarNode("LOCKED_HEAD")].ToString().Trim();
         Assert.Equal("false", Scalar(writer, "cancel-in-progress"));
         Assert.Equal("max", Scalar(writer, "queue"));
         foreach (var head in new[] { "head-a", "head-b" })
@@ -4079,8 +4169,28 @@ public partial class MergeRuleTests
             github["vars.FLEET_MERGERULE"] = null;
             var name = Scalar(job, "name");
             if (runs)
+            {
                 Assert.Equal(sweep is null ? "merge-rule-scoped-v1" : "merge-rule-sweep-v1",
                     IfExpression.Value(name[3..^2], github));
+                // A scoped writer holds only its head's lock, and judges exactly that head; a sweep holds the global one.
+                // Labels (holds) and the MERGE_RULE_HEAD_LOCK switch keep the global lock too. Two heads, two locks.
+                Assert.Equal(sweep is null ? "merge-rule-head-" + head : "merge-rule", IfExpression.Value(writerGroup[3..^2], github));
+                Assert.Equal(sweep is null ? head : "", IfExpression.Value(lockedHead[3..^2], github));
+                foreach (var (key, value) in new[] { ("vars.FLEET_MERGERULE", "off"), ("vars.MERGE_RULE_HEAD_LOCK", "off") })
+                {
+                    github[key] = value;
+                    Assert.Equal("merge-rule", IfExpression.Value(writerGroup[3..^2], github));
+                    Assert.Equal("", IfExpression.Value(lockedHead[3..^2], github));
+                    github[key] = null;
+                }
+                if (eventName == "pull_request_target")
+                {
+                    github["github.event.action"] = "labeled";
+                    Assert.Equal("merge-rule", IfExpression.Value(writerGroup[3..^2], github));
+                    Assert.Equal("", IfExpression.Value(lockedHead[3..^2], github));
+                    github["github.event.action"] = action;
+                }
+            }
         }
         github["vars.FLEET_MERGERULE"] = "off";
         Assert.Equal(!runs ? "run-head-b" : eventName == "schedule" ? "backstop" : eventName == "workflow_dispatch" ? "dispatch" : "sweep",
@@ -4255,7 +4365,8 @@ public partial class MergeRuleTests
             var name = step.Children.TryGetValue("name", out var value) ? value.ToString() : "";
             var expected = !failed && (name switch
             {
-                "Let a burst of events settle" or "Build main's evaluator" => off,
+                "Let a burst of events settle" or "Build main's evaluator" or "Main's whole tree, to build its evaluator"
+                    or "The .NET SDK, to build main's evaluator" => off,
                 "Restore main's built evaluator" => !off,
                 _ => true,
             });
@@ -4288,6 +4399,7 @@ public partial class MergeRuleTests
             var steps = (YamlSequenceNode)((YamlMappingNode)jobs["evaluate"])["steps"];
             Assert.Contains(steps.Cast<YamlMappingNode>(), step => step.Children.TryGetValue("run", out var run) &&
                 run.ToString().Contains("pull_request_target) [ -n \"$PR_NUMBER\" ] && scope=(--pr \"$PR_NUMBER\")", StringComparison.Ordinal));
+            RecordMain(github, config);
             MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post"], new StringWriter(), github, OnMain);
             if (state is null) { Assert.Empty(github.Posted); }
             else { Assert.StartsWith($"{Older} {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal); }
@@ -4382,6 +4494,24 @@ public partial class MergeRuleTests
                     while (tokens[position] == ",") { position++; args.Add(Or()); }
                     Assert.Equal(")", tokens[position++]);
                     return string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args.ToArray());
+                }
+                if (token == "fromJSON")
+                {
+                    // Enough of GitHub's fromJSON for a number held in a variable.
+                    Assert.Equal("(", tokens[position++]);
+                    var json = Assert.IsType<string>(Or());
+                    Assert.Equal(")", tokens[position++]);
+                    return int.Parse(json, System.Globalization.CultureInfo.InvariantCulture);
+                }
+                if (token == "contains")
+                {
+                    // GitHub's contains on two strings: a substring, ignoring case.
+                    Assert.Equal("(", tokens[position++]);
+                    var search = Or();
+                    Assert.Equal(",", tokens[position++]);
+                    var item = Or();
+                    Assert.Equal(")", tokens[position++]);
+                    return search is string s && item is string i && s.Contains(i, StringComparison.OrdinalIgnoreCase);
                 }
                 if (token == "startsWith")
                 {
@@ -4551,19 +4681,23 @@ public partial class MergeRuleTests
     }
 
     [Fact]
-    public void Main_skips_unfinished_and_cancelled_runs_without_using_their_jobs()
+    public void Main_skips_cancelled_runs_without_reading_them_and_a_running_one_whose_plan_is_not_done()
     {
-        var github = new FakeGitHub(GraphQLPullRequest(Head),
-            mainRuns: MainRuns((9, "in_progress", null, 1), (8, "completed", "cancelled", 1), (5, "completed", "success", 1)));
-        var config = WriteConfig();
-        try
+        foreach (var running in new[] { "in_progress", "completed" })
         {
-            MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
-            Assert.Contains(" success merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
-            Assert.DoesNotContain(github.RestPaths, p => p.Contains("/actions/runs/8/jobs?", StringComparison.Ordinal)
-                || p.Contains("/actions/runs/9/jobs?", StringComparison.Ordinal));
+            // A running run whose plan finished but whose product jobs aren't created yet is passed over, not malformed.
+            var github = new FakeGitHub(GraphQLPullRequest(Head),
+                mainRuns: MainRuns((9, "in_progress", null, 1), (8, "completed", "cancelled", 1), (5, "completed", "success", 1)),
+                jobsByRun: new Dictionary<long, string> { [9] = $$"""{"total_count":1,"jobs":[{"id":1,"name":"plan","status":"{{running}}","conclusion":{{(running == "completed" ? "\"success\"" : "null")}},"run_attempt":1}]}""" });
+            var config = WriteConfig();
+            try
+            {
+                MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
+                Assert.Contains(" success merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+                Assert.DoesNotContain(github.RestPaths, p => p.Contains("/actions/runs/8/jobs?", StringComparison.Ordinal));
+            }
+            finally { File.Delete(config); }
         }
-        finally { File.Delete(config); }
     }
 
     [Theory]
@@ -4629,22 +4763,54 @@ public partial class MergeRuleTests
     [InlineData("pending", null)]
     [InlineData("requested", null)]
     [InlineData("completed", "cancelled")]
-    public void Main_never_uses_unfinished_or_cancelled_product_evidence(string status, string? conclusion)
+    public void Main_never_uses_cancelled_product_evidence_nor_a_running_run_whose_named_jobs_are_not_all_finished(string status, string? conclusion)
     {
-        var greenJobs = """
+        // app (win-arm64), a named job, is still running: the run is passed over for the older, finished one.
+        var unfinishedJobs = """
             {"total_count":5,"jobs":[
             {"id":1,"name":"plan","status":"completed","conclusion":"success","run_attempt":1},
             {"id":2,"name":"product (ubuntu-latest)","status":"completed","conclusion":"success","run_attempt":1},
             {"id":3,"name":"light","status":"completed","conclusion":"success","run_attempt":1},
             {"id":4,"name":"app (win-x64)","status":"completed","conclusion":"success","run_attempt":1},
-            {"id":5,"name":"app (win-arm64)","status":"completed","conclusion":"success","run_attempt":1}]}
+            {"id":5,"name":"app (win-arm64)","status":"in_progress","conclusion":null,"run_attempt":1}]}
             """;
+        var jobs = conclusion == "cancelled" ? GreenMainJobs : unfinishedJobs;
         var (posted, _) = JudgeMain(MainRuns((6, status, conclusion, 1), (5, "completed", "failure", 1)), new Dictionary<long, string>(),
-            jobsByRun: new Dictionary<long, string> { [6] = greenJobs });
+            jobsByRun: new Dictionary<long, string> { [6] = jobs });
         Assert.Contains("Main is red (CI c500000)", posted, StringComparison.Ordinal);
         var (none, _) = JudgeMain(MainRuns((6, status, conclusion, 1)), new Dictionary<long, string>(),
-            jobsByRun: new Dictionary<long, string> { [6] = greenJobs });
+            jobsByRun: new Dictionary<long, string> { [6] = jobs });
         Assert.Contains("No completed CI product evidence", none, StringComparison.Ordinal);
+    }
+
+    const string GreenMainJobs = """
+        {"total_count":5,"jobs":[
+        {"id":1,"name":"plan","status":"completed","conclusion":"success","run_attempt":1},
+        {"id":2,"name":"product (ubuntu-latest)","status":"completed","conclusion":"success","run_attempt":1},
+        {"id":3,"name":"light","status":"completed","conclusion":"success","run_attempt":1},
+        {"id":4,"name":"app (win-x64)","status":"completed","conclusion":"success","run_attempt":1},
+        {"id":5,"name":"app (win-arm64)","status":"completed","conclusion":"success","run_attempt":1}]}
+        """;
+
+    // Owner P0, Dec 13 2026: a run still going (a slow job main_green doesn't name, such as an Arm64 installer) is judged once its plan
+    // and every named job have finished, not left behind an older finished run until the whole run ends.
+    [Theory]
+    [InlineData("queued")]
+    [InlineData("in_progress")]
+    [InlineData("waiting")]
+    public void A_running_main_run_whose_named_jobs_all_finished_green_is_judged_over_an_older_red_one(string status)
+    {
+        var withInstaller = GreenMainJobs.Replace("\"total_count\":5", "\"total_count\":6", StringComparison.Ordinal).Replace("}]}",
+            "},\n{\"id\":6,\"name\":\"app-installer (win-arm64)\",\"status\":\"in_progress\",\"conclusion\":null,\"run_attempt\":1}]}", StringComparison.Ordinal);
+        var (posted, _) = JudgeMain(MainRuns((6, status, null, 1), (5, "completed", "failure", 1)), new Dictionary<long, string>(),
+            jobsByRun: new Dictionary<long, string> { [6] = withInstaller });
+        Assert.DoesNotContain("Main is red", posted, StringComparison.Ordinal);
+        Assert.DoesNotContain("No completed CI product evidence", posted, StringComparison.Ordinal);
+        // Only green counts from a run still going: a required job that failed in it passes it over for the older run, as before, until it ends.
+        var red = withInstaller.Replace("\"name\":\"light\",\"status\":\"completed\",\"conclusion\":\"success\"", "\"name\":\"light\",\"status\":\"completed\",\"conclusion\":\"failure\"", StringComparison.Ordinal);
+        var (older, _) = JudgeMain(MainRuns((6, status, null, 1), (5, "completed", "failure", 1)), new Dictionary<long, string>(),
+            jobsByRun: new Dictionary<long, string> { [6] = red });
+        Assert.Contains("Main is red (CI c500000)", older, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -4764,6 +4930,23 @@ public partial class MergeRuleTests
     static Dictionary<string, string?> ProductRun() => new[] { "plan", "product (ubuntu-latest)", "product (windows-latest)", "product-complete", "ha-integration",
         "light-node", "light-dotnet", "light-pwa", "app-pack (win-x64)", "app-pack (win-arm64)", "app (win-x64)", "app (win-arm64)", "app-installer (win-x64)" }.ToDictionary(n => n, _ => (string?)"success");
 
+    // Owner P0, Dec 13 2026, with the real merge-rule.yml: a run still going whose required jobs all passed decides over an older red run
+    // even while an installer runs; one whose light-node failed infra-only needs an older run's result, which the running pass never reads,
+    // so it is passed over and the older real failure holds.
+    [Theory]
+    [InlineData("success", "success")]
+    [InlineData("infra", "failure")]
+    public void A_running_main_run_is_green_only_by_its_own_real_results(string lightNode, string state)
+    {
+        var runs = new Dictionary<long, Dictionary<string, string?>>
+        {
+            [7] = With(With(ProductRun(), "light-node", lightNode), "app-installer (win-arm64)", "running"),
+            [6] = With(ProductRun(), "light-node", "failure"),
+        };
+        var (posted, _) = JudgeRealMain(runs, going: 7);
+        Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("success", "success")]
     [InlineData("infra", "success")]
@@ -4779,6 +4962,29 @@ public partial class MergeRuleTests
         }
     }
 
+    // Design §3.10: with the release-train switch on, a push run may leave out the Arm64 app legs when their x64 siblings ran;
+    // a present one still counts, a whole missing family still holds, and with the switch off a missing producer holds.
+    [Theory]
+    [InlineData("true", "absent", "success")]
+    [InlineData("TRUE", "absent", "success")]
+    [InlineData("true", "failure", "failure")]
+    [InlineData("true", "success", "success")]
+    [InlineData("true", "family-absent", "failure")]
+    [InlineData("false", "absent", "failure")]
+    [InlineData(null, "absent", "failure")]
+    public void A_release_train_push_may_leave_out_only_the_Arm64_app_legs(string? train, string arm64, string state)
+    {
+        var jobs = ProductRun();
+        if (arm64 == "family-absent")
+            jobs = With(With(jobs, "app-pack (win-x64)", "absent"), "app-pack (win-arm64)", "absent");
+        else
+            jobs = With(With(jobs, "app-pack (win-arm64)", arm64), "app (win-arm64)", arm64);
+
+        var (posted, _) = JudgeRealMain(new() { [6] = jobs }, train: train);
+
+        Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("green", "success")]
     [InlineData("failed", "failure")]
@@ -4787,16 +4993,26 @@ public partial class MergeRuleTests
     [InlineData("renamed", "error")]
     [InlineData("missing", "error")]
     [InlineData("arm-renamed", "error")]
+    [InlineData("windows-four", "success")]
+    [InlineData("windows-six", "success")]
+    [InlineData("windows-seventh", "error")]
+    [InlineData("ubuntu-six", "error")]
     public void Expanded_product_shards_keep_strict_family_names_and_the_exact_Arm64_waiver(string scenario, string state)
     {
         var jobs = ProductRun();
         jobs.Remove("product (ubuntu-latest)");
         jobs.Remove("product (windows-latest)");
         foreach (var os in new[] { "ubuntu-latest", "windows-latest" })
-            foreach (var shard in Enumerable.Range(1, 4))
-                jobs[$"product ({os}, {shard}/4)"] = "success";
+        {
+            // Windows x64 legs were N/4 before Dec 12 and N/6 from #7095: main runs from before each change are still judged.
+            var of = os != "windows-latest" ? 4 : scenario switch { "windows-four" => 4, "windows-six" => 6, _ => 9 };
+            foreach (var shard in Enumerable.Range(1, of))
+                jobs[$"product ({os}, {shard}/{of})"] = "success";
+        }
         jobs["product (windows-11-arm)"] = "failure";
-        if (scenario == "failed") jobs["product (windows-latest, 3/4)"] = "failure";
+        if (scenario == "failed") jobs["product (windows-latest, 3/9)"] = "failure";
+        if (scenario == "windows-seventh") jobs["product (windows-latest, 10/9)"] = "success";
+        if (scenario == "ubuntu-six") jobs["product (ubuntu-latest, 5/6)"] = "success";
         if (scenario == "unknown") jobs["product (unknown, 1/4)"] = "success";
         if (scenario == "macos") jobs["product (macos-latest, 1/4)"] = "success";
         if (scenario == "arm-renamed")
@@ -4908,7 +5124,7 @@ public partial class MergeRuleTests
     // Conclusion "running" is an unfinished job; "infra" a setup step that failed with a 503. Run `going` is itself still in progress.
     // Every run's plan records that it relied on none, unless `records` says otherwise ("" for no record).
     static (string Posted, string Output) JudgeRealMain(Dictionary<long, Dictionary<string, string?>> runs, long going = 0,
-        Dictionary<long, string>? records = null, Dictionary<long, string>? raw = null, string[]? pages = null, string? notes = null)
+        Dictionary<long, string>? records = null, Dictionary<long, string>? raw = null, string[]? pages = null, string? notes = null, string? train = null)
     {
         var jobs = runs.ToDictionary(run => run.Key, run => JsonSerializer.Serialize(new
         {
@@ -4933,7 +5149,7 @@ public partial class MergeRuleTests
             annotations: notes ?? """[{"annotation_level":"failure","message":"Response status code does not indicate success: 503."}]""");
         var output = new StringWriter();
         var config = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml");
-        MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain, () => MainNow, _ => null);
+        MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain, () => MainNow, name => name == "AB_CI_RELEASE_TRAIN" ? train : null);
         return (Assert.Single(github.Posted), output.ToString());
     }
 
@@ -5394,6 +5610,31 @@ public partial class MergeRuleTests
             tier: postmerge
             tier_jobs: [light]
         """;
+
+    // Owner P0, Dec 13 2026: in a run still going, a post-merge job still running (app (win-arm64) here) holds nothing; a running bare
+    // family instance the catalog doesn't name exactly (product (ubuntu-latest)) still does, and the run is passed over.
+    [Theory]
+    [InlineData("app (win-arm64)", "success")]
+    [InlineData("product (ubuntu-latest)", "failure")]
+    public void A_running_main_run_is_judged_once_its_blocking_jobs_finished_and_post_merge_ones_need_not(string running, string state)
+    {
+        var jobs = new[] { "plan", "light", "app (win-x64)", "app (win-arm64)", "product (ubuntu-latest)" }
+            .Select((name, id) => new { id, name, status = name == running ? "in_progress" : "completed",
+                conclusion = name == running ? null : "success", run_attempt = 1 }).ToArray();
+        var github = new FakeGitHub(GraphQLPullRequest(Head),
+            mainRuns: MainRuns((6, "in_progress", null, 1), (5, "completed", "failure", 1)),
+            jobsByRun: new Dictionary<long, string> { [6] = JsonSerializer.Serialize(new { total_count = jobs.Length, jobs }) });
+        var folder = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, $"tier-{Guid.NewGuid():N}")).FullName;
+        var config = Path.Combine(folder, "merge-rule.yml");
+        File.Move(WriteConfig(), config);
+        File.WriteAllText(Path.Combine(folder, "catalog.yml"), TierCatalog);
+        try
+        {
+            MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
+            Assert.Contains($" {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
 
     [Theory]
     [InlineData("app (win-arm64)", "failure", true, "success")]
@@ -5997,6 +6238,8 @@ public partial class MergeRuleTests
         public string CheckpointPoster { get; set; } = "github-actions[bot]";
         public string? OldCheckpointPoster { get; init; }
         public bool MixedCaseCheckpoints { get; init; }
+        /// <summary>The open pull requests GitHub says there are; unset: as many as are listed.</summary>
+        public int? OpenTotal { get; init; }
 
         /// <summary>What every read of main's CI fails with, while set (failMain's is HTTP 502).</summary>
         public string? MainError { get; set; } = failMain ? "gh: HTTP 502" : null;
@@ -6085,7 +6328,8 @@ public partial class MergeRuleTests
                 return pr.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest").GetRawText();
             });
             var pageInfo = listFailsAfterFirstPage ? """{"hasNextPage": true, "endCursor": "c1"}""" : """{"hasNextPage": false, "endCursor": null}""";
-            return JsonDocument.Parse("""{"data": {"repository": {"pullRequests": {"pageInfo": """ + pageInfo + """, "nodes": [""" + string.Join(",", nodes) + "]}}}}");
+            var total = OpenTotal ?? nodes.Count();
+            return JsonDocument.Parse("""{"data": {"repository": {"pullRequests": {"totalCount": """ + total + """, "pageInfo": """ + pageInfo + """, "nodes": [""" + string.Join(",", nodes) + "]}}}}");
         }
 
         public JsonDocument Rest(string path)
@@ -6197,7 +6441,7 @@ public partial class MergeRuleTests
                 var page = path.Contains("&page=", StringComparison.Ordinal)
                     ? int.Parse(path[(path.LastIndexOf('=') + 1)..], System.Globalization.CultureInfo.InvariantCulture) : 0;
                 var history = Checkpoints.Select((c, i) =>
-                    new { context = MixedCaseCheckpoints && i < 2 ? "MERGE-RULE-GENERATION" : "merge-rule-generation",
+                    new { id = 1000L + i, context = MixedCaseCheckpoints && i < 2 ? "MERGE-RULE-GENERATION" : "merge-rule-generation",
                         state = c.State, description = c.Generation,
                         creator = new { login = c.Generation == "old" ? OldCheckpointPoster ?? CheckpointPoster : CheckpointPoster } }).Reverse();
                 if (page > 0) history = history.Skip((page - 1) * 100).Take(100);

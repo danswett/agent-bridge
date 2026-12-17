@@ -2,6 +2,8 @@ using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text.Json;
 
+using AgentBridge.Protocol;
+
 namespace AgentBridge.Transport;
 
 // Why a relay message connection carries no traffic; None while it is bound and open.
@@ -14,7 +16,8 @@ internal sealed class RelayMessageClosedException(RelayMessageClose reason)
 }
 
 internal sealed record RelayMessageResult(Guid Request, string? Host, string? State, string? Error, string? Reason);
-internal sealed record RelayMessageDelivery(Guid Request, string Session, string SenderHost, string Principal, byte[] Capsule);
+// AcceptedAt (unix seconds) is when the relay first accepted the put; O1 bounds the sender's envelope by it.
+internal sealed record RelayMessageDelivery(Guid Request, string Session, string SenderHost, string Principal, byte[] Capsule, long AcceptedAt);
 
 // One signed-in relay socket's message controls: RelayClient, or a fake in tests. Only message-*
 // controls go through it; nothing here reaches the test-only raw send or Unhandled.
@@ -97,13 +100,20 @@ internal sealed class RelayMessageConnection(string account, string device,
         return RelayMessageClose.None;
     }
 
-    public Task<RelayMessageResult> PutAsync(Guid request, string host, string session, string principal, byte[] capsule, CancellationToken ct = default)
+    // roleId and epoch (#6866, roleSendV1): a role-addressed put the relay admits through its seat store before queuing it. Send them
+    // only to a relay that offers roleSendV1; without them the frame is exactly the unaddressed put.
+    public Task<RelayMessageResult> PutAsync(Guid request, string host, string session, string principal, byte[] capsule, CancellationToken ct = default,
+        string? roleId = null, int epoch = 0, string? holder = null)
     {
+        if (roleId is not null && (!Guid.TryParseExact(roleId, "D", out _) || epoch < 1 || FleetSessionId.ForNode(holder, session) is null))
+        { throw new ArgumentException("a role put needs a role id, an epoch from 1 and the full session id of its node"); }
         if (request == Guid.Empty || !Wire.IsDeviceId(host)) { throw new ArgumentException("not a request to a device id"); }
         if (!Named(session) || !Named(principal)) { throw new ArgumentException("no session or principal, or too long"); }
         if (capsule.Length > DurableMessageCapsule.MaxBytes) { throw new ArgumentException("capsule too large", nameof(capsule)); }
         host = host.ToLowerInvariant();
-        return RequestAsync(request, host, new { t = "message-put", request, host, session, principal, capsule = Convert.ToBase64String(capsule) }, ct);
+        var encoded = Convert.ToBase64String(capsule);
+        return RequestAsync(request, host, roleId is null ? new { t = "message-put", request, host, session, principal, capsule = encoded }
+            : new { t = "message-put", request, host, session, principal, capsule = encoded, roleId, epoch, holder }, ct);
     }
 
     // The relay answers a subscribe with no request id or host.
@@ -173,9 +183,10 @@ internal sealed class RelayMessageConnection(string account, string device,
             || !string.Equals(Text(frame, "host"), device, StringComparison.OrdinalIgnoreCase)
             || Text(frame, "session") is not { } session || !Named(session) || Text(frame, "principal") is not { } principal || !Named(principal)
             || Text(frame, "senderHost") is not { } sender || !Wire.IsDeviceId(sender)
-            || capsule is null || capsule.Length > MaxEncodedCapsule || !Convert.TryFromBase64String(capsule, buffer, out var length))
+            || capsule is null || capsule.Length > MaxEncodedCapsule || !Convert.TryFromBase64String(capsule, buffer, out var length)
+            || !frame.TryGetProperty("acceptedAt", out var a) || a.ValueKind != JsonValueKind.Number || !a.TryGetInt64(out var acceptedAt) || acceptedAt <= 0)
         { return null; }
-        return new(request, session, sender.ToLowerInvariant(), principal, buffer[..length]);
+        return new(request, session, sender.ToLowerInvariant(), principal, buffer[..length], acceptedAt);
     }
 
     // Unbinds the socket (only `only`, when given), fails every waiting request and closes it.

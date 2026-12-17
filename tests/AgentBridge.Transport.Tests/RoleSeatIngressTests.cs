@@ -58,7 +58,9 @@ public sealed class RoleSeatIngressTests
     public async Task Pending_devices_wrong_kinds_and_foreign_sessions_are_refused_before_any_effect()
     {
         Assert.Equal("needs-device-approval", Error(await Send("pwa", Message("seat-read"), pending: true)));
-        Assert.Equal("not-allowed", Error(await Send("host", Message("seat-open", new { roleId = Seat, roleClass = "builder" }))));
+        // Hosts open catalog seats at launch (owner, Dec 12); closing stays a person action.
+        Assert.Equal("not-allowed", Error(await Send("host", Message("seat-close", new { roleId = Seat, final = false }))));
+        Assert.Null(Error(await Send("host", Message("seat-open", new { roleId = Seat, roleClass = "builder" }))));
         Assert.Null(Error(await Send("pwa", Message("seat-open", new { roleId = Seat, roleClass = "builder" }), device: "phone-1")));
         Assert.Equal("not-allowed", Error(await Send("pwa", Claim(0), device: "phone-1")));
         Assert.Equal("needs-device-approval", Error(await Send("host", Claim(0), pending: true)));
@@ -169,5 +171,47 @@ public sealed class RoleSeatIngressTests
         var reply = await Send("pwa", Message("seat-read", new { roleId = Seat }), device: "phone-1");
         Assert.Equal("not-allowed", Error(reply));
         Assert.False(reply.TryGetProperty("seat", out var seat) && seat.ValueKind != JsonValueKind.Null);
+    }
+
+    // #6865 slice 3: the custody messages. Reads are any admitted device's; changes are the publishing host's, for the seat's
+    // current binding, and every reply (refusals included) is a custody-result carrying custody state only.
+    static readonly object Pr = new { kind = "pr", provider = "github", repository = "danswett/agent-bridge", number = 6865 };
+    JsonElement Custody(string t, long revision = 0, object? subject = null, string session = A, int epoch = 1) =>
+        Message(t, new { roleClass = "builder", subject = subject ?? Pr, roleId = Seat, epoch, holderSessionId = session, activationId = ActA, revision });
+
+    [Fact]
+    public async Task A_publishing_host_assigns_renews_and_releases_custody_and_readers_see_only_custody_state()
+    {
+        Assert.Null(Error(await Send("host", Message("seat-open", new { roleId = Seat, roleClass = "builder" }))));
+        Assert.Null(Error(await Send("host", Claim(0))));
+        var assigned = await Send("host", Custody("custody-assign"));
+        Assert.Equal(("custody-result", (string?)null, 1L), (assigned.GetProperty("t").GetString(), Error(assigned), assigned.GetProperty("custody").GetProperty("revision").GetInt64()));
+        Assert.Null(Error(await Send("host", Custody("custody-renew", revision: 1))));
+        var read = await Send("pwa", Message("custody-read", new { roleClass = "builder", subject = Pr }), device: "phone-1");
+        Assert.Equal(("assigned", Seat, "assigned"), (read.GetProperty("outcome").GetString(), read.GetProperty("custody").GetProperty("roleId").GetString(),
+            read.GetProperty("custody").GetProperty("state").GetString()));
+        Assert.Equal(6865, read.GetProperty("custody").GetProperty("subject").GetProperty("number").GetInt32());
+        Assert.DoesNotContain("host-a", read.GetRawText());
+        Assert.DoesNotContain(A, read.GetRawText());
+        Assert.Null(Error(await Send("host", Custody("custody-release", revision: 1))));
+        Assert.Equal("noMatch", (await Send("app", Message("custody-read", new { roleClass = "builder", subject = Pr }), device: "laptop")).GetProperty("outcome").GetString());
+    }
+
+    [Fact]
+    public async Task Custody_changes_are_refused_for_people_other_hosts_bad_subjects_and_pending_devices()
+    {
+        Assert.Null(Error(await Send("host", Message("seat-open", new { roleId = Seat, roleClass = "builder" }))));
+        Assert.Null(Error(await Send("host", Claim(0))));
+        Assert.Equal("not-allowed", Error(await Send("pwa", Custody("custody-assign"), device: "phone-1")));
+        published.Add(("host-b", A)); // another host publishing the same session id did not claim the seat
+        Assert.Equal("stale", Error(await Send("host", Custody("custody-assign"), device: "host-b")));
+        Assert.Equal("not-allowed", Error(await Send("host", Custody("custody-assign"), device: "host-c")));
+        foreach (var subject in new object[] { new { kind = "pr", provider = "github", repository = "danswett/agent-bridge", number = 0 },
+            new { kind = "lane", @namespace = "roster", key = "seats", number = 1 }, new { kind = "title", text = "Fix it" }, "pr" })
+        { Assert.Equal("bad-request", Error(await Send("host", Custody("custody-assign", subject: subject)))); }
+        var pending = await Send("host", Custody("custody-assign"), pending: true);
+        Assert.Equal(("custody-result", "needs-device-approval"), (pending.GetProperty("t").GetString(), Error(pending)));
+        removed.Add("host-a");
+        Assert.Equal(("custody-result", "not-allowed"), ((await Send("host", Custody("custody-assign"))).GetProperty("t").GetString(), Error(await Send("host", Custody("custody-assign")))));
     }
 }
