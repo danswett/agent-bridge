@@ -12,7 +12,7 @@ using Xunit;
 // AnswerService into a fake injector that plays the CLI: it writes what the session would
 // record into the transcript. Real keys into a real console are InjectorIntegrationTests.
 [Trait("Category", "Network")]
-public sealed class AnswerFlowTests : IAsyncLifetime
+public abstract class AnswerFlowTests : IAsyncLifetime
 {
     const string Id = "88888888-8888-4888-8888-888888888888";
     static readonly TimeSpan Patience = TimeSpan.FromSeconds(10);
@@ -55,20 +55,24 @@ public sealed class AnswerFlowTests : IAsyncLifetime
 
     // resume: a form left part answered is finished, or reset, as a host does (ResumeWait); off,
     // it is left as it was, which the tests of a form stopped partway look at.
-    AnswerService Answerer(bool platform = true, bool remoteApproval = true, TimeProvider? time = null, bool resume = false, TimeSpan? resumeWait = null, DeliveryGate? gate = null) => new(source, f.Processes, probe, new NoGuard(), injector, new AnswerOptions
+    AnswerService Answerer(bool platform = true, bool remoteApproval = true, TimeProvider? time = null, bool resume = false, TimeSpan? resumeWait = null, DeliveryGate? gate = null, Action<string>? onLog = null)
     {
-        CopilotHome = f.CopilotHome,
-        PlatformSupported = platform,
-        CopilotRemoteApproval = remoteApproval,
-        ConfirmTimeout = TimeSpan.FromSeconds(2),
-        PollInterval = TimeSpan.FromMilliseconds(25),
-        Time = time ?? TimeProvider.System,
-        ResumeWait = resume ? resumeWait ?? TimeSpan.FromSeconds(2) : TimeSpan.Zero,
-        ResumePoll = TimeSpan.FromMilliseconds(50),
-        ResetWait = TimeSpan.FromMilliseconds(1500),
-        FormRecheck = resume ? TimeSpan.FromMilliseconds(300) : TimeSpan.FromSeconds(2),
-        WordsWait = resume ? TimeSpan.FromMilliseconds(500) : TimeSpan.FromSeconds(3),
-    }, m => { lock (logged) { logged.Add(m); } }, gate);
+        injector.Time = time ?? TimeProvider.System;
+        return new(source, f.Processes, probe, new NoGuard(), injector, new AnswerOptions
+        {
+            CopilotHome = f.CopilotHome,
+            PlatformSupported = platform,
+            CopilotRemoteApproval = remoteApproval,
+            ConfirmTimeout = TimeSpan.FromSeconds(2),
+            PollInterval = TimeSpan.FromMilliseconds(25),
+            Time = injector.Time,
+            ResumeWait = resume ? resumeWait ?? TimeSpan.FromSeconds(2) : TimeSpan.Zero,
+            ResumePoll = TimeSpan.FromMilliseconds(50),
+            ResetWait = TimeSpan.FromMilliseconds(1500),
+            FormRecheck = resume ? TimeSpan.FromMilliseconds(300) : TimeSpan.FromSeconds(2),
+            WordsWait = resume ? TimeSpan.FromMilliseconds(500) : TimeSpan.FromSeconds(3),
+        }, m => { lock (logged) { logged.Add(m); } onLog?.Invoke(m); }, gate);
+    }
 
     // What the answer service logged, for its timing lines.
     readonly List<string> logged = [];
@@ -85,11 +89,18 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     string Recorded(string id, object content) =>
         Copilot.Event("human_response.recorded", new { toolCallId = id, requestId = "r", actor = "human_response", response = new { responseKind = "ask_user", content } }, second++);
 
-    async Task<SecureChannel> OpenAsync()
-    {
-        await client.Relay.WaitForPeerAsync(p => p.Id == host.Id, Patience);
-        return await client.Hub.OpenAsync(host.Id);
-    }
+    // Each end sees the other before the handshake, and the handshake is then decided by the
+    // channel's own signal: ready, or failed (undeliverable, the peer gone, the relay ended). The
+    // hub's 15 s default was a clock a loaded windows-latest runner outlasted with nothing failed
+    // (#5392); HandshakeGuard only stops a hang, with what each end saw.
+    Task<SecureChannel> OpenAsync() => ReplyChannel.OpenAsync(
+        () => client.Relay.WaitForPeerAsync(p => p.Id == host.Id, Patience),
+        () => host.Relay.WaitForPeerAsync(p => p.Id == client.Id, Patience),
+        () => client.Hub.OpenAsync(host.Id, HandshakeGuard),
+        () => $"client sees host {client.Relay.Presence.Any(p => p.Id == host.Id)}, relay {client.Relay.Completion.Status}, channels {client.Hub.ChannelCount}; "
+            + $"host sees client {host.Relay.Presence.Any(p => p.Id == client.Id)}, relay {host.Relay.Completion.Status}, channels {host.Hub.ChannelCount}");
+
+    static readonly TimeSpan HandshakeGuard = TimeSpan.FromMinutes(2);
 
     static async Task<(string Outcome, string? Reason)> AnswerAsync(SecureChannel ch, object fields, string? request = null, string question = "q1")
     {
@@ -105,6 +116,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         return [.. hello.GetProperty("result").GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()!)];
     }
 
+    public sealed partial class Early : AnswerFlowTests
+    {
     [Fact]
     public async Task Hello_offers_answering_only_while_agent_ha_bridge_is_not_running_asked_afresh_each_time()
     {
@@ -280,7 +293,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         var ch = await OpenAsync();
 
         var first = AnswerAsync(ch, new { pick = "b" });
-        await HostWait.UntilAsync(() => injector.Attempts.Count == 1, "the first answer to start typing", Patience);
+        await injector.Started.Task.WaitAsync(Patience);
         var second = await AnswerAsync(ch, new { pick = "c" });
         release.SetResult();
 
@@ -297,20 +310,26 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Fixture.Append(other, Copilot.User("go", 1), Ask("r1", 2));
         f.Processes.Run(AgentKind.Copilot, 200);
         await source.RefreshAsync();
-        var release = new TaskCompletionSource();
+        var gate = new DeliveryGate { TypingQueued = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+        Serve(Answerer(gate: gate));
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         injector.Gate = release.Task;
         injector.OnInject = () => Fixture.Append(events, Recorded("q1", new { pick = "b" }));
         var ch = await OpenAsync();
 
         var first = AnswerAsync(ch, new { pick = "b" });
-        await HostWait.UntilAsync(() => injector.Attempts.Count == 1, "the first answer to start typing", Patience);
+        await injector.Started.Task.WaitAsync(Patience);
         var waiting = ch.RequestAsync(Ops.SessionAnswer, new { id = Second, question = "r1", request = Guid.NewGuid().ToString(), fields = new { pick = "a" } });
-        await Task.Delay(300);
-        // Only one answer is typed at a time, and the second session's question is answered
-        // at the machine while it waits.
-        Assert.Single(injector.Attempts);
-        Fixture.Append(other, Recorded("r1", new { pick = "c" }));
-        release.SetResult();
+        try
+        {
+            await gate.TypingQueued.Task.WaitAsync(Patience);
+            // Only one answer is typed at a time, and the second session's question is answered
+            // at the machine while it waits.
+            Assert.Single(injector.Attempts);
+            Assert.False(waiting.IsCompleted);
+            Fixture.Append(other, Recorded("r1", new { pick = "c" }));
+        }
+        finally { release.TrySetResult(); }
 
         Assert.Equal("delivered", (await first).Outcome);
         var result = (await waiting).GetProperty("result");
@@ -340,7 +359,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         injector.Gate = release.Task;
         injector.OnInject = () => Fixture.Append(events, Recorded("q1", new { pick = "b" }));
         var first = AnswerAsync(ch, new { pick = "b" });
-        await HostWait.UntilAsync(() => injector.Attempts.Count == 1, "the first answer to start typing", Patience);
+        await injector.Started.Task.WaitAsync(Patience);
         var busyId = Guid.NewGuid().ToString();
         Assert.Equal("busy", (await AnswerAsync(ch, new { pick = "c" }, busyId)).Outcome);
         release.SetResult();
@@ -360,7 +379,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         var request = Guid.NewGuid().ToString();
 
         var first = AnswerAsync(ch, new { pick = "b" }, request);
-        await HostWait.UntilAsync(() => injector.Attempts.Count == 1, "the answer to start typing", Patience);
+        await injector.Started.Task.WaitAsync(Patience);
         // Resent while the first is still being typed, then again on a new channel after.
         var during = AnswerAsync(ch, new { pick = "b" }, request);
         release.SetResult();
@@ -370,6 +389,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Equal("delivered", (await during).Outcome);
         Assert.Equal("delivered", again.Outcome);
         Assert.Single(injector.Plans);
+    }
     }
 
     // ---- a field that opens with its default typed in (#662) ----
@@ -394,6 +414,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         injector.OnInject = () => { if (Enters() == 2) { Fixture.Append(events, Recorded("q2", recorded)); } };
     }
 
+    public sealed partial class Early : AnswerFlowTests
+    {
     // Owner decision (Nov 23): a required multi-select needs at least one choice, for Copilot as for every agent. The
     // shared check refuses the empty list before any key is planned, so nothing is typed and the question stays open.
     [Fact]
@@ -446,7 +468,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         var request = Guid.NewGuid().ToString();
 
         var first = AnswerAsync(ch, new { pick = "a", days = 3 }, request, "q2");
-        await HostWait.UntilAsync(() => injector.Attempts.Count == 1, "the answer to start typing", Patience);
+        await injector.Started.Task.WaitAsync(Patience);
         var during = AnswerAsync(ch, new { pick = "a", days = 3 }, request, "q2");
         release.SetResult();
         var again = await AnswerAsync(await OpenAsync(), new { pick = "a", days = 3 }, request, "q2");
@@ -457,6 +479,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Equal(3, injector.Attempts.Count);
         // Left as it opened: the 3 is never typed, which would make it 33.
         Assert.DoesNotContain(injector.Plans, p => p.Plan.Sends.Any(s => s.Text.Contains('3')));
+    }
     }
 
     // ---- a form's words and their Enter (#467) ----
@@ -545,6 +568,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         },
     })).Form!;
 
+    public sealed partial class Early : AnswerFlowTests
+    {
     [Fact]
     public void A_text_box_in_the_prompt_frame_with_nothing_in_it_is_untouched_and_holds_the_words_once_they_are_drawn()
     {
@@ -617,6 +642,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Equal(0, injector.Plans.Count(p => IsEscape(p.Plan)));
         Assert.Contains("resume=left resumes=0", await AttemptLineAsync());
     }
+    }
 
     // Copilot CLI 1.0.105's ask_user form (cli-main.js `MIo`, `Uxn`, `Ft`) at field `at`: its
     // heading and question between two rules, a tab bar naming every field when there is more
@@ -675,6 +701,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     // as they are typed.
     void DrawsWords() => injector.Screen = () => FormScreen(Picked(), WordsTyped(), moved: Moved());
 
+    public sealed partial class Early : AnswerFlowTests
+    {
     [Fact]
     public async Task A_forms_words_the_CLI_is_slow_to_draw_get_their_Enter_only_once_they_show_on_its_screen()
     {
@@ -755,6 +783,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Equal("delivered", result.GetProperty("outcome").GetString());
         Assert.True(HasEnterOnly(injector.Plans[^1].Plan));
     }
+    }
 
     // A form of one text field titled "Data", whose box shows `typed`, and with `elsewhere` a
     // row above the form, where the session's own output is.
@@ -771,6 +800,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     static List<string> DataScreen(string typed, string? elsewhere = null) =>
         [.. elsewhere is null ? Array.Empty<string>() : [elsewhere], .. Framed("Notes?", ["Data"], 0, Input(typed), colon: false)];
 
+    public sealed partial class Early : AnswerFlowTests
+    {
     [Fact]
     public async Task Words_are_looked_for_in_the_field_they_are_typed_into_not_across_the_rows_beside_it()
     {
@@ -860,6 +891,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Contains("not submitted", result.GetProperty("reason").GetString());
         Assert.Equal(("ae", false), (Assert.Single(Assert.Single(injector.Plans).Plan.Sends).Text, injector.Plans[0].Plan.Sends[0].Enter));
     }
+    }
 
     // ---- Other words in a lone option list (#510 review, Trust on 5c1d5147) ----
 
@@ -874,6 +906,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         ? ["    a", "    b", "    c", "  ❯ Other (type your answer below)"]
         : ["  ❯ a", "    b", "    c", "    Other (type your answer)"]);
 
+    public sealed partial class Early : AnswerFlowTests
+    {
     [Theory]
     [InlineData("Type your answer...")]
     [InlineData("")]
@@ -914,6 +948,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     [Fact]
     public async Task A_list_that_repaints_before_it_takes_its_Enter_is_not_taken_for_the_field_the_words_go_to()
     {
+        await using var clock = new PollClock();
+        Serve(Answerer(time: clock));
         // A busy CLI moves the caret at once, and takes the Enter that commits the option well
         // after. The text field it then shows has a hint reading like the words: counted while
         // the list was still up, the hint alone would pass for the words, and their Enter go
@@ -922,12 +958,12 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         var fieldAt = DateTime.MaxValue;
         var drawAt = DateTime.MaxValue;
         injector.Shows = $"❯ {Feedback}";
-        injector.Screen = () => FormScreen(DateTime.UtcNow >= fieldAt, DateTime.UtcNow >= drawAt, moved: Moved(), hint: $"e.g. {Feedback}");
+        injector.Screen = () => FormScreen(clock.GetUtcNow().UtcDateTime >= fieldAt, clock.GetUtcNow().UtcDateTime >= drawAt, moved: Moved(), hint: $"e.g. {Feedback}");
         injector.OnInject = () =>
         {
             var plan = injector.Plans[^1].Plan;
-            if (fieldAt == DateTime.MaxValue && plan.Sends.Any(s => s.Enter)) { fieldAt = DateTime.UtcNow.AddMilliseconds(300); }
-            if (plan.Sends.Any(s => s.Text == Feedback)) { drawAt = DateTime.UtcNow.AddMilliseconds(400); }
+            if (fieldAt == DateTime.MaxValue && plan.Sends.Any(s => s.Enter)) { fieldAt = clock.GetUtcNow().UtcDateTime.AddMilliseconds(300); }
+            if (plan.Sends.Any(s => s.Text == Feedback)) { drawAt = clock.GetUtcNow().UtcDateTime.AddMilliseconds(400); }
             if (Submits(plan)) { Fixture.Append(events, Recorded("q2", FormAnswer)); }
         };
         var ch = await OpenAsync();
@@ -1079,6 +1115,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         // Nothing after the words.
         Assert.Contains(injector.Plans[^1].Plan.Sends, s => s.Text == Feedback);
     }
+    }
 
     // ---- every key held to the screen it was planned on (sec-510) ----
 
@@ -1089,7 +1126,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     {
         var field = 0;
         var typed = "";
-        var now = DateTime.UtcNow;
+        var now = injector.Time.GetUtcNow().UtcDateTime;
         lock (injector.Plans)
         {
             for (var i = 0; i < injector.Plans.Count; i++)
@@ -1143,6 +1180,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
 
     static bool HeldTo(KeyPlan plan, string text) => plan.Sends[0].Expect is { } rows && rows.Any(r => r.Text.Contains(text, StringComparison.Ordinal));
 
+    public sealed partial class Early : AnswerFlowTests
+    {
     [Fact]
     public async Task A_permission_prompt_opening_after_the_words_show_gets_no_Enter_and_the_answer_is_typed_not_recorded()
     {
@@ -1168,10 +1207,13 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         // Nothing went after the words.
         Assert.Contains(injector.Plans[^1].Plan.Sends, s => s.Text == Feedback);
     }
+    }
 
     // Each of the form's four writes in turn: the list's keys, its Enter, the words, their Enter.
     public static TheoryData<int> FormWrites => [0, 1, 2, 3];
 
+    public sealed partial class Early : AnswerFlowTests
+    {
     [Theory]
     [MemberData(nameof(FormWrites))]
     public async Task A_permission_prompt_in_rows_the_console_gains_after_the_last_read_gets_none_of_the_write_held_above_it(int write)
@@ -1251,6 +1293,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     [Fact]
     public async Task The_second_of_two_text_fields_waits_for_the_form_to_move_on_before_its_words_go()
     {
+        await using var clock = new PollClock();
+        Serve(Answerer(time: clock));
         // A busy CLI takes the first field's Enter a while after it went: read at once, the screen
         // still shows the first field, and the second field's words would be held to it.
         var answer = new { one = "first words to type", two = "second words to type" };
@@ -1391,6 +1435,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     [Fact]
     public async Task A_list_after_words_goes_on_its_own_held_to_the_list_never_with_the_words_Enter()
     {
+        await using var clock = new PollClock();
+        Serve(Answerer(time: clock));
         var answer = new { note = Feedback, pick = "c" };
         string[] names = ["note", "pick"];
         await AskFieldsAsync(new { note = new { type = "string" }, pick = new { type = "string", @enum = new[] { "a", "b", "c" } } }, 2, answer);
@@ -1505,9 +1551,12 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Contains("could not read the session's screen", reason);
         Assert.Empty(injector.Attempts);
     }
+    }
 
     // ---- a single field, held to the form like any other (#510 review) ----
 
+    public sealed partial class Early : AnswerFlowTests
+    {
     [Theory]
     // What is inside the form reading like a permission prompt's row is the form's own: an
     // option labelled "1. Yes", or the words "1. Yes" typed into a field.
@@ -1725,6 +1774,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Contains(shows == "boxed" ? "permission prompt" : "no longer showed the question's form", reason);
         Assert.Empty(injector.Attempts);
     }
+    }
 
     // The answer-attempt line the answer logged (CopilotAnswerTrace).
     async Task<string> AttemptLineAsync()
@@ -1734,6 +1784,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         lock (logged) { return Assert.Single(logged, Mine); }
     }
 
+    public sealed partial class Early : AnswerFlowTests
+    {
     [Theory]
     // Copilot CLI 1.0.105 breaks a question's line wherever Unicode line breaking allows: after a
     // hyphen, as the question refused all morning was (#1123), inside a word too long for its
@@ -1761,6 +1813,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Equal("delivered", result.GetProperty("outcome").GetString());
         Assert.Equal(3, Enters());
         Assert.Contains("rereads=0 steady=yes", (await AttemptLineAsync()));
+    }
     }
 
     // The six fields of a form refused live at its first read (#1123): titles too
@@ -1834,6 +1887,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         return $"{(s > 0 ? "\u2190 " : "")}{shown}{(e < labels.Length ? " \u2192" : "")}  ";
     }
 
+    public sealed partial class Early : AnswerFlowTests
+    {
     [Theory]
     // In colour, and with the field being answered in the bar's brackets where colour is
     // unavailable.
@@ -1886,6 +1941,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Equal("delivered", result.GetProperty("outcome").GetString());
         Assert.Equal(6, Enters());
     }
+    }
 
     // The nine-field card of #1554, refused live at 13:10 PT with "titles are too long": titles
     // of 40 to 80 characters, so the bar shows a few of them at a time in any console.
@@ -1898,6 +1954,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         "9. Anything else the owner wants asked before the work starts?",
     ];
 
+    public sealed partial class Early : AnswerFlowTests
+    {
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1982,6 +2040,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Equal("delivered", result.GetProperty("outcome").GetString());
         Assert.Equal(3, Enters());
     }
+    }
 
     // A form taller than its window, as Copilot CLI drew one in a 120 by 30 console on node-c, read
     // with agent-bridge-injector --screen (#1123, #1193): a question of twelve long paragraphs
@@ -2001,6 +2060,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         notes = new { type = "string", title = "Notes" },
     }, 3, new { approach = "second", proceed = true, notes = "Go" }, TallMessage);
 
+    public sealed partial class Late : AnswerFlowTests
+    {
     [Fact]
     public async Task A_form_taller_than_the_sessions_window_is_answered_using_its_event_stream()
     {
@@ -2086,6 +2147,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Empty(injector.Attempts);
         Assert.Contains("check=bar@", (await AttemptLineAsync()));
     }
+    }
 
     // A three-field form refused live on Copilot CLI 1.0.106 at 120 columns (#1123): titles
     // of full sentences, each longer than the bar's row on its own.
@@ -2127,6 +2189,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         return ["licence", "signing", "support"];
     }
 
+    public sealed partial class Late : AnswerFlowTests
+    {
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -2288,13 +2352,15 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     [Fact]
     public async Task A_form_read_mid_redraw_is_read_again_and_its_answer_goes_once_it_shows()
     {
+        await using var clock = new PollClock();
+        Serve(Answerer(time: clock));
         // Streaming output redraws the screen: read in the middle of it, the form had no bottom
         // rule yet, and that one read refused the answer (#1123). Read again, it shows.
         DateTime? first = null;
         injector.Screen = () =>
         {
-            first ??= DateTime.UtcNow;
-            return DateTime.UtcNow - first < TimeSpan.FromMilliseconds(300) ? [.. WhichOne.Take(WhichOne.Count - 3)] : WhichOne;
+            first ??= clock.GetUtcNow().UtcDateTime;
+            return clock.GetUtcNow().UtcDateTime - first < TimeSpan.FromMilliseconds(300) ? [.. WhichOne.Take(WhichOne.Count - 3)] : WhichOne;
         };
         injector.OnInject = () => { if (Enters() == 1) { Fixture.Append(events, Recorded("q1", new { pick = "b" })); } };
         var ch = await OpenAsync();
@@ -2378,6 +2444,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Single(injector.Refused);
         Assert.Equal(1, Enters());
     }
+    }
 
     sealed class SkewClock : TimeProvider
     {
@@ -2386,6 +2453,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         public override long GetTimestamp() => base.GetTimestamp() + Interlocked.Read(ref skew);
     }
 
+    public sealed partial class Late : AnswerFlowTests
+    {
     [Fact]
     public async Task A_field_drawn_differently_when_its_Enter_was_refused_gets_no_Enter()
     {
@@ -2490,9 +2559,12 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Contains("permission prompt", reason);
         Assert.Empty(injector.Attempts);
     }
+    }
 
     // ---- the checks between writes (Copilot review 5783440771) ----
 
+    public sealed partial class Late : AnswerFlowTests
+    {
     [Fact]
     public async Task A_delegates_question_asked_between_writes_stops_the_answer_though_its_form_reads_the_same()
     {
@@ -2515,6 +2587,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Contains("asked another question", result.GetProperty("reason").GetString());
         Assert.Single(injector.Plans);
     }
+    }
 
     // A delegate's ask reading exactly as q2's form does.
     static string DelegateAsk(string id, int s) => Copilot.ToolStart(id, "ask_user", new
@@ -2527,6 +2600,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         },
     }, s, "helper");
 
+    public sealed partial class Late : AnswerFlowTests
+    {
     [Fact]
     public async Task A_delegates_question_already_waiting_at_the_first_key_is_refused_with_nothing_typed()
     {
@@ -2571,19 +2646,25 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Fixture.Append(other, Copilot.User("go", 1), Ask("r1", 2));
         f.Processes.Run(AgentKind.Copilot, 200);
         await source.RefreshAsync();
-        var release = new TaskCompletionSource();
+        var gate = new DeliveryGate { TypingQueued = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+        Serve(Answerer(gate: gate));
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         injector.Gate = release.Task;
         injector.OnInject = () => Fixture.Append(events, Recorded("q1", new { pick = "b" }));
         var ch = await OpenAsync();
 
         var first = AnswerAsync(ch, new { pick = "b" });
-        await HostWait.UntilAsync(() => injector.Attempts.Count == 1, "the first answer to start typing", Patience);
+        await injector.Started.Task.WaitAsync(Patience);
         var waiting = ch.RequestAsync(Ops.SessionAnswer, new { id = Second, question = "r1", request = Guid.NewGuid().ToString(), fields = new { pick = "a" } });
-        await Task.Delay(300);
-        Fixture.Append(other, Copilot.ToolStart("r9", "ask_user", new { message = "Which one?", requestedSchema = new { properties = new { pick = new { type = "string", @enum = new[] { "a", "b", "c" } } } } }, 3, "helper"));
-        await source.RefreshAsync();
-        Assert.True(source.Get(Second)?.Question is { Id: "r1", AnswerAtMachine: true });
-        release.SetResult();
+        try
+        {
+            await gate.TypingQueued.Task.WaitAsync(Patience);
+            Assert.False(waiting.IsCompleted);
+            Fixture.Append(other, Copilot.ToolStart("r9", "ask_user", new { message = "Which one?", requestedSchema = new { properties = new { pick = new { type = "string", @enum = new[] { "a", "b", "c" } } } } }, 3, "helper"));
+            await source.RefreshAsync();
+            Assert.True(source.Get(Second)?.Question is { Id: "r1", AnswerAtMachine: true });
+        }
+        finally { release.TrySetResult(); }
 
         Assert.Equal("delivered", (await first).Outcome);
         Assert.Equal("refused", (await waiting).GetProperty("result").GetProperty("outcome").GetString());
@@ -2727,6 +2808,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Contains("replaced or cut short", result.GetProperty("reason").GetString());
         Assert.Single(injector.Plans);
     }
+    }
 
     // ---- the form's own heading, never a row of it that reads the same (Copilot 4478963305) ----
 
@@ -2743,6 +2825,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         }
     }
 
+    public sealed partial class Late : AnswerFlowTests
+    {
     [Theory]
     // Highlighted as the form opens, it reads like the heading only once the walk has moved off
     // it: counted then, the Enter was withheld from a part-typed list.
@@ -2845,9 +2929,12 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.True(HasEnterOnly(injector.Plans[^1].Plan));
         Assert.DoesNotContain(injector.Plans, p => p.Plan.Sends.Any(s => s.Text == Feedback));
     }
+    }
 
     // ---- the form, at the field the keys are for, before they are bound (#510 review) ----
 
+    public sealed partial class Late : AnswerFlowTests
+    {
     [Fact]
     public async Task A_permission_prompt_that_opens_before_a_lists_Enter_with_nothing_in_the_transcript_gets_no_Enter()
     {
@@ -3023,6 +3110,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Contains(injector.Refused, p => p.Sends.Any(s => s.Text == Feedback));
         Assert.DoesNotContain(injector.Plans, p => p.Plan.Sends.Any(s => s.Text == Feedback));
     }
+    }
 
     // ---- the timing line of an answer typed in parts ----
 
@@ -3049,6 +3137,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
             typed.Success ? long.Parse(typed.Groups["t"].Value, System.Globalization.CultureInfo.InvariantCulture) : null);
     }
 
+    public sealed partial class Late : AnswerFlowTests
+    {
     [Fact]
     public async Task A_form_typed_in_parts_logs_one_injection_from_its_first_key_to_its_last_and_typed_only_once_at_the_end()
     {
@@ -3112,6 +3202,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.True(timings.TryGetProperty("recorded", out _), timings.GetRawText());
         Assert.True(timings.TryGetProperty("confirmed", out _), timings.GetRawText());
     }
+    }
 
     // A transcript line as Copilot writes it now, so its time falls after the request's.
     static string NowStamped(string line)
@@ -3121,6 +3212,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         return node.ToJsonString();
     }
 
+    public sealed partial class Late : AnswerFlowTests
+    {
     [Fact]
     public async Task An_answer_with_words_is_not_typed_at_all_into_a_screen_the_host_cannot_read()
     {
@@ -3190,6 +3283,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     [Fact]
     public async Task A_late_completion_found_before_its_structured_answer_waits_for_it_and_one_resend_is_delivered()
     {
+        await using var clock = new PollClock();
+        Serve(Answerer(time: clock));
         // A reconnect's resend finds the call's completion (its rendering) first, and the
         // structured answer written a moment after: one resend reconciles it (Copilot 4479319436).
         await AskFormAsync();
@@ -3199,9 +3294,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Equal("typed", Stage(await AnswerResultAsync(ch, FormAnswer, request)));
 
         Fixture.Append(events, Copilot.ToolDone("q2", second++));
-        var late = Task.Delay(300).ContinueWith(_ => Fixture.Append(events, Recorded("q2", FormAnswer)), TaskScheduler.Default);
+        clock.OnNextWait(() => Fixture.Append(events, Recorded("q2", FormAnswer)));
         var again = await AnswerResultAsync(await OpenAsync(), FormAnswer, request);
-        await late;
 
         Assert.Equal("delivered", again.GetProperty("outcome").GetString());
     }
@@ -3318,6 +3412,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         injector.Result = new InjectionResult(InjectionStatus.NothingTyped, "the session runs as administrator");
         Assert.Equal(("refused", "the session runs as administrator"), await AnswerAsync(ch, new { pick = "b" }, question: "q2"));
     }
+    }
 
     // ---- a form left part answered: finished from where it stopped, or reset (#1123) ----
 
@@ -3352,6 +3447,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     // The first pass logs this as it stops with a field held before its Enter, just before it waits to resume.
     bool FirstPassStopped() { lock (logged) { return logged.Any(l => l.Contains("held before its Enter", StringComparison.Ordinal)); } }
 
+    public sealed partial class Late : AnswerFlowTests
+    {
     [Fact]
     public async Task A_part_answered_form_is_finished_from_the_field_it_stopped_at_once_the_screen_shows_it_there_again()
     {
@@ -3380,17 +3477,18 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     [Fact]
     public async Task Words_typed_but_not_submitted_get_only_their_Enter_on_resume_and_are_never_typed_again()
     {
-        Serve(Answerer(resume: true));
+        await using var clock = new PollClock();
+        Serve(Answerer(time: clock, resume: true));
         await AskFormAsync();
         // A busy CLI draws the words well after WordsWait: the first pass leaves them without
         // their Enter, and the resume finds them there.
         var drawAt = DateTime.MaxValue;
         injector.OnInject = () =>
         {
-            if (injector.Plans[^1].Plan.Sends.Any(s => s.Text == Feedback)) { drawAt = DateTime.UtcNow.AddMilliseconds(1000); }
+            if (injector.Plans[^1].Plan.Sends.Any(s => s.Text == Feedback)) { drawAt = clock.GetUtcNow().UtcDateTime.AddMilliseconds(1000); }
             if (Enters() == 2) { Fixture.Append(events, Recorded("q2", FormAnswer)); }
         };
-        injector.Screen = () => FormScreen(Picked(), WordsTyped() && DateTime.UtcNow >= drawAt, moved: Moved());
+        injector.Screen = () => FormScreen(Picked(), WordsTyped() && clock.GetUtcNow().UtcDateTime >= drawAt, moved: Moved());
         var ch = await OpenAsync();
 
         var result = await AnswerResultAsync(ch, FormAnswer, Guid.NewGuid().ToString());
@@ -3420,10 +3518,13 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         // The resume never even tried the screen (Showing): only the first pass gave up on it.
         Assert.True(GaveUp() <= 1, $"gave up on the screen {GaveUp()} times");
     }
+    }
 
     // How often the host gave up on the screen as not the form at the field its keys were for.
     int GaveUp() { lock (logged) { return logged.Count(m => m.Contains("is not the form at its next field", StringComparison.Ordinal)); } }
 
+    public sealed partial class Late : AnswerFlowTests
+    {
     [Theory]
     // Another form at resume time, with the same field names at the same field: its question
     // says something else, or it asks one field more. Nothing goes into it, not even the Esc.
@@ -3508,14 +3609,15 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     [Fact]
     public async Task A_form_resumed_between_fields_types_nothing_into_a_next_field_typed_into_at_the_machine_meanwhile_and_presses_no_Esc()
     {
-        Serve(Answerer(resume: true));
+        await using var clock = new PollClock();
+        Serve(Answerer(time: clock, resume: true));
         await AskFormAsync();
         // A permission prompt drawn over the form once the list took its Enter, so the first pass
         // stops between fields; gone again, the text field shows a "9" typed at the machine.
         DateTime? back = null;
-        injector.OnInject = () => { if (Enters() == 1) { back ??= DateTime.UtcNow.AddMilliseconds(800); } };
+        injector.OnInject = () => { if (Enters() == 1) { back ??= clock.GetUtcNow().UtcDateTime.AddMilliseconds(800); } };
         injector.Screen = () => !Picked() ? FormScreen(false, false, moved: Moved())
-            : back is { } b && DateTime.UtcNow < b ? PermissionPrompt
+            : back is { } b && clock.GetUtcNow().UtcDateTime < b ? PermissionPrompt
             : Framed("Approve the mark?", ["pick", "Feedback (optional)"], 1, [.. Input("9")], colon: false);
         var ch = await OpenAsync();
 
@@ -3537,15 +3639,16 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         // On Copilot CLI 1.0.106 a text field holding words says "esc clear", and Esc there
         // would only empty the field, not cancel the form. The answer's words were typed and
         // then edited at the machine, so their Enter never goes; no Esc goes either (#1123).
-        Serve(Answerer(resume: true));
+        await using var clock = new PollClock();
+        Serve(Answerer(time: clock, resume: true));
         await AskFormAsync();
         const string edited = "The middle bar does not connect all the way";
         var drawAt = DateTime.MaxValue;
         injector.OnInject = () =>
         {
-            if (injector.Plans[^1].Plan.Sends.Any(s => s.Text == Feedback)) { drawAt = DateTime.UtcNow.AddMilliseconds(1000); }
+            if (injector.Plans[^1].Plan.Sends.Any(s => s.Text == Feedback)) { drawAt = clock.GetUtcNow().UtcDateTime.AddMilliseconds(1000); }
         };
-        injector.Screen = () => WordsTyped() && DateTime.UtcNow >= drawAt
+        injector.Screen = () => WordsTyped() && clock.GetUtcNow().UtcDateTime >= drawAt
             ? [.. Framed("Approve the mark?", ["pick", "Feedback (optional)"], 1, [.. Input(edited)], colon: false)
                 .Select(r => r.Replace("esc cancel", "esc clear", StringComparison.Ordinal))]
             : FormScreen(Picked(), false, moved: Moved());
@@ -3624,20 +3727,23 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     [Fact]
     public async Task A_question_asked_again_before_the_reset_one_is_closed_gets_nothing_typed()
     {
-        Serve(Answerer(resume: true));
+        await using var clock = new PollClock();
+        Serve(Answerer(time: clock, resume: true));
         await AskFieldsAsync(TwoLists, 2, TwoPicked);
         var asked = false;
         injector.Screen = () => StuckScreen(() => asked);
+        injector.OnInjectAsync = async () =>
+        {
+            if (!IsEscape(injector.Plans[^1].Plan)) { return; }
+            // The same question under a new call id, the old call never closed: the Esc is not known
+            // to have cancelled it, so the answer is not typed into the new one.
+            Fixture.Append(events, Copilot.ToolStart("q3", "ask_user", new { message = "Tell me", requestedSchema = new { properties = TwoLists } }, second++));
+            asked = true;
+            await source.RefreshAsync();
+        };
         var ch = await OpenAsync();
 
-        var answering = AnswerResultAsync(ch, TwoPicked, Guid.NewGuid().ToString());
-        await Wait.UntilAsync(() => Escaped(), "the Esc that resets the form", Patience);
-        // The same question under a new call id, the old call never closed: the Esc is not known
-        // to have cancelled it, so the answer is not typed into the new one.
-        Fixture.Append(events, Copilot.ToolStart("q3", "ask_user", new { message = "Tell me", requestedSchema = new { properties = TwoLists } }, second++));
-        asked = true;
-        await source.RefreshAsync();
-        var result = await answering;
+        var result = await AnswerResultAsync(ch, TwoPicked, Guid.NewGuid().ToString());
 
         Assert.Equal("unconfirmed", result.GetProperty("outcome").GetString());
         Assert.Empty(AfterEscape());
@@ -3653,10 +3759,20 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     [InlineData("helper")]
     public async Task A_part_answered_form_waits_out_a_recorded_permission_prompt_and_is_finished_after_it(string? agent)
     {
+        await using var clock = new PollClock();
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         // The typing slot, held by the test while it answers the prompt, so that no read of the
         // recovery's falls between the transcript saying so and the listing being refreshed.
         var gate = new DeliveryGate();
-        Serve(Answerer(resume: true, resumeWait: TimeSpan.FromSeconds(30), gate: gate));
+        Serve(Answerer(time: clock, resume: true, resumeWait: TimeSpan.FromSeconds(30), gate: gate,
+            onLog: m =>
+            {
+                if (!held.Task.IsCompleted && m.Contains("held before its Enter", StringComparison.Ordinal))
+                {
+                    clock.Freeze();
+                    held.TrySetResult();
+                }
+            }));
         await AskFieldsAsync(TwoLists, 2, TwoPicked);
         // The prompt is recorded once only (the first Enter); showing is what the screen draws, and
         // is cleared when the prompt is answered, so the resume's own keys record nothing more.
@@ -3677,23 +3793,28 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         var ch = await OpenAsync();
 
         var answering = AnswerResultAsync(ch, TwoPicked, Guid.NewGuid().ToString());
-        await Wait.UntilAsync(() => showing, "the permission prompt over the form", Patience);
-        await source.RefreshAsync();
-        Assert.True(source.Get(Id)?.Question is { Id: not "q2" } or { AnswerAtMachine: true });
-        // Several of the recovery's reads made since the listing changed, and still waiting
-        // (before #1152, the first of them gave the form up as gone).
-        var checks = probe.Checks;
-        await Wait.UntilAsync(() => probe.Checks >= checks + 3 || answering.IsCompleted, "the recovery reading the session again", Patience);
-        Assert.False(answering.IsCompleted);
-        // Answered at the machine: the form is listed again, and the rest of it goes.
-        await gate.WaitToTypeAsync();
         try
         {
-            Fixture.Append(events, Copilot.PermissionDone("r1", "c9", "approved", second++), Copilot.ToolDone("c9", second++));
-            showing = false;
+            // Keep the recovery budget still until the test has observed it and answered the prompt.
+            await held.Task.WaitAsync(Patience);
             await source.RefreshAsync();
+            Assert.True(source.Get(Id)?.Question is { Id: not "q2" } or { AnswerAtMachine: true });
+            // Several of the recovery's reads made since the listing changed, and still waiting
+            // (before #1152, the first of them gave the form up as gone).
+            var checks = probe.Checks;
+            await Wait.UntilAsync(() => probe.Checks >= checks + 3 || answering.IsCompleted, "the recovery reading the session again", Patience);
+            Assert.False(answering.IsCompleted);
+            // Answered at the machine: the form is listed again, and the rest of it goes.
+            await gate.WaitToTypeAsync();
+            try
+            {
+                Fixture.Append(events, Copilot.PermissionDone("r1", "c9", "approved", second++), Copilot.ToolDone("c9", second++));
+                showing = false;
+                await source.RefreshAsync();
+            }
+            finally { gate.DoneTyping(); }
         }
-        finally { gate.DoneTyping(); }
+        finally { clock.Run(); }
         var result = await answering;
 
         Assert.Equal("delivered", result.GetProperty("outcome").GetString());
@@ -3754,6 +3875,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     [Fact]
     public async Task A_reset_form_is_retired_even_when_the_test_observes_progress_slowly()
         => await ResetFormAsync(null, false, () => Thread.Sleep(200));
+    }
 
     async Task ResetFormAsync(string? other, bool reordered, Action? beforeLook = null)
     {
@@ -3798,10 +3920,13 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Contains($"resume={(other is null ? "stale" : "replaced")}", await AttemptLineAsync());
     }
 
+    public sealed partial class Late : AnswerFlowTests
+    {
     [Fact]
     public async Task Words_edited_at_the_machine_to_a_different_answer_with_the_same_ending_get_no_Enter_on_resume()
     {
-        Serve(Answerer(resume: true));
+        await using var clock = new PollClock();
+        Serve(Answerer(time: clock, resume: true));
         await AskFormAsync();
         // The words typed show only after WordsWait, and by then edited at the machine to say the
         // opposite: the same last characters, not the same answer.
@@ -3810,9 +3935,9 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         var drawAt = DateTime.MaxValue;
         injector.OnInject = () =>
         {
-            if (injector.Plans[^1].Plan.Sends.Any(s => s.Text == Feedback)) { drawAt = DateTime.UtcNow.AddMilliseconds(1000); }
+            if (injector.Plans[^1].Plan.Sends.Any(s => s.Text == Feedback)) { drawAt = clock.GetUtcNow().UtcDateTime.AddMilliseconds(1000); }
         };
-        injector.Screen = () => WordsTyped() && DateTime.UtcNow >= drawAt
+        injector.Screen = () => WordsTyped() && clock.GetUtcNow().UtcDateTime >= drawAt
             ? Framed("Approve the mark?", ["pick", "Feedback (optional)"], 1, [.. Input(edited)], colon: false)
             : FormScreen(Picked(), false, moved: Moved());
         var ch = await OpenAsync();
@@ -3901,19 +4026,22 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     [Fact]
     public async Task A_reset_form_with_a_permission_prompt_over_it_is_not_retired_as_out_of_date()
     {
-        Serve(Answerer(resume: true));
+        await using var clock = new PollClock();
+        Serve(Answerer(time: clock, resume: true));
         await AskFieldsAsync(TwoLists, 2, TwoPicked);
         injector.Screen = () => StuckScreen(() => false);
+        injector.OnInjectAsync = async () =>
+        {
+            if (!IsEscape(injector.Plans[^1].Plan)) { return; }
+            // A permission prompt opens over the form, its call never closed: the Esc may have gone
+            // to that, and the question is still asked, so it is not out of date.
+            Fixture.Append(events, Copilot.ToolStart("c9", "powershell", new { command = "gh pr checks" }, second++, "helper"),
+                Copilot.Permission("r1", "c9", Copilot.Prompts["commands"], second++));
+            await source.RefreshAsync();
+        };
         var ch = await OpenAsync();
 
-        var answering = AnswerResultAsync(ch, TwoPicked, Guid.NewGuid().ToString());
-        await Wait.UntilAsync(() => Escaped(), "the Esc that resets the form", Patience);
-        // A permission prompt opens over the form, its call never closed: the Esc may have gone
-        // to that, and the question is still asked, so it is not out of date.
-        Fixture.Append(events, Copilot.ToolStart("c9", "powershell", new { command = "gh pr checks" }, second++, "helper"),
-            Copilot.Permission("r1", "c9", Copilot.Prompts["commands"], second++));
-        await source.RefreshAsync();
-        var result = await answering;
+        var result = await AnswerResultAsync(ch, TwoPicked, Guid.NewGuid().ToString());
 
         Assert.Equal("unconfirmed", result.GetProperty("outcome").GetString());
         Assert.Contains("finish it at the machine", result.GetProperty("reason").GetString());
@@ -3936,6 +4064,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Equal("stale", result.GetProperty("outcome").GetString());
         Assert.False(result.TryGetProperty("code", out _));
         Assert.Empty(injector.Plans);
+    }
     }
 
     sealed class FakeProbe : IAgentHaBridgeProbe
@@ -3982,6 +4111,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         public readonly List<KeyPlan> Refused = [];
         // Every plan handed to the injector, typed or not, in the order it arrived.
         public readonly List<KeyPlan> Attempts = [];
+        public readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TimeProvider Time = TimeProvider.System;
         // Runs once a plan has the typing slot, before the worker's last checks.
         public Action<KeyPlan>? Holding;
         // Runs once each of a plan's sends has gone, before the next one's checks.
@@ -3990,6 +4121,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         public async Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
             lock (Plans) { Attempts.Add(plan); }
+            Started.TrySetResult();
             await Gate;
             Holding?.Invoke(plan);
             // The worker's checks, in its order: the question once it holds the slot, then, for
@@ -4017,7 +4149,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
                 lock (Plans) { Refused.Add(plan); }
                 return new InjectionResult(InjectionStatus.NothingTyped, refusal);
             }
-            lock (Plans) { Plans.Add((processId, plan)); At.Add(DateTime.UtcNow); }
+            lock (Plans) { Plans.Add((processId, plan)); At.Add(Time.GetUtcNow().UtcDateTime); }
             if (Result.Status == InjectionStatus.Typed)
             {
                 OnInject?.Invoke();
@@ -4029,7 +4161,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
         {
             var rows = Screen();
-            if (rows is not null && Shows is not null && SeenAt is null && string.Concat(rows).Contains(Shows, StringComparison.Ordinal)) { SeenAt = DateTime.UtcNow; }
+            if (rows is not null && Shows is not null && SeenAt is null && string.Concat(rows).Contains(Shows, StringComparison.Ordinal)) { SeenAt = Time.GetUtcNow().UtcDateTime; }
             return Task.FromResult(new ConsoleScreen(rows, rows is null ? "this host cannot read the session's screen" : null));
         }
     }

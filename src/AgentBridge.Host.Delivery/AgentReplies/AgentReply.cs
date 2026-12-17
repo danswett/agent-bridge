@@ -35,8 +35,8 @@ public sealed class AgentReply
     public IReadOnlyList<AgentSend> Sends { get; }
 
     // box: the rows the send is held to, null for a send that follows another with no wait between (a chunk).
-    public static KeySend Key(AgentSend send, IReadOnlyList<ScreenRow>? box) =>
-        new(send.Text, send.Enter, send.Enter ? CopilotPlanner.ReplyEnterDelayMs : 0, send.PauseMs, box);
+    public static KeySend Key(AgentSend send, IReadOnlyList<ScreenRow>? box, SubmitKey submit = SubmitKey.Enter) =>
+        new(send.Text, send.Enter ? submit : SubmitKey.None, send.Enter ? CopilotPlanner.ReplyEnterDelayMs : 0, send.PauseMs, box);
 
     // Claude Code takes a long burst of typed keys for a paste: one of 1000 characters arrived as about 300 typed and a
     // "[Pasted text]" block, and one of 4514 lost its head (probed in a session of the builder's own, then seen live).

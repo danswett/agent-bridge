@@ -35,7 +35,8 @@ public static class DurableFile
 
     // Replaces a file another program owns, if it still hashes to expected (null: if it is still
     // absent).
-    public static void Replace(string path, byte[] bytes, string? expected, Func<string, string?, bool>? plainMatches = null)
+    public static void Replace(string path, byte[] bytes, string? expected, Func<string, string?, bool>? plainMatches = null,
+        Func<string, FileStream>? create = null)
     {
         Check(path, expected, plainMatches);
         AfterCheck.Value?.Invoke(path);
@@ -53,7 +54,7 @@ public static class DurableFile
             var staged = Path.Combine(directory, $".{Path.GetFileName(target)}.{Guid.NewGuid():N}.tmp");
             try
             {
-                Flushed(staged, bytes);
+                Flushed(staged, bytes, create);
                 BeforeCommit.Value?.Invoke(target);
                 if (plainMatches is not null) { CheckPlain(target); }
                 // Never over a file created since the check.
@@ -71,7 +72,7 @@ public static class DurableFile
         var planned = false;
         try
         {
-            Flushed(partial, bytes);
+            Flushed(partial, bytes, create);
             BeforeCommit.Value?.Invoke(target);
             if (plainMatches is not null) { CheckPlain(target); }
             // What this replaces is kept aside and checked: a save that landed after the check
@@ -186,9 +187,9 @@ public static class DurableFile
         return LinkCount(path) > 1 ? "hardlink" : null;
     }
 
-    static void Flushed(string path, byte[] bytes)
+    static void Flushed(string path, byte[] bytes, Func<string, FileStream>? create = null)
     {
-        using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        using var stream = create is null ? new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None) : create(path);
         stream.Write(bytes);
         stream.Flush(flushToDisk: true);
     }

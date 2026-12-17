@@ -24,7 +24,7 @@ public sealed class LaunchStatusLedgerTests : IDisposable
         { SourceRequest = Source.ToUpperInvariant(), Principal = "caller" }));
         var ledger = Open();
         Assert.True(ledger.Publish(new(Source, outcome, outcome == "started" ? Session : null, null, false, At.AddMinutes(1))
-        { Principal = "caller", Profile = "fleet-base" }));
+        { Principal = "caller", Profile = "fleet-base", McpProfiles = ["fleet-base", "fleet-kusto", "fleet-ado"] }));
 
         var row = Assert.Single(Open().Read());
         Assert.Equal(Request, row.Request);
@@ -33,6 +33,7 @@ public sealed class LaunchStatusLedgerTests : IDisposable
         Assert.Equal(outcome == "started" ? Session : null, row.Session);
         Assert.Equal("allowAll", row.Permissions);
         Assert.Equal("fleet-base", row.Profile);
+        Assert.Equal(["fleet-base", "fleet-kusto", "fleet-ado"], row.McpProfiles);
         Assert.Empty(logs);
     }
 
@@ -40,7 +41,7 @@ public sealed class LaunchStatusLedgerTests : IDisposable
     public void Request_casing_does_not_duplicate_or_regress_a_terminal_outcome()
     {
         var ledger = Open();
-        Assert.True(ledger.Publish(new(Request.ToUpperInvariant(), "started", Session, "ask", false, At) { Profile = "fleet-base" }));
+        Assert.True(ledger.Publish(new(Request.ToUpperInvariant(), "started", Session, "ask", false, At) { Profile = "fleet-base", McpProfiles = ["fleet-base", "fleet-ado"] }));
         Assert.True(ledger.Publish(new(Request, "unconfirmed", null, null, false, At.AddSeconds(1))));
 
         var row = Assert.Single(Open().Read());
@@ -49,6 +50,7 @@ public sealed class LaunchStatusLedgerTests : IDisposable
         Assert.Equal(Session, row.Session);
         Assert.Equal("ask", row.Permissions);
         Assert.Equal("fleet-base", row.Profile);
+        Assert.Equal(["fleet-base", "fleet-ado"], row.McpProfiles);
     }
 
     [Fact]

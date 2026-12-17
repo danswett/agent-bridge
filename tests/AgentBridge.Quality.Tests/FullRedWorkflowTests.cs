@@ -18,14 +18,16 @@ public class FullRedWorkflowTests
     static YamlMappingNode Report() => (YamlMappingNode)((YamlMappingNode)Workflow()["jobs"])["report"];
 
     [Theory]
+    [InlineData("o/r", "push", "main", true)]
     [InlineData("o/r", "workflow_run", "main", true)]
     [InlineData("o/r", "workflow_dispatch", "main", true)]
+    [InlineData("evil/r", "push", "main", false)]
     [InlineData("evil/r", "workflow_run", "main", false)]
     [InlineData("evil/r", "pull_request", "main", false)]
     [InlineData("o/r", "pull_request", "main", false)]
-    [InlineData("o/r", "push", "main", false)]
-    [InlineData("o/r", "workflow_run", "feature", false)]
-    public void The_job_runs_only_for_this_repositorys_own_Full_run_on_main_started_by_workflow_run_or_by_hand(string repo, string eventName, string branch, bool runs)
+    [InlineData("o/r", "schedule", "main", false)]
+    [InlineData("o/r", "push", "feature", false)]
+    public void The_job_runs_only_for_this_repositorys_own_Full_run_on_main_started_by_a_push_or_by_hand(string repo, string eventName, string branch, bool runs)
     {
         var condition = ((YamlScalarNode)Report()["if"]).Value!.Trim();
         if (condition.StartsWith("${{", StringComparison.Ordinal)) condition = condition[3..^2].Trim();
@@ -64,6 +66,7 @@ public class FullRedWorkflowTests
         Assert.Equal("false", checkout["persist-credentials"].ToString());
         Assert.Contains("tools/AgentBridge.Quality", checkout["sparse-checkout"].ToString(), StringComparison.Ordinal);
         Assert.Contains("src/AgentBridge.Transport", checkout["sparse-checkout"].ToString(), StringComparison.Ordinal);
+        Assert.Contains("src/AgentBridge.App.Core", checkout["sparse-checkout"].ToString(), StringComparison.Ordinal);
         Assert.Contains(steps, step => step.Children.TryGetValue("run", out var run) &&
             run.ToString() == "dotnet build tools/AgentBridge.Quality -c Release");
         var alert = steps[^1];

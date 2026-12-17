@@ -50,6 +50,7 @@ public sealed class RunnerPoolPolicyTests
     [InlineData("busy -eq $false", "busy -eq $true")]
     [InlineData("throw 'overlapping runner pools'", "$null")]
     [InlineData("$shards = @()", "$shards = @(1, 2, 3, 4)")]
+    [InlineData("@($pages | ForEach-Object { $_.runners }).Count -ne $pages[0].total_count", "$false")]
     public void Capacity_cannot_admit_busy_overlapping_or_unreadable_inventory(string before, string after)
     {
         var yaml = Rewrite(s =>
@@ -61,12 +62,24 @@ public sealed class RunnerPoolPolicyTests
         Assert.NotEmpty(RunnerPoolPolicy.Violations(yaml));
     }
 
-    [Fact]
-    public void A_failed_inventory_step_cannot_export_self_hosted_shards()
+    [Theory]
+    [InlineData("shards")]
+    [InlineData("ubuntu-product")]
+    public void A_failed_inventory_step_cannot_export_self_hosted_shards(string output)
     {
-        var yaml = Rewrite(s => Set((YamlMappingNode)Pool(s)["outputs"], "shards",
-            new YamlScalarNode("${{ steps.runner-pool.outputs.shards }}")));
+        var yaml = Rewrite(s => Set((YamlMappingNode)Pool(s)["outputs"], output,
+            new YamlScalarNode("${{ steps.runner-pool.outputs." + output + " }}")));
         Assert.NotEmpty(RunnerPoolPolicy.Violations(yaml));
+    }
+
+    [Fact]
+    public void The_summary_cannot_skip_failures_or_receive_the_inventory_token()
+    {
+        Assert.NotEmpty(RunnerPoolPolicy.Violations(Rewrite(s =>
+            Set(Step(s, 3), "if", new YamlScalarNode("success()")))));
+        Assert.NotEmpty(RunnerPoolPolicy.Violations(Rewrite(s =>
+            Set((YamlMappingNode)Step(s, 3)["env"], "GH_TOKEN",
+                new YamlScalarNode("${{ steps.pool-token.outputs.token }}")))));
     }
 
     [Fact]

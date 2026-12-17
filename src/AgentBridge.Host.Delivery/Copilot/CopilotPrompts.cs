@@ -13,10 +13,10 @@ public sealed record CopilotInputState(bool Readable, bool Asking, long ScannedT
 // A prompt the person gave: a main-agent user.message with no other source, the offset its
 // line starts at, which identifies it, and the paths of the files Copilot attached to it
 // (data.attachments[].path: one for each @<path> it took). At is the event's own timestamp,
-// for timings only: a prompt is never matched by time.
-public sealed record CopilotPrompt(long Offset, string Content, IReadOnlyList<string>? Attachments = null, DateTimeOffset? At = null);
+// for timings only: a prompt is never matched by time. Delivery is data.delivery ("idle", "steering" or "queued").
+public sealed record CopilotPrompt(long Offset, string Content, IReadOnlyList<string>? Attachments = null, DateTimeOffset? At = null, string? Delivery = null);
 
-public sealed record CopilotPromptsSince(IReadOnlyList<CopilotPrompt> Prompts, bool SessionEnded, long ScannedTo);
+public sealed record CopilotPromptsSince(IReadOnlyList<CopilotPrompt> Prompts, bool SessionEnded, long ScannedTo, bool Readable = true);
 
 // Whether a question or a permission prompt holds a session's input, where typed words would
 // answer it and Enter accept it. The whole transcript counts: a subagent's question stops
@@ -155,8 +155,8 @@ public static class CopilotPrompts
     {
         var prompts = new List<CopilotPrompt>();
         var ended = false;
-        var scannedTo = Jsonl.Lines(path, from, skipFirst: false, Line) ?? from;
-        return new CopilotPromptsSince(prompts, ended, scannedTo);
+        var scannedTo = Jsonl.Lines(path, from, skipFirst: false, Line);
+        return new CopilotPromptsSince(prompts, ended, scannedTo ?? from, scannedTo is not null);
 
         void Line(ReadOnlySpan<byte> bytes, long start)
         {
@@ -172,7 +172,7 @@ public static class CopilotPrompts
                 if (e.Type == "session.shutdown") { ended = true; return; }
                 if (e.Type != "user.message" || e.Data.ValueKind != JsonValueKind.Object) { return; }
                 if (Str(e.Data, "source") is { Length: > 0 } and not "user") { return; }
-                if (Str(e.Data, "content") is { } content) { prompts.Add(new CopilotPrompt(start, content, AttachedPaths(e.Data), Jsonl.Timestamp(e.Doc.RootElement))); }
+                if (Str(e.Data, "content") is { } content) { prompts.Add(new CopilotPrompt(start, content, AttachedPaths(e.Data), Jsonl.Timestamp(e.Doc.RootElement), Str(e.Data, "delivery"))); }
             }
         }
     }

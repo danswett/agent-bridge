@@ -23,7 +23,7 @@ public sealed class CiPublicResultsTests
             var steps = (YamlSequenceNode)((YamlMappingNode)jobs.Children[new YamlScalarNode(job)]).Children[new YamlScalarNode("steps")];
             var staging = steps.Children.Cast<YamlMappingNode>().Single(s => Field(s, "id") == stage);
             Assert.Equal("true", Field(staging, "continue-on-error"));
-            Assert.Contains("quality/stage-ci-diagnostics.ps1", Field(staging, "run"), StringComparison.Ordinal);
+            Assert.Contains("agent-bridge-quality.dll stage-ci-diagnostics --kind", Field(staging, "run"), StringComparison.Ordinal);
             Assert.Contains(directory, Field(staging, "run"), StringComparison.Ordinal);
             if (job == "product")
                 foreach (var pool in new[] { "github-hosted", "self-hosted" })

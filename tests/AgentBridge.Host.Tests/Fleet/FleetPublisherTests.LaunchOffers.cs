@@ -66,6 +66,45 @@ public sealed partial class FleetPublisherTests
         Assert.False(FleetLaunchOffers.Valid(JsonDocument.Parse(json).RootElement));
     }
 
+    // R1b: seatRoles is optional and only ever true; the old shape still validates, so either side may be older.
+    [Theory]
+    [InlineData(null, true, false)]
+    [InlineData(",\"seatRoles\":true", true, true)]
+    [InlineData(",\"seatRoles\":false", false, false)]
+    [InlineData(",\"seatRoles\":\"true\"", false, false)]
+    [InlineData(",\"seatRoles\":true,\"seatRoles\":true", false, false)]
+    public void Seat_roles_is_an_optional_true_only_member_beside_the_unchanged_old_shape(string? member, bool valid, bool seats)
+    {
+        var json = JsonSerializer.Serialize(LaunchOffer(), ProtocolJson.Options);
+        Assert.DoesNotContain("seatRoles", json);
+        var offer = JsonDocument.Parse(member is null ? json : json[..^1] + member + "}").RootElement;
+        Assert.Equal((valid, seats), (FleetLaunchOffers.Valid(offer), FleetLaunchOffers.SeatRoles(offer)));
+    }
+
+    [Fact]
+    public async Task Seat_roles_is_published_only_on_the_relay_capability_and_a_new_relay_accepts_the_record()
+    {
+        var publisher = new FleetPublisher(source, "machine", time: time, launchOffers: LaunchOffer);
+        await publisher.PublishAsync(Put, relaySupportsLaunchOffers: true);
+        Assert.False(sent[^1].GetProperty("launch").TryGetProperty("seatRoles", out _));
+        await publisher.PublishAsync(Put, force: true, relaySupportsLaunchOffers: true, relaySupportsLaunchSeatRoles: true);
+        var record = sent[^1];
+        Assert.True(record.GetProperty("launch").GetProperty("seatRoles").GetBoolean());
+        Assert.Null(new SessionRegistry(time).Put("account", "machine", record));
+        var parsed = Assert.Single(RelayFleetRoster.Parse([JsonSerializer.SerializeToElement(new { machine = "machine", online = true, record })]));
+        Assert.True(FleetLaunchOffers.SeatRoles(parsed.Launch!.Value));
+    }
+
+    [Fact]
+    public void Production_keeps_seat_roles_dark_until_the_reader_floor()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
+        var publication = program[program.IndexOf("fleetPublication.RunAsync(", StringComparison.Ordinal)..];
+        Assert.Contains("relaySupportsLaunchSeatRoles: false,", publication[..publication.IndexOf(")));", StringComparison.Ordinal)]);
+    }
+
     [Fact]
     public async Task The_same_launch_record_survives_local_registry_bootstrap_and_deltas_and_disappears_offline()
     {

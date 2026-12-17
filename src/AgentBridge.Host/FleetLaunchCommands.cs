@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBridge.Host.Delivery.Launch;
@@ -10,12 +11,22 @@ namespace AgentBridge.Host;
 
 public static class FleetLaunchCommands
 {
+    internal const string WatchOp = "fleet.launch.watch";
+    // An ungranted launch the host answered unconfirmed (or whose answer was lost) is followed by its request id for this long: a watch never
+    // launches, and a late registration (a host just restarted, a headless keeper warming up) settles the record as started (Chief, Dec 15).
+    internal static readonly TimeSpan FollowWait = TimeSpan.FromSeconds(90);
+    // #7799: how long a launch its target still calls starting is followed, in FollowWait rounds: the target's 10-minute start queue,
+    // then its fetch (60 s), worktree (5 min), trust (120 s) and registration (60 s) waits, with margin.
+    internal static readonly TimeSpan StartingFollow = TimeSpan.FromMinutes(20);
     sealed record Remaining(int Hour, int Day, int Live);
     sealed record View(Guid? Request = null, Guid? Grant = null, long? Generation = null, string? Target = null,
         string Outcome = "refused", string? Session = null, string? SessionId = null, string? Permissions = null,
         bool Registered = false, string? Reason = "bad-argument", bool Uncertain = false,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Remaining? Remaining = null,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PlacementReason = null)
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PlacementReason = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? State = null,
+        // #7524: "pending" on a started launch whose audit proof the target could not read; the launch is not refused or uncertain.
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Audit = null)
     {
         public int Version => 1;
         public string Action => "launch";
@@ -23,35 +34,122 @@ public static class FleetLaunchCommands
     }
     internal static readonly string[] Reasons = ["grant-missing", "grant-expired", "grant-revoked", "grant-exhausted", "scope",
         "name-gate", "duplicate-id", "duplicate-store-full", "target-offline", "kill-switch", "peer-not-trusted",
-        "person-required", "audit-unavailable", "policy", "bad-argument", "unavailable", "diskLow"];
+        "person-required", "audit-unavailable", "policy", "bad-argument", "unavailable", "diskLow", "warming-up", "queue-full", "queue-timeout",
+        "caller-ended", "workspace", "roster-unavailable", LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, "unconfirmed", LaunchService.StartingCode,
+        LaunchService.BusyCode, LaunchService.StartFailedCode, LaunchService.CredentialCode];
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
-        RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null, Console.In);
+        RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null, Console.In,
+            standardInput: Console.OpenStandardInput);
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
-        string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader input)
+        string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader input,
+        Func<string, Stream>? openPromptFile = null, Func<Stream>? standardInput = null,
+        Func<LocalEndpoint, Task<IClientChannel>>? connect = null, TimeProvider? time = null)
     {
+        time ??= TimeProvider.System;
         var view = new View();
         var exit = 2;
         var stage = "arguments";
         var sent = false;
+        TimeSpan? wait = null;
+        IClientChannel? channel = null;
         try
         {
-            var (launch, profile) = await ParseAsync(args, input);
+            var (launch, profile, requestedWait) = await ParseAsync(args, input, openPromptFile, standardInput, root);
+            wait = requestedWait;
             view = view with { Request = launch.Request, Grant = launch.Grant, Target = launch.Target ?? "local" };
             if (string.IsNullOrWhiteSpace(token)) { view = view with { Reason = "person-required" }; exit = 4; }
             else
             {
                 stage = "connect";
-                await using var channel = exchange is null ? await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile))) : null;
+                var endpoint = LocalEndpoint.For(Path.Combine(root, profile));
+                async Task<IClientChannel> Open() => connect is not null ? await connect(endpoint) : await LocalClient.ConnectAsync(endpoint);
+                var piped = exchange is null;
+                if (piped) { channel = await Open(); }
+                // A launch without --wait holds out for the host's real answer, local, auto or remote alike (launch P0, Chief m62): the host
+                // answers within its own queue, ready and registration waits, all well inside CallerWait, while the 15-second pipe default
+                // reported a slow start or even a refusal as unconfirmed and left the host's reply nowhere to go.
                 exchange ??= async (op, data) => op == Ops.Hello
-                    ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options) : await channel!.CallAsync(op, data);
-                stage = Ops.Hello;
-                await exchange(Ops.Hello, null);
-                stage = AgentProtocol.Hello;
-                await exchange(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
+                    ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
+                    : await channel!.CallAsync(op, data, timeout: wait is not null && op is LaunchProtocol.Launch or WatchOp or LaunchWatch.Op ? Timeout.InfiniteTimeSpan
+                        : op == LaunchProtocol.Launch ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.CallerWait
+                        // An ungranted watch runs until now + FollowWait, so its pipe call is held that long plus the reply budget.
+                        : op == WatchOp ? FollowWait + AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait
+                        : op == LaunchWatch.Op ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait : null);
+                async Task Greet()
+                {
+                    stage = Ops.Hello;
+                    await exchange(Ops.Hello, null);
+                    stage = AgentProtocol.Hello;
+                    await exchange(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
+                }
+                await Greet();
                 stage = LaunchProtocol.Launch;
+                var deadline = time.GetUtcNow() + (wait ?? TimeSpan.Zero);
                 sent = true;
-                (view, exit) = Received(launch, await exchange(LaunchProtocol.Launch, launch));
+                var submitting = exchange(LaunchProtocol.Launch, launch);
+                var (lost, unplaced) = (false, false);
+                try
+                {
+                    var response = wait is null ? await submitting : await LaunchWatch.UntilAsync(submitting, deadline, time);
+                    (view, exit) = Received(launch, response);
+                }
+                catch (Exception e) when (e is IOException or TimeoutException)
+                {
+                    // Eng m47 step 2: the launch went out but its answer was lost (pipe broken or no reply in time). Ask once by this
+                    // request id; a watch never launches, so a host that never got the request answers "not kept", never a second start.
+                    // An auto launch's chosen machine came only in the lost answer, so it stays uncertain: resolve it on that machine.
+                    (lost, unplaced, exit) = (launch.Target != "auto", launch.Target == "auto", 7);
+                    error.WriteLine($"fleet launch: stage={stage} error={e.GetType().Name}" + (lost ? "; resolving by request id" : ""));
+                    view = view with { Outcome = wait is null ? "unconfirmed" : "pending", Reason = "unavailable", Uncertain = true };
+                    if (lost && piped && channel is { IsOpen: false })
+                    {
+                        await channel.DisposeAsync();
+                        channel = null;
+                        stage = "connect";
+                        channel = await Open();
+                        await Greet();
+                    }
+                }
+                if ((wait is not null || lost || launch.Grant == Guid.Empty) && !unplaced && exit == 7)
+                {
+                    view = view with { Outcome = wait is null ? "unconfirmed" : "pending" };
+                    stage = LaunchWatch.Op;
+                    var ungranted = launch.Grant == Guid.Empty;
+                    // Without --wait an ungranted launch is followed for FollowWait; a granted one's record is read as it is now. Each has
+                    // its own reply budget from then.
+                    var until = wait is not null ? deadline : ungranted ? time.GetUtcNow() + FollowWait : time.GetUtcNow();
+                    var following = time.GetUtcNow() + StartingFollow;
+                    var selected = launch with { Target = launch.Target is null ? null : view.Target, WatchUntil = until };
+                    JsonElement status;
+                    while (true)
+                    {
+                        var watching = ungranted ? exchange(WatchOp, selected)
+                            : exchange(LaunchWatch.Op, new { request = launch.Request.ToString("D"), deadline = until });
+                        status = await LaunchWatch.UntilAsync(watching, until + (wait is null
+                            ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait : LaunchWatch.ReplyMargin), time);
+                        // #7799: a launch the target says is still starting is followed again (a watch never launches), up to StartingFollow.
+                        if (!ungranted || wait is not null || time.GetUtcNow() >= following
+                            || ReadReceipt(status)?.Reason != LaunchService.StartingCode) { break; }
+                        // A round answered before its deadline (a target clock ahead of this one) waits it out, so the follow never spins.
+                        var early = until - time.GetUtcNow();
+                        if (early > TimeSpan.Zero) { await Task.Delay(early, time); }
+                        until = time.GetUtcNow() + FollowWait;
+                        selected = selected with { WatchUntil = until };
+                    }
+                    // Keep the first receipt's machine and placement; a refusal with no reason code is the launch's recorded (terminal) outcome.
+                    var placed = view.PlacementReason;
+                    (view, exit) = ungranted ? Received(selected, status) : Watched(launch, view, status);
+                    if (ungranted) { view = view with { PlacementReason = view.PlacementReason ?? placed }; }
+                    if (ungranted && (view.Outcome == "unconfirmed" || (view.Outcome == "refused" && ReadReceipt(status)?.Reason is not null)))
+                    { view = view with { Outcome = wait is null ? "unconfirmed" : "pending", Uncertain = true }; exit = 7; }
+                    if (lost && exit == 7) { view = view with { Outcome = wait is null ? "unconfirmed" : "pending",
+                        Reason = view.Reason == LaunchService.StartingCode ? view.Reason : "unconfirmed", Uncertain = true }; }
+                    else if (ungranted && view.Outcome == "failed") { exit = 9; }
+                    if (exit == 7 && view.Reason == LaunchService.StartingCode)
+                    { error.WriteLine("fleet launch: still starting on the target; send the same request id again to follow it, never a new one"); }
+                }
+                else if (wait is not null && view.Outcome == "failed") { exit = 9; }
                 stage = "complete";
             }
         }
@@ -59,21 +157,29 @@ public static class FleetLaunchCommands
             or HostErrorException or TimeoutException or System.Security.Cryptography.CryptographicException)
         {
             error.WriteLine($"fleet launch: stage={stage} error={e.GetType().Name}");
+            if (e is ArgumentRefused) { error.WriteLine("fleet launch: " + e.Message); }
             if (stage != "complete")
             {
                 var invalid = stage == "arguments" && e is JsonException or ArgumentException or FleetLaunchDenied;
                 var caller = !sent && (e is LocalRefusedException || stage == AgentProtocol.Hello && e is HostErrorException);
                 exit = sent ? 7 : invalid ? 2 : caller ? 4 : 6;
-                view = view with { Outcome = sent ? "unconfirmed" : invalid || caller ? "refused" : "failed",
+                view = view with { Outcome = sent ? wait is null ? "unconfirmed" : "pending" : invalid || caller ? "refused" : "failed",
                     Reason = invalid ? "bad-argument" : caller ? "person-required" : "unavailable", Uncertain = sent };
             }
+        }
+        finally
+        {
+            if (channel is not null) { await channel.DisposeAsync(); }
         }
         if (exit != 0) { error.WriteLine($"fleet launch: stage={stage} reason={view.Reason}"); }
         output.WriteLine(JsonSerializer.Serialize(view, ProtocolJson.Options));
         return exit;
     }
 
-    static async Task<(FleetLaunchInput Input, string Profile)> ParseAsync(IReadOnlyList<string> args, TextReader input)
+    sealed class ArgumentRefused(string why) : ArgumentException(why);
+
+    static async Task<(FleetLaunchInput Input, string Profile, TimeSpan? Wait)> ParseAsync(IReadOnlyList<string> args, TextReader input,
+        Func<string, Stream>? openPromptFile, Func<Stream>? standardInput, string root)
     {
         void Invalid() => throw new FleetLaunchDenied("bad-argument");
         if (args.Count < 2 || args[0] != "fleet" || args[1] != "launch") { Invalid(); }
@@ -81,21 +187,91 @@ public static class FleetLaunchCommands
         var values = new Dictionary<string, object?> { ["version"] = 1 };
         var profile = "default";
         string? file = null;
+        string? promptFile = null;
+        string? role = null;
+        TimeSpan? wait = null;
         for (var i = 2; i < args.Count; i++)
         {
             var flag = args[i];
             if (!seen.Add(flag)) { Invalid(); }
             if (flag == "--isolated") { values.Add("isolated", true); continue; }
+            if (flag == "--end-when-idle") { values.Add("endWhenIdle", true); continue; }
+            if (flag == "--headless") { values.Add("headless", true); continue; }
+            if (flag == "--wait")
+            {
+                var seconds = 600;
+                if (i + 1 < args.Count && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                {
+                    if (!int.TryParse(args[++i], System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out seconds) || seconds <= 0) { Invalid(); }
+                }
+                wait = TimeSpan.FromSeconds(seconds);
+                continue;
+            }
             if (i + 1 >= args.Count) { Invalid(); }
             var value = args[++i];
             if (flag == "--profile") { profile = value; }
+            else if (flag == "--role") { role = value; }
             else if (flag == "--json") { if (value.Length == 0) { Invalid(); } file = value; }
-            else if (flag is "--request" or "--grant" or "--target" or "--name" or "--workspace" or "--agent"
-                or "--model" or "--launch-profile" or "--effort" or "--context" or "--permissions" or "--prompt" or "--display-role")
+            else if (flag == "--prompt-file")
+            {
+                if (value.Length == 0 || value.Contains('\0')) { Invalid(); }
+                promptFile = value;
+            }
+            else if (flag is "--request" or "--grant" or "--target" or "--name" or "--workspace" or "--agent" or "--resume"
+                or "--model" or "--launch-profile" or "--effort" or "--context" or "--permissions" or "--prompt" or "--display-role" or "--claim")
             { values.Add(flag switch { "--launch-profile" => "launchProfile", "--display-role" => "displayRole", _ => flag[2..] }, value); }
             else { Invalid(); }
         }
-        if (!Identity.IsValidProfile(profile) || file is not null && values.Count != 1) { Invalid(); }
+        if (file is null)
+        {
+            // Phase 1 is grantless (#6381): no --grant is the all-zero grant. A missing required flag is named, not a bare JsonException.
+            values.TryAdd("grant", Guid.Empty);
+            // --resume (owner, Dec 15) reopens a stored session in its own folder: no --workspace, and --name is optional (never a fleet name).
+            if (values.GetValueOrDefault("resume") is string resumed)
+            {
+                if (values.ContainsKey("workspace")) { throw new ArgumentRefused("--resume reopens the session in its own folder; leave out --workspace"); }
+                values["workspace"] = "";
+                values.TryAdd("name", "resume " + resumed);
+            }
+            if (new[] { "request", "name", "workspace", "agent" }.FirstOrDefault(k => !values.ContainsKey(k)) is { } missing) { throw new ArgumentRefused($"missing --{missing}"); }
+        }        if (!Identity.IsValidProfile(profile) || file is not null && (values.Count != 1 || promptFile is not null || role is not null)
+            || promptFile is not null && values.ContainsKey("prompt")) { Invalid(); }
+        FleetRoleLaunch? roleLaunch = null;
+        if (role is not null)
+        {
+            string? Given(string key) => values.GetValueOrDefault(key) as string;
+            var (settings, problem) = FleetRoleCatalog.ForLaunch(Path.Combine(root, profile), role, Given("agent"), Given("model"),
+                Given("effort"), Given("context"), Given("displayRole"));
+            if (settings is null) { throw new ArgumentRefused(problem!); }
+            (values["model"], values["effort"], values["context"], values["displayRole"]) = (settings.Model, settings.Effort, settings.Context, settings.Kind);
+            roleLaunch = settings;
+        }
+        // The keeper's ACP runtime applies only the model, so an effort or context (given, or from the role) is refused, never dropped.
+        if (values.ContainsKey("headless") && (values.GetValueOrDefault("effort") is not null || values.GetValueOrDefault("context") is not null))
+        { throw new ArgumentRefused("--headless takes no effort or context yet (its ACP runtime applies only the model); drop them, or pick a role entry without them"); }
+        if (promptFile is not null)
+        {
+            using var promptReader = promptFile == "-" ? null
+                : new StreamReader(openPromptFile?.Invoke(promptFile) ?? File.OpenRead(promptFile),
+                    new UTF8Encoding(false, true), false);
+            using var stdin = promptFile == "-" && standardInput is not null
+                ? new StreamReader(standardInput(), new UTF8Encoding(false, true), false, leaveOpen: true) : null;
+            var reader = promptReader ?? stdin ?? input;
+            // Reserve an optional UTF-8 BOM and one overflow character without switching decoders.
+            var buffer = new char[LaunchProtocol.MaxPrompt + 2];
+            var count = await reader.ReadBlockAsync(buffer.AsMemory());
+            var start = count > 0 && buffer[0] == '\ufeff' ? 1 : 0;
+            var prompt = new string(buffer, start, count - start);
+            if (Encoding.UTF8.GetByteCount(prompt) > LaunchProtocol.MaxPrompt) { Invalid(); }
+            values.Add("prompt", prompt);
+        }
+        if (roleLaunch?.Brief is { Length: > 0 })
+        {
+            var (composed, tooLong) = FleetRoleCatalog.WithBrief(roleLaunch, values.GetValueOrDefault("prompt") as string);
+            if (tooLong is not null) { throw new ArgumentRefused(tooLong); }
+            values["prompt"] = composed!;
+        }
         JsonElement data;
         if (file is null) { data = JsonSerializer.SerializeToElement(values, ProtocolJson.Options); }
         else
@@ -115,7 +291,46 @@ public static class FleetLaunchCommands
         if (launch.Target is { } target && !(target == "auto" || target.Length == 32 && target.All(char.IsAsciiHexDigit)
             || target.Length == 29 && target.StartsWith("agent_bridge_", StringComparison.Ordinal)
                 && target[13..].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))) { Invalid(); }
-        return (launch, profile);
+        return (launch, profile, wait);
+    }
+
+    static (View View, int Exit) Watched(FleetLaunchInput input, View view, JsonElement data)
+    {
+        var status = ReadWatchStatus(data, input.Request, view.SessionId);
+        var session = status.Session is null ? null : Guid.Parse(status.Session).ToString("D");
+        // The request store cannot prove the grant's process-bound registration and counter commit.
+        var pending = status.State is "queued" or "launching" or "starting" or "following" or "launched" || status.Code == "unconfirmed";
+        var refused = status.State == "refused";
+        return (view with
+        {
+            Outcome = pending ? "pending" : status.State, State = status.State, Registered = false, Uncertain = pending,
+            SessionId = session, Session = session is null ? null : Guid.Parse(session).ToString("N")[..16],
+            Reason = status.State == "launched" ? "unconfirmed" : status.State == "waiting-on-person" ? "person-required" : status.Code ?? (refused ? "policy" : null)
+        }, pending ? 7 : status.State == "waiting-on-person" ? 8 : refused
+            ? status.Code is "audit-unavailable" or "unavailable" or "roster-unavailable" ? 6 : status.Code == "bad-argument" ? 2 : 5 : 9);
+    }
+
+    internal static AgentLaunchStatus ReadWatchStatus(JsonElement data, Guid expectedRequest, string? expectedSession = null)
+    {
+        if (!HasFields(data, "request", "state", "queuedAt", "changedAt")) { throw new JsonException("invalid launch status"); }
+        var json = new JsonSerializerOptions(ProtocolJson.Options);
+        json.Converters.Insert(0, new LaunchDeadlineConverter());
+        var status = data.Deserialize<AgentLaunchStatus>(json) ?? throw new JsonException("missing launch status");
+        if (!Guid.TryParseExact(status.Request, "D", out var request) || request != expectedRequest
+            || status.QueuedAt == default || status.ChangedAt < status.QueuedAt || status.KeptUntil < status.ChangedAt
+            || status.State is not ("queued" or "launching" or "starting" or "following" or "launched" or "waiting-on-person" or "refused" or "failed")
+            || status.Code is { } code && !Reasons.Contains(code, StringComparer.Ordinal)
+                && code is not ("process-exited" or "not-ready-in-time" or "not-registered-in-time" or "abort-unverified" or "restarted" or "queue-timeout" or "failed" or "unconfirmed" or "busy" or "refused"))
+        { throw new JsonException("invalid launch status fields"); }
+        string? session = null;
+        if (status.Session is { } full)
+        {
+            if (!Guid.TryParseExact(full, "D", out var id) || id == Guid.Empty) { throw new JsonException("invalid session"); }
+            session = id.ToString("D");
+            if (expectedSession is not null && expectedSession != session) { throw new JsonException("session mismatch"); }
+        }
+        if (status.State == "launched" && session is null) { throw new JsonException("missing session"); }
+        return status;
     }
 
     static (View View, int Exit) Received(FleetLaunchInput input, JsonElement data)
@@ -139,8 +354,9 @@ public static class FleetLaunchCommands
             session = id.ToString("D");
         }
         var confirmed = receipt.Result.Outcome == LaunchOutcome.Started && receipt.Registered;
-        if (receipt.Registered && (!confirmed || session is null || receipt.Permissions is null || receipt.Generation <= 0
-            || receipt.Caps is null || receipt.Usage is null || input.Permissions is not null && input.Permissions != receipt.Permissions))
+        if (receipt.Registered && (!confirmed || session is null || receipt.Permissions is null
+            || input.Grant != Guid.Empty && (receipt.Generation <= 0 || receipt.Caps is null || receipt.Usage is null)
+            || input.Permissions is not null && input.Permissions != receipt.Permissions))
         { throw new JsonException("invalid registration"); }
         var outcome = confirmed ? "started" : receipt.Result.Outcome switch
         { LaunchOutcome.Refused or LaunchOutcome.Busy => "refused", LaunchOutcome.Failed => "failed", _ => "unconfirmed" };
@@ -150,8 +366,9 @@ public static class FleetLaunchCommands
         return (new(input.Request, input.Grant, receipt.Generation > 0 ? receipt.Generation : null,
             input.Target == "auto" ? receipt.Target ?? "auto" : input.Target ?? "local",
             outcome, session is null ? null : Guid.Parse(session).ToString("N")[..16], session, receipt.Permissions,
-            confirmed, confirmed ? null : receipt.Reason ?? "policy", uncertain, remaining, receipt.PlacementReason),
-            confirmed ? 0 : uncertain ? 7 : receipt.Reason is "audit-unavailable" or "unavailable" ? 6 : receipt.Reason == "bad-argument" ? 2 : 5);
+            confirmed, confirmed ? null : receipt.Reason ?? (uncertain ? "unconfirmed" : "policy"), uncertain, remaining, receipt.PlacementReason,
+            Audit: confirmed && receipt.Reason == FleetGrantLaunch.AuditPending ? "pending" : null),
+            confirmed ? 0 : uncertain ? 7 : receipt.Reason is "audit-unavailable" or "unavailable" or "roster-unavailable" ? 6 : receipt.Reason == "bad-argument" ? 2 : 5);
     }
 
     internal static FleetLaunchReceipt? ReadReceipt(JsonElement data)

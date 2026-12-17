@@ -16,6 +16,8 @@ internal sealed class FleetDiscoveryIndex
             if (DisplayRoles.Known(session.DisplayRole) is not { } role || !IsState(session.State)) { continue; }
             Add((role, null), session);
             Add((role, session.State), session);
+            // The legacy filter is an alias for waiting on a form (Decision 4).
+            if (session is { State: "waiting", Wait.Kind: RosterWait.Form }) { Add((role, RegistrySessionStates.AwaitingAnswer), session); }
         }
     }
 
@@ -26,7 +28,7 @@ internal sealed class FleetDiscoveryIndex
     }
 
     public static bool IsState(string? state) =>
-        state is "working" or "waiting" or "idle" or "ending" or "agents" or "shell" or "errored" or "parked";
+        RegistrySessionStates.IsKnown(state) || state is "agents" or "shell" or "errored" or "parked";
 
     public static IEnumerable<FleetSession> Find(IReadOnlyList<FleetSession> sessions, string role, string? state)
     {

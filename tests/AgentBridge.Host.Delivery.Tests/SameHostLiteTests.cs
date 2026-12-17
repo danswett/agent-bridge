@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
@@ -80,12 +81,15 @@ public sealed class SameHostLiteTests
             var delivery = new LiteDeliver([TargetSession], TargetSession, TargetSession, TargetSession, _ => { }, account: () => AccountId);
             return receiver ??= new LiteReceiver(Mode, delivery);
         }
-        public Task<LiteOutcome> Send(string? machine = null)
+        public Task<LiteOutcome> Send(string? machine = null, string? request = null)
         {
             var point = Key.ExportParameters(false).Q;
             var sender = new AgentLiteSender(Mode, new RelayLiteLink(Receiver(), StaticKey, () => AccountId), _ => Live,
                 () => (new EcdsaEnvelopeSigner(Key), [0x04, .. point.X!, .. point.Y!]), StaticKey);
-            return sender.SendAsync(Caller, new LiteSendInput(machine ?? Self, Target, "hello locally"), default);
+            var input = request is null ? new LiteSendInput(machine ?? Self, Target, "hello locally")
+                : JsonSerializer.Deserialize<LiteSendInput>(JsonSerializer.Serialize(new
+                { machine = machine ?? Self, session = Target, text = "hello locally", request }), ProtocolJson.Options)!;
+            return sender.SendAsync(Caller, input, default);
         }
         public void Dispose() => Key.Dispose();
     }
@@ -99,6 +103,27 @@ public sealed class SameHostLiteTests
         Assert.Equal(Target, reply.Id);
         Assert.Contains("hello locally", reply.Text);
         Assert.True(reply.RequireIdle);
+    }
+
+    [Fact]
+    public async Task A_caller_request_id_reaches_the_signed_receiver_and_local_replier_unchanged()
+    {
+        using var r = new Rig();
+        const string request = "abcdefab-1234-4234-8234-abcdefabcdef";
+        var result = await r.Send(request: request);
+        Assert.Equal((LiteKind.Delivered, request), (result.Kind, result.Request));
+        Assert.Equal(request, Assert.Single(r.TargetSession.Replies).Request);
+    }
+
+    [Theory]
+    [InlineData("not-a-uuid")]
+    [InlineData("ABCDEFAB-1234-4234-8234-ABCDEFABCDEF")]
+    public async Task An_invalid_caller_id_never_reaches_the_receiver(string request)
+    {
+        using var r = new Rig();
+        var result = await r.Send(request: request);
+        Assert.Equal((LiteKind.Refused, "badRequest"), (result.Kind, result.Code));
+        Assert.Empty(r.TargetSession.Replies);
     }
 
     [Fact]

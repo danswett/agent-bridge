@@ -60,6 +60,7 @@
         </Grid.ColumnDefinitions>
         <Grid.ContextFlyout>
             <MenuFlyout x:Name="RowMenu" Opening="OnRowMenuOpening">
+                <MenuFlyoutItem Text="Rename&#x2026;" Click="OnRename" AutomationProperties.AutomationId="RenameSession" />
                 <MenuFlyoutItem x:Name="MoveUpItem" Text="Move up" Click="OnMoveUp" AutomationProperties.AutomationId="MoveUp" />
                 <MenuFlyoutItem x:Name="MoveDownItem" Text="Move down" Click="OnMoveDown" AutomationProperties.AutomationId="MoveDown" />
                 <MenuFlyoutItem x:Name="PinItem" Text="Pin" Click="OnPin" AutomationProperties.AutomationId="Pin" />

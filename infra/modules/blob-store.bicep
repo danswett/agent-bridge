@@ -16,6 +16,12 @@ param relayPrincipalId string
 @description('Name of a user-assigned identity to create that can only read the feedback container (empty: none).')
 param feedbackReaderIdentityName string = ''
 
+@description('True once the feedback container\'s retention policy is locked (production, #7446): a locked policy can only be extended, so ARM refuses even an identical PUT, and the deploy leaves it alone.')
+param feedbackRetentionLocked bool = false
+
+@description('The name of an existing assignment of the relay\'s create-only feedback role, made before this template named it (production, #7446). Empty: the template\'s own name. ARM refuses a second assignment of one role to one principal at one scope, so production adopts the one it has.')
+param feedbackAccessName string = ''
+
 @description('Web origins that upload and download in the browser: the PWA.')
 param allowedOrigins array
 
@@ -99,7 +105,7 @@ resource feedback 'Microsoft.Storage/storageAccounts/blobServices/containers@202
 // Write-once for the retention: a blob in this container cannot be overwritten or deleted by
 // anyone, the relay included, until its 30 days are up. (The condition on the relay's role below
 // covers read, list and delete; this covers overwrite, which no role condition can express.)
-resource feedbackRetention 'Microsoft.Storage/storageAccounts/blobServices/containers/immutabilityPolicies@2023-05-01' = {
+resource feedbackRetention 'Microsoft.Storage/storageAccounts/blobServices/containers/immutabilityPolicies@2023-05-01' = if (!feedbackRetentionLocked) {
   parent: feedback
   name: 'default'
   properties: {
@@ -154,7 +160,7 @@ resource dataAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
 // read, list and delete, so a compromised relay cannot read or destroy what the
 // testers sent. The relay holds the bytes only while it checks their size and writes them.
 resource feedbackAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(feedback.id, relayPrincipalId, roles.blobDataContributor)
+  name: empty(feedbackAccessName) ? guid(feedback.id, relayPrincipalId, roles.blobDataContributor) : feedbackAccessName
   scope: feedback
   properties: {
     conditionVersion: '2.0'

@@ -1,8 +1,11 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.AgentMessaging;
+using AgentBridge.Host.Core.Processes;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Copilot;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -32,8 +35,8 @@ public sealed record GateDecision(bool Allowed, string? Code, string? Reason)
 }
 
 // Decides whether a session may be typed into by a verified lite message. The host composes
-// every registered gate as OR (any Allowed wins): forced-ask sessions launched here or
-// allow-all sessions with the all-launched switch or the master-switch-plus-exact-id grant.
+// every registered gate as OR (any Allowed wins). Receipt never depends on permission mode: a live launch here
+// in any mode receives under the all-launched switch or the master-switch-plus-exact-id grant.
 public interface IReplyTargetGate
 {
     Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession);
@@ -43,58 +46,196 @@ public interface IReplyTargetGate
 public interface ILiteLaunches
 {
     string? PermissionsOf(string session);
+    string? LaunchSessionOf(string session) => null;
     // Permission text is not proof: only a live, verified isolation implementation may opt in.
     bool HasForcedAskProof(string session) => false;
 }
 
-// Registers the delivery routine's forced-ask and allowlisted allow-all gates;
+// Registers the delivery routine's launched-session grant gate;
 // the routine never names a gate itself.
 public static class LiteComposition
 {
-    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null)
+    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null, Func<string?>? readOnly = null, string? copilotHome = null, ITargetGuard? guard = null, IProcessInspector? processes = null, IInputOwnership? ownership = null,
+        Func<ReplyRequest, string?, CancellationToken, Task<ReplyResult>>? inboxReply = null, AgentBridge.Host.Core.Diagnostics.IDiagnosticsJournal? diagnostics = null)
     {
         var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log, ProcessEnded);
         launcher.SessionStarted += launches.Launched;
         source.Changed += (_, _) => launches.Prune();
-        IReplyTargetGate[] gates = [new ForcedAskGate(launches), new AllowlistedAllTargetsGate(launches, currentSettings)];
+        IReplyTargetGate[] gates = [new AllowlistedAllTargetsGate(launches, currentSettings)];
         // The lane (S4) exists only when the host supplies its delivery gate. It stays off until laneDelivery is on; the one pump
         // wakes on the composition's Offered event, and S6 owns stopping it.
         LaneComposition? lane = null; DeliveryDispatchPump? pump = null; LaneNoticeSink? notices = null;
         Func<AgentMessagingSettings> fenceSettings = () => lane is null ? currentSettings() : lane.ReadSettings();
-        var targetFence = TargetFence(launches, fenceSettings, modeOn);
+        // #6392: restrictions come from the fence's one settings snapshot, not a config.json read per member.
+        Func<bool> open = () => fenceSettings().RestrictionsOff;
+        gates = [.. gates, new RestrictionsOffGate(open, currentSettings)];
+        var targetFence = TargetFence(launches, fenceSettings, modeOn, open);
+        InboxReadOps? inbox = null;
         if (gate is not null)
         {
-            lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded), folder, log,
-                recovery: RecoveryFence(source, targetFence, account)) { ReceivingAccount = account };
+            // O1 (amendment a): a relay item also needs its sender host still pinned in this account's own-peer record.
+            var trusted = RelayTrust(modeOn, () => fenceSettings().RemoteEnabled, new OwnLitePeers(new OwnPeers(folder, modeOn, account)));
+            var recovery = RecoveryFence(source, targetFence, account, trusted);
+            var mailRecovery = MailRecovery(recovery, () => lane?.OwnerRecovery, () => lane?.Enabled() == true);
+            var adverts = new InboxReaderAdverts(source, folder); // a CLI read's proof outlives a host restart or update
+            MailboxReader? reader = null;
+            inbox = new InboxReadOps(() => reader, adverts);
+            lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded,
+                new ComposerSamples(Path.Combine(folder, "logs", "composer-samples"), TimeProvider.System, copilotHome, log)), folder, log,
+                recovery: recovery) { Diagnostics = diagnostics, RelayAdmission = RecoveryFence(source, targetFence, account, trusted, admission: true), ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, mailRecovery, account, gate, adverts,
+                    opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly,
+                    id => launcher.IsFleetWorker(id, source.ProcessOf(id)), drivers, ownership) };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
         }
         var busyStore = new BusyQueueStore(TimeProvider.System);
-        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Notices = notices };
+        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, EmptyComposerOnly = StrictComposer(launches), BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Inbox = inbox,
+            // L5 activation cut 2: mail to an inbox-owned session is an inbox append (HostInboxDelivery), never typed or put in the lane.
+            InputOwnership = inboxReply is null ? null : ownership, InboxReply = inboxReply, Notices = notices };
     }
 
+    // #6215: owner mail (a queued owner reply filed because the composer could not show it) recovers on the owner queue's fence
+    // behind the lane's switch, as its typed restore does; with no owner queue wired it is held, never judged by a Lite grant.
+    internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> MailRecovery(
+        Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> lite, Func<Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>?> owner,
+        Func<bool> enabled) =>
+        item => item.Owner is null ? lite(item) : owner() is { } fence && fence(item) is var (current, revoked) ? (() => enabled() && current(), revoked) : (() => false, () => false);
+
+    // The mailbox setting the lane runs: only the default profile on a writable host uses it; any other host is off.
+    static string MailboxMode(string folder, Func<MessageDeliverySettings> settings, Func<string?>? readOnly) =>
+        Path.GetFileName(Path.TrimEndingDirectorySeparator(folder)) == "default" && readOnly?.Invoke() is null ? settings().Mailbox : MessageDeliverySettings.Off;
+
+    // The lane's mailbox uses CLI-read and live MCP evidence; reads before the journal opens are unavailable.
+    // A read-only host (settings or G5) mailboxes, serves and types nothing; a mailbox that fails to open leaves the lane typed.
+    internal static Func<DeliveryJournal, Func<bool>, MailboxDelivery?> Mailbox(ISessionSource source, IConsoleInjector injector, string folder, Func<MessageDeliverySettings> settings,
+        Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> recovery, Func<string?> account, DeliveryGate gate,
+        InboxReaderAdverts adverts, Action<MailboxReader> opened, TimeProvider time, Action<string> log, Func<string, SessionProcess, bool, bool> keys, Func<string?>? readOnly = null,
+        Func<string, bool>? fleetLaunched = null, SessionDrivers? drivers = null, IInputOwnership? ownership = null) => (journal, on) =>
+    {
+        bool Writable() => readOnly?.Invoke() is null;
+        var defaultProfile = Path.GetFileName(Path.TrimEndingDirectorySeparator(folder)) == "default";
+        var fleetDoubt = 0;
+        bool Fleet(string session)
+        {
+            try { return fleetLaunched?.Invoke(session) == true; }
+            catch (InvalidOperationException)
+            {
+                if (Interlocked.Exchange(ref fleetDoubt, 1) == 0) { log("mailbox fleet provenance unavailable; delivery stays typed"); }
+                return false;
+            }
+        }
+        try
+        {
+            var queue = new DeliveryQueueStore(folder);
+            var store = new MailboxStore(folder, journal, queue, log, time, MailboxCaps.For(settings())) { Doubted = gate.MarkJournalUncertain };
+            var readers = new ProvenReaderGate(adverts); // subscribed before any read can prove a reader
+            var turns = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+            var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null, source.ProcessOf, new GateTrackedInjector(injector, gate), () => defaultProfile && Writable() && on(), keys); // #6191: and the lane's switch
+            // Owner, Dec 13: the doorbell's own lines are drawn as the mailbox's, never the person's (AttributedDoorbellComposer).
+            var ringer = new DoorbellRinger(store, journal, drivers is null ? composer : new AttributedDoorbellComposer(composer, drivers, time), time, log, gate, readers.Version, ownership);
+            var delivery = new MailboxDelivery(() => on() ? MailboxMode(folder, settings, readOnly) : MessageDeliverySettings.Off, s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, Fleet, readers,
+                store, ringer, journal, s => { var now = source.Get(s); if (now?.Activity?.Turn is { } turn) { turns[s] = turn; } else { turns.TryRemove(s, out _); } return now is null ? 0 : Consumed(now); },
+                e => queue.TryLoad(e.Id) is { } item ? recovery(item) : null, s => store.Served?.Invoke(s) ?? new HashSet<Guid>())
+            {
+                // #6191: one capture whose transcript is read (a cold skim still parses the latest turns) and whose process is the ring's.
+                Seen = t => source.CaptureStopSafety()?.Sessions.FirstOrDefault(e => e.Session.Id == t.Session) is { TranscriptRead: true, Process: { StartedAt: { } at } p, Session: { Activity: { } a } s }
+                    && p.Id == t.Pid && at.UtcTicks == t.StartedAt ? (a.UserMessage, Consumed(s, a.Turn is { } turn && turns.TryGetValue(t.Session, out var before) && turn != before)) : null,
+                Time = time, Current = adverts.Incarnation,
+            };
+            opened(new MailboxReader(store, journal, queue, item => Writable() && delivery.Readable(item.Request, () => recovery(item).Current()), () => source.Snapshot()
+                .Select(s => source.ProcessOf(s.Id) is { } p ? new InboxSession(s.Id, p, account() ?? "") : null).OfType<InboxSession>().ToArray(), log));
+            delivery.Sweep = store.StartSweep(); // the lane drains it before it closes the journal
+            return delivery;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.Security.Cryptography.CryptographicException)
+        {
+            log($"mailbox unavailable; delivery stays typed ({e.GetType().Name})");
+            return null;
+        }
+    };
+
+    // A changed prompt identity proves a working user turn even when Activity retains an older notice.
+    static long Consumed(Session s, bool prompted = false) => (s.Activity?.TurnCount ?? 0) + (s.Status == SessionStatus.Working && (s.Activity is { Notice: null } || prompted) ? 1 : 0);
+
+    // #6191: ReplyService.FinalEffect per doorbell key: guard passes, the OS runs that incarnation, its transcript (the file read all along) is readable
+    // with nothing asking. Later keys also need no person's prompt since the paste and, as ReplyService.Unchanged, the paste's file still ending exactly
+    // at its complete boundary. One refusal spends the paste for good and reads the file afresh. Without a home, guard or process list nothing is keyed.
+    internal static Func<string, SessionProcess, bool, bool> KeyFence(string? copilotHome, ITargetGuard? guard, IProcessInspector? processes, Func<string, string?>? launchHeld = null)
+    {
+        var keyed = new ConcurrentDictionary<string, Keyed>(StringComparer.Ordinal);
+        return (session, p, paste) =>
+        {
+            if (copilotHome is null || guard is null || processes is null || p.StartedAt is not { } at || !Guid.TryParseExact(session, "D", out _)) { return false; }
+            var ok = launchHeld?.Invoke(session) is null && guard.Refuse(p.Id) is null && processes.GetAgentProcesses(AgentKind.Copilot).Any(x => x.Id == p.Id && x.StartedAt == at);
+            var path = Path.Combine(copilotHome, "session-state", session, "events.jsonl");
+            var k = keyed.AddOrUpdate(session, _ => new(p, path), (_, old) => old.Process == p ? old : new(p, path));
+            lock (k)
+            {
+                try
+                {
+                    if (ok && Ends(path, k.Seen, null) && k.Input.Read() is { Readable: true, Asking: false, Resumed: false } state
+                        && JsonlMark.Of(path, state.ScannedTo) is var mark && Ends(path, k.Seen, null))
+                    {
+                        k.Seen = mark;
+                        if (paste && Ends(path, mark, state.ScannedTo)) { (k.Pasted, k.Mark) = (state.ScannedTo, mark); return true; }
+                        if (!paste && k is { Pasted: { } from, Mark: { } held } && state.ScannedTo == from && CopilotPrompts.Since(path, from) is { Readable: true, Prompts.Count: 0 } since
+                            && since.ScannedTo == from && Ends(path, held, from)) { return true; }
+                    }
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                (k.Pasted, k.Mark, k.Input, k.Seen) = (null, null, new(path), JsonlMark.Of(path, 0));
+                return false;
+            }
+        };
+    }
+
+    static bool Ends(string path, JsonlMark mark, long? at) { using var stream = Jsonl.Open(path); return stream is not null && mark.Holds(stream) && stream.Length == (at ?? stream.Length); }
+
+    // #6191: an incarnation's transcript, read on from where the last key left it as the reply path's, and the file and boundary of its paste.
+    sealed class Keyed(SessionProcess process, string path)
+    {
+        public readonly SessionProcess Process = process;
+        public CopilotInput Input = new(path); public JsonlMark Seen = JsonlMark.Of(path, 0);
+        public long? Pasted; public JsonlMark? Mark;
+    }
+
+    // The relay trust a held relay item needs at drain and after a restart (RecoveryFence's relayTrusted): messaging on, remote
+    // messaging enabled, and its sender host still pinned in this account's own-peer record (O1 amendment a). The saved item names
+    // only the sender principal, so after a restart the host must still be pinned; the exact verified key is checked at drain.
+    internal static Func<DeliveryQueueItem, bool> RelayTrust(Func<bool> modeOn, Func<bool> remoteEnabled, ILitePeers? pinned) =>
+        item => modeOn() && remoteEnabled() && RelayMessageEvidence.SenderPinned(pinned, item.Sender.Id);
+
     internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> RecoveryFence(
-        ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account) => saved =>
+        ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account, Func<DeliveryQueueItem, bool>? relayTrusted = null, bool admission = false) => saved =>
     {
         bool Revoked() => account() is { Length: > 0 } signedIn && signedIn != saved.Account ||
             source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && process != saved.Process;
-        bool Current() => account() == saved.Account && targetFence(saved.Target)() &&
+        // #5672: a relay item needs the kill and messaging trust switches, not launch records, and stays Copilot-only until the
+        // Claude/Codex adapter owners land; without relayTrusted it never types. Its admission takes a question (and the Waiting
+        // status a question sets), which defers typing.
+        var asking = admission && saved.Relay == true;
+        bool Trusted() => saved.Relay == true ? relayTrusted?.Invoke(saved) == true : targetFence(saved.Target)();
+        bool Current() => account() == saved.Account && Trusted() &&
             source.ProcessOf(saved.Target) == saved.Process &&
-            source.Get(saved.Target) is { Agent: AgentKind.Copilot, Question: null } live &&
-            live.ProcessId == saved.Process.Id && live.Status is SessionStatus.Idle or SessionStatus.Working &&
+            source.GetForDelivery(saved.Target) is { } live && (asking || live.Question is null) &&
+            SubmitGuard.Supports(live.Agent) && (saved.Relay != true || live.Agent == AgentKind.Copilot) && live.ProcessId == saved.Process.Id &&
+            (live.Status is SessionStatus.Idle or SessionStatus.Working || asking && live.Status == SessionStatus.Waiting) &&
             (saved.Address == saved.Target || LiteDeliver.FromNodeId(source, saved.Address, out _) == saved.Target);
         return (Current, Revoked);
     };
 
-    internal static Func<string, Func<bool>> TargetFence(LiteLaunchLog launches, Func<AgentMessagingSettings> settings, Func<bool> modeOn)
+    // #6176: only a positive allow-all launch keeps the legacy screen rule; Ask or unknown needs an empty box. Tests wire this same rule.
+    internal static Func<string, bool> StrictComposer(ILiteLaunches launches) => id => launches.PermissionsOf(id) != LaunchProtocol.AllowAll;
+
+    internal static Func<string, Func<bool>> TargetFence(LiteLaunchLog launches, Func<AgentMessagingSettings> settings, Func<bool> modeOn, Func<bool>? open = null)
     {
-        var ask = new ForcedAskGate(launches);
         var all = new AllowlistedAllTargetsGate(launches, settings);
         return id =>
         {
             var admitted = launches.Capture(id);
-            return () => modeOn() && settings().RemoteEnabled && admitted is not null && launches.Capture(id) == admitted
-                && (ask.Allows(id) || all.Allows(id));
+            // Phase 1 (#6382): with agents.restrictions off any session is a target; the kill switch and the messaging switch still hold.
+            return () => modeOn() && settings().RemoteEnabled && (open?.Invoke() == true
+                || admitted is not null && launches.Capture(id) == admitted && all.Allows(id));
         };
     }
 
@@ -121,6 +262,7 @@ public static class LiteComposition
     }
 }
 
+// Governs only answering protected prompts in forced-ask sessions (no proof provider yet), never message receipt.
 // The launch log alone cannot prove isolation, including after a restart.
 public sealed class ForcedAskGate(ILiteLaunches launches) : IReplyTargetGate
 {
@@ -131,17 +273,26 @@ public sealed class ForcedAskGate(ILiteLaunches launches) : IReplyTargetGate
         launches.PermissionsOf(targetSession) == LaunchProtocol.Ask && launches.HasForcedAskProof(targetSession);
 }
 
-// Either the all-launched switch or the existing master-plus-list grant, for live launches here.
+// Either the all-launched switch or the existing master-plus-list grant, for live launches here in any permission mode.
 public sealed class AllowlistedAllTargetsGate(ILiteLaunches launches, Func<AgentMessagingSettings> currentSettings) : IReplyTargetGate
 {
     public Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession)
-        => Task.FromResult(Allows(targetSession) ? GateDecision.Allow() : GateDecision.Refuse("the allow-all session is not a live launch here with an enabled grant"));
+        => Task.FromResult(Allows(targetSession) ? GateDecision.Allow() : GateDecision.Refuse("the session is not a live launch here with an enabled grant"));
 
     internal bool Allows(string targetSession)
     {
         var settings = currentSettings();
-        return launches.PermissionsOf(targetSession) == LaunchProtocol.AllowAll
+        return launches.PermissionsOf(targetSession) is LaunchProtocol.Ask or LaunchProtocol.AllowAll
             && settings.RemoteEnabled
-            && (settings.AllowAllLaunchedTargets || (settings.AllowAllTargets && settings.AllowAllTargetSessions.Contains(targetSession, StringComparer.Ordinal)));
+            && (settings.AllowAllLaunchedTargets || (settings.AllowAllTargets
+                && (settings.AllowAllTargetSessions.Contains(targetSession, StringComparer.Ordinal)
+                    || launches.LaunchSessionOf(targetSession) is { } original && settings.AllowAllTargetSessions.Contains(original, StringComparer.Ordinal))));
     }
+}
+
+// Phase 1 (#6382): agents.restrictions off makes every session a target while messaging is on; the account check stays in LiteDeliver.
+public sealed class RestrictionsOffGate(Func<bool> open, Func<AgentMessagingSettings> currentSettings) : IReplyTargetGate
+{
+    public Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession)
+        => Task.FromResult(open() && currentSettings().RemoteEnabled ? GateDecision.Allow() : GateDecision.Refuse("agents.restrictions is on"));
 }

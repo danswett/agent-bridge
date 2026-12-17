@@ -13,6 +13,27 @@ not inside the app. A tray notification or inline status reports refusals and pa
 foreground activation. Disconnected or stale sessions cannot be shown.
 Session consoles start at a fixed 160 columns by 50 rows, clamped to the display's largest console window, so hidden launches do not trip Copilot's under-80-column reply Narrow check.
 
+**Queued messages** ([#4891](https://github.com/danswett/agent-bridge/issues/4891)):
+each visible Sessions row requests one queue snapshot and shows a count badge only
+when the host reports an available queue with a positive count. A row first shown
+before its remote snapshot is confirmed waits for confirmation; a visible row gets
+one fresh read after reconnecting, while hidden rows wait until shown. **Queue** appears
+beside Details and Tools in the inspector, or as a session tab in narrower windows.
+Opening it or changing its selected session reads `session.get` with `include: "queue"`
+again; no queue polling or push subscription is added. Ordinary session updates
+do not erase the separately fetched snapshot. Disconnection, a replaced connection
+or a failed read clears it; missing queue metadata means an older, unsupported host,
+not an empty queue.
+
+The read-only view lists the unverified sender display, queued time in the viewer's
+local zone, age at snapshot, priority, UTF-8 byte size and first-line preview.
+**Copy text (preview only)** copies only that preview, never full message text.
+An omitted-entries note accompanies a truncated snapshot. This is the host's pending
+lane, not the terminal queue or proof of delivery. Newer hosts can recover durable
+pending entries; this view does not show durability or fetch full text.
+Deliver-now, promote and discard await host operations; backlog colours await
+[#4877](https://github.com/danswett/agent-bridge/issues/4877)'s thresholds.
+
 ```
  AgentBridge.exe (WinUI 3, unpackaged)          agent-bridge-host.exe serve
  ┌──────────────────────────────┐   local pipe  ┌───────────────────────────┐
@@ -50,8 +71,8 @@ show only a positive, available, current count; unsupported, unavailable, empty,
 stale or detached snapshots never claim zero. Rows wait for confirmation and read
 once after reconnecting, while hidden rows wait until shown. Ordinary updates and
 clock ticks do not refetch a current snapshot; there is no timer or queue subscription.
-The snapshot stays separate from the subscribed session record. A complete Queue
-inspector/tab and queue actions are not present in this stage
+The snapshot stays separate from the subscribed session record. The read-only Queue
+inspector/tab above uses that same snapshot; delivery actions are not present
 ([queued-messages issue](https://github.com/danswett/agent-bridge/issues/4891)).
 
 ## Local crash evidence
@@ -69,15 +90,17 @@ bounded to 16 exceptions and 8192 characters total; no exception messages are re
 Each profile keeps owned `runs/<profile>/run-marker.<id>.json` records under `Paths.AppData`
 (the demo uses `runs/demo`). A per-record lifetime file lease spans Windows sessions;
 startup captures only the latest abandoned run in `RunMarker.Previous`, never a running
-copy's evidence. All abandoned records are reclaimed only after the new marker is durable.
+copy's evidence. All abandoned records are reclaimed only after the new marker and
+the selected run's strict recovery report are durable; failed report storage preserves the markers.
 Recovery leases span selection, replacement and cleanup. Cleanup failures are returned
 as `RecoveryWarnings` and written to `app.log`; the new marker stays owned and usable.
 Empty/corrupt records count as unclean. Marker writes flush a
 same-directory temporary file before atomically replacing the old marker; failed writes
 preserve the old marker and remove the temporary file. Only an actual exit,
 not hiding to the tray, calls `Complete()`, including tray Quit and a successful update
-handoff immediately before exit. Crash evidence survives closing; a teardown
-crash restores the marker. Self-tests leave markers alone.
+handoff immediately before exit. Crash evidence survives closing, with successful shutdown
+recorded separately so a survived cycle does not reset healthy layout. A teardown
+crash restores the marker and reset eligibility. Self-tests leave markers alone.
 
 **A hung UI thread leaves a minidump (the hang watchdog, #2869).** In the real app (not a self-test or the demo) `UiHangWatchdog` runs a
 background thread that posts a no-op to the UI dispatcher every 3 seconds. A no-op unanswered for more than 15 seconds means the UI thread is
@@ -87,16 +110,49 @@ less of what the app was handling than a full dump (a stack can still hold the v
 says so in `app.log` and re-arms the watchdog: the next freeze is dumped too, and a freeze that goes on is dumped once. Everything the watchdog does, the beats
 and the dump, runs on its own background thread: the UI thread only ever runs the no-op. A pause of more than 9 seconds between beats, and Windows' own resume
 notice (`ResumeNotifier`, a system callback with no window, so it works while the UI thread is blocked), discard the ping in flight and give the UI a full window
-again, and a debugger attached never dumps. A disk with less than 1 GB free gets no dump, and `app.log` says why. Dumps are `%LOCALAPPDATA%\AgentBridge\dumps\AgentBridge-hang-yyyyMMdd-HHmmss-<pid>.dmp`,
+again, and a debugger attached never dumps. A disk with less than 1 GB free gets no dump, and `app.log` says why. A separate log line records the UI's **last state** even when
+the dump is skipped or fails, as of the last ping it answered: the open popup children, the focused element and every element holding a pointer capture, by type and `x:Name` only
+(never text, content, titles or values; a name that is not a plain identifier is not shown). Popup and capture lists show at most eight elements, with omitted counts.
+Capture holders are searched for in the window's and the open popups' visual trees, since a holder is often neither focused nor a popup root (a pane divider
+being dragged); the search stops after 4,096 elements (or 64 holders) and then says how many it searched, so an incomplete answer never reads as "none".
+The ping reads it on the UI thread, the only one that may touch the XAML, and a reader that fails never stops the answer. A throwing logger never
+escapes a beat, and a dispatcher that refuses the ping (an app that is closing) stops the watchdog rather than count as a hang. Dumps are `%LOCALAPPDATA%\AgentBridge\dumps\AgentBridge-hang-yyyyMMdd-HHmmss-<pid>.dmp`,
 the newest three kept, and `app.log` names the path or says plainly that the dump was not written. A dump stays on the machine: nothing uploads it, and
-the watchdog never touches the host. `RecordHang` (the run marker's own hang evidence: a thread id and a redacted log tail) is not called by this
-slice; recovery UI and the existing feedback submission remain separate work.
+the watchdog never touches the host. Before attempting a dump, it records the UI thread's managed id,
+the detection time, stalled duration and most recent 40 diagnostic log lines in the owned run marker,
+once per freeze. The in-memory log snapshot is redacted before bounding each line to 2048 characters;
+it needs no disk read and never waits on the disk log's write lock. Failed disk logging still leaves
+the memory snapshot available. A failed marker write is logged by exception type and does not prevent
+the dump. These diagnostic lines and dumps remain local, excluded from feedback. If the run then ends uncleanly, the next start's
+recovery report includes the hang time and duration even if no dump could be written.
 
 The Core recovery-feedback component can build and validate a strict structured-only
 bundle from an in-memory previous-run snapshot, then use the existing encrypted sender.
 It excludes diagnostic text, names, machine/session identifiers, notes, images and turns.
-No production caller, recovery consent/send UI or ordinary feedback activation is added;
-the Windows app still collects and sends nothing from its feedback dialog.
+New crash markers retain the outer exception's typed HResult for the structured preview
+and encrypted report. Legacy markers without that field report null; diagnostic text
+is never parsed to recover an HResult.
+After an unclean previous run, the real app offers the existing feedback dialog once
+the window is ready and brought to the foreground (a background start stays hidden).
+It waits while the configured sender's relay is not ready or another popup is open;
+if the dialog cannot open, the offer stays pending for the next ready foreground check.
+The recovery review starts expanded and shows the exact structured report; optional
+notes, screenshots and session turns are hidden. With an available sender the report is
+sent once as soon as it is gathered, with no Send button (#6741); closing the dialog lets
+that upload finish. Settings > This app > **Send crash reports automatically** (on by default,
+#742) turns this off: the dialog then shows the report and a Send button, nothing goes until
+Send is pressed, and closing it unsent discards that report so it is not offered again. Proven-unsent failures wait for a later foreground launch; uncertain
+uploads are retained without automatic replay. A clean run can offer retained pending
+custody, except on the start after an update ended the app (a newer version, the app's own update
+hand-over, a run marked by the update hook or closing for another profile's update, whether the
+update then succeeded or failed): no dialog then, and a later start offers it.
+Demo and self-test runs do not offer recovery. The existing recipient-key, upload setting and
+accepting-relay checks remain: when unavailable, the notice says the report was not sent and
+why (no feedback key issued yet, upload off in Settings, or service unreachable) and offers
+Close only, without collecting other feedback sources.
+Raw diagnostic text and machine/session identifiers remain excluded; production feedback
+recipient provisioning remains separate work.
+Ordinary feedback is available only with a configured recipient and accepting relay, and sends only after the person reviews the redacted bundle and presses Send.
 
 ## Decisions
 
@@ -115,11 +171,52 @@ The corrections that follow a conversation layout pass (restoring the reading po
 following the pinned end) are skipped once 60 of them have moved the view within a second. Passes that correct
 nothing do not count, so ordinary streaming (up to about 95 passes a second in the CI self-test) never trips it,
 and `app.log` records the first skipped correction of a storm with its count (#3842). The guard keeps at most 60 stamps however dense the burst, and a skipped
-pass while a saved reading position still waits schedules one retry after the window, so a finite burst cannot leave
-the restore undone (#3811). They also run once, at low priority,
+pass while a saved reading position, width anchor or pinned end still waits schedules one retry after the window, so a finite burst cannot leave
+the correction undone (#3811). They also run once, at low priority,
 after the layout event rather than in it, because setting the panel's scroll mode or the scroll offset there starts the next
-layout pass; layout that a correction itself causes runs it at most once more in that turn (#3782, the suspect named in
-#3716's anchoring, not yet a proven fix).
+layout pass; layout that a correction itself causes runs it at most once more in that turn.
+Width-change anchoring uses that same deferred pass, not `ChangeView` inside `SizeChanged`,
+and follows the end instead of preserving an earlier block while pinned.
+A width change blocked by an in-flight scroll correction stays pending until that correction settles.
+The native panel stays in `KeepItemsInView`: the app's deferred correction owns end following.
+`KeepLastItemInView` can itself cycle with variable-height content
+([WinUI issue 11128](https://github.com/microsoft/microsoft-ui-xaml/issues/11128));
+switching it during native layout also gives the native panel and the app competing scroll owners (#3782).
+Explicit layout in reading-position restores and history corrections catches layout cycles (`0x802B0014`):
+WinAppSDK can fail-fast on an exception leaving a `DispatcherQueue` callback even when `UnhandledException`
+marks it handled. A cycle in the reading-position restore
+drops the restore, including when drawing an older saved turn, and posts end-follow on a fresh dispatcher turn
+through the same deferred, storm-guarded path, even after its second pass and without another layout event.
+A cycle in history layout stops background drawing until changed history or reader input resumes it,
+whether before or after prepending rows, without using unsettled geometry;
+if rows were already prepended, the owed correction retries once at low priority, unless navigation takes over.
+A second cycle drops the retry. `app.log` records each dropped correction.
+If the previous run still ended in a layout cycle, startup sets `<profile>-window.json`, `-reading.json` and
+`-panes.json` aside as `*.layout-reset` before loading them and logs the reset, so saved layout cannot crash every start (#3782).
+A cycle is either code (`0x802B0014`, or `0x88000FA8` from a queued callback's layout pass), and the run marker keeps
+that a cycle was seen even when a later error replaces its recorded crash, so a run that dies afterwards, in another
+exception or a CoreMessaging fail-fast, still resets the next start. The first cycle in a run also places the window
+at the first start's size on its display, once, from a low-priority callback (the owner's desktop P0, Dec 14).
+Every cycle also asks, from one low-priority callback, for the whole window to be measured and arranged again: a
+cycle abandons its layout pass, and a window resized in it could keep drawing only its earlier top-left part (#7529).
+An exception leaving any other `DispatcherQueue` callback ends the process the same way, as `0xC000027B` in
+`CoreMessagingXP.dll` ([WinUI issue 8940](https://github.com/microsoft/microsoft-ui-xaml/issues/8940)), and a cycle
+anywhere in the window can throw from any explicit `UpdateLayout`. So await continuations and `async void` failures
+posted through the UI thread's synchronization context, host and peer events the app posts to its UI thread, and every
+callback the app queues itself (`TryEnqueueGuarded`) and every timer tick (`UiCallbacks.Ticks`, `TimerTicks`) run inside
+`UiCallbackGuard`; a source test keeps raw `TryEnqueue` and unguarded ticks out of the app (the owner's desktop P0, Dec 14: a host
+leaving while the reply box had focus raised a cycle in an unguarded callback, which ended the app though
+`App.UnhandledException` had handled it). The two quit paths stay unguarded, so a quit that fails midway still ends the
+process. The guard writes each exception to `crash.log` and survives at most three
+in ten seconds, counted apart from `App.UnhandledException`'s allowance; past that, or in the self-test, the exception
+leaves the callback as before. `app.log` says `UI callback exception survived` with the type and HRESULT only, and a
+survived layout cycle gets the window's one fallback to its first start's size, as one `App.UnhandledException` sees does.
+
+Flowing labels and button rows measure children only during measure, never during
+arrange. Wrapped text can desire less width than it was offered; measuring it again
+at that narrower arranged width can invalidate its parent's measure on every pass
+and produce a layout cycle (#3782). A real width change still remeasures wrapped
+children, while arrange places their already-measured sizes.
 
 Scrolling upward releases the conversation's end pin and resumes drawing undrawn cached
 turns even while the pointer remains over the conversation. Older drawing still waits for
@@ -128,8 +225,12 @@ the latest exchange's first frame and pauses during active navigation or scrolli
 Sent person-message bubbles recognise host-staged attachment references, including earlier
 turns. Images available on a local disk show thumbnails that open a named image viewer;
 missing, oversized and non-image attachments keep filename chips without exposing paths.
-No remote paths are probed, no bytes are fetched, and decoded images are held only while
-their bubble or viewer is loaded. Preview reads are limited to 32 MiB and 16 million pixels.
+No remote paths are probed and no bytes are fetched. Chips for what is not an image on a local
+disk now are drawn with the message's words; only image boxes, sized from their headers, are
+added after the bubble is loaded, never in `Loaded` itself, and a bubble unloaded and loaded again
+keeps its drawing. Rebuilding it in `Loaded` changed rows' heights inside the layout tick, the likely
+reason a virtualised history never settled (`0x802B0014`, #7529). Preview reads are limited to 32 MiB
+and 16 million pixels.
 
 ### Local API: a named pipe owned by the host
 
@@ -142,10 +243,15 @@ there is no terminal step, relay approval or config writer in the app. A disconn
 read-only or older host cannot offer approval. Refusals are shown without claiming success.
 If the host rejects the folder details, replace the optional label with a simple name.
 Replies from an earlier host run cannot restore restart guidance after a restart.
-After a saved approval, use **Restart** under **Host on this machine** when safe, then
-reload launch choices; approval does not restart the host or existing sessions for you.
+After a saved approval, reload launch choices: the host applies the approval to the next
+launch without a restart (an older host that answers `restartRequired` still asks for
+**Restart** under **Host on this machine**). Approval does not restart existing sessions.
 CLI folder trust, hook trust, permissions and remote trust-answering remain separate,
 person-owned decisions. Listing/removing folders and subfolder scope are not added here.
+
+Settings uses `SettingsViewModel.ApproveWorkspaceAsync`, not the standalone
+`AddFolderViewModel`. That model clears its pending confirmation without sending a
+request if the host stops offering folder approval; it adds no Settings UI wiring.
 
 Settings' **Agents on this machine** section uses the host's shared readiness report
 (`#384` foundation, partial `#231`), with executable/version detection, hook ownership/intake
@@ -215,6 +321,13 @@ up…", "Repairing…", "Removing…") and result stay on its own row (`AgentSta
 live region named for its agent ("Copilot CLI: Setting up…") and raised again as each is drawn,
 once per status: a raise for a status the row has moved on from is skipped. A failure is in Danger. Successful changes refresh
 readiness evidence, and restart remains a separate person's action. No CLI sign-in, hook trust or workspace approval is implied.
+With messaging on, Copilot/Agency setup explicitly asks to register the packaged `slipgates`
+MCP server in the shared user-wide config, including cross-workspace read scope. Claude/Codex Set up/Repair asks the same consent for their user configs. Healthy
+non-migrated rows (also migrated Codex) retain **Set up MCP**, a separate Claude/Codex button, for explicit repair independently of hook readiness. A prior config is backed up before changes;
+structured results show the config/backup paths and any legacy-name migration, including
+partial setup failures after registration. Turning messaging on asks for the same consent;
+turning it off removes only an owned Copilot entry. Updates refresh existing consent only. Removing a connection removes only owned Copilot MCP registration; Claude/Codex entries stay.
+MCP opt-in requires `host.agents.setup.mcp` for Copilot/Agency and `host.agents.setup.mcp.multi-agent` for Claude/Codex.
 **Sign in / Switch account** separately confirms opening the supported CLI's own browser/
 terminal login flow. It preserves the same agent home and Claude configuration mode as
 future sessions; the refreshed child PATH also includes newly installed runtimes.
@@ -410,8 +523,9 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
   restarted is still starting: Stop writes a marker (`host.stopped` in the profile's folder)
   that the launcher checks after every host exit and every wait before starting the host again.
   It is written just before the host is asked to stop (or when no host answers). Ordinary
-  Stop and Restart first wait for the host's usage probes; local Restart to update skips that
-  app-side wait. A host that crashes during a probe wait, or while the app quits during it,
+  Stop and Restart first wait for the host's usage probes; installs, including local Restart to
+  update, skip that app-side wait only with verified installation ownership (#6482).
+  A host that crashes during a probe wait, or while the app quits during it,
   is still started again; the Stop then says the host ended unexpectedly
   rather than that nothing was stopped, but only when its process has gone and nothing answers
   on its pipe (a host whose process is still there but no longer answers is reported as not
@@ -486,25 +600,27 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
 
 ### Updates: Velopack, one version for app and host
 
-**Completion evidence** ([updater follow-up](https://github.com/danswett/agent-bridge/issues/2869)):
-`UpdateApplyCompletion` is a platform-neutral observer seam, not yet wired to apply or
-respawn. Its adapter must track the actual apply operation, including delegated workers,
-and freshly read the active installation's normalized version. A launcher exit, target
-files appearing, or a cached locator version does not establish worker completion.
-Each run supplies a new operation generation; evidence with another (or no) generation
-is `Unknown`. Adapters must bind it to that operation's actual process, never re-tag a
-cached snapshot, and sample the active manifest after completion. Release identity
-uses the shared `UpdateVersions` normalizer (whitespace, one optional `v`, metadata
-ignored; case-insensitive comparison; `0.0.0` unknown).
-Only authoritative worker completion, a known zero apply exit code, and the matching
-active version produce `Completed`. A known nonzero worker exit produces `Failed`.
-Missing evidence, unreadable state, a timeout or a version mismatch stays `Unknown`;
-none authorizes a retry or claims app/host convergence. Any result arriving at or after
-the observation window is `Unknown`, even success. Cancellation stops observation,
-not the updater. The asynchronous probe must return promptly and cancel only its wait.
-Results retain the operation step, target/observed versions, actual exit/native error
-code when available, offset-bearing observation time and monotonic elapsed time,
-without copying exception messages or inventing holder PID/path evidence.
+**Session survival boundary** ([restart-survival issue](https://github.com/danswett/agent-bridge/issues/5314)):
+the app's planned `HostManager.StopAsync` uses the host pipe, then may end its
+recorded launcher PID and profile logon task after a bounded wait. Fake-process
+tests pin those requests and targets, not the OS effects on job descendants.
+The existing Windows session-job release test pins breakaway permission and
+absence of kill-on-close; it is a real-process test, not a fake restart proof.
+A fresh `SessionSource.StartAsync` discovers live sessions before returning.
+Fake Copilot, Claude and Codex process bindings reappear with the same session
+and fleet node ids; incomplete discovery retains already discovered rows, but
+a new host does not blindly restore remembered roster rows.
+
+`PackageProcesses.Others` only refuses conflicting package profiles; it does
+not select processes to terminate. Agent images/arguments inside `current`
+do not make them another profile. `PackageHandoff` passes package/root arguments
+to external `Update.exe` through `InPlaceHandoff`; these tests cannot establish
+the external updater's termination scope or explain an incident.
+The [message-delivery contract](message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)
+also distinguishes recovered durable lane payloads (fresh authority required)
+from memory-only busy-Claude receipts, watches and slots. Forgetting the latter
+does not prove loss of a prompt already held by Claude; no replay is authorized.
+These fake-only pins are not installed-host/update qualification.
 
 The Velopack package holds the app, the host, its launcher, the injector and the agents'
 hook (`agent-bridge-host-hook`, docs/host-hooks.md), published
@@ -521,6 +637,14 @@ controls consume that same contract; this extraction does not disable or remove 
 * Pack id `AgentBridgeApp`, installed in `%LOCALAPPDATA%\AgentBridgeApp`. Not
   `%LOCALAPPDATA%\AgentBridge`: that is the host's data root (device keys, accounts,
   config, logs), and Velopack deletes its install folder on uninstall.
+  Install and update hooks add the stable `current` directory to the per-user PATH,
+  so `agent-bridge-host` works in a new terminal without admin rights. Reinstalling
+  does not duplicate it; the default installed app also checks it on startup to
+  repair older installs. Uninstall removes only that installation's entries.
+  Other PATH entries and expandable values are preserved. Windows is notified
+  after a change; already-open terminals may retain their inherited PATH.
+  Portable copies never register PATH.
+  Agent-session lifecycle refusals apply, and registration failures are logged.
 * `OnBeforeUpdateFastCallback` (the old version, before files are replaced) stops the host
   over the pipe and waits for its process to exit, so nothing in `current\` is locked. Every
   update the app starts has stopped the host already, but local Restart to update can skip
@@ -538,7 +662,8 @@ controls consume that same contract; this extraction does not disable or remove 
   Codex happens to be refreshing its sign-in, the person may have to sign in to Codex again.
   Keeping the probe alive across those is #974. The same holds for uninstall, whose hook has
   30 s, and which then goes on.
-  There is no `OnAfterUpdateFastCallback` (#497, #1167). It used to start the host through its
+  `OnAfterUpdateFastCallback` only registers PATH, never starts the host (#497, #1167).
+  It used to start the host through its
   logon task and wait up to 10 s for it, but Velopack 1.2.161 ends every process in the package
   as soon as a hook exits (`run_hook` in its `windows/util.rs`), so that host never survived.
   Observed in Velopack's own log on one machine (`velopack_AgentBridgeApp.log`, 49 updates), that
@@ -558,6 +683,19 @@ controls consume that same contract; this extraction does not disable or remove 
   off; every merge to main publishes one, below), or a folder or URL holding
   `releases.<channel>.json` (`releases.win.json` for x64, `releases.win-arm64.json` for Arm64) in
   `%LOCALAPPDATA%\AgentBridge\app\feed.txt` (for testing on a VM).
+  If a GitHub release download returns HTTP 618 (`jwt:expired`), the app's downloader renews
+  that same asset once with a cache-busting query, including after Velopack's lowercase fallback,
+  without selecting another release or digest.
+  The existing bounded download fallback remains; persistent failures stay failures. HTTP 403/429
+  and non-project URLs get no renewal. Velopack's checksum and the app's DownloadMark/handoff
+  checks still reject tampered bytes before readiness or activation.
+* Update phase boundaries are journaled in the profile's app preferences before reporting
+  to the host, independently of pipe availability; progress ticks do not rewrite the journal.
+  Atomic replacement keeps the previous complete preferences file during a write. After
+  app-process loss, unfinished work becomes a durable failed outcome (an unfinished device
+  press remains refused), with its phase and release, and the reporter retries it on reconnect.
+  Saved phases never restore live progress or authorize an old install press. An actual
+  install's startup announcement takes precedence and clears the phase journal.
 * **Release discovery** (#530, `ReleaseDiscovery` in `AgentBridge.Host.Core/Updates`). The only
   request that counts against GitHub's API limit is the release list
   (`api.github.com/repos/danswett/agent-bridge/releases`), and it is made unauthenticated: 60 an
@@ -583,6 +721,9 @@ controls consume that same contract; this extraction does not disable or remove 
   carried as instants (`ReleaseDiscoveryException.RetryAt`, `LastSuccess`) and said in the local
   time of the process that shows them. Settings shows that
   as the update status rather than as an error, and a failure is never reported as "up to date".
+  A TLS failure identifies the GitHub release-list phase and retains its inner error for the
+  failing call. Only the fixed TLS reason and existing retry deadline survive restart, not
+  certificate or exception text; a retry never disables certificate validation.
   What the account's other devices are told the app last checked (`UpdateState.CheckedAt`) is
   when GitHub last answered, not when the shared copy was read.
   No static feed is published (no Pages copy of `releases.<channel>.json`, and every release is a
@@ -620,7 +761,10 @@ controls consume that same contract; this extraction does not disable or remove 
   would be answered from it (its channel, pre-release choice, floor and installed version may
   differ from the check that fetched it), and by its age then (`Age` at fetch plus the time
   since), so a copy taken just under the hour isn't served past it; one that fails for that
-  check sends it to GitHub.
+  check sends it to GitHub unless GitHub is held. During that hold, rejecting the kept copy
+  still permits a fresh CDN read under the normal source/grace checks. GitHub's persisted Retry-After still binds:
+  no early GitHub request, no extension from reading the hold, and a failed fresh CDN read
+  retains that deadline for the next background check. Restarts retain the same deadline.
 
   Feeds and packages still download from those GitHub URLs and are still checked against their
   checksums as before (#719). A list from the relay counts as old as the relay says (`FetchedAt`
@@ -629,6 +773,33 @@ controls consume that same contract; this extraction does not disable or remove 
   held until GitHub's time as before. Which answered is kept with the list (`Source`, `cdn` or
   `github`) and said in the app's and the host's logs at each ask, with the relay copy's age or
   the plain reason it wasn't used, never an exception's text.
+
+  **A person's press reads the CDN first, fresh** (owner decision, Nov 22; extends #2225). This slice
+  wires the Home Assistant press and Settings' **Check for updates**.
+  Settings passes `pressed: true` through `ObservedUpdater` to `VelopackUpdater`, which marks
+  that async release check as pressed. Parameterless checks remain background checks, including
+  after a failed press; `SettingsUpdatePressTests.cs` covers both successful and failed presses.
+  Both ask the relay before GitHub and bypass the kept list on that path:
+  `ReleaseDiscovery.PressCdnOldest` (five minutes) is the oldest live relay copy it accepts, including
+  the fallback after a GitHub refusal, where
+  a background check accepts an hour. Its age and kept timestamp include body-read time.
+  The list is judged exactly as a background relay list is (above), and a refusal, a stale copy
+  or no answer goes on to GitHub as before. A press still asks
+  GitHub first once its 6-hour revalidation is due, and the 24-hour relay grace and every other rule
+  above are unchanged; a press while GitHub is held re-asks the relay rather than serving a kept copy.
+  Eligibility is checked again after the relay answers, so a response cannot bypass due revalidation
+  or expired grace. If the GitHub hold expires during that read, the fallback asks GitHub; if the
+  hold remains and the fresh read fails, the press reports the hold without asking the relay twice.
+  A second relay attempt follows only an intervening GitHub refusal.
+  The existing transient-GitHub-failure exception remains: if GitHub can be asked
+  but gives no readable answer other than a rate limit, a still-valid kept list may answer
+  without extending its freshness or starting a backoff.
+  "GitHub is limiting" is said only when no source answered. **Trade-off, accepted by the owner:** a
+  compromised or stale relay can withhold an update from a press for as long as GitHub's revalidation
+  allows (up to six hours); package authenticity is unaffected, since feeds and packages still come
+  from GitHub and are checked against their checksums. Background checks still ask GitHub first when
+  its revalidation is due; making them relay-first, with GitHub's revalidation never blocking one, is
+  the next slice.
 
   **An old relay copy may offer a newer release but never says "up to date"** (`ReleaseDiscovery.CdnFreshFor`, 10 minutes, the check
   interval). A copy up to an hour old (`CdnOldest`) is still used, but once it is older than `CdnFreshFor` it counts only if it names a
@@ -677,24 +848,54 @@ controls consume that same contract; this extraction does not disable or remove 
   the app nor the host does: an x64 copy is never offered an Arm64 package, nor the reverse,
   whichever is newer (`HostUpdatesTests`). Moving x64 to another channel name would strand every
   installed copy on its last version, so it stays `win`.
-* **When updates install by themselves** (#4468; owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"):
-  what installs unasked, Install between turns and the host's version heal, goes only inside
-  the **update window**, 02:00-05:00 Pacific Time by default (`InstallWindow`, read at the instant
-  from the updater's clock, so daylight saving moves it). Settings' **When updates install by
-  themselves**, per machine and profile, chooses **Only in the update window** (with its start and
-  end, kept in `installWindowStart` and `installWindowEnd`), **Any time** (the old behaviour), or
-  **Hold** (`installHold`: nothing unasked at any hour until it is turned off; the hours are kept).
+* **The wrong architecture's build** (#2756, `ArchitectureCheck`). An installed x64 copy on an Arm PC (Windows
+  runs it emulated, slower) says so once a version as the interactive app starts, when its window is in front and
+  before the recovery offer: "This is the Intel/AMD (x64) build of Slipgates, but this PC is Arm", with **Get the
+  Arm installer** (this version's `Slipgates-win-arm64-Setup.exe` from our own release; the releases page for a
+  version that is not a release) and **Continue anyway**, the default. Either answer is remembered for that version
+  (`architecture-notice.txt`); nothing is stopped or blocked, and the host, updates and headless starts never show it.
+  The PC's architecture is read with `IsWow64Process2`; when Windows cannot say, nothing is shown. An Arm copy on
+  an Intel/AMD PC never starts (Windows refuses it), so that direction is only in the check's tests.
+  The additive offline `agent-bridge-quality app-package-machine --pe FILE` probe reads
+  PE/COFF machine metadata; `--package FILE` reads exactly `lib/app/AgentBridge.exe`.
+  It reports x64, arm64, x86 or `machine 0xXXXX`, with uppercase hex; exit 1 means
+  non-PE or a missing/duplicate app entry, and exit 2 means arguments or input failed.
+  It neither loads nor executes code nor validates signatures or release admission.
+  Existing PowerShell packaging callers remain unchanged.
+* **When updates install by themselves** (#4468): what installs unasked, Install between turns and
+  the host's version heal, goes at **any time** by default (owner, Dec 13 10:27 PT: no 02:00-05:00
+  window; `installWindowStart` and `installWindowEnd` unset). Settings' **When updates install by
+  themselves**, per machine and profile, chooses **Any time** (the default), **Only in the update
+  window** (offered as 02:00-05:00 Pacific Time, with its start and end kept in `installWindowStart`
+  and `installWindowEnd`; `InstallWindow`, read at the instant from the updater's clock, so daylight
+  saving moves it), or **Hold** (`installHold`: nothing unasked at any hour until it is turned off;
+  the hours are kept).
   A person's own press (Restart to update, a device's Install) is never limited by any of them. A
   release ready and kept waiting says so in Settings, and when it installs.
   The hour pickers are hidden and disabled for Any time and Hold. Loading or refreshing their hours is not an edit:
   saved equal endpoints remain Any time (or Hold), without rewriting preferences or re-entering the setters.
   Unreadable hours display the whole default pair; merely opening Settings does not repair or save them.
+  With an update staged, the updater logs each observed window opening and closing, even under Hold:
+  installing, or its deferral reason; the closing line retains the last in-window decision.
+  Edges crossed during a check or host stop are logged before the handoff, even if it fails.
+  An automatic install's unreadable host status gets three consecutive attempts, with one- then
+  two-minute backoffs on existing ticks, logging each attempt and failure without a status-failure "Needs you".
+  The update stays staged; outside the window or under Hold its waiting line names the pause.
+  Automatic pre-install status probes run only inside the window, even after file waits; the next occurrence grants a fresh
+  bound even if sleep skipped the closed hours. An overnight window keeps the same bound across midnight.
+  Exhaustion permits the normal overdue reminder and defers further attempts until that opening,
+  or for 30 minutes (`CheckEvery`) with **Any time**, whose window never closes.
+  A successful read preserves the existing install checks; manual and device presses are unchanged.
 * **Updates in the background, installed as "When an update is ready" says** (`AutoUpdater`,
   #516; owner decision on #689, 6674007815; Product, 6674016765 and 6674052423; Creative,
   6674096426): Settings has "Include pre-releases in updates" and "Download updates
   automatically", both per profile (`<profile>-settings.json`) and both on by default. The
   installed app checks on start and every 30 minutes, and downloads a release it finds at once,
-  without stopping the host or closing anything. Then **When an update is ready**, a two-choice
+  without stopping the host or closing anything. Below them, "Install updates beside running
+  sessions" (per installation, person-only; `HostManager.ActivateSlotsAsync` and
+  `DeactivateSlotsAsync`, docs/design/update-coordinator.md) installs into a new slot so running
+  hosts and headless sessions keep running and move at their next start (from a terminal:
+  `& <install root>\agent-bridge-hostw.exe slots on|off|status | Out-Host`). Then **When an update is ready**, a two-choice
   picker kept per machine and profile (`whenUpdateReady`, unset meaning the default,
   `AppPreferences.DefaultWhenReady`), says what happens:
   * **Restart to update** (*For a machine you use*), the default for a new install and any
@@ -705,27 +906,28 @@ controls consume that same contract; this extraction does not disable or remove 
     without a word.
   * **Install between turns** (*For a machine agents use*; the owner sets it on dev boxes and VMs
     until a machine role exists, #384): it installs by itself, through the same path as Restart
-    to update, at the first moment no session on this machine has a turn running or a question
-    waiting, over a whole snapshot read in full and settled for five seconds (`SettleFor`), with
-    no two-minute wait: a session going idle sets a tick for then, rather than the next minute's.
-    A machine that never goes quiet installs at the **six-hour backstop** (`WaitAtMost`, and no
-    sooner than 20 minutes after the machine last stopped refusing, `ReturnGrace`), over a turn
-    running. **An update never strands a waiting question:** installing stops the host
-    (`HostManager.StopAndApplyAsync`), and the app can't establish that a question waiting stays
-    answerable from the person's other devices through that (its own restart warning says it may
-    then have to be answered at the machine), so while a question waits, or whether one does
-    can't be told (the host's link down, its sessions not read in full, or one read past a
-    field), the backstop skips. The update state's `waiting` then reads exactly "Update ready ·
-    waiting for a question to be answered" (for the question; "Needs you: …" for not knowing), its
-    phase `waiting` and `automatic` true, and the log says "Needs you: …" at most daily. The PWA's
-    update line and the app's machine rows show that line as it is. An Install pressed on another
-    device keeps its own rule in either mode (the host idle for two minutes). Changing the setting takes
+    to update, with a whole snapshot read in full. An idle snapshot settles for five seconds
+    (`SettleFor`), with no two-minute wait: a session going idle sets a tick for then, rather
+    than the next minute's.
+    **Running turns and pending questions never hold an automatic install** (#6500, #6530):
+    with a complete, readable snapshot, it installs at once, including after a prior refusal clears.
+    `WaitAtMost` and `ReturnGrace` govern held-update reminders only, never installation.
+    Installing stops only the host (`HostManager.StopAndApplyAsync`), not the agent sessions.
+    Transcript-backed questions retain their full session/question identities when the host
+    rereads the unchanged transcripts, and resume their previous answerability without dismissal.
+    Existing hook-only answer-at-machine restrictions are unchanged.
+    An unread snapshot still holds admission (the host's link down,
+    its sessions not read in full, or one read past a field); after six hours the log and update
+    state's `waiting` say "Needs you: …", at most daily in the log.
+    An Install pressed on another
+    device goes at once in either mode, over turns and questions (#6504, #6496). Changing the setting takes
     effect at once (the app looks again). Setting it from the phone is #801's.
-    **Only inside the update window** (#4468; owner, Nov 24 ~08:15 PT, "Window 02:00-05:00 PT"): the gap and the backstop
-    install only between 02:00 and 05:00 Pacific Time by default (`AppPreferences.InstallWindowStart`/`End`/`Zone`, read
-    at the moment from the updater's clock, so daylight saving moves it). Outside it a ready release waits, phase `waiting`, and
-    `waiting` reads "it waits for the update window 02:00-05:00 Pacific Time". A time unset or unreadable is the whole
-    default pair, never a window open all day; with no time zone known the window is closed and says why. A person's press,
+    **At any time, unless a window was chosen** (#4468; owner, Dec 13 10:27 PT: no 02:00-05:00 default): automatic
+    updates install at any hour when `AppPreferences.InstallWindowStart`/`End` are both unset. A person who chose the
+    update window (02:00-05:00 Pacific Time as offered, read at the moment from the updater's clock, so daylight saving moves
+    it) gets installs only inside it; outside it a ready release waits, phase `waiting`, and `waiting` reads "it waits for
+    the update window 02:00-05:00 Pacific Time". One time set and the other unset or unreadable is the whole offered pair,
+    never a window open all day; with no time zone known a chosen window is closed and says why (any time needs none). A person's press,
     Restart to update, a device's Install or Update now, is never held by the window. The per-machine setting is a later slice.
   * **The host restarted onto its installed files** (#2869; owner decision, 2026-11-23, "Yes, at a quiet
     moment": it changes G2's "banner only" for this one case): an update can leave the app on a new
@@ -751,21 +953,18 @@ controls consume that same contract; this extraction does not disable or remove 
     consoles are separate processes and keep running, and what the host was carrying (a question or
     approval) is the cost the restart warning already names.
   * **Update now, from another device** (#1159; design in
-    [v1-update.md](protocol/v1-update.md#update-now-1159); the host's and this app's halves built,
-    the clients' buttons not yet): the
+    [v1-update.md](protocol/v1-update.md#update-now-1159)): the
     person's phone, or this app on another machine, asks for the release ready here to go now,
     accepting about a minute of downtime. The app then skips its two-minute wait, the backstop
     and its own "Restart to update now?" dialog (the phone's confirmation stands in), but nothing
     else: another profile running, a build folder, the probes' hold and the checked package copy
     all apply, and it leaves only through the host's #805 quiet lease, so it never stops the host
-    while an answer or reply is being typed. If the machine is busier than the person confirmed
-    when it is ready (a turn started during the download), it keeps the download and installs at
-    the next quiet moment, using the settled gap, or when the person confirms again (Product, on
-    #1161), within the press's 15 minutes from its signature; after that the press is dropped and
-    the release stays ready. A press signed on that device within two minutes, `permissions.remoteManage` on, and
+    while an answer or reply is being typed. Once durably accepted, turns, questions and approvals never
+    hold the update within its consent window, even after a quiet-machine press without a dialog (#6513 in the protocol).
+    What was confirmed covers the machine for 15 minutes from its signature; after that the press is kept and installs only at a quiet moment (#6507). A press signed on that device within two minutes, `permissions.remoteManage` on, and
     one restart in six hours of its own, then the two in six hours it shares with a remote restart
-    (owner, #1161). While it waits the devices see why as a code (`waitingCode`: a turn running, a
-    question waiting, the sessions unknown, or a Codex usage check, held at most 11 minutes), and
+    (owner, #1161). While it waits the devices see why as a code (`waitingCode`: a Codex usage
+    check, held at most 11 minutes; older hosts may also report session-activity holds), and
     how it ended as one too (`last.code`), which they word themselves; the app's log names the
     device that pressed it and what it went over.
     On this app's Machines page, another machine reporting `installing` with `requestNow`
@@ -774,7 +973,12 @@ controls consume that same contract; this extraction does not disable or remove 
     signing out discards it. A plain Install keeps its existing status. The app remembers the
     last 32 Update now requests it signed per machine before sending, so their later outcomes
     use the fixed code wording even if the press's reply was lost and its update row was
-    recreated on reconnect. This does not add the Windows Update now button or send loop.
+    recreated on reconnect.
+    The existing Machines-page Install is now **Update now**: one press if quiet, otherwise the existing session/state/warning sheet before signing.
+    It sends only `now`, never plain Install. Confirmation takes at most 40 seconds, the whole dispatch (including queued sends) 15, with a shared 55-second click budget even when the host asks for fresh confirmation.
+    A deadline cancels queued dispatch; an unconfirmed send may have reached the machine, so feedback says to check its status before trying again. Nothing retries automatically.
+    Accepted state lasts until a newer event/connection; without progress, "Update requested." never invents it. Refusals show without retry/bypass; `confirm` shows the host's current busy sessions and requires fresh consent.
+    Disabled controls explain absent/unknown reasons; disconnected or presence-offline confirmations leave page feedback until the machine returns. Each new press clears its result announcement, so identical later outcomes announce again; download start/finish/restart announce politely, not every percent.
   * **Ready:** a banner over every page, "Version *v* is ready. Restart to update." with
     **Restart to update** (an `InfoBar` with no close button, like the other app banners, so it
     stays while the release waits), and the same line and button in Settings. No toast: toasts
@@ -870,15 +1074,39 @@ controls consume that same contract; this extraction does not disable or remove 
     at the machine. It asks last, after any download and every check, just before the host stops,
     so a session that became busy since the press is counted (and a host reconnecting, or refusing
     the app, is warned of too, since it may carry a question the app can't see); Not now leaves the release offered
-    and says nothing went wrong. After Restart to update is chosen, another profile running from
-    the installation is looked for again, since the dialog may have stayed open a while. One
+    and says nothing went wrong. Only that decline (or cancelling its delivery wait) is logged `reason=cancelled`, and it
+    ends the press the restart was answering as `cancelled`; a bare `not now` hold logs `reason=interrupted`. A check,
+    download or install cancelled from within the app (not an HTTP timeout, still a failure) keeps its press, counts
+    no failure and is retried after a minute (`interrupted`). A departed Update now so interrupted before hand-over
+    departs again for the same request once quiet (never before a delivery retry): the same live host answers
+    `committed`, a restarted one `changed`, which ends it. After Restart to update is chosen, another profile running from
+    the installation is looked for again, since the dialog may have stayed open a while. A turn,
+    question or session that comes or goes after the person chose Restart to update does not undo
+    it or ask again during that install attempt. Persisting the accepted operation and reconciling
+    sessions by their full IDs at handover remain tracked in [#6481](https://github.com/danswett/agent-bridge/issues/6481). When the
+    sessions were idle and no dialog was shown, a session that becomes busy before the install
+    starts still refuses the press. One
     install at a time: a second press (the banner and Settings at once, or a device's Install) is
     refused and leaves the first alone, and a press during a background check waits for it, then
     installs only what is downloaded once it has finished. An install that fails
     starts the host again and keeps the release offered, to be tried again only when the person
     presses again. Then the host is stopped over the pipe, and `Update.exe` started with the
     checked copy and `--background --profile <profile>` (above), whose new version
-    starts the host again. **What the person sees** (#1167): with the window open (on screen,
+    starts the host again. The stop has a flushed, atomically replaced, profile-local
+    `host.update.json` transaction bound to the Windows user, installation, profile,
+    machine and signed-in account when a host is present. The reservation and initial Stop
+    marker are captured before reading live identity; an unreadable identity refuses install
+    rather than being taken for an absent host. A replacement PID/instance is reidentified through the
+    same user-checked profile pipe, with fresh executable/start-time evidence, and held
+    and stopped again before another file scan. An unrelated or unidentifiable host,
+    changed authority or a later Stop refuses apply. A Stop after the transaction
+    is reserved also prevents recovery restart, even while the update is still
+    waiting for other profiles before its first host stop. The normal next-app host start
+    clears the transaction; it never replays the install or grants an old press authority.
+    Ownership reads use the bounded status-pipe recovery too: identity comes from the
+    recovered connection's handshake and status, never the disconnected host's handshake.
+    Recovery repeats no probe-hold or stop command.
+    **What the person sees** (#1167): with the window open (on screen,
     neither hidden in the tray nor minimised) as the install begins, its content becomes one
     centred state while the host stops and `Update.exe` takes over: an indeterminate progress ring,
     "Updating to version *v*" (a heading, which takes keyboard focus so a screen reader reads it,
@@ -942,17 +1170,33 @@ controls consume that same contract; this extraction does not disable or remove 
     Waiting carries no Installing credit; a confirmed holder that persists
     keeps the old install intact with recovery text and the existing 10/20/40/60-minute backoff.
     This path never stops a service or self-elevates; it does not replace the later slot design.
-  * **Usage probes hold ordinary Stop, Restart and nonlocal installs** (#238): before those,
+  * **Usage probes hold ordinary Stop, Restart and unverified-owner installs** (#238, #6482): before those,
     the app asks the host to hold its
     usage probes (`host.probes.hold`) and waits until no Codex app-server it started to read
-    Codex's allowance is still answering or in its grace: the app-server's input goes with the
-    host, and cutting it mid-refresh can sign Codex out. A host that cannot say, or is still busy
+    Codex's allowance is still answering or in its grace: cutting an app-server's input mid-refresh
+    can sign Codex out, which its custodian guards against when the host goes first (#6729). A host
+    that cannot say, or is still busy
     after 11 minutes, is neither stopped nor ended; the stop fails and says why.
-    Local Restart to update skips these app-side waits and other profiles' holds; new hosts also
-    skip their shutdown probe drain for that install. Older hosts can still drain for 60 + 30
+    Installs, including local Restart to update, skip these app-side waits and other profiles'
+    holds only with verified installation ownership; no owner, missing/stale records or mixed
+    verified/unverified hosts retain the live hold and refuse an unreadable one.
+    New hosts can skip their shutdown probe drain for a verified install. Older hosts can still drain for 60 + 30
     seconds and exceed the 10-second host-exit timeout, failing before apply and retrying.
-    The delivery/typing stop lease and package/file checks remain. An install going
-    ahead by itself (a device's Install, or Install between turns at a gap or at the backstop)
+    The delivery/typing stop lease and package/file checks remain. A host that refuses the stop
+    because a delivery or typing outlasted its fence (90 s for an update's stop, which holds new
+    deliveries from its start; 15 s for any other planned stop) is still running and nothing it typed
+    is cut; the install keeps its press and retries after 1, 2, 4, then at most 5 minutes (#6493).
+    This delivery backoff survives app restarts, keyed by a hash of the feed and pre-release choice,
+    never its private location or a process-local change counter, separately from failed-update backoff; an accepted
+    device press survives an app restart (D2), however old, and goes through every install check.
+    Local Restart to update releases the updater while waiting, pins its release and source, and
+    retries once after at most five minutes, checking the package and machine and asking for fresh
+    confirmation. Cancel restart in the banner ends that wait without stopping the host.
+    A fresh signed Update now keeps its immediate/departure rules, without inheriting that backoff.
+    Repeated delivery refusals keep that install queued; the delivery hold is logged when the
+    refused release changes, not once per retry. An Update now whose host has already departed
+    and unrelated stop failures still report failure. An install going
+    ahead by itself (a device's Install, or Install between turns)
     waits a tick at a time for that, its `waiting` line saying "*why*; it installs once that is
     done", and is checked again once the host has answered (the press, the machine's refusals,
     whether it still goes ahead, and the release, as of then), and the host starts no new probe
@@ -967,7 +1211,11 @@ controls consume that same contract; this extraction does not disable or remove 
     of one that ended while another was waited for is held in turn (another profile's) or refuses
     the update (this profile's, already stopped) rather than being taken for the held one.
     Quitting gives up those waits, never a
-    probe, so a host already stopped for the update is started again within Quit's 25 s.
+    probe. Quit's bounded recovery attempt can time out before the host returns (see below).
+    Delivery needs no new updater journal: accepted queued payloads are already flushed to the
+    protected delivery queue before acceptance. The stop fence waits for active typing's durable
+    result before stopping the pump; the next host restores only authenticated pending IDs under
+    fresh account/process authority. Completed or ambiguous sends are never replayed.
   * **Never at startup:** Velopack applies a downloaded release by itself whenever the exe starts,
     by default, a second start that only shows the window included, stopping every process in the
     package. `Program` turns that off (`SetAutoApplyOnStartup(false)`); the release waits for
@@ -975,7 +1223,11 @@ controls consume that same contract; this extraction does not disable or remove 
   * **A failed download** is tried again in the background, without asking the feed again, ten
     minutes after it failed, then after twice as long each time it fails again in a row, up to
     four hours (`ObservedUpdater.HoldAfter`); the app keeps running throughout, and a check finding
-    another release starts the count again.
+    another release starts the count again. A connection that failed or timed out (an HTTP timeout
+    included, still logged as a failure) under an accepted Install or Update now keeps the press and
+    its release (#6525): its check and download are tried again by themselves after two minutes,
+    doubling to thirty, plus up to a quarter more at random, saved with the press so a restart
+    keeps the wait. A refusal (4xx), TLS, a checksum mismatch or a halt still ends the press.
   * A read-only host (`delivery.readOnly`) and one beside a running agent-ha-bridge (G5) update
     like any other: those rules guard what other devices may do (the Home Assistant Install
     button below), and replacing the app and host touches neither the agents' consoles nor
@@ -985,7 +1237,29 @@ controls consume that same contract; this extraction does not disable or remove 
     host launchers are identified by a held process handle, creation time, executable folder and
     command-line profile, never a cached host PID alone: this
     profile's host/launcher pair is not another profile, even without a connected host PID.
-    Leftover profile markers alone never block; unreadable process identity still refuses.
+    Session consoles and headless keepers run from a runtime copy outside the installation
+    ([host-launch.md](host-launch.md)), so they are not in the package and do not block an update;
+    they run the old version until their next start.
+    Leftover profile markers alone never block; unreadable process identity still refuses,
+    unless the host's own profile pipe (user-checked) proves it (#6497): this profile's host, or
+    another profile's signed in to the same account (or both signed out), whose launcher then goes
+    with it. Such a profile joins the one transaction: its host is held, any other account's host
+    refuses before anything is held or stopped, and just before the hand-over its host is asked
+    to stop as a planned replacement, as this profile's is, so its delivery/typing stop lease is
+    taken and nothing it is typing is cut (one that refuses because a delivery outlasted its fence
+    keeps the update back, and one that does not go refuses it; either way a participant already
+    stopped is started again at once). The transaction records it so the next start
+    after the update starts its host again (its logon task, else its launcher) unless that profile
+    was stopped since or its pipe answers. Its app, if open, is asked to quit first (#7004): a
+    request in that profile's folder and a named event, answered on its UI thread. It quits only
+    when nothing typed or on its way would be cut (a reply or answer being written, a file being
+    read, a failed one kept to send again, anything still on its way, or Launch, Settings or a
+    dialog open), and is recorded first so it is started again after the update (`--background`),
+    or at once if the update does not go ahead. One that says no keeps the update back, naming the
+    profile and why; one opened again during the update refuses it. A host no pipe proves still
+    refuses, as does any other profile's app.
+    A durable probe owner is spared the hold, never the account check; one whose pipe is dead
+    goes on as before but is not restored.
     A demo app is a separate blocking instance, even when it names the updating profile.
     An Install pressed on
     another device also waits while the host is not running or its sessions are not yet read in
@@ -1009,7 +1283,7 @@ controls consume that same contract; this extraction does not disable or remove 
     the phase stays `idle` so the devices keep their Install, and there is no forced install
     after six hours, nor #923's 20-minute grace, since #516 waits for the person's Restart. Set
     to Install between turns, Needs you is said only for what keeps the update from installing:
-    the machine refusing, a download failing, or the backstop unable to tell whether a question
+    the machine refusing, a download failing, or the updater unable to tell whether a question
     waits (above).
     The PWA's update line and the app's rows for other machines show a `waiting` that starts
     with "Needs you" in any phase, in the host's words; acting on it from the phone (Restart to
@@ -1018,7 +1292,11 @@ controls consume that same contract; this extraction does not disable or remove 
     the app re-attaches, at once and then backing off to every 30 minutes, and logs what it did
     at most hourly. A connected link is asked for the host's status again. Otherwise, when the
     host answers on its pipe, the link's attempt under way is ended and a new one started
-    (`HostConnection.Reconnect`, which never runs two attempts at once). The updater never starts
+    (`HostConnection.Reconnect`, which never runs two attempts at once). A cancelled reattachment
+    also wakes that loop instead of leaving a hung attempt until the updater's next retry.
+    Reconnection reconciles the host's authoritative session list by full ID, including removals;
+    the list stays incomplete until the host finishes its snapshot, including a resumed one.
+    The updater never starts
     a host: whether one runs is the person's, and the app's own start's.
   * A release check the feed refuses for its rate limit (GitHub's unauthenticated 60 requests an
     hour per address, which machines behind one address share) holds the checks off. GitHub's
@@ -1032,7 +1310,11 @@ controls consume that same contract; this extraction does not disable or remove 
     however recently a press was answered. A check from Settings that succeeds meanwhile ends the
     hold (#934), unless its answer is a copy older than the refusal (the machine's shared one, or
     the CDN's, #927), and a change of source (Include pre-releases, `feed.txt`) drops it. A press from a
-    device in the meantime is answered with the refusal and retry time without asking the feed.
+    device to Check in the meantime is answered with the refusal and retry time without asking
+    the feed. A queued Install stays queued through the hold and resumes at its end without
+    another press. An already-downloaded package may still install under the ordinary guards
+    without asking the feed again; cache/CDN fallback keeps discovery's existing validation,
+    freshness and service-limit rules.
     A known-current machine with nothing newer pending or found keeps that knowledge across
     consecutive refused presses, including a fresh process loaded from persisted `Current`
     before any check succeeds: those presses report `refused`, not `failed`. A real failed
@@ -1040,6 +1322,15 @@ controls consume that same contract; this extraction does not disable or remove 
     `failed` once each time, never over an update made or a press answered in the last day,
     which the devices may not have seen yet. Velopack's `GithubSource` is given
     no token, so the checks are unauthenticated.
+  * A discovery hold for an unreachable, refused or unreadable release list uses that same
+    durable retry deadline too, not a second 30-minute schedule. A queued Install and its
+    downloaded target stay queued while discovery retries; nothing installs on the strength
+    of the failed recheck. A successful fresh check resumes the ordinary download and install
+    guards, and a source change drops the old source's hold. An accepted Update now stays queued
+    past its 15 minutes, across an app restart too: it is carried out from its one saved record (D2),
+    departing once.
+    Rate-limit refusals still answer a device's Check immediately, as above. Discovery's
+    existing validation and verified-fallback rules are unchanged.
   * Settings and the background updates share one updater, and only the release actually
     downloaded is applied (`IUpdater.Ready`), checked again immediately before the host stops: a
     release replaced since (a check from Settings, or "Include pre-releases" or `feed.txt`
@@ -1060,12 +1351,24 @@ controls consume that same contract; this extraction does not disable or remove 
     offered. A release downloaded and waiting, with no install claimed, is still replaced by the
     next check's newer one, as before. The host restart onto its installed files (#4107) and the
     bounded apply retry (#4093) are unchanged.
-  * The host is never left down (`HostManager.StopAndApplyAsync`, one install at a time: a second
+  * **Failed-install recovery** (`HostManager.StopAndApplyAsync`, one install at a time: a second
     Restart to update, or a device's Install, while one installs is refused): an install that
-    fails starts it again and waits for the next check; quitting the app while the host is
-    stopping for an update, or stopped and not yet updated, waits for the stop to finish, applies
-    nothing, and starts the host on the way out; and an app killed meanwhile starts it at its next
-    start, as every start does, with the host's logon task at sign-in behind that.
+    fails attempts recovery before reporting the failure. After a possibly accepted Stop, recovery
+    waits for the original PID and start time to depart, even if its pipe closed or still answers;
+    only then does the unchanged startup budget begin. After 10 minutes the failure is reported,
+    but recovery stays pending while the app runs: late departure starts the replacement without
+    another install or Start. The old host is never ended. A later Stop cancels recovery, retaining
+    that Stop's marker even if the earlier Stop's reply was lost. A refusal leaves its host alone.
+    Quitting gives up probes and applies nothing; its 25-second bound logs a timeout or failure,
+    not guaranteed recovery. If the app exits first, its next start or logon task starts the host.
+    A logon task that races Start and reports an already-running instance is re-observed, then
+    its host must answer before recovery succeeds. A transient startup failure after the update's
+    Stop is logged and retried every three seconds while the app runs, including after the
+    reporting deadline; it never reapplies the update or nests another recovery operation.
+    Retry waits release the lifecycle turn so an ordinary Start can still report its own result.
+    Permission, elevation and host refusals remain terminal rather than being retried.
+    A refused Stop that discards its marker grants no recovery retries, even if the host stops
+    answering; its original refusal is still reported.
   * Only the app's own timer checks and downloads, and only a person's press installs (Restart to
     update here, or Install on another of their devices, below), unless When an update is ready is
     Install between turns, so nothing an agent can reach does. A development copy and the demo
@@ -1075,14 +1378,13 @@ controls consume that same contract; this extraction does not disable or remove 
   be installed now. The app here does it, through the same `AutoUpdater` (`UpdateReporter`
   between the two): it tells its host what the updater is doing (`host.update.report`), which the
   host serves to the account's devices as `update.*`, and takes the presses the host carries in
-  its status (`updateAsks`), each once. A check is made at once. An install is refused at once
+  its status (`updateAsks`), each once. A check is made at once. A plain Install is refused at once
   if another profile's app or host runs from this installation, or the host is gone; otherwise
-  the latest release is found, downloaded and installed once this machine's host has been idle
-  (no session with a turn running or a question waiting) for two minutes without a break, seen at
-  every minute's tick and every session change, and since its sessions were last read in full (a
-  reconnect starts the wait again), however long that takes, with "Download updates
+  the latest release is found, downloaded and installed at once, over turns running and questions
+  waiting (#6504, #6496), once its sessions are read in full, with "Download updates
   automatically" off too: being asked stands in
-  for the switch, for that release. How it ended is kept in the profile's settings
+  for the switch, for that release. The Windows app sends signed Update now instead (above);
+  confirmed turns and questions never hold it. How it ended is kept in the profile's settings
   (`lastUpdate`, with the press it answers in `updateRequest` across the restart), so the new
   version reports `updated`, or `failed` if it did not take, and the devices see it; an
   install from the banner that fails is reported `failed` too, as is one from Settings (its
@@ -1104,6 +1406,17 @@ controls consume that same contract; this extraction does not disable or remove 
   takes these presses only through the relay, only from a device listed as a person's (`pwa` or
   `app`, never a machine), and none on a read-only machine (`delivery.readOnly`, or
   agent-ha-bridge running, G5): those rules are #112's for Home Assistant's Install button.
+  Package acquisition keeps its accepted release, source fingerprint, checksum and retry attempt
+  in `updateDownloadTarget` before downloading; preferences replace atomically, and a failed intent
+  write starts no download. Restart retains the ten-minute exponential hold (capped at four hours),
+  revalidates the target through normal discovery, and refuses a same-release checksum change,
+  including a cached Ready package. A normally discovered new release supersedes the old target
+  and hold; a changed source inherits no old hold. A completed journal keeps checksum custody
+  without a failed hold if the cache disappears. Completion-save failures are logged, not
+  reported as download failures; the independently verified download mark still proves Ready.
+  TLS failures name downloading or applying and retain the original exception chain in memory;
+  only exception types/HRESULTs persist, not certificate or endpoint text. Recovery neither
+  replays Install consent nor retries an apply handoff; TLS, halt, digest and handoff checks remain.
 * The host can start an update too: the Home Assistant connector's Install button
   ([ha-connector.md](ha-connector.md), stage 6) for a machine driven from the dashboard. It
   uses the same feed and the app's "Include pre-releases" for its profile
@@ -1123,6 +1436,27 @@ controls consume that same contract; this extraction does not disable or remove 
   account, `config.json`, logs) stays in `%LOCALAPPDATA%\AgentBridge`, like any app's
   data, so a reinstall picks up where it was.
 
+**Completion evidence** ([updater follow-up](https://github.com/danswett/agent-bridge/issues/2869)):
+`UpdateApplyCompletion` is a platform-neutral observer seam, not yet wired to apply or
+respawn. Its adapter must track the actual apply operation, including delegated workers,
+and freshly read the active installation's normalized version. A launcher exit, target
+files appearing, or a cached locator version does not establish worker completion.
+Each run supplies a new operation generation; evidence with another (or no) generation
+is `Unknown`. Adapters must bind it to that operation's actual process, never re-tag a
+cached snapshot, and sample the active manifest after completion. Release identity
+uses the shared `UpdateVersions` normalizer (whitespace, one optional `v`, metadata
+ignored; case-insensitive comparison, as Velopack's own `SemanticVersion`; `0.0.0` unknown).
+Only authoritative worker completion, a known zero apply exit code, and the matching
+active version produce `Completed`. A known nonzero worker exit produces `Failed`.
+Missing evidence, unreadable state, a timeout or a version mismatch stays `Unknown`;
+an unknown target is `target-unknown`, never the host's decision code `version-skew`;
+none authorizes a retry or claims app/host convergence. Any result arriving at or after
+the observation window is `Unknown`, even success. Cancellation stops observation,
+not the updater. The asynchronous probe must return promptly and cancel only its wait.
+Results retain the operation step, target/observed versions, actual exit/native error
+code when available, offset-bearing observation time and monotonic elapsed time,
+without copying exception messages or inventing holder PID/path evidence.
+
 ### Releases and updates: every merge to main is a pre-release
 
 **Planned change (owner decision, Nov 23, as Eng R8b ruled; proposed, not yet built).** Main is green on build and test only.
@@ -1131,7 +1465,7 @@ a merge. The release train never rebuilds; #3769 (merged) is only its commit sel
 package artifacts (the Arm64 jobs may be red). **Proposed, a separate change:** the train installs and self-tests those exact
 bytes before it publishes, and a failure publishes nothing and raises an alert, so a bad installer blocks the release, not a
 merge. `publish` is then the train's, and release order is the train's. Until that is built, what follows is what runs. The speed plan and the main concurrency
-change (one running push plus the latest pending push) are in quality/README.md, "CI: speed, runners and what gates main".
+change (every push to main runs at once, in a group of its own) are in quality/README.md, "CI: speed, runners and what gates main".
 
 CI's `publish` job (`.github/workflows/ci.yml`) makes every push to `main` whose CI built the
 app a GitHub pre-release, `v0.1.<n>`, of the whole package. A change the app's jobs don't
@@ -1145,9 +1479,9 @@ connector's Install button on a machine the dashboard drives.
   requests and pushes, so main's versions only rise, with gaps; a re-run keeps its number.
   Renaming or recreating `ci.yml` starts the count at 1 again, below every release, and no
   installed copy would ever take one: move the minor version up (`0.2.<n>`) in the same change.
-* **When:** after every check job CI selected on that commit has passed, the `app` jobs among
-  them: the `product` tests (Linux, Windows x64 and Windows on Arm), both `app` jobs (x64 and
-  Arm64: build, pack, self-test, install), and whichever PWA, Home Assistant, spike and light
+* **When:** after every check job CI selected on that commit has passed, the app jobs among
+  them: the `product` tests (Linux, Windows x64 and Windows on Arm), `app-pack`, `app` and
+  `app-installer` (x64 and Arm64: build, pack, self-test, install), and whichever PWA, Home Assistant, spike and light
   jobs ran, none of which may have failed or been cancelled. Main's CI plans from its last passed
   commit, so an app change whose own run was replaced while waiting is built by the next run.
   It runs for pushes to `danswett/agent-bridge`'s `main` only: never a pull
@@ -1157,8 +1491,8 @@ connector's Install button on a machine the dashboard drives.
   uploads the relay image's scan to code scanning), and runs one at a time (concurrency group
   `publish-prerelease`), and publishes each version once, never one older than any already
   out and never from a commit that doesn't hold the latest release's commit, so release order
-  doesn't rest on the order main's CI runs go in (first attempts share `ci-main`,
-  while reruns keep separate groups): a run publishes even after `main` has moved on, app changes
+  doesn't rest on the order main's CI runs go in (every push and re-run has its own group and
+  they run at once): a run publishes even after `main` has moved on, app changes
   or not, as long as its commit is on main's line as `publish` reads it under the lock; main's later run then publishes its own
   higher version over it (#4104: standing aside whenever main had since changed the app left every 40-60 minute run stale while
   merges kept coming). The trade (#938): when GitHub numbered a descendant's run lower, that version is refused once this one is
@@ -1172,14 +1506,21 @@ connector's Install button on a machine the dashboard drives.
   once `sign` has succeeded, so it never falls back to the unsigned packages.
 * **Spacing** (owner decision, Nov 23, relayed by Eng R8b; it supersedes "As often as green", Nov 23 ~13:30 PT via Chief
   S18): a green run publishes only if the newest published release, of any version or kind, is at least 15 minutes old,
-  its age read from the API's `published_at` under the publish lock (`build/release-spacing.ps1`). A run inside that, or
+  its age read from the API's `published_at` under the publish lock (the native Quality CLI's `release-spacing` command). A run inside that, or
   one that can't read a release's time or finds it in the future, publishes nothing, warns, and sets the step output
-  `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle: every 5
-  minutes `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO`, which takes main's newest finished CI run whose
+  `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle:
+  `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO` when each push run of CI on main finishes
+  (then with `--wait-minutes 16`: it waits for the window to open, then checks once more) and on a 5-minute schedule (one check; GitHub
+  can delay that schedule by hours on a busy repository). On the release train (`AB_CI_RELEASE_TRAIN`, with
+  `--release-train true`; Full finishing on main wakes it too) a push publishes nothing, so it instead dispatches `ci.yml`
+  with `release=train` and `use_ab_ci` (the release pool) at main's head once the newest release is 4 hours old, that head's R0 and R1 passed, the daily
+  ring isn't red, the head isn't the latest release, no release run is going and no train for that head got past
+  the plan guard (one the guard refused may go again after an hour). Otherwise
+  it takes main's newest finished CI run whose
   `quality-gate` and `publish` jobs succeeded (a run red only by the waived Arm64 leg counts) and, once no newer run is
   still going (a run going 3 hours is stuck and holds nothing), that run's version is above every release and untagged,
   its commit follows the latest release's and the window is open, re-runs its `publish` job, at most 4 times. So a release
-  at T and a green run at T+5 with no push after it publishes at about T+15 (the next tick).
+  at T and a green run at T+5 with no push after it publishes at about T+15 (the run that CI's completion woke waits for it).
   A read that fails there re-runs nothing and is tried on the next tick. A run that does pass later publishes them first
   (CI's release debt). Every publish, a re-run or a dispatch's too, is a `publish` job in the one `publish-prerelease`
   group, so two never run at once. Only the spacing is held: every other check above runs first. **Critical fix:**
@@ -1187,10 +1528,13 @@ connector's Install button on a machine the dashboard drives.
   naming the override, who ran it and why; no reason, no publish. CI passes them from a `workflow_dispatch` on `main`, its
   `critical-release` box and `critical-reason` text, which only someone with write access can run (never a label or
   anything a pull request sets); the plan job lets it through only on `main` with a reason, at once, before any build.
-  Only Quality runs it, on an owner or Chief call. (The workflow parts are Quality's to apply; until then there is no
+  Only Quality runs it, on an owner or Chief call; `use_ab_ci` (on by default) runs its plan, Windows product shards,
+  product-complete and light jobs on the release pool, `ab-ci-release`, instead of waiting for hosted runners (quality/README.md,
+  routing guard; docs/design/ci-runners.md). A `release=dev` or `release=train` dispatch on `main` also releases
+  (only once main's R0 and R1 passed that commit, quality/README.md), but keeps the spacing. (The workflow parts are Quality's to apply; until then there is no
   override, and a deferred run waits for main's next run that passes.)
-* **What:** `build/publish-prerelease.ps1` uploads the x64 app job's folder with `vpk upload github
-  --pre` as a draft, then the Arm64 job's into the same draft (`--merge`, its own channel), adds
+* **What:** `build/publish-prerelease.ps1` uploads `app-pack (win-x64)`'s folder with `vpk upload github
+  --pre` as a draft, then the Arm64 producer's into the same draft (`--merge`, its own channel), adds
   each `assets.<channel>.json` and the notes, and only then publishes it, creating the tag
   `v<version>` on the exact commit; a client never sees half a release, nor a release with one
   architecture (the script refuses to publish without both folders). Assets retain x64's original
@@ -1213,15 +1557,27 @@ connector's Install button on a machine the dashboard drives.
   Manifest v1 and site links must use the actual uploaded branded installers together (#1177),
   with complete dual-architecture metadata and required SHA-256; otherwise keep the release-page
   fallback rather than a partial or old-name manifest. Portable files do not expand schema v1.
+  The additive `agent-bridge-quality app-asset-name` query resolves `channel --runtime win-x64`
+  (or `--channel win`), `name --channel win --type Full --version 0.1.600`, and
+  `full-version --channel win --file-name AgentBridgeApp-0.1.600-full.nupkg` offline.
+  Installer/Portable naming takes `--product-name Slipgates` explicitly; project-property
+  and branding resolution are not ported. Full/Delta retain the pack ID, not that product name.
+  Package versions require nonempty dot-separated prerelease/build identifiers, preserved
+  as supplied.
+  Full-version queries return `no-match` (exit 1) for another channel/type and safe errors
+  (exit 2) for invalid input. The command self-registers before global catalog option parsing;
+  no app project, assembly, catalog, PowerShell, rename or network is needed. Existing
+  PowerShell callers and packaging/publishing behavior remain unchanged.
   The additive offline `agent-bridge-quality app-feed-check --feed FILE --channel win|win-arm64
   --version SEMVER --dir DIR --types Full[,Delta]` validates exactly the expected package entries,
   case-sensitive package metadata, size and local SHA256. It opens only generated expected leaves,
   refuses malformed or unreadable inputs and changes no files. This ports `Get-AppFeedProblem`
   without activating callers or retiring `build/app-channels.ps1`.
-* **Release notes:** `build/release-notes.ps1` lists the commits since the latest release, newest
-  first (GitHub's compare API; the commit alone when that cannot be read), and `pack-app.ps1
-  -ReleaseNotes` packs them (`vpk pack --releaseNotes`), so they are in the feed's
-  `NotesMarkdown` for an installed copy to show after it updates.
+* **Release notes:** `agent-bridge-quality release-notes gather` and `render` produce notes
+  from commits since the latest release, newest first (GitHub's compare API; the commit alone
+  when that cannot be read), and `pack-app.ps1 -ReleaseNotes` packs them
+  (`vpk pack --releaseNotes`), so they are in the feed's `NotesMarkdown` for an installed copy
+  to show after it updates.
   The public GitHub release additionally carries GitHub-generated change notes: merged PRs,
   contributors and the full changelog, without the package notes' 15-commit cap.
   `publish-prerelease.ps1` generates these under its publish lock, comparing the previous
@@ -1258,18 +1614,19 @@ connector's Install button on a machine the dashboard drives.
   through counts as done. Pruning that still fails, after the release is out, is a warning, not a
   red `main`; the next publish prunes again. A leftover draft that can't be deleted still stops the
   publish before anything is uploaded (#907).
-* **Pull requests** prove it without publishing: each app job runs the same script with
+* **Pull requests** prove it without publishing: each `app-pack` job runs the same script with
   `-DryRun` on its own folder, which checks the folder and its delta against the latest release
   as above, has vpk read it into a scratch feed (`vpk upload local`) that must list that
     channel's packages once each, with this pack id, version, type, size and hash, and nothing else,
   and prints what it would upload, publish and prune against the real releases (in the job
   summary too), writing nothing.
-* **Release builds only.** The app job packs with `pack-app.ps1 -Release` exactly when the run
+* **Release builds only.** The `app-pack` job packs with `pack-app.ps1 -Release` exactly when the run
   publishes (`APP_RELEASE`: a push to `danswett/agent-bridge`'s main), which builds the host with
   `-p:AgentBridgeRelease=true`, so it carries the assembly metadata `AgentBridgeRelease=true`.
   Every pull request and fork packs a dev host. Three checks hold that: `pack-app.ps1` reads the
-  host it published (`build/host-identity.ps1`) and stops if it is not the build asked for; the
-  app job uses `agent-bridge-quality host-build-identity --path FILE` to assert the packed host
+  host it published with the native `host-build-identity` command and stops on reader failure
+  or if it is not the build asked for; the
+  `app-pack` job uses `agent-bridge-quality host-build-identity --path FILE` to assert the packed host
   is a release build exactly when the run publishes, and that the property makes one;
   and `publish-prerelease.ps1` refuses to publish a package whose host
   is a dev build (a dry run only says so). What a release build changes, all keyed off the host's
@@ -1289,16 +1646,17 @@ connector's Install button on a machine the dashboard drives.
   prints `release` or `dev` from PE metadata in a supplied DLL or the exact
   `lib/app/agent-bridge-host.dll` entry of a nupkg, without loading or executing it.
   Missing/unreadable inputs and malformed archives/metadata fail visibly with exit 2.
-  This is a build-flavor marker, not signing or publisher verification; existing
-  `pack-app.ps1`, `publish-prerelease.ps1` and their script tests still use
-  `build/host-identity.ps1`; only the app job's two direct calls have migrated.
+  This is a build-flavor marker, not signing or publisher verification.
+  `pack-app.ps1` runs the native reader through the .NET 10 SDK, building the Quality
+  tool if needed; `publish-prerelease.ps1` and the retained script fixtures still use
+  `build/host-identity.ps1`. Neither reader loads or executes the host.
 * A pre-release is unsigned until the owner turns signing on (Signing, below), but attested: once `publish` has uploaded it (not on a
   re-run that finds it already out, whose rebuilt SBOMs would not be of it), CI's `attest` job downloads
   the release's packages back (the full and delta packages, `Setup.exe` and `Portable.zip` of
   each architecture) and records, in GitHub's attestation store, SLSA build provenance for each
   (the workflow run and commit that built it) and its architecture's CycloneDX SBOM (every
   NuGet package and project in the published folder, read from its `.deps.json` files by Trivy
-  in the `app` job, which keeps it as the `sbom-<runtime>-<version>` artifact on every build).
+  in the `app-pack` job, which keeps it as the `sbom-<runtime>-<version>` artifact on every build).
   To check a download: `gh attestation verify Slipgates-win-Setup.exe -R
   danswett/agent-bridge`, and add `--predicate-type https://cyclonedx.org/bom` for the SBOM.
 
@@ -1332,6 +1690,8 @@ pre-releases" in Settings stops it finding them until there are full releases.
 
 ### The release train (#2225)
 
+A newer proposal places this train after the R1 ring, with a meaningful-change gate and set cadences: [validation rings and release train](design/validation-rings-and-release-train.md).
+
 **Design, not yet built here:** `.github/workflows/release-train.yml` has never existed on `main`; what exists is the commit selector,
 `build/select-release-commit.ps1`, and its fixtures. The train is to be a second way to publish, apart from merging: it is to run hourly
 (and by hand, `workflow_dispatch`) and publish the newest `main` commit whose FAST lane and FULL lane both passed (below).
@@ -1340,8 +1700,8 @@ Merging is never to wait for it, and it is never to block a merge. Everything be
 **Why.** Each push to `main` used to cancel the run waiting before it (the shared group `ci-main`), and a
 superseded run that went green published nothing when `main`'s head had since changed the
 app. While merges arrive faster than the app's CI finishes, nothing was released: none was from
-15:36 PT on Nov 22. The train is to publish what was verified, whatever has merged since. Main now keeps
-one running push and only the latest pending push; a coalesced commit's app changes reach a later run's
+15:36 PT on Nov 22. The train is to publish what was verified, whatever has merged since. Every push to main now runs
+at once, in a group of its own; app changes a failed or unpublished run left reach a later run's
 cumulative plan. Since #4104 `ci.yml`'s `publish` no longer stands aside for a later app change,
 so a green run publishes its own commit without waiting for the train.
 
@@ -1419,12 +1779,19 @@ downloaded `Setup.exe` then meets SmartScreen and, where it is on, Smart App Con
 
 **How it signs.** In a job of its own, `sign`, which runs only for the commit `main` is at, after
 every check has passed (`publish-gate`), and with signing on. Signing is kept out of the jobs
-that build and run the source: the `app` jobs publish, pack and self-test unsigned, with no
-OIDC token and no Azure session, and with signing on each uploads its publish folder as it
-published it, before anything runs the app from it. The `sign` job builds and runs nothing from
-the source: it downloads both folders and packs each with `build/pack-app.ps1 -PackOnly`, which
-reads the folder it is given, checks its files, host build and architecture, and packs it,
-publishing nothing. There, `azure/login` signs in to Azure with the run's OIDC token: no secret,
+that build and run the app: `app-pack` publishes and packs unsigned, and `app` self-tests
+those bytes, with no OIDC token and no Azure session. Each producer uploads its publish folder
+before anything runs the app from it, whether signing is on or off. The `sign` job downloads both folders,
+builds the repo-side `tools/AgentBridge.Quality` tool from the tested commit for notes and
+metadata checks, and runs its native
+`release-notes gather` and `release-notes render` commands before Azure sign-in. This is
+source build and execution inside the signing job, which already has `id-token: write` and
+the `signing` environment; being before sign-in does not remove that job-level authority.
+The app and host are never rebuilt or self-tested there: `build/pack-app.ps1 -PackOnly` reads the
+downloaded folders, checks their files, host build and architecture, and packs them,
+publishing nothing. Its native metadata reader uses `dotnet run`, which can rebuild the Quality
+tool but never loads or executes the host. After notes generation, `azure/login` signs in to
+Azure with the run's OIDC token: no secret,
 password or certificate is stored anywhere, and the signing key never leaves Artifact Signing's
 HSM. `build/app-signing.ps1` writes the `metadata.json` (endpoint, account and certificate
 profile, and only the Azure CLI credential allowed), and `pack-app.ps1 -AzureTrustedSignFile`
@@ -1434,7 +1801,7 @@ hands it to `vpk pack`, which signs through signtool and the Artifact Signing pl
 one job (on x64, since signing only reads the Arm64 files), so a release is signed whole or not
 at all; a signing failure fails the job, and `publish`, which needs it, does not run. The job
 signs out of Azure after it, and `publish` takes the signed packages. With signing off, `sign`
-only notes that on Linux and `publish` takes the `app` jobs' unsigned packages, as before.
+only notes that on Linux and `publish` takes `app-pack`'s unsigned packages, as before.
 
 **What is checked, and where.** With signing on, nothing unsigned is published:
 
@@ -1500,10 +1867,14 @@ arriving after a restart. The app needs no restart-on-failure and nothing more t
 Explorer's startup list, so a `Run` entry is enough for it. Either can be turned off in
 Settings, and stays off. Closing the window keeps the app in the notification area; its
 menu opens the window, quits it (which leaves the host running), or offers Send feedback
-(#738). Send feedback, there and at the top of Settings, opens one dialog saying feedback
-isn't available in the Windows app yet, with only Close: nothing is collected or sent, and
-there is no plaintext fallback until the encrypted upload lands. The self-test opens it from
-both (the tray's choice through `TrayIcon.Run`, from a hidden window).
+(#738). Send feedback, there and at the top of Settings, opens the same review/send dialog:
+a note, optional PNG screenshot, expandable "What's included" with exact redacted payload,
+and an off-by-default session-turns choice naming the selected session. It says "encrypted
+on this device, processed automatically"; nothing uploads until Send. Failed offers manual
+Try again where permitted; Sent, TooLarge and Refused remain visible. Without a recipient
+key or accepting relay it shows "Sending feedback isn't available right now" and Close only,
+gathering nothing. Close cancels and clears the draft; no plaintext fallback or offline queue.
+The self-test opens it from Settings and the tray (`TrayIcon.Run`, from a hidden window).
 
 An elevated app (for example one started by an elevated installer) never starts the host
 directly: the host would be elevated too, unable to type into ordinary consoles and
@@ -1745,10 +2116,10 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   page's choices, every setting and the whole prompt sent, resume, Codex's first prompt,
   busy, failed and Try again, a lost response sent again with the same request, no approved folder,
   profile and context, and a launch on another machine, including one whose machine leaves or drops out; and the app reaching another
-  host through the in-process relay with the host's account), toast plans and activation handling, background updates (`AutoUpdaterTests`: a release downloaded and waiting for Restart to update, a device's Install waiting for the sessions however long that takes, a read-only host beside agent-ha-bridge updating like any other, the other profiles it never stops, the host never left down and never started by it, a lost link made again, "Needs you" past six hours, and the rate-limit hold), host lifecycle with a
+  host through the in-process relay with the host's account), toast plans and activation handling, background updates (`AutoUpdaterTests`: a release downloaded and waiting for Restart to update, a device's Install waiting for the sessions however long that takes, a read-only host beside agent-ha-bridge updating like any other, the other profiles it never stops, a lost link made again, "Needs you" past six hours, and the rate-limit hold), host lifecycle (`HostManagerTests`: failed-install recovery and its Quit bound) with a
   fake task scheduler and launcher, the Markdown model and the demo host. Platform-neutral,
   so they run on Linux too.
-* CI (`app` jobs, one for x64 on `windows-latest` and one for Arm64 on `windows-11-arm`) runs on
+* CI (`app-pack` jobs, one for x64 on `windows-latest` and one for Arm64 on `windows-11-arm`) runs on
   `main` always, and on a pull request only when it changes the app, its packaging inputs or the
   projects `pack-app.ps1` publishes (`app-package` and `app-package-host` in the quality catalog).
   Each runs
@@ -1756,7 +2127,7 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   and hook into one folder for that architecture, checks for the app's `.pri`, the executables
   (each built for that machine) and the bundled Slipgates Sans
   and Slipgates Mono collections with their licences (`Assets\Fonts`; licensed separately under SIL OFL 1.1, not this project's AGPL), and packs it
-  with `vpk` into that architecture's channel, with a delta from the latest release. It then starts the published
+  with `vpk` into that architecture's channel, with a delta from the latest release. The dependent `app` job starts the published
   app with `--self-test`, which runs the demo (on CI, on a screen made 1600×1000 or more for the pass, as a
   window is never wider than its screen), finds the rows by automation id, checks each row's two lines, opens sessions from
   the list and answers a
@@ -1813,12 +2184,13 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   over 200 items, 50 tool rows and a strip of 20 delegates, the finished ones unfolded), and writes p50, p95, the longest and how many frames went over
   16.7 and 33 ms into the result's `resize` and `result.resize.json`, the p95 in each width class in its log line, with a picture of where the drag ended. Through the heavy drag it checks that no piece of a flowing line is measured again (`FlowPanel`; the result's `flowLinesAtNewWidth` and `flowPiecesMeasuredAgain`): the conversation's delegate lines are in the list's footer, laid out at every new width even off screen, and a piece that fits its line is measured once, unconstrained, so only one wider than its line is measured at each width. Before the heavy drag it scrolls a block in the middle of the response to the top of the conversation and pictures the conversation (`result.resize.before.png`); after it, it checks that block is where it was in the layout (its top against the viewport within 0.5 DIP, the proof) and pictures it again (`result.resize.after.png`), which must be drawn alike across the reading column: no more than 4 pixels more than 8 apart in a channel, and none more than 96 apart (`PictureDifference`). So a renderer's noise between two renders (a single speck of a card's fill by its rounded corner, or an anti-aliased edge) doesn't count, while a block moved by a pixel, which differs along every edge of its text, does; the log gives the count and the largest difference either way. It then presses Page Down and Down for real on a link in the conversation (`SendInput` with the window in the foreground, else posted to the window with keyboard focus, as the keyboard sends them; the result's `keysPressedBy` says which) and checks the text scrolled with focus where it was and nothing selected; that Tab from the last link or Copy button drawn goes to the first in the next block with one, which it realises (the move made with `FocusManager.TryMoveFocus`, as Tab makes it, not an injected key), that Tab pressed for real onto the Copy button of a code block laid out across the conversation's bottom edge brings the block's start to the leading edge, and onto one wholly in view moves nothing (the result's `tabInViewProblem`), that Shift+Tab pressed for real onto the Copy button of a code block wholly in view, its top 3 DIP below the view's, where the focus manager's 20 DIP padding round a control would scroll it, move nothing (within 0.5 DIP; the result's `tabNearEdgeProblem`), that Tab pressed for real onto the first link of a block taller than the view (a quoted log of 44 lines just before the run of linked paragraphs) brings its start to the leading edge (within 1.5 DIP), and Shift+Tab onto its last link brings that link wholly into view (within 1.5 DIP) at the nearest edge, no further than WinUI's 20 DIP margin past it, the block's start above the view (the result's `tallTabProblem`), and that Tab, pressed for real (`SendInput`, else posted; the result's `linkTabPressedBy` says which) on the last link of the last block the list has realised, goes to the first link of the next block, which it hadn't, and brings that block in at the leading edge numbered in its set, each block found from its link (a link is a text element in its block's text, not a control; the heavy response ends with a run of 110 short linked paragraphs, more than twice the most the list was seen to realise from a view's top, so with the run's first block at the top of the view the last block realised and the next both fall in it wherever the list stops; the check fails with "setup: ..." rather than skips if they don't); that no block's container is a tab stop, selected, filled or drawn with chrome or a focus visual; that the last block, off screen and named as no other block is, is found by its name and brought into view through the peer the search found; and that a screen reader is given every block as a list item numbered 1 to N in a set of N, with the header and footer outside it. WinUI numbers an item only once it is realised, so the check walks the items as a screen reader does: the list's ItemContainer pattern finds each next item (`FindItemByProperty` with no property), and one not yet realised is realised through its VirtualizedItem pattern (`Realize`) before its numbers are read, none of them -1 (the result's `listRealisedByPeer` counts the realised ones, `listWalkSeconds` the walk). A capture of your message and its three-block reply is also taken in high contrast at 1440, 1200 and 400 (`result.yours.<width>.highcontrast.png`), beside the light and dark ones. The frame times are a report, not a
   bar: the runners draw in software, so they fail it only when it could not measure: when a sweep never reached all three width classes. The two sweeps share 30 s, a hang guard that keeps the self-test well inside its 360 s (180 s until #800's sign-in captures: the banner, the sheet and a Needs sign-in row in every state they can be in, in Light, Dark and high contrast; then 300 s until #600's progress gallery); a sweep cut short by it is reported (`lightFinished`, `heavyFinished` and the log), not failed. `build/app-self-test.ps1` runs it; when the app ends with anything but 0, or leaves a check unfinished (the result's `unfinished`, even with 0), it fails and prints the exit code as an NTSTATUS, the check it was in, the end of the app's log and the crash Windows recorded, faulting module and offset (#240). On CI it also has Windows Error Reporting keep a minidump of a crash beside the logs, and prints the crashing thread's stack from it with the runner's `cdb` (#242): for a fail fast the event names no module.
-  The `app-installer` job (#1766) downloads `app`'s tested unsigned package and notices for
+  The `app-installer` job (#1766) downloads `app-pack`'s unsigned package and notices for
   the same run, commit, version and architecture. Missing or foreign identity, notices or
   release bytes fail before Setup runs; there is no second pack or cross-run fallback.
   It runs that `Setup.exe` silently on the throwaway runner,
   checks the installed copy's channel and that its executables and `Update.exe` are for that
-  machine, and runs the same self-test from the installed copy. The `app` job, last, dry-runs publishing
+  machine, and runs the same self-test from the installed copy, in parallel with `app`'s published-copy
+  self-test. Both checks and `app-pack` must pass `app-gate` before publishing. The `app-pack` job dry-runs publishing
   the package (`build/publish-prerelease.ps1
   -DryRun`) and uploads `Setup.exe` and the packages as an artifact, which the `publish` job
   publishes for a push to main.
@@ -1842,7 +2214,14 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   identity, declared SPDX expression and repository URL/commit, the restored `.nupkg` SHA-512,
   and the upstream notice's SHA-256. The notice and provenance are bundled verbatim and hashed;
   no network lookup or SPDX-only fallback is allowed. Markdig 0.43.0 (BSD-2-Clause) and
-  Velopack 1.2.161 (MIT) supply their upstream notices this way. A package declaring only a
+  Velopack 1.2.161 (MIT) supply their upstream notices this way. When the package declares its
+  git repository but no commit, provenance pins the reviewed commit itself, with
+  `repositoryCommitEvidence` (a URL in that repository) and a notice source under
+  `<repositoryUrl>/blob/<commit>/`; archive and notice hashes stay mandatory. Optional
+  `additionalNotices` (`file`, `sourceUrl`, `sha256`) bundle further pinned upstream notices the
+  licence requires, such as an Apache-2.0 `NOTICE`. The SQLitePCLRaw 2.1.14 packages
+  (Apache-2.0, built from the untagged `maint_21` commit `a8975063`) supply `LICENSE.TXT` and
+  `NOTICE.TXT` this way. A package declaring only a
   licence URL may instead pin the material obtained through that exact declared URL:
   provenance must match the package's
   licence URL and copyright, its notice source must be that URL, and both archive and notice
@@ -1860,7 +2239,7 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   `installed/distribution-evidence.json` records the installer and archive SHA-256 values,
   exact archive file lists, installed file hashes and source identity, but is no longer published.
   The hosted `app-installer-self-test-<runtime>` artifact contains only `attempt-1.json`,
-  reconstructed by `quality/stage-ci-diagnostics.ps1` with typed `failed`, `exitCode`,
+  reconstructed by native `stage-ci-diagnostics` with typed `failed`, `exitCode`,
   `failedCheckCount` and `resultPresent` fields, not the raw self-test or distribution evidence.
   The native Quality tool's `app-ci-sbom`
   command scans the existing publish folder with Trivy (no PowerShell child), validates its

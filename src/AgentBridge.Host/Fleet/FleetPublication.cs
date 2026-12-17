@@ -4,6 +4,7 @@ using System.Threading.Channels;
 using AgentBridge.Host.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 
 namespace AgentBridge.Host.Fleet;
 
@@ -25,18 +26,25 @@ public sealed class FleetPublication
     public FleetPublication(ISessionSource source, string machine, bool share, Func<string, string?>? name = null,
         TimeProvider? time = null, Action<string>? log = null, Func<JsonElement, JsonElement>? sign = null,
         Func<string, SessionProcess?, string?>? sessionRole = null, Func<FleetLaunchOffer>? launchOffers = null,
-        Func<string, SessionProcess?, string?>? displayRole = null, Func<DateTimeOffset, MachineHealth>? health = null)
+        Func<string, SessionProcess?, string?>? displayRole = null, Func<DateTimeOffset, MachineHealth>? health = null,
+        Func<string, SessionProcess?, RosterScreenProof?>? screen = null, FleetActivations? activations = null, DurableSessionErrors? errors = null,
+        Func<string, SessionProcess?, string?>? cliVersion = null)
     {
         this.source = source; this.share = share; this.log = log;
         clock = time ?? TimeProvider.System;
-        publisher = new FleetPublisher(source, machine, name, clock, sign, sessionRole, launchOffers, log, displayRole, health);
+        publisher = new FleetPublisher(source, machine, name, clock, sign, sessionRole, launchOffers, log, displayRole, health, screen, activations, errors, cliVersion);
     }
 
     public FleetPublicationStatus Status => Volatile.Read(ref status);
 
+    // RosterStats: the delay from a change to the put that published it. removalSeen: when the first removal not yet looked at came.
+    internal Action<TimeSpan>? Published { get; set; }
+    long removalSeen;
+
     public async Task<bool> PollAsync(Func<JsonElement, CancellationToken, Task> put, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
-        bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes)
+        bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false, bool relaySupportsHostBuild = false, bool relaySupportsHostState = false, bool relaySupportsLoadBand = false, bool relaySupportsRosterStats = false)
     {
         ct.ThrowIfCancellationRequested();
         if (failedAt is { } at && clock.GetElapsedTime(at) < retry) { return false; }
@@ -44,11 +52,12 @@ public sealed class FleetPublication
         {
             var sent = await publisher.PublishAsync(put, share: share, force: force, ct: ct, relaySupportsSessionId: relaySupportsSessionId,
                 relaySupportsEvidence: relaySupportsEvidence, relaySupportsSessionRole: relaySupportsSessionRole, relaySupportsLaunchOffers: relaySupportsLaunchOffers, relaySupportsDisplayRole: relaySupportsDisplayRole,
-                relaySupportsHealth: relaySupportsHealth, relayRecordMaxBytes: relayRecordMaxBytes);
+                relaySupportsHealth: relaySupportsHealth, relayRecordMaxBytes: relayRecordMaxBytes, relaySupportsLaneErrors: relaySupportsLaneErrors, relaySupportsFieldObservedAt: relaySupportsFieldObservedAt,
+                relaySupportsLaneDelivery: relaySupportsLaneDelivery, relaySupportsAwaitingAnswer: relaySupportsAwaitingAnswer, relaySupportsModelContext: relaySupportsModelContext, relaySupportsDevBoxKeepAwake: relaySupportsDevBoxKeepAwake, relaySupportsScreenProof: relaySupportsScreenProof, relaySupportsSessionHealth: relaySupportsSessionHealth, relaySupportsPages: relaySupportsPages, relaySupportsFieldObservedAtV2: relaySupportsFieldObservedAtV2, relaySupportsDurableErrors: relaySupportsDurableErrors, relaySupportsShards: relaySupportsShards, relaySupportsWait: relaySupportsWait, relaySupportsLaunchSeatRoles: relaySupportsLaunchSeatRoles, relaySupportsExecutionIdentity: relaySupportsExecutionIdentity, relaySupportsLaneHold: relaySupportsLaneHold, relaySupportsLastTool: relaySupportsLastTool, relaySupportsTurn: relaySupportsTurn, relaySupportsHostBuild: relaySupportsHostBuild, relaySupportsHostState: relaySupportsHostState, relaySupportsLoadBand: relaySupportsLoadBand, relaySupportsRosterStats: relaySupportsRosterStats);
             if (sent)
             {
                 failedAt = null;
-                Set(new(share ? "published" : "sharing-off", publisher.SkippedInvalidIds));
+                Set(new(!share ? "sharing-off" : publisher.LastSentHeld ? "discovery-held" : "published", publisher.SkippedInvalidIds));
             }
             else if (share && source.Held is not null) { Set(Status with { Result = "discovery-held", NextRetry = null }); }
             else { Set(Status with { SkippedInvalidIds = publisher.SkippedInvalidIds }); }
@@ -62,6 +71,7 @@ public sealed class FleetPublication
             failedAt = clock.GetTimestamp();
             var failure = e switch
             {
+                RegistryPublicationRefusedException refused => "refused:" + refused.Reason,
                 InvalidDataException or JsonException => "invalid-snapshot", ObjectDisposedException => "transport",
                 InvalidOperationException => "refused", TimeoutException => "timeout", _ => "transport",
             };
@@ -81,21 +91,32 @@ public sealed class FleetPublication
     // relaySupportsSessionId is what this connection's relay advertised; each connection passes its own.
     public async Task RunAsync(Func<JsonElement, CancellationToken, Task> put, Task disconnected, CancellationToken ct = default, bool relaySupportsSessionId = false,
         bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
-        bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes)
+        bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false, bool relaySupportsHostBuild = false, bool relaySupportsHostState = false, bool relaySupportsLoadBand = false, bool relaySupportsRosterStats = false)
     {
         ct.ThrowIfCancellationRequested();
         if (disconnected.IsCompleted) { await disconnected; return; }
+        publisher.ConnectionStarted();
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         using var subscription = source.Subscribe();
         var wake = Channel.CreateBounded<long>(new BoundedChannelOptions(1)
         {
-            SingleReader = true, SingleWriter = false, FullMode = BoundedChannelFullMode.DropWrite,
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.DropWrite,
+        });
+        var removals = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
+        {
+            SingleReader = true,
+            SingleWriter = true,
+            FullMode = BoundedChannelFullMode.DropWrite,
         });
         void Signal() => wake.Writer.TryWrite(clock.GetTimestamp());
         metadataCommitted += Signal;
         var observing = ObserveAsync(stop.Token);
         // The initial snapshot covers bootstrap events already drained by the observer.
         wake.Reader.TryRead(out _);
+        removals.Reader.TryRead(out _);
         var loop = LoopAsync(stop.Token);
         try { await await Task.WhenAny(loop, observing, disconnected).WaitAsync(ct); }
         finally
@@ -108,19 +129,33 @@ public sealed class FleetPublication
 
         async Task ObserveAsync(CancellationToken token)
         {
-            await foreach (var _ in subscription.Events.ReadAllAsync(token))
+            await foreach (var change in subscription.Events.ReadAllAsync(token))
             {
                 token.ThrowIfCancellationRequested();
-                Signal();
+                if (change.Name == Events.SessionRemove) { Interlocked.CompareExchange(ref removalSeen, clock.GetTimestamp(), 0); removals.Writer.TryWrite(true); }
+                else { Signal(); }
             }
         }
 
         async Task LoopAsync(CancellationToken token)
         {
             var force = true;
+            // RosterStats: when the first change not yet published was seen; a put that sends it gives the publication delay.
+            long? pendingSince = null;
+            // Before every attempt, a retry included: the earliest change or removal not yet published.
+            void Pending()
+            {
+                if (wake.Reader.TryPeek(out var first)) { pendingSince = Math.Min(pendingSince ?? first, first); }
+                if (Interlocked.Exchange(ref removalSeen, 0) is var removed and not 0) { pendingSince = Math.Min(pendingSince ?? removed, removed); }
+            }
             while (true)
             {
-                if (await PollAsync(put, force, token, relaySupportsSessionId, relaySupportsEvidence, relaySupportsSessionRole, relaySupportsLaunchOffers, relaySupportsDisplayRole, relaySupportsHealth, relayRecordMaxBytes)) { force = false; }
+                Pending();
+                var sent = await PollAsync(put, force, token, relaySupportsSessionId, relaySupportsEvidence, relaySupportsSessionRole, relaySupportsLaunchOffers, relaySupportsDisplayRole, relaySupportsHealth, relayRecordMaxBytes, relaySupportsLaneErrors, relaySupportsFieldObservedAt, relaySupportsLaneDelivery, relaySupportsAwaitingAnswer, relaySupportsModelContext, relaySupportsDevBoxKeepAwake, relaySupportsScreenProof, relaySupportsSessionHealth, relaySupportsPages, relaySupportsFieldObservedAtV2, relaySupportsDurableErrors, relaySupportsShards, relaySupportsWait, relaySupportsLaunchSeatRoles, relaySupportsExecutionIdentity, relaySupportsLaneHold, relaySupportsLastTool, relaySupportsTurn, relaySupportsHostBuild, relaySupportsHostState, relaySupportsLoadBand, relaySupportsRosterStats);
+                if (sent) { force = false; }
+                if (sent && pendingSince is { } since) { Published?.Invoke(clock.GetElapsedTime(since)); }
+                // Sent, or nothing to send (a change that left the record as it was): either way nothing is pending now.
+                if (sent || failedAt is null) { pendingSince = null; }
                 var backoff = failedAt is { } at ? retry - clock.GetElapsedTime(at) : TimeSpan.Zero;
                 if (backoff > TimeSpan.Zero)
                 {
@@ -128,29 +163,32 @@ public sealed class FleetPublication
                     continue;
                 }
                 var heartbeat = publisher.UntilHeartbeat;
-                // An overdue heartbeat blocked by discovery must not spin; clear events still wake it.
-                if (heartbeat <= TimeSpan.Zero && share && source.Held is not null) { heartbeat = TimeSpan.FromSeconds(20); }
                 await WaitAsync(heartbeat > TimeSpan.Zero ? heartbeat : TimeSpan.Zero, token);
-                if (wake.Reader.TryPeek(out var changedAt))
+                if (!removals.Reader.TryRead(out _) && wake.Reader.TryPeek(out var changedAt))
                 {
                     // Keep the first wake until this fixed window ends, even under continuous changes.
                     var coalescing = TimeSpan.FromMilliseconds(75) - clock.GetElapsedTime(changedAt);
-                    if (coalescing > TimeSpan.Zero) { await Task.Delay(coalescing, clock, token); }
-                    wake.Reader.TryRead(out _);
+                    // Confirmed removals interrupt coalescing, including a window already in progress.
+                    if (coalescing > TimeSpan.Zero) { await WaitAsync(coalescing, token, removalsOnly: true); }
+                    removals.Reader.TryRead(out _);
                 }
+                Pending();
+                wake.Reader.TryRead(out _);
             }
         }
 
-        async Task WaitAsync(TimeSpan delay, CancellationToken token)
+        async Task WaitAsync(TimeSpan delay, CancellationToken token, bool removalsOnly = false)
         {
             using var waiting = CancellationTokenSource.CreateLinkedTokenSource(token);
-            var change = wake.Reader.WaitToReadAsync(waiting.Token).AsTask();
+            Task change = removalsOnly ? Task.Delay(Timeout.InfiniteTimeSpan, waiting.Token)
+                : wake.Reader.WaitToReadAsync(waiting.Token).AsTask();
+            var removal = removals.Reader.WaitToReadAsync(waiting.Token).AsTask();
             var timer = Task.Delay(delay, clock, waiting.Token);
-            try { await Task.WhenAny(change, timer); }
+            try { await Task.WhenAny(change, removal, timer); }
             finally
             {
                 await waiting.CancelAsync();
-                try { await Task.WhenAll(change, timer); }
+                try { await Task.WhenAll(change, removal, timer); }
                 catch (OperationCanceledException) when (waiting.IsCancellationRequested) { }
             }
             token.ThrowIfCancellationRequested();

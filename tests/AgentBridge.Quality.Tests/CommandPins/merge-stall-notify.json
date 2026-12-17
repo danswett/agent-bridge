@@ -1,0 +1,12 @@
+{"Order":100,"Args":[],"Code":2,"Text":"HOLD","Usage":[
+  "  merge-stall-notify --snapshot FILE --state FILE --quality-session ID --chief-session ID",
+  "      One-shot durable merge-stall alarm to explicit current-holder session UUIDs.",
+  "      Uses the merge-stall snapshot/store and generic agent-bridge-host send only.",
+  "      Claims before sending; exit 6 from send means queued, not delivered.",
+  "      Refused/uncertain sends exit 2/HOLD without retry, fallback or claim rollback.",
+  "      No GitHub reads, watcher activation, owner paging, receipts, arm or merge.",
+  "      Optional snapshot PullRequests names blocker PR counts and ready/unarmed heads.",
+  "      Validates all <=4096-character parts before claim; all parts are required.",
+  "      More than six parts per holder is capacity HOLD before any claim or send.",
+  ""
+]}

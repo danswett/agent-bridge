@@ -51,6 +51,11 @@ public static class Transfers
         return SignBody(key, machinePublic, UpdateProtocol.NowAction, null, machine, now, request, ManageProtocol.MaxLifetime, args: args);
     }
 
+    // A manage.agents.set press (Phase 1, #6382), as the PWA's: for that machine alone, its args signed inside, living
+    // ManageProtocol.MaxLifetime.
+    public static SignedCommand SignAgents(P256KeyPair key, byte[] machinePublic, JsonElement args, DateTimeOffset now, string request) =>
+        SignBody(key, machinePublic, ManageProtocol.AgentsSet, null, Wire.DeviceId(machinePublic), now, request, ManageProtocol.MaxLifetime, args: args);
+
     static SignedCommand SignBody(P256KeyPair key, byte[] machinePublic, string action, string? session, string to, DateTimeOffset now, string request,
         TimeSpan lifetime, string? question = null, string? shown = null, JsonElement? args = null)
     {

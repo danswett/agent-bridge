@@ -8,6 +8,7 @@
 // and its active colour and its words turn to the agent role.
 import { aloud, delegateTitle } from './attribution.js';
 import { ERROR_WORDS, clockTime, confirming, needsSignIn } from './auth-state.js';
+import { durationSeconds } from './ui/time.js';
 
 const AGENT_WORDS = { copilot: 'Copilot', claude: 'Claude', codex: 'Codex' };
 
@@ -32,30 +33,57 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 //   idle, DEV-VM2" would read as facts of its own to a screen reader (#303's security review).
 // The rules for an agent that needs sign-in, failed or stopped answering (#800).
 export const ATTENTION_RULES = new Set([10, 11, 12]);
+export function queueSummary(s) {
+  const q = s.queueDeferral;
+  if (!Number.isSafeInteger(q?.pendingCount) || q.pendingCount <= 0) { return null; }
+  const age = Number.isFinite(q.oldestAgeSeconds) && q.oldestAgeSeconds >= 0
+    ? `, oldest ${durationSeconds(Math.floor(q.oldestAgeSeconds))}` : '';
+  return `${q.pendingCount} queued${age}`;
+}
+
+const laneParkingAdvice = (s) => `(${s.queueDeferral.laneError}); clear the input box at the machine`;
+const laneParkingFact = (s) => `${queueSummary(s) ?? 'Queue'}: lane-parked ${laneParkingAdvice(s)}`;
+
+export function statusWithoutQueue(s, words) {
+  const queue = queueSummary(s);
+  const parking = s.queueDeferral?.laneError ? laneParkingFact(s) : null;
+  if (!words.facts.some((f) => f === queue || f === parking)) { return words; }
+  const facts = words.facts.filter((f) => f !== queue).map((f) => f === parking ? laneParkingAdvice(s) : f);
+  return { facts, spoken: spokenFacts(facts, words.rule) };
+}
 
 export function sessionStatus(s) {
   const { facts, ...picked } = pick(s);
   const kept = facts.filter(Boolean);
+  if (s.queueDeferral?.laneError && (s.status !== 'errored' || s.question))
+    kept.push(laneParkingFact(s));
+  const queue = queueSummary(s);
+  if (queue && !s.queueDeferral?.laneError) { kept.push(queue); }
   if (s.queueDeferral?.reason === 'composerNotEmpty' && s.queueDeferral.draftBlocked === true) {
     kept.push('Queue blocked by a draft in the input box');
   }
   const driven = s.driver === 'agent';
   // Rules 10-12 (#800) say what is wrong, which the driven badge doesn't: their words and tone stay.
   const attention = ATTENTION_RULES.has(picked.rule);
-  const said = kept.map(aloud).join(SEPARATOR);
   return {
     ...picked,
     facts: kept,
     text: kept.join(SEPARATOR),
     driven,
     tone: driven && !attention ? 'agent' : picked.tone,
-    spoken: picked.rule === 2 || /^\d/.test(said) ? said : said.charAt(0).toLowerCase() + said.slice(1),
+    spoken: spokenFacts(kept, picked.rule),
   };
 }
 
 const SEPARATOR = ' \u00b7 ';
 
+function spokenFacts(facts, rule) {
+  const said = facts.map(aloud).join(SEPARATOR);
+  return rule === 2 || /^\d/.test(said) ? said : said.charAt(0).toLowerCase() + said.slice(1);
+}
+
 function pick(s) {
+  if (s.status === 'errored') return { rule: 11, glyph: 'failed', view: 'failed', facts: [!s.question && s.queueDeferral?.laneError ? laneParkingFact(s) : 'Session error'], tone: 'needs' };
   const q = s.question;
   const atMachine = q?.answerAtMachine ? 'answer at the machine' : null;
   // Not one of §2.2's rows: the host is ending the session (session.stop), so nothing it was

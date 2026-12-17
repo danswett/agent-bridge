@@ -181,6 +181,8 @@ public sealed partial class MainViewModel
             else if (at != i) { MachineRows.Move(at, i); }
         }
         Raise(nameof(FleetSummary));
+        // A card's actions are its machine's row's, so a row that comes or goes is reflected on the Fleet page.
+        SyncFleetCards();
     }
 
     // Null while Installing is connected; the grace starts only when that channel goes away.

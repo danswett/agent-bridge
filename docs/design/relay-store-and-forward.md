@@ -68,6 +68,14 @@ message, retaining the exact key version and composition time. Key-resolution
 refusals surface as `key-unavailable`; a caller-supplied original composition is
 reused only for the unchanged binding/body, never resealed on retry. It adds no
 admission, durable sender retention or runtime caller.
+An inert `RelayMessageTargetResolver` may resolve a `message-put` target from the
+trusted roster's rows for the authenticated account: the named host must list the
+session. Unknown and other-account targets (including an optional `account`
+naming another account) fail as `target-unknown` and `target-other-account`; an
+unreadable or late (5 s) roster is `unavailable`. None is rerouted. An identical
+retry returns that host's committed receipt before the roster is read. With a
+resolver, a put naming no host stays `bad-request` until host-less binding lands.
+No production roster adapter or caller configures it yet.
 
 Existing lite envelopes expire after 120 seconds and require a present sender.
 Do not extend or bypass that validator to drain an old queue. Define and review
@@ -94,7 +102,8 @@ and lite operations retain their contracts.
    interval even when there are no local puts or outstanding deliveries.
    Shared storage alone does not wake another replica's process-local socket:
    accepting on A must not require the host on B to reconnect. Each reconciliation
-   forwards the oldest queued entry of each target session as `message-deliver`.
+   forwards the oldest queued entry of each target session as `message-deliver`,
+   carrying its first acceptance time as `acceptedAt` (unix seconds) for the O1 freshness check.
    After approval awaits, each offer rechecks expiry using the queue's clock and TTL.
    Subscription/reconnect restarts reconciliation; optional cross-replica
    notifications may accelerate it but never replace periodic storage reads.
@@ -117,6 +126,27 @@ host queries its durable request binding and re-acknowledges without typing or
 allocating another lane item. The durable dedup/tombstone lifetime must cover
 the relay retry and receipt-retention horizons. Never retry a potentially typed
 handoff merely because its session receipt is missing.
+
+### Role-addressed puts (#6866)
+
+A relay with role seats and messaging on advertises `roleSendV1`; a sender must not
+send these members to a relay that does not, since an older relay ignores them and
+would queue the put unadmitted. A `message-put` may then add `roleId` (the seat),
+`epoch` (an integer of at least 1) and `holder` (the holder's full session id), all or
+none, naming the binding the sender resolved and sealed for: that epoch, `holder` as the
+holder session and the put's `host` as the holder's host. The put's `session` stays the
+routed node and must be `holder`'s (`agent_bridge_` and its first 16 hex digits), or the
+put is `bad-request`. Before queuing, the seat store admits that exact binding
+in one transaction that rewrites the fence, so no send is admitted after the holder's
+end, kill or revocation commits. Anything else refuses and queues nothing: `stale`
+(another epoch, session or host; resolve again), `no-holder`, `closed`, `killed`,
+`busy`, `unknown` and `unavailable`; a sender no longer approved when the
+transaction asks is `not-approved`. Admission records file the seat refusals as
+`role-refused`. One member without the other, or an invalid epoch, is `bad-request`;
+a relay without seats answers `unsupported`. A retry of an already-committed request
+gets its receipt first, whatever the seat holds now. Admission commits before the
+queue write, so a later queue refusal leaves a started send unqueued; a retry with
+the same request is admitted afresh against the binding as it then is.
 
 ## Deduplication, ordering and concurrency
 
@@ -153,7 +183,7 @@ receipt retention are explicit configuration and must be approved before
 activation. Capacity and expiry never evict a live entry silently. A new
 message beyond an admission bound fails visibly without disturbing accepted
 messages. Expired accepted entries become durable `failed:expired` receipts.
-The foundational queue has a hard account-document bound and permanent request bindings.
+The foundational queue has a hard account-document bound, and request bindings that last until `requestBindingLifetime` (below).
 Optional `messageTtl`, unset by default, commits `failed:expired` receipts on
 queue operations; it has no timer, garbage collection or runtime caller.
 Expiry records a missing committed host acknowledgement, not proof of no host
@@ -174,7 +204,7 @@ observed TTL transition, not acceptance; existing queue operations alone replace
 elapsed receipts with permanent binding/digest tombstones. Authorized lookup and
 same-id retries return distinct `expired-retention`, never unknown or proof of
 non-delivery. Never resend under a new id. No timer or GC thread is added.
-Tombstones still consume document/entry capacity: storage compaction, scalable
+Tombstones consume document/entry capacity until `requestBindingLifetime` deletes them (below); scalable
 account storage, production policy, durable admission and runtime wiring remain deferred.
 Its finite store cannot claim the complete never-full requirement.
 
@@ -211,10 +241,38 @@ signed roster must currently approve both authenticated sender and target as hos
 `Relay:Messages:AccountUrl`, `Container` (default `messages`) and optional
 `ManagedIdentityClientId` configure a dedicated Azure store; enabling without a
 store fails startup, never falls back to memory. Only tests inject shared storage.
+Enabling also needs the store-and-forward policy (#7847), or startup fails:
+`Relay:Messages:MessageTtl`, `ReceiptRetention` and `RequestBindingLifetime`
+(TimeSpans; the last at least the first two together), plus optional admission
+bounds `TargetCount`, `TargetBytes`, `SenderCount`, `SenderBytes`,
+`SenderSharePercent`, `AccountCount` and `AccountBytes` (RelayMessageBounds), all
+passed to the ingress and socket queues. Without them every acknowledged message's
+binding stayed in the one account document, and after a few hundred messages every
+put was refused `queue-bound` for good. `RequestBindingLifetime` ends that: an
+`expired-retention` tombstone whose request is older than it is deleted on the
+next queue operation, freeing its entry and bytes; lookup then answers unknown, and
+a retry under that id is a new message. So it must outlast every sender's retry
+horizon (above: the tombstone lifetime must cover the relay retry and
+receipt-retention horizons). No defaults are set; the production values the owner
+approved (Dec 16), 7 days TTL, 7 days receipt retention and a 30-day binding
+lifetime, are in [relay-deploy.md](../relay-deploy.md).
 Ingress checks capsule framing, commits before returning a receipt, and refuses
 subscribe/ack. It does not authenticate encrypted sender evidence or advertise
 `agentStoreForwardV1`. Production admission/evidence/key policy, forward-until-durable-host-ack,
 sender status, successor routing and worker lifecycle wiring remain deferred.
+An inert receipt-query handler now reads sender-authorized mailbox receipts,
+including failed-expiry outcomes and permanent `expired-retention` tombstones.
+Responses include target host/request correlation; non-owners see only unknown.
+The reader accepts `queued`, `delivered-to-host`, `failed:expired`, `expired-retention`
+and, with S9 (#5578, O3 as ruled in [slices](relay-store-and-forward-slices.md)), the
+target host's `message-outcome`: `delivered-to-session`, `failed:target-ended|refused`,
+sticky `Uncertain`, `Late` on expiry and `OutcomeAt`, in a version 4 document (from its
+first S9 admission, which reserves outcome room) fenced like version 3. Answers and lookups carry `uncertain` and `late`; the sender's reading
+of them, never as safe to resend, is S9a2. Other failures (`queue-bound`, `revoked`, `key-unavailable`)
+remain deferred; seeded records with those states return storage `unavailable`. The schema has no
+stored `Reason` or `ReceiptExpiresAt` fields; expiry uses `TerminalAt` and the
+configured retention duration. Admission refusals are not stored failure receipts.
+Production receipt-query dispatch remains deferred.
 Do not advertise the capability until all required production pieces exist.
 Mixed versions explicitly report unsupported; never downgrade an accepted
 durable message to legacy immediate typing or ask the sender to resend a new id.

@@ -42,13 +42,18 @@ $project = Join-Path $root 'tools/AgentBridge.Quality/AgentBridge.Quality.csproj
 $tool = Join-Path $root 'tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll'
 
 # Opt-in, for machines that can't reach api.nuget.org: restore packages and run NuGet's audit
-# through a mirror (quality/nuget-mirror.ps1 says why both). Unset, nothing here changes.
+# through a mirror. Audit otherwise falls back to nuget.config's sources. Unset, nothing changes.
 $mirrorConfig = $null
+try {
 if ($env:AGENT_BRIDGE_NUGET_SOURCE) {
-    . (Join-Path $PSScriptRoot 'nuget-mirror.ps1')
-    # Under obj/, which git ignores, so it can't be committed by mistake.
-    $mirrorConfig = Join-Path $root 'tools/AgentBridge.Quality/obj/nuget.mirror.config'
-    New-NuGetMirrorConfig -Source $env:AGENT_BRIDGE_NUGET_SOURCE -Path $mirrorConfig
+    $bootstrap = Join-Path $root 'tools/AgentBridge.QualityBootstrap'
+    # The package-free bootstrap runs before restore; its output must be new and git-ignored.
+    $mirrorConfig = Join-Path $root "tools/AgentBridge.Quality/obj/nuget.mirror.$([guid]::NewGuid().ToString('N')).config"
+    $mirrorOutput = dotnet run --project $bootstrap -c Release -- nuget-mirror-config --source-env AGENT_BRIDGE_NUGET_SOURCE --out $mirrorConfig
+    if ($LASTEXITCODE -ne 0) {
+        $mirrorOutput | Out-Host
+        throw "Generating the NuGet mirror config failed."
+    }
     # Not the URL itself: a mirror's URL can carry a token, and this output gets pasted into PRs.
     if (-not $Json) { Write-Host "Restoring packages and auditing them through the mirror in AGENT_BRIDGE_NUGET_SOURCE." -ForegroundColor DarkGray }
 }
@@ -152,3 +157,9 @@ if ($failed.Count -gt 0) {
 }
 Write-Host "$($ran.Count) suite(s) passed, $($results.Count - $ran.Count) skipped." -ForegroundColor Green
 exit 0
+}
+finally {
+    if ($mirrorConfig -and (Test-Path -LiteralPath $mirrorConfig)) {
+        Remove-Item -LiteralPath $mirrorConfig
+    }
+}
