@@ -38,6 +38,8 @@ public static class KeeperCommand
         try { launch = KeeperArguments.Parse(rest); }
         catch (ArgumentException e) { error.WriteLine($"keeper: {e.Message}"); return 2; }
         if (!OperatingSystem.IsWindows()) { error.WriteLine("keeper: Windows only"); return 2; }
+        HostLog.OpenFile(Path.Combine(root, profile, "logs", "host.log"));
+        error = new KeeperLog(error, launch.RequestId);
 
         // Held for the life of the process, never disposed here: closing the keeper's own kill-on-close job ends the keeper itself.
         Job = KeeperRuntimeJob.Create();
@@ -76,6 +78,8 @@ public static class KeeperCommand
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
+                    // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent.
+                    _ = KeeperWatch.RunAsync(() => adapter.Running, () => DateTimeOffset.UtcNow, error.WriteLine, KeeperWatch.Every, KeeperWatch.After, linked.Token);
                     var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
                         (session, c) => link.NameAsync(async (over, c2) => Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed"), c),
                         session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
