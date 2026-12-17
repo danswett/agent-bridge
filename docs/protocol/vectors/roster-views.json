@@ -1,0 +1,81 @@
+{
+  "about": "Cut-2 contract only. Literal page plus deterministic UTF-8 group recipes; no runtime admission or sharing is enabled.",
+  "spec": "../roster-views.md",
+  "records": {},
+  "knownDifferences": [],
+  "view": {
+    "scope": "scope-a", "generation": "stream-a", "revision": 9007199254740993, "complete": true,
+    "page": { "snapshot": "snapshot-a", "index": 0, "complete": true }
+  },
+  "example": {
+    "view": {
+      "scope": "scope-a", "generation": "stream-a", "revision": 9007199254740993, "complete": true,
+      "page": { "snapshot": "snapshot-a", "index": 0, "complete": true }
+    },
+    "groups": 1,
+    "manifest": [
+      { "group": "group-0", "part": 0, "parts": 1, "bytes": 13, "sha256": "da1fa454c2b3e417928b12414a470b10a5c5151532a990a6c4b19d801d42c259" }
+    ],
+    "shards": [
+      { "view": {
+        "scope": "scope-a", "generation": "stream-a", "revision": 9007199254740993, "complete": true,
+        "page": { "snapshot": "snapshot-a", "index": 0, "complete": true }
+      }, "group": "group-0", "part": 0, "data": "eyJ2YWx1ZSI6IngifQ==" }
+    ]
+  },
+  "valid": [
+    { "name": "empty-scope", "groups": 0, "text": "x", "repeat": 0, "partBytes": 8192, "perPage": 4, "pages": 1 },
+    { "name": "single-group", "groups": 1, "text": "x", "repeat": 1, "partBytes": 8192, "perPage": 4, "pages": 1 },
+    { "name": "exact-part-bound", "groups": 1, "text": "x", "repeat": 8180, "partBytes": 8192, "perPage": 4, "pages": 1 },
+    { "name": "one-byte-over-part", "groups": 1, "text": "x", "repeat": 8181, "partBytes": 8192, "perPage": 1, "pages": 2 },
+    { "name": "oversized-utf8", "groups": 1, "text": "\u00e9", "repeat": 9000, "partBytes": 8191, "perPage": 1, "pages": 3 },
+    { "name": "past-64-groups", "groups": 130, "text": "x", "repeat": 1, "partBytes": 8192, "perPage": 1, "pages": 130 },
+    { "name": "257-page-group", "groups": 1, "text": "x", "repeat": 245, "partBytes": 1, "perPage": 1, "pages": 257 },
+    { "name": "four-shards-per-page", "groups": 9, "text": "x", "repeat": 1, "partBytes": 8192, "perPage": 4, "pages": 3 },
+    { "name": "four-full-shards", "groups": 4, "text": "x", "repeat": 8180, "partBytes": 8192, "perPage": 4, "pages": 1 }
+  ],
+  "refused": [
+    { "mutation": "scope", "reason": "mixed-view" },
+    { "mutation": "generation", "reason": "mixed-view" },
+    { "mutation": "revision", "reason": "mixed-view" },
+    { "mutation": "negative-revision", "reason": "revision" },
+    { "mutation": "snapshot", "reason": "mixed-snapshot" },
+    { "mutation": "missing-page", "reason": "missing-page" },
+    { "mutation": "continuation", "reason": "continuation" },
+    { "mutation": "incomplete", "reason": "incomplete" },
+    { "mutation": "partial-page", "reason": "incomplete" },
+    { "mutation": "missing-shard", "reason": "coverage" },
+    { "mutation": "missing-part", "reason": "missing-part" },
+    { "mutation": "duplicate", "reason": "duplicate-or-conflicting-part" },
+    { "mutation": "parts", "reason": "duplicate-or-conflicting-part" },
+    { "mutation": "hash", "reason": "hash" },
+    { "mutation": "bytes", "reason": "bytes" },
+    { "mutation": "group-count", "reason": "group-count" },
+    { "mutation": "shard-view", "reason": "mixed-shard" },
+    { "mutation": "invalid-id", "reason": "id" },
+    { "mutation": "long-id", "reason": "id" },
+    { "mutation": "id-character", "reason": "id" },
+    { "mutation": "empty-pages", "reason": "empty-pages" },
+    { "mutation": "descriptor-bound", "reason": "coverage" },
+    { "mutation": "part-range", "reason": "part" },
+    { "mutation": "base64", "reason": "base64" },
+    { "mutation": "base64-whitespace", "reason": "base64" },
+    { "mutation": "base64-trailing-bits", "reason": "base64" },
+    { "mutation": "wide-group-count", "reason": "group-count" },
+    { "mutation": "negative-group-count", "reason": "group-count" },
+    { "mutation": "fractional-group-count", "reason": "group-count" },
+    { "mutation": "group-utf8", "reason": "group-utf8" },
+    { "mutation": "group-json", "reason": "group-json" },
+    { "mutation": "group-duplicate", "json": "{\"value\":\"x\",\"value\":\"y\"}", "reason": "group-json" },
+    { "mutation": "nested-group-duplicate", "json": "{\"value\":[{\"x\":1,\"\\u0078\":2}]}", "reason": "group-json" },
+    { "mutation": "unknown-page", "reason": "members" },
+    { "mutation": "unknown-view", "reason": "members" },
+    { "mutation": "unknown-page-fence", "reason": "members" },
+    { "mutation": "unknown-descriptor", "reason": "members" },
+    { "mutation": "unknown-shard", "reason": "members" },
+    { "mutation": "wide-index", "reason": "integer" },
+    { "mutation": "wide-part", "reason": "integer" },
+    { "mutation": "wide-parts", "reason": "integer" },
+    { "mutation": "wide-bytes", "reason": "integer" }
+  ]
+}

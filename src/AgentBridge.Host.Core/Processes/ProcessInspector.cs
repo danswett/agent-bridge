@@ -58,6 +58,12 @@ public sealed record AgentProcessObservation(IReadOnlyList<AgentProcess> Process
     public IReadOnlySet<int> SearchHelpers { get; init; } = new HashSet<int>();
     // The exact shim generation behind a single real Copilot child, even though the shim is filtered out.
     public IReadOnlyDictionary<int, AgentProcess> CopilotLauncherOf { get; init; } = new Dictionary<int, AgentProcess>();
+    // The same for an npm loader left out for its single Copilot child, kept apart: convert to headless counts it as the console it
+    // launched (CopilotDiscovery.OtherHolder), but discovery's launch accounting knows only shims.
+    public IReadOnlyDictionary<int, AgentProcess> CopilotLoaderOf { get; init; } = new Dictionary<int, AgentProcess>();
+    // #7432: of Copilot's Processes, a CLI that relaunched itself (a /yolo toggle): child pid -> the wrapper above it that waits on it, both
+    // naming one --session-id. Both stay listed; discovery decides whether the wrapper is that session's (CopilotDiscovery.Find).
+    public IReadOnlyDictionary<int, int> CopilotRelaunchOf { get; init; } = new Dictionary<int, int>();
 }
 
 // The real machine, on Windows, macOS and Linux. Only reads: it opens a process for
@@ -295,6 +301,7 @@ public sealed partial class SystemProcessInspector : IProcessInspector
                 .ToList()
             : [];
         var copilotLaunchers = new Dictionary<int, AgentProcess>();
+        var copilotLoaders = new Dictionary<int, AgentProcess>();
         foreach (var process in all)
         {
             var (candidate, id, started, commandLine, _, _) = process;
@@ -321,6 +328,9 @@ public sealed partial class SystemProcessInspector : IProcessInspector
                 && loaders.Any(l => l.Id == id && l.Child is { } child && loaderStarted <= child)
                 && IsLoaderScript(agent, commandLine))
             {
+                if (agent == AgentKind.Copilot
+                    && all.Where(p => p.Candidate is not ("node" or "bun") && p.Parent == id).ToList() is [var native] && native.StartedAt is { } born && loaderStarted <= born)
+                { copilotLoaders[native.Id] = new(id, started, commandLine); }
                 continue;
             }
             // A launcher whose real CLI is listed: the CLI stands for it, under the same rule
@@ -343,6 +353,20 @@ public sealed partial class SystemProcessInspector : IProcessInspector
     // shell tool, and the first is still a session, perhaps one whose registration names no
     // process. A pid above it that started later is another process the pid went to.
         var foundIds = found.Select(p => p.Id).ToHashSet();
+        // #7432: a Copilot CLI that relaunched itself (a /yolo toggle) waits on a child copilot it started with the same --session-id. Read
+        // only: the one listed Copilot child naming that id, both start times known and the wrapper's no later. Both stay listed.
+        var relaunches = new Dictionary<int, int>();
+        if (agent == AgentKind.Copilot)
+        {
+            var parentOf = all.GroupBy(p => p.Id).ToDictionary(g => g.Key, g => g.First().Parent);
+            foreach (var wrapper in found)
+            {
+                if (CommandLine.CopilotSessionId(wrapper.CommandLine) is not { } id || wrapper.StartedAt is not { } born) { continue; }
+                var children = found.Where(c => c.Id != wrapper.Id && parentOf.GetValueOrDefault(c.Id) == wrapper.Id
+                    && string.Equals(CommandLine.CopilotSessionId(c.CommandLine), id, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (children is [var child] && child.StartedAt is { } childBorn && born <= childBorn) { relaunches[child.Id] = wrapper.Id; }
+            }
+        }
         var launchers = new HashSet<int>();
         foreach (var child in kept.Where(p => agent == AgentKind.Codex && p.Candidate is not ("node" or "bun") && foundIds.Contains(p.Id)
             && p.Ancestors is { Count: > 0 } && (string.IsNullOrEmpty(p.CommandLine) || Discovery.CodexLockDiscovery.IsInteractive(p.CommandLine))))
@@ -370,7 +394,7 @@ public sealed partial class SystemProcessInspector : IProcessInspector
             if (found.Any(p => p.Id == child.Parent && !string.IsNullOrWhiteSpace(p.CommandLine) && !CommandLine.IsClaudeSearchHelper(p.CommandLine)
                 && p.StartedAt <= child.StartedAt)) { searches.Add(child.Id); }
         }
-        return (new(found, known) { Listed = listed, Unidentified = unidentified, Launchers = launchers, SearchHelpers = searches, CopilotLauncherOf = copilotLaunchers }, kept);
+        return (new(found, known) { Listed = listed, Unidentified = unidentified, Launchers = launchers, SearchHelpers = searches, CopilotLauncherOf = copilotLaunchers, CopilotLoaderOf = copilotLoaders, CopilotRelaunchOf = relaunches }, kept);
     }
 
     // A command line's arguments without its program, which differs between a launcher and
@@ -543,30 +567,68 @@ public sealed partial class SystemProcessInspector : IProcessInspector
     [DllImport("ntdll.dll")]
     static extern int NtQueryInformationProcess(SafeProcessHandle process, int informationClass, IntPtr information, int length, out int returned);
 
-    public IReadOnlyList<int> FileHolders(string path) => OperatingSystem.IsWindows() ? RestartManagerHolders(path) : [];
+    public IReadOnlyList<int> FileHolders(string path) => OperatingSystem.IsWindows() ? RestartManagerHolders(path, NativeRestartManager.Instance) : [];
 
     // The Restart Manager's list of processes using a file: a session of its own, the one
     // file registered, the list read. It only reports; nothing is shut down or restarted.
-    [SupportedOSPlatform("windows")]
-    static IReadOnlyList<int> RestartManagerHolders(string path)
+    // The list can grow between the sizing read and the filling read (a scanner or indexer
+    // opening the file), which answers "more data" again; the read is then resized and
+    // retried a bounded number of times rather than reported as no holders.
+    internal static IReadOnlyList<int> RestartManagerHolders(string path, IRestartManager rm)
     {
-        if (RmStartSession(out var session, 0, Guid.NewGuid().ToString("N")) != 0) { return []; }
+        if (rm.Start(out var session) != 0) { return []; }
         try
         {
-            if (RmRegisterResources(session, 1, [path], 0, IntPtr.Zero, 0, null) != 0) { return []; }
-            uint count = 0, reasons = 0;
-            var result = RmGetList(session, out var needed, ref count, null, ref reasons);
-            if (result == 0) { return []; }
-            if (result != ErrorMoreData || needed == 0 || needed > 64) { return []; }
-            var info = new RmProcessInfo[needed];
-            count = needed;
-            if (RmGetList(session, out _, ref count, info, ref reasons) != 0) { return []; }
-            return [.. info.Take((int)count).Select(i => i.Process.ProcessId)];
+            if (rm.Register(session, path) != 0) { return []; }
+            var capacity = 0;
+            for (var attempt = 0; attempt < MaxListReads; attempt++)
+            {
+                var result = rm.GetList(session, capacity, out var needed, out var pids);
+                if (result == 0) { return pids; }
+                if (result != ErrorMoreData || needed == 0 || needed > MaxHolders) { return []; }
+                capacity = (int)needed;
+            }
+            return [];
         }
-        finally { RmEndSession(session); }
+        finally { rm.End(session); }
     }
 
-    const int ErrorMoreData = 234;
+    internal const int ErrorMoreData = 234;
+    const int MaxListReads = 8;
+    const uint MaxHolders = 4096;
+
+    // The Restart Manager calls, injectable so a test can script a holder list that
+    // changes between reads.
+    internal interface IRestartManager
+    {
+        int Start(out uint session);
+        int Register(uint session, string path);
+        // Reads into room for capacity entries (none when 0): the Win32 result, the
+        // entries the full list needs, and the ids that were filled in.
+        int GetList(uint session, int capacity, out uint needed, out IReadOnlyList<int> pids);
+        void End(uint session);
+    }
+
+    [SupportedOSPlatform("windows")]
+    sealed class NativeRestartManager : IRestartManager
+    {
+        public static readonly NativeRestartManager Instance = new();
+
+        public int Start(out uint session) => RmStartSession(out session, 0, Guid.NewGuid().ToString("N"));
+
+        public int Register(uint session, string path) => RmRegisterResources(session, 1, [path], 0, IntPtr.Zero, 0, null);
+
+        public int GetList(uint session, int capacity, out uint needed, out IReadOnlyList<int> pids)
+        {
+            var info = capacity == 0 ? null : new RmProcessInfo[capacity];
+            uint count = (uint)capacity, reasons = 0;
+            var result = RmGetList(session, out needed, ref count, info, ref reasons);
+            pids = info is null ? [] : [.. info.Take((int)Math.Min(count, (uint)capacity)).Select(i => i.Process.ProcessId)];
+            return result;
+        }
+
+        public void End(uint session) => RmEndSession(session);
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     struct RmUniqueProcess

@@ -16,6 +16,8 @@ internal sealed class FleetDiscoveryIndex
             if (DisplayRoles.Known(session.DisplayRole) is not { } role || !IsState(session.State)) { continue; }
             Add((role, null), session);
             Add((role, session.State), session);
+            // The legacy filter is an alias for waiting on a form (Decision 4).
+            if (session is { State: "waiting", Wait.Kind: RosterWait.Form }) { Add((role, RegistrySessionStates.AwaitingAnswer), session); }
         }
     }
 

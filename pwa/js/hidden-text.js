@@ -108,6 +108,8 @@ export function unescapeShown(text) {
 
 export const HIDDEN_NOTE = 'Contains hidden characters';
 export const RIGHT_TO_LEFT_NOTE = 'Contains right-to-left text';
+export const POWERSHELL_LOOK_ALIKES_NOTE = 'Contains PowerShell look-alikes';
+export const hasPowerShellLookAlikes = (text) => /[\u2018-\u201E\u2013-\u2015]/u.test(String(text ?? ''));
 
 // What a drawn block says it held, beside it (ui.md §6.4): an escape can be read past while its
 // character still acts. PowerShell ends a `#` comment at a bare CR, so

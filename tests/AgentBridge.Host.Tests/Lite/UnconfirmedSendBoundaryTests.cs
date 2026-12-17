@@ -79,7 +79,7 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         var result = await RunAsync();
 
         Assert.Equal(1, result.Exit);
-        Assert.Equal(outcome, result.Reply.Outcome);
+        Assert.Equal("refused", result.Reply.Outcome);
         Assert.Contains("nothing was queued", result.Reply.Code);
         Assert.True(Guid.TryParseExact(result.Reply.Request, "D", out _));
         Assert.Equal(present ? 1 : 0, link.Sends);

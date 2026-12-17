@@ -208,6 +208,26 @@ public partial class AgentLiteSenderTests
         r.Link.Reply = (req, ct) => receiver.ReceiveAsync(channel, System.Text.Json.JsonSerializer.SerializeToElement(req), ct);
     }
 
+    [Theory]
+    [InlineData(true, LiteKind.Delivered)]
+    [InlineData(false, LiteKind.Unconfirmed)]
+    public async Task Reply_metadata_reaches_the_authenticated_receiver_and_an_old_receiver_cannot_silently_ignore_it(bool understood, LiteKind expected)
+    {
+        using var r = new Rig();
+        var marker = Guid.NewGuid();
+        r.Link.Reply = (request, _) =>
+        {
+            var data = System.Text.Json.JsonSerializer.SerializeToElement(request);
+            Assert.Equal(marker, data.GetProperty("replyTo").GetGuid());
+            Assert.True(AgentBridge.Roster.Codec.TryBase64Url(data.GetProperty("envelope").GetString()!, out var bytes));
+            var id = Envelope.Parse(bytes).Body.Request;
+            return Task.FromResult(new LiteAck("delivered", null, id, 0, ReplyTo: understood ? marker : null));
+        };
+        var outcome = await r.Sender().SendAsync(Caller with { Session = "01234567-89ab-cdef-0123-456789abcdef" },
+            new LiteSendInput(Other, "agent-b2", "answer", ReplyTo: marker), default);
+        Assert.Equal(expected, outcome.Kind);
+    }
+
     sealed class Stopped(string? attention) : ILiteDeliver, ILiteAttention
     {
         public string? Attention => attention;
@@ -333,6 +353,21 @@ public partial class AgentLiteSenderTests
         o = await new AgentLiteSender(r.Mode, r.Link, _ => true, () => { r.Mode.On = false; return null; }, OwnStatic)
             .SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
         Assert.Equal((LiteKind.Off, "off"), (o.Kind, o.Code));
+        Assert.Equal(0, r.Link.Opened);
+    }
+
+    [Theory]
+    [InlineData("before")]
+    [InlineData("signing")]
+    [InlineData("no-key")]
+    public async Task Messaging_off_keeps_the_caller_id_so_the_failure_can_be_correlated(string when)
+    {
+        using var r = new Rig();
+        const string request = "abcdefab-1234-4234-8234-abcdefabcdef";
+        r.Mode.On = when != "before";
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => { r.Mode.On = false; return when == "no-key" ? null : r.Signer; }, OwnStatic);
+        var o = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
+        Assert.Equal((LiteKind.Off, "off", request), (o.Kind, o.Code, o.Request));
         Assert.Equal(0, r.Link.Opened);
     }
 

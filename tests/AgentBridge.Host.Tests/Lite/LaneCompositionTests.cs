@@ -186,6 +186,33 @@ public sealed class LaneCompositionTests : IDisposable
     }
 
     [Fact]
+    public void A_reoffer_after_host_restart_neither_duplicates_nor_drops_a_queued_message()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        DeliveryQueueItem Item(string body) => new(Guid.NewGuid(), "t", "t", new("user"), body,
+            "account", new(42, DateTimeOffset.UnixEpoch), clock.GetUtcNow());
+        var first = Item("first"); var second = Item("second");
+        using (var original = Create(recover: true))
+        {
+            foreach (var item in new[] { first, second })
+            { Assert.Equal(DeliveryOfferState.Queued, original.Offer(item.Request, "t", item.Sender, item.Body, () => true, durable: item).State); }
+        }
+        using var restarted = Create(recover: true);
+        Assert.Equal(LaneStatus.Ready, restarted.Resolve().Status);
+        var journal = Path.Combine(root, "delivery.jsonl");
+        var before = File.ReadAllBytes(journal);
+        // The relay reoffers an unacknowledged head after the host restarts; the journal binding answers it.
+        Assert.Equal(DeliveryOfferState.Queued, restarted.Offer(first.Request, "t", first.Sender, first.Body, () => true, durable: first).State);
+        Assert.Equal(DeliveryOfferState.Refused, restarted.Offer(first.Request, "t", first.Sender, "changed", () => true,
+            durable: first with { Body = "changed" }).State);
+        Assert.Equal(before, File.ReadAllBytes(journal));
+        Assert.Equal(new[] { first.Request, second.Request }.Select(r => r.ToString("D")),
+            restarted.ReadQueue("t").Messages.Select(m => m.Request));
+        Assert.Equal(2, Directory.GetFiles(Path.Combine(root, "delivery-queue")).Length);
+        Assert.Equal(DeliveryOfferState.Queued, restarted.Status(second.Request, "t", second.Sender)!.State);
+    }
+
+    [Fact]
     public void The_real_journal_opens_once_with_its_private_key_and_observers_never_build_it()
     {
         if (!OperatingSystem.IsWindows()) { return; }
@@ -227,6 +254,27 @@ public sealed class LaneCompositionTests : IDisposable
 
         Assert.Contains(saved.Body, Assert.Single(sent), StringComparison.Ordinal);
         Assert.False(restarted.HasPending("t"));
+    }
+
+    // #6403: before, the cut append made every restart refuse lane delivery and stranded the accepted body behind it.
+    [WindowsFact("restart recovery uses Windows journal custody")]
+    public void A_torn_journal_tail_after_an_accepted_message_does_not_disable_restart_recovery()
+    {
+        var saved = new DeliveryQueueItem(Guid.NewGuid(), "t", "t", new("user"), "survive a torn tail",
+            "account", new(42, DateTimeOffset.UnixEpoch), clock.GetUtcNow());
+        using (var original = Create(recover: true))
+        {
+            Assert.Equal(DeliveryOfferState.Queued, original.Offer(saved.Request, "t", saved.Sender,
+                saved.Body, () => true, durable: saved).State);
+        }
+        var journal = Path.Combine(root, "delivery.jsonl");
+        var complete = File.ReadAllBytes(journal);
+        File.AppendAllText(journal, "{\"session\":\"t\",\"header\":{\"from\":");
+        using var restarted = Create(recover: true);
+        Assert.Equal(LaneStatus.Ready, restarted.Resolve().Status);
+        Assert.Equal(complete, File.ReadAllBytes(journal));
+        Assert.Equal(saved.Body, Assert.Single(restarted.ReadQueue("t", request: saved.Request.ToString("D")).Messages).Text);
+        Assert.Equal(DeliveryOfferState.Queued, restarted.Status(saved.Request, "t", saved.Sender)!.State);
     }
 
     sealed class CapturingReplier(List<string> sent) : ISessionReplier

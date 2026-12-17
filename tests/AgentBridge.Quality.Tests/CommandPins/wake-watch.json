@@ -2,9 +2,9 @@
   "  wake-watch --team TEAM [--prs 1,2] [--since ISO-TIMESTAMP] [--ignore-ids 1,2]",
   "             [--comment-seconds 60] [--ci-seconds 180] [--max-minutes 120]",
   "             [--async] [--state-path FILE]",
-  "      Native port of tools/agents/wake-watch.ps1. Exits 0 on a tagged comment,",
+  "      Native repo-event watcher. Exits 0 on a tagged comment,",
   "      PR close/merge/head move, running CI finishing, or timeout. State schema",
-  "      and default ~/.copilot/wake-watch location are shared with the script.",
+  "      and default ~/.copilot/wake-watch location are retained.",
   "      Without --async polling is capped at one minute, including startup retries,",
   "      sleeps and gh reads; each uses the remaining deadline budget.",
   "      This command does not grant permission to start a polling watcher."

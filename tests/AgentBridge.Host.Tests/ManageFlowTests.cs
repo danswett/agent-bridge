@@ -603,6 +603,150 @@ public sealed class ManageFlowTests : IAsyncLifetime
         Assert.DoesNotContain(log, l => l.Contains("not-a-real-token-value"));
     }
 
+    string Config => Path.Combine(folder, HostSettings.FileName);
+
+    void WriteConfig(object agents) => File.WriteAllText(Config, JsonSerializer.Serialize(new { version = HostSettings.Version, agents }));
+
+    static readonly object LaunchLimits = new { launchesPerOriginPerHour = 3, launchesPerMachinePerHour = 10, liveAgentLaunched = 6, agentLaunchedIdleHours = 2 };
+
+    // Phase 1 (#6382): the person's agent switches go to every host from a phone, each host writing its own config.json.
+    [Fact]
+    public async Task A_person_sets_this_hosts_agent_switches_from_a_phone_and_only_what_was_named_changes()
+    {
+        WriteConfig(new { limits = LaunchLimits, inbound = new { local = new { read = "any" } } });
+        var (phone, ch) = await OpenAsync();
+        Assert.Contains(ManageProtocol.AgentsCapability, await CapabilitiesAsync(ch));
+
+        var result = await SendAsync(ch, ManageProtocol.AgentsSet,
+            Sign(phone.Key, ManageProtocol.AgentsSet, new { enabled = true, launch = true, allowAllLaunch = true, endWhenIdle = true, chiefRole = "chief" }));
+
+        Assert.Equal(ManageOutcome.Done, result.Outcome);
+        var (settings, problem) = HostSettings.Load(folder);
+        Assert.Null(problem);
+        Assert.Empty(settings.AgentsProblems);
+        Assert.True(settings.Agents is { Enabled: true, LaunchEnabled: true, EndWhenIdleEnabled: true, ChiefRole: "chief", Restrictions: false });
+        Assert.True(settings.Agents.InboundLocal.Launch is { AllowAllLaunch: true, Workspaces: ["approved"] });
+        Assert.Equal("any", settings.Agents.InboundLocal.Read);
+        Assert.Contains(notices, n => n.Body.Contains("had its agent settings changed (agents on, agent launch on, end when idle on, allow-all launch on, chief role chief)"));
+
+        var again = await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet, new { launch = true }));
+        Assert.Equal(ManageOutcome.Unchanged, again.Outcome);
+
+        // Spelled out: the signer's options leave a null property out, and a named null is what removes the role.
+        var off = await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet, JsonDocument.Parse("""{"allowAllLaunch":false,"chiefRole":null}""").RootElement));
+        Assert.Equal(ManageOutcome.Done, off.Outcome);
+        var (now, _) = HostSettings.Load(folder);
+        Assert.True(now.Agents is { Enabled: true, LaunchEnabled: true, ChiefRole: null });
+        Assert.False(now.Agents.InboundLocal.Launch!.AllowAllLaunch);
+    }
+
+    [Fact]
+    public async Task With_restrictions_on_the_agent_switches_stay_at_the_machine()
+    {
+        WriteConfig(new { restrictions = "on" });
+        var before = File.ReadAllText(Config);
+        var (phone, ch) = await OpenAsync();
+        Assert.DoesNotContain(ManageProtocol.AgentsCapability, await CapabilitiesAsync(ch));
+
+        var result = await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet, new { enabled = true }));
+
+        Assert.Equal((ManageOutcome.Refused, ManageReason.NeedsRoster), (result.Outcome, result.Reason));
+        Assert.Equal(before, File.ReadAllText(Config));
+    }
+
+    [Fact]
+    public async Task Turning_off_or_removing_what_is_absent_is_unchanged_and_writes_no_file()
+    {
+        var (phone, ch) = await OpenAsync();
+
+        var result = await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet, JsonDocument.Parse("""{"allowAllLaunch":false,"chiefRole":null}""").RootElement));
+
+        Assert.Equal(ManageOutcome.Unchanged, result.Outcome);
+        Assert.False(File.Exists(Config));
+        Assert.Empty(notices);
+    }
+
+    const string Catalog = """{"chief":{"kind":"lead","agent":"copilot","models":[{"model":"claude-opus-5.5","effort":"medium"}]}}""";
+
+    static string Sha(string text) => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
+
+    static async Task<ManageResult> SendWithRolesAsync(SecureChannel ch, SignedCommand command, string? roles)
+    {
+        var response = await ch.RequestAsync(ManageProtocol.AgentsSet, roles is null ? new { command } : new { command, roles });
+        Assert.True(response.GetProperty("ok").GetBoolean(), response.GetRawText());
+        return response.GetProperty("result").Deserialize<ManageResult>(ProtocolJson.Options)!;
+    }
+
+    [Fact]
+    public async Task The_role_catalog_goes_beside_the_press_bound_by_its_signed_hash()
+    {
+        var (phone, ch) = await OpenAsync();
+
+        var result = await SendWithRolesAsync(ch, Sign(phone.Key, ManageProtocol.AgentsSet, new { chiefRole = "chief", rolesSha256 = Sha(Catalog) }), Catalog);
+
+        Assert.Equal(ManageOutcome.Done, result.Outcome);
+        Assert.Contains("role catalog of 1 role", result.Detail);
+        var (roles, problem) = FleetRoleCatalog.Current(folder);
+        Assert.Null(problem);
+        Assert.Equal("chief", Assert.Single(roles).Name);
+        var (settings, _) = HostSettings.Load(folder);
+        Assert.Equal("chief", settings.Agents.ChiefRole);
+    }
+
+    [Theory]
+    [InlineData("other", true, ManageReason.BadArgs)]
+    [InlineData("none", true, ManageReason.BadArgs)]
+    [InlineData("signed", false, ManageReason.BadArgs)]
+    [InlineData("bad-kind", true, ManageReason.InvalidValue)]
+    public async Task A_catalog_not_bound_to_the_press_or_that_would_not_load_writes_nothing(string hash, bool send, string reason)
+    {
+        WriteConfig(new { enabled = false });
+        var before = File.ReadAllText(Config);
+        var (phone, ch) = await OpenAsync();
+        var catalog = hash == "bad-kind" ? Catalog.Replace("\"lead\"", "\"boss\"") : Catalog;
+        object args = hash switch
+        {
+            "other" => new { enabled = true, rolesSha256 = Sha(Catalog + " ") },
+            "none" => new { enabled = true },
+            _ => new { enabled = true, rolesSha256 = Sha(catalog) },
+        };
+
+        var result = await SendWithRolesAsync(ch, Sign(phone.Key, ManageProtocol.AgentsSet, args), send ? catalog : null);
+
+        Assert.Equal((ManageOutcome.Refused, reason), (result.Outcome, result.Reason));
+        Assert.Equal(before, File.ReadAllText(Config));
+    }
+
+    [Fact]
+    public async Task A_config_file_with_a_repeated_key_is_refused_and_left_as_it_is()
+    {
+        File.WriteAllText(Config, $$$"""{"version":{{{HostSettings.Version}}},"agents":{"enabled":false,"enabled":false}}""");
+        var before = File.ReadAllText(Config);
+        var (phone, ch) = await OpenAsync();
+
+        var result = await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet, new { enabled = true }));
+
+        Assert.Equal((ManageOutcome.Refused, ManageReason.Unavailable), (result.Outcome, result.Reason));
+        Assert.Equal(before, File.ReadAllText(Config));
+    }
+
+    [Theory]
+    [InlineData("{}", ManageReason.BadArgs)]
+    [InlineData("""{"enabled":true,"restrictions":"off"}""", ManageReason.BadArgs)]
+    [InlineData("""{"enabled":"yes"}""", ManageReason.InvalidValue)]
+    [InlineData("""{"chiefRole":"not a role"}""", ManageReason.InvalidValue)]
+    public async Task Agent_switches_beyond_the_named_keys_or_values_write_nothing(string args, string reason)
+    {
+        WriteConfig(new { enabled = false });
+        var before = File.ReadAllText(Config);
+        var (phone, ch) = await OpenAsync();
+
+        var result = await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet, JsonDocument.Parse(args).RootElement));
+
+        Assert.Equal((ManageOutcome.Refused, reason), (result.Outcome, result.Reason));
+        Assert.Equal(before, File.ReadAllText(Config));
+    }
+
     [Fact]
     public void Restart_eligibility_reads_only_its_snapshot_and_blocks_until_a_fresh_one_says_eligible()
     {

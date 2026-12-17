@@ -5,7 +5,7 @@ namespace AgentBridge.Relay;
 public enum RelayMessageAdmissionReason
 {
     Queued, DeliveredToHost, Unsupported, NotApproved, BadRequest, RequestConflict,
-    QueueBound, AccountBound, Expired, ExpiredRetention, MigrationRequired, Unavailable
+    QueueBound, AccountBound, Expired, ExpiredRetention, MigrationRequired, Unavailable, RoleRefused
 }
 
 // TargetHost is null when the put named no valid host; Request is empty when it named no request.
@@ -14,6 +14,14 @@ public sealed record RelayMessageAdmissionRecord(string Account, string SenderDe
 {
     public bool Admitted => Reason is RelayMessageAdmissionReason.Queued or RelayMessageAdmissionReason.DeliveredToHost;
     public string Key => RelayMessageAdmission.Key(Reason);
+}
+
+// What the relay itself authenticated for a queued put, kept in the same conditional write as the
+// capsule: the host socket's account and device, admitted because the enforced roster approved both
+// hosts. Never the capsule's inner sender claim; O1's verifiable proof package is not modelled here.
+public sealed record RelayMessageEvidence(string Account, string Device, string Profile)
+{
+    public const string HostSocketRoster = "host-socket+roster-enforce/1";
 }
 
 // Called once per put after its outcome is final. Implementations must not throw or block.
@@ -38,6 +46,7 @@ public static class RelayMessageAdmission
         RelayMessageAdmissionReason.ExpiredRetention => "expired-retention",
         RelayMessageAdmissionReason.MigrationRequired => "migration-required",
         RelayMessageAdmissionReason.Unavailable => "unavailable",
+        RelayMessageAdmissionReason.RoleRefused => "role-refused",
         _ => throw new ArgumentOutOfRangeException(nameof(reason))
     };
 
@@ -53,6 +62,7 @@ public static class RelayMessageAdmission
             "queue-bound" => RelayMessageAdmissionReason.QueueBound,
             "account-bound" => RelayMessageAdmissionReason.AccountBound,
             "migration-required" => RelayMessageAdmissionReason.MigrationRequired,
+            "stale" or "no-holder" or "closed" or "killed" or "busy" or "unknown" => RelayMessageAdmissionReason.RoleRefused,
             _ => RelayMessageAdmissionReason.Unavailable
         }
         : receipt switch

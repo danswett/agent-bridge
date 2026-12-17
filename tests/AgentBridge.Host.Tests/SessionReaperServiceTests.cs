@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Reaping;
+using AgentBridge.Host.Supervision;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -151,6 +152,32 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Assert.DoesNotContain(log, line => line.Contains("private"));
     }
 
+    // A cycle whose evidence read fails still prunes by the settings it read, so failed cycles never fill the receipt budget,
+    // and only the reaper's own fixed fault messages are named.
+    [Theory]
+    [InlineData("native discovery changed", true)]
+    [InlineData("private fixture detail", false)]
+    public async Task A_failed_evidence_read_still_prunes_receipts_and_names_only_fixed_faults(string message, bool named)
+    {
+        var receipts = Directory.CreateDirectory(Path.Combine(folder, "reaper", "receipts")).FullName;
+        for (var i = 0; i < 256; i++)
+        {
+            var file = Path.Combine(receipts, Guid.NewGuid().ToString("N") + ".json");
+            File.WriteAllText(file, "{}");
+            File.SetLastWriteTimeUtc(file, clock.GetUtcNow().UtcDateTime.AddMinutes(i - 300));
+        }
+        await using var service = Service(_ => throw new InvalidDataException(message));
+        for (var cycle = 0; cycle < 3; cycle++)
+        {
+            var result = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+            Assert.Equal(named ? $"evidence unavailable (InvalidDataException: {message}); all sessions kept"
+                : "evidence unavailable (InvalidDataException); all sessions kept", result.Problem);
+            Assert.True(File.Exists(Path.Combine(receipts, result.Id + ".json")));
+        }
+        Assert.Equal(256, Directory.GetFiles(receipts, "*.json").Length);
+        Assert.DoesNotContain(log, line => line.Contains("private", StringComparison.Ordinal) || line.Contains("retention full", StringComparison.Ordinal));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -209,7 +236,7 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Host_lifetime_starts_once_ticks_at_fifteen_minutes_and_cancels_pending_reads()
+    public async Task Host_lifetime_starts_once_ticks_at_one_minute_and_cancels_pending_reads()
     {
         using var stop = new CancellationTokenSource();
         var receipts = Channel.CreateUnbounded<SessionReaperReceipt>();
@@ -227,9 +254,9 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         service.Completed += receipt => receipts.Writer.TryWrite(receipt);
         service.Start(); service.Start();
         await receipts.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
-        clock.Advance(TimeSpan.FromMinutes(14));
+        clock.Advance(TimeSpan.FromSeconds(59));
         Assert.Equal(1, calls);
-        clock.Advance(TimeSpan.FromMinutes(1));
+        clock.Advance(TimeSpan.FromSeconds(1));
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await stop.CancelAsync();
         await service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
@@ -551,5 +578,224 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Assert.NotNull(result.Problem);
         Assert.True(File.Exists(pinned));
         Assert.Equal(2, Directory.GetFiles(Path.GetDirectoryName(pinned)!, "*.json").Length);
+    }
+
+    static readonly SessionHealthIdentity Target = new("fixture", Guid.NewGuid(),
+        SessionReaperPolicyTests.Builder().Id, Guid.NewGuid(), new(42, DateTimeOffset.Parse("2026-11-18T04:00:00Z")));
+    static readonly Guid HealthRun = Guid.NewGuid();
+    long healthRevision;
+    SessionReaperEvidence Unresponsive()
+    {
+        var revision = ++healthRevision;
+        var now = clock.GetUtcNow();
+        return Evidence with { Snapshot = Evidence.Snapshot with { At = now,
+                Sessions = [.. Evidence.Snapshot.Sessions.Select(row => row with { At = now })] },
+            Health = [new(Target, new(Target, HealthRun, revision, revision, now, now.AddMinutes(1))
+                { Complete = true, BoundedProbeExhausted = true })] };
+    }
+    async Task<SessionReaperReceipt> Cycle(bool stale, Func<SessionReaperEvidence>? evidence = null)
+    {
+        await using var service = Service(_ => Task.FromResult((evidence ?? Unresponsive)()),
+            () => Settings with { StalePolicy = stale });
+        return Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+    }
+
+    [Fact]
+    public async Task Stale_planning_is_off_by_default_and_leaves_the_receipt_unchanged()
+    {
+        Assert.False(Settings.StalePolicy);
+        await using var service = Service(_ => Task.FromResult(Unresponsive()));
+        var first = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        clock.Advance(TimeSpan.FromMinutes(20));
+        var second = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.All(new[] { first, second }, receipt => { Assert.Null(receipt.Stale); Assert.Null(receipt.StaleProblem); Assert.Null(receipt.Health); });
+        foreach (var file in Directory.GetFiles(Path.Combine(folder, "reaper", "receipts"), "*.json"))
+        {
+            using var json = JsonDocument.Parse(File.ReadAllText(file));
+            Assert.False(json.RootElement.TryGetProperty("stale", out _));
+            Assert.False(json.RootElement.TryGetProperty("staleProblem", out _));
+            Assert.False(json.RootElement.TryGetProperty("health", out _));
+        }
+        Assert.DoesNotContain(log, line => line.Contains("stale", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Enabled_stale_planning_records_the_shared_planners_aged_intents_and_ends_nothing()
+    {
+        await using var service = Service(_ => Task.FromResult(Unresponsive()), () => Settings with { StalePolicy = true });
+        var first = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Empty(first.Stale!);
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var due = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Null(due.StaleProblem);
+        Assert.Equal(["stale-mark", "notify-session"], due.Stale!.Select(intent => intent.Operation));
+        Assert.All(due.Stale!, intent =>
+        {
+            Assert.Equal(Target.Session, intent.Session);
+            Assert.Equal("Unresponsive", intent.State);
+            Assert.Equal(2, intent.Revision);
+            Assert.StartsWith("dry-run:", intent.Reason, StringComparison.Ordinal);
+        });
+        Assert.Empty(due.Ended);
+        Assert.Equal("dry-run: eligible", Assert.Single(due.Kept).Reason);
+        Assert.Contains(log, line => line == "session reaper stale dry-run: intents=2; no effects");
+        using var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "reaper", "receipts", due.Id + ".json")));
+        Assert.Equal(2, json.RootElement.GetProperty("stale").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task Health_visibility_records_state_age_and_next_action_but_clears_age_after_missing_evidence()
+    {
+        var available = true;
+        await using var service = Service(_ => Task.FromResult(available ? Unresponsive() : Unresponsive() with { Health = null }),
+            () => Settings with { StalePolicy = true });
+        var first = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        var initial = Assert.Single(first.Health!);
+        Assert.Equal("Unresponsive", initial.State);
+        Assert.Equal("Current", initial.Evidence);
+        Assert.Equal(0, initial.SecondsInState);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var aged = Assert.Single((await service.CycleAsync())!.Health!);
+        Assert.Equal(60, aged.SecondsInState);
+        Assert.Equal(initial.Since, aged.Since);
+        available = false;
+        var missing = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Empty(missing.Health!);
+        available = true;
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var recovered = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Equal(0, Assert.Single(recovered.Health!).SecondsInState);
+        Assert.Empty(recovered.Ended);
+        using var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "reaper", "receipts", recovered.Id + ".json")));
+        Assert.Equal("none", json.RootElement.GetProperty("health")[0].GetProperty("nextAction").GetString());
+    }
+
+    [Fact]
+    public async Task Enabled_stale_planning_without_verified_health_evidence_records_a_problem_and_no_intents()
+    {
+        var result = await Cycle(stale: true, () => Evidence with { Snapshot = Evidence.Snapshot with { At = clock.GetUtcNow() } });
+        Assert.Empty(result.Stale!);
+        Assert.Equal("health evidence unavailable; no stale intents", result.StaleProblem);
+        Assert.Null(result.Problem);
+        Assert.Empty(result.Ended);
+    }
+
+    [Theory]
+    [InlineData("D")]
+    [InlineData("N")]
+    public async Task Equivalent_session_guids_reject_ambiguous_evidence_and_forget_its_age(string format)
+    {
+        var duplicate = false;
+        var first = Target with { Session = Guid.Parse(Target.Session).ToString("D") };
+        var second = Target with { Session = Guid.Parse(Target.Session).ToString(format).ToUpperInvariant() };
+        await using var service = Service(_ =>
+        {
+            var evidence = Unresponsive();
+            var observation = evidence.Health![0].Observation! with { Identity = first };
+            return Task.FromResult(evidence with { Health = duplicate
+                ? [new(first, observation), new(second, observation with { Identity = second })]
+                : [new(first, observation)] });
+        }, () => Settings with { StalePolicy = true });
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        duplicate = true;
+        var rejected = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Empty(rejected.Stale!);
+        Assert.Equal("health evidence unavailable; no stale intents", rejected.StaleProblem);
+        Assert.Null(rejected.Problem);
+        Assert.Empty(rejected.Ended);
+        duplicate = false;
+        clock.Advance(TimeSpan.FromMinutes(15));
+        Assert.Empty(Assert.IsType<SessionReaperReceipt>(await service.CycleAsync()).Stale!);
+        clock.Advance(TimeSpan.FromMinutes(15));
+        Assert.Equal(2, Assert.IsType<SessionReaperReceipt>(await service.CycleAsync()).Stale!.Count);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("incomplete")]
+    [InlineData("expired")]
+    [InlineData("held")]
+    [InlineData("gap")]
+    [InlineData("revision")]
+    public async Task Rejected_health_is_receipted_without_losing_valid_sessions_proposals(string problem)
+    {
+        var reject = false;
+        var other = Target with { Session = Guid.NewGuid().ToString("N"), Profile = "private fixture detail" };
+        await using var service = Service(_ =>
+        {
+            var evidence = Unresponsive();
+            var observation = evidence.Health![0].Observation! with { Identity = other };
+            SessionHealthObservation? invalid = !reject ? observation : problem switch
+            {
+                "null" => null,
+                "incomplete" => observation with { Complete = false },
+                "expired" => observation with { At = clock.GetUtcNow().AddMinutes(-2),
+                    ValidUntil = clock.GetUtcNow().AddMinutes(-1) },
+                "held" => observation with { Held = true },
+                "gap" => observation with { Gap = true },
+                _ => observation with { CompletedRevision = -1 },
+            };
+            return Task.FromResult(evidence with { Health = [evidence.Health[0], new(other, invalid)] });
+        }, () => Settings with { StalePolicy = true });
+        var first = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Empty(first.Stale!);
+        Assert.Null(first.StaleProblem);
+        clock.Advance(TimeSpan.FromMinutes(15));
+        reject = true;
+        var partial = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.NotNull(partial.StaleProblem);
+        Assert.DoesNotContain("private fixture detail", partial.StaleProblem);
+        Assert.Equal(2, partial.Stale!.Count);
+        Assert.All(partial.Stale!, intent => Assert.Equal(Target.Session, intent.Session));
+        Assert.Null(partial.Problem);
+        Assert.Empty(partial.Ended);
+        using var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "reaper", "receipts", partial.Id + ".json")));
+        Assert.Equal(partial.StaleProblem, json.RootElement.GetProperty("staleProblem").GetString());
+        reject = false;
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var resumed = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Null(resumed.StaleProblem);
+        Assert.Equal(2, resumed.Stale!.Count);
+        Assert.All(resumed.Stale!, intent => Assert.Equal(Target.Session, intent.Session));
+        clock.Advance(TimeSpan.FromMinutes(15));
+        Assert.Equal(4, Assert.IsType<SessionReaperReceipt>(await service.CycleAsync()).Stale!.Count);
+    }
+
+    [Theory]
+    [InlineData("disabled")]
+    [InlineData("unavailable")]
+    [InlineData("invalid")]
+    [InlineData("unwritten")]
+    public async Task Disabling_stale_planning_or_losing_evidence_forgets_the_prior_state_age(string interruption)
+    {
+        var enabled = true;
+        var fail = false;
+        var invalid = false;
+        await using var service = Service(_ => fail ? throw new IOException("fixture")
+                : Task.FromResult(invalid ? Unresponsive() with { Health = [new(Target, null)] } : Unresponsive()),
+            () => Settings with { StalePolicy = enabled });
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        (enabled, fail, invalid) = (interruption != "disabled", interruption == "unavailable", interruption == "invalid");
+        var receipts = Path.Combine(folder, "reaper", "receipts");
+        if (interruption == "unwritten")
+        {
+            Directory.Delete(receipts, recursive: true);
+            File.WriteAllText(receipts, "blocked");
+            await Assert.ThrowsAnyAsync<IOException>(() => service.CycleAsync());
+            File.Delete(receipts);
+        }
+        else
+        {
+            var interrupted = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+            Assert.True(interrupted.Stale is null or []);
+        }
+        (enabled, fail, invalid) = (true, false, false);
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var resumed = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Empty(resumed.Stale!);
+        clock.Advance(TimeSpan.FromMinutes(15));
+        Assert.Equal(2, Assert.IsType<SessionReaperReceipt>(await service.CycleAsync()).Stale!.Count);
     }
 }

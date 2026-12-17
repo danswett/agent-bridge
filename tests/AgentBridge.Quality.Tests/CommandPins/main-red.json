@@ -1,0 +1,10 @@
+{
+  "Order": 100,
+  "Args": ["--help"],
+  "Code": 0,
+  "Text": "main-red --run-id",
+  "Usage": [
+    "  main-red --run-id N [--repository OWNER/REPO] [--dry-run]",
+    "      Apply main CI incident plans; dry run writes nothing, including summaries."
+  ]
+}

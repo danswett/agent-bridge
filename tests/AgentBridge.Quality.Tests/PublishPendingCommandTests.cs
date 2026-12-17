@@ -1,10 +1,56 @@
 using System.Globalization;
 using System.Text.Json;
+using YamlDotNet.RepresentationModel;
 
 namespace AgentBridge.Quality.Tests;
 
 public sealed class PublishPendingCommandTests
 {
+    [Fact]
+    [Trait("Category", "Process")]
+    public void Workflow_builds_and_invokes_the_native_publisher_without_a_PowerShell_shell()
+    {
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory),
+            ".github", "workflows", "publish-pending.yml"))));
+        var job = (YamlMappingNode)((YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["jobs"])["pending"];
+        var steps = ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>().ToArray();
+        var invoke = steps[^1];
+        Assert.Equal("bash", invoke["shell"].ToString());
+        Assert.Equal("dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository \"$REPOSITORY\" --wait-minutes \"$WAIT_MINUTES\" --release-train \"$RELEASE_TRAIN\"",
+            invoke["run"].ToString());
+        var env = (YamlMappingNode)invoke["env"];
+        Assert.Equal("${{ github.token }}", env["GH_TOKEN"].ToString());
+        Assert.Equal("${{ github.repository }}", env["REPOSITORY"].ToString());
+        // Woken by main's CI it waits for the window; the schedule and a run by hand check once.
+        Assert.Equal("${{ github.event_name == 'workflow_run' && '16' || '0' }}", env["WAIT_MINUTES"].ToString());
+        Assert.Equal("${{ vars.AB_CI_RELEASE_TRAIN == 'true' && 'true' || 'false' }}", env["RELEASE_TRAIN"].ToString());
+        var on = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["on"];
+        Assert.Equal(["schedule", "workflow_run", "workflow_dispatch"], on.Children.Keys.Select(k => k.ToString()));
+        var ciRun = (YamlMappingNode)on["workflow_run"];
+        Assert.Equal(["CI", "Full"], ((YamlSequenceNode)ciRun["workflows"]).Children.Select(c => c.ToString()));
+        Assert.Equal(["completed"], ((YamlSequenceNode)ciRun["types"]).Children.Select(c => c.ToString()));
+        Assert.Equal(["main"], ((YamlSequenceNode)ciRun["branches"]).Children.Select(c => c.ToString()));
+        Assert.Contains("github.event.workflow_run.event == 'push'", job["if"].ToString(), StringComparison.Ordinal);
+        Assert.True(int.Parse(job["timeout-minutes"].ToString(), CultureInfo.InvariantCulture) > 16 + 5);
+        var build = Array.FindIndex(steps, s => s.Children.TryGetValue("run", out var run) &&
+            run.ToString() == "dotnet build tools/AgentBridge.Quality -c Release -m:1");
+        var setup = Array.FindIndex(steps, s => s.Children.TryGetValue("uses", out var uses) &&
+            uses.ToString().StartsWith("actions/setup-dotnet@", StringComparison.Ordinal));
+        Assert.True(setup >= 0 && setup < build && build < steps.Length - 1);
+        Assert.Equal("10.0.x", ((YamlMappingNode)steps[setup]["with"])["dotnet-version"].ToString());
+        foreach (var step in steps)
+        {
+            Assert.False(step.Children.ContainsKey("continue-on-error"));
+            if (step.Children.TryGetValue("shell", out var shell)) Assert.Equal("bash", shell.ToString());
+            if (step.Children.TryGetValue("run", out var run))
+            {
+                Assert.StartsWith("dotnet ", run.ToString(), StringComparison.Ordinal);
+                Assert.DoesNotContain(".ps1", run.ToString(), StringComparison.OrdinalIgnoreCase);
+            }
+        }
+    }
+
     const string Sha = "abcdef0123456789abcdef0123456789abcdef01";
     static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-01T12:00:00-08:00", CultureInfo.InvariantCulture);
     static string Run(long number = 20, string status = "completed", int attempt = 1, double hours = 1) =>
@@ -25,6 +71,15 @@ public sealed class PublishPendingCommandTests
             using var output = new StringWriter(CultureInfo.InvariantCulture);
             Assert.Equal(0, PublishPendingCommand.Run(args.Length == 0 ? ["--repository", "o/r"] : args, output, Exec, Now));
             return output.ToString().TrimEnd('\r', '\n');
+        }
+        // With a clock that the sleep moves on; returns the output and every sleep asked for.
+        public (string Output, List<TimeSpan> Sleeps) CheckWaiting(params string[] args)
+        {
+            var now = Now;
+            var sleeps = new List<TimeSpan>();
+            using var output = new StringWriter(CultureInfo.InvariantCulture);
+            Assert.Equal(0, PublishPendingCommand.Run(["--repository", "o/r", .. args], output, Exec, () => now, d => { sleeps.Add(d); now += d; }));
+            return (output.ToString().TrimEnd('\r', '\n'), sleeps);
         }
         (int, string) Exec(IReadOnlyList<string> args)
         {
@@ -121,6 +176,47 @@ public sealed class PublishPendingCommandTests
     [InlineData("2026-12-01T20:01:00Z", "other's publication time 2026-12-01T20:01:00.0000000+00:00 is in the future")]
     public void Invalid_or_future_publication_times_warn(string at, string message) =>
         new Fixture { Releases = Release("other", at: at) }.Refuses($"::warning::nothing re-run this time: {message}; the next check tries again");
+    // Woken by CI, a deferred publish is waited for until its window opens (a few seconds past it), then checked once more.
+    [Fact]
+    public void A_deferred_publish_inside_the_wait_is_waited_for_then_re_run()
+    {
+        var f = new Fixture { Releases = Release() + "\n" + Release("other", 3) };
+        var (output, sleeps) = f.CheckWaiting("--wait-minutes", "16");
+
+        Assert.Equal(TimeSpan.FromMinutes(12) + TimeSpan.FromSeconds(5), Assert.Single(sleeps));
+        Assert.Equal(["v0.1.20 waits: other was published 3.0 minutes ago", "re-ran run 20's publish job for v0.1.20"], output.Split('\n').Select(l => l.TrimEnd('\r')));
+        Assert.Single(f.Calls, c => c.Contains("POST"));
+    }
+    [Theory]
+    [InlineData("0", 3)]     // the schedule and a run by hand: one check
+    [InlineData("11", 3)]    // the window opens after the wait would end
+    public void A_window_that_opens_after_the_wait_is_not_waited_for(string minutes, double published)
+    {
+        var f = new Fixture { Releases = Release() + "\n" + Release("other", published) };
+        var (output, sleeps) = f.CheckWaiting("--wait-minutes", minutes);
+
+        Assert.Empty(sleeps);
+        Assert.Equal($"v0.1.20 waits: other was published {published:N1} minutes ago", output);
+        f.NoPost();
+    }
+    [Fact]
+    public void A_release_that_lands_while_waiting_ends_the_wait_without_a_second_sleep()
+    {
+        var f = new Fixture { Releases = Release() + "\n" + Release("other", 10) };
+        var reads = 0;
+        f.JobsFor = _ => { if (++reads > 1) f.Releases = Release("v0.1.21", 0); return Jobs(); };
+        var (output, sleeps) = f.CheckWaiting("--wait-minutes", "16");
+
+        Assert.Single(sleeps);
+        Assert.EndsWith("v0.1.20, main's newest green run's, is released or behind v0.1.21", output, StringComparison.Ordinal);
+        f.NoPost();
+    }
+    [Theory]
+    [InlineData("17")]
+    [InlineData("-1")]
+    [InlineData("x")]
+    public void A_wait_outside_0_to_16_minutes_warns(string minutes) =>
+        Assert.Equal("::warning::nothing re-run this time: --wait-minutes takes 0 to 16; the next check tries again", new Fixture().Check("--repository", "o/r", "--wait-minutes", minutes));
     [Theory]
     [InlineData("/workflows/")]
     [InlineData("/jobs?")]
@@ -163,5 +259,95 @@ public sealed class PublishPendingCommandTests
         using var output = new StringWriter();
         Assert.Equal(0, Program.Run(["publish-pending", "--help"], output)); Assert.Contains("--repository", output.ToString());
         Assert.Contains("::warning::", new Fixture().Check("--repository")); Assert.Contains("::warning::", new Fixture().Check("--unknown", "x"));
+    }
+
+    const string Head = "0123456789abcdef0123456789abcdef01234567";
+    sealed class Train
+    {
+        public string Releases = Release("v0.1.19", minutes: 5 * 60), Dispatches = "", Main = Head, R0 = """{"status":"completed","conclusion":"success"}""",
+            Full = $$"""{"display_title":"Full {{Head}}","status":"completed","conclusion":"success"}""", Daily = """{"conclusion":"success"}""", Tagged = Sha,
+            Plan = """{"name":"plan","conclusion":"success"}""", DailyJobs = "";
+        public List<string[]> Calls = [];
+        public string Check(string train = "true")
+        {
+            using var output = new StringWriter(CultureInfo.InvariantCulture);
+            Assert.Equal(0, PublishPendingCommand.Run(["--repository", "o/r", "--release-train", train], output, Exec, Now));
+            return output.ToString().TrimEnd('\r', '\n');
+        }
+        (int, string) Exec(IReadOnlyList<string> args)
+        {
+            Calls.Add(args.ToArray());
+            var path = args[1] == "-X" ? args[3] : args[1];
+            return (0, path.StartsWith("repos/o/r/releases?", StringComparison.Ordinal) ? Releases :
+                path.Contains("event=workflow_dispatch", StringComparison.Ordinal) ? Dispatches :
+                path.StartsWith("repos/o/r/actions/runs/7/jobs?", StringComparison.Ordinal) ? Plan :
+                path.StartsWith("repos/o/r/actions/runs/9/jobs?", StringComparison.Ordinal) ? DailyJobs :
+                path == "repos/o/r/commits/main" ? Main :
+                path.Contains("head_sha=", StringComparison.Ordinal) ? R0 :
+                path.Contains("/full.yml/", StringComparison.Ordinal) ? Full :
+                path.Contains("event=schedule", StringComparison.Ordinal) ? Daily :
+                path == "repos/o/r/commits/v0.1.19" ? Tagged : "");
+        }
+        public void Waits(string expected) { Assert.Equal(expected, Check()); Assert.DoesNotContain(Calls, c => c.Contains("POST")); }
+    }
+    static string Dispatch(string title, string status = "completed", string conclusion = "failure", double hours = 2) =>
+        JsonSerializer.Serialize(new { id = 7, display_title = title, status, conclusion, created_at = Now.AddHours(-hours) });
+    [Fact]
+    public void Train_dispatches_main_head_once_the_newest_release_is_four_hours_old_and_its_rings_passed()
+    {
+        var f = new Train { Dispatches = Dispatch("Release dev " + Sha, conclusion: "success") };
+        Assert.Equal($"dispatched the release train for main's head {Head} (R0 and R1 green; newest release v0.1.19)", f.Check());
+        Assert.Equal(["api", "-X", "POST", "repos/o/r/actions/workflows/ci.yml/dispatches", "-f", "ref=main", "-f", "inputs[release]=train", "-f", "inputs[use_ab_ci]=true"], f.Calls[^1]);
+        Assert.Single(f.Calls, c => c.Contains("POST"));
+        Assert.Contains(f.Calls, c => c[1] == $"repos/o/r/actions/workflows/ci.yml/runs?head_sha={Head}&branch=main&event=push&per_page=1");
+        // Every page of the last 24 hours' dispatches.
+        Assert.Contains(f.Calls, c => c[1] == "repos/o/r/actions/workflows/ci.yml/runs?branch=main&event=workflow_dispatch&created=%3E%3D2026-11-30T20:00:00Z&per_page=100" && c[2] == "--paginate");
+        // No release yet: the first train leaves too.
+        Assert.StartsWith("dispatched the release train", new Train { Releases = "" }.Check());
+    }
+    // The permanent win-arm64 waiver (#2454): Dec 15, one app-installer (win-arm64) failure in the daily ring held the train 20 hours.
+    [Fact]
+    public void A_daily_ring_red_only_on_waived_arm64_legs_does_not_hold_the_train()
+    {
+        var f = new Train { Daily = """{"id":9,"conclusion":"failure"}""",
+            DailyJobs = """{"name":"app-installer (win-arm64)","conclusion":"failure"}""" + "\n" + """{"name":"product (windows-11-arm)","conclusion":"timed_out"}""" + "\n" + """{"name":"plan","conclusion":"success"}""" };
+        Assert.StartsWith("dispatched the release train", f.Check());
+        Assert.Contains(f.Calls, c => c[1] == "repos/o/r/actions/runs/9/jobs?filter=latest&per_page=100" && c[2] == "--paginate");
+    }
+
+    [Fact]
+    [Trait("Category", "Process")]
+    public void The_release_guard_waives_the_same_arm64_legs()
+    {
+        var ci = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"));
+        Assert.Contains("grep -vxF " + string.Join(" ", Arm64Waiver.Waivable.Select(name => $"-e '{name}'")), ci, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Train_waits_without_dispatching_until_main_head_would_pass_the_release_guard()
+    {
+        new Train { Releases = Release("v0.1.19", minutes: 3 * 60) }.Waits("the train waits: v0.1.19 was published 3.0 hours ago; the next may leave from 2026-12-01 21:00Z");
+        new Train { Dispatches = Dispatch("Release critical " + Sha, "in_progress") }.Waits($"release run 7 (Release critical {Sha}) is still going");
+        new Train { Dispatches = Dispatch("Release train " + Head) }.Waits($"the train ran for {Head} already (run 7, failure); it waits for main's next head");
+        new Train { Dispatches = Dispatch("Release train " + Head, hours: 0.5), Plan = "" }.Waits($"the train ran for {Head} less than an hour ago (run 7, failure)");
+        // The guard refused that head's train (main had moved on when it was dispatched): it may go again.
+        var refused = new Train { Dispatches = Dispatch("Release train " + Head), Plan = """{"name":"plan","conclusion":"failure"}""" };
+        Assert.StartsWith("dispatched the release train", refused.Check());
+        new Train { R0 = """{"status":"in_progress","conclusion":null}""" }.Waits($"main's head {Head}: R0 is in_progress; the train waits for a head R0 and R1 passed");
+        new Train { R0 = "" }.Waits($"main's head {Head}: R0 is none; the train waits for a head R0 and R1 passed");
+        new Train { Full = $$"""{"display_title":"Full {{Head}}","status":"completed","conclusion":"cancelled"}""" + "\n" + $$"""{"display_title":"Full {{Head}}","status":"completed","conclusion":"failure"}""" }
+            .Waits($"main's head {Head}: R1 (Full {Head}) is failure; the train waits for a head R0 and R1 passed");
+        new Train { Full = $$"""{"display_title":"Full {{Sha}}","status":"completed","conclusion":"success"}""" }
+            .Waits($"main's head {Head}: R1 (Full {Head}) is none; the train waits for a head R0 and R1 passed");
+        new Train { Daily = """{"conclusion":"timed_out"}""" }.Waits("the latest daily whole ring is timed_out; the train waits for it to pass");
+        // A daily red on another leg, or red with no failed job to show for it, still holds the train.
+        new Train { Daily = """{"id":9,"conclusion":"failure"}""", DailyJobs = """{"name":"app-installer (win-arm64)","conclusion":"failure"}""" + "\n" + """{"name":"product (ubuntu-latest, 2/4)","conclusion":"failure"}""" }
+            .Waits("the latest daily whole ring is failure; the train waits for it to pass");
+        new Train { Daily = """{"id":9,"conclusion":"failure"}""" }.Waits("the latest daily whole ring is failure; the train waits for it to pass");
+        new Train { Tagged = Head }.Waits($"{Head} is released already as v0.1.19");
+        Assert.StartsWith("::warning::nothing re-run this time: main's head is 'main', not a commit", new Train { Main = "main" }.Check());
+        Assert.StartsWith("::warning::nothing re-run this time: --release-train takes true or false", new Train().Check("yes"));
+        // Off, the deferred-publish check runs as before and dispatches nothing.
+        var off = new Train(); off.Check("false"); Assert.DoesNotContain(off.Calls, c => c.Any(a => a.Contains("dispatches", StringComparison.Ordinal)));
     }
 }

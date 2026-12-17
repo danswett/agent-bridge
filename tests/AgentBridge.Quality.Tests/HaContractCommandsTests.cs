@@ -70,6 +70,105 @@ public sealed class HaContractCommandsTests : IDisposable
     [InlineData("ha-launch.json")] [InlineData("ha-notify.json")] [InlineData("ha-update.json")] [InlineData("ha-upkeep.json")]
     public void Every_recorded_fixture_is_required(string name)
     { File.Delete(At("recorded\\" + name)); Assert.StartsWith("ha-contract-compare: ", Compare().Text); }
+    [Fact]
+    public void Failed_export_keeps_the_last_forty_log_lines_and_publishes_without_recorded_fixtures()
+    {
+        foreach (var name in HaContractCommands.Names) File.Delete(At("recorded\\" + name));
+        Put("out\\export.log", string.Join("\n", Enumerable.Range(1, 45).Select(n => $"export line {n}")) + "\n");
+        Put("out\\contract.diff", "stale diff");
+        var result = Compare("--export-exit", "7", "--export-log", At("out\\export.log"));
+        Assert.Equal(2, result.Code);
+        Assert.Contains("**The exporter could not record the contract** (exit 7)", result.Text);
+        Assert.DoesNotContain("export line 5\n", result.Text);
+        Assert.Contains("export line 6\n", result.Text); Assert.Contains("export line 45\n", result.Text);
+        Assert.Equal(result.Text, Read("out\\summary.md")); Assert.Equal(Commit, Read("out\\upstream.txt"));
+        Assert.False(File.Exists(At("out\\contract.diff")));
+        Assert.Equal(0, Publish("2").Code); Assert.Contains("exit 7", published);
+    }
+    [Fact]
+    public void Missing_export_failure_log_cannot_publish_a_previous_result()
+    {
+        var result = Compare("--export-exit", "2", "--export-log", At("missing.log"));
+        Assert.Equal(1, result.Code); Assert.StartsWith("ha-contract-compare: ", result.Text);
+        Assert.False(File.Exists(At("out\\summary.md")));
+        Assert.Equal(1, Publish("2").Code); Assert.Empty(calls);
+    }
+    [Theory, Trait("Category", "Process")]
+    [InlineData("upstream.txt")]
+    [InlineData("summary.md")]
+    [InlineData("contract.diff")]
+    [InlineData("directory")]
+    public void Linked_export_logs_preserve_diagnostics_or_refuse_directory_targets(string target)
+    {
+        var log = At("export.log"); var folder = target == "directory";
+        var source = At(folder ? "recorded" : "out\\" + target);
+        if (!folder) File.WriteAllText(source, "export diagnostics");
+        var args = OperatingSystem.IsWindows() ? new[] { "/c", "mklink", folder ? "/J" : "/H", log, source } :
+            new[] { folder ? "-s" : "--", source, log };
+        using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            OperatingSystem.IsWindows() ? "cmd.exe" : "ln", args)
+        { CreateNoWindow = true })!;
+        process.WaitForExit(); Assert.Equal(0, process.ExitCode);
+        try
+        {
+            var result = Compare("--export-exit", "7", "--export-log", log);
+            Assert.Equal(folder ? 1 : 2, result.Code);
+            if (folder) Assert.StartsWith("ha-contract-compare: ", result.Text);
+            else
+            {
+                Assert.Equal("export diagnostics", File.ReadAllText(log)); Assert.Contains("export diagnostics", result.Text);
+                Assert.Equal(0, Publish("2").Code); Assert.Contains("export diagnostics", published);
+            }
+        }
+        finally { if (folder) Directory.Delete(log); else File.Delete(log); }
+    }
+    [Theory, Trait("Category", "Process")]
+    [InlineData("upstream.txt", true, false)]
+    [InlineData("summary.md", true, false)]
+    [InlineData("contract.diff", true, false)]
+    [InlineData("upstream.txt", false, false)]
+    [InlineData("summary.md", false, false)]
+    [InlineData("contract.diff", false, false)]
+    [InlineData("upstream.txt", true, true)]
+    [InlineData("summary.md", true, true)]
+    [InlineData("contract.diff", true, true)]
+    public void Export_logs_aliasing_reserved_outputs_are_refused_before_any_output_changes(string name, bool exists, bool linked)
+    {
+        string[] names = ["upstream.txt", "summary.md", "contract.diff"];
+        foreach (var file in names) Put("out\\" + file, "sentinel " + file);
+        if (!exists) File.Delete(At("out\\" + name));
+        var before = names.Select(file => File.Exists(At("out\\" + file)) ? Read("out\\" + file) : null).ToArray();
+        Directory.CreateDirectory(At("out\\nested"));
+        if (linked)
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe",
+                    ["/c", "mklink", "/J", At("log-alias"), At("out")])
+                { CreateNoWindow = true })!;
+                process.WaitForExit();
+                Assert.Equal(0, process.ExitCode);
+            }
+            else Directory.CreateSymbolicLink(At("log-alias"), At("out"));
+        }
+        try
+        {
+            var log = Path.Combine(At(linked ? "log-alias" : "out"), "nested", "..", OperatingSystem.IsWindows() ? name.ToUpperInvariant() : name);
+            var result = Compare("--export-exit", "7", "--export-log", log);
+            Assert.Equal(1, result.Code); Assert.Contains("export-log must not alias comparison outputs", result.Text);
+            Assert.Equal(before, names.Select(file => File.Exists(At("out\\" + file)) ? Read("out\\" + file) : null));
+            Assert.False(Directory.Exists(At("out\\pinned"))); Assert.False(Directory.Exists(At("out\\upstream")));
+        }
+        finally { if (linked) Directory.Delete(At("log-alias")); }
+    }
+    [Theory]
+    [InlineData("-1")] [InlineData("not-an-exit")]
+    public void Invalid_export_exit_is_refused_before_outputs_change(string code)
+    {
+        var result = Compare("--export-exit", code);
+        Assert.Equal(1, result.Code); Assert.Contains("export-exit must be a nonnegative exit code", result.Text);
+        Assert.Equal("summary \n", Read("out\\summary.md")); Assert.Empty(calls);
+    }
     [Theory]
     [InlineData("fixtures", false)] [InlineData("fixtures", true)]
     [InlineData("recorded", false)] [InlineData("recorded", true)]

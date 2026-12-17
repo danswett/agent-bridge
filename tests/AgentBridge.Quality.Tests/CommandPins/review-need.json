@@ -1,0 +1,10 @@
+{"Order":12,"Args":[],"Code":null,"Text":"review-need needs --repo.","Usage":[
+  "  review-need --repo owner/name --pr N --head SHA [--verdicts DIR] [--source files|relay|auto] [--host PATH]",
+  "              [--families gpt,sonnet] [--claim-minutes M] [--json]",
+  "      Which required reader families a PR's exact head still needs, from the verdict records in DIR",
+  "      (DIR and DIR/processed: repo-pr-head8-family.txt; DIR/claims: .claim; the default source, files), the",
+  "      relay's review records through this session's host (relay: agent-bridge-host review read), or both",
+  "      (auto: the relay's answer unless it is only needed, else DIR's; DIR alone if the relay cannot answer).",
+  "      Read-only: never launches, claims, posts or arms.",
+  ""
+]}

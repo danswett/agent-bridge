@@ -71,9 +71,9 @@ public sealed class FeedbackFailureTests
     }
 
     [Fact]
-    public async Task Every_failure_reason_shows_the_same_words()
+    public async Task Ordinary_failure_reasons_show_the_same_words()
     {
-        foreach (var reason in Enum.GetValues<FeedbackFailureReason>().Where(r => r != FeedbackFailureReason.Cancelled))
+        foreach (var reason in Enum.GetValues<FeedbackFailureReason>().Where(r => r is not (FeedbackFailureReason.Cancelled or FeedbackFailureReason.Unconfirmed)))
         {
             var vm = Ready(new FakeSender().Then(Fail(FeedbackRetry.Now, reason: reason)));
             await vm.SendAsync();
@@ -81,6 +81,24 @@ public sealed class FeedbackFailureTests
             Assert.Equal(reason, vm.FailureReason);
             Assert.Equal("Couldn't send. Try again when you're online.", vm.Message);
         }
+    }
+
+    [Fact]
+    public async Task An_unconfirmed_upload_says_it_is_retained_and_cannot_be_retried()
+    {
+        var sender = new FakeSender().Then(Fail(FeedbackRetry.Never, reason: FeedbackFailureReason.Unconfirmed));
+        var spoken = new List<(string, bool)>();
+        var vm = Ready(sender, announce: (s, u) => spoken.Add((s, u)));
+        await vm.SendAsync();
+        Assert.Equal(FeedbackSendState.Failed, vm.State);
+        Assert.Equal(FeedbackFailureReason.Unconfirmed, vm.FailureReason);
+        Assert.Equal("The upload could not be confirmed. The report is retained and will not be sent again automatically.", vm.Message);
+        Assert.Contains((vm.Message, true), spoken);
+        Assert.False(vm.CanRetry);
+        Assert.False(vm.CanSend);
+        await vm.RetryAsync();
+        await vm.SendAsync();
+        Assert.Equal(1, sender.Calls);
     }
 
     [Theory]

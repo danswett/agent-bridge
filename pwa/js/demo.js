@@ -38,7 +38,7 @@
 // time, or every machine at once.
 import { answerReasonCode, checkAnswer } from './answers.js';
 import { checkReply, typedForm } from './replies.js';
-import { readQuestion } from './protocol.js';
+import { readQuestion, readTitleResult } from './protocol.js';
 import { USAGE } from './usage.js';
 import { UPDATE } from './update.js';
 import { SIGN_IN_DEVICES } from './signin-devices.js';
@@ -175,7 +175,7 @@ export class DemoHost {
   #launchScript = [];
   launchOptions = demoLaunchOptions();
   // The other machine's sessions, as it offers them for a transfer.
-  remote = { hostId: 'demo-studio', machineName: 'Studio PC', resumable: demoRemoteResumable() };
+  remote = { hostId: '3f9a2c71b0de4a5f8c6d7e8f9a0b1c2d', machineName: 'Studio PC', resumable: demoRemoteResumable() };
   // How long Studio PC takes to say what it offers, for a test of a slow machine.
   remoteDelayMs = 0;
   // launch.trust.answer: outcomes by request, every request as received, and the next outcomes.
@@ -334,6 +334,17 @@ export class DemoHost {
       case 'session.stop':
         if (!this.capabilities.includes('sessions.stop')) { break; }
         return this.#stop(data, reply);
+      case 'session.title': {
+        const session = this.sessions.get(data?.id);
+        const title = typeof data?.title === 'string' ? data.title.trim() || null : undefined;
+        const result = readTitleResult({ id: data?.id, displayTitle: title });
+        if (!session || !result || (title !== null && !readTitleResult({ id: data?.id, displayTitle: data?.title }))) {
+          return t.deliver({ re: id, ok: false, error: 'session.title needs a listed session and 1 to 120 plain-text characters; blank clears' });
+        }
+        const updatedAt = new Date(Math.max(Date.now(), Date.parse(session.updatedAt) + 1)).toISOString();
+        this.upsert({ ...session, displayTitle: title, updatedAt });
+        return reply(result);
+      }
       case LAUNCH.options:
         // A read-only host still says what waits on it (a folder-trust question), as a real one does.
         if (!this.capabilities.includes(LAUNCH.capability) && !this.machine.readOnly) { break; }
@@ -474,6 +485,9 @@ export class DemoHost {
   scriptAnswers(outcomes) { this.#script.push(...outcomes); }
 
   scriptReplies(outcomes) { this.#replyScript.push(...outcomes); }
+
+  // What became of the replies it queued, as its journal then answers a repeat of one.
+  settleQueued(result) { for (const d of this.replies.values()) { const was = d.result; d.result = was.then((r) => r.outcome === 'queued' ? result : r); } }
 
   scriptStops(outcomes) { this.#stopScript.push(...outcomes); }
 
@@ -820,6 +834,7 @@ export class DemoHost {
     if (outcome === 'stale') { return { outcome, reason: scripted.reason ?? 'the session has ended' }; }
     if (outcome === 'busy') { return { outcome, reason: scripted.reason ?? 'another answer or reply to this session is being delivered' }; }
     if (outcome === 'refused') { return { outcome, reason: scripted.reason ?? 'the session is running elevated' }; }
+    if (outcome === 'queued') { return { outcome }; }
     // Typed: the session has a new message from you, and works on it. Files lead as the host
     // types them, @ and the path it staged them at.
     for (const f of files) { f.used = true; }

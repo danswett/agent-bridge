@@ -1,11 +1,13 @@
 using AgentBridge.App.Core;
 using Xunit;
 
-// #4468 (owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): what installs unasked goes only inside the update window,
-// 02:00-05:00 Pacific Time by default, read in that zone at the given instant so daylight saving moves it with the clock.
+// #4468: what installs unasked goes at any time by default (owner, Dec 13 10:27 PT: no 02:00-05:00 window); a person may
+// choose the update window in Settings, 02:00-05:00 Pacific Time as offered, read in that zone at the given instant so
+// daylight saving moves it with the clock.
 public sealed class InstallWindowTests
 {
     static readonly InstallWindow Default = InstallWindow.Of(new AppPreferences());
+    static readonly InstallWindow Chosen = InstallWindow.Of(new AppPreferences { InstallWindowStart = "02:00", InstallWindowEnd = "05:00" });
 
     static DateTimeOffset Utc(string at) => DateTimeOffset.Parse(at + "Z", System.Globalization.CultureInfo.InvariantCulture);
 
@@ -33,27 +35,39 @@ public sealed class InstallWindowTests
     [InlineData("2026-11-01T10:00:00", true)]
     [InlineData("2026-11-01T12:59:59", true)]
     [InlineData("2026-11-01T13:00:00", false)]
-    public void The_default_window_is_02_to_05_Pacific_Time_including_daylight_saving_days(string utc, bool open) =>
-        Assert.Equal(open, Default.IsOpen(Utc(utc)));
+    public void The_chosen_window_is_02_to_05_Pacific_Time_including_daylight_saving_days(string utc, bool open) =>
+        Assert.Equal(open, Chosen.IsOpen(Utc(utc)));
 
     [Fact]
-    public void The_default_says_its_hours_and_zone() => Assert.Equal("02:00-05:00 Pacific Time", Default.Label);
+    public void The_chosen_window_says_its_hours_and_zone() => Assert.Equal("02:00-05:00 Pacific Time", Chosen.Label);
+
+    [Theory]
+    [InlineData("2026-11-24T00:00:00")]
+    [InlineData("2026-11-24T11:00:00")]
+    [InlineData("2026-11-24T20:00:00")]
+    [InlineData("2026-03-08T10:30:00")]
+    public void The_default_is_any_time(string utc)
+    {
+        Assert.True(Default.IsOpen(Utc(utc)));
+        Assert.True(Default.AllDay);
+        Assert.Equal("any time", Default.Label);
+    }
 
     [Theory]
     [InlineData("2:00", "05:00", "America/Los_Angeles")]
     [InlineData("02:00", "25:00", "America/Los_Angeles")]
     [InlineData("02:00", "05:00", "Nowhere/Never")]
-    public void A_value_that_cannot_be_read_is_the_default_never_a_window_open_at_any_hour(string start, string end, string zone)
+    public void A_chosen_value_that_cannot_be_read_is_the_offered_window_never_open_at_any_hour(string start, string end, string zone)
     {
         var window = InstallWindow.Of(new AppPreferences { InstallWindowStart = start, InstallWindowEnd = end, InstallWindowZone = zone });
-        Assert.Equal(Default.IsOpen(Utc("2026-11-24T11:00:00")), window.IsOpen(Utc("2026-11-24T11:00:00")));
+        Assert.Equal(Chosen.IsOpen(Utc("2026-11-24T11:00:00")), window.IsOpen(Utc("2026-11-24T11:00:00")));
         Assert.False(window.IsOpen(Utc("2026-11-24T20:00:00")));
     }
 
     static double HoursOpen(InstallWindow window) =>
         Enumerable.Range(0, 24 * 60).Count(m => window.IsOpen(Utc("2026-11-24T00:00:00").AddMinutes(m))) / 60.0;
 
-    // #4509's review (P1): one time unset or unreadable is the WHOLE default pair. Falling back per time could make the start
+    // #4509's review (P1): one time unset or unreadable is the WHOLE offered window pair. Falling back per time could make the start
     // equal the end, which is all day: the reader's probes, in hours open a day.
     [Theory]
     [InlineData("05:00", null)]
@@ -78,12 +92,13 @@ public sealed class InstallWindowTests
     // #4509's review (P3): a machine that knows no time zone for the window gets it closed, saying why, never a throw
     // from AutoUpdater's state.
     [Fact]
-    public void With_no_time_zone_known_the_window_is_closed_and_says_why()
+    public void With_no_time_zone_known_a_chosen_window_is_closed_and_says_why_but_any_time_still_installs()
     {
-        var window = InstallWindow.Of(new AppPreferences(), _ => null);
+        var window = InstallWindow.Of(new AppPreferences { InstallWindowStart = "02:00", InstallWindowEnd = "05:00" }, _ => null);
 
         Assert.Equal(0, HoursOpen(window));
         Assert.Equal("02:00-05:00 Pacific Time, closed: no time zone for it is known on this machine", window.Label);
+        Assert.Equal(24, HoursOpen(InstallWindow.Of(new AppPreferences(), _ => null)));
     }
     [Fact]
     public void The_same_start_and_end_is_all_day()
@@ -103,16 +118,17 @@ public sealed class InstallWindowTests
     }
 
     [Fact]
-    public void A_hold_and_all_day_say_so_and_the_default_is_neither()
+    public void A_hold_and_all_day_say_so_and_the_default_is_all_day()
     {
         var held = InstallWindow.Of(new AppPreferences { InstallHold = true });
         Assert.True(held.Held);
         Assert.Equal("held", held.Label);
         Assert.False(held.AllDay);
         Assert.True(InstallWindow.Of(new AppPreferences { InstallWindowStart = "00:00", InstallWindowEnd = "00:00" }).AllDay);
-        Assert.False(Default.AllDay);
+        Assert.True(Default.AllDay);
         Assert.False(Default.Held);
-        Assert.Equal("Pacific Time", Default.ZoneLabel);
+        Assert.False(Chosen.AllDay);
+        Assert.Equal("Pacific Time", Chosen.ZoneLabel);
     }
 
     [Theory]

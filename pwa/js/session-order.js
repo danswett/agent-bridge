@@ -153,7 +153,7 @@ export class SessionOrder {
     const s = this.#state;
     s.groupDeviceTag ??= globalThis.crypto.randomUUID().replaceAll('-', '');
     s.groupRecords[map][key] = {
-      ...(tombstone ? { tombstone: true } : { value }),
+      ...(tombstone ? { tombstone: true, day: Math.floor(this.now() / 86400000) } : { value }),
       counter: nextCounter(s.groupRecords),
       deviceTag: s.groupDeviceTag,
     };

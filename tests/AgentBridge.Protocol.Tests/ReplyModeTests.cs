@@ -76,15 +76,26 @@ public class ReplyModeTests
     }
 
     [Theory]
-    [InlineData("""{"outcome":"queued","stage":"future"}""", ReplyStage.Typed)]
+    [InlineData("""{"outcome":"future","stage":"future"}""", ReplyStage.Typed)]
     [InlineData("""{"outcome":"future","stage":"queued"}""", ReplyStage.Queued)]
     [InlineData("""{"outcome":"unconfirmed","stage":"future"}""", ReplyStage.Typed)]
+    [InlineData("""{"outcome":"unconfirmed","stage":"mailboxed"}""", ReplyStage.Mailboxed)]
     public void An_unrecognised_final_state_or_stage_never_becomes_a_delivered_reply(string json, ReplyStage stage)
     {
         var result = Received.Read<ReplyResult>(JsonSerializer.Deserialize<JsonElement>(json));
 
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.Equal(stage, result.Stage);
+    }
+
+    [Fact]
+    public void A_queued_owner_reply_round_trips_without_claiming_delivery()
+    {
+        var reply = new ReplyResult(AnswerOutcome.Queued, "awaiting safe point") { KeyDisposition = ReplyKeyDisposition.NoKeysSent };
+        var json = Wire(reply);
+
+        Assert.Equal("queued", json.GetProperty("outcome").GetString());
+        Assert.Equal(reply, Received.Read<ReplyResult>(json));
     }
 
     [Fact]
