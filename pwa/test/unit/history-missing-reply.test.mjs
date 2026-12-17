@@ -203,3 +203,35 @@ for (const [both, between] of [[false, false], [true, false], [false, true], [fa
     assert.deepEqual(warnings, [['Duplicate history turn ids: 1']]);
   });
 }
+
+// #7178: mailbox doorbells ([ab:inbox ...], typed by the host as an agent's) run short turns while a
+// backgrounded phone sees no snapshot; back, it sees only the newest turn, after an owner turn that
+// had its reply. The turns finished meanwhile (activity.turnCount) are fetched, not left out.
+test('doorbell turns finished while the phone was away are fetched with every reply', async () => {
+  const { store, serve, calls } = await setup();
+  const at = (s) => `2026-12-13T19:${s}Z`;
+  const reply = (id, text, s) => ({ id, kind: 'response', at: at(s), text });
+  const owner = { id: 'owner', kind: 'user', at: at('18:17'), prompt: { text: 'Owner question', from: 'person' },
+    parts: [reply('owner.0', 'Owner answer', '20:47')] };
+  const bells = [1, 2, 3, 4].map((n) => ({ id: `bell-${n}`, kind: 'user', at: at(`2${n}:00`),
+    prompt: { text: `[ab:inbox r=3 n=1 seq=m${n}-m${n} run: agent-bridge-host inbox read --session-id s --through m${n}]`, from: 'agent', label: 'Mailbox (1 message)' },
+    parts: [reply(`bell-${n}.0`, `Bell ${n} first reply`, `2${n}:10`), reply(`bell-${n}.1`, `Bell ${n} second reply`, `2${n}:20`)] }));
+  const snap = (t, status, turnCount, said = null, responseTurn = t.id) => readSession({ id: 's', agent: 'copilot', status,
+    ...(t.prompt.from === 'agent' ? { driver: 'agent', driverPrincipal: 'mailbox' } : {}),
+    activity: { kind: 'user', turn: t.id, userMessage: t.prompt.text, userMessageFrom: t.prompt.from, userMessageLabel: t.prompt.label ?? null,
+      turnCount, responseTurn: said ? responseTurn : null, responseId: said?.id ?? null, response: said?.text ?? null } });
+  serve([owner]);
+  await store.open('h', 's');
+  store.live('h', snap(owner, 'idle', 26, owner.parts[0]));
+  // Away for bell-1 to bell-3; back while bell-4 runs, activity still giving bell-3's last reply.
+  const last = bells[3];
+  serve([owner, ...bells.slice(0, 3), { ...last, parts: [] }]);
+  store.live('h', snap(last, 'working', 29, bells[2].parts[1], bells[2].id));
+  await settle();
+  for (const part of last.parts) { store.live('h', snap(last, 'working', 29, part)); }
+  store.live('h', snap(last, 'idle', 30, last.parts[1]));
+  await settle();
+  assert.equal(calls(), 3, 'the newest page is asked once for the turns missed');
+  assert.deepEqual(words(store), ['Owner question', 'Owner answer',
+    ...bells.flatMap((b) => [b.prompt.text, ...b.parts.map((p) => p.text)])]);
+});

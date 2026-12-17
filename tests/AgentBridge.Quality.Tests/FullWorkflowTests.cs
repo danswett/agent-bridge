@@ -136,6 +136,7 @@ public class FullWorkflowTests
     }
 
     // It stands down only for a newer tip whose own pushed FULL run is waiting, running or has tested; else, or on any read error, it tests.
+    // Deciding names the tip in an output; the cancel is the next step's, so the output is written before the cancel can cut the job off (#7477).
     [Theory, Trait("Category", "Process")]
     [InlineData(true, null, false, false)]
     [InlineData(false, "queued none", false, true)]
@@ -149,15 +150,34 @@ public class FullWorkflowTests
         var result = RunCommitStep("push", Tip, ghFails: ghFails, id: "superseded", calls: [atTip ? Tip : RunSha, tipRun ?? ""]);
 
         Assert.Equal(0, result.Code);
+        Assert.DoesNotContain("/cancel", result.Log, StringComparison.Ordinal);
         if (!cancels)
-            Assert.DoesNotContain("/cancel", result.Log, StringComparison.Ordinal);
+            Assert.DoesNotContain("tip=", result.Output, StringComparison.Ordinal);
         else
         {
             Assert.Contains($"actions/workflows/full.yml/runs?head_sha={RunSha}&branch=main&event=push&per_page=1", result.Log, StringComparison.Ordinal);
-            Assert.Contains("gh api -X POST repos/danswett/agent-bridge/actions/runs/77/cancel", result.Log, StringComparison.Ordinal);
             Assert.Contains($"main is at {RunSha}, past {Tip}", result.Output, StringComparison.Ordinal);
-            Assert.Contains("the cancel didn't take", result.Output, StringComparison.Ordinal);
+            Assert.Contains($"tip={RunSha}", result.Output, StringComparison.Ordinal);
         }
+    }
+
+    // The cancel runs only once a tip is named, and a cancel that fails or doesn't take leaves the run testing its commit.
+    [Theory, Trait("Category", "Process")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void The_stand_down_cancels_only_after_a_tip_is_named_and_otherwise_tests(bool ghFails)
+    {
+        var step = ((YamlSequenceNode)((YamlMappingNode)Jobs("full.yml")["trigger"])["steps"]).Children.OfType<YamlMappingNode>()
+            .Single(s => s.Children.ContainsKey("id") && Scalar(s, "id") == "stand-down");
+        Assert.Equal(true, MergeRuleTests.IfExpression.Value(Expression(Scalar(step, "if")), new Dictionary<string, string?> { ["steps.superseded.outputs.tip"] = RunSha }));
+        Assert.Equal(false, MergeRuleTests.IfExpression.Value(Expression(Scalar(step, "if")), new Dictionary<string, string?> { ["steps.superseded.outputs.tip"] = "" }));
+        Assert.Equal(false, MergeRuleTests.IfExpression.Value(Expression(Scalar(step, "if")), new Dictionary<string, string?>()));
+
+        var result = RunCommitStep("push", Tip, ghFails: ghFails, id: "stand-down");
+
+        Assert.Equal(0, result.Code);
+        Assert.Contains("gh api -X POST repos/danswett/agent-bridge/actions/runs/77/cancel", result.Log, StringComparison.Ordinal);
+        Assert.Contains(ghFails ? "couldn't cancel; testing this commit" : "the cancel didn't take; testing this commit", result.Output, StringComparison.Ordinal);
     }
 
     // The trigger always runs, so full-gate always has an answer to read: nothing to test, or every job's result.
@@ -167,7 +187,28 @@ public class FullWorkflowTests
         var jobs = Jobs("full.yml");
 
         Assert.False(((YamlMappingNode)jobs["trigger"]).Children.ContainsKey("if"));
-        Assert.Equal("always()", Expression(Scalar(jobs["full-gate"], "if")));
+        Assert.Equal("${{ steps.superseded.outputs.tip }}", Scalar(((YamlMappingNode)jobs["trigger"])["outputs"], "superseded"));
+    }
+
+    // full-gate runs whatever happened, except for a trigger cancelled after it named the newer tip (#7477): then it is skipped, never passed,
+    // and the run reads cancelled. A trigger that failed, was cancelled before naming a tip, or named one but went on testing still has its gate.
+    [Theory]
+    [InlineData("success", "", true)]
+    [InlineData("failure", "", true)]
+    [InlineData("cancelled", "", true)]
+    [InlineData("success", "ccc", true)]
+    [InlineData("failure", "ccc", true)]
+    [InlineData("skipped", "ccc", true)]
+    [InlineData("cancelled", "ccc", false)]
+    public void The_gate_runs_unless_the_trigger_was_cancelled_after_naming_the_newer_tip(string trigger, string superseded, bool runs)
+    {
+        var condition = Expression(Scalar(Jobs("full.yml")["full-gate"], "if"));
+        Assert.StartsWith("always() && ", condition, StringComparison.Ordinal);
+        Assert.Equal(runs, MergeRuleTests.IfExpression.Evaluate(condition, new Dictionary<string, string?>
+        {
+            ["needs.trigger.result"] = trigger,
+            ["needs.trigger.outputs.superseded"] = superseded == "ccc" ? Tip : superseded,
+        }));
     }
 
     [Fact]

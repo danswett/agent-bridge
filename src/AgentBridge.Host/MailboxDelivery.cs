@@ -92,9 +92,10 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     }
 
     // Landed: the probe was submitted, or its Enter may have landed. Left: its text may sit in the box without its Enter, so it stays
-    // owed and is submitted as the composer's own text next. Unfit: a fresh read shows it cannot fit this console. `fresh` false only
-    // submits such a leftover probe. Each key also needs it still the session's.
-    internal enum ProbeKeys { None, Landed, Left, Unfit }
+    // owed and is submitted as the composer's own text next. Unfit: a fresh read shows it cannot fit this console. Cleared: a recovery
+    // cleared the composer's own probe words from the box. `fresh` false only submits or clears such a leftover probe. Each key also
+    // needs it still the session's.
+    internal enum ProbeKeys { None, Landed, Left, Unfit, Cleared }
 
     internal ProbeKeys Probe(DoorbellTarget target, Func<bool> paste, Func<bool> enter, bool fresh = true)
     {
@@ -104,6 +105,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         {
             DoorbellKeys.Submitted or DoorbellKeys.Uncertain => ProbeKeys.Landed,
             DoorbellKeys.Interrupted => ProbeKeys.Left,
+            DoorbellKeys.Cleared => ProbeKeys.Cleared,
             _ => fresh && ringer.ProbeFits(target.Session, text) == false ? ProbeKeys.Unfit : ProbeKeys.None,
         };
     }
@@ -133,7 +135,13 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         // A replacement incarnation is positive evidence the rung one ended: retire it without keys or its evidence.
         if (current is not null && current != rung)
         { clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _); return ringer.Check(rung, new(true, idle, empty, null, Time.GetUtcNow())); }
-        if (current is null && !ended) { clearSince.TryRemove(session, out _); return Parked("binding-unknown"); } // #6191: unknown breaks the window
+        // #6191: unknown breaks the window. Chief S54: but it holds the ring no longer than the park bound.
+        if (current is null && !ended)
+        {
+            clearSince.TryRemove(session, out _);
+            if (ringer.Unbound(rung) is var unbound and not "doorbell-parked") { parkedBlockers.TryRemove(session, out _); return unbound; }
+            return Parked("binding-unknown");
+        }
         var (target, seen) = (rung, Seen?.Invoke(rung));
         if (seen is { Text: { } text } s && ringer.Sighted(target, text, s.Position))
         { clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _); return "ring-settled"; }

@@ -31,11 +31,15 @@ export class PaneDividers {
     return { total: this.total, list: this.widths.list, inspector: this.widths.inspector, inspectorShown: this.inspectorShown() };
   }
 
-  // Measured again from the window, the inspector toggle and the section's own size.
+  // Measured again from the window and the section's own size.
   refresh() {
     this.total = this.root.clientWidth;
     this.#apply();
   }
+
+  // The inspector shown or hidden: the section's width is the one last measured, as its
+  // ResizeObserver keeps it, so nothing is laid out to read it again (#7703 P12).
+  apply() { this.#apply(); }
 
   #apply() {
     if (!this.total) { return; }

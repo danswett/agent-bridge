@@ -1,5 +1,6 @@
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Host.Delivery.Launch;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 public sealed class AgencyCatalogScanTests
@@ -58,7 +59,8 @@ public sealed class AgencyCatalogScanTests
     static async Task<(AgencyCatalog Catalog, IReadOnlyList<ResumeEntry> Foreground)> CompleteNewerScanFirst(bool foregroundFirst, CommandResult newer)
     {
         var runner = new OrderedRunner();
-        var catalog = new AgencyCatalog(runner);
+        var time = new FakeTimeProvider();
+        var catalog = new AgencyCatalog(runner, time);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         Task<IReadOnlyList<ResumeEntry>>? foreground = null;
         try
@@ -74,8 +76,8 @@ public sealed class AgencyCatalogScanTests
             {
                 catalog.Refresh("agency");
                 runner.Results[1].SetResult(newer);
-                // The coalesced scan starts only after the background result has been published.
-                await runner.Started[2].Task.WaitAsync(timeout.Token);
+                // The coalesced scan starts only after the background result has been published, and the rescan gap.
+                await PastGapAsync(time, runner.Started[2].Task);
                 runner.Results[0].SetResult(Sessions(OlderId));
             }
             else
@@ -84,7 +86,7 @@ public sealed class AgencyCatalogScanTests
                 await foreground!;
                 catalog.Refresh("agency");
                 runner.Results[0].SetResult(Sessions(OlderId));
-                await runner.Started[2].Task.WaitAsync(timeout.Token);
+                await PastGapAsync(time, runner.Started[2].Task);
             }
             return (catalog, await foreground!);
         }
@@ -93,6 +95,14 @@ public sealed class AgencyCatalogScanTests
             foreach (var result in runner.Results) { result.TrySetResult(FailedScan); }
             if (foreground is not null) { await foreground; }
         }
+    }
+
+    // A background scan asked for while one ran waits out AgencyCatalog.RescanGap on the clock. A second at a time,
+    // so the minute a waited scan is kept for does not run out meanwhile.
+    static async Task PastGapAsync(FakeTimeProvider time, Task reached)
+    {
+        for (var i = 0; i < 400 && !reached.IsCompleted; i++) { time.Advance(TimeSpan.FromSeconds(1)); await Task.Delay(25); }
+        await reached.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
     sealed class SlowRunner : ICommandRunner
@@ -133,7 +143,8 @@ public sealed class AgencyCatalogScanTests
     public async Task An_event_during_a_scan_makes_one_more_scan_after_it_and_a_held_list_is_served_meanwhile()
     {
         var runner = new SlowRunner();
-        var catalog = new AgencyCatalog(runner);
+        var time = new FakeTimeProvider();
+        var catalog = new AgencyCatalog(runner, time);
         catalog.Refresh("agency");
         await runner.Started.WaitAsync(TimeSpan.FromSeconds(10));
         runner.Finish.Release();
@@ -142,10 +153,10 @@ public sealed class AgencyCatalogScanTests
 
         catalog.Refresh("agency");
         catalog.Refresh("agency");
-        await runner.Started.WaitAsync(TimeSpan.FromSeconds(10));
+        await PastGapAsync(time, runner.Started.WaitAsync(TimeSpan.FromSeconds(20)));
         Assert.Equal(held, catalog.CachedSessions("agency").Entries.Single().Id);
         runner.Finish.Release();
-        await runner.Started.WaitAsync(TimeSpan.FromSeconds(10));
+        await PastGapAsync(time, runner.Started.WaitAsync(TimeSpan.FromSeconds(20)));
         runner.Finish.Release();
         for (var i = 0; i < 100 && catalog.CachedSessions("agency").Entries.Single().Id == held; i++) { await Task.Delay(50); }
 

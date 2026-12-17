@@ -79,7 +79,7 @@ public sealed partial class FleetList
         }
     }
 
-    async Task<object> PageAsync(IProtocolChannel channel, JsonElement page, bool withNames, AgentCredential caller, Laps laps, CancellationToken ct)
+    async Task<object> PageAsync(IProtocolChannel channel, JsonElement page, bool withNames, Reader caller, Laps laps, CancellationToken ct)
     {
         if (page.ValueKind != JsonValueKind.Object) { throw new InvalidOperationException("refused: fleet.list page must be an object"); }
         var clock = time ?? TimeProvider.System;
@@ -98,7 +98,7 @@ public sealed partial class FleetList
             HeldPages? taken = null;
             var first = snapshot.CompleteRead(() =>
             {
-                taken = new(id, caller.Id, clock.GetTimestamp(), observedAt, snapshot, pages);
+                taken = new(id, caller.Key, clock.GetTimestamp(), observedAt, snapshot, pages);
                 return Complete(caller, Recheck(taken.Pages[0], snapshot, observedAt));
             });
             laps.Lap("complete");
@@ -110,7 +110,7 @@ public sealed partial class FleetList
         // A cursor is good only on the connection and credential that took the snapshot, and only briefly.
         var text = cursor.ValueKind == JsonValueKind.String ? cursor.GetString() : null;
         var kept = KeptPages(channel, clock);
-        var index = kept is null || kept.Credential != caller.Id ? -1
+        var index = kept is null || kept.Credential != caller.Key ? -1
             : Enumerable.Range(1, kept.Pages.Count - 1).FirstOrDefault(i => Cursor(kept.Id, i) == text, -1);
         if (index < 0) { throw new InvalidOperationException("refused: fleet.list page cursor is unknown or expired; ask for the first page again"); }
         // The same fence as the first read (own-account mode and account unchanged); a refusal ends the snapshot.

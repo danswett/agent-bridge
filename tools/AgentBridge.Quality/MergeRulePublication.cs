@@ -2,6 +2,26 @@ namespace AgentBridge.Quality;
 
 internal static partial class MergeRuleCommand
 {
+    // Publication barrier slice 2: every head verdict names the main generation it was judged against, in its target_url
+    // and nothing else there but the run's link, so a reader can tell a success judged against a main that has moved on.
+    // Exactly one generation parameter, in the query and before any fragment: a URL that already names one never keeps it.
+    // A null generation (the checkpoint's status budget is spent, so no current generation can be named) leaves none.
+    internal static string? WithGeneration(string? url, string? generation)
+    {
+        if (string.IsNullOrEmpty(url)) return url;
+        var hash = url.IndexOf('#');
+        var (head, fragment) = hash < 0 ? (url, "") : (url[..hash], url[hash..]);
+        var query = head.IndexOf('?');
+        var parameters = (query < 0 ? [] : head[(query + 1)..].Split('&'))
+            .Where(p => p.Length > 0 && !p.StartsWith("generation=", StringComparison.Ordinal));
+        if (generation is not null) parameters = parameters.Append("generation=" + generation[..16]);
+        var kept = string.Join('&', parameters);
+        return (query < 0 ? head : head[..query]) + (kept.Length > 0 ? "?" + kept : "") + fragment;
+    }
+
+    internal static string? GenerationTag(string? url) =>
+        url is null ? null : System.Text.RegularExpressions.Regex.Match(url, @"[?&]generation=([0-9a-f]{16})(?=[&#]|$)") is { Success: true } m ? m.Groups[1].Value : null;
+
     internal sealed record HeadPublication(List<(PullRequestFacts Pr, MergeVerdict Verdict)> Judged, MergeVerdict Combined,
         bool Drained, bool MainChanged, int Problems, string Action, bool Cancelled = false);
 
@@ -15,12 +35,12 @@ internal static partial class MergeRuleCommand
     // Still called under the workflow's global writer lock. This boundary cannot widen or checkpoint.
     static HeadPublication PublishHead(Session session, string sha,
         List<(PullRequestFacts Pr, MergeVerdict Verdict)> judged, bool post, bool invalidated,
-        string? listCut, Func<bool> evidenceChanged, string? targetUrl, bool recheck = false)
+        string? listCut, Func<bool> evidenceChanged, string? targetUrl, bool recheck = false, Func<bool>? recorded = null)
     {
         var config = session.Config;
         var combined = MergeRule.Combine(judged);
         var drained = true;
-        if (post && !Unchanged(config, judged[0].Pr, combined))
+        if (post && !Unchanged(config, judged[0].Pr, combined, targetUrl))
         {
             // Probe main before final PR revalidation, including when revalidation first enables success.
             var probed = false;
@@ -46,7 +66,17 @@ internal static partial class MergeRuleCommand
             if (earlier.State == "success") combined = combined with { State = "pending" };
             else kept = true;
         }
-        var unchanged = kept || Unchanged(config, judged[0].Pr, combined);
+        // Success only on a generation recorded as main's current one (Chief ruling, Dec 14): otherwise pending, so an armer
+        // that reads only success never arms on a stale or unrecorded generation.
+        if (post && !kept && invalidated && combined.State == "success" && recorded is not null && !recorded())
+            combined = combined with { State = "pending", Description = UnrecordedDescription };
+        var unchanged = kept || Unchanged(config, judged[0].Pr, combined, targetUrl);
+        // Barrier slice 3: a success never overwrites a hold without proving main hasn't moved since this run judged it.
+        // A hold means main moved under some writer's judgement; if main has moved past this run's too, the hold is the newer
+        // word, so judge again rather than post. If not, the hold is older and this success, judged on current main, replaces it.
+        if (post && !unchanged && combined.State == "success"
+            && judged.Any(j => Previous(config, j.Pr) is { State: "pending", Description: HoldDescription }) && evidenceChanged())
+            return new(judged, combined, false, true, 0, "main changed: a newer hold stands");
         var action = !post ? "dry run, not posted" : kept ? "kept the earlier verdict: main's CI is unreadable for now"
             : unchanged ? "unchanged, not posted again" : "posted";
         if (post && !unchanged)

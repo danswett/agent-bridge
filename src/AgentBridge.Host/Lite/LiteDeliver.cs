@@ -56,18 +56,21 @@ public sealed class LiteDeliver(
     // The host's record of who drives each session; unset, a relayed prompt is not marked as the agent's.
     public SessionDrivers? Drivers { get; init; }
     // r-l staging (console-input-retirement.md): the shared sessions.inputOwner gate and where an inbox-owned session's mail goes
-    // (InboxReplies.ReplyAsync once r-t wires it). Such mail never enters the typed lane, its doorbell or a screen read. Unset changes nothing.
+    // (the host binds HostInboxDelivery.ReplyAsync, over InboxReplies). Such mail never enters the typed lane, its doorbell or a screen read. Unset changes nothing.
     internal IInputOwnership? InputOwnership { get; init; }
     internal Func<ReplyRequest, string?, CancellationToken, Task<ReplyResult>>? InboxReply { get; init; }
 
-    public async Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct)
+    public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => DeliverAsync(envelope, text, [], ct);
+
+    // With the files an agent sent (LiteAttachments): only a session the inbox owns takes them, by reference into the store.
+    public async Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, CancellationToken ct)
     {
         var body = envelope.Body;
         var target = body.Target.Session ?? "";
         var sender = body.Principal.Kind == "script" ? Clean(body.Principal.SenderId) : $"{Clean(body.Principal.Machine)}/{Clean(body.Principal.Session)}";
         LiteDelivery outcome;
         // Every delivery writes its row, also when deciding it fails (a journal write at Offer): the exception still goes to the caller.
-        try { outcome = await DecideAsync(envelope, text, target, ct); }
+        try { outcome = await DecideAsync(envelope, text, files, target, ct); }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             log($"lite deliver: from {sender} to {Clean(target)} request {Clean(body.Request)}: failed ({e.GetType().Name})");
@@ -78,9 +81,12 @@ public sealed class LiteDeliver(
     }
 
     Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>
-        DecideAsync(envelope, text, envelope.Body.Target.Session ?? "", ct, query: true);
+        DecideAsync(envelope, text, [], envelope.Body.Target.Session ?? "", ct, query: true);
 
-    async Task<LiteDelivery> DecideAsync(VerifiedEnvelope envelope, string text, string target, CancellationToken ct, bool query = false)
+    Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, CancellationToken ct) =>
+        DecideAsync(envelope, text, files, envelope.Body.Target.Session ?? "", ct, query: true);
+
+    async Task<LiteDelivery> DecideAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, string target, CancellationToken ct, bool query = false)
     {
         ct.ThrowIfCancellationRequested();
         var body = envelope.Body;
@@ -92,8 +98,10 @@ public sealed class LiteDeliver(
         if (query && inboxTarget is null && Lane is null && Composition?.Enabled() != true) { return Refused(LiteReceiver.Replay); }
         string safe;
         string? preview = null;
-        if (string.IsNullOrEmpty(text) || text.Length > MaxChars || !body.BindsData(Encoding.UTF8.GetBytes(text)) || target.Length == 0 || !Guid.TryParseExact(body.Request, "D", out _)) { return Refused(LiteCodes.NotReplyTarget); }
-        if (inboxTarget is not null) { return await InboxAsync(envelope, text, target, inboxTarget, InputOwnership!, InboxReply!, ct); }
+        if (string.IsNullOrEmpty(text) || text.Length > MaxChars || !body.BindsData(LiteAttachments.Bind(text, files)) || target.Length == 0 || !Guid.TryParseExact(body.Request, "D", out _)) { return Refused(LiteCodes.NotReplyTarget); }
+        if (inboxTarget is not null) { return await InboxAsync(envelope, text, files, target, inboxTarget, InputOwnership!, InboxReply!, ct); }
+        // A typed session takes no files yet (slice S3): refused before anything is typed.
+        if (files.Count > 0) { return Refused(LiteAttachments.Unsupported); }
         var id = target;
         Session? session = null;
         var byNode = false;
@@ -381,7 +389,7 @@ public sealed class LiteDeliver(
     // exactly as signed (inbox-contract §2: never normalized): the host's provenance header goes before it, never into it. A replay query
     // re-drives the same request key: inbox admission is idempotent and recognizes a retry by everything its sender set. The account, the
     // launch-captured target fence and ownership are rechecked after the permission await, with nothing awaited before the inbox takes it.
-    async Task<LiteDelivery> InboxAsync(VerifiedEnvelope envelope, string text, string target, string id, IInputOwnership owners,
+    async Task<LiteDelivery> InboxAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, string target, string id, IInputOwnership owners,
         Func<ReplyRequest, string?, CancellationToken, Task<ReplyResult>> inbox, CancellationToken ct)
     {
         var body = envelope.Body;
@@ -396,8 +404,20 @@ public sealed class LiteDeliver(
         if (!Signed()) { return Refused(LiteReceiver.NotSameAccount); }
         if (targetFence is not null && stillAllowed?.Invoke() != true || !owners.InboxOwns(id) || !Addressed())
         { return Refused(LiteCodes.NotReplyTarget); }
-        var mail = new ReplyRequest { Id = id, Request = body.Request, Text = Frame(body.Principal, body.Request, text), Sender = sender };
-        return FromInbox(await inbox(mail, Principal(body.Principal), ct));
+        // Files go by reference: the inbox claims them from the store under the sender's principal, as it claims an owner's uploads.
+        var mail = new ReplyRequest { Id = id, Request = body.Request, Text = Frame(body.Principal, body.Request, text), Sender = sender,
+            Attachments = files.Count == 0 ? null : [.. files.Select(f => new AttachmentRef { Id = f.Id })] };
+        // When the keeper delivers it, the prompt is this agent's (no keys go, so no arm can watch for it). Expected before custody: the inbox
+        // wakes the keeper before it answers, so the prompt can show before the inbox call returns. Withdrawn if the inbox takes no custody
+        // (unconfirmed is the keeper already taking it), and only by the call that added it: a retry's refusal leaves the first's custody.
+        var driver = Drivers?.For(id);
+        var added = driver?.ExpectAgentPrompt(time.GetUtcNow(), mail.Request, mail.Text, Limits.KeepStart(Principal(body.Principal), Limits.DriverPrincipal), SenderLabel(body.Principal));
+        ReplyResult result;
+        try { result = await inbox(mail, Principal(body.Principal), ct); }
+        catch { if (added == true) { driver!.WithdrawAgentPrompt(mail.Request); } throw; }
+        if (added == true && result.Outcome is not (AnswerOutcome.Queued or AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed))
+        { driver!.WithdrawAgentPrompt(mail.Request); }
+        return FromInbox(result);
     }
 
     // An inbox outcome as the sender hears it: custody is queued (durable), no custody yet is pending, and only the runtime taking it is delivered.
@@ -555,7 +575,10 @@ public sealed class LiteDeliver(
     // Both from the verified principal's own fields, one line, nothing hidden (Clean), and cut to the
     // protocol's byte limits where they are shown. The sender's title and the body are not read.
     static string Principal(AgentPrincipal from) =>
-        from.Kind == "script" ? $"script:{Clean(from.Machine)}/{Clean(from.SenderId)}" : $"agent:{Clean(from.Machine)}/{Clean(from.Session)}";
+        from.Kind == "script" ? $"script:{Clean(from.Machine)}/{Clean(from.SenderId)}" : AgentPeer(from.Machine, from.Session);
+
+    // The peer an agent's mail is from, as the inbox and the attachment store know it.
+    internal static string AgentPeer(string? machine, string? session) => $"agent:{Clean(machine)}/{Clean(session)}";
 
     static string? SenderLabel(AgentPrincipal from) => Limits.KeepStart(
         from.Kind == "script" ? $"script {Clean(from.SenderId)}" : $"{Clean(from.Session)} on {Clean(from.Machine)}", Limits.UserMessageLabel);
