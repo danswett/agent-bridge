@@ -85,6 +85,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     long cursor, turns;
     // Why this session is not taking its prompts, for the keeper to raise; null when it is.
     public string? Fault { get { lock (gate) { return fault; } } }
+    DateTimeOffset since; // when `current`'s prompt was written
+    public Func<DateTimeOffset> Clock { get; init; } = () => DateTimeOffset.UtcNow;
+    // The turn every next prompt waits on (one prompt per turn): its id, when its prompt was written, and how many prompts are held behind
+    // it. Null between turns. A turn that never ends (an agent looping, a lost response) holds them all, so the keeper watches this (KeeperWatch).
+    public (string Turn, DateTimeOffset Since, int Held)? Running { get { lock (gate) { return current is { } t ? (t.Id, since, held.Count) : null; } } }
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public bool CanLoadSession { get; private set; }
     // promptCapabilities.image from initialize: whether an attached image may go inline rather than as a link to its staged copy.
@@ -303,7 +308,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         // Turn content counts only from the start of this prompt's write, and only once the write succeeded.
         lock (gate)
         {
-            (current, writing, turn.Op.Now.State) = (turn, null, early ? RuntimeIngested : ProviderAdmitted);
+            (current, writing, turn.Op.Now.State, since) = (turn, null, early ? RuntimeIngested : ProviderAdmitted, Clock());
             Emit("turn-start", turn, ProviderAdmitted); if (early) { Emit("ingested", turn, RuntimeIngested); Recovered(); }
         }
         turn.Op.Admission.TrySetResult(new(Outcome.Admitted, turn.Id, State: ProviderAdmitted));

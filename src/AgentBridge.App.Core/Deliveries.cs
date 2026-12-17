@@ -175,6 +175,48 @@ public sealed class Deliveries
         _ = RunAsync(entry, op, data, before, resend: true);
     }
 
+    // A reply the host queued (v1-sessions.md: outcome queued) moves on with no word from it: the
+    // same request, asked again, returns its current queue outcome and types nothing (the queue and
+    // the reply history it is filed in are durable, not the 15 minutes a direct reply is remembered).
+    // Asked quietly while the entry still reads queued, of the same host process only, for up to
+    // QueuedRecheckFor from its first send. A later outcome replaces queued; queued again, busy, or
+    // no answer changes nothing.
+    public static readonly TimeSpan QueuedRecheckFor = TimeSpan.FromHours(1);
+
+    public async Task<bool> RecheckAsync(string key, string op, Func<string, object> data)
+    {
+        Delivery? entry;
+        lock (gate)
+        {
+            entry = entries.GetValueOrDefault(key);
+            if (entry is not { State: DeliveryState.Done, Outcome: "queued", SentTo: not null, FirstSentAt: { } f }
+                || entry.Reason?.StartsWith(ReplyResult.InboxQueued, StringComparison.Ordinal) == true
+                || Hold?.Invoke(op) is not null
+                || time.GetElapsedTime(f) >= QueuedRecheckFor || !rechecking.Add(key)) { return false; }
+        }
+        try
+        {
+            JsonElement result;
+            try { result = await host.CallAsync(op, data(entry.Request), entry.Timeout, knownHost: true, onlyTo: entry.SentTo, out _); }
+            catch (Exception e) when (e is HostErrorException or IOException or TimeoutException or OperationCanceledException) { return false; }
+            var outcome = result.TryGetProperty("outcome", out var o) && o.ValueKind == JsonValueKind.String ? o.GetString()! : null;
+            if (outcome is null or "queued" or "busy") { return false; }
+            var reason = result.TryGetProperty("reason", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
+            var raw = result.Clone();
+            var moved = false;
+            Update(key, e =>
+            {
+                if (e.Request != entry.Request || e is not { State: DeliveryState.Done, Outcome: "queued" }) { return e; }
+                moved = true;
+                return e with { Outcome = outcome, Reason = reason, Result = raw };
+            });
+            return moved;
+        }
+        finally { lock (gate) { rechecking.Remove(key); } }
+    }
+
+    readonly HashSet<string> rechecking = new(StringComparer.Ordinal);
+
     static TimeSpan Max(TimeSpan a, TimeSpan b) => a > b ? a : b;
     static TimeSpan Min(TimeSpan a, TimeSpan b) => a < b ? a : b;
 
