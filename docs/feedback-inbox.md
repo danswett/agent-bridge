@@ -120,8 +120,8 @@ worker: a scheduled workflow in `danswett/slipgates-feedback` signs in to Azure 
 by `DefaultAzureCredential`) and runs it with that repository's `GITHUB_TOKEN`. It takes `--container` and `--vault`
 (https only), `--key` (the recipient key ID), `--secret` and an optional `--secret-version`, and `--public-key`, the
 recorded public key. The secret must carry content type `x25519-raw-base64url` and derive that public key. The key is read and checked
-only when the first bundle that needs it is opened, so a run with no such bundle never checks it; when it is checked, any
-other key stops the run before that bundle or any later one is filed (#7449). Every bundle is filed as a private issue through `FeedbackGitHubPrivateStore`;
+once at the start of every run, before any bundle is listed, even when the container is empty, and that one read serves the
+whole run; any other key stops the run before anything is filed (#7449). Every bundle is filed as a private issue through `FeedbackGitHubPrivateStore`;
 there is no public issue store and no receipt store, so each run reads every stored bundle again and the private store
 files each one once. The workflow's concurrency group keeps one writer. It prints one fixed line and exits 0 (done),
 1 (failed: names the exception type only), 2 (usage), 3 (paused: the repository is public) or 4 (unavailable for now:

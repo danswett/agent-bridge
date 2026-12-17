@@ -60,8 +60,39 @@ public sealed class FeedbackInboxRunOnceTests
             _ => await Run(Custody with { Value = Private + "\n" }),
         };
         Assert.Equal(FeedbackInboxRunOnce.Failed, code);
+        Assert.Equal(0, blobs.Lists);
         Assert.Empty(store.Unclassified);
         Assert.Equal("feedback inbox: failed (InvalidOperationException)", output.ToString().Trim());
+    }
+
+    [Theory]
+    [InlineData("other public key")]
+    [InlineData("wrong content type")]
+    public async Task A_wrong_key_fails_the_run_even_over_an_empty_container_and_before_any_bundle_is_listed(string why)
+    {
+        using var other = Key.Create(KeyAgreementAlgorithm.X25519);
+        var code = why == "other public key" ? await Run(Custody, Public(other)) : await Run(Custody with { ContentType = "text/plain" });
+        Assert.Equal(FeedbackInboxRunOnce.Failed, code);
+        Assert.Equal(0, blobs.Lists);
+        Assert.Empty(store.Unclassified);
+        Assert.Equal("feedback inbox: failed (InvalidOperationException)", output.ToString().Trim());
+    }
+
+    [Fact]
+    public async Task The_key_is_checked_over_an_empty_container_and_read_once_for_a_run_of_several_bundles()
+    {
+        var reads = new List<(string, string?)>();
+        Assert.Equal(FeedbackInboxRunOnce.Done, await Run(Custody, reads: reads));
+        Assert.Equal((Secret, (string?)Version), Assert.Single(reads));
+        Assert.Equal("feedback inbox: sweep complete", output.ToString().Trim());
+
+        reads.Clear();
+        Sealed("bundle-1");
+        Sealed("bundle-2");
+        Assert.Equal(FeedbackInboxRunOnce.Done, await Run(Custody, reads: reads));
+        Assert.Single(reads);
+        Assert.Equal(new[] { "bundle-1", "bundle-2" }, store.Unclassified.Select(r => r.BundleName).Order());
+        Assert.All(store.Unclassified, r => Assert.Equal(Canary, r.PrivateContent));
     }
 
     [Fact]
@@ -91,8 +122,10 @@ public sealed class FeedbackInboxRunOnceTests
     sealed class Blobs : IFeedbackBlobReader
     {
         public readonly Dictionary<string, byte[]> Items = [];
+        public int Lists;
         public async IAsyncEnumerable<string> ListAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
         {
+            Lists++;
             await Task.Yield();
             foreach (var name in Items.Keys) { yield return name; }
         }

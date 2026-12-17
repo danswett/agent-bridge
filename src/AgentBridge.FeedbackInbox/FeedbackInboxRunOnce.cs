@@ -46,11 +46,13 @@ public static partial class FeedbackInboxRunOnce
             return secret.ContentType == FeedbackSecretKeyProvider.ContentType ? secret.Value
                 : throw new InvalidOperationException("The configured feedback recipient key is invalid.");
         });
-        var keys = new PinnedKeys(secrets, FeedbackSecretKeyProvider.Decode(settings.PublicKey));
+        using var keys = new PinnedKeys(secrets, settings.KeyId, FeedbackSecretKeyProvider.Decode(settings.PublicKey));
         var processor = new FeedbackInboxProcessor(new() { Enabled = true }, new FeedbackBlobSource(blobs, NoReceipts.Instance), keys,
             new FeedbackEnvelopeV1Decryptor(), privateStore, NoPublicIssues.Instance);
         try
         {
+            // Checked once before any bundle is listed, so a misconfigured key fails the run even when the container is empty.
+            await keys.LoadAsync(cancellationToken);
             await processor.ProcessAsync(cancellationToken);
             output.WriteLine("feedback inbox: sweep complete");
             return Done;
@@ -81,12 +83,28 @@ public static partial class FeedbackInboxRunOnce
         catch (InvalidOperationException) { return false; }
     }
 
-    // The key read must be the one whose public half was recorded (docs/feedback-custody.md): any other key stops the run.
-    sealed class PinnedKeys(IFeedbackPrivateKeyProvider inner, byte[] expected) : IFeedbackPrivateKeyProvider
+    // The key read must be the one whose public half was recorded (docs/feedback-custody.md): any other key stops the run. It is
+    // read and checked once per run (LoadAsync); each bundle then gets its own copy, which the decryptor zeroes after use.
+    sealed class PinnedKeys(IFeedbackPrivateKeyProvider inner, string keyId, byte[] expected) : IFeedbackPrivateKeyProvider, IDisposable
     {
-        public async Task<FeedbackPrivateKey> GetAsync(string keyId, CancellationToken cancellationToken)
+        byte[]? loaded;
+
+        public async Task LoadAsync(CancellationToken cancellationToken)
         {
-            var key = await inner.GetAsync(keyId, cancellationToken);
+            using var key = Checked(await inner.GetAsync(keyId, cancellationToken));
+            loaded = key.Bytes.ToArray();
+        }
+
+        public async Task<FeedbackPrivateKey> GetAsync(string id, CancellationToken cancellationToken) =>
+            id == keyId && loaded is { } bytes ? new((byte[])bytes.Clone()) : Checked(await inner.GetAsync(id, cancellationToken));
+
+        public void Dispose()
+        {
+            if (loaded is { } bytes) { CryptographicOperations.ZeroMemory(bytes); }
+        }
+
+        FeedbackPrivateKey Checked(FeedbackPrivateKey key)
+        {
             try
             {
                 using var imported = Key.Import(KeyAgreementAlgorithm.X25519, key.Bytes, KeyBlobFormat.RawPrivateKey);
