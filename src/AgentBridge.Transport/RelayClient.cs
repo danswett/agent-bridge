@@ -128,6 +128,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
     static readonly JsonSerializerOptions RegistryJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> rosterReads = new();
     readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> seatRequests = new();
+    readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> renewRequests = new();
 
     // Frames held for a handler that is not attached yet.
     internal int QueuedFrames => inbound.Reader.Count;
@@ -296,6 +297,34 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
             return await tcs.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
         }
         finally { seatRequests.TryRemove(id, out _); }
+    }
+
+    // Asks the relay to renew this connection's account token (TokenRenewal on an open connection): it answers with a fresh challenge,
+    // which this device proves with its key (Wire.RenewProofMac), then with the token or a refusal. Null when refused, not due, or
+    // unanswered (an older relay never answers); the token travels only on this connection.
+    public async Task<(string Token, DateTimeOffset ExpiresAt)?> RenewTokenAsync(P256KeyPair key, CancellationToken ct = default)
+    {
+        var id = Interlocked.Increment(ref nextPush);
+        try
+        {
+            var challenge = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+            renewRequests[id] = challenge;
+            await SendTextAsync(new { t = "token-renew", id }, ct);
+            var c = await challenge.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            if (c.GetProperty("t").GetString() != "token-challenge") { return null; }
+            var eph = Wire.Unhex(c.GetProperty("eph").GetString()!);
+            P256KeyPair.AssertOnCurve(eph);
+            var nonce = Wire.Unhex(c.GetProperty("nonce").GetString()!);
+            if (nonce.Length != 32) { return null; }
+            var result = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+            renewRequests[id] = result;
+            await SendTextAsync(new { t = "token-proof", id, mac = Wire.Hex(Wire.RenewProofMac(key.Dh(eph), nonce, AccountId)) }, ct);
+            var r = await result.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            return r.TryGetProperty("token", out var token) && token.ValueKind == JsonValueKind.String && token.GetString() is { Length: > 0 and <= 4096 } fresh
+                && r.TryGetProperty("expiresAt", out var until) && until.ValueKind == JsonValueKind.String && until.TryGetDateTimeOffset(out var at) ? (fresh, at) : null;
+        }
+        catch (Exception e) when (e is TimeoutException or KeyNotFoundException or InvalidOperationException or FormatException or System.Security.Cryptography.CryptographicException) { return null; }
+        finally { renewRequests.TryRemove(id, out _); }
     }
 
     // Ends, never faults, when the connection does; the caller then reconnects.
@@ -529,6 +558,9 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
                         case "blob-result":
                         case "feedback-result":
                             if (blobRequests.TryRemove(j.GetProperty("id").GetInt64(), out var b)) { b.TrySetResult(j.Clone()); }
+                            break;
+                        case "token-challenge" or "token-renew-result":
+                            if (j.TryGetProperty("id", out var renewId) && renewId.TryGetInt64(out var renewKey) && renewRequests.TryGetValue(renewKey, out var renew)) { renew.TrySetResult(j.Clone()); }
                             break;
                         case "seat-result":
                             if (j.TryGetProperty("id", out var sid) && sid.TryGetInt64(out var skey) && seatRequests.TryRemove(skey, out var seat)) { seat.TrySetResult(j.Clone()); }

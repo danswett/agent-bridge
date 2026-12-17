@@ -19,4 +19,9 @@ internal static class HostRelayChoice
     // and then: 2, 4, 8, 16 then every 30 minutes. A refusal can pass (a relay briefly not its own), and a host left waiting stayed
     // off its fleet until someone restarted it. A token the relay really refuses is refused again; nothing is bypassed.
     public static TimeSpan RefusedRetry(int refusals) => TimeSpan.FromMinutes(Math.Min(30, 2 << Math.Clamp(refusals, 0, 4)));
+
+    // While connected, how often the token's end is looked at, and how close it must be to ask for renewal: inside the relay's
+    // window (TokenRenewalOptions.Window, 10 days), so the relay's clock running a little behind this one still agrees.
+    public static readonly TimeSpan RenewCheck = TimeSpan.FromHours(6);
+    public static readonly TimeSpan RenewWithin = TimeSpan.FromDays(9);
 }

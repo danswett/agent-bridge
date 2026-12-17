@@ -86,6 +86,55 @@ public sealed class TokenRenewalTests
         Assert.Null(await Connect(renewed.Value.Token));
     }
 
+    // Eng m197: a connection open past the window renews only after a FRESH challenge to the key it proved at admission, under a label
+    // of its own, with the same rules: a known host, once a day.
+    [Fact]
+    public async Task A_host_connected_for_weeks_renews_after_a_fresh_proof_of_its_own_key()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        await using var relay = await TestRelay.StartAsync(o => { o.LogTime = clock; o.Roster.Backend = "memory"; });
+        var account = await relay.SignInAsync(new GitHubUser(78, "erin"));
+        using var key = P256KeyPair.Generate();
+        using var thief = P256KeyPair.Generate();
+        // Its first connection lists it; the next is a known host's, with thirty days left, so nothing is renewed at admission.
+        await (await RelayClient.ConnectAsync(relay.Url, account.Token, key, "vm", "host")).DisposeAsync();
+        await using var host = await RelayClient.ConnectAsync(relay.Url, account.Token, key, "vm", "host");
+        Assert.Null(host.Renewal);
+        // Twenty days left: not yet.
+        clock.Advance(TimeSpan.FromDays(10));
+        Assert.Null(await host.RenewTokenAsync(key));
+        clock.Advance(TimeSpan.FromDays(15));
+        // Another key cannot answer this connection's challenge.
+        Assert.Null(await host.RenewTokenAsync(thief));
+        var renewed = await host.RenewTokenAsync(key);
+        Assert.NotNull(renewed);
+        Assert.Null(await host.RenewTokenAsync(key));
+        await using var again = await RelayClient.ConnectAsync(relay.Url, renewed!.Value.Token, key, "vm", "host");
+        Assert.Equal(host.AccountId, again.AccountId);
+        await using var app = await RelayClient.ConnectAsync(relay.Url, account.Token, P256KeyPair.Generate(), "app", "app");
+        Assert.Null(await app.RenewTokenAsync(key));
+    }
+
+    [Fact]
+    public async Task A_device_new_to_the_account_is_not_renewed_on_that_connection_however_long_it_stays()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        await using var relay = await TestRelay.StartAsync(o => { o.LogTime = clock; o.Roster.Backend = "memory"; });
+        var account = await relay.SignInAsync(new GitHubUser(79, "finn"));
+        using var key = P256KeyPair.Generate();
+        await using var first = await RelayClient.ConnectAsync(relay.Url, account.Token, key, "vm", "host");
+        clock.Advance(TimeSpan.FromDays(25));
+        Assert.Null(await first.RenewTokenAsync(key));
+    }
+
+    [Fact]
+    public void A_renewal_proof_is_never_an_admission_proof()
+    {
+        var secret = new byte[32];
+        var nonce = new byte[32];
+        Assert.NotEqual(Wire.ProofMac(secret, nonce, "4242"), Wire.RenewProofMac(secret, nonce, "4242"));
+    }
+
     [Fact]
     public void A_renewal_is_saved_whole_or_not_at_all()
     {

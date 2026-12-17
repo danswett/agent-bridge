@@ -46,6 +46,15 @@ public static class Wire
         return HMACSHA256.HashData(sharedSecret, data);
     }
 
+    // The same for a token renewal asked on an open connection (the relay's TokenRenewal): a fresh ephemeral and nonce, under a label
+    // of its own, so neither an admission proof nor this one is ever taken for the other.
+    public const string RenewProofLabel = "agent-bridge-relay-renew-proof";
+    public static byte[] RenewProofMac(byte[] sharedSecret, byte[] nonce, string accountId)
+    {
+        byte[] data = [.. Encoding.UTF8.GetBytes(RenewProofLabel), .. nonce, .. Encoding.UTF8.GetBytes(accountId)];
+        return HMACSHA256.HashData(sharedSecret, data);
+    }
+
     public static string Hex(ReadOnlySpan<byte> b) => Convert.ToHexString(b).ToLowerInvariant();
 
     public static byte[] Unhex(string s) => Convert.FromHexString(s);
