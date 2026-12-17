@@ -125,6 +125,16 @@ for (const [name, sessions] of [['missing', undefined], ['empty', []]]) {
   });
 }
 
+test('the Fleet Health line reads its band and how old it is, never a figure', () => {
+  const now = Date.parse('2026-12-16T12:00:00Z');
+  const said = (health) => [text(byClass(runningTile([], { health, now }), 'tile-health-word')[0]), text(byClass(runningTile([], { health, now }), 'tile-measured')[0])];
+  assert.deepEqual(said({ word: 'tight', state: 'fresh', measuredAt: now - 12000 }), ['Tight', 'Updated 12 s ago']);
+  assert.deepEqual(said({ word: 'healthy', state: 'stale', measuredAt: now - 240000 }), ['Healthy', 'Last measured 4 min ago']);
+  assert.deepEqual(said({ word: 'not-measured', state: null, measuredAt: null }), ['Not measured yet', '']);
+  assert.deepEqual(said(null), ['Not measured yet', '']);
+  assert.equal(byClass(runningTile([], { health: { word: 'full' }, now }), 'machine-load').length, 0, 'no CPU or Memory figures');
+});
+
 test('Fleet keeps reported names during reconnect grace, then clears stale or unheld lists', () => {
   const pageSource = readFileSync(new URL('../../js/ui/sessions-page.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');

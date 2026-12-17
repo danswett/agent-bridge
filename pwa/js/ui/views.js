@@ -17,7 +17,6 @@ import { signInDevicesLines } from '../signin-devices.js';
 import { BRAND } from '../brand.js';
 import { sessionStatus } from '../status.js';
 import { glyph } from './glyph.js';
-import { loadBars } from '../load-bars.js';
 import { displayName } from '../protocol.js';
 
 const LONG_PRESS_MS = 500;
@@ -1401,38 +1400,28 @@ function announceUpdates(list, updates, hosts) {
   region.textContent = said.join('. ');
 }
 
-const drawnMachineLoads = new WeakMap();
+const drawnMachineHealth = new WeakMap();
 
-function measurementAge(bars) {
-  if (bars?.ageMs == null || bars.state === 'offline') { return ''; }
-  const seconds = Math.floor(bars.ageMs / 1000);
+// A machine's health band: its word, each with a shape-distinct icon, and how old it is.
+const HEALTH_WORDS = {
+  healthy: ['\u25cf', 'Healthy'], tight: ['\u25d0', 'Tight'], full: ['\u25a0', 'Full'],
+  'not-measured': ['\u25cb', 'Not measured yet'], offline: ['\u2298', 'Offline'],
+};
+
+// "Updated 12 s ago" or "Last measured 4 min ago", from the record's time (ui.md §6.6.1 rule 3).
+function measurementAge(health, now) {
+  if (health?.measuredAt == null) { return ''; }
+  const seconds = Math.max(0, Math.floor((now - health.measuredAt) / 1000));
   const age = seconds < 60 ? `${seconds} s` : seconds < 3600 ? `${Math.floor(seconds / 60)} min` : `${Math.floor(seconds / 3600)} h`;
-  return `${['fresh', 'partial'].includes(bars.state) ? 'Updated' : 'Last measured'} ${age} ago`;
+  return `${['fresh', 'partial'].includes(health.state) ? 'Updated' : 'Last measured'} ${age} ago`;
 }
 
-function machineLoadBar(bar, label, bars) {
-  const missing = bar?.percent == null;
-  const text = missing ? 'No figure' : `${Math.round(bar.percent)}%`;
-  const fill = missing ? null : h('span', { class: 'machine-load-fill' });
-  if (fill) { fill.style.width = `${bar.percent}%`; }
-  return h('div', { class: `machine-load${missing ? ' missing' : ''}` },
-    h('span', { class: 'machine-load-label' }, label),
-    h('div', {
-      class: 'machine-load-track', role: missing ? null : 'meter', 'aria-hidden': missing ? 'true' : null,
-      'aria-label': missing ? null : label, 'aria-valuemin': missing ? null : 0,
-      'aria-valuemax': missing ? null : 100, 'aria-valuenow': bar?.percent, 'aria-valuetext': missing ? null : text,
-    }, fill),
-    h('span', { class: 'machine-load-value' }, text),
-    h('span', { class: 'machine-load-note' },
-      h('span', { class: 'machine-load-state' }, h('span', { 'aria-hidden': 'true' }, bars?.icon ?? '\u25cb'), ` ${bars?.word ?? 'Unavailable'}`),
-      bar?.free ? h('span', null, bar.free) : null));
-}
-
-function machineHealth(bars) {
+function machineHealth(health) {
+  const [mark, word] = HEALTH_WORDS[health?.word] ?? HEALTH_WORDS['not-measured'];
   return h('p', { class: 'tile-health' },
     h('span', { class: 'tile-label' }, 'Health: '),
-    h('span', { class: 'tile-health-icon', 'aria-hidden': 'true' }, bars?.state === 'offline' ? '\u2298' : '\u25cb'),
-    h('span', { class: 'tile-health-word' }, bars?.state === 'offline' ? 'Offline' : 'Not measured yet'));
+    h('span', { class: 'tile-health-icon', 'aria-hidden': 'true' }, mark),
+    h('span', { class: 'tile-health-word' }, word));
 }
 
 // A held session's place in the Running counts (ui.md §6.6.1 rule 5): one that waits on a person
@@ -1468,7 +1457,7 @@ function runningRow(session, hidden) {
 // A machine's tile (#1147 S1), its sections in one order: Header, Health, Can run, Running, Actions.
 // Only what a host reports is shown; freshness is not a health diagnosis. Can run is not reported to
 // this page yet, so it is hidden (rule 4).
-function machineTile({ name, header = null, raw, bars, sessions = [], onSelect, onLaunch, more, expanded = false, showAll = false }) {
+function machineTile({ name, header = null, raw, health, now, sessions = [], onSelect, onLaunch, more, expanded = false, showAll = false }) {
   const why = raw?.held ? `Discovery is held: ${raw.held}` : raw?.readOnly ? `This machine is view only: ${raw.readOnly}` : null;
   const running = runningCounts(sessions) ?? (!raw?.sessions ? 'Not reported yet' : raw.sessions.startsWith('0 ') ? 'No sessions running' : raw.sessions);
   const folded = showAll ? 0 : Math.max(0, sessions.length - RUNNING_SHOWN);
@@ -1490,9 +1479,8 @@ function machineTile({ name, header = null, raw, bars, sessions = [], onSelect, 
     toggle.setAttribute('aria-expanded', String(!contents.hidden));
   } }, h('span', { class: 'tile-label' }, 'Running, '), h('span', null, running), icon('chevron'));
   return h('section', { class: 'machine-tile', 'aria-label': name }, header, h('div', { class: 'tile-body' },
-    machineHealth(bars),
-    h('p', { class: 'tile-measured' }, measurementAge(bars)),
-    machineLoadBar(bars?.cpu, 'CPU', bars), machineLoadBar(bars?.memory, 'Memory', bars),
+    machineHealth(health),
+    h('p', { class: 'tile-measured' }, measurementAge(health, now)),
     h('div', { class: 'tile-running' }, toggle, contents),
     h('div', { class: 'tile-actions' },
       why ? h('p', { class: 'tile-actions-note' }, why)
@@ -1531,7 +1519,7 @@ function machineRow({ id, name, select = null, selected = false, facts, state, o
   return h('li', { class: `machine${offline ? ' offline' : ''}${selected ? ' selected' : ''}`, dataset: { deviceId: id, deviceName: name } }, drawn ?? block, drawn ? null : errors);
 }
 
-export function renderMachines(list, { presence, me, current, onSelect, onLaunch = () => {}, status = () => '', facts = null, sessions = () => [], load = () => null, known = null, forget = null, updates = null, signInDevices = null, diagnose = null, now = Date.now() }) {
+export function renderMachines(list, { presence, me, current, onSelect, onLaunch = () => {}, status = () => '', facts = null, sessions = () => [], health = () => null, known = null, forget = null, updates = null, signInDevices = null, diagnose = null, now = Date.now() }) {
   const hosts = presence.filter((d) => d.id !== me && d.kind === 'host');
   // Activity reorders the store, but must not replace a tile's controls mid-press.
   const runningSessions = new Map(hosts.map((d) => [
@@ -1539,13 +1527,8 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   ]));
   const all = current === ALL;
   const offline = offlineMachines({ presence, known, me });
-  // The accessor may retain a record after its machine leaves; presence, not the record, is online truth.
-  const loads = new Map([...hosts, ...offline].map((d) => {
-    const online = hosts.some((host) => host.id === d.id), record = load(d.id);
-    const bars = online && record == null ? null : loadBars(record, { online });
-    const free = bars?.memory.percent == null ? null : `${(record.memory.availableBytes / 1e9).toLocaleString(undefined, { maximumFractionDigits: 1 })} GB free`;
-    return [d.id, bars ? { ...bars, memory: { ...bars.memory, free } } : null];
-  }));
+  // Presence, not the record, is online truth: an offline machine reads Offline whatever it last sent.
+  const healths = new Map([...hosts.map((d) => [d.id, health(d.id)]), ...offline.map((k) => [k.id, { word: 'offline' }])]);
   // Update all machines (#6365): where two or more can take Update now, and while a run goes.
   const together = updates?.signs === true && (updates.updatingAll === true || (updates.canUpdateAll?.(hosts.map((d) => d.id)) ?? false));
   const allSaid = updates?.allSummary?.() ?? null;
@@ -1580,26 +1563,22 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   // update of every machine shown, and a button replaced between a tap's touch and its release
   // takes no click: a tap at startup, with every machine sending its sessions, was lost.
   const key = JSON.stringify([current, together, allSaid, updates?.updatingAll === true, hosts.map((d) => [d.id, d.name, lines.get(d.id).key, rows.get(d.id).key, signInRows.get(d.id).key, diagnoses.get(d.id).key,
-    runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context])]),
+    runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context]), healths.get(d.id)?.word ?? null]),
     // lastSeen itself, not only how it reads: Forget sends it, to tell a machine that came back.
     offline.map((k) => [k.id, k.name, k.lastSeen, k.start ?? null, ago(k.lastSeen, now), forget?.stateOf(k.id) ?? null, rows.get(k.id).key]), !!forget, [...restarting], leftNow.map((id) => [id, rows.get(id).key])]);
-  const loadKey = JSON.stringify([...loads].map(([id, bars]) => [id, bars?.state, bars?.cpu, bars?.memory, measurementAge(bars)]));
+  const ageKey = JSON.stringify(hosts.map((d) => [d.id, measurementAge(healths.get(d.id), now)]));
   if (drawnAs.get(list) === key) {
-    if (drawnMachineLoads.get(list) !== loadKey) {
-      // Load-only changes must not remove a button between pointer down and release.
+    if (drawnMachineHealth.get(list) !== ageKey) {
+      // An age-only change must not remove a button between pointer down and release.
       for (const row of list.children) {
-        const bars = loads.get(row.dataset.deviceId);
         const age = row.querySelector('.tile-measured');
-        if (age) { age.textContent = measurementAge(bars); }
-        const tracks = row.querySelectorAll('.machine-load');
-        tracks[0]?.replaceWith(machineLoadBar(bars?.cpu, 'CPU', bars));
-        tracks[1]?.replaceWith(machineLoadBar(bars?.memory, 'Memory', bars));
+        if (age) { age.textContent = measurementAge(healths.get(row.dataset.deviceId), now); }
       }
-      drawnMachineLoads.set(list, loadKey);
+      drawnMachineHealth.set(list, ageKey);
     }
     return hosts.length;
   }
-  drawnMachineLoads.set(list, loadKey);
+  drawnMachineHealth.set(list, ageKey);
   drawnAs.set(list, key);
   // Every change redraws the list, so the button that had focus is replaced: Forget's first
   // press redraws it armed, and a keyboard's second press must land on the new one.
@@ -1613,7 +1592,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
       id: d.id, name: d.name, select: () => onSelect(d.id), selected,
       facts: lines.get(d.id).el, state: selected ? 'Viewing' : 'Online',
       tile: (header) => machineTile({
-        name: d.name, header, raw: facts?.(d.id) ?? null, bars: loads.get(d.id), sessions: runningSessions.get(d.id), onSelect: () => onSelect(d.id), onLaunch: () => onLaunch(d.id),
+        name: d.name, header, raw: facts?.(d.id) ?? null, health: healths.get(d.id), now, sessions: runningSessions.get(d.id), onSelect: () => onSelect(d.id), onLaunch: () => onLaunch(d.id),
         more: [rows.get(d.id).el, signInRows.get(d.id).el, diagnoses.get(d.id).el], expanded: expanded.has(d.id), showAll: showingAll.has(d.id),
       }),
     });
@@ -1630,7 +1609,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
       state: restarting.has(k.id) ? RESTARTING : startWords(k.start),
       more: [
         rows.get(k.id).el,
-        machineHealth(loads.get(k.id)),
+        machineHealth(healths.get(k.id)),
         forget ? h('div', { class: 'machine-actions' }, h('button', {
           type: 'button', class: `button secondary small machine-forget${s.armed ? ' armed' : ''}`,
           // The name starts with the words shown, so a person who says what they see presses it
