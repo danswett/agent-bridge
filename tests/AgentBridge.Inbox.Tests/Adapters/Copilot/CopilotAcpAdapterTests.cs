@@ -49,6 +49,62 @@ public sealed class CopilotAcpAdapterTests
         agent.Reply(session, """{"sessionId":"sess_1"}""");
         return await negotiate;
     }
+    // #8288 row 5: the launch's options as the runtime advertises them (configOptions, https://agentclientprotocol.com/protocol/v1/session-config-options).
+    static string Option(string id, string current, params string[] values) =>
+        $$"""{"id":"{{id}}","name":"{{id}}","type":"select","currentValue":"{{current}}","options":[""" + string.Join(",", values.Select(v => $$"""{"value":"{{v}}","name":"{{v}}"}""")) + "]}";
+    static string Configs(params string[] options) => """{"configOptions":[""" + string.Join(",", options) + "]}";
+    const string Plan = "https://agentclientprotocol.com/protocol/session-modes#plan", Agent = "https://agentclientprotocol.com/protocol/session-modes#agent";
+    async Task<JsonElement> Set(string configId, string value)
+    {
+        var (set, p) = await agent.Next() is var s ? (s, s.GetProperty("params")) : default;
+        Assert.Equal(("session/set_config_option", "sess_1", configId, value), (set.GetProperty("method").GetString(), p.GetProperty("sessionId").GetString(),
+            p.GetProperty("configId").GetString(), p.GetProperty("value").GetString()));
+        return set;
+    }
+
+    // The model goes first and the domain is read again after it: an effort the new model no longer offers is not sent, and a context tier only
+    // the new model offers is. A grouped value is found; an option already at its value is not set again; a config_option_update refreshes Config.
+    [Fact]
+    public async Task A_new_session_gets_the_launch_options_the_runtime_offers_with_the_model_first()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work") { Options = new("opus", "high", "agent", "long_context") };
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
+        var model = """{"id":"model","name":"Model","type":"select","currentValue":"sonnet","options":[{"group":"g","name":"G","options":[{"value":"sonnet","name":"S"},{"value":"opus","name":"O"}]}]}""";
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1",""" + Configs(model, Option("reasoning_effort", "medium", "medium", "high"), Option("mode", Agent, Agent, Plan))[1..]);
+        agent.Reply(await Set("model", "opus"), Configs(Option("model", "opus", "sonnet", "opus"), Option("mode", Agent, Agent, Plan), Option("contextTier", "default", "default", "long_context")));
+        agent.Reply(await Set("contextTier", "long_context"), Configs(Option("contextTier", "long_context", "default", "long_context")));
+        await negotiate;
+        Assert.Equal("sess_1", adapter.SessionId);
+        Assert.Equal(["reasoning_effort=high: acp:config-not-offered"], adapter.ConfigRefusals);
+        Assert.Equal("long_context", adapter.Config!.Value[0].GetProperty("currentValue").GetString());
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"config_option_update","configOptions":[""" + Option("mode", Plan, Agent, Plan) + "]}}}");
+        for (var i = 0; i < 200 && adapter.Config!.Value[0].GetProperty("id").GetString() != "mode"; i++) { await Task.Delay(10); }
+        Assert.Equal(Plan, adapter.Config!.Value[0].GetProperty("currentValue").GetString());
+        Assert.True(await agent.Silent());
+    }
+
+    // A loaded session gets them too. A value the runtime refuses is recorded once and never retried; a mode is matched by its name; an option
+    // the launch did not ask for is never sent.
+    [Fact]
+    public async Task A_loaded_session_gets_the_launch_options_and_a_refused_one_is_not_retried()
+    {
+        var logged = new List<string>();
+        adapter = new(new AcpClient(agent), @"C:\work", resume: "sess_1") { Options = new(Effort: "xhigh", Mode: "plan"), Log = logged.Add };
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+        Assert.Equal("session/load", (await agent.Next() is var load ? load : default).GetProperty("method").GetString());
+        agent.Reply(load, Configs(Option("model", "sonnet", "sonnet", "opus"), Option("reasoning_effort", "medium", "medium", "xhigh"), Option("mode", Agent, Agent, Plan)));
+        var id = (await Set("reasoning_effort", "xhigh")).GetProperty("id").GetInt64();
+        agent.Say($$"""{"jsonrpc":"2.0","id":{{id}},"error":{"code":-32603,"message":"not supported for model"}""" + "}");
+        agent.Reply(await Set("mode", Plan), Configs(Option("mode", Plan, Agent, Plan)));
+        await negotiate;
+        Assert.Equal("sess_1", adapter.SessionId);
+        Assert.Equal(["reasoning_effort=xhigh: acp:config-refused: AcpException: not supported for model"], adapter.ConfigRefusals);
+        Assert.Equal(adapter.ConfigRefusals, logged);
+        Assert.True(await agent.Silent());
+    }
+
     // F25 #7807: a runtime that never answers initialize fails a bounded negotiation with a timeout, rather than leaving the keeper unnamed.
     [Fact]
     public async Task A_bounded_negotiation_the_agent_never_answers_fails_with_a_timeout()

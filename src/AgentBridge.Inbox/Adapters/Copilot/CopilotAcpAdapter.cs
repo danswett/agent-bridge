@@ -107,6 +107,17 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // F25 #7807: initialize and session/new (or session/load) must be answered within this, or negotiation fails with a TimeoutException
     // (its owner then ends the runtime, which fails the requests still waiting). Null: no bound, as long as the runtime runs.
     public TimeSpan? NegotiateWithin { get; init; }
+    // #8288 row 5: the launch's model, effort, mode and context, applied after session/new or session/load through session/set_config_option.
+    // Only what the launch asked for, and only an option the runtime advertises with that value; a refused value is recorded and logged
+    // (ConfigRefusals, Log), never retried.
+    public AcpLaunchOptions? Options { get; init; }
+    public Action<string>? Log { get; init; }
+    // The runtime's latest configOptions: from session/new or session/load, each set's answer, and each config_option_update. Null until advertised.
+    public JsonElement? Config { get { lock (gate) { return config; } } }
+    public IReadOnlyList<string> ConfigRefusals { get { lock (gate) { return [.. refusals]; } } }
+    JsonElement? config;
+    string? configuring; // the session being configured, before sessionId is set
+    readonly List<string> refusals = [];
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
     {
         lock (gate) { negotiation ??= Bounded(NegotiateOnceAsync()); }
@@ -143,15 +154,74 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             string? failure = !CanLoadSession ? "acp:load-unsupported" : null;
             if (failure is null)
             {
-                try { await acp.RequestAsync("session/load", new(resume, cwd, []), AcpJson.Default.AcpLoadSession, default); }
+                JsonElement loaded = default;
+                try { loaded = await acp.RequestAsync("session/load", new(resume, cwd, []), AcpJson.Default.AcpLoadSession, default); }
                 catch (Exception e) when (e is not OutOfMemoryException) { failure = $"acp:load-failed: {e.GetType().Name}: {e.Message}"; }
+                if (failure is null) { await ConfigureAsync(resume, loaded); }
             }
             lock (gate) { if (failure is null) { sessionId = resume; } else { resumeFailure = failure; } Emit("negotiated", null, null); }
             return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
         }
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
-        lock (gate) { sessionId = session.GetProperty("sessionId").GetString(); Emit("negotiated", null, null); }
+        var id = session.GetProperty("sessionId").GetString()!;
+        await ConfigureAsync(id, session);
+        lock (gate) { sessionId = id; Emit("negotiated", null, null); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
+    }
+    async Task ConfigureAsync(string id, JsonElement result)
+    {
+        lock (gate) { configuring = id; }
+        Advertised(result);
+        if (Options is not { } o) { return; }
+        // The model first: what a model offers (its efforts, its context tiers) is read again after it changes.
+        foreach (var (configId, wanted) in new[] { ("model", o.Model), ("reasoning_effort", o.Effort), ("mode", o.Mode), ("contextTier", o.Context) })
+        {
+            if (wanted is null) { continue; }
+            var (value, current) = Offered(configId, wanted);
+            if (current) { continue; }
+            if (value is null) { Refused(configId, wanted, "acp:config-not-offered"); continue; }
+            try { Advertised(await acp.RequestAsync("session/set_config_option", new(id, configId, value), AcpJson.Default.AcpSetConfigOption, default)); }
+            catch (AcpException e) { Refused(configId, wanted, $"acp:config-refused: {e.GetType().Name}: {e.Message}"); }
+        }
+    }
+    void Advertised(JsonElement result)
+    {
+        if (result.ValueKind == JsonValueKind.Object && result.TryGetProperty("configOptions", out var o) && o.ValueKind == JsonValueKind.Array) { lock (gate) { config = o.Clone(); } }
+    }
+    void Refused(string configId, string wanted, string reason)
+    {
+        var refusal = $"{configId}={wanted}: {reason}";
+        lock (gate) { refusals.Add(refusal); }
+        Log?.Invoke(refusal);
+    }
+    // The advertised value for what the launch asked (a mode also by its name, the URL's fragment), and whether it is already current.
+    (string? Value, bool Current) Offered(string configId, string wanted)
+    {
+        lock (gate)
+        {
+            if (config is not { } all) { return (null, false); }
+            foreach (var option in all.EnumerateArray())
+            {
+                if (Text(option, "id") != configId || !option.TryGetProperty("options", out var values) || values.ValueKind != JsonValueKind.Array) { continue; }
+                foreach (var v in Values(values))
+                {
+                    if (Text(v, "value") is { } value && (value == wanted || configId == "mode" && value.EndsWith("#" + wanted, StringComparison.Ordinal)))
+                    {
+                        return (value, Text(option, "currentValue") == value);
+                    }
+                }
+            }
+            return (null, false);
+        }
+    }
+    // Select values, flat or in groups ({group, name, options}).
+    static IEnumerable<JsonElement> Values(JsonElement values)
+    {
+        foreach (var v in values.EnumerateArray())
+        {
+            if (v.ValueKind == JsonValueKind.Object && v.TryGetProperty("options", out var g) && g.ValueKind == JsonValueKind.Array) { foreach (var x in g.EnumerateArray()) { yield return x; } }
+            else { yield return v; }
+        }
     }
     // Admitted only once session/prompt is written; until then the envelope waits in the FIFO and a caller cancel withdraws it without effect.
     public Task<AdapterResult> SendAsync(Envelope envelope, CancellationToken ct)
@@ -444,6 +514,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         lock (gate)
         {
             var update = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("update", out var up) ? up : default;
+            if (method == "session/update" && Text(update, "sessionUpdate") == "config_option_update" && Text(p, "sessionId") is { } of && of == (sessionId ?? configuring)
+                && update.TryGetProperty("configOptions", out var options) && options.ValueKind == JsonValueKind.Array)
+            { config = options.Clone(); return; }
             if (method == "session/update" && Text(p, "sessionId") == sessionId && Text(update, "sessionUpdate") is "tool_call" or "tool_call_update"
                 && Text(update, "toolCallId") is { } tool && Live is { } toolTurn)
             {
@@ -618,5 +691,6 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
 // An open permission question as a person sees it: what the tool call would do, and the options the agent offered (allow once, always
 // allow, deny, ...). Answering means choosing one optionId.
 // A form (Kind "form") has its field names, from its requestedSchema, and no options; a permission has its options and no fields.
+public sealed record AcpLaunchOptions(string? Model = null, string? Effort = null, string? Mode = null, string? Context = null);
 public sealed record AcpQuestion(Guid Id, string Title, string Kind, IReadOnlyList<AcpOption> Options, IReadOnlyList<string>? Fields = null);
 public sealed record AcpOption(string Id, string Name, string Kind);

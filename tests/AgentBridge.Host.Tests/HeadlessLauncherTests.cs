@@ -58,10 +58,11 @@ public sealed class HeadlessLauncherTests : IDisposable
         var headless = Watch(Open());
 
         var key = Guid.NewGuid();
-        var launching = headless.LaunchAsync(Start(key), CancellationToken.None);
+        var launching = headless.LaunchAsync(Start(key) with { Effort = "high", Context = "long_context" }, CancellationToken.None);
         var (start, arguments) = Assert.Single(spawned);
         Assert.Equal(("pat", key.ToString("D"), @"C:\work", "allowAll", "gpt-6.1-sol"),
             (start.Environment["COPILOT_GITHUB_TOKEN"], Value(arguments, "--request"), Value(arguments, "--cwd"), Value(arguments, "--permissions"), Value(arguments, "--model")));
+        Assert.Equal(("high", "long_context"), (Value(arguments, "--effort"), Value(arguments, "--context")));
         // Secrets go to the keeper by its environment only, never its command line (Eng's H2 ruling (5)).
         Assert.DoesNotContain(arguments, a => a.Contains("pat") || a.Contains("agent-token"));
         var nonce = Guid.Parse(Value(arguments, "--nonce"));

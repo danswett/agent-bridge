@@ -69,6 +69,8 @@ public sealed class KeeperMainTests
         Assert.Equal(noModel, KeeperArguments.Parse(noModel.ToArguments()));
         var resume = launch with { Resume = Guid.NewGuid().ToString("D") };
         Assert.Equal(resume, KeeperArguments.Parse(resume.ToArguments()));
+        var options = launch with { Effort = "high", Mode = "plan", Context = "long_context" };
+        Assert.Equal(options, KeeperArguments.Parse(options.ToArguments()));
     }
 
     public static TheoryData<string[]> NotALaunch => new()
@@ -81,6 +83,9 @@ public sealed class KeeperMainTests
         new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--permissions", "allowAll" },
         new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--allow-all" },
         new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--model" },
+        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--effort", " " },
+        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--mode", "" },
+        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--context", "default", "--context", "default" },
         new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--resume", "sess_1" },
     };
 
