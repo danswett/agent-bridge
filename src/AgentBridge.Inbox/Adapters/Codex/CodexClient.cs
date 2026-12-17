@@ -81,6 +81,9 @@ public sealed record CodexTurnStart(string ThreadId, IReadOnlyList<CodexText> In
 public sealed record CodexCollaborationMode(string Mode, CodexModeSettings Settings);
 public sealed record CodexModeSettings(string Model, [property: JsonPropertyName("reasoning_effort")] string? ReasoningEffort = null, [property: JsonPropertyName("developer_instructions")] string? DeveloperInstructions = null);
 public sealed record CodexInterrupt(string ThreadId, string TurnId);
-[JsonSerializable(typeof(CodexInitialize)), JsonSerializable(typeof(CodexThreadStart)), JsonSerializable(typeof(CodexTurnStart)), JsonSerializable(typeof(CodexInterrupt))]
+// turn/steer (TurnSteerParams, read from the generated schema): expectedTurnId is required and the request fails when it is not the active
+// turn. clientUserMessageId comes back on the item Codex makes of the message.
+public sealed record CodexTurnSteer(string ThreadId, IReadOnlyList<CodexText> Input, string ExpectedTurnId, string ClientUserMessageId);
+[JsonSerializable(typeof(CodexInitialize)), JsonSerializable(typeof(CodexThreadStart)), JsonSerializable(typeof(CodexTurnStart)), JsonSerializable(typeof(CodexInterrupt)), JsonSerializable(typeof(CodexTurnSteer))]
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 public sealed partial class CodexJson : JsonSerializerContext;
