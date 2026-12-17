@@ -10,12 +10,15 @@ namespace AgentBridge.Host;
 // session (fails closed, §6). With no store on disk (a host that never ran the pilot) every session is legacy and nothing is opened.
 // Only folders shaped as stores (InboxStore.IsStoreFolder) count: the keeper's drain-locks beside them is not another account's store.
 // A store fault is host attention (host.status inboxStore), cleared by the next read that finds every store readable.
+// §4 GC: every Sweep the open store collects acked results past retention, a few bounded batches at a time; a failure is logged, never fatal.
 internal sealed class HostInbox(string root, Func<string?> account, Func<DateTimeOffset> clock, Action<string>? log = null) : IDisposable
 {
     readonly Lock gate = new();
     (string Account, InboxStore Store)? open;
     bool disposed;
     string? attention;
+    Timer? sweep;
+    internal static readonly TimeSpan Sweep = TimeSpan.FromMinutes(10);
 
     public string? Attention => Volatile.Read(ref attention);
 
@@ -77,12 +80,26 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
             var store = InboxStore.Open(root, now, clock);
             store.Alarm = m => log?.Invoke(m);
             open = (now, store);
+            sweep ??= new Timer(_ => Collect(), null, TimeSpan.FromMinutes(1), Sweep);
             return store;
+        }
+    }
+
+    // Under the gate, so a sign-out cannot close the store mid-batch; at most 8 batches a round keeps Owns waits short.
+    internal int Collect()
+    {
+        lock (gate)
+        {
+            if (disposed || open is not { } held) { return 0; }
+            var (total, batch) = (0, 0);
+            try { for (var i = 0; i < 8 && (batch = held.Store.Collect()) > 0; i++) { total += batch; } }
+            catch (Exception e) { log?.Invoke($"Inbox GC failed ({e.GetType().Name}); retrying next sweep"); }
+            return total;
         }
     }
 
     public void Dispose()
     {
-        lock (gate) { disposed = true; open?.Store.Dispose(); open = null; }
+        lock (gate) { disposed = true; sweep?.Dispose(); open?.Store.Dispose(); open = null; }
     }
 }

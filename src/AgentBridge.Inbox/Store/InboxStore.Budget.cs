@@ -23,7 +23,7 @@ public sealed class StoreBackpressureException(string reason) : IOException(reas
 // reserve against the host payload, metadata and DB caps and its own 2 MiB; a progress record stays charged to the metadata reserve after
 // its ack, as its retained tombstone, until GC (slots replenish at ack; beyond the reserve it draws general bytes). DB usage is the logical
 // size, WAL-resident pages included. WAL completion headroom is the gap between the 8 MiB admission threshold and the 16 MiB cap.
-// Deferred: GC and 24 h retention, CloseGap use of the gap reserve, principal quotas, store-path-synced.
+// GC and 24 h retention: InboxStore.Gc.cs. Deferred: CloseGap use of the gap reserve, principal quotas, store-path-synced.
 public sealed partial class InboxStore
 {
     internal const int MaxRevisions = 12;
