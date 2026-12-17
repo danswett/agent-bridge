@@ -257,7 +257,9 @@ Persist the first park's FIFO admission cut; drain its never-handed-off items by
 delivery or reported durable drop. Later offers retain normal admission gates
 (errored refuses, foreign-draft queues), cannot extend the cut and may outlive null.
 An unrelated error, stale observation or replacement activation stays untouched.
-PWA displays an instruction, not a remote-clear button or an agent permission.
+PWA displays an instruction and no agent permission. (Owner P0, Dec 14, supersedes the
+earlier "no remote-clear button": a pinned person may clear the box from Details,
+`session.input.clear` in v1-sessions.md, confirming any words that are not a doorbell.)
 To avoid an errored-state/drain deadlock, slice 5 must define a narrow recovery
 transition for already admitted items in this episode: fresh proven empty,
 normal underlying safe-point evidence and every effect fence still required.
@@ -421,7 +423,8 @@ Existing overlapping files below are future file lists, not current custody.
    host roster and PWA lane-parked tests beside their existing suites.
    Verify fixed reason/time next to the queued badge, no content leak, both views,
    legacy/unknown presentation, accessibility and explicit recovery updates.
-   No remote-clear action; fake-only acceptance precedes any activation.
+   No remote-clear action here (the person's own clear is `session.input.clear`);
+   fake-only acceptance precedes any activation.
 
 Only slice 1 could fit as new files now, but it is unwired and does not fulfill
 a functional owner case; this delivery stops after Step A. Ownership production

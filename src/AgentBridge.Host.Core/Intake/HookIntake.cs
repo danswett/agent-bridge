@@ -401,6 +401,7 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
         if (!ReconcileApprovals(beat)) { return 0; }
         EnsureWatcher();
         var handled = Consume();
+        ConsumeHookFailures();
         _passed = true;
         // Each deletion asks first: the markers are the daemon's once it has started.
         if (_handlers.WithdrawalsPending && Paused is null) { _handlers.RetryWithdrawals(); }
@@ -419,6 +420,39 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
             if (Paused is not null) { return handled; }
         }
         return handled;
+    }
+
+    // #742: the hook's own failures (SpoolContract.RecordFailure), journaled as HookFailed with the hook's release and
+    // exception type only, which the journal keeps only from its closed sets. Every note is removed, fit or not; a link,
+    // an oversized or a malformed one is never read as a note. Only the note slots are touched, never through a linked
+    // folder. Left alone with no journal to keep them in.
+    void ConsumeHookFailures()
+    {
+        if (_options.Journal is not { } journal) { return; }
+        var folder = SpoolContract.FailureDirectory(_options.RuntimeRoot);
+        try { if ((File.GetAttributes(folder) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != FileAttributes.Directory) { return; } }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return; }
+        for (var slot = 0; slot < SpoolContract.MaxFailures; slot++)
+        {
+            var note = SpoolContract.FailureSlot(folder, slot);
+            try
+            {
+                if (!File.Exists(note) && new FileInfo(note).LinkTarget is null) { continue; }
+                if ((File.GetAttributes(note) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) == 0)
+                {
+                    using var stream = new FileStream(note, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    var bytes = new byte[SpoolContract.MaxFailureBytes + 1];
+                    var read = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+                    if (SpoolContract.ParseFailure(bytes.AsSpan(0, read)) is { } failure)
+                    {
+                        journal.Record(JournalContract.Draft(JournalKind.HookFailed, JournalOutcome.Failed, version: failure.Version,
+                            exception: new JournalException(failure.Type, [])));
+                    }
+                }
+                File.Delete(note);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
     }
 
     void StandBack(string why, bool daemon = true)

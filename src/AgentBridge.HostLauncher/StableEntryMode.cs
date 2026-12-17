@@ -7,12 +7,12 @@ namespace AgentBridge.HostLauncher;
 public static class StableEntryMode
 {
     internal static async Task<int?> RunGuardedAsync(string? image, string[] args, Action<string> log,
-        Func<ProcessStartInfo, Task<int>>? run = null)
+        Func<ProcessStartInfo, Task<int>>? run = null, bool resumed = false)
     {
         try
         {
             return await RunAsync(image ?? throw new InvalidOperationException("Missing launcher image path."),
-                args, run).ConfigureAwait(false);
+                args, run, resumed, log).ConfigureAwait(false);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException
             or InvalidDataException or System.Text.Json.JsonException or System.ComponentModel.Win32Exception)
@@ -22,7 +22,10 @@ public static class StableEntryMode
         }
     }
 
-    public static async Task<int?> RunAsync(string image, string[] args, Func<ProcessStartInfo, Task<int>>? run = null)
+    // resumed: this root was itself started for a switch (LegacySwitch, the first one on a legacy machine), so its first
+    // slot launcher too leaves a stop marker standing rather than clearing a Stop asked for since as an earlier one.
+    public static async Task<int?> RunAsync(string image, string[] args, Func<ProcessStartInfo, Task<int>>? run = null, bool resumed = false,
+        Action<string>? log = null)
     {
         image = Path.GetFullPath(image);
         var root = Path.GetDirectoryName(image)!;
@@ -34,11 +37,10 @@ public static class StableEntryMode
         // A slot launcher hands host.restart back as Switch (HostLauncherContract): the pointer is
         // read again and the active slot's launcher started, exactly once for each Switch, after
         // the old one has ended and its slot lease is let go.
-        var resumed = false;
         while (true)
         {
             int code;
-            using (var launch = SlotEntry.Resolve(root, entry))
+            using (var launch = SlotEntry.Resolve(root, entry, log))
             {
                 var info = new ProcessStartInfo(launch.Executable)
                 {

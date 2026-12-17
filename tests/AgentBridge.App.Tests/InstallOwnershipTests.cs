@@ -31,7 +31,7 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
         return Task.CompletedTask;
     }
 
-    HostManager Manager(Func<IReadOnlyCollection<int>> package, Func<CancellationToken, Task<LocalChannel>>? connect = null) => new(
+    HostManager Manager(Func<IReadOnlyCollection<int>> package, Func<CancellationToken, Task<LocalChannel>>? connect = null, TimeSpan? stopTimeout = null) => new(
         new InstallLayout(app, host.Folder, "test"), tasks, processes,
         connect ?? (ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(100), ct)),
         userId: "test-user", userSid: "test-sid")
@@ -40,7 +40,7 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
         InstallHostImage = _ => wrongImage ? Path.Combine(app + "-other", "agent-bridge-host.exe") : new InstallLayout(app, host.Folder, "test").HostExe,
         OtherProfiles = () => [],
         Elevated = () => false,
-        Poll = TimeSpan.FromMilliseconds(5), StartTimeout = TimeSpan.FromSeconds(2), StopTimeout = TimeSpan.FromSeconds(2), ProbeWait = TimeSpan.FromSeconds(2),
+        Poll = TimeSpan.FromMilliseconds(5), StartTimeout = TimeSpan.FromSeconds(2), StopTimeout = stopTimeout ?? TimeSpan.FromSeconds(2), ProbeWait = TimeSpan.FromSeconds(2),
     };
 
     void Replace(int pid)
@@ -183,7 +183,9 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
         if (missingIdentity == "status") { host.On(HostOps.Status, _ => ++statusReads == 1 ? throw new InvalidOperationException("initial status unreadable") : host.Status); }
         processes.OnStart = () => host.Start();
         var begun = false;
-        var later = Manager(() => [], missingIdentity is null ? null : _ => throw new HostNotRunningException("no host"));
+        // The later Stop is the scenario, not what is tested: on a slow runner the fake host's pipe can take longer than
+        // 2 s to go, and that Stop's HostBusyException then surfaced from the update in place of its cancellation (#7247).
+        var later = Manager(() => [], missingIdentity is null ? null : _ => throw new HostNotRunningException("no host"), FakeHost.Patience);
         string? laterMarker = null;
         var manager = Manager(() =>
         {

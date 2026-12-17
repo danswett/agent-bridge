@@ -71,6 +71,21 @@ public sealed class CallerGuardTests
         Assert.Equal(CallerKind.Other, guard.Classify(new ProcessAncestry([P(30, host, 9)], Complete: false)).Kind);
     }
 
+    [Fact]
+    public void The_hosts_MCP_server_under_the_shim_is_the_agent_above_it_and_under_a_shim_with_no_agent_above_it_is_nobody()
+    {
+        const string host = @"C:\Users\me\AppData\Local\AgentBridge\current\agent-bridge-host.exe";
+        const string shim = @"C:\Users\me\.agent-ha-bridge\runtime\mcp\0123abcd\agent-bridge-mcp.exe";
+        var guard = new CallerGuard(() => [new KnownProcess(20, T0, "the copilot session 1a2b3c4d")], App, hostImage: host);
+
+        Assert.Equal(new Caller(CallerKind.Agent, "pid 30, inside the copilot session 1a2b3c4d (pid 20)"),
+            guard.Classify([P(30, host, 9), P(25, shim, 5), P(20, @"C:\nodejs\node.exe")]));
+        Assert.Equal(CallerKind.Agent, guard.Classify([P(31, host, 9), P(26, shim, 5), P(21, @"C:\bin\copilot.exe", 1)]).Kind);
+        // A shim a person or script starts is not the host's command line run by that person.
+        Assert.Equal(new Caller(CallerKind.Other, "the MCP shim (pid 25) outside an agent session"),
+            guard.Classify([P(30, host, 9), P(25, shim, 5), P(4, @"C:\Windows\explorer.exe")]));
+    }
+
     [Theory]
     [InlineData(25, "pwsh.exe", 0)]
     [InlineData(25, "python.exe", 0)]
