@@ -348,9 +348,9 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   optimization and load measurement remain follow-ups; this does not activate the cut-3 shard carrier.
   The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
   24 KiB frame budgets; it accepts signed `page:0,pages:1`, but not multi-page sets or larger frames.
-  The PWA does not read the registry today (`FleetRegistryReader` is not wired to any read), so #6394 dropped its
-  `registry.pages` slice. A future PWA registry reader must be page-aware first: send `registry.pages`, assemble sets and
-  verify each page's signature. Until then it is served companions, never pages.
+  The PWA's connection now subscribes to the registry (`pwa/js/connection.js`, #7658) without `registry.pages`, so it is
+  served companions, never pages; #6394 dropped its `registry.pages` slice. To read pages, it must first become
+  page-aware: send `registry.pages`, assemble sets and verify each page's signature.
   **Shard companion (`registryShardsV1`).** The same rule covers the shard carrier ([roster-views.md](roster-views.md)):
   a host puts each shard revision's signed legacy companion (as above: same `epoch,seq,at`, `truncated: true`, at most
   16 KiB and 64 rows) just before its shard set. Where no shard view is held the companion commits as an ordinary
