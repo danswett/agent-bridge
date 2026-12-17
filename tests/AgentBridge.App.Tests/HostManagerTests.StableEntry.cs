@@ -103,6 +103,49 @@ public sealed partial class HostManagerTests
         Assert.Empty(processes.Started);
     }
 
+    // The person-facing switch turns slot installs on for a legacy install (the app in current) and restarts nothing; on
+    // again it stays on.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Turning_slots_on_sets_the_activation_and_restarts_nothing()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var root = Path.Combine(app, "install");
+        var logs = new List<string>();
+        var m = RootInstall(root, rootLauncher: false, activated: false, logs);
+        host.Start();
+
+        await m.ActivateSlotsAsync(() => null);
+        await m.ActivateSlotsAsync(() => null);
+
+        Assert.True(SlotActivation.IsOn(root));
+        Assert.True(m.SlotsOn);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Empty(processes.Started);
+        Assert.Contains(logs, l => l.StartsWith("slots turned on", StringComparison.Ordinal));
+    }
+
+    // Only a person turns slots on, and never during an install or a recorded update: refused, and nothing is written.
+    [Theory]
+    [InlineData("agent")]
+    [InlineData("update")]
+    [InlineData("install")]
+    [Trait("Category", "Network")]
+    public async Task Turning_slots_on_is_refused_for_an_agent_and_during_an_update_or_install(string why)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var root = Path.Combine(app, "install");
+        var m = RootInstall(root, rootLauncher: false, activated: false, []);
+        if (why == "update") { File.WriteAllText(Path.Combine(root, "update-txn.json"), "{}"); }
+        Directory.CreateDirectory(Path.Combine(root, "packages"));
+        using var install = why == "install"
+            ? new FileStream(Path.Combine(root, "packages", ".velopack_lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None) : null;
+
+        await Assert.ThrowsAsync<HostRefusedException>(() => m.ActivateSlotsAsync(() => why == "agent" ? "agent session" : null));
+
+        Assert.False(SlotActivation.IsOn(root));
+        Assert.False(File.Exists(Path.Combine(root, SlotActivation.FileName)));
+    }
     HostManager ActivatedInstall(string root)
     {
         var m = RootInstall(root, rootLauncher: true, activated: false, []);
