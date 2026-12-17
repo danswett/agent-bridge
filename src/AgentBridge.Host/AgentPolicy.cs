@@ -26,10 +26,13 @@ public sealed record AgentPolicy
     public bool LaunchEnabled { get; init; }
     // The fleet launch route (launch:fleet script credentials). Off until the owner sets agents.fleetLaunch.enabled in config.json; never read from a wire request (#2770).
     public bool FleetLaunchEnabled { get; init; }
-    // agents.endWhenIdle.enabled (#5650): the host ends a session launched with --end-when-idle once it is idle (EndWhenIdleService). Off by default.
+    // agents.endWhenIdle.enabled (#5650): the host ends a session launched with --end-when-idle once it is idle (EndWhenIdleService).
     public bool EndWhenIdleEnabled { get; init; }
     // Whether the person stated it: launched reviewers are ended when idle unless it is stated false (Chief S53 ruling, Dec 13).
     public bool EndWhenIdleSet { get; init; }
+    // The host's idle end, for --end-when-idle and reviewer sessions alike: on unless the person states agents.endWhenIdle.enabled false
+    // (Chief S54, Dec 16: an opt-in left off on a target host silently kept every --end-when-idle headless session alive).
+    public bool IdleEndOn => !EndWhenIdleSet || EndWhenIdleEnabled;
     // agents.headless.copilot (docs/design/session-adoption.md section 4): the person's switch that admits new headless
     // Copilot launches and adoptions on this host. On unless stated false (owner, Dec 15: headless is the default); turning it
     // off never strands an inbox-owned or adopting session.
