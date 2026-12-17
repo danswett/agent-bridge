@@ -49,6 +49,9 @@ name: Merge rule
 on:
   # Safe as a pull_request_target and workflow_run workflow because it never checks out, builds or
   # runs the pull request's code (above).
+  # GitHub runs a native stack's every member as if into the stack's base, so `main` here covers
+  # upper members based on the member below; the evaluator judges those only as a stack's way to
+  # main (merge queue design, §3.5, slice 4), and no other branch.
   pull_request_target: # zizmor: ignore[dangerous-triggers]
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited, labeled, unlabeled]

@@ -224,6 +224,11 @@ sealed record PullRequestFacts(
     RunFact? CodeQlCheck)
 {
     public string Title { get; init; } = "";
+    /// <summary>
+    /// The base a stack member lands on when its own base is another open pull request's head
+    /// (merge queue slice 4); null into the base directly. Set by the open-list reads only.
+    /// </summary>
+    public string? StackBase { get; init; }
     /// <summary>The description, read only with the head's checks (outcome_guard's statement).</summary>
     public string Body { get; init; } = "";
     public long? Whole { get; init; }
@@ -280,13 +285,13 @@ static class MergeRule
 
     /// <summary>
     /// The verdict on one pull request, or null when the rule doesn't apply (closed, or into
-    /// another branch). Failure is anything a person must act on; pending is what's on its way
+    /// another branch that is not a stack's way to it). Failure is anything a person must act on; pending is what's on its way
     /// (Copilot's review, CodeQL). Every missing piece is named, failures first, and a red main
     /// before them all. Error, when main's CI couldn't be read, fails it like failure.
     /// </summary>
     public static MergeVerdict? Evaluate(MergeRuleConfig config, MainFact main, PullRequestFacts pr)
     {
-        if (pr.State != "OPEN" || pr.BaseRef != config.Base)
+        if (pr.State != "OPEN" || (pr.StackBase ?? pr.BaseRef) != config.Base)
             return null;
         var sha = Short(pr.HeadSha);
         var failures = new List<string>();

@@ -15,9 +15,10 @@ static partial class MergeRuleCommand
     {
         var config = session.Config;
         var (prs, cut) = FetchOpen(session);
-        // The open list counts as complete only when it holds as many pull requests as GitHub says are open.
-        if (cut is null && OpenTotal(session) is var total && total != prs.Count)
-            cut = $"listed {prs.Count} of {total} open pull requests";
+        // The open list counts as complete only when it holds as many pull requests as GitHub says are open
+        // into the base (stack members above it, slice 4, aren't in that count).
+        if (cut is null && OpenTotal(session) is var total && total != prs.Count(p => p.StackBase is null))
+            cut = $"listed {prs.Count(p => p.StackBase is null)} of {total} open pull requests";
         var listed = prs.GroupBy(p => p.HeadSha.ToLowerInvariant())
             .ToDictionary(g => g.Key, g => g.Select(p => p.Number).Order().ToArray(), StringComparer.Ordinal);
         var verdicts = new List<object>();

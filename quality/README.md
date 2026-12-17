@@ -2106,8 +2106,15 @@ request falls back to the merge once), arming means "enqueue when ready", a queu
 `no` is dequeued (`dequeuePullRequest`) and the sweep includes queued ones. A native stack (REST
 `stacks?pull_request=N`) is judged by `arm-check --stack-json FILE --pr-json FILE...` and only its
 top is enqueued, once every open member passes; a lower member is never enqueued on its own.
+Slice 4: `merge-rule` judges a stack's upper member too (GitHub runs it as if into main), on its own
+diff against the member below; it judges no other non-main base. The ruleset update the owner
+applies is [`rulesets/main-merge-queue.json`](rulesets/main-merge-queue.json): today's ruleset plus
+the `merge_queue` rule. `merge-queue-report --pulls FILE --runs FILE --since TIMESTAMP` prints the
+design's §3.7 line offline from saved `gh api` output: hosted slots per PR (main's `ci.yml` push and
+`merge_group` jobs over PRs merged), receipts->green, enqueue->merged, merge->validated (squash
+merge to a green `ci.yml` push run) and batches (PRs up to each main push's head commit).
 
-A sweep reads only the first 50 open pull requests (oldest first); any beyond wait for their own
+A sweep reads only the first 100 open pull requests (oldest first); any beyond wait for their own
 event or a later sweep once older ones close. Runs may overlap: each pull request's event runs in
 its own concurrency group (`auto-arm-<number>`, cancel-in-progress false, so a later event queues
 rather than cancels an arming), and a sweep is one job judging pull requests one at a time in its

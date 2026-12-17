@@ -16,7 +16,9 @@ name: Auto arm
 # the App's token so the squash's push to main starts main's CI (GITHUB_TOKEN's events don't).
 #  - pull_request_target: the pull request changed; arm or disarm it.
 #  - workflow_run of Merge rule: a verdict may have turned green; sweep.
-#  - schedule, and workflow_dispatch without a number: sweep every open pull request into main.
+#  - schedule, and workflow_dispatch without a number: sweep every open pull request into main, and any queued.
+# A native stack's upper members start pull_request_target too: GitHub treats a stack member as
+# targeting the stack's base (main), whatever its own base (merge queue design, §3.5, slice 4).
 
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers]
@@ -167,14 +169,16 @@ jobs:
             workflow_dispatch) prs=$INPUT_PR ;;
           esac
           if [ -z "$prs" ]; then
-            # Same-repository pull requests that could arm (merge-rule green, ready) or must be checked to disarm (armed).
+            # Same-repository pull requests that could arm (merge-rule green, ready) or must be checked to disarm (armed),
+            # into main; and any in the queue, a stack's upper members too (their base is the member below), to dequeue.
             # shellcheck disable=SC2016 # $owner and $name are GraphQL variables, not shell expansions
             prs=$(gh api graphql -F owner="$owner" -F name="$name" -f query='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
-              pullRequests(states: OPEN, baseRefName: "main", first: 50, orderBy: {field: CREATED_AT, direction: ASC}) { nodes {
-                number isDraft isCrossRepository isInMergeQueue autoMergeRequest { enabledAt }
+              pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: ASC}) { nodes {
+                number baseRefName isDraft isCrossRepository isInMergeQueue autoMergeRequest { enabledAt }
                 commits(last: 1) { nodes { commit { status { context(name: "merge-rule") { state } } } } } } } } }' \
               --jq '.data.repository.pullRequests.nodes[] | select(.isCrossRepository | not)
-                | select(.isInMergeQueue or .autoMergeRequest != null or ((.isDraft | not) and .commits.nodes[0].commit.status.context.state == "SUCCESS")) | .number') || exit 1
+                | select(.isInMergeQueue or (.baseRefName == "main" and (.autoMergeRequest != null
+                  or ((.isDraft | not) and .commits.nodes[0].commit.status.context.state == "SUCCESS")))) | .number') || exit 1
           fi
           failed=0
           for pr in $prs; do

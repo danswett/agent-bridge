@@ -1,0 +1,8 @@
+{"Order":100,"Args":[],"Code":2,"Text":"merge-queue-report: usage:","Usage":[
+  "  merge-queue-report --pulls FILE --runs FILE --since TIMESTAMP",
+  "      Offline, one line (merge queue §3.7). FILE --pulls: array of merged PRs",
+  "      {number, mergedAt, mergeCommit, receiptAt, greenAt, enqueuedAt}; --runs: REST",
+  "      workflow runs (array or {workflow_runs}), each with a \"jobs\" count. Prints",
+  "      slots/PR, receipts->green, enqueue->merged, merge->validated and batches since",
+  "      TIMESTAMP; n/a where no sample. Exit 0, or 2 for usage or unreadable input."
+]}

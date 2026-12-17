@@ -233,7 +233,7 @@ static partial class MergeRuleCommand
 
     static string Fragment(bool checks) => """
         fragment pr on PullRequest {
-          number title state isDraft baseRefName headRefOid
+          number title state isDraft baseRefName headRefName isCrossRepository headRefOid
         """ + (checks ? " body" : "") + """
 
           labels(first: 100) { totalCount nodes { name } }
@@ -255,12 +255,14 @@ static partial class MergeRuleCommand
         }
         """;
 
+    // Every open pull request, not only those into the base: a stack member's base is the member
+    // below it, and FetchOpen keeps only those into the base or on a stack's way to it.
     static readonly string OpenQuery = Fragment(checks: false) + """
 
-        query($owner: String!, $name: String!, $base: String!, $cursor: String) {
+        query($owner: String!, $name: String!, $cursor: String) {
           rateLimit { cost remaining }
           repository(owner: $owner, name: $name) {
-            pullRequests(states: OPEN, baseRefName: $base, first: 25, after: $cursor, orderBy: { field: CREATED_AT, direction: ASC }) {
+            pullRequests(states: OPEN, first: 25, after: $cursor, orderBy: { field: CREATED_AT, direction: ASC }) {
               pageInfo { hasNextPage endCursor }
               nodes { ...pr }
             }
@@ -272,12 +274,12 @@ static partial class MergeRuleCommand
     // a head each, so a page of a hundred costs a point, where the full list is read twenty-five
     // to a page. Every pull request on the head is then read in full, one at a time.
     static readonly string LightQuery = """
-        query($owner: String!, $name: String!, $base: String!, $cursor: String) {
+        query($owner: String!, $name: String!, $cursor: String) {
           rateLimit { cost remaining }
           repository(owner: $owner, name: $name) {
-            pullRequests(states: OPEN, baseRefName: $base, first: 100, after: $cursor, orderBy: { field: CREATED_AT, direction: ASC }) {
+            pullRequests(states: OPEN, first: 100, after: $cursor, orderBy: { field: CREATED_AT, direction: ASC }) {
               pageInfo { hasNextPage endCursor }
-              nodes { number headRefOid }
+              nodes { number headRefOid headRefName baseRefName isCrossRepository }
             }
           }
         }
@@ -665,16 +667,18 @@ static partial class MergeRuleCommand
             if (!int.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out var n))
                 throw new ArgumentException($"--pr {number} is not a pull request number.");
             var one = FetchOne(session, n, checks: false, history: true, out var oneLight);
-            if (MergeRule.Evaluate(config, session.Main, one) is null)
+            // The open list says whether a pull request into another branch is a stack member (slice 4).
+            if (one.State == "OPEN")
+                (prs, listCut) = FetchOnHead(session, one.HeadSha, oneLight);
+            else
+                prs = [];
+            if (prs.FirstOrDefault(p => p.Number == n) is not { } self || MergeRule.Evaluate(config, session.Main, one with { StackBase = self.StackBase }) is null)
             {
                 output.WriteLine($"#{one.Number}: not judged ({one.State.ToLowerInvariant()}, into {one.BaseRef}).");
-                prs = [];
+                (prs, listCut) = ([], null);
             }
             else
-            {
-                (prs, listCut) = FetchOnHead(session, one.HeadSha, oneLight);
                 problems += Report(output, listCut);
-            }
         }
         else
         {
@@ -897,7 +901,7 @@ static partial class MergeRuleCommand
             return (light, verdict);
         try
         {
-            var full = FetchFull(session, light.Number);
+            var full = FetchFull(session, light);
             return (full, MergeRule.Evaluate(session.Config, session.Main, full));
         }
         catch (Exception e) when (IsReadFailure(e))
@@ -917,7 +921,7 @@ static partial class MergeRuleCommand
         {
             return (known, MergeRule.ReadError(known, e.Message));
         }
-        return Assess(session, light);
+        return Assess(session, light.BaseRef == known.BaseRef ? light with { StackBase = known.StackBase } : light);
     }
 
     /// <summary>
@@ -1809,12 +1813,14 @@ static partial class MergeRuleCommand
     /// <summary>
     /// The pull request with its head's checks, and the files of that same head: compare against
     /// the base, for the exact commit judged, not the pull request's files, which may already be
-    /// a newer push's.
+    /// a newer push's. A stack member's are its own, against the member below it.
     /// </summary>
-    static PullRequestFacts FetchFull(Session session, int number)
+    static PullRequestFacts FetchFull(Session session, PullRequestFacts light)
     {
-        var facts = FetchOne(session, number, checks: true, history: true);
-        var (files, complete, whole) = FilesOf(session, facts.HeadSha);
+        var facts = FetchOne(session, light.Number, checks: true, history: true);
+        if (facts.BaseRef == light.BaseRef)
+            facts = facts with { StackBase = light.StackBase };
+        var (files, complete, whole) = FilesOf(session, facts.HeadSha, facts.StackBase is null ? session.Config.Base : facts.BaseRef);
         return facts with { Files = files, FilesComplete = complete, Whole = whole };
     }
 
@@ -1823,12 +1829,13 @@ static partial class MergeRuleCommand
     /// request's own diff does. GitHub lists at most 300 files there, so 300 means "maybe more",
     /// which counts as incomplete, as a missing list does. Renamed files' old paths count too.
     /// </summary>
-    static (List<string> Files, bool Complete, long? Whole) FilesOf(Session session, string sha)
+    static (List<string> Files, bool Complete, long? Whole) FilesOf(Session session, string sha, string @base)
     {
-        if (session.FilesBySha.TryGetValue(sha, out var known))
+        var key = @base == session.Config.Base ? sha : $"{@base}...{sha}";
+        if (session.FilesBySha.TryGetValue(key, out var known))
             return known;
-        using var doc = session.Rest(ComparePath(session.Slug, session.Config.Base, sha));
-        return session.FilesBySha[sha] = CompareFiles(doc.RootElement);
+        using var doc = session.Rest(ComparePath(session.Slug, @base, sha));
+        return session.FilesBySha[key] = CompareFiles(doc.RootElement);
     }
 
     internal static string ComparePath(string slug, string @base, string sha) => $"repos/{slug}/compare/{Uri.EscapeDataString(@base)}...{sha}";
@@ -1863,16 +1870,17 @@ static partial class MergeRuleCommand
     /// <summary>
     /// The open list, light: no checks, files or receipt history (Assess reads them, where a read
     /// that fails becomes the head's error). A page that fails after others were read gives what
-    /// was read and the error, so the pull requests already known are still judged.
+    /// was read and the error, so the pull requests already known are still judged. Those into
+    /// another branch are kept only as stack members (StackBaseOf), with their StackBase.
     /// </summary>
     static (List<PullRequestFacts> Prs, string? Error) FetchOpen(Session session)
     {
         var (owner, name) = Split(session.Slug);
-        var prs = new List<PullRequestFacts>();
-        string? cursor = null;
+        var read = new List<(PullRequestFacts Pr, OpenLink Link)>();
+        string? cursor = null, error = null;
         do
         {
-            var variables = new Dictionary<string, object> { ["owner"] = owner, ["name"] = name, ["base"] = session.Config.Base };
+            var variables = new Dictionary<string, object> { ["owner"] = owner, ["name"] = name };
             if (cursor is not null)
                 variables["cursor"] = cursor;
             try
@@ -1880,17 +1888,49 @@ static partial class MergeRuleCommand
                 using var doc = session.GraphQL(OpenQuery, variables);
                 var page = doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequests");
                 foreach (var node in page.GetProperty("nodes").EnumerateArray())
-                    prs.Add(ParseFacts(node, session.Config));
+                    read.Add((ParseFacts(node, session.Config), OpenLink.Of(node)));
                 var info = page.GetProperty("pageInfo");
                 cursor = info.GetProperty("hasNextPage").GetBoolean() ? info.GetProperty("endCursor").GetString() : null;
             }
-            catch (Exception e) when (IsReadFailure(e) && prs.Count > 0)
+            catch (Exception e) when (IsReadFailure(e) && read.Count > 0)
             {
-                return (prs, e.Message);
+                (error, cursor) = (e.Message, null);
             }
         }
         while (cursor is not null);
-        return (prs, null);
+        var links = read.Select(r => r.Link).ToList();
+        var trunk = session.Config.Base;
+        return ([.. read.Select(r => r.Pr.BaseRef == trunk ? r.Pr
+            : !r.Link.Cross && StackBaseOf(r.Pr.BaseRef, links, trunk) is { } stack ? r.Pr with { StackBase = stack } : null).OfType<PullRequestFacts>()], error);
+    }
+
+    /// <summary>An open pull request's place in a chain of branches: its head and base names, and whether it is a fork's.</summary>
+    internal sealed record OpenLink(string Head, string Base, bool Cross)
+    {
+        public static OpenLink Of(JsonElement node) => new(
+            node.TryGetProperty("headRefName", out var head) && head.ValueKind == JsonValueKind.String ? head.GetString()! : "",
+            node.TryGetProperty("baseRefName", out var @base) && @base.ValueKind == JsonValueKind.String ? @base.GetString()! : "",
+            node.TryGetProperty("isCrossRepository", out var cross) && cross.ValueKind == JsonValueKind.True);
+    }
+
+    /// <summary>
+    /// The base a stack lands on (merge queue slice 4): from <paramref name="baseRef"/>, follow the
+    /// one open same-repository pull request whose head it is, to its base, until <paramref name="trunk"/>.
+    /// Null for the trunk itself, a branch no single such pull request has as its head (none, or
+    /// several), or a chain over ten deep: only a stack's way to the trunk is judged, no other branch.
+    /// </summary>
+    internal static string? StackBaseOf(string baseRef, IReadOnlyList<OpenLink> open, string trunk)
+    {
+        var at = baseRef;
+        for (var hop = 0; hop < 10 && at != trunk; hop++)
+        {
+            var below = at.Length == 0 ? [] : open.Where(l => !l.Cross && l.Head == at).Take(2).ToList();
+            if (below.Count != 1)
+                return null;
+            if ((at = below[0].Base) == trunk)
+                return trunk;
+        }
+        return null;
     }
 
     /// <summary>
@@ -1904,12 +1944,12 @@ static partial class MergeRuleCommand
     static (List<PullRequestFacts> Prs, string? Error) FetchOnHead(Session session, string head, PullRequestFacts? known)
     {
         var (owner, name) = Split(session.Slug);
-        var numbers = new List<int>();
+        var nodes = new List<(int Number, string Oid, OpenLink Link)>();
         string? error = null, cursor = null;
         var read = 0;
         do
         {
-            var variables = new Dictionary<string, object> { ["owner"] = owner, ["name"] = name, ["base"] = session.Config.Base };
+            var variables = new Dictionary<string, object> { ["owner"] = owner, ["name"] = name };
             if (cursor is not null)
                 variables["cursor"] = cursor;
             try
@@ -1919,8 +1959,7 @@ static partial class MergeRuleCommand
                 foreach (var node in page.GetProperty("nodes").EnumerateArray())
                 {
                     read++;
-                    if (SameSha(node.GetProperty("headRefOid").GetString() ?? "", head))
-                        numbers.Add(node.GetProperty("number").GetInt32());
+                    nodes.Add((node.GetProperty("number").GetInt32(), node.GetProperty("headRefOid").GetString() ?? "", OpenLink.Of(node)));
                 }
                 var info = page.GetProperty("pageInfo");
                 cursor = info.GetProperty("hasNextPage").GetBoolean() ? info.GetProperty("endCursor").GetString() : null;
@@ -1932,6 +1971,13 @@ static partial class MergeRuleCommand
             }
         }
         while (cursor is not null);
+        var trunk = session.Config.Base;
+        var links = nodes.Select(n => n.Link).ToList();
+        string? StackOf(string baseRef) => baseRef == trunk ? null : StackBaseOf(baseRef, links, trunk);
+        var numbers = nodes.Where(n => SameSha(n.Oid, head) && (n.Link.Base == trunk || (!n.Link.Cross && StackOf(n.Link.Base) is not null)))
+            .Select(n => n.Number).ToList();
+        if (known is not null)
+            known = known with { StackBase = StackOf(known.BaseRef) };
         var prs = new List<PullRequestFacts>();
         foreach (var number in numbers)
         {
@@ -1943,7 +1989,7 @@ static partial class MergeRuleCommand
             try
             {
                 FetchOne(session, number, checks: false, history: false, out var light);
-                prs.Add(light);
+                prs.Add(light with { StackBase = StackOf(light.BaseRef) });
             }
             catch (Exception e) when (IsReadFailure(e))
             {

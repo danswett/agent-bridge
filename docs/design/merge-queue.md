@@ -66,7 +66,9 @@ add one `merge_queue` rule:
 | `check_response_timeout_minutes` | 15 | Three times the five-minute target. A stuck check removes the PR instead of holding the queue |
 
 Only the owner or an admin edits the ruleset. Slice 4 asks for this through the Chief, as the exact JSON to append
-(`GET` the ruleset, add the rule, `PUT` it back unchanged otherwise).
+(`GET` the ruleset, add the rule, `PUT` it back unchanged otherwise). Built: `quality/rulesets/main-merge-queue.json`
+is `quality/ruleset-main.json` plus this rule; a test pins that, and that `quality-gate` (integration 15368) and
+`merge-rule` (App 5607979) stay required. The owner applies it (`PUT repos/{o}/{r}/rulesets/26510567`).
 
 ### 3.2 `quality-gate` on the group: R0-light
 
@@ -189,8 +191,11 @@ Slice 3 as built (`auto-arm.yml`, `ArmCheckCommand.cs`, `quality/auto-arm-snapsh
   An unreadable stack is judged alone (and is then refused, being stacked).
 - **Deviation.** A refused enqueue of a stack's top warns and fails the run instead of the REST stack merge: a
   stack lands only through the queue until that endpoint is proven live.
-- **Gap.** `merge-rule.yml` and auto-arm trigger on `branches: [main]`, so an upper member (based on a lane branch)
-  gets no `merge-rule` success or event of its own. Stack mode then fails closed; widening the trigger is slice 4's.
+- **Gap (resolved in slice 4).** `merge-rule.yml` and auto-arm trigger on `branches: [main]`. GitHub starts those
+  for every native stack member as if into the stack's base, so no trigger widens. The evaluator, which judged only
+  base `main`, now judges an open PR whose base is the head of another open PR whose chain ends at main
+  (`MergeRule.StackBase`), on its own diff, and no other non-main base. The auto-arm sweep reads every open PR (up to
+  100) and keeps base `main` or queued ones, so a stack is still judged from any member through `stacks?`.
 - **Live-only.** `mergeQueue` null with no rule; the App token accepted by enqueue and dequeue; the stacks
   `?pull_request=` filter and shape. Batch culprits (§3.6) did not fit: slice 3b (ownership intersection) and 3c
   (prefix R0 dispatch).
@@ -219,6 +224,13 @@ batches that becomes the normal case. Slice 3 teaches it a batch:
 
 The line reads: `MQ <tick>: slots/PR h=<n>; receipts->green p50 <m>m; enqueue->merged p50 <m>m p90 <m>m; merge->validated p50 <m>m; batches <n> (avg <k>)`.
 Until slice 4 is live, the report covers the same measures for direct merges, so the baseline is on record.
+
+**Slice 4 as built.** `merge-queue-report --pulls FILE --runs FILE --since TIMESTAMP` is a pure function over saved
+`gh api` output (merged PRs with `mergedAt`, `mergeCommit`, `enqueuedAt` or arm time and `receiptAt`/`greenAt`; Actions
+runs with a `jobs` count). It counts main's `ci.yml` push and `merge_group` jobs, groups PRs into batches by the
+main push whose head is a PR's squash commit, and prints the line above as `MQ <since>: ...; prs <n>`.
+Deviations: merge->validated is R0 only (the first green `ci.yml` push); R1 is deferred. No scheduled workflow: the
+Chief tick runs it.
 
 ## 4. Why not the alternatives
 
@@ -257,9 +269,11 @@ Until slice 4 is live, the report covers the same measures for direct merges, so
    merge, §3.4), dequeue on disarm, `arm-check` stack mode, and the snapshot query fields. Built (§3.5, "Slice 3 as
    built"). Revert-culprit batches (§3.6) did not fit: 3b names the one batch PR whose files meet the failing suite's
    ownership; 3c dispatches R0 on prefixes.
-4. **Report and switch-on.** `merge-queue-report`, this note's status set to Accepted, and the ruleset JSON for the
-   owner. Switch-on order: slices 1-3 merged and green; owner adds the rule; first enqueue watched by the lane (see
-   §8); the report runs from the next Chief tick on.
+4. **Report, stack coverage and switch-on.** `merge-queue-report`, merge-rule for stack members, and the ruleset
+   JSON for the owner. Built (§3.1, §3.5, §3.7). Status stays Proposed until the owner applies the rule.
+   Switch-on order: slices 1-4 merged and green; owner adds the rule; first enqueue watched by the lane (see §8);
+   the report runs from the next Chief tick on.
+5. **Batch-aware revert-culprit** (§3.6, the old 3b and 3c): ownership intersection, then R0 on prefixes.
 
 ## 7. What changes for people
 

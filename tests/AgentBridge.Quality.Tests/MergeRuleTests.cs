@@ -2115,6 +2115,58 @@ public partial class MergeRuleTests
             File.Delete(config);
         }
     }
+    // Merge queue slice 4: a native stack's upper member is based on the member below's head, not
+    // main. It is judged, against its own base, only when that chain of open pull requests reaches main.
+    [Theory]
+    [InlineData("lane-a", true)]
+    [InlineData("lane-x", false)]
+    public void A_stack_member_above_another_is_judged_on_its_own_diff_and_no_other_branch_is(string upperBase, bool judged)
+    {
+        static string Member(string json, string head, string @base)
+        {
+            var node = System.Text.Json.Nodes.JsonNode.Parse(json)!;
+            node["data"]!["repository"]!["pullRequest"]!["headRefName"] = head;
+            node["data"]!["repository"]!["pullRequest"]!["baseRefName"] = @base;
+            return node.ToJsonString();
+        }
+        var lower = Member(GraphQLPullRequest(Older, number: 7), "lane-a", "main");
+        var upper = Member(GraphQLPullRequest(Head, number: 42), "lane-b", upperBase);
+        var github = new FakeGitHub(upper, listed: [lower, upper], byNumber: new Dictionary<int, string> { [42] = upper, [7] = lower });
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post"], output, github, OnMain);
+
+            if (judged)
+            {
+                Assert.StartsWith(Head, Assert.Single(github.Posted), StringComparison.Ordinal);
+                Assert.Contains($"repos/danswett/agent-bridge/compare/lane-a...{Head}", github.RestPaths);
+                Assert.DoesNotContain($"repos/danswett/agent-bridge/compare/main...{Head}", github.RestPaths);
+            }
+            else
+            {
+                Assert.Empty(github.Posted);
+                Assert.Contains("#42: not judged (open, into lane-x).", output.ToString(), StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            File.Delete(config);
+        }
+    }
+
+    [Fact]
+    public void A_stack_base_is_reached_only_through_one_same_repository_pull_request_per_branch()
+    {
+        MergeRuleCommand.OpenLink L(string head, string @base, bool cross = false) => new(head, @base, cross);
+        Assert.Null(MergeRuleCommand.StackBaseOf("main", [L("a", "main")], "main"));
+        Assert.Equal("main", MergeRuleCommand.StackBaseOf("b", [L("a", "main"), L("b", "a")], "main"));
+        Assert.Null(MergeRuleCommand.StackBaseOf("a", [L("a", "main", cross: true)], "main"));
+        Assert.Null(MergeRuleCommand.StackBaseOf("a", [L("a", "main"), L("a", "other")], "main"));
+        Assert.Null(MergeRuleCommand.StackBaseOf("a", [L("a", "b"), L("b", "a")], "main"));
+        Assert.Null(MergeRuleCommand.StackBaseOf("", [L("", "main")], "main"));
+    }
 
     [Theory]
     [InlineData("--sha")]
@@ -4541,6 +4593,26 @@ public partial class MergeRuleTests
 
     // The merge-rule GitHub App (docs/merge-rule-app.md).
     const long MergeRuleAppId = 5607979;
+
+    // Merge queue slice 4: the update the owner applies to ruleset 26510567 is today's ruleset with
+    // only the merge_queue rule added (design §3.2), so both required checks and their apps stay.
+    [Fact]
+    public void The_proposed_merge_queue_ruleset_is_main_s_ruleset_plus_only_the_designed_merge_queue_rule()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var live = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(root, "quality", "ruleset-main.json")))!;
+        var proposed = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(root, "quality", "rulesets", "main-merge-queue.json")))!;
+        var rules = proposed["rules"]!.AsArray();
+        var queue = Assert.Single(rules, r => (string?)r!["type"] == "merge_queue")!;
+        Assert.True(System.Text.Json.Nodes.JsonNode.DeepEquals(System.Text.Json.Nodes.JsonNode.Parse(
+            """{"merge_method":"SQUASH","grouping_strategy":"HEADGREEN","max_entries_to_build":2,"max_entries_to_merge":5,"min_entries_to_merge":1,"min_entries_to_merge_wait_minutes":0,"check_response_timeout_minutes":15}"""),
+            queue["parameters"]));
+        rules.Remove(queue);
+        Assert.True(System.Text.Json.Nodes.JsonNode.DeepEquals(live, proposed));
+        var checks = rules.Single(r => (string?)r!["type"] == "required_status_checks")!["parameters"]!["required_status_checks"]!.AsArray()
+            .ToDictionary(c => (string)c!["context"]!, c => (long)c!["integration_id"]!);
+        Assert.Equal(new Dictionary<string, long> { ["quality-gate"] = 15368, ["merge-rule"] = MergeRuleAppId }, checks);
+    }
 
     // Reads the live repository, like CatalogTests: the ruleset must require only what something
     // posts, or every pull request waits forever; and nothing else may post merge-rule's name.

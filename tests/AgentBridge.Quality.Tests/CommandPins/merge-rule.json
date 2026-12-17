@@ -1,4 +1,4 @@
-{"Order":7,"Args":[],"Code":null,"Text":"merge-rule needs exactly one of --pr N, --sha SHA or --all.","Usage":[
+{"Order":7,"Args":[],"Code":null,"Text":"merge-rule needs exactly one of --pr N, --sha SHA, --all or --merge-group SHA.","Usage":[
   "  merge-rule (--pr N | --sha SHA | --all) [--slug OWNER/REPO] [--config FILE]",
   "             [--post] [--coalesce] [--force-sweep] [--head-lock] [--target-url URL] [--summary FILE] [--allow-non-main] [--if-changed]",
   "             [--plan FILE]",
@@ -20,5 +20,8 @@
   "      and after posting a success reads main again, judging the head again if main changed",
   "      meanwhile; after 3 such judgements it holds the head (pending) for a sweep instead.",
   "      --plan FILE (with --all, never --post) writes each open head's verdict for the main generation it",
-  "      read, and the publication manifest when that generation's checkpoint is identifiable; posts nothing."
+  "      read, and the publication manifest when that generation's checkpoint is identifiable; posts nothing.",
+  "  merge-rule --merge-group SHA --ref gh-readonly-queue/main/pr-N-SHA [--post] [--slug] [--target-url URL]",
+  "      Judges a merge-queue group: success on SHA only when every queued PR its commit carries is open",
+  "      with a current-generation merge-rule success on its own head; otherwise failure naming the PR."
 ]}
