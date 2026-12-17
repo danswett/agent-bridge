@@ -177,7 +177,7 @@ public class AutoArmWorkflowTests
     [InlineData("false", "CLEAN", true, "", "", "", true, "", "true true false")]
     [InlineData("false", "CLEAN", false, "", "", "dequeue", true, "#7 dequeued at " + Oid, "true true false")]
     [InlineData("true", "CLEAN", false, "", "", "dequeue disable", true, "disarmed at " + Oid, "true true false")]
-    [InlineData("false", "CLEAN", true, "", "", "enqueue merge", true, "#7 merged at " + Oid, "false true false", "GraphQL: not mergeable")]
+    [InlineData("false", "CLEAN", true, "", "", "enqueue", false, "::warning::#7 not enqueued at " + Oid, "false true false", "GraphQL: not mergeable")]
     [InlineData("false", "CLEAN", true, "", "", "enqueue", false, "(a stack's top) not enqueued at " + Oid, "false true true", "GraphQL: not mergeable")]
     public void It_merges_a_clean_head_arms_any_other_and_never_merges_without_arm_checks_yes(
         string armed, string state, bool yes, string enableError, string mergeError, string calls, bool succeeds, string logged, string queue = "", string enqueueError = "")

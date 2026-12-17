@@ -116,9 +116,10 @@ jobs:
             # With a merge queue, the ready pull request joins it; the queue's group build merges it.
             if [ "$queue" = true ]; then
               if err=$(gh api graphql -f id="$id" -f head="$head" -f query="$enqueue" 2>&1); then echo "#$pr enqueued at $head"; return 0; fi
-              # A stack's top merged alone would land on the member below it, not main: only the queue lands a stack.
+              # Only mergeQueue's absence (the snapshot) selects the direct merge, never an error: the rule requires
+              # the queue, and a stack's top merged alone would land on the member below it, not main.
               [ "$stacked" = true ] && { echo "::warning::#$pr (a stack's top) not enqueued at $head: $err"; return 1; }
-              echo "#$pr not enqueued at $head, merging: $err"
+              echo "::warning::#$pr not enqueued at $head: $err"; return 1
             fi
             if err=$(gh api graphql -f id="$id" -f head="$head" -f query="$merge" 2>&1); then echo "#$pr merged at $head"
             else echo "::warning::#$pr not merged at $head: $err"; fi
