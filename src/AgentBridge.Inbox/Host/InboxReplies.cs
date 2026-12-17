@@ -14,7 +14,8 @@ namespace AgentBridge.Inbox.Host;
 // - the request key is the operation id and its own sender stream (epoch 1, sequence 1), so a retry finds the same operation and reports
 //   its receipt instead of admitting again; ordering across replies is the store's admission order, which the keeper drains in;
 // - the destination is the logical session, successor allowed, so a relaunched or adopted incarnation still receives it;
-// - every reply is a next-turn append, urgent when the host's lane scheduler marked it (ReplyRequest.Urgent), so an adapter that can steer
+// - every reply is a next-turn append, urgent when a person (the owner) sent it or the host granted an agent's urgent the way its typed
+//   lane would (ReplyRequest.Urgent; steering contract §2, §4b), so an adapter that can steer
 //   takes it into a running turn; a console box clear is unsupported here. Attachments come only as files the host
 //   already staged (HostInboxDelivery): the payload is then an InboxPrompt body naming them, and a request with attachments but none is refused;
 // - delivered means the runtime ingested it (runtime-ingested or later, inbox-contract §1); provider admission (the runtime API took the
@@ -40,7 +41,7 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
             ? new Origin(OriginKind.Agent, peer ?? "local", agent.Id) : new Origin(OriginKind.Person, peer ?? "local", null);
         var now = clock();
         var envelope = Envelope.Create(new(1, key, account, new(request.Id, AddressMode.SuccessorAllowed, null), key, 1, 1, Verb.Append,
-            request.Urgent ? MessageClass.Urgent : MessageClass.Normal, Schedule.NextTurn, null, null, null, attached == 0 ? "text/plain" : InboxPrompt.ContentType, bytes.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)),
+            request.Urgent || origin.Kind == OriginKind.Person ? MessageClass.Urgent : MessageClass.Normal, Schedule.NextTurn, null, null, null, attached == 0 ? "text/plain" : InboxPrompt.ContentType, bytes.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)),
             bytes, now, null, key.ToString("D"), null, null), origin);
         if (Envelope.Validate(envelope, account, now) is { } invalid) { return Refused(invalid); }
         var (receipt, refused) = inbox.Admit(envelope);
@@ -54,8 +55,10 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
     }
 
     // Everything its sender set matches but when it was made, which a later envelope always changes. Another sender, destination or text is not.
+    // Nor is its class: the host decides urgency, and a retry after a lapsed grant, a restart or an upgrade may decide again. A retry admits
+    // nothing, so it gets the first operation's receipt and the class the first was admitted with stands.
     static bool IsRetry(InboxStore inbox, Envelope env) => inbox.Sent(env.Fields.OperationId) is { } first && first.Origin == env.Origin &&
-        first.Fields with { CreatedAt = default } == env.Fields with { CreatedAt = default, Payload = default };
+        first.Fields with { CreatedAt = default, Class = default } == env.Fields with { CreatedAt = default, Payload = default, Class = default };
 
     static ReplyResult Map(Receipt receipt) => receipt switch
     {

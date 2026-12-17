@@ -30,7 +30,7 @@ public sealed partial class AgentLiteDeliveryTests
         Action<ReplyRequest>? taken = null) =>
         new([gate ?? new ForcedAskGate(f)], f, f, f, f.Log.Add, f.Clock, _ => fence ?? (() => true), () => f.Account)
         {
-            Composition = lane, InputOwnership = owners ?? new InboxOwned(Target), Drivers = drivers,
+            Composition = lane, InputOwnership = owners ?? new InboxOwned(Target), Drivers = drivers, Receiver = new(new string('a', 32), "profile"),
             InboxReply = (mail, peer, _) => { routed.Add((mail, peer)); taken?.Invoke(mail); return Task.FromResult(new ReplyResult(says, "why")); },
         };
 
@@ -251,5 +251,63 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.Empty(routed);
         Assert.True(result.Typed);
         Assert.Single(f.Typed);
+    }
+
+    // Steering contract §2: an agent's urgent to an inbox-owned session is granted or not exactly as the typed lane decides it, before the
+    // append. Granted is an urgent append; no capability is normal mail; a missing reason or no lane is refused, as typed; normal stays normal.
+    // A retry is the same append (the inbox knows a retry by everything its sender set), never a second decision.
+    [Theory]
+    [InlineData("granted", true, null)]
+    [InlineData("no-capability", false, null)]
+    [InlineData("missing-reason", null, "priorityRefused")]
+    [InlineData("no-lane", null, "urgent-unavailable")]
+    [InlineData("normal", false, null)]
+    public async Task An_agents_urgent_inbox_mail_is_urgent_only_when_the_typed_lane_would_grant_it(string how, bool? urgent, string? refused)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = how == "no-lane" ? null : Composition(f);
+        if (how == "granted")
+        {
+            Assert.IsType<PriorityCapability>(lane!.ChangePriority("priority.issue", System.Text.Json.JsonSerializer.SerializeToElement(
+                new { principal = "SENDER/sess-9", hourly = 1, minutes = 60 }), () => "acct", new(new string('a', 32), "profile"), () => true));
+        }
+        var routed = new List<(ReplyRequest Mail, string? Peer)>();
+        var deliver = InboxDeliver(f, routed, lane: lane);
+        var envelope = how == "normal" ? Envelope("hi") : Envelope("hi") with
+            { RequestedPriority = "urgent", PriorityReason = how == "missing-reason" ? null : "stop stale work" };
+
+        var result = await deliver.DeliverAsync(envelope, "hi", default);
+        await deliver.DeliverAsync(envelope, "hi", default);
+
+        if (refused is not null)
+        {
+            Assert.Equal((false, refused), (result.Typed, result.Code));
+            Assert.Empty(routed);
+            return;
+        }
+        Assert.Equal(2, routed.Count);
+        Assert.All(routed, r => Assert.Equal(urgent, r.Mail.Urgent));
+        Assert.Empty(f.Typed);
+    }
+
+    // A retry reuses the first decision only while its grant is current: revoked since, the retry is a recorded demotion to normal mail.
+    [Fact]
+    public async Task A_retry_after_the_urgent_grant_is_revoked_is_normal_mail()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var receiver = new AgentBridge.Host.Fleet.Grants.GrantAudience(new string('a', 32), "profile");
+        var cap = Assert.IsType<PriorityCapability>(lane.ChangePriority("priority.issue", System.Text.Json.JsonSerializer.SerializeToElement(
+            new { principal = "SENDER/sess-9", hourly = 1, minutes = 60 }), () => "acct", receiver, () => true));
+        var routed = new List<(ReplyRequest Mail, string? Peer)>();
+        var deliver = InboxDeliver(f, routed, lane: lane);
+        var envelope = Envelope("hi") with { RequestedPriority = "urgent", PriorityReason = "stop stale work" };
+
+        await deliver.DeliverAsync(envelope, "hi", default);
+        lane.ChangePriority("priority.revoke", System.Text.Json.JsonSerializer.SerializeToElement(new { id = cap.Id }), () => "acct", receiver, () => true);
+        await deliver.DeliverAsync(envelope, "hi", default);
+        await deliver.DeliverAsync(envelope, "hi", default);
+
+        Assert.Equal([true, false, false], routed.Select(r => r.Mail.Urgent));
     }
 }

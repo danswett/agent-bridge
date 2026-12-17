@@ -70,6 +70,8 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal(AnswerOutcome.Queued, (await delivery.DeliverFirstPromptAsync(launch, "s1", default))!.Outcome);
         var origin = inbox.OrCreate()!.Load(launch)!.Origin;
         Assert.Equal((kind, sender), (origin.Kind, origin.Session));
+        // Urgent either way: the keeper sweeps urgent first, so an owner's (urgent) reply never runs before the launch's instructions.
+        Assert.Equal(AgentBridge.Inbox.Contract.MessageClass.Urgent, inbox.OrCreate()!.Load(launch)!.Fields.Class);
     }
 
     // The prompt belongs to the account it launched under: signed out or signed in as another, it waits (busy) and goes nowhere else.

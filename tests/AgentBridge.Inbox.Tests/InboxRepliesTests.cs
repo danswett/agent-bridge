@@ -38,13 +38,11 @@ public sealed class InboxRepliesTests : IDisposable
         Assert.Equal([id], store!.Outbox(0).Select(o => o.Op).Distinct());
         var sent = store.Load(id)!;
         Assert.Equal(request.Text, Encoding.UTF8.GetString(sent.Fields.Payload.Span));
-        Assert.Equal((Verb.Append, Schedule.NextTurn, MessageClass.Normal), (sent.Fields.Verb, sent.Fields.Schedule, sent.Fields.Class));
-        var urgent = Request() with { Urgent = true }; // the lane scheduler's urgent mail, which a steering adapter takes into a running turn
-        await replies.ReplyAsync(urgent, "phone", default);
-        Assert.Equal(MessageClass.Urgent, store.Load(Guid.Parse(urgent.Request))!.Fields.Class);
+        // Owner mail is urgent whatever its class (steering contract §4b), so a steering adapter takes it into a running turn.
+        Assert.Equal((Verb.Append, Schedule.NextTurn, MessageClass.Urgent), (sent.Fields.Verb, sent.Fields.Schedule, sent.Fields.Class));
         Assert.Equal(new Destination("ls", AddressMode.SuccessorAllowed, null), sent.Fields.Destination);
         Assert.Equal(new Origin(OriginKind.Person, "phone", null), sent.Origin);
-        Assert.Equal(["ls", "ls", "ls"], woken);
+        Assert.Equal(["ls", "ls"], woken);
     }
 
     // Attachments the host staged go as an InboxPrompt body naming them, words optional; the files must be the request's, one for one.
@@ -72,6 +70,14 @@ public sealed class InboxRepliesTests : IDisposable
 
         Assert.Equal(AnswerOutcome.Queued, (await replies.ReplyAsync(mail, null, default)).Outcome);
         Assert.Equal(new Origin(OriginKind.Agent, "local", "agent-b"), store!.Load(Guid.Parse(mail.Request))!.Origin);
+        // An agent's mail is normal unless the host granted its urgent as the typed lane would (steering contract §2).
+        Assert.Equal(MessageClass.Normal, store.Load(Guid.Parse(mail.Request))!.Fields.Class);
+        var urgent = Request("now") with { Sender = new DeliverySender("agent-b"), Urgent = true };
+        await replies.ReplyAsync(urgent, null, default);
+        Assert.Equal(MessageClass.Urgent, store.Load(Guid.Parse(urgent.Request))!.Fields.Class);
+        // A retry the host decided again (a grant lapsed, a restart) is still a retry: the first receipt, the first class.
+        Assert.Equal(AnswerOutcome.Queued, (await replies.ReplyAsync(urgent with { Urgent = false }, null, default)).Outcome);
+        Assert.Equal(MessageClass.Urgent, store.Load(Guid.Parse(urgent.Request))!.Fields.Class);
     }
 
     // The keeper delivers it; a retry then reports what the keeper's drain recorded. Only runtime ingestion is delivered (inbox-contract §1):
