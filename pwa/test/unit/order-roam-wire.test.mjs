@@ -11,6 +11,7 @@ class MemoryStorage {
   map = new Map();
   getItem(k) { return this.map.has(k) ? this.map.get(k) : null; }
   setItem(k, v) { this.map.set(k, String(v)); }
+  removeItem(k) { this.map.delete(k); }
 }
 const entry = (id, n) => ({ hostId: 'h1', session: { id, title: id, updatedAt: `2026-11-01T12:00:${String(n).padStart(2, '0')}.000Z` } });
 const key = (id) => orderKey('h1', id);
@@ -142,8 +143,10 @@ test('turning it off or signing out forgets this account\'s key and floors, and 
 test('each account has its own order and switch: another signing in here uploads none of the first', async () => {
   const relay = server();
   const storage = new MemoryStorage();
-  storage.setItem('agent-bridge.app.order', JSON.stringify({ groupRecords: { groups: { g0: { value: 'Legacy', counter: 1, device: 'x' } } } }));
-  const a = device(relay, { storage, account: 'alice' });
+  new SessionOrder({ storage }).createGroup('Legacy');
+  const a = device(server(), { storage, account: 'alice' });
+  assert.deepEqual(a.order.groups.map((g) => g.name), ['Legacy'], 'the first account adopts the order kept before accounts');
+  assert.equal(storage.getItem('agent-bridge.app.order'), null, 'once: no other account can adopt it');
   await a.roaming.connected(where);
   const secret = a.order.createGroup('Private');
   a.order.setGroup(key('b'), secret);
@@ -169,7 +172,7 @@ test('each account has its own order and switch: another signing in here uploads
 
   const again = device(server(), { storage, account: 'alice', on: false });
   assert.equal(again.roaming.enabled, true, 'its own switch, still on');
-  assert.deepEqual(again.order.groups, [{ id: secret, name: 'Private' }]);
+  assert.deepEqual(again.order.groups.map((g) => g.name).sort(), ['Legacy', 'Private']);
   assert.equal(again.order.groupFor(key('b')), secret);
 });
 
