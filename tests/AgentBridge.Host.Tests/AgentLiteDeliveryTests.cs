@@ -2673,7 +2673,8 @@ public sealed partial class AgentLiteDeliveryTests
     [Fact]
     public async Task A_composer_with_words_in_it_is_refused_and_nothing_is_typed()
     {
-        var f = new Fixture { Rows = [.. EmptyBox.Take(3), "\u2503 half a thought", .. EmptyBox.Skip(4)] }; f.Launch(LaunchProtocol.Ask);
+        // With words in it the footer lists "@ files" in place of the commands (1.0.128, seen live).
+        var f = new Fixture { Rows = [.. EmptyBox.Take(3), "\u2503 half a thought", EmptyBox[4], " \u2190 open sidebar \u00B7 Interactive \u00B7 Allow All \u00B7 @ files \u00B7 # issues"] }; f.Launch(LaunchProtocol.Ask);
         Assert.Equal(new LiteDelivery(false, "composerNotEmpty"), await Send(f));
         Assert.Empty(f.Typed);
     }
