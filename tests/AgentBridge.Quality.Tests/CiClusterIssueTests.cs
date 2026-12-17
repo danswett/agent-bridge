@@ -95,6 +95,11 @@ public sealed class CiClusterIssueTests
         Assert.Contains("ci-cluster: coverage incomplete: PR #1 run 100 has no test-hang-ubuntu-latest-1.", missing.Run(), StringComparison.Ordinal);
         Assert.Empty(missing.Writes);
 
+        var withheld = Quiet();
+        withheld.Zips[$"repos/{Repo}/actions/artifacts/101/zip"] = CiClusterTrxTests.ZipOf(a => CiClusterTrxTests.Write(a, "trx/not-published-1.trx", "<NotPublished />"));
+        Assert.Contains("ci-cluster: coverage incomplete: PR #1 run 100 test-hang-ubuntu-latest-1 not read.", withheld.Run(), StringComparison.Ordinal);
+        Assert.Empty(withheld.Writes);
+
         var unread = Quiet();
         unread.Zips.Clear();
         Assert.Contains("::warning::", unread.Run(), StringComparison.Ordinal);

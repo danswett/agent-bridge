@@ -2274,7 +2274,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   `actions: read`, and writes only issues and comments (`issues` and `pull-requests: write`). The native `ci-cluster` command reads the open pull requests and
   their head's checks in GraphQL pages (most recently updated first, at most 5 of 100 pull requests, and 5 of 100 checks each), keeps the non-draft,
   auto-merge-armed ones' failed `product (OS, K/N)` checks completed in the last 3 hours, and names each shard's failed
-  tests from its `test-hang-OS-K` artifact (a missing or expired artifact names none and is unread coverage). A test failing on 2 or more of
+  tests from its `test-hang-OS-K` artifact (a missing or expired artifact, or one withholding a TRX as `NotPublished`, names none and is unread coverage). A test failing on 2 or more of
   those pull requests is a cluster, classified against main's newest 10 completed ci.yml push runs, newest first. In each
   run a test's outcome is its worst across every shard: every `coverage-OS-K` TRX is read (`test-hang-OS-K` where a shard has
   no coverage), a failure kept beside a passing retry in a green run counts as non-green, and the run counts as
