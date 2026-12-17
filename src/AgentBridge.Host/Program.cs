@@ -1038,6 +1038,7 @@ async Task<int> ServeAsync(HostHandover handover)
         SignInDevices = self => PersonDevices.View(personRoster, rosterAccount(), self),
         Manage = manage,
         Diagnostics = diagnostics,
+        Thumbnails = OperatingSystem.IsWindows() && attachments is { } staged ? new AttachmentThumbnails(staged.StagingRoot, new WicThumbnailCodec(), Log) : null,
         LiteReceiver = new AgentBridge.Host.Lite.LiteReceiver(liteMode, liteDeliver, log: Log)
         { ClaimReply = (reply, marker, replay) => replyMarkers.Claim(marker, reply, source.ProcessOf, replay),
             AuthenticatedActivity = recentFleetActivity.Observe },
@@ -1383,7 +1384,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
                 committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))),
-            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads)), Log); }
+            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels)), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);
