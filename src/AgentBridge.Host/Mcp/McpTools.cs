@@ -190,7 +190,7 @@ public static class McpTools
         var data = new FleetLaunchInput(1, id, Guid.Empty, (string?)options["name"] ?? $"MCP {id:D}",
             (string?)options["workspace"] ?? "", (string)options["agent"]!, Target: machine, Model: role is null ? (string?)options["model"] : role.Model,
             LaunchProfile: (string?)options["profile"], Effort: effort, Context: context, Permissions: permissions, Prompt: prompt,
-            DisplayRole: role?.Kind, Headless: headless ? true : null, Resume: (string?)options["resume"]);
+            DisplayRole: role?.Kind, Headless: headless ? true : null, Resume: (string?)options["resume"], Replaces: (string?)options["replaces"]);
         var answer = new JsonObject { ["request"] = request, ["launch_request"] = id.ToString("D"), ["registered"] = false };
         if (machine is not null) { answer["machine"] = machine; }
         FleetLaunchReceipt Read(JsonElement wire)

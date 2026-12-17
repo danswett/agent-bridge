@@ -219,6 +219,9 @@ public sealed record LaunchRequest
     public string? SeatRole { get; init; }
     [JsonIgnore]
     public string? SeatClass { get; init; }
+    // The exact full session id a fleet launch replaces (roster replaces); in process only, like SeatRole.
+    [JsonIgnore]
+    public string? Replaces { get; init; }
 }
 
 // Session: the session's id, once known (always with started). Launched: what it was started

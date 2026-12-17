@@ -30,6 +30,7 @@ goes to stderr. `launches status|list` are unchanged and keep their own output
 | `grants list [--json] [--machine <node id>]` | Person, or the agent for its own subject | Receiver-side counters and state; read only, never acts |
 | `fleet launch --grant <id> [--target <node id>] --request <uuid> ...` | Agent subject | Launch under a grant, local or remote |
 | `fleet launch --request <uuid> --agent <id> --resume <session id> [--target <node id>] ...` | Agent subject | Reopen a stored session in its own folder, local or remote (no grant, no `--workspace`; owner, Dec 15) |
+| `fleet launch ... --replaces <session id>` | Agent subject | Record on the roster the exact session (canonical id, never a name) this new launch replaces; refused with `--resume` ([roster.md](../protocol/roster.md), Replaced session) |
 | `fleet end [--grant <id>] --session <session-id> [--target <node id>] --request <uuid> [--force] [--chief-override]` | Agent subject | Stop any session on this or another host of the account (no `--grant`; `--force` for a working one), or under a grant |
 | `launches status --request <uuid> --json` | Same user | Existing read of an outcome ([host-launch.md](../host-launch.md), #3533); wrappers always pass `--json` |
 

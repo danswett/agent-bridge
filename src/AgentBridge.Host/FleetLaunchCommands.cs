@@ -218,7 +218,7 @@ public static class FleetLaunchCommands
                 if (value.Length == 0 || value.Contains('\0')) { Invalid(); }
                 promptFile = value;
             }
-            else if (flag is "--request" or "--grant" or "--target" or "--name" or "--workspace" or "--agent" or "--resume"
+            else if (flag is "--request" or "--grant" or "--target" or "--name" or "--workspace" or "--agent" or "--resume" or "--replaces"
                 or "--model" or "--launch-profile" or "--effort" or "--context" or "--permissions" or "--prompt" or "--display-role" or "--claim")
             { values.Add(flag switch { "--launch-profile" => "launchProfile", "--display-role" => "displayRole", _ => flag[2..] }, value); }
             else { Invalid(); }

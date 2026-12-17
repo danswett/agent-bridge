@@ -22,7 +22,9 @@ public sealed record FleetLaunchInput(int Version, Guid Request, Guid Grant, str
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Headless = null,
     // A stored session to reopen in its own folder (owner, Dec 15, Phase 1): ungranted only; no workspace, fleet name, role or end-when-idle.
     // Refused only while it is live. Omitted when null, so a launch without one binds and serializes exactly as before.
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Resume = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Resume = null,
+    // The exact full session id this launch replaces, recorded on the roster; never a name, and never with resume. Omitted when null.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Replaces = null);
 public sealed record FleetLaunchReceipt(Guid Request, Guid Grant, long Generation, LaunchResult Result, string? Permissions,
     bool Registered, GrantUsage? Usage, GrantCaps? Caps, string? Reason = null)
 {
@@ -92,6 +94,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             || !LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal) || input.Permissions is not (null or "ask" or "allowAll")
             || new[] { input.Model, input.Effort, input.Context }.Any(v => v is not null && !LaunchProtocol.IsTuning(v))
             || input.LaunchProfile is not null && !Identity.IsValidProfile(input.LaunchProfile)
+            || input.Replaces is not null && (!FleetSessionId.IsCanonical(input.Replaces) || input.Resume is not null)
             || input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null
             || input.SeatRole is not null && (!LaunchProtocol.IsRole(input.SeatRole) || input.DisplayRole is null)
             || input.Headless is not null && (input.Headless != true || input.Grant != Guid.Empty || input.Agent != "copilot" || input.Isolated
@@ -141,7 +144,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
                 Profile = input.Agent == "agency" ? input.LaunchProfile : null, Permissions = input.Permissions ?? "ask", Prompt = input.Prompt,
                 DisplayRole = input.DisplayRole, Claim = input.Claim, EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline,
                 FollowingDeadline = input.FollowingDeadline, SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole,
-                Headless = input.Headless } };
+                Headless = input.Headless, Replaces = input.Replaces } };
         }
         var old = counters.Lookup(input.Grant, input.Request, subject, context.Binding);
         if (old.Problem == GrantCounterProblem.Duplicate) { return context with { Replay = Recorded(context, old) }; }
@@ -166,7 +169,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             Context = effective.Context, Profile = input.Agent == "agency" ? effective.Profile : null,
             Permissions = effective.Permission, Prompt = input.Prompt, DisplayRole = input.DisplayRole, Claim = input.Claim,
             EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline, FollowingDeadline = input.FollowingDeadline,
-            SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole } };
+            SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole, Replaces = input.Replaces } };
     }
     // Unknown or the same live process keeps the slot; an unconfirmed start was never tracked, so it never frees one.
     void ReleaseEndedWorkers()
