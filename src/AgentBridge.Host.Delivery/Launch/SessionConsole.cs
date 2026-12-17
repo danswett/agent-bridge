@@ -24,7 +24,7 @@ internal static class SessionConsole
     }
 
     public static async Task<Started> ExchangeAsync(NamedPipeServerStream pipe, ConsoleStartup.Plan plan, Action<Started> register, CancellationToken exited, SemaphoreSlim? creation = null,
-        Func<string?>? stillFresh = null)
+        Func<CancellationToken, Task<string?>>? lapsed = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(exited);
         deadline.CancelAfter(TimeSpan.FromSeconds(30));
@@ -41,7 +41,8 @@ internal static class SessionConsole
             started = JsonSerializer.Deserialize<Started>(reply) ?? throw new IOException("The session console returned no client identity.");
             if (started.ProcessId <= 0 || started.StartedAt == default) { throw new IOException("The session console returned no client identity."); }
             // The last look, the agent created but not resumed: a lapse is told the console, which ends it unrun; nothing is registered.
-            if (stillFresh?.Invoke() is { } late) { try { await writer.WriteLineAsync("lapsed".AsMemory(), deadline.Token); } catch (Exception w) when (w is IOException or OperationCanceledException) { } throw new StartLapsedException(late); }
+            // A re-prove here (#7492) holds creation for at most one challenge window.
+            if (lapsed is not null && await lapsed(deadline.Token) is { } late) { try { await writer.WriteLineAsync("lapsed".AsMemory(), deadline.Token); } catch (Exception w) when (w is IOException or OperationCanceledException) { } throw new StartLapsedException(late); }
             register(started);
         }
         finally { creation?.Release(); }

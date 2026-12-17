@@ -185,6 +185,16 @@ public sealed class MachineDiagnosisViewModel : Observable
     // sent as null is refused here rather than read as a snapshot that throws when shown.
     static bool Whole(DiagnosticsSnapshot s) => s.Readiness.Agents.All(a => a is not null);
 
+    // One line, as the PWA's (pwa/js/diagnostics.js); counts are since the host started.
+    internal static string RosterLine(DiagnosticsRoster r)
+    {
+        static string Ms(long? v) => v is { } n ? $"p95 {Math.Max(0, n)}ms" : "p95 -";
+        static string N(long? v) => v is { } n ? $"{Math.Max(0, n)}" : "-";
+        return $"roster: since {At(r.Since)}; reads {N(r.Reads)} ({N(r.ReadMisses)} missed, {Ms(r.ReadP95Ms)}); "
+            + $"fleet.list {N(r.ListCalls)} ({N(r.ListFailed)} failed, {N(r.ListSlow)} slow, {Ms(r.ListP95Ms)}); fleet.find {N(r.FindCalls)} ({Ms(r.FindP95Ms)}); "
+            + $"refused {N(r.Refused)}; published {N(r.Published)} ({Ms(r.PublishP95Ms)}); "
+            + $"machines {N(r.Machines)} ({N(r.Online)} online); stale max {(r.StaleMaxS is { } s ? $"{Math.Max(0, s)}s" : "-")}";
+    }
     // The plain text shown for review and copied after it, as the PWA's (pwa/js/diagnostics.js):
     // times in Pacific, as everything this project shows; the wire keeps them in UTC.
     internal static string Format(DiagnosticsSnapshot d, string name)
@@ -211,6 +221,7 @@ public sealed class MachineDiagnosisViewModel : Observable
             lines.Add($"  {Code(a.Id)} {Version(a.Version, a.VersionMissing)}: installation {Code(a.Installation)}, versionCheck {Code(a.VersionCheck)}, hooks {Code(a.Hooks)}, "
                 + $"authentication {Code(a.Authentication)}, activation {Code(a.Activation)}{(a.LastHookHandledAt is { } h ? $", last hook {At(h)}" : "")}");
         }
+        if (d.Roster is { } roster) { lines.Add(RosterLine(roster)); }
         var j = d.Journal;
         if (j.Missing is { } jm)
         {
