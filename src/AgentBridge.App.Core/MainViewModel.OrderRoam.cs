@@ -1,0 +1,23 @@
+namespace AgentBridge.App.Core;
+
+// Your order roams (#759 W4): Settings' switch turns it on, what arrives is drawn once the list is quiet
+// (Release, in MainViewModel.Order.cs), and App.xaml.cs hands it the relay link.
+public sealed partial class MainViewModel
+{
+    OrderRoaming? roaming;
+
+    public OrderRoaming Roaming
+    {
+        get
+        {
+            if (roaming is not null) { return roaming; }
+            var made = roaming = new OrderRoaming(Order, Time, () => !Held, () => Rearrange(), then => AfterEvents(then));
+            if (Settings is { } s)
+            {
+                made.SetEnabled(s.SyncOrder);
+                s.PreferencesChanged += () => made.SetEnabled(s.SyncOrder);
+            }
+            return made;
+        }
+    }
+}

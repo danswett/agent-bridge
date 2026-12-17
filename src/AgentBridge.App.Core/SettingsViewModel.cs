@@ -683,6 +683,7 @@ public sealed partial class SettingsViewModel : Observable
     }
     public bool Toasts { get => prefs().Toasts; set { if (value != Toasts) { Save(prefs() with { Toasts = value }); } } }
     public bool FinishedToasts { get => prefs().FinishedToasts; set { if (value != FinishedToasts) { Save(prefs() with { FinishedToasts = value }); } } }
+    public bool SyncOrder { get => prefs().SyncOrder; set { if (value != SyncOrder) { Save(prefs() with { SyncOrder = value }); } } }
     public bool Prereleases
     {
         get => prefs().Prereleases;

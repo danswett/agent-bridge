@@ -539,6 +539,7 @@ public partial class App : Application
             var watch = new LocalAccountWatch(local.Status, local.State == LinkState.Connected);
             local.Changed += () => { if (watch.Next(local.Status, local.State == LinkState.Connected)) { link.Poke(); } };
             fleet = new Fleet(link, main, ui, remote);
+            main.Roaming.Follow(link, identity.Key);
             fleet.Start();
         });
     }
