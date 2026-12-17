@@ -113,8 +113,10 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         state,
                         since,
                         wait = relaySupportsWait && form is not null ? new { kind = RosterWait.Form, since }
-                            // A tool-permission prompt on a waiting row (cut 14, #5728): its own kind, only where the relay and every reader take it.
-                            : relaySupportsWait && relaySupportsWaitKinds && state == "waiting" && s.Question is { Kind: QuestionKind.Approval } approval
+                            // A tool-permission prompt on a waiting session (cut 14, #5728): its own kind, only where the relay and every reader take it.
+                            // The session's own status, not the published state: an errored one reads "waiting" to a relay without lane errors.
+                            : relaySupportsWait && relaySupportsWaitKinds && s.Status == SessionStatus.Waiting && state == "waiting"
+                                && s.Question is { Kind: QuestionKind.Approval } approval
                             ? new { kind = RosterWait.Approval, since = approval.AskedAt } : null,
                         laneHold = relaySupportsLaneHold && s.QueueDeferral is { Reason: "composerNotEmpty", DraftBlocked: true } draft
                             ? new { kind = RosterLaneHold.Draft, since = draft.Since } : null,

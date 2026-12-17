@@ -203,7 +203,8 @@ test('a waiting row keeps its closed form wait and any other wait drops the reco
   assert.deepEqual((await s.read(s.make({ sessions: [approval] }), new FleetRegistryReader(s.options)))[0]?.sessions, [approval]);
   for (const changes of [{ state: 'idle' }, { wait: null }, { wait: { kind: 'tool', since: oracle.record.at } },
     { wait: { kind: 'form' } }, { wait: { kind: 'form', since: 'soon' } }, { wait: { ...row.wait, extra: 1 } }]) {
-    assert.deepEqual(await s.read(s.make({ sessions: [{ ...row, ...changes }] })), []);
+    // A fresh reader each, so the schema refuses it, not the replay of a sequence already read.
+    assert.deepEqual(await s.read(s.make({ sessions: [{ ...row, ...changes }] }), new FleetRegistryReader(s.options)), [], JSON.stringify(changes));
   }
 });
 
