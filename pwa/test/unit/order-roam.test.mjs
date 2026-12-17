@@ -120,6 +120,40 @@ test('the stored record survives a reload, staged part included', async () => {
   assert.deepEqual(ids(again.arrange(list).sessions), ['c', 'a', 'b']);
 });
 
+test('a record staged before a reload is drawn after it', async () => {
+  const storage = new MemoryStorage();
+  const server = relay();
+  const one = device(server);
+  one.order.place(key('c'), key('a'));
+  await one.sync.push();
+  const order = new SessionOrder({ storage, now: () => Date.UTC(2026, 11, 16) });
+  order.arrange(list);
+  await createOrderSync({ transport: server, sealer, order: order.syncStore(), clock: { now: () => 0 } }).pull();
+  assert.deepEqual(ids(order.arrange(list).sessions), ['a', 'b', 'c'], 'staged, not drawn');
+  const again = new SessionOrder({ storage, now: () => Date.UTC(2026, 11, 16) });
+  const sync = createOrderSync({ transport: server, sealer, order: again.syncStore(), clock: { now: () => 0 } });
+  assert.equal((await sync.pull()).state, 'synced');
+  assert.equal(sync.releaseBatch(), false);
+  assert.deepEqual(ids(again.arrange(list).sessions), ['c', 'a', 'b']);
+});
+
+test('deleting a group moves its rows on every device', async () => {
+  const server = relay();
+  const one = device(server), two = device(server);
+  const id = one.order.createGroup('Builds');
+  one.order.setGroup(key('c'), id);
+  one.order.place(key('c'), key('b'), true);
+  await one.sync.push();
+  await two.sync.pull();
+  two.sync.releaseBatch();
+  one.order.deleteGroup(id);
+  assert.deepEqual(one.view().sessions, ['c', 'a', 'b']);
+  await one.sync.push();
+  await two.sync.pull();
+  two.sync.releaseBatch();
+  assert.deepEqual(two.view(), one.view());
+});
+
 test('a list with no room left between two keys is re-keyed in its drawn order', () => {
   const order = new SessionOrder({ storage: new MemoryStorage(), now: () => Date.UTC(2026, 11, 16) });
   order.arrange(list);
