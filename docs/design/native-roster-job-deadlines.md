@@ -17,6 +17,12 @@ At 30 seconds or later it refuses the result, preserves the previous snapshot,
 cleans up any temporary file and logs `refused (TimeoutException)`. It does not
 replay the attempt. Existing cancellation and uncertain-write handling remain.
 
+A caller cancellation already requested before admission follows the same audited
+refusal path as cancellation during an admitted cycle, without starting a roster
+read or changing the snapshot. Nonblocking overlap admission does not itself throw
+on cancellation; the admitted cycle checks its linked token inside that path.
+Cancellation of one cycle does not stop a later uncancelled cycle.
+
 Queued work also rechecks `fleet.rosterSnapshot`, `FLEET_BOARD=off` and the adjacent
 `roster-snapshot.off` immediately before invoking the reader. Revocation after
 admission therefore refuses the queued read, preserves the old snapshot and logs

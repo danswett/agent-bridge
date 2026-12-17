@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core;
@@ -126,7 +127,8 @@ public sealed class FoldStore
 }
 
 // When an update is ready on this machine (owner decision on #689, 6674007815; Product's names,
-// 6674016765). Restart to update, for a machine a person uses: it waits for their press (#516).
+// 6674016765). Restart to update, for a machine a person uses: it waits for their press (#516). Install between turns, the
+// default since the owner's Dec 14 ruling (machines take updates as often as they are offered).
 // Install between turns, for a machine agents use: running turns never hold it, but a question
 // waiting or an unread session still does (AutoUpdater, #6500).
 [UnknownAs(RestartToUpdate)]
@@ -134,6 +136,12 @@ public enum UpdateWhenReady { RestartToUpdate, InstallBetweenTurns }
 
 public sealed record UpdateDeliveryRetry(string Release, string Source, int Attempts, DateTimeOffset RetryAt);
 public sealed record UpdateJournal(UpdatePhase Phase, string? From, string? To, string? Request);
+// An accepted install press (AutoUpdater.Ask): when it was pressed, its signed Update now terms
+// (null for a plain Install), the device that pressed it, and the host it was accepted on; and,
+// after its check or download lost the network (#6525), when they are tried again and how often they have been.
+public sealed record UpdatePress(string Request, DateTimeOffset? At = null, UpdateNowAsk? Now = null, string? By = null, UpdateAcceptedOn? On = null,
+    DateTimeOffset? RetryAt = null, int Retries = 0);
+public sealed record UpdateAcceptedOn(string Request, string? Account, string? Relay, string Profile, string Folder, string Machine, string AppProfile);
 
 // The app's own preferences, beside the host's data: what the app shows and does, never what
 // the host may do (that is the host's config.json, changed through host.settings).
@@ -148,16 +156,19 @@ public sealed record AppPreferences
     public bool Prereleases { get; init; } = true;
     // Check for and download updates in the background (AutoUpdater).
     public bool AutoUpdate { get; init; } = true;
+    // #742: a crash report (the app's previous run, the host's or the hook's) is sent as soon as its dialog opens, without a
+    // click (owner ruling #6741, so on by default). Off, the person reviews it and chooses Send.
+    public bool AutoSendCrashReports { get; init; } = true;
     // When an update is ready, for this machine and profile, as the person set it; unset, it is
     // DefaultWhenReady, so a later default (Product's, for agent machines) reaches every machine
     // nobody set.
     public UpdateWhenReady? WhenUpdateReady { get; init; }
-    public static UpdateWhenReady DefaultWhenReady => UpdateWhenReady.RestartToUpdate;
+    public static UpdateWhenReady DefaultWhenReady => UpdateWhenReady.InstallBetweenTurns;
     [JsonIgnore]
     public UpdateWhenReady WhenReady => WhenUpdateReady ?? DefaultWhenReady;
-    // The update window (#4468, owner Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): what installs unasked, Install between
-    // turns and the host's version heal, goes only between these local times (HH:mm) in this time zone; a person's press
-    // never waits for it. Unset, each is InstallWindow's default, so a later default reaches every machine nobody set.
+    // When what installs unasked goes (#4468): Install between turns and the host's version heal. Unset (the default, owner
+    // Dec 13 10:27 PT), at any time; set by a person choosing the update window in Settings, only between these local
+    // times (HH:mm) in this time zone. A person's press never waits for it. Unset reaches every machine nobody set.
     public string? InstallWindowStart { get; init; }
     public string? InstallWindowEnd { get; init; }
     public string? InstallWindowZone { get; init; }
@@ -195,9 +206,17 @@ public sealed record AppPreferences
     // The presses from other devices this app has taken on, the latest last: one the host still
     // lists after the app restarts (its report that it took them lost) is not carried out twice.
     public IReadOnlyList<string>? UpdateTaken { get; init; }
-    // The presses from other devices being carried out (AutoUpdater): one the app had not finished
-    // when it last stopped is reported as such by its next start.
-    public string? UpdateInstallAsked { get; init; }
+    // The install press from another device being carried out (AutoUpdater), the one record of it:
+    // saved with its acceptance, and carried out by the next start if the app stops first (D2).
+    public UpdatePress? UpdateInstallPress { get; init; }
+    [JsonIgnore]
+    public string? UpdateInstallAsked => UpdateInstallPress?.Request;
+    // What an older app saved for its install press, its request only: the next start ends it as
+    // that app did (AutoUpdater.Resume), never carries it out.
+    [JsonPropertyName("updateInstallAsked")]
+    public string? LegacyInstallAsked { get; init; }
+    // A check pressed on another device: one the app had not finished when it last stopped is
+    // reported as such by its next start.
     public string? UpdateCheckAsked { get; init; }
     public string? Relay { get; init; }
     // Send feedback (#738): a staging override of the compiled-in recipient (key id and base64url

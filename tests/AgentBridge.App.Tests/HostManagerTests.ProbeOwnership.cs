@@ -60,15 +60,16 @@ public sealed partial class HostManagerTests
         {
             await Apply();
             Assert.True(applied);
-            Assert.Equal(0, connections);
-            Assert.Contains(pid, processes.Alive);
+            // Its pipe is asked for its account (#6497); dead, the update goes on as before but never restores it.
+            Assert.Contains("\"Participants\":null", File.ReadAllText(Path.Combine(m.Layout.ProfileFolder, "host.update.json")));
+            Assert.NotEqual(0, connections);
         }
         else
         {
-            var error = await Assert.ThrowsAsync<InvalidOperationException>(Apply);
-            Assert.IsType<HostBusyException>(error.InnerException);
+            await Assert.ThrowsAsync<HostBusyException>(Apply);
             Assert.False(applied);
         }
+        Assert.Contains(pid, processes.Alive);
         Assert.Empty(processes.Killed);
     }
 
@@ -94,10 +95,9 @@ public sealed partial class HostManagerTests
         processes.StartTimes[pid] = Make.T0;
         var applied = false;
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        await Assert.ThrowsAsync<HostBusyException>(() =>
             m.StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false, abandonUsageProbes: abandon));
 
-        Assert.IsType<HostBusyException>(error.InnerException);
         Assert.False(applied);
         Assert.Empty(processes.Killed);
         Assert.Contains(pid, processes.Alive);

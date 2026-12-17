@@ -1,6 +1,6 @@
 # Native launcher: one reliable, fast launch path with no PowerShell
 
-**Status: design with bounded receipt retention, protected pending intent and an internal, unwired S2 scheduling foundation.**
+**Status: design with bounded receipt retention, protected pending intent, S2 start-turn queuing of agent launches and the S3a recheck while queued.**
 Section 4.1 notes the implemented sub-slices; the remaining plan is not implemented by them.
 No production launch route, setting, permission, grant or rollout changes with this note.
 Answers the [Chief brief](https://github.com/danswett/agent-bridge/issues/3237#issuecomment-7399329326)
@@ -44,7 +44,7 @@ outlive its parent is in the path.
 | A host restart loses queued launches | `AgentPipeLaunch.Restore` settles every unfinished pipe request as `unconfirmed`, never launched later ([AgentPipeLaunch.cs:38](../../src/AgentBridge.Host/AgentPipeLaunch.cs)). Remote envelopes are refused for about 2.5 min after restart ([fleet-grants.md](fleet-grants.md), "Restart replay") |
 | Launch helpers die mid-launch | `Start-ClaimedLaunch.ps1` runs `launch-remote.ps1` in a thread job and polls the ledger every 15 s for 8 min. `launch-readers2.ps1` must stay alive until every job ends ("children die with this process otherwise"). `-EndWhenIdle` blocks a shell for the session's lifetime |
 | Duplicate builders and reviewers | Claims live in a 340 KB OneDrive `claims.json`, guarded by a `Global\` mutex that only works on one machine. A 15-minute "late registration" guess stands in for a real record. Release depends on matching refusal text. `launch-readers2.ps1` always passes `-Force`, so reviewer claims never refuse |
-| Fleet counts read 0 | `PublicFleetStats` marks the whole metric unavailable when any `working` row lacks a known `displayRole` or a full id, or when the snapshot is truncated ([PublicFleetStats.cs:28-40](../../src/AgentBridge.Relay/PublicFleetStats.cs)); readers see no count. The host has the role: the grant input, provenance and publisher already carry it ([FleetGrantLaunch.cs:15](../../src/AgentBridge.Host/FleetGrantLaunch.cs), [LaunchProvenance.cs:73](../../src/AgentBridge.Host.Delivery/Launch/LaunchProvenance.cs)). But the publisher sends it only when the relay advertises the capability ([FleetPublisher.cs:64](../../src/AgentBridge.Host/Fleet/FleetPublisher.cs)), and relay ingress ([#5238](https://github.com/danswett/agent-bridge/pull/5238)) is open, blocked on 16 KiB record density |
+| Fleet counts read 0 | `PublicFleetStats` marks the whole metric unavailable when a legacy `working` row with a public role lacks a full id, or when the snapshot is truncated; a `working` row with no `displayRole` counts in no role and no longer blanks the metric (Chief S53, Dec 14) ([PublicFleetStats.cs:28-40](../../src/AgentBridge.Relay/PublicFleetStats.cs)); readers see no count. The host has the role: the grant input, provenance and publisher already carry it ([FleetGrantLaunch.cs:15](../../src/AgentBridge.Host/FleetGrantLaunch.cs), [LaunchProvenance.cs:73](../../src/AgentBridge.Host.Delivery/Launch/LaunchProvenance.cs)). But the publisher sends it only when the relay advertises the capability ([FleetPublisher.cs:64](../../src/AgentBridge.Host/Fleet/FleetPublisher.cs)), and relay ingress ([#5238](https://github.com/danswett/agent-bridge/pull/5238)) is open, blocked on 16 KiB record density |
 | Reviewers ended while waiting for a lead's answer | `-EndWhenIdle` ends after 30 s of idle following observed work. It cannot see that the session sent its lead a question and awaits the reply. The supervisor's Waiting-on-question state covers only the session's own pending prompt ([session-supervisor.md](session-supervisor.md), state table) |
 | `failed-unconfirmed: Launch ledger lock timed out; record saved to launched-sessions.pending` while the host had started the session (request `6cbb068b`, session `30007f5e`, reported to Chief S28 Dec 3) | The fleet keeps a second launch ledger in a local file with its own lock ([FleetLaunchLedger.psm1](https://github.com/danswett/slipgates-fleet/blob/main/tools/FleetLaunchLedger.psm1) line 22 times out; lines 72-73 write `.pending` and fail). `launch-remote.ps1` treats the ledger's lock, not the host, as the launch result (line 228). A lock timeout after a good start reports a failure and blocks a relaunch until someone reconciles it. Fix: the host's request record ([#2743](https://github.com/danswett/agent-bridge/issues/2743)) is the only ledger (section 4.1). No fleet file records launches |
 | Name lookup and send still need HA | Slipgates `sessions find --name` refuses unless every online machine's registry is complete, and returns only names the host saw itself ([SessionsFindCommands.cs:59-73](../../src/AgentBridge.Host/SessionsFindCommands.cs)). `fleet.find` cannot return `found` for names until names are published and verified ([#2360](https://github.com/danswett/agent-bridge/issues/2360), [#2371](https://github.com/danswett/agent-bridge/issues/2371)). So `find-nodes.ps1` and `reply-session.ps1` fall back to `-Transport HA` for names (`Resolve-FleetSession -LegacyName`, [FleetMessenger.psm1](https://github.com/danswett/slipgates-fleet/blob/main/messenger/FleetMessenger.psm1) line 335) |
@@ -53,7 +53,7 @@ outlive its parent is in the path.
 ## 3. What exists, kept as is
 
 - **Authority:** the person issues capped, audited, revocable grants (G1 to G4), and agents launch under them with an AP1 credential ([#720](https://github.com/danswett/agent-bridge/issues/720)). Remote launches and ends travel in a signed `FleetActionEnvelope v1` (G9, G10). Guard [#67](https://github.com/danswett/agent-bridge/issues/67) (host management from agent ancestry exits 4), the kill switch (`ILiteMode.On`) and the receiver order in [fleet-grants.md](fleet-grants.md) stay unchanged.
-- **Request ids:** `LaunchRequestStore` binds a principal-scoped request id to one launch binding. It returns `Existing` for a repeat, `Conflict` for reuse with a different binding, and `Used` for an expired outcome. Ids are kept 30 days, up to 4096 entries; a full store refuses and never evicts (owner Nov 20, 10:23 PT).
+- **Request ids:** `LaunchRequestStore` binds a principal-scoped request id to one launch binding. It returns `Existing` for a repeat, `Conflict` for reuse with a different binding, and `Used` for an expired outcome. Ids are kept 30 days, up to 4096 entries. At its caps the store makes room instead of refusing (owner Dec 14, superseding Nov 20, 10:23 PT): the oldest finished outcome, then the oldest finished id, goes first, each logged; queued, launching and intent-held ids stay.
 - **Verbs:** `fleet launch|end|list|options`, `launches status|list`, `sessions find`, `send` and `sends` on `agent-bridge-host`, which is a native AOT executable. JSON receipt shapes, exit codes 0 to 7 and refusal codes are as in [fleet-grants-cli.md](fleet-grants-cli.md).
 - **Process isolation:** a dedicated `conhost.exe -ForceNoHandoff` per session ([#5047](https://github.com/danswett/agent-bridge/issues/5047)), and a fresh isolated worktree per agent launch.
 - **Policy stays in fleet:** names, briefs, effort floors and placement lists. Enforcement, caps, dedupe and claims become the host's ([fleet-tools-to-host.md](https://github.com/danswett/slipgates-fleet/blob/main/docs/fleet-tools-to-host.md), section 1).
@@ -62,21 +62,45 @@ outlive its parent is in the path.
 
 ### 4.1 Durable host launch queue ([#2743](https://github.com/danswett/agent-bridge/issues/2743))
 
-**S2 scheduling foundation ([#5551](https://github.com/danswett/agent-bridge/issues/5551)).**
-`Host.Delivery/Launch/LaunchStartQueue.cs` is an internal, in-memory start-turn
-component, not yet connected to any launch route. It grants exclusive disposable
-turns in admission order, reports one-based waiting positions and queue timestamps,
-and bounds waiting to 32 requests and 10 minutes (or smaller constructor limits).
-Caller deadlines may shorten that wait; expiration reports `queue-timeout` without
-granting a turn, and overflow reports `queue-full`. A blocked scheduler grants
-nothing until its caller clears the hold. It performs no launch, persistence,
-authorization, configuration, restart recovery or receipt publication.
-Production integration remains dependent on C1's protected intent and S3's slot
-revalidation. That adapter must admit and persist before scheduling, aggregate
-trust/discovery/worktree holds from lifecycle events, recheck authority before
-effects, map timeout to `failed queue-timeout`, and release its turn only when the
-existing start operation relinquishes ownership. Existing production busy
-refusals and all route-specific gates remain unchanged by this foundation.
+**S2 scheduling ([#5551](https://github.com/danswett/agent-bridge/issues/5551)).**
+`Host.Delivery/Launch/LaunchStartQueue.cs` is an in-memory start-turn component that
+grants exclusive disposable turns in admission order, reports one-based waiting
+positions and queue timestamps, and bounds waiting to 32 requests and 10 minutes
+(or smaller limits). Expiration reports `queue-timeout` without granting a turn,
+and overflow reports `queue-full`. `LaunchService.StartAsync` now takes a turn for
+every agent launch (local pipe, MCP, fleet granted or grantless, remote, role)
+before the start slot, after all admission and route gates (#1404) have passed.
+Holding its turn, a launch waits out a pending trust or Bypass Permissions
+question or held discovery instead of answering `busy`, so later ones stay behind
+it; it then rechecks dispatch authority, agent-ha-bridge and everything else
+before any effect, and releases the turn where the start slot is released. A
+launch still waiting at its deadline answers `failed queue-timeout` with nothing
+started; overflow answers `refused queue-full`; `AgentPipeLaunch` records both
+codes, and both raise `RequestNotStarted`, so a role launch's live-cap reservation
+is refunded; a fleet resume reports `failed queue-timeout`. The bounds are
+`launch.queue.maxQueued` and `launch.queue.waitSeconds` (Q5, at most the caps
+above), measured by both wall clock and elapsed time. The question's existing
+two-minute age rule (`TrustBusyFor`) still applies, so a question left unanswered
+longer stops holding queued launches. For now the hold is rechecked every
+`PollInterval`, an interim deviation from the event-driven rule below
+(`LaunchStartQueue.SetBlocked` is the intended event path). Queued launches hold
+delivery admission, so a planned departure or restart waits up to its timeout for
+them. A person's launch does not queue and is still told
+`busy`. A hold that begins after an agent launch's worktree is prepared still
+answers `busy`, as does a resume while discovery is held. **S3a recheck while
+queued:** a waiting agent launch, queued or holding its turn behind a hold, asks
+its route's dispatch check again every `PollInterval` (the same check as at
+the slot: grant revoked or expired, credential, policy, launch kill switch); such
+a look writes nothing when it allows, so the role route records its allowed
+decisions only at admission and the slot, never once per poll; a refusal
+is recorded and settles it `refused` with that reason at once, gives up its
+place and raises `RequestNotStarted`, nothing started, so the kill switch turned
+off settles every queued agent launch within one look. The legacy
+`agents.fleetLaunch` route has no dispatch check and is rechecked only at the
+slot. Not yet done: C1's
+protected intent and restart re-queue (S4), S3's
+remote source revalidation, the per-repository worktree mutex as a hold, and
+`position`/`queuedSince` in `launches status`.
 
 The `LaunchRequestStore` record becomes the queue. One record per principal-scoped request id moves through:
 
@@ -246,7 +270,7 @@ Acceptance: a `builder` launch shows `displayRole: builder` on its first publish
 
 ### 4.6 End when idle, but not while awaiting an answer
 
-`--end-when-idle` records a per-launch policy held by the host and not by a shell. It is refused for `lead`. Under owner-approved Q4, the launch grant that started that session with this flag also authorizes its idle end under these gates, not an arbitrary session's end.
+`--end-when-idle` records a per-launch policy held by the host and not by a shell. It is refused for `lead`. Under owner-approved Q4, the launch grant that started that session with this flag also authorizes its idle end under these gates, not an arbitrary session's end. Standing is the default ([#6860](https://github.com/danswett/agent-bridge/issues/6860)): an agent's record-backed `fleet end` refuses a worker without this flag (or whose launch record has expired) with `standing`; only a person ending it from the app, or the Chief (`agents.chiefRole`) with its audited `--chief-override`, ends a standing worker. The launch request record is kept 24 hours, so a one-shot (`--end-when-idle`) session that outlives it reads as standing and then also needs a person or the Chief to end it; a session with no agent-launch provenance is unchanged. When S6's protected lifecycle record ships, this read moves there.
 
 **Durable lifecycle handoff (S6, not gated on the supervisor effect adapter).** Before deleting terminal launch intent, transfer the non-prompt request/principal, grant id/generation and authority binding, claim, display role, `endWhenIdle` policy, and startup process identity to the protected lifecycle record; bind the session id/incarnation when known. This applies to `started`, `waiting-on-person` and any failed outcome with a possibly live process. The transfer is idempotent and recoverable before cleanup; if it cannot be committed, keep C1's non-prompt intent and block effects rather than lose the policy. Lifecycle metadata survives host restarts and the 24-hour launch-receipt expiry, and remains until verified process-tree/session exit. S13 later consumes that metadata for effects; a restart must obtain fresh process, activity and authorization evidence before any end. Missing evidence means keep.
 
@@ -258,7 +282,16 @@ The host's supervisor ends the session at its first fresh Idle after observed Wo
 
 An outstanding reply older than 24 hours (proposed) is surfaced once to the launching lead and still not ended. Unknown evidence means keep.
 
-This reuses the supervisor's one-shot and reviewer completion policy and adds no second reaper. The supervisor's effect adapter does not exist yet: S3b is dry-run only ([SessionReaperService.cs:83-87](../../src/AgentBridge.Host/Reaping/SessionReaperService.cs)). End-when-idle therefore waits for that adapter, which is separately reviewed under [#4887](https://github.com/danswett/agent-bridge/issues/4887) and not part of this plan. Q4 approves the launch-grant authority binding, not activation or a waiver of existing end gates.
+This reuses the supervisor's one-shot and reviewer completion policy and adds no second reaper. The supervisor's effect adapter does not exist yet: S3b is dry-run only ([SessionReaperService.cs:83-87](../../src/AgentBridge.Host/Reaping/SessionReaperService.cs)). The full policy therefore waits for that adapter, which is separately reviewed under [#4887](https://github.com/danswett/agent-bridge/issues/4887) and not part of this plan. **Parity slice (shipped):** `EndWhenIdleService`, on unless `agents.endWhenIdle.enabled` is stated `false`, ends such a session at its first quiet idle after work plus the 30 s grace. It goes through StopService's agent gates and audits as `host:end-when-idle`. This matches the HA `-EndWhenIdle` watcher it replaces. The host also ends a session an agent launched with display role `reviewer` after 10 quiet minutes, without `--end-when-idle`, so one-off readers do not pile up; that end is on by default and only `agents.endWhenIdle.enabled` stated `false` stops it. Because a held session is otherwise never mentioned, `host.log` says why one is not ended ([#7512](https://github.com/danswett/agent-bridge/issues/7512)):
+
+- `end when idle: <id> watched (grace N s)` once, when a session first qualifies;
+- `held (question|attention|background work|deferred delivery)` when a session that has worked is idle or waiting under a hold, once per hold until it works or a turn passes;
+- `not ended for --end-when-idle: its launch record does not bind its current process` once per session, until it binds, when the record says end-when-idle but this process's fleet launch provenance does not bind it;
+- `session discovery is held; no session is ended while it lasts` once per hold, on every pass.
+- `off (agents.endWhenIdle.enabled is false, or the agent settings are unreadable); no session is ended` once per off spell.
+- `launch provenance refused: <reason>; no session it refuses is ended for --end-when-idle` once per reason (for example an unfinished launch with no process binding, which refuses any session its launch record would otherwise bind), said once per host run.
+
+The expects-reply marker and the adapter above are still to come. Q4 approves the launch-grant authority binding, not activation or a waiver of existing end gates.
 
 ### 4.7 Lookup, send and launch permissions without HA (scope addition)
 

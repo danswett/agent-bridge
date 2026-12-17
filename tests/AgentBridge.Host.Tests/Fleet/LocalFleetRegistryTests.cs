@@ -99,11 +99,68 @@ public sealed class LocalFleetRegistryTests
         await back.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(record));
         await Wait.UntilAsync(() => phone.Relay.RegistrySnapshot!.Frames.Any(f =>
             f.TryGetProperty("record", out var r) && r.ValueKind == JsonValueKind.Object && r.GetProperty("seq").GetInt64() == 1), "host confirmation");
+        // The registry snapshot shows the confirming record before the roster's change callback publishes it, so read until
+        // the roster does (a loaded CI runner read the previous, recovered view); a broken publication still fails below.
         var confirmed = Assert.Single(await reader.ReadAsync(default));
+        for (var deadline = DateTime.UtcNow.AddSeconds(10); !(confirmed.Online && confirmed.HasRegistryRecord && confirmed.Order?.Seq == 1) && DateTime.UtcNow < deadline;)
+        {
+            await Task.Delay(20);
+            confirmed = Assert.Single(await reader.ReadAsync(default));
+        }
         Assert.Single(confirmed.Sessions);
         Assert.True(confirmed.Online);
         Assert.True(confirmed.HasRegistryRecord);
         Assert.Equal(1, confirmed.Order!.Value.Seq);
+    }
+
+    // The Fleet page, from the roster only (owner, Dec 15): a host in presence whose signed record is not in yet is connecting, and an
+    // offline host says how it starts.
+    [Fact]
+    public async Task The_fleet_list_says_which_machine_is_still_connecting_and_how_an_offline_one_starts()
+    {
+        var connection = new Connection
+        {
+            Snapshot = new([new("M", "machine", "host", Now), new("N", "new", "host", Now)], [new KnownMachine("O", "laptop", "host", Now.AddHours(-1), StartModes.Logon)]),
+        };
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(connection);
+
+        var machines = FleetList.ProjectMachines(await reader.ReadAsync(default), Now).ToDictionary(m => m.Machine);
+        Assert.Equal(("online", (bool?)null, (string?)null), (machines["M"].State, machines["M"].Connecting, machines["M"].Start));
+        Assert.Equal(("online", (bool?)true), (machines["N"].State, machines["N"].Connecting));
+        Assert.Equal(("offline", (bool?)null, StartModes.Logon), (machines["O"].State, machines["O"].Connecting, machines["O"].Start));
+        var json = JsonSerializer.Serialize(machines["O"], AgentBridge.Protocol.ProtocolJson.Options);
+        Assert.Contains("\"start\":\"logon\"", json);
+        Assert.DoesNotContain("connecting", json);
+    }
+
+    // A machine with cached history keeps both: back in presence before its record, it is connecting; gone, it says how it starts.
+    [Fact]
+    public async Task A_machine_with_cached_history_still_says_connecting_and_its_start_mode()
+    {
+        var connection = new Connection();
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(connection);
+        Assert.True(Assert.Single(await reader.ReadAsync(default)).HasRegistryRecord);
+
+        connection.RegistrySnapshot = new("0123456789abcdef", 2, [JsonSerializer.SerializeToElement(new { machine = "M", online = false, lastSeen = Now })]);
+        connection.Presence(new([], [new KnownMachine("M", "machine", "host", Now, StartModes.Boot)]));
+        connection.Registry();
+        var gone = Assert.Single(FleetList.ProjectMachines(await reader.ReadAsync(default), Now));
+        Assert.Equal(("offline", StartModes.Boot, (bool?)null), (gone.State, gone.Start, gone.Connecting));
+
+        connection.Presence(new([new("M", "machine", "host", Now)], []));
+        var back = Assert.Single(FleetList.ProjectMachines(await reader.ReadAsync(default), Now));
+        Assert.Equal(((bool?)true, (string?)null), (back.Connecting, back.Start));
+
+        // Shown from retained history while the registry is unavailable: presence then is history, not connecting.
+        connection.RegistrySnapshot = new("0123456789abcdef", 3, [Frame(3)]);
+        connection.Registry();
+        Assert.True(Assert.Single(await reader.ReadAsync(default)).HasRegistryRecord);
+        connection.RegistrySnapshot = null;
+        connection.Registry();
+        var retained = Assert.Single(FleetList.ProjectMachines((await reader.ReadDisplayAsync(default)).Machines, Now));
+        Assert.Equal(((bool?)true, (bool?)null), (retained.ConnectionUnavailable, retained.Connecting));
     }
 
     [Fact]
@@ -128,6 +185,10 @@ public sealed class LocalFleetRegistryTests
         Assert.Null(Record.Exception(() => connection.Presence(duplicate)));
         var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default));
         Assert.Equal("refused: local fleet registry unavailable: invalid registry publication", refusal.Message);
+        // Battery B8: a fresh read does not publish the same failing input again, nor wake a fleet.find wait for it.
+        var waiting = reader.Changed;
+        using (RegistryReads.Scope(true)) { await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default)); }
+        Assert.False(waiting.IsCompleted);
         Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
         connection.Presence(new([new("M", "recovered", "host", Now)], []));
         Assert.Equal("recovered", Assert.Single(await reader.ReadAsync(default)).Name);
@@ -184,7 +245,9 @@ public sealed class LocalFleetRegistryTests
         Assert.Equal("machine", Assert.Single(first).Name);
         using (RegistryReads.Scope(true)) { Assert.Equal(first, await reader.ReadAsync(default)); }
         connection.RegistrySnapshot = new("0123456789abcdef", 2, [Frame(2)]);
-        using (RegistryReads.Scope(true)) { await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default)); }
+        // Battery B8: a read that needs the current publication publishes the stream it finds ahead, before its change event.
+        using (RegistryReads.Scope(true)) { Assert.Equal(2, Assert.Single(await reader.ReadAsync(default)).Order!.Value.Seq); }
+        Assert.Equal(0, reader.ReadMetrics.Snapshot.Misses);
         connection.Registry();
         Assert.Equal(2, Assert.Single(await reader.ReadAsync(default)).Order!.Value.Seq);
         connection.Presence(new([], [new("M", "renamed", "host", Now)]));

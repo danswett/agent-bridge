@@ -425,21 +425,42 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.Equal(endLauncher ? 0 : 1, host.Received.Count(r => r.Op == HostOps.Stop));
     }
 
-    [Fact]
+    [Theory]
+    [InlineData("running")]
+    [InlineData("probe-failure")]
+    [InlineData("launcher")]
+    [InlineData("crashed")]
+    [InlineData("stopped-meanwhile")]
     [Trait("Category", "Network")]
-    public async Task An_update_that_fails_to_apply_starts_the_host_again_once_its_task_run_has_ended()
+    public async Task An_update_that_fails_to_apply_restores_the_host_it_saw_unless_stopped_meanwhile(string state)
     {
+        var connects = 0;
+        manager = new(manager.Layout, tasks, processes, async ct =>
+        {
+            if (++connects == 1 && state == "probe-failure") { throw new IOException("fake initial probe failure"); }
+            if (connects == 2 && state == "crashed") { await host.StopAsync(); throw new IOException("fake crash after the host was seen"); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        }, "test", "test") { OtherProfiles = () => { if (connects == 1 && state == "stopped-meanwhile") { manager.StopAsync().GetAwaiter().GetResult(); } return []; }, PackageHosts = () => [], Elevated = () => false };
         manager.SetStartAtSignIn(true);
         host.StopsWhenAsked();
-        host.Start();
+        if (state != "launcher") { host.Start(); }
         tasks.OnRun = () => host.Start();
-        tasks.StillRunningLooks = 3;
+        tasks.StillRunningLooks = state is "probe-failure" or "crashed" or "stopped-meanwhile" ? 0 : 3;
 
-        var failed = await Assert.ThrowsAsync<IOException>(() => manager.StopAndApplyAsync(() => { }, () => throw new IOException("the package is damaged")));
+        if (state == "stopped-meanwhile")
+        {
+            // A Stop made mid-update changes the installation's stop marker: the update gives way
+            // before applying (#6755) and does not undo that Stop (#6608).
+            await Assert.ThrowsAsync<OperationCanceledException>(() => manager.StopAndApplyAsync(() => { }, () => throw new IOException("the package is damaged")));
+        }
+        else
+        {
+            var failed = await Assert.ThrowsAsync<IOException>(() => manager.StopAndApplyAsync(() => { }, () => throw new IOException("the package is damaged")));
+            Assert.Equal("the package is damaged", failed.Message);
+        }
 
-        Assert.Equal("the package is damaged", failed.Message);
         Assert.Empty(tasks.Ignored);
-        Assert.True(await manager.IsRunningAsync());
+        Assert.Equal(state != "stopped-meanwhile", await manager.IsRunningAsync());
     }
 
     sealed class PendingUsage(Task release) : IUsageCollector
@@ -456,7 +477,7 @@ public sealed partial class HostManagerTests : IAsyncLifetime
             if (pipeDown()) { throw new IOException("the old host's pipe is closed"); }
             return LocalClient.ConnectAsync(endpoint?.Invoke() ?? host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
         }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
-        { Time = clock, Poll = TimeSpan.FromMilliseconds(1) };
+        { Time = clock, Poll = TimeSpan.FromMilliseconds(1), InstallHostImage = _ => manager.Layout.HostExe };
         Hermetic(m);
         return m;
     }
@@ -493,6 +514,8 @@ public sealed partial class HostManagerTests : IAsyncLifetime
     public async Task Failed_update_recovers_after_an_old_hosts_probe_drain_outlasts_stop_and_start_budgets(bool logonTask, bool markerDisappears)
     {
         var clock = new FakeTimeProvider(Make.T0);
+        // Real-time bounds for a slow shared runner (#6926, #7246); the update's own timeouts run on the fake clock.
+        var slow = FakeHost.Patience * 3;
         var probe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var sessions = new SessionSource(new SessionSourceOptions { CopilotHome = app, ClaudeHome = app, CodexHome = app });
         var monitor = new UsageMonitor([new PendingUsage(probe.Task)], sessions,
@@ -517,11 +540,11 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         var applied = false;
         try
         {
-            var error = await Record.ExceptionAsync(() => m.StopAndApplyAsync(() => { }, () => applied = true, abandonUsageProbes: true)).WaitAsync(TimeSpan.FromSeconds(15));
+            var error = await Record.ExceptionAsync(() => m.StopAndApplyAsync(() => { }, () => applied = true, abandonUsageProbes: true)).WaitAsync(slow);
             var returnedAt = clock.GetUtcNow();
             clock.Advance(TimeSpan.FromSeconds(90));
             Assert.NotNull(drain);
-            await drain.WaitAsync(TimeSpan.FromSeconds(5));
+            await drain.WaitAsync(slow);
 
             Assert.True(await m.IsRunningAsync(), "an answering replacement must follow the old host's delayed clean exit");
             Assert.Equal(4343, host.Status.ProcessId);
@@ -548,9 +571,12 @@ public sealed partial class HostManagerTests : IAsyncLifetime
     [InlineData(false, false)]
     [InlineData(true, false, true)]
     [InlineData(true, false, true, true)]
+    [InlineData(false, false, true, true)]
     public async Task Update_recovery_tracks_the_original_process_and_yields_to_a_later_Stop(bool startKnown, bool reusePid, bool stuck = false, bool retryQuit = false)
     {
         var clock = new FakeTimeProvider(Make.T0);
+        // Real-time bounds for a slow shared runner (#6793, #7086-#7089); the update's own timeouts run on the fake clock.
+        var slow = FakeHost.Patience * 3;
         TaskCompletionSource waiting = Signal(), recovered = Signal(), retryQueued = Signal(), retryRelease = Signal();
         int pipeDown = 0, reused = 0, departed = 0, replacements = 0;
         Task? exiting = null;
@@ -568,12 +594,12 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         var update = m.StopAndApplyAsync(() => { }, () => applied = true, abandonUsageProbes: true);
         try
         {
-            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await waiting.Task.WaitAsync(slow);
             Assert.False(update.IsCompleted);
             if (reusePid) { Volatile.Write(ref reused, 1); }
-            else if (!stuck) { await m.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+            else if (!stuck) { await m.StopAsync().WaitAsync(slow); }
             else { clock.Advance(m.RecoveryReportTimeout); }
-            var error = await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+            var error = await Record.ExceptionAsync(() => update.WaitAsync(slow));
 
             if (stuck)
             {
@@ -585,19 +611,19 @@ public sealed partial class HostManagerTests : IAsyncLifetime
                 {
                     m.StopQueued = () => { retryQueued.TrySetResult(); retryRelease.Task.GetAwaiter().GetResult(); };
                     var retry = m.StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false, abandonUsageProbes: true);
-                    await retryQueued.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    await retryQueued.Task.WaitAsync(slow);
                     var quitLog = new List<string>();
-                    exiting = Task.Run(() => m.Quit(TimeSpan.FromSeconds(5), quitLog.Add));
+                    exiting = Task.Run(() => m.Quit(slow, quitLog.Add));
                     await Wait.UntilAsync(() => !m.UpdateUnderWay && m.CheckInstallationFilesAsync(null, new(clock)).IsCanceled, "Quit to cancel the retry's waits");
                     retryRelease.TrySetResult();
-                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => retry.WaitAsync(TimeSpan.FromSeconds(5)));
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => retry.WaitAsync(slow));
                     Volatile.Write(ref departed, 1);
                     await exiting;
                     Assert.True(await m.IsRunningAsync(), "Quit must recover this retry, not await an older canceled restart");
                     Assert.Empty(quitLog);
                 }
                 Volatile.Write(ref departed, 1);
-                await recovered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await recovered.Task.WaitAsync(slow);
             }
             if (reusePid) { Assert.IsType<HostBusyException>(error); }
             if (!stuck && !reusePid)
@@ -615,8 +641,8 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         {
             m.StopQueued = null;
             retryRelease.TrySetResult();
-            await (exiting ?? m.StopAsync()).WaitAsync(TimeSpan.FromSeconds(5));
-            await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+            await (exiting ?? m.StopAsync()).WaitAsync(slow);
+            await Record.ExceptionAsync(() => update.WaitAsync(slow));
         }
     }
 
@@ -634,6 +660,8 @@ public sealed partial class HostManagerTests : IAsyncLifetime
     public async Task Update_recovery_preserves_a_later_Stop(bool logonTask, bool oldDeparts, bool beforeRecovery, bool quitting, bool lostReply = false, bool foregroundExpired = false)
     {
         var clock = new FakeTimeProvider(Make.T0);
+        // Real-time bounds for a slow shared runner (#6947); the update's own timeouts run on the fake clock.
+        var slow = FakeHost.Patience * 3;
         TaskCompletionSource waiting = Signal(), release = Signal();
         int pipeDown = 0, departed = 0, replacements = 0;
         var old = new DrainingProcesses(pid =>
@@ -675,21 +703,21 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         }, waitForFiles: false, abandonUsageProbes: true);
         try
         {
-            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await waiting.Task.WaitAsync(slow);
             Assert.False(update.IsCompleted);
             if (foregroundExpired)
             {
                 clock.Advance(m.RecoveryReportTimeout);
-                await Assert.ThrowsAsync<InvalidOperationException>(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+                await Assert.ThrowsAsync<InvalidOperationException>(() => update.WaitAsync(slow));
             }
-            if (!lostReply) { await other.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+            if (!lostReply) { await other.StopAsync().WaitAsync(slow); }
             var laterMarker = lostReply ? Assert.IsType<string>(overlappedMarker) : File.ReadAllText(StopMarker);
             if (oldDeparts) { Volatile.Write(ref departed, 1); }
             var quitLog = new List<string>();
             if (quitting) { await Task.Run(() => m.Quit(TimeSpan.FromSeconds(5), quitLog.Add)); }
             release.TrySetResult();
 
-            var error = await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+            var error = await Record.ExceptionAsync(() => update.WaitAsync(slow));
 
             Assert.True(File.Exists(StopMarker), "recovery must preserve the later Stop");
             Assert.Equal(laterMarker, File.ReadAllText(StopMarker));
@@ -704,16 +732,49 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         {
             release.TrySetResult();
             Volatile.Write(ref departed, 1);
-            if (!quitting) { await m.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
-            await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+            if (!quitting) { await m.StopAsync().WaitAsync(slow); }
+            await Record.ExceptionAsync(() => update.WaitAsync(slow));
         }
+    }
+
+    // A host the update reaches only once its launcher brings it up is told the same: a planned
+    // replacement (#6882), so it hands its approvals over too.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_update_stop_through_the_launcher_still_asks_for_a_planned_replacement()
+    {
+        var failures = 0;
+        var up = false;
+        var stopped = false;
+        bool? planned = null;
+        var m = new HostManager(manager.Layout, tasks, processes, ct => !up && ++failures > 0
+            ? throw new IOException("launcher between host runs")
+            : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct),
+            userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        { StartTimeout = TimeSpan.FromSeconds(5), Poll = TimeSpan.FromMilliseconds(10), PackageHosts = () => [] };
+        Hermetic(m);
+        m.SetStartAtSignIn(true);
+        // Down for the update's first read, its stop and that stop's wait; the launcher brings it up after.
+        tasks.StillRunningWhile = () => { up |= failures >= 3; return !stopped; };
+        host.StopsWhenAsked(data => { planned = data.GetProperty("plannedReplacement").GetBoolean(); stopped = true; });
+        host.Start();
+        var applied = false;
+
+        await m.StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false, abandonUsageProbes: true);
+
+        Assert.True(applied);
+        Assert.True(planned);
     }
 
     [Fact]
     [Trait("Category", "Network")]
     public async Task Failed_update_recovery_leaves_an_answering_host_alone_when_it_refused_the_stop()
     {
-        host.On(HostOps.Stop, _ => throw new InvalidOperationException("a delivery is active"));
+        host.On(HostOps.Stop, data =>
+        {
+            Assert.True(data.GetProperty("plannedReplacement").GetBoolean());
+            throw new InvalidOperationException("a delivery is active");
+        });
         host.Start();
 
         var error = await Assert.ThrowsAsync<HostRefusedException>(() =>
@@ -1260,6 +1321,7 @@ public sealed partial class HostManagerTests : IAsyncLifetime
     {
         // The host answers when the update begins, then its pipe hangs while its process runs on.
         var answering = true;
+        var retries = 0;
         var m = new HostManager(manager.Layout, tasks, processes,
             ct =>
             {
@@ -1277,6 +1339,7 @@ public sealed partial class HostManagerTests : IAsyncLifetime
             // A pid given to another program is no longer the package's (#3241: one from the
             // package under this host's pid was never held, and refuses the update).
             PackageHosts = () => { lock (processes) { return processes.StartTimes[4242] == Make.T0 ? [4242] : []; } },
+            Log = message => { if (message.Contains("recovery will retry", StringComparison.Ordinal)) { Interlocked.Increment(ref retries); } },
         };
         Hermetic(m);
         processes.Alive.Add(4242);
@@ -1293,18 +1356,19 @@ public sealed partial class HostManagerTests : IAsyncLifetime
 
         if (pidReused)
         {
-            await update;
+            await Within(update, FakeHost.Patience * 3);
             Assert.True(applied);
         }
         else
         {
-            var e = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => update);
+            var e = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => Within(update, FakeHost.Patience * 3));
             Assert.Contains("could not be reached to stop it and is still running", e.Message, StringComparison.Ordinal);
             Assert.False(applied);
             Assert.False(File.Exists(StopMarker));
         }
         Assert.Empty(processes.Killed);
         Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Equal(0, Volatile.Read(ref retries));
     }
 
     [Fact]
@@ -1638,15 +1702,16 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.True(scheduler.Exists(m.TaskName));
     }
 
-    public sealed class ObservedTaskFolder(int? lookupError = null, int state = 4, int? stateError = null)
+    public sealed class ObservedTaskFolder(int? lookupError = null, int state = 4, int? stateError = null, bool enabled = true)
     {
         public ObservedTask GetTask(string name) => lookupError is { } error
             ? throw new System.Runtime.InteropServices.COMException("private scheduler lookup detail", error)
-            : new ObservedTask(state, stateError);
+            : new ObservedTask(state, stateError) { Enabled = enabled };
     }
 
     public sealed class ObservedTask(int state, int? error)
     {
+        public bool Enabled { get; init; } = true;
         public int State => error is { } failure
             ? throw new System.Runtime.InteropServices.COMException("private scheduler state detail", failure)
             : state;
@@ -1665,6 +1730,19 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.Equal(running, scheduler.ObserveRunning("test"));
         Assert.Equal(running, scheduler.IsRunning("test"));
         Assert.Equal(error is null, scheduler.Exists("test"));
+    }
+
+    [Theory]
+    [InlineData(unchecked((int)0x80070002), true, false)]
+    [InlineData(null, false, false)]
+    [InlineData(null, true, true)]
+    public void A_task_a_person_disabled_or_that_is_gone_is_not_enabled(int? error, bool enabled, bool expected)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+
+        ILogonTasks scheduler = new WindowsLogonTasks(new ObservedTaskFolder(error, enabled: enabled));
+
+        Assert.Equal(expected, scheduler.IsEnabled("test"));
     }
 
     [Fact]
@@ -2204,9 +2282,11 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.True(launcherFiles.Stopped());
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "Network")]
-    public async Task Starting_with_no_task_starts_no_launcher_when_the_stop_markers_lock_cannot_be_had()
+    public async Task A_stop_marker_lock_miss_starts_no_launcher_and_names_the_refused_operation(bool update)
     {
         var logged = new List<string>();
         var m = new HostManager(manager.Layout, tasks, processes, _ => throw new IOException("not listening"),
@@ -2222,10 +2302,14 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         using var held = HostLauncherContract.LockStopMarker(manager.Layout.ProfileFolder, TimeSpan.FromSeconds(1));
         Assert.NotNull(held);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => m.StartAsync());
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => update
+            ? m.StopAndApplyAsync(() => Assert.Fail("begin ran without the lock"), () => Assert.Fail("apply ran without the lock"))
+            : m.StartAsync());
 
         Assert.Empty(processes.Started);
-        Assert.Contains(logged, l => l.Contains("was not started", StringComparison.Ordinal));
+        var reason = update ? "was not updated" : "was not started";
+        Assert.Contains(logged, l => l.Contains(reason, StringComparison.Ordinal));
+        Assert.Contains(reason, failure.Message, StringComparison.Ordinal);
     }
 
     [Fact]

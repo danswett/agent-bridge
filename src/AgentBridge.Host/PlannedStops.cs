@@ -11,12 +11,19 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
 
     // Called when a stop holds the delivery fence, or a restart commits (S6): the lane pump stops draining then, never before.
     public Action? StopHeld { get; set; }
+    public Action? StopAborted { get; set; }
 
     // A hook that fails never refuses or delays the stop; the pump is also disposed when the host exits.
     void BeginPumpStop()
     {
         try { StopHeld?.Invoke(); }
         catch (Exception ex) { log($"the lane pump did not begin to stop: {ex.GetType().Name}"); }
+    }
+
+    void AbortPumpStop()
+    {
+        try { StopAborted?.Invoke(); }
+        catch (Exception ex) { log($"the lane pump did not abort its stop: {ex.GetType().Name}"); }
     }
 
     public CancellationToken RestartToken()
@@ -30,12 +37,17 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         {
             if (stopping || interrupted.IsCancellationRequested) { return false; }
             BeginPumpStop();
-            handover();
+            try { handover(); }
+            catch
+            {
+                AbortPumpStop();
+                throw;
+            }
             return true;
         }
     }
 
-    public async Task<IDisposable?> PrepareStopAsync()
+    public async Task<IDisposable?> PrepareStopAsync(TimeSpan? wait = null, CancellationToken cancellation = default)
     {
         CancellationTokenSource interrupt;
         lock (state)
@@ -50,7 +62,7 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
             // refused (a delivery outlasting the timeout) must leave a waiting restart to go on.
             // Meanwhile `stopping` keeps the restart from committing its handover, and a restart
             // already holding the fence gives it up when that commit is refused.
-            var lease = await gate.PrepareStopAsync(timeout);
+            var lease = await gate.PrepareStopAsync(wait ?? timeout, cancellation);
             if (lease is not null)
             {
                 interrupt.Cancel();
@@ -68,13 +80,14 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         }
     }
 
-    void Release()
+    void Release(bool abortPump = false)
     {
         lock (state)
         {
             // A refused stop never cancelled the token a waiting restart holds, so it stays.
             if (restart.IsCancellationRequested) { restart = new CancellationTokenSource(); }
-            stopping = false;
+            try { if (abortPump) { AbortPumpStop(); } }
+            finally { stopping = false; }
         }
     }
 
@@ -85,7 +98,7 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         {
             if (Interlocked.Exchange(ref disposed, 1) != 0) { return; }
             lease.Dispose();
-            owner.Release();
+            owner.Release(abortPump: true);
         }
     }
 }

@@ -23,7 +23,7 @@ $permissions = [regex]::Match($gate, '(?ms)^    permissions:\r?\n(.*?)(?=^    \S
 $scopes = @($permissions -split '\r?\n' | ForEach-Object { ($_ -replace '\s+#.*$', '').Trim() } | Where-Object { $_ -and $_ -notmatch '^#' } | Sort-Object)
 Require ($text -match '(?m)^permissions: \{\}\r?$' -and $scopes.Count -eq 3 -and ($scopes -join ',') -ceq 'actions: read,contents: read,pages: read') 'the gate must have exactly actions:read, contents:read and pages:read with no inherited or added writes'
 $build = [regex]::Match($text, '(?ms)^  build:\r?\n(.*?)^  deploy:').Groups[1].Value
-Require ($gate -match 'release-full-run --repository \$env:GITHUB_REPOSITORY --sha \$sha' -and $gate -match 'release-full-run --sha \$sha --rows' -and $gate -match '-GetFull') 'Pages must use the native release FULL lookup and selection boundary for the exact commit'
+Require ($gate -match 'release-full-run --repository \$env:GITHUB_REPOSITORY --sha \$sha' -and $gate -match 'release-full-run --sha \$sha --rows' -and $gate -match '& \$getFull \$candidate.lookup') 'Pages must use the native release FULL lookup and selection boundary for the exact commit'
 Require ($gate -match 'dotnet build tools/AgentBridge.Quality -c Release' -and $gate -match 'actions/cache@' -and $gate -notmatch '\. ./build/select-release-commit\.ps1') 'Pages must build the native boundary with a restore cache, not load its retired PowerShell helpers'
 Require ($build -cmatch "(?m)^    if: needs\.gate\.outputs\.deploy == 'true'\r?$") 'the build must wait for the gate deploy output'
 $deploy = [regex]::Match($text, '(?ms)^  deploy:\r?\n(.*)').Groups[1].Value
@@ -36,7 +36,7 @@ foreach ($case in @(@('workflow_dispatch', '1', $false), @('workflow_dispatch', 
 }
 Require ($gate -match '& dotnet \$quality pages-gate --head \$head --live \$live --status "\$status" --main-status "\$mainStatus" --rollback-status "\$rollbackStatus" --files @files' -and $text -notmatch 'quality/pages-gate\.ps1|commits/main') 'the native gate must retain every ancestry, rollback and changed-path input'
 Require ($gate -match "if \(\`$LASTEXITCODE -ne 0\) \{ throw 'pages-gate-evaluation-failed' \}") 'a native gate refusal must fail the workflow before emitting a decision'
-Require ($text -match 'quality/pages-candidate\.ps1' -and $text -match 'per_page=20' -and $text -notmatch 'workflow_run\.conclusion') 'Pages must select bounded same-SHA named-job evidence, not the whole CI conclusion'
+Require ($text -match 'dotnet \$quality pages-candidate --input \$candidateFile.FullName --manifest quality/pages-jobs.json' -and $text -notmatch 'quality/pages-candidate\.ps1' -and $text -match 'per_page=20' -and $text -notmatch 'workflow_run\.conclusion') 'Pages must select bounded same-SHA named-job evidence natively, not the whole CI conclusion'
 Require ($build -cmatch '(?m)^          TARGET_SHA: \$\{\{ needs\.gate\.outputs\.sha \|\| inputs\.ref \|\| github\.sha \}\}\r?$') 'the build must prefer the tested SHA, then the manual rollback ref, then the current SHA'
 Require ($build -match 'merge-base --is-ancestor \"\$TARGET_SHA\" origin/main') 'the build job must prove the commit is on main before building it'
 Require ($build -notmatch '(?m)^\s+ref: ') 'the build job must not check out an event-supplied ref (CodeQL cache-poisoning)'
@@ -98,8 +98,8 @@ foreach ($fault in @('none', 'installer-red', 'failure', 'cancelled', 'skipped',
 $oldLegs = Run 2 $head
 $newLegs = Run 2 $head
 $newLegs.jobs = @($newLegs.jobs | ForEach-Object {
-    $_.name = $_.name -replace 'webkit ([123])/3', 'webkit $1/5'; $_
-}) + @(4..5 | ForEach-Object { @{ name = "pwa-ui (webkit $_/5)"; head_sha = $head; status = 'completed'; conclusion = 'success' } })
+    $_.name = $_.name -replace 'webkit ([1-6])/6', 'webkit $1/8'; $_
+}) + @(7..8 | ForEach-Object { @{ name = "pwa-ui (webkit $_/8)"; head_sha = $head; status = 'completed'; conclusion = 'success' } })
 $manifests = @(@($oldLegs.jobs.name), @($newLegs.jobs.name))
 function FamilyCandidate($run) {
     function Get-Content { ConvertTo-Json -InputObject $manifests -Compress }
@@ -110,7 +110,7 @@ foreach ($run in @($oldLegs, $newLegs)) {
     $missingLeg = $run.Clone()
     $missingLeg.jobs = @($run.jobs | Where-Object name -ne 'pwa-ui (chromium 1/3)')
     if ((FamilyCandidate $missingLeg).sha) { throw 'a missing leg passed an alternative Pages manifest' }
-    $run.jobs = @($run.jobs) + @(@{ name = 'pwa-ui (webkit 6/6)'; head_sha = $head; status = 'completed'; conclusion = 'success' })
+    $run.jobs = @($run.jobs) + @(@{ name = 'pwa-ui (webkit 9/9)'; head_sha = $head; status = 'completed'; conclusion = 'success' })
     if ((FamilyCandidate $run).sha) { throw 'an extra shard passed an alternative Pages manifest' }
 }
 $new = Run 2 $head; $old = Run 1 $live
@@ -164,7 +164,7 @@ foreach ($fault in @('red-leg', 'cancelled-leg', 'missing-leg', 'extra-shard', '
     switch ($fault) {
         'red-leg' { $fullJobs[0].conclusion = 'failure' }
         'cancelled-leg' { $fullJobs[2].conclusion = 'cancelled' }
-        'missing-leg' { $fullJobs = @($fullJobs | Where-Object { $_.name -ne 'pwa-ui (webkit 3/3)' }) }
+        'missing-leg' { $fullJobs = @($fullJobs | Where-Object { $_.name -ne 'pwa-ui (webkit 6/6)' }) }
         'extra-shard' { $fullJobs += @{ name = 'pwa-ui (webkit 4/4)'; head_sha = $head; status = 'completed'; conclusion = 'success' } }
         'running' { $fullJobs[1].status = 'in_progress'; $fullJobs[1].conclusion = $null }
         'wrong-sha' { $fullJobs[1].head_sha = $live }
@@ -182,7 +182,7 @@ function WorkflowGate(
     [int]$TotalCount = 0, [switch]$AncestryError, [string]$Trigger = 'schedule',
     [switch]$NoCandidate, $MainStatus = 'ahead', [switch]$MainError, [string]$AppAtRoot = 'true',
     [switch]$FullLane, [switch]$NoFullRun, [string]$FullEvent = 'workflow_run', [string]$FullBranch = 'main',
-    [switch]$MalformedHistory, [switch]$RollbackToolError, [switch]$GateToolError, [string[]]$Files = @('pwa/index.html')
+    [switch]$MalformedHistory, [switch]$CandidateToolError, [switch]$RollbackToolError, [switch]$GateToolError, [string[]]$Files = @('pwa/index.html')
 ) {
     $dir = Join-Path ([IO.Path]::GetTempPath()) "pages-gate-$([guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory $dir | Out-Null
@@ -192,8 +192,8 @@ function WorkflowGate(
     $fastJobs = $jobs; $fullReplies = @{}
     if ($FullLane -or $NoFullRun) {
         $fastJobs = @($jobs | Where-Object { $_.name -in $fastNames })
-        $fullRuns = if ($NoFullRun) { @() } else { @(@{ id = 77; conclusion = 'success'; head_sha = $sha; event = $FullEvent; head_branch = $FullBranch }) }
-        $fullReplies = @{ "actions/workflows/full.yml/runs?head_sha=$sha&per_page=20" = @{ workflow_runs = $fullRuns }
+        $fullRuns = if ($NoFullRun) { @() } else { @(@{ id = 77; conclusion = 'success'; head_sha = $head; event = $FullEvent; head_branch = $FullBranch; display_title = "Full $sha" }) }
+        $fullReplies = @{ 'actions/workflows/full.yml/runs?branch=main&per_page=100' = @{ workflow_runs = $fullRuns }
             'actions/runs/77/jobs?filter=latest&per_page=100' = @{ jobs = @($jobs | Where-Object { $_.name -notin $fastNames }) } }
     }
     $configUri = if ($AppAtRoot -eq 'true') { 'https://pages.invalid/config.js?gate=1' } else { 'https://pages.invalid/app/config.js?gate=1' }
@@ -221,10 +221,10 @@ function WorkflowGate(
     function Invoke-RestMethod($Uri, $Headers) { if ($Uri -ne $configUri) { throw "unexpected site request: $Uri" }; 'APP_VERSION = "' + $siteVersion + '"' }
     $snapshotPath = Join-Path $dir 'rollback history.json'
     function New-TemporaryFile { New-Item -ItemType File -Path $snapshotPath }
-    if ($RollbackToolError -or $GateToolError) {
+    if ($CandidateToolError -or $RollbackToolError -or $GateToolError) {
         $nativeDotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
         function dotnet {
-            if ($RollbackToolError -or $args[1] -eq 'pages-gate') { $global:LASTEXITCODE = 3 }
+            if (($CandidateToolError -and $args[1] -eq 'pages-candidate') -or ($RollbackToolError -and $args[1] -eq 'pages-rollback') -or ($GateToolError -and $args[1] -eq 'pages-gate')) { $global:LASTEXITCODE = 3 }
             else { & $nativeDotnet @args; $global:LASTEXITCODE = $LASTEXITCODE }
         }
     }
@@ -236,7 +236,7 @@ function WorkflowGate(
         $step = Join-Path $dir 'gate.ps1'; Set-Content -LiteralPath $step -Value ($block.Groups[1].Value -replace '(?m)^          ', '')
         try { & $step } finally {
             if (Test-Path -LiteralPath $snapshotPath) { throw 'the rollback snapshot was not removed' }
-            if ($GateToolError -and (Get-Content $env:GITHUB_OUTPUT)) { throw 'a refused native gate emitted success-shaped outputs' }
+            if (($CandidateToolError -or $GateToolError) -and (Get-Content $env:GITHUB_OUTPUT)) { throw 'a refused native command emitted success-shaped outputs' }
         }
         $output = @(Get-Content $env:GITHUB_OUTPUT); $decision = @($output | Where-Object { $_ -match '^deploy=(true|false)$' })
         if ($decision.Count -ne 1 -or @($calls | Where-Object { -not $replies.ContainsKey($_) }).Count) { throw 'the gate must emit exactly one decision using only mocked APIs' }
@@ -279,6 +279,9 @@ $manual.status = 'queued'; $manual.conclusion = $null
 if ((WorkflowGate $manual) -ne 'skip') { throw 'pending rollback did not hold the fence' }
 if ((WorkflowGate @() -Unreadable) -ne 'skip') { throw 'unreadable history cleared the rollback fence' }
 if ((WorkflowGate @() -MalformedHistory) -ne 'skip') { throw 'malformed history cleared the rollback fence' }
+$refused = $false
+try { WorkflowGate @() -CandidateToolError | Out-Null } catch { $refused = $_.Exception.Message -eq 'pages-candidate-evaluation-failed' }
+if (-not $refused) { throw 'an unexpected native candidate exit did not fail the gate' }
 $refused = $false
 try { WorkflowGate @() -RollbackToolError | Out-Null } catch { $refused = $_.Exception.Message -eq 'pages-rollback-evaluation-failed' }
 if (-not $refused) { throw 'an unexpected native rollback exit did not fail the gate' }

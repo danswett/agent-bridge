@@ -61,15 +61,18 @@ public sealed partial class SessionView
     }
 
     // Raised on whichever thread finished the load.
-    void OnHistoryChanged() => DispatcherQueue.TryEnqueue(ShowHistory);
+    void OnHistoryChanged() => DispatcherQueue.TryEnqueueGuarded(ShowHistory);
 
     void ShowHistory() => ShowHistory(opening: false);
+
+    // An agent's message names its sender's machine by relay device id: drawn with the name this app shows.
+    Func<string, string?>? Names() => Card is { } card ? card.MachineNameOf : null;
 
     void ShowHistory(bool opening)
     {
         var turns = history?.Turns ?? [];
         var liveTurn = Card?.LiveTurn;
-        var key = (history, history?.State, history?.HasOlder, history?.Start, liveTurn, Card?.UserMessage);
+        var key = (history, history?.State, history?.HasOlder, history?.Start, liveTurn, Card?.UserMessage, Card?.MachineNames);
         var retained = turns.Where(t => t.Id != liveTurn).ToArray();
         if (Equals(historyDrawKey, key) && historyDrawn.SequenceEqual(retained)) { return; }
         historyDrawKey = key;
@@ -81,7 +84,7 @@ public sealed partial class SessionView
         {
             for (var i = 0; i < from; i++) { if (turns[i].Id == first.Id) { from = i; break; } }
         }
-        var rows = HistoryDraw.Rows(turns.Skip(from).ToArray(), Card?.UserMessage, openPrompts, liveTurn: liveTurn);
+        var rows = HistoryDraw.Rows(turns.Skip(from).ToArray(), Card?.UserMessage, openPrompts, liveTurn: liveTurn, machineNameOf: Names());
         historyVisible = Math.Max(1, turns.Count - from);
         var scroll = ConversationScroll;
         // Measured before the rows change: the pane collapsing under the view must not read as scrolled back.
@@ -102,16 +105,16 @@ public sealed partial class SessionView
             {
                 historyDraw = DispatcherQueue.CreateTimer();
                 historyDraw.Interval = TimeSpan.FromMilliseconds(16);
-                historyDraw.Tick += (_, _) =>
+                historyDraw.Tick += UiCallbacks.Ticks((_, _) =>
                 {
                     if (historyDrawQueued) { return; }
                     var session = shownHistory;
-                    historyDrawQueued = DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+                    historyDrawQueued = DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
                     {
                         historyDrawQueued = false;
                         if (session == shownHistory) { DrawEarlier(); }
                     });
-                };
+                });
             }
             if (!historyDraw.IsRunning && historyFirstFrame is null)
             {
@@ -155,7 +158,7 @@ public sealed partial class SessionView
         while (first is not null && end < turns.Count && turns[end].Id != first.Id) { end++; }
         if (end <= 0 || end == turns.Count) { historyDraw?.Stop(); return true; }
         var from = Math.Max(0, end - 2);
-        var rows = HistoryDraw.Rows(turns.Skip(from).Take(end - from).ToArray(), null, openPrompts);
+        var rows = HistoryDraw.Rows(turns.Skip(from).Take(end - from).ToArray(), null, openPrompts, machineNameOf: Names());
         var scroll = ConversationScroll;
         // Count from a settled layout: rows measured since the last prepend have moved the extent, and a stale read counts that drift as this prepend's height (#4500).
         if (scroll is not null && !UpdateConversationLayout(HistoryColumn))
@@ -239,7 +242,7 @@ public sealed partial class SessionView
             if (earlierExtent is not null && !retried)
             {
                 retried = true;
-                DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Restore);
+                DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Restore);
             }
             return false;
         }
@@ -267,7 +270,7 @@ public sealed partial class SessionView
         }
         // Compensate a prepend before input can land between insertion and correction.
         if (earlierExtent is not null) { Restore(); }
-        else { DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Restore); }
+        else { DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Restore); }
     }
 
     void OnHistoryRetry(object sender, RoutedEventArgs e) => _ = history?.LoadOlderAsync();

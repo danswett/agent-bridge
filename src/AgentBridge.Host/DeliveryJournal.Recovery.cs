@@ -18,7 +18,7 @@ public sealed partial class DeliveryJournal
     bool ReplayIdentity(DeliveryJournalRecord record)
     {
         try { return record.ReplayHmac is not null && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
-            Convert.FromBase64String(record.ReplayHmac), Mac(record with { ReplayHmac = null }, "typed-replay-identity-v1")); }
+            Convert.FromBase64String(record.ReplayHmac), Mac(record with { ReplayHmac = null, ScratchHmac = null }, "typed-replay-identity-v1")); }
         catch (FormatException) { return false; }
     }
 

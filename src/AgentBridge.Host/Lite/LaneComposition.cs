@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Core.AgentMessaging;
+using AgentBridge.Host.Core.Diagnostics;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
 using AgentBridge.Host.Fleet.Grants;
@@ -73,11 +74,24 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         Time = time ?? TimeProvider.System;
         TypingRate = new(Time);
         this.open = open ?? (() => new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), log, Time));
+        this.open = Attached(this.open);
         // Option A: fresh authority/quota each host run; old run files remain audit evidence only.
         this.openPriority = openPriority ?? (() => new DeliveryJournal(Path.Combine(folder, "priority", Guid.NewGuid().ToString("N"), "diagnostics-journal.jsonl"), log));
     }
 
     public TimeProvider Time { get; }
+    // #737 S3: where the delivery journal's live transitions leave content-free records, repeat-capped; null records nothing.
+    // Only this run's main journal records: the priority journal's authority evidence is not delivery.
+    internal IDiagnosticsJournal? Diagnostics { get; init; }
+    RepeatCappedJournal? capped;
+
+    Func<DeliveryJournal> Attached(Func<DeliveryJournal> opener) => () =>
+    {
+        var journal = opener();
+        if (Diagnostics is { } sink) { journal.Diagnostics = capped ??= new RepeatCappedJournal(sink, Time); }
+        return journal;
+    };
+
     internal Func<string?>? ReceivingAccount { get; init; }
     internal Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? OwnerRecovery { get; set; }
     // #5672: the same fence a restored item gets, so a relay offer is held to it at admission and drain too.
@@ -173,12 +187,14 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
                 priorityJournal = openPriority();
                 priorityJournal.ReceivingAccount = ReceivingAccount;
                 var queue = recovery is null && OwnerRecovery is null ? null : openQueue();
+                queue?.CollectScratch(journal, log);
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
-                { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal, Enabled) };
+                { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, RefreshScreen = session => Screens.RefreshAsync(session), QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal, Enabled) };
                 if (mailbox is not null) { mailbox.ReaderChanged += ReaderChanged; }
                 if (queue is not null)
                 { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = item.Owner is not null ? OwnerRecovery?.Invoke(item) : recovery?.Invoke(item); return (() => Enabled() && fence?.Current() == true, () => fence?.Revoked() != false); }); }
+                RestoreResidues(scheduler);
                 ready = scheduler;
             }
             catch (Exception e) when (e is not OutOfMemoryException)
@@ -271,8 +287,42 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         }
     }
 
-    // Built observes only; recovery probes can initialize a newly enabled lane.
-    DeliveryLaneScheduler? Built { get { lock (sync) { return scheduler; } } }
+    // Built observes only (it never opens a journal; r-l reads its request bindings); recovery probes can initialize a newly enabled lane.
+    internal DeliveryLaneScheduler? Built { get { lock (sync) { return scheduler; } } }
+
+    // #6401: the host's own interrupted pastes an earlier run left in a still-running process's box park that lane again, clear-only.
+    // A record whose session is not seen yet waits in `unseenResidues` and is tried again when that session next changes (HasPending).
+    // An unreadable store only loses that recovery; it never stops the lane opening.
+    readonly Dictionary<string, PasteResidue> unseenResidues = new(StringComparer.Ordinal);
+    void RestoreResidues(DeliveryLaneScheduler lane)
+    {
+        if (replier is not ReplyService { Residues: { } residues }) { return; }
+        IReadOnlyList<PasteResidue> kept;
+        try { kept = residues.All(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"lane resume: kept proof could not be read ({e.GetType().Name}); none restored"); return; }
+        foreach (var residue in kept) { TryResidue(lane, residue); }
+    }
+
+    void TryResidue(DeliveryLaneScheduler lane, PasteResidue residue)
+    {
+        if (replier is not ReplyService typist) { return; }
+        var (resume, unseen) = typist.ResumeResidue(residue);
+        if (unseen) { lock (sync) { unseenResidues[residue.Request] = residue; } }
+        if (resume is not null) { lane.ParkResidue(residue.Session, resume); }
+    }
+
+    void RetryResidues(string session)
+    {
+        DeliveryLaneScheduler? lane; PasteResidue[] waiting;
+        lock (sync)
+        {
+            if (unseenResidues.Count == 0 || scheduler is not { } built) { return; }
+            // Claimed here, so concurrent callers never restore the same record twice; one still unseen is put back by TryResidue.
+            (lane, waiting) = (built, [.. unseenResidues.Values.Where(r => r.Session == session)]);
+            foreach (var residue in waiting) { unseenResidues.Remove(residue.Request); }
+        }
+        foreach (var residue in waiting) { TryResidue(lane, residue); }
+    }
     internal string[] RecoverTargets()
     {
         if (recovery is null) { return []; }
@@ -298,8 +348,10 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     }
     internal bool Initialized { get { lock (sync) { return recovery is null || scheduler is not null || refusal is not null; } } }
 
-    public bool HasPending(string session) => Built?.HasPending(session) == true;
+    public bool HasPending(string session) { RetryResidues(session); return Built?.HasPending(session) == true; }
+    internal string[] PendingTargets() => Built?.PendingTargets() ?? [];
     internal DateTimeOffset? WakeAt(string session) => Built?.WakeAt(session);
+    internal bool Lingering(string session) => Built?.Lingering(session) == true;
 
     internal QueueDeferral? ReadDeferral(string session)
     {
@@ -370,6 +422,9 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal bool Recall()
     { lock (sync) { try { return !disposed && refusal is null && (journal ??= open()) is not null; } catch (Exception e) when (e is not OutOfMemoryException) { return false; } } }
 
+    internal DeliveryTerminalOutcome? Terminal(Guid request, string target, DeliverySender sender) =>
+        Recall() && Known() is { Uncertain: false } known ? known.Terminal(request, target, sender) : null;
+
     // Whether this run's lane journal knows the UUID, under any sender or route.
     internal bool Holds(Guid request) => Known() is { } known && (known.MailboxOwns(request) || known.Find(request) is not null);
 
@@ -425,7 +480,9 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; StopSweep(); journal?.Dispose(); priorityJournal?.Dispose(); } }
     void ReaderChanged(string session)
     {
-        lock (sync) { if (disposed || mailbox?.Owed(session) is null) { return; } }
+        bool owed; DeliveryLaneScheduler? lane;
+        lock (sync) { if (disposed || mailbox is null) { return; } (owed, lane) = (mailbox.Owed(session) is not null, scheduler); }
+        if (!owed && lane?.Probed(session) != true) { return; }
         Raise(Offered, session);
     }
     void StopSweep()

@@ -106,7 +106,8 @@ export class ScrollFollow {
 
   read() {
     const el = this.element;
-    if (!this.visible()) { return el.scrollTop; }
+    // Hidden, the position is the one last remembered: asking the element would lay it out.
+    if (!this.visible()) { return this.#top; }
     const max = el.scrollHeight - el.clientHeight;
     // A changed extent is layout, not input. App writes have already recorded their position.
     const wasFollowing = this.following;

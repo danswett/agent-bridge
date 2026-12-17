@@ -23,7 +23,22 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install project and formatting tools
-        run: brew install xcodegen swiftformat
+      - name: Install project tools
+        run: brew install xcodegen
+      # SwiftFormat is pinned by version and SHA-256 so a runner image or Homebrew upgrade cannot change the lint
+      # under us (unpinned SwiftFormat 0.64.8 began failing this repository's redundantThrows lint on Dec 11). Raise both together.
+      - name: Install the pinned SwiftFormat
+        env:
+          SWIFTFORMAT_VERSION: 0.64.8
+          SWIFTFORMAT_SHA256: 0e72c4bbd35c795723fcb1d9baf672eecac1a9569fed1bd8afc2f79f0c0ce67b
+        run: |
+          file="$RUNNER_TEMP/swiftformat.zip"
+          curl -fsSL --retry 3 -o "$file" "https://github.com/nicklockwood/SwiftFormat/releases/download/$SWIFTFORMAT_VERSION/swiftformat.zip"
+          echo "$SWIFTFORMAT_SHA256  $file" | shasum -a 256 --check --strict -
+          mkdir -p "$RUNNER_TEMP/swiftformat"
+          unzip -oq "$file" -d "$RUNNER_TEMP/swiftformat"
+          chmod +x "$RUNNER_TEMP/swiftformat/swiftformat"
+          echo "$RUNNER_TEMP/swiftformat" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/swiftformat/swiftformat" --version
       - name: Test the protocol and local socket; build both native apps
         run: bash apple/scripts/verify.sh

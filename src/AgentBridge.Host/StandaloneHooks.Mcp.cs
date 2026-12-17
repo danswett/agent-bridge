@@ -14,10 +14,11 @@ public sealed partial class StandaloneHooks
     {
         var host = Path.Combine(Path.GetDirectoryName(hookSource)!, "agent-bridge-host.exe");
         if (!File.Exists(host)) { throw new FileNotFoundException("The packaged MCP host is missing; reinstall the app.", host); }
+        var command = Mcp();
         if (agent != "codex")
         {
-            var plan = CopilotMcpRegistration.Plan(Home(agent), profile, host, true,
-                configPath: UsageOptions.ClaudeAccountFor(homes.Claude, homes.ClaudeConfigDirExplicit));
+            var plan = CopilotMcpRegistration.Plan(Home(agent), profile, command.Command, true,
+                configPath: UsageOptions.ClaudeAccountFor(homes.Claude, homes.ClaudeConfigDirExplicit), args: command.Args, direct: host);
             return _ =>
             {
                 plan.Apply(output);
@@ -35,7 +36,7 @@ public sealed partial class StandaloneHooks
         var owner = ownerBefore == null ? null : Read(ownerPath);
         if (owner != null && ((string?)owner["profile"] is not { } owned || !Same(owned, profile) || owner["transport"] is not JsonObject))
             throw new InvalidOperationException("Foreign Codex MCP ownership record; no changes made.");
-        var transport = JsonSerializer.SerializeToNode(new { type = "stdio", command = host, args = new[] { "mcp" },
+        var transport = JsonSerializer.SerializeToNode(new { type = "stdio", command = command.Command, args = command.Args,
             env = new Dictionary<string, string> { ["AGENT_BRIDGE_ROOT"] = Path.GetDirectoryName(profile)!, ["AGENT_BRIDGE_PROFILE"] = Path.GetFileName(profile) },
             env_vars = Array.Empty<string>(), cwd = (string?)null })!;
         async Task<JsonObject[]> Entries(CancellationToken token)
@@ -51,10 +52,15 @@ public sealed partial class StandaloneHooks
         var current = entries.SingleOrDefault();
         var manual = transport.DeepClone();
         manual["env"] = null;
+        // The host itself, as registered before the MCP shim, adopted like the shim's own transport.
+        var direct = transport.DeepClone();
+        direct["command"] = host;
+        direct["args"] = new JsonArray("mcp");
+        var directManual = direct.DeepClone();
+        directManual["env"] = null;
         if (current != null && (current["transport"] is not JsonObject || (bool?)current["enabled"] != true
-            || !JsonNode.DeepEquals(current["transport"], transport)
-                && !JsonNode.DeepEquals(current["transport"], owner?["transport"])
-                && !JsonNode.DeepEquals(current["transport"], manual)))
+            || !JsonNode.DeepEquals(current["transport"], owner?["transport"])
+                && !new[] { transport, manual, direct, directManual }.Any(t => JsonNode.DeepEquals(current["transport"], t))))
             throw new InvalidOperationException("Codex MCP entry is foreign, disabled or edited; no changes made.");
         // Inventory may come from a project override, but mcp add/remove edits the user file.
         bool MatchesUserConfig()
@@ -84,7 +90,7 @@ public sealed partial class StandaloneHooks
                 if (migrating) { await RunCodexAsync(executable, ["mcp", "remove", "agent-bridge"], token); }
                 await RunCodexAsync(executable, ["mcp", "add", "slipgates",
                     "--env", "AGENT_BRIDGE_ROOT=" + Path.GetDirectoryName(profile),
-                    "--env", "AGENT_BRIDGE_PROFILE=" + Path.GetFileName(profile), "--", host, "mcp"], token);
+                    "--env", "AGENT_BRIDGE_PROFILE=" + Path.GetFileName(profile), "--", command.Command, .. command.Args], token);
                 var actual = await Entries(token);
                 if (actual.Length != 1 || (string?)actual[0]["name"] != "slipgates"
                     || (bool?)actual[0]["enabled"] != true || !JsonNode.DeepEquals(actual[0]["transport"], transport))

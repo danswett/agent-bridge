@@ -27,6 +27,9 @@ scoped aggregates over one versioned projection. This is a contract, not new
 operation names or a proposed replacement wire DTO. Reuse `fleet.list`,
 `fleet.find` and the existing [host-local publication boundary][local] where
 they meet it; missing fields or index coverage are explicit migration gaps.
+Lookup activity from authenticated messages is a routing hint outside decision
+facts: a `fleet.find` row carries it as `activity` beside `state: "unknown"`, and
+it never counts or qualifies a decision ([Decision 4](roster-enrichment-decisions.md)).
 
 | Layer | Allowed responsibility | Not allowed |
 |---|---|---|
