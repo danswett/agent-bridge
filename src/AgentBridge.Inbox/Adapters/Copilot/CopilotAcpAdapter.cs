@@ -136,9 +136,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // https://agentclientprotocol.com/protocol/v1/initialization (version 1) then /session-setup (session/new; cwd is required).
     async Task<Negotiation> NegotiateOnceAsync()
     {
-        acp.Notified += OnNotified; acp.Closed += OnClosed; acp.Requested += OnRequested;
-        _ = acp.RunAsync();
-        var init = await acp.RequestAsync("initialize", new(1, new(new(false, false), false, forms ? new(new()) : null, Subscribed), new("agent-bridge", "1")), AcpJson.Default.AcpInitialize, default);
+        var init = await StartAsync(default);
         if (init.GetProperty("protocolVersion").GetInt32() != 1) { throw new NotSupportedException("acp:protocol-version"); }
         CanLoadSession = init.TryGetProperty("agentCapabilities", out var caps) && caps.TryGetProperty("loadSession", out var load) && load.ValueKind == JsonValueKind.True;
         TakesImages = caps.ValueKind == JsonValueKind.Object && caps.TryGetProperty("promptCapabilities", out var prompts) && prompts.ValueKind == JsonValueKind.Object
@@ -159,6 +157,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
         lock (gate) { sessionId = session.GetProperty("sessionId").GetString(); Emit("negotiated", null, null); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
+    }
+    Task<JsonElement> StartAsync(CancellationToken ct)
+    {
+        acp.Notified += OnNotified; acp.Closed += OnClosed; acp.Requested += OnRequested;
+        _ = acp.RunAsync();
+        return acp.RequestAsync("initialize", new(1, new(new(false, false), false, forms ? new(new()) : null, Subscribed), new("agent-bridge", "1")), AcpJson.Default.AcpInitialize, ct);
     }
     // Admitted only once session/prompt is written; until then the envelope waits in the FIFO and a caller cancel withdraws it without effect.
     public Task<AdapterResult> SendAsync(Envelope envelope, CancellationToken ct)
@@ -201,10 +205,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         _ = PumpAsync();
         return null;
     }
-    // #8288 row 1 (N1d, §11.3): loads the session again, which drops every schedule the runtime holds; the keeper then re-arms the ledger's
-    // rest under the fresh schedule epoch this returns. Null while a turn runs or a prompt is being written, to retry once idle; no prompt is
-    // written during the load, and its replay is read as neither a turn nor a schedule.
-    public async Task<Guid?> ReloadAsync(CancellationToken ct)
+    // #8288 row 1 (N1d, §11.3): restarts the runtime (respawn) and loads the session in the new one, which holds none of the old one's
+    // schedules; the keeper then re-arms the ledger's rest under the fresh schedule epoch this returns. A load in the same runtime is refused
+    // (Copilot 1.0.128: -32602 "already loaded") and its schedules keep firing. Null while a turn runs or a prompt is being written, to retry
+    // once idle; no prompt is written meanwhile, the load's replay is read as neither a turn nor a schedule, and a failure loses the transport.
+    public async Task<Guid?> ReloadAsync(Func<CancellationToken, Task<AcpClient>> respawn, CancellationToken ct)
     {
         string session;
         lock (gate)
@@ -215,9 +220,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         try
         {
+            acp.Notified -= OnNotified; acp.Closed -= OnClosed; acp.Requested -= OnRequested;
+            acp = await respawn(ct);
+            await StartAsync(ct);
             await acp.RequestAsync("session/load", new(session, cwd, []), AcpJson.Default.AcpLoadSession, ct);
             lock (gate) { return reloaded = Guid.NewGuid(); }
         }
+        catch { OnClosed(); throw; }
         finally
         {
             lock (gate) { (reloading, holdPrompts) = (false, holdPrompts - 1); }

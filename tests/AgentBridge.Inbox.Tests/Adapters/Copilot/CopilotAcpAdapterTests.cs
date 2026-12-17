@@ -32,7 +32,7 @@ public sealed class CopilotAcpAdapterTests
         public void Update(string kind) => Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"KIND","content":{"type":"text","text":"ok"}}}}""".Replace("KIND", kind));
         public void Close() => toClient.Writer.Complete();
     }
-    readonly FakeAgent agent = new();
+    FakeAgent agent = new();
     CopilotAcpAdapter adapter;
     public CopilotAcpAdapterTests() => adapter = new(new AcpClient(agent), @"C:\work");
     static Envelope Env(string text, Guid? op = null, int pad = 0, MessageClass cls = MessageClass.Normal) => Encoding.UTF8.GetBytes(text + new string('x', pad)) is var bytes ? Envelope.Create(new(1, op ?? Guid.NewGuid(), "acct",
@@ -772,17 +772,23 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(Outcome.Admitted, (await mail.WaitAsync(HangGuard)).Outcome);
     }
 
-    // #8288 row 1 (N1d): a cancel's reload waits for an idle runtime, holds mail behind the load, and reads its replay as no turn or schedule.
+    // #8288 row 1 (N1d): a cancel's reload waits for an idle runtime, restarts it and loads the session in the new one, holds mail behind the
+    // load, reads its replay as no turn or schedule, and hears nothing more from the old runtime.
     [Fact]
-    public async Task A_reload_waits_for_idle_loads_the_session_again_and_moves_the_schedule_epoch()
+    public async Task A_reload_waits_for_idle_restarts_the_runtime_loads_the_session_and_moves_the_schedule_epoch()
     {
         var seen = new List<AgentBridge.Inbox.Keeper.ScheduleNotice>();
         adapter.Scheduled += n => { lock (seen) { seen.Add(n); } };
+        var (old, respawns) = (agent, 0);
+        Task<AcpClient> Respawn(CancellationToken _) { respawns++; return Task.FromResult(new AcpClient(agent = new())); }
         var prompt = await Working("mine");
-        Assert.Null(await adapter.ReloadAsync(default));
+        Assert.Null(await adapter.ReloadAsync(Respawn, default));
         agent.Reply(prompt, """{"stopReason":"end_turn"}""");
         Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn"], await Events(3));
-        var reload = adapter.ReloadAsync(default);
+        var reload = adapter.ReloadAsync(Respawn, default);
+        var init = await agent.Next();
+        Assert.Equal((1, false, "initialize"), (respawns, agent == old, init.GetProperty("method").GetString()));
+        agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
         var load = await agent.Next();
         Assert.Equal(("session/load", "sess_1"), (load.GetProperty("method").GetString(), load.GetProperty("params").GetProperty("sessionId").GetString()));
         var mail = adapter.SendAsync(Env("mail"), default);
@@ -792,9 +798,13 @@ public sealed class CopilotAcpAdapterTests
         agent.Reply(load, "null");
         var epoch = await reload.WaitAsync(HangGuard);
         Assert.NotEqual(adapter.RuntimeEpoch, epoch);
-        await Prompted("mail");
+        var mailed = await Prompted("mail");
+        old.Say("""{"jsonrpc":"2.0","method":"github.com/copilot/sessionEvent","params":{"sessionId":"sess_1","type":"session.schedule_created","timestamp":"2026-12-17T16:24:31.355Z","data":{"id":2,"intervalMs":60000,"prompt":"gone","recurring":true}}}""");
+        old.Close();
         Runtime("session.schedule_created", """{"id":1,"intervalMs":60000,"prompt":"new","recurring":true}""");
         for (var i = 0; i < 500 && seen.Count == 0; i++) { await Task.Delay(10); }
+        agent.Reply(mailed, """{"stopReason":"end_turn"}""");
+        Assert.Equal(Outcome.Admitted, (await adapter.SendAsync(Env("after"), default).WaitAsync(HangGuard)).Outcome);
         lock (seen) { Assert.Equal(("new", epoch), seen is [var only] ? (only.Prompt, (Guid?)only.Epoch) : default); }
     }
 
