@@ -446,14 +446,16 @@ for (const attempt of ['retry', 'start']) {
     await expect(retry).toBeVisible();
     // Freeze before sending the cancel, not after its response happens to arrive.
     await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000);
-    // Hold the real cancel response until the capability change has reached the client.
+    // Hold the real cancel response until the capability change has reached the client. Held on
+    // every client, not only the one routed now: one opened afresh before Escape would send the
+    // cancel unheld, and the start straight after it.
     await page.evaluate(() => {
-      const client = window.agentBridgeDemo.hosts.route('demo').client;
-      const request = client.request.bind(client);
+      const proto = Object.getPrototypeOf(window.agentBridgeDemo.hosts.route('demo').client);
+      const request = proto.request;
       const released = new Promise((resolve) => { window.__releaseSignInCancel = resolve; });
       window.__signInCancelReplyHeld = false;
-      client.request = async (...args) => {
-        const result = await request(...args);
+      proto.request = async function (...args) {
+        const result = await request.apply(this, args);
         if (args[0] === 'signin.cancel') { window.__signInCancelReplyHeld = true; await released; }
         return result;
       };
@@ -465,10 +467,9 @@ for (const attempt of ['retry', 'start']) {
       await signIn(page).click();
     }
     await expect(sheet(page).locator('.sign-in-starting')).toBeVisible();
-    await expect.poll(async () => {
-      await page.clock.runFor(1);
-      return page.evaluate(() => window.__signInCancelReplyHeld);
-    }).toBe(true);
+    // The cancel reaches the machine and no second start goes with it; then its reply is held.
+    await runClockUntil(page, () => window.agentBridgeDemo.signInLog.map((l) => l.op).join(), 'signin.start,signin.cancel', { step: 1 });
+    await runClockUntil(page, () => window.__signInCancelReplyHeld, true, { step: 1 });
     await page.evaluate(() => {
       const h = window.agentBridgeDemo.host;
       const data = { flow: 'late-flow', agent: 'copilot', userCode: 'LATE-CODE', verificationUri: 'https://github.com/login/device', expiresAt: new Date(Date.now() + 600000).toISOString() };
