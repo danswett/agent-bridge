@@ -102,7 +102,7 @@ push to main), which checks nothing out and runs one script (`CachePolicy` pins 
 the catalog check). The token is in that step's environment only (`GH_TOKEN`): no checkout persists it, `gh` stores no
 login, and GitHub revokes it when the job ends, at most 3 minutes later. What no step can clean is the machine itself:
 pool labels are selectors, not access restrictions (above), so a `gh` or shell profile an earlier job replaced on
-that runner could use the token for those minutes. The control is who can run a job on the pool, and SRE's hygiene of
+that runner could use the token for those minutes. So `coalesce` takes the pool only while `AB_CI_LINUX_PRODUCT` is not `true`: that switch admits pull-request code to the same machines, and with it on the job waits for a hosted runner as before. The control is who can run a job on the pool, and SRE's hygiene of
 its runners; whoever does not accept that leaves `AB_CI_MAIN_LINUX` off, since one switch moves all three.
 
 `RunnerPoolPolicyTests` lints this boundary offline through `RunnerPoolPolicy`: the entire

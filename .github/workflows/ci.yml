@@ -592,9 +592,11 @@ jobs:
     # proves gh there). Its token is the first write token on a reused runner: actions: write for this repository, which
     # can cancel, re-run and delete runs and dispatch workflows, held in the step's environment only (never written to disk) and
     # revoked when the job ends, within 3 minutes (docs/design/ci-runners.md, "Main's Linux jobs on ab-ci-linux").
+    # Never while AB_CI_LINUX_PRODUCT is true: that switch admits pull-request code to the same reused machines, and a write token
+    # does not follow pull-request code onto a machine; it then waits for a hosted runner as before.
     needs: plan
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.coalesce != ''
-    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_LINUX == 'true' && fromJSON('["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
+    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_LINUX == 'true' && vars.AB_CI_LINUX_PRODUCT != 'true' && fromJSON('["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 3
     continue-on-error: true
     permissions:

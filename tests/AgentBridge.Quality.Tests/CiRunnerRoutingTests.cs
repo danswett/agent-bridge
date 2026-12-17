@@ -160,20 +160,22 @@ public sealed class CiRunnerRoutingTests
                 ["vars.AB_CI_MAIN_PUSH_LINUX_SHARDS"] = linux, ["inputs.use_ab_ci"] = eventName == "workflow_dispatch" ? "true" : null }));
 
     // ... and coalesce, which cancels the runs this push covers, stops waiting for a hosted runner. It follows AB_CI_MAIN_LINUX
-    // alone (AB_CI_LINUX_PRODUCT never moves it), and stays what it was: three minutes, one script, no checkout, no action, a
+    // alone, and never while AB_CI_LINUX_PRODUCT admits pull-request code to that pool, and stays what it was: three minutes, one script, no checkout, no action, a
     // token that is actions: write and nothing else, and no part of the verdict.
     [Theory]
     [InlineData("push", "refs/heads/main", "true", "false", "true", false, "ab-ci-linux")]
     [InlineData("push", "refs/heads/main", "true", "true", "", false, "ubuntu-latest")]
     [InlineData("push", "refs/heads/main", "true", "true", "false", false, "ubuntu-latest")]
     [InlineData("push", "refs/heads/main", "true", "", "1", false, "ubuntu-latest")]
-    [InlineData("push", "refs/heads/main", "false", "true", "true", false, "ubuntu-latest")]
-    [InlineData("push", "refs/heads/other", "true", "true", "true", false, "ubuntu-latest")]
-    [InlineData("pull_request", "refs/pull/1/merge", "true", "true", "true", false, "ubuntu-latest")]
-    [InlineData("pull_request", "refs/heads/main", "true", "true", "true", false, "ubuntu-latest")]
-    [InlineData("pull_request", "refs/heads/main", "true", "true", "true", true, "ubuntu-latest")]
-    [InlineData("workflow_dispatch", "refs/heads/main", "true", "true", "true", false, "ubuntu-latest", "true")]
-    [InlineData("schedule", "refs/heads/main", "true", "true", "true", false, "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "true", "true", "true", false, "ubuntu-latest")] // pull-request code is admitted to the pool: no write token there
+    [InlineData("push", "refs/heads/main", "true", "", "true", false, "ab-ci-linux")]
+    [InlineData("push", "refs/heads/main", "false", "false", "true", false, "ubuntu-latest")]
+    [InlineData("push", "refs/heads/other", "true", "false", "true", false, "ubuntu-latest")]
+    [InlineData("pull_request", "refs/pull/1/merge", "true", "false", "true", false, "ubuntu-latest")]
+    [InlineData("pull_request", "refs/heads/main", "true", "false", "true", false, "ubuntu-latest")]
+    [InlineData("pull_request", "refs/heads/main", "true", "false", "true", true, "ubuntu-latest")]
+    [InlineData("workflow_dispatch", "refs/heads/main", "true", "false", "true", false, "ubuntu-latest", "true")]
+    [InlineData("schedule", "refs/heads/main", "true", "false", "true", false, "ubuntu-latest")]
     public void With_AB_CI_MAIN_LINUX_a_main_push_s_coalesce_takes_ab_ci_linux_and_keeps_its_one_script_and_token(
         string eventName, string gitRef, string enabled, string linuxProduct, string mainLinux, bool fork, string expected, string? useAbCi = null)
     {
