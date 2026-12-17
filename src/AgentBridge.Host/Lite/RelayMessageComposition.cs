@@ -136,6 +136,10 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         catch (OperationCanceledException) { }
     }
 
+    // S10: the original sender's receipt for a request it put, asked for one of this host's agents (RelayMessageReceiptClient).
+    internal Task<RelayMessageReceipt> LookupAsync(RelayMessageCorrelation expected, string principal, CancellationToken ct, TimeSpan? wait = null) =>
+        RelayMessageReceiptClient.LookupAsync(Bound, expected, principal, ct, wait);
+
     RelayMessageConnection Bound() => Volatile.Read(ref connection) ?? throw new RelayMessageClosedException(RelayMessageClose.Disconnected);
 
     // Opens a delivery with this host's device key against its exact routing; a capsule that does not open stays queued.

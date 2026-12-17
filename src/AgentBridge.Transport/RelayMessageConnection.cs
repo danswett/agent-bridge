@@ -135,6 +135,16 @@ internal sealed class RelayMessageConnection(string account, string device,
         return RequestAsync(request, device, new { t = "message-outcome", request, host = device, session, outcome, reason }, ct);
     }
 
+    // S10: the original sender's receipt for a request this host put to host, asked for one of its own agents. Keyed apart from the
+    // request's own put, so neither answer completes the other.
+    public Task<RelayMessageResult> ReceiptAsync(Guid request, string host, string principal, CancellationToken ct = default)
+    {
+        if (request == Guid.Empty || !Wire.IsDeviceId(host) || !Named(principal)) { throw new ArgumentException("no request, host or principal, or too long"); }
+        return RequestAsync(request, Receipt + host.ToLowerInvariant(), new { t = "message-receipt", request, host = host.ToLowerInvariant(), principal }, ct);
+    }
+
+    const string Receipt = "receipt:";
+
     async Task<RelayMessageResult> RequestAsync(Guid request, string host, object control, CancellationToken ct)
     {
         var key = (request, host);
@@ -167,12 +177,13 @@ internal sealed class RelayMessageConnection(string account, string device,
     void Receive(Binding binding, JsonElement frame)
     {
         var type = Text(frame, "t");
-        if (type == "message-result")
+        if (type is "message-result" or "message-receipt-result")
         {
             var request = Guid.TryParse(Text(frame, "request"), out var r) ? r : Guid.Empty;
             var host = Text(frame, "host");
+            var key = type == "message-result" ? host ?? "" : Receipt + host;
             TaskCompletionSource<RelayMessageResult>? done;
-            lock (gate) { if (bound != binding || !waiting.Remove((request, host ?? ""), out done)) { return; } }
+            lock (gate) { if (bound != binding || !waiting.Remove((request, key), out done)) { return; } }
             done.TrySetResult(new(request, host, Text(frame, "state"), Text(frame, "error"), Text(frame, "reason"),
                 frame.TryGetProperty("uncertain", out var uncertain) ? uncertain.Clone() : null,
                 frame.TryGetProperty("late", out var late) ? late.Clone() : null));
