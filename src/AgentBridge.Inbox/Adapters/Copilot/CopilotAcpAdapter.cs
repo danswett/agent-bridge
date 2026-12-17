@@ -112,6 +112,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // (ConfigRefusals, Log), never retried.
     public AcpLaunchOptions? Options { get; init; }
     public Action<string>? Log { get; init; }
+    // Each set must be answered within this, or it is refused as a timeout and the next option is sent; the launch is not failed for it.
+    public const int ConfigureSeconds = 15;
+    public TimeSpan ConfigureWithin { get; init; } = TimeSpan.FromSeconds(ConfigureSeconds);
     // The runtime's latest configOptions: from session/new or session/load, each set's answer, and each config_option_update. Null until advertised.
     public JsonElement? Config { get { lock (gate) { return config; } } }
     public IReadOnlyList<string> ConfigRefusals { get { lock (gate) { return [.. refusals]; } } }
@@ -180,8 +183,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             var (value, current) = Offered(configId, wanted);
             if (current) { continue; }
             if (value is null) { Refused(configId, wanted, "acp:config-not-offered"); continue; }
-            try { Advertised(await acp.RequestAsync("session/set_config_option", new(id, configId, value), AcpJson.Default.AcpSetConfigOption, default)); }
+            using var bound = new CancellationTokenSource(ConfigureWithin);
+            try { Advertised(await acp.RequestAsync("session/set_config_option", new(id, configId, value), AcpJson.Default.AcpSetConfigOption, bound.Token)); }
             catch (AcpException e) { Refused(configId, wanted, $"acp:config-refused: {e.GetType().Name}: {e.Message}"); }
+            catch (OperationCanceledException) when (bound.IsCancellationRequested)
+            { Refused(configId, wanted, $"acp:config-timeout: no answer within {ConfigureWithin.TotalSeconds:0.###} s"); }
         }
     }
     void Advertised(JsonElement result)

@@ -64,15 +64,22 @@ public sealed class AcpClient(IAcpLines lines)
         }
     });
     // Completes once the request is written; the returned task completes with its response.
-    public async Task<Task<JsonElement>> SendRequestAsync<T>(string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct)
+    public async Task<Task<JsonElement>> SendRequestAsync<T>(string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct) =>
+        (await SendAsync(method, parameters, info, ct)).Response;
+    async Task<(long Id, Task<JsonElement> Response)> SendAsync<T>(string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct)
     {
         var id = Interlocked.Increment(ref nextId);
         var call = pending[id] = new(TaskCreationOptions.RunContinuationsAsynchronously);
         try { await WriteAsync(id, method, parameters, info, ct); }
         catch { pending.TryRemove(id, out _); throw; }
-        return call.Task;
+        return (id, call.Task);
     }
-    public async Task<JsonElement> RequestAsync<T>(string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct) => await await SendRequestAsync(method, parameters, info, ct);
+    // ct also abandons the wait for the answer: the call leaves pending, so a late answer is dropped.
+    public async Task<JsonElement> RequestAsync<T>(string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct)
+    {
+        var (id, response) = await SendAsync(method, parameters, info, ct);
+        using (ct.Register(() => { if (pending.TryRemove(id, out var call)) { call.TrySetCanceled(ct); } })) { return await response; }
+    }
     public Task NotifyAsync<T>(string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct) => WriteAsync(null, method, parameters, info, ct);
     // Answers an agent-to-client request; result is source-generated JSON for its result shape.
     public Task RespondAsync<T>(JsonElement id, T result, JsonTypeInfo<T> info, CancellationToken ct) =>

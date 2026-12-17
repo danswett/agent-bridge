@@ -105,6 +105,25 @@ public sealed class CopilotAcpAdapterTests
         Assert.True(await agent.Silent());
     }
 
+    // A set the runtime never answers is refused as a timeout once its own bound passes; negotiation goes on to the next option, and the
+    // abandoned request's late answer is dropped.
+    [Fact]
+    public async Task A_set_the_runtime_never_answers_is_refused_as_a_timeout_and_the_next_option_is_still_sent()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work") { Options = new("opus", "high"), ConfigureWithin = TimeSpan.FromMilliseconds(200) };
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1",""" + Configs(Option("model", "sonnet", "sonnet", "opus"), Option("reasoning_effort", "medium", "medium", "high"))[1..]);
+        var unanswered = await Set("model", "opus");
+        agent.Reply(await Set("reasoning_effort", "high"), Configs(Option("reasoning_effort", "high", "medium", "high")));
+        await negotiate;
+        Assert.Equal("sess_1", adapter.SessionId);
+        Assert.Equal(["model=opus: acp:config-timeout: no answer within 0.2 s"], adapter.ConfigRefusals);
+        agent.Reply(unanswered, Configs(Option("model", "opus", "sonnet", "opus")));
+        Assert.True(await agent.Silent());
+        Assert.Equal("high", adapter.Config!.Value[0].GetProperty("currentValue").GetString());
+    }
+
     // F25 #7807: a runtime that never answers initialize fails a bounded negotiation with a timeout, rather than leaving the keeper unnamed.
     [Fact]
     public async Task A_bounded_negotiation_the_agent_never_answers_fails_with_a_timeout()
