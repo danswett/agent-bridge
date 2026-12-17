@@ -239,8 +239,10 @@ and without the capability the old path is unchanged. With the widened stamps al
 Relays advertise `rosterExecutionIdentityV1` (#6122; design/roster-contract.md "Exact fields"). Only on that connection, and
 only once a host floor is confirmed (it is passed as off today, since hosts before it refuse shard rows with members their
 catalog lacks), does a host add optional session `agentKind` (`copilot`, `claude`, `codex` or `unknown`) and `hostVersion`
-(the host's version as machine health reads it). `cliVersion` (the agent CLI's version) is admitted too and comes in a later
-slice. A version is printable ASCII of at most 64 characters; anything else is left out, never guessed, and an unknown kind or
+(the host's version as machine health reads it), and for a Copilot execution `cliVersion`: its transcript's `session.start`
+`copilotVersion`, only when that start belongs to this execution (it began no earlier than two minutes before the process
+did; a resumed session's start is an earlier process's, so it publishes none), read once per session and process binding and
+again a minute after an unknown result. Other agents publish no `cliVersion` yet. A version is printable ASCII of at most 64 characters; anything else is left out, never guessed, and an unknown kind or
 a malformed version rejects the record.
 
 ### Draft-held lanes
@@ -346,9 +348,9 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   optimization and load measurement remain follow-ups; this does not activate the cut-3 shard carrier.
   The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
   24 KiB frame budgets; it accepts signed `page:0,pages:1`, but not multi-page sets or larger frames.
-  The PWA does not read the registry today (`FleetRegistryReader` is not wired to any read), so #6394 dropped its
-  `registry.pages` slice. A future PWA registry reader must be page-aware first: send `registry.pages`, assemble sets and
-  verify each page's signature. Until then it is served companions, never pages.
+  The PWA's connection now subscribes to the registry (`pwa/js/connection.js`, #7658) without `registry.pages`, so it is
+  served companions, never pages; #6394 dropped its `registry.pages` slice. To read pages, it must first become
+  page-aware: send `registry.pages`, assemble sets and verify each page's signature.
   **Shard companion (`registryShardsV1`).** The same rule covers the shard carrier ([roster-views.md](roster-views.md)):
   a host puts each shard revision's signed legacy companion (as above: same `epoch,seq,at`, `truncated: true`, at most
   16 KiB and 64 rows) just before its shard set. Where no shard view is held the companion commits as an ordinary
@@ -510,6 +512,16 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   `discoveryHeld` (`{value: "held", since, observedAt}`) says its session discovery has been held since `since`, never why
   (the host's reasons name processes). Both are for the Fleet page; they require `rosterHostStateV1` and are published dark
   (`MachineHealth.PublishHostState`) until every host reads them, like `hostChannel`.
+  Optional `rosterStats` (`{value, observedAt}`) is the host's own roster performance as a band word only: `ok`,
+  `degraded` or `poor` (owner, Dec 15). The figures behind it (read misses, latency percentiles, staleness) never ride the
+  roster; they go over E2E only. A band change wakes a publication; its observation time does not. It requires
+  `rosterStatsV1` and is published dark (`MachineHealth.PublishRosterStats`) until every host reads it, like `hostChannel`.
+  Optional `load` (`{value, state, measuredAt?, observedAt}`) is the host's health band ([ui.md](../design/ui.md) §6.6.1):
+  `value` is `healthy`, `tight`, `full` or `not-measured`; `state` is the load reading's `fresh`, `partial`, `stale` or
+  `unavailable`, always `not-measured` when stale or unavailable; `measuredAt` is when it was sampled, absent only when
+  unavailable. Never a figure: CPU, memory and the heaviest sessions stay on the end-to-end load channel
+  ([v1-machine-load.md](v1-machine-load.md); owner, Dec 15). Absent while the host's load sharing (`load.enabled`) is off.
+  It requires `rosterLoadBandV1` and is published dark (`MachineHealth.PublishLoadBand`), like `viewOnly`.
   The publisher reserves signature room before signing once, retaining health inside
   its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,

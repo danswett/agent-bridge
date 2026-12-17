@@ -48,7 +48,9 @@ static class ArmCheckCommand
         """;
 
     // A new pull request's WHOLE cap; a fix round (a receipt on an earlier head) may reach the hard
-    // cap, which nothing passes. A sensitive pull request over the soft cap still arms, with a warning.
+    // cap, which nothing passes. Either is lowered to merge-rule's size_cap hard limit for the class,
+    // which dropped below 600 for sensitive changes on Dec 15. A sensitive pull request over the soft
+    // cap still arms, with a warning.
     const long NewCap = 460, HardCap = 600, SensitiveSoft = 400;
 
     [QualityCommand("arm-check", Usage, 12)]
@@ -241,11 +243,13 @@ static class ArmCheckCommand
                         && x.GetProperty("creator") is { ValueKind: JsonValueKind.Object } who
                         && config.IndependentReview.Posters.Contains(who.GetProperty("login").GetString() ?? "", StringComparer.OrdinalIgnoreCase)));
         }
-        var cap = fixRound ? HardCap : NewCap;
+        var band = config.SizeCap is { } sizeCap ? (sensitive ? sizeCap.Sensitive : sizeCap.NonSensitive) : null;
+        var cap = Math.Min(fixRound ? HardCap : NewCap, band?.Hard ?? HardCap);
+        var soft = sensitive ? config.SizeCap?.Sensitive.Soft ?? SensitiveSoft : long.MaxValue;
         if (whole > cap)
             no.Add($"size WHOLE={whole} over {cap}{(sensitive ? " (sensitive)" : "")}");
-        else if (sensitive && whole > SensitiveSoft)
-            warning = $"sensitive WHOLE={whole} is over the soft {SensitiveSoft}";
+        else if (whole > soft)
+            warning = $"sensitive WHOLE={whole} is over the soft {soft}";
 
         // Guard 7: a sensitive change needs both receipts clean, each with its context's model prefix.
         if (sensitive && !receipts.All(config.AutoArm.Clean))

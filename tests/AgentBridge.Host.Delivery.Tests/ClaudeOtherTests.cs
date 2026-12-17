@@ -1,0 +1,141 @@
+using System.Text.Json;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Claude;
+using AgentBridge.Protocol;
+using Xunit;
+
+// #7947: a person's own words for Claude Code's AskUserQuestion. The screens are the rows read from a live Claude Code
+// 2.1.340 prompt on Dec 16 (a throwaway session, 120x45), with only the folder's path replaced.
+public class ClaudeOtherTests
+{
+    const string Question = "Which colour should the banner be?";
+    static readonly ClaudeField Colour = new(Question, false, ["Red", "Blue", "Green"]);
+    static readonly string Rule = new('─', 118);
+
+    // As the prompt opened: the selection on the first option, the footer offering to select.
+    static List<string> Opened() =>
+    [
+        " ▐▛███▛█   Claude Code v2.1.340",
+        "▝▜██████▀  Haiku 5.5 · Claude Ultra",
+        " ▝▝   ▝▝   ~\\scratch\\capture",
+        "",
+        "> Capture test. Call the AskUserQuestion tool now with exactly one question: question 'Which colour should the banner",
+        "  be?', header 'Colour', multiSelect false, options Red (description 'warm'), Blue (description 'calm'), Green",
+        "",
+        Rule,
+        "  Ask · Colour",
+        "",
+        "  " + Question,
+        "  > 1. Red",
+        "       warm",
+        "    2. Blue",
+        "       calm",
+        "    3. Green",
+        "       fresh",
+        "    4. Type something else",
+        "",
+        "  ↑/↓ to navigate · Enter to select · Esc to cancel",
+        "",
+    ];
+
+    static List<string> With(Action<List<string>> change) { var rows = Opened(); change(rows); return rows; }
+
+    static AnswerRequest Own(string words, string name = Question) => new()
+    {
+        Id = "s1", Request = Guid.NewGuid().ToString("D"), Question = "toolu_1",
+        Fields = new Dictionary<string, JsonElement> { [name] = JsonSerializer.SerializeToElement(new { other = words }) },
+    };
+
+    [Fact]
+    public void The_prompt_is_found_as_it_was_captured_with_its_free_text_row_and_footer()
+    {
+        var (screen, problem) = ClaudeOther.Read(Opened(), Colour);
+        Assert.Null(problem);
+        Assert.Equal((17, 19, "  > "), (screen!.OtherRow, screen.FooterRow, screen.Marked));
+        // From the question's own row to the footer, exactly as read.
+        Assert.Equal((10, "  " + Question), (screen.Rows[0].Row, screen.Rows[0].Text));
+        Assert.Equal(Enumerable.Range(10, 10), screen.Rows.Select(r => r.Row));
+        Assert.Equal("    4. Type something else", screen.Rows.Single(r => r.Row == 17).Text);
+    }
+
+    [Fact]
+    public void The_words_go_in_three_sends_each_held_to_the_screen_and_Claude_should_record_them_as_the_answer()
+    {
+        var (screen, _) = ClaudeOther.Read(Opened(), Colour);
+        var (plan, problem) = ClaudeOther.Plan(new([Colour]), Own("  violet,\tplease \r\n"), screen!);
+        Assert.Null(problem);
+        Assert.Equal([(Question, "violet, please")], plan!.Fields);
+        var sends = plan.Keys.Sends;
+        Assert.Equal(3, sends.Count);
+
+        // 1. Down once per option, only while the whole prompt still reads as it was read.
+        Assert.Equal((KeyPlan.Down + KeyPlan.Down + KeyPlan.Down, false), (sends[0].Text, sends[0].Enter));
+        Assert.Equal(screen!.Rows, sends[0].Expect);
+        // 2. The words, never with a control character, only once the free-text row is selected and the footer submits.
+        Assert.Equal(("violet, please", false), (sends[1].Text, sends[1].Enter));
+        Assert.Equal([new ScreenRow(17, "  > 4. Type something else")], sends[1].Expect);
+        // 3. Enter alone, only once that row reads as the words.
+        Assert.Equal(("", true), (sends[2].Text, sends[2].Enter));
+        Assert.Equal([new ScreenRow(17, "  > 4. violet, please")], sends[2].Expect);
+
+        // The screen as captured after each step passes the next send's checks; the step before it does not.
+        var moved = With(r => { r[11] = "    1. Red"; r[17] = "  > 4. Type something else"; r[19] = "  ↑/↓ to navigate · Enter to submit · ctrl+g to edit in Notepad · Esc to cancel"; });
+        var typed = With(r => { r[11] = "    1. Red"; r[17] = "  > 4. violet, please"; r[19] = moved[19]; });
+        static bool Holds(KeySend send, List<string> rows) =>
+            (send.Expect ?? []).All(e => e.Row < rows.Count && rows[e.Row].TrimEnd(' ') == e.Text) && (send.Checks ?? []).All(c => c.Passes(rows));
+        Assert.True(Holds(sends[0], Opened()));
+        Assert.False(Holds(sends[0], moved));
+        Assert.True(Holds(sends[1], moved));
+        Assert.False(Holds(sends[1], Opened()));
+        Assert.True(Holds(sends[2], typed));
+        Assert.False(Holds(sends[2], moved));
+        // Half the words on the row, or more than them, is not the answer: no Enter.
+        Assert.False(Holds(sends[2], With(r => { r[17] = "  > 4. violet, pleas"; r[19] = moved[19]; })));
+        Assert.False(Holds(sends[2], With(r => { r[17] = "  > 4. violet, please do"; r[19] = moved[19]; })));
+        // The words are never in the log.
+        Assert.DoesNotContain("violet", plan.Keys.Describe());
+    }
+
+    public static TheoryData<string, Action<List<string>>> Unrecognised => new()
+    {
+        { "the selection has moved off the first option", r => { r[11] = "    1. Red"; r[13] = "  > 2. Blue"; } },
+        { "the free-text row is already selected", r => { r[11] = "    1. Red"; r[17] = "  > 4. Type something else"; } },
+        { "there is no free-text row", r => r.RemoveAt(17) },
+        { "an option reads differently", r => r[13] = "    2. Navy" },
+        { "the options are in another order", r => (r[13], r[15]) = (r[15], r[13]) },
+        { "a description is numbered like an option", r => r[12] = "    2. Blue" },
+        { "the question's text is not on one row", r => { r[10] = "  Which colour should the"; r.Insert(11, "  banner be?"); } },
+        { "something stands between the question and its first option", r => r.Insert(11, "  (choose one)") },
+        { "the footer is another prompt's", r => r[19] = "  Enter to confirm · Esc to cancel" },
+        { "the footer is missing", r => r.RemoveRange(18, 3) },
+        { "the screen holds nothing of it", r => r.RemoveRange(8, r.Count - 8) },
+    };
+
+    [Theory, MemberData(nameof(Unrecognised))]
+    public void A_screen_that_is_not_the_prompt_as_captured_is_never_typed_into(string what, Action<List<string>> change)
+    {
+        var (screen, problem) = ClaudeOther.Read(With(change), Colour);
+        Assert.True(screen is null && problem is not null, what);
+        Assert.Contains("answer at the machine", problem);
+    }
+
+    [Fact]
+    public void Only_one_question_of_one_choice_takes_words_and_only_words_that_can_be_read_back()
+    {
+        var (screen, _) = ClaudeOther.Read(Opened(), Colour);
+        Assert.Contains("several choices", ClaudeOther.Read(Opened(), Colour with { Multi = true }).Problem);
+        Assert.Contains("by itself", ClaudeOther.Plan(new([Colour, new("Which size?", false, ["Small", "Large"])]), Own("violet"), screen!).Problem);
+        Assert.Contains("by itself", ClaudeOther.Plan(new([Colour with { Multi = true }]), Own("violet"), screen!).Problem);
+        Assert.Contains("empty", ClaudeOther.Plan(new([Colour]), Own(" \t\r\n "), screen!).Problem);
+        Assert.Contains("no answer of your own", ClaudeOther.Plan(new([Colour]), Own("violet", "Another question?"), screen!).Problem);
+        Assert.Contains("longer than 64", ClaudeOther.Plan(new([Colour]), Own(new string('x', ClaudeOther.MaxWords + 1)), screen!).Problem);
+        Assert.Null(ClaudeOther.Plan(new([Colour]), Own(new string('x', ClaudeOther.MaxWords)), screen!).Problem);
+        // A zero-width space, a direction override, half a pair, a combining accent, and a whole emoji (two cells wide).
+        foreach (var hidden in new[] { "vio​let", "vio‮let", "violet\uD83D", "é", "violet 🎨" })
+        {
+            Assert.Contains("cannot be checked", ClaudeOther.Plan(new([Colour]), Own(hidden), screen!).Problem);
+        }
+        // An option's own text given as words is still typed as words: the record is the same either way.
+        Assert.Equal("Red", ClaudeOther.Plan(new([Colour]), Own("Red"), screen!).Plan!.Fields[0].Answer);
+    }
+}

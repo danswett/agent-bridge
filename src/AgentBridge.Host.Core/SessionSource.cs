@@ -293,6 +293,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
     }
 
+    public string? OtherHolder(string id, ISet<SessionProcess> console) =>
+        CopilotDiscovery.OtherHolder(_options.CopilotHome, id, _processes.Observe(AgentKind.Copilot), console);
+
     public SessionFiles? Files(string id)
     {
         lock (_gate)

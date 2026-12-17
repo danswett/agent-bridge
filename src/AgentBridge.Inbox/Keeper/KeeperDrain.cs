@@ -74,7 +74,7 @@ public sealed class KeeperDrain : IDisposable
                 var reconciled = await ReconcileAsync(ct);
                 await AnswersAsync(ct);
                 if (!reconciled) { continue; }
-                foreach (var id in Queued(answers: false))
+                foreach (var id in Queued(controls: false))
                 {
                     ct.ThrowIfCancellationRequested();
                     if (Waiting((await host.DispatchAsync(id, ct)).Receipt)) { break; }
@@ -102,7 +102,7 @@ public sealed class KeeperDrain : IDisposable
             try
             {
                 Volatile.Write(ref answersAgain, 0);
-                foreach (var id in Queued(answers: true))
+                foreach (var id in Queued(controls: true))
                 {
                     ct.ThrowIfCancellationRequested();
                     await host.DispatchAsync(id, ct);
@@ -142,7 +142,8 @@ public sealed class KeeperDrain : IDisposable
         catch (Exception error) when (error is not OutOfMemoryException && !ct.IsCancellationRequested) { failed?.Invoke(error); }
     }
 
-    IEnumerable<Guid> Queued(bool answers)
+    // Controls are answers at queued and turn cancels at cancel-requested (FABLE step 7): both must reach a turn the ordered pass waits behind.
+    IEnumerable<Guid> Queued(bool controls)
     {
         var latest = new Dictionary<Guid, ReceiptState>();
         var order = new List<Guid>();
@@ -151,8 +152,9 @@ public sealed class KeeperDrain : IDisposable
             if (!latest.ContainsKey(op)) { order.Add(op); }
             latest[op] = state;
         }
-        return order.Where(op => latest[op] == ReceiptState.Queued && store.Load(op) is { } env && env.Fields.Destination.LogicalSessionId == session
-            && (env.Fields.Verb == Verb.Answer) == answers).ToList();
+        return order.Where(op => (latest[op] == ReceiptState.Queued || controls && latest[op] == ReceiptState.CancelRequested)
+            && store.Load(op) is { } env && env.Fields.Destination.LogicalSessionId == session
+            && (controls ? env.Fields.Verb == (latest[op] == ReceiptState.Queued ? Verb.Answer : Verb.CancelTurn) : env.Fields.Verb != Verb.Answer)).ToList();
     }
 
     public void Dispose()

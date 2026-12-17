@@ -70,6 +70,9 @@ public static class HostOps
     // The host's own newest crash records (#742), for the app to offer on its next launch. For the app alone, like every
     // host.* op that is not a read; an older host answers "unknown op", and the app offers nothing.
     public const string Crashes = "host.crashes";
+    // Roster performance and reliability counters (RosterStats; `agent-bridge-host roster stats`): counts, fixed codes and
+    // latencies only, so any local caller may read them.
+    public const string RosterStats = "host.roster.stats";
     // Update now's departure (#1159, docs/protocol/v1-update.md, Going, step 3): the app, its
     // download checked and its probe hold over, asks the host to leave for the press it carries.
     // The host takes #805's quiet lease as purpose Update, compares what is busy with what the
@@ -251,6 +254,8 @@ public sealed record HostStatus
     public string? PathWarning { get; init; }
     // Cross-machine sends held in the sender outbox (#6809): "Sender outbox: N held (X MB), M unreadable"; absent when empty or on older hosts.
     public string? SenderCustody { get; init; }
+    // An inbox store the host cannot open or read for input ownership (#7788); absent when every store reads, and on older hosts.
+    public string? InboxStore { get; init; }
     // The Dev Box keep-awake, absent when this machine is not a Dev Box.
     public DevBoxStatus? DevBox { get; init; }
     // Read-only setup evidence; absent on older hosts and until the first scan completes.

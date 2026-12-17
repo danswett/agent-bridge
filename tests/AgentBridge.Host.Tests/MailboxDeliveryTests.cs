@@ -75,6 +75,15 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             (Entered, Holding) = (Entered + 1, false);
             return true;
         }
+        public bool? Clears = false; // ClearOwn: true clears its own held words, null may have keyed but never reads empty
+        public int Wiped;
+        public bool? ClearOwn(string session, string text, Func<bool> clear, (int Pid, long StartedAt)? incarnation = null)
+        {
+            Wiped++;
+            if (Clears == false || !Holding || Foreign is not null || !clear()) { return false; }
+            if (Clears == true) { Holding = false; }
+            return Clears;
+        }
     }
 
     // #5968: parked locally as doorbell-parked, and on the fleet wire only as one of LaneErrors' closed reasons.

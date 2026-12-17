@@ -21,6 +21,37 @@ public class NugetMirrorConfigCommandTests : IDisposable
         Assert.Empty(Directory.GetFileSystemEntries(folder));
     }
 
+    // A refusal says which fixed reason it was (Dec 11: a self-hosted runner without the variable failed 34 shards as
+    // "invalid options/source or unreadable input/unwritable new output"), never the source or a path.
+    [Theory]
+    [InlineData(null, "source-unset")]
+    [InlineData(" ", "source-unset")]
+    [InlineData("not a url", "source-invalid")]
+    [InlineData("https://synthetic:secret@packagefeedproxy.microsoft.io/feed", "source-not-pinned-mirror")]
+    [InlineData("https://other.example/feed", "source-not-pinned-mirror")]
+    public void A_refusal_names_its_fixed_reason_only(string? source, string reason)
+    {
+        using var output = new StringWriter();
+        Assert.Equal(2, NugetMirrorConfigCommand.Run(
+            ["--mode", "ab-ci", "--source-env", "AGENT_BRIDGE_NUGET_SOURCE", "--out", PathFor("refused.config")],
+            output, new FailingInput(), _ => source));
+        Assert.Equal($"nuget-mirror-config: refused ({reason}); nothing written.", output.ToString().Trim());
+        Assert.Empty(Directory.GetFileSystemEntries(folder));
+    }
+
+    [Fact]
+    public void Existing_output_and_bad_options_name_their_reason()
+    {
+        File.WriteAllText(PathFor("taken.config"), "x");
+        using var output = new StringWriter();
+        Assert.Equal(2, NugetMirrorConfigCommand.Run(["--out", PathFor("taken.config")], output, new StringReader("https://mirror.example/feed")));
+        Assert.Equal("nuget-mirror-config: refused (output-exists); nothing written.", output.ToString().Trim());
+        Assert.Equal("x", File.ReadAllText(PathFor("taken.config")));
+        using var bad = new StringWriter();
+        Assert.Equal(2, NugetMirrorConfigCommand.Run(["--mode", "other", "--out", PathFor("a.config")], bad, new FailingInput()));
+        Assert.Equal("nuget-mirror-config: refused (options); nothing written.", bad.ToString().Trim());
+    }
+
     [Theory]
     [InlineData("--source-env", "OTHER_VARIABLE")]
     [InlineData("--source-env", "AGENT_BRIDGE_NUGET_SOURCE", "--source-file", "fixture")]

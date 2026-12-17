@@ -128,18 +128,26 @@ public static class McpTools
     }
 
     const string NoGrant = "00000000-0000-0000-0000-000000000000";
-    // Ends a session the host's own launch record shows an agent started (#4286), by the host's fleet.end with no grant. Thin on purpose:
-    // every rule (provenance, own session, unpushed work, kill switch) is the host's. A lost answer is "unknown": resend the SAME request.
-    public static async Task<JsonObject> EndAsync(IMcpCalls host, string id, string? request, CancellationToken ct = default)
+    // Ends a session by the host's fleet.end with no grant (#4286; owner, Dec 15: any session, on this or another of the account's machines,
+    // a working one only with force). Thin on purpose: every rule (own session, working, kill switch) is the host's, and a machine pin is
+    // the host's remote route, as fleet end --target. A lost answer is "unknown": resend the SAME request.
+    public static async Task<JsonObject> EndAsync(IMcpCalls host, string id, string? request, CancellationToken ct = default, string? machine = null, bool force = false)
     {
         request ??= Guid.NewGuid().ToString();
         JsonObject? receipt;
-        try { receipt = Node(await host.CallAsync("fleet.end", new { version = 1, request, grant = NoGrant, session = id }, ct: ct))?.AsObject(); }
+        var data = new JsonObject { ["version"] = 1, ["request"] = request, ["grant"] = NoGrant, ["session"] = id };
+        if (machine is not null) { data["target"] = machine; }
+        if (force) { data["force"] = true; }
+        // A remote end may wait on the far host's answer, as fleet end does.
+        try { receipt = Node(await host.CallAsync("fleet.end", data, machine is null ? null : TimeSpan.FromSeconds(45), ct))?.AsObject(); }
         catch (McpToolException e)
         {
             return new JsonObject { ["id"] = id, ["request"] = request, ["outcome"] = e.Kind == McpFailure.Unavailable ? "unknown" : "refused", ["reason"] = e.Message };
         }
-        var answer = new JsonObject { ["id"] = id, ["request"] = request, ["outcome"] = receipt?["outcome"]?.DeepClone() };
+        // The host's unconfirmed (a lost or late answer, here or from the far host) is the tool's "unknown": resend the SAME request.
+        var outcome = (string?)receipt?["outcome"];
+        var answer = new JsonObject { ["id"] = id, ["request"] = request, ["outcome"] = outcome == "unconfirmed" ? "unknown" : outcome };
+        if (machine is not null) { answer["machine"] = machine; }
         if (receipt?["reason"] is JsonValue r && r.TryGetValue<string>(out var reason) && reason.Length > 0) { answer["reason"] = reason; }
         return answer;
     }
@@ -237,6 +245,9 @@ public static class McpTools
                 if (watched.Result!.Outcome == LaunchOutcome.Started && watched.Registered || watched.Result.Outcome == LaunchOutcome.Failed
                     || watched.Result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Busy && watched.Reason is null)
                 { Apply(watched); }
+                // #7799: still queueing or starting on its machine. Said so, so the agent follows it by this id and never launches it again under a new one.
+                else if (watched.Reason == Delivery.Launch.LaunchService.StartingCode)
+                { answer["reason"] = "starting: the launch is still starting on its machine; call again with the same request to follow it, never a new one"; }
             }
             catch (Exception e) when (e is McpToolException or JsonException) { }
         }

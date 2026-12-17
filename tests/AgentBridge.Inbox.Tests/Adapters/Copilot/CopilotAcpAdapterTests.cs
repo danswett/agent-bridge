@@ -49,6 +49,18 @@ public sealed class CopilotAcpAdapterTests
         agent.Reply(session, """{"sessionId":"sess_1"}""");
         return await negotiate;
     }
+    // F25 #7807: a runtime that never answers initialize fails a bounded negotiation with a timeout, rather than leaving the keeper unnamed.
+    [Fact]
+    public async Task A_bounded_negotiation_the_agent_never_answers_fails_with_a_timeout()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work") { NegotiateWithin = TimeSpan.FromMilliseconds(100) };
+        var negotiate = adapter.NegotiateAsync(default);
+        Assert.Equal("initialize", (await agent.Next()).GetProperty("method").GetString());
+        var failed = await Assert.ThrowsAsync<TimeoutException>(() => negotiate.WaitAsync(HangGuard));
+        Assert.StartsWith("acp:negotiation-timeout", failed.Message, StringComparison.Ordinal);
+        Assert.Null(adapter.SessionId);
+    }
+
     // A keeper spawned again after an app update loads its session (session/load) rather than starting one. The history the load replays
     // is never a turn's content; prompts then go to the loaded session. An agent without loadSession, or a load that fails, leaves no session.
     [Theory]
@@ -182,14 +194,30 @@ public sealed class CopilotAcpAdapterTests
         agent.Update("current_mode_update");
         var (second, third) = (adapter.SendAsync(Env("second"), default), adapter.SendAsync(Env("third"), default));
         Assert.True(await agent.Silent() && !second.IsCompleted && !third.IsCompleted);
+        // The keeper's watch sees the turn holding them (KeeperWatch).
+        Assert.Equal(("acp-turn-1", 2), adapter.Running is { } r1 ? (r1.Turn, r1.Held) : default);
         agent.Reply(first, """{"stopReason":"end_turn"}""");
         var next = await Prompted("second");
         Assert.Equal(Outcome.Admitted, (await second.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal(("acp-turn-2", 1), adapter.Running is { } r2 ? (r2.Turn, r2.Held) : default);
         Assert.True(await agent.Silent() && !third.IsCompleted);
         agent.Reply(next, """{"stopReason":"max_tokens"}""");
         await Prompted("third");
         Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await third.WaitAsync(HangGuard) is var r ? (r.Outcome, r.State) : default);
         Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn", "turn-start", "turn-end:max_tokens", "turn-start"], await Events(6));
+    }
+    // #7800: one line on the runtime's stdout that was not a message ended the reader, and every later prompt read as transport-closed.
+    [Theory]
+    [InlineData("copilot 1.0.125 starting"), InlineData(""), InlineData("[1,2]"), InlineData("{\"jsonrpc\":")]
+    public async Task A_line_that_is_not_a_message_is_passed_over_and_the_session_goes_on_taking_prompts(string noise)
+    {
+        await Ready();
+        agent.Say(noise);
+        var sent = await adapter.SendAsync(Env("after"), default).WaitAsync(HangGuard);
+        Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), (sent.Outcome, sent.State));
+        var prompt = await Prompted("after");
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn"], await Events(3));
     }
     [Fact]
     public async Task Malformed_prompt_response_blocks_dispatch_then_transport_close_stays_reconciling_and_unknown()

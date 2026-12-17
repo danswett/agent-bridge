@@ -454,12 +454,15 @@
                 <ToggleSwitch Header="Start the app in the notification area when I sign in" AutomationProperties.AutomationId="AppAtSignIn" IsOn="{x:Bind ViewModel.AppStartsAtSignIn, Mode=TwoWay}" />
                 <!-- #742: the crash report on the next start goes without a click unless the person turns this off. -->
                 <ToggleSwitch Header="Send crash reports automatically" AutomationProperties.AutomationId="AutoSendCrashReports" IsOn="{x:Bind ViewModel.AutoSendCrashReports, Mode=TwoWay}" />
-                <TextBlock Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap" Text="After the app, its host or the agent hook stops unexpectedly, the next start sends a short report: the version, the error type and code, and when it happened. Off, you see the report first and choose Send." />
+                <TextBlock Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap" Text="After the app, its host or the agent hook stops unexpectedly, the next start sends a short report: the version, the error type and code, when it happened, and the names of the app's own methods the error passed through. Off, you see the report first and choose Send." />
                 <!-- Updates, one element for the self-test's pictures of them (Creative, #719). -->
                 <StackPanel AutomationProperties.AutomationId="UpdateRow" Spacing="8">
                     <ToggleSwitch Header="Include pre-releases in updates" AutomationProperties.AutomationId="Prereleases" IsOn="{x:Bind ViewModel.Prereleases, Mode=TwoWay}" />
                     <ToggleSwitch Header="Download updates automatically" AutomationProperties.AutomationId="AutoUpdate" IsOn="{x:Bind ViewModel.AutoUpdate, Mode=TwoWay}" />
                     <TextBlock Style="{StaticResource AbSecondaryText}" Text="Checked every half hour, and downloaded in the background." />
+                    <!-- C6 (#7820): only a person turns slot installs on or off. -->
+                    <ToggleSwitch Header="Install updates beside running sessions" AutomationProperties.AutomationId="SlotInstalls" IsOn="{x:Bind ViewModel.SlotInstalls, Mode=TwoWay}" />
+                    <TextBlock Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap" Text="Updates install into a new folder, so running hosts and headless sessions keep running and move over when they next start." />
                     <!-- Per machine and profile (#689 6674007815; Product's names and hints, 6674016765). -->
                     <!-- Headed as the toggles above are, a group's gap below them (Creative, 6675195544). -->
                     <RadioButtons
