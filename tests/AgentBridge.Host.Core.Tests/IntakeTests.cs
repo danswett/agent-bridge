@@ -2069,6 +2069,34 @@ public sealed class IntakeTests : IDisposable
         Assert.Equal([other], Directory.GetFiles(folder));
     }
 
+    // #7449: the daemon found while the spool drains owns the failure notes too.
+    [Fact]
+    public void Hook_failure_notes_are_left_to_agent_ha_bridge_once_it_is_found_mid_pass()
+    {
+        var journal = new AgentBridge.Host.Core.Diagnostics.DiagnosticsJournal(_f.Time);
+        Spooled("0001", "copilot", "agent_stop", new { });
+        // The pass, then before the file: agent-ha-bridge is running by the second.
+        var checks = 0;
+        var intake = new HookIntake(new HookIntakeOptions
+        {
+            RuntimeRoot = _f.Runtime,
+            ClaudeHome = _f.ClaudeHome,
+            AgentHaBridgeActive = () => ++checks > 1 ? "the daemon started" : null,
+            UseFileSystemWatcher = false,
+            Journal = journal,
+        }, _f.Processes, _f.Time, _log.Add);
+        _intakes.Add(intake);
+        SpoolContract.RecordFailure(_f.Runtime, "0.1.42", "System.InvalidOperationException", Fixture.T0, 1);
+        var note = SpoolContract.FailureSlot(SpoolContract.FailureDirectory(_f.Runtime), 0);
+        Assert.True(File.Exists(note));
+
+        intake.Pass();
+
+        Assert.Equal("the daemon started", intake.Paused);
+        Assert.True(File.Exists(note));
+        Assert.DoesNotContain(journal.Read(JournalContract.MaxEntries, JournalContract.MaxTotalBytes).Entries, e => e.Kind == JournalKind.HookFailed);
+    }
+
     sealed class Blind : AgentBridge.Host.Core.Processes.IProcessInspector
     {
         public IReadOnlyList<AgentBridge.Host.Core.Processes.AgentProcess> GetAgentProcesses(AgentKind agent) => [];
