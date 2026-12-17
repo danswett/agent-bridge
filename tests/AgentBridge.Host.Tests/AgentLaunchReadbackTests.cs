@@ -123,7 +123,8 @@ public sealed class AgentLaunchReadbackTests : LaunchFlowFixture
     }
 
     // #6382: with agents.restrictions off (the default) and no inbound allow-list, an ungranted launch may name any offered agent and
-    // any isolated workspace the person has not excluded, so the options offer exactly those, still as labels without paths.
+    // any approved workspace the person has not excluded, plain ones too since the owner's Dec 13 16:24 ruling, so the options offer
+    // exactly those, still as labels without paths.
     [Fact]
     public async Task With_restrictions_off_and_no_allow_list_the_options_offer_what_an_ungranted_launch_may_name()
     {
@@ -136,7 +137,7 @@ public sealed class AgentLaunchReadbackTests : LaunchFlowFixture
 
         Assert.Equal((await launcher.OptionsAsync()).Agents.Select(a => a.Id), options.GetProperty("agents").EnumerateArray().Select(a => a.GetProperty("id").GetString()));
         Assert.Contains("claude", options.GetProperty("agents").EnumerateArray().Select(a => a.GetProperty("id").GetString()));
-        Assert.Equal("App", Assert.Single(options.GetProperty("workspaces").EnumerateArray()).GetProperty("label").GetString());
+        Assert.Equal(["App", "Open"], options.GetProperty("workspaces").EnumerateArray().Select(w => w.GetProperty("label").GetString()));
         Assert.DoesNotContain(f.Root, options.GetRawText());
     }
 

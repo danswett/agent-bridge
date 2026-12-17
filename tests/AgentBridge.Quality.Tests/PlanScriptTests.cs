@@ -144,8 +144,21 @@ public class PlanScriptTests
     [Fact]
     public Task A_scheduled_run_on_main_is_the_whole_ring_with_the_Arm64_legs() => CheckPlan("schedule", "docs/guide.md", true, true, runsUnreadable: false);
 
+    // Design §3.10: on the release train a push owes no release debt, and runs the installers only for their own inputs.
+    [Theory]
+    [InlineData("src/AgentBridge.App/View.cs", true, false, false)]
+    [InlineData("build/pack-app.ps1", true, true, true)]
+    [InlineData(".github/workflows/ci.yml", true, true, true)]
+    [InlineData(".github/workflows/merge-rule.yml", false, true, false)]
+    public Task A_release_train_push_runs_the_installers_only_for_their_inputs(string changed, bool packages, bool wholeRing, bool installer) =>
+        CheckPlan("push", changed, packages, wholeRing, train: true, installer: installer);
+
+    [Fact]
+    public Task A_release_train_push_owes_no_release_debt() => CheckPlan("push", "docs/guide.md", false, false, unpaidApp: true, train: true);
+
     static async Task CheckPlan(
-        string eventName, string changed, bool packages, bool wholeRing, bool? runsUnreadable = null, string? anotherFile = null, bool unpaidApp = false, bool docsOnly = false)
+        string eventName, string changed, bool packages, bool wholeRing, bool? runsUnreadable = null, string? anotherFile = null, bool unpaidApp = false, bool docsOnly = false,
+        bool train = false, bool? installer = null)
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         var folder = Fixture.ScratchFolder();
@@ -261,6 +274,7 @@ public class PlanScriptTests
             start.Environment["BASE"] = anotherFile is null ? "HEAD^1" : "HEAD~2";
             start.Environment["BASE_KNOWN"] = "true";
             start.Environment["GITHUB_OUTPUT"] = output;
+            start.Environment["RELEASE_TRAIN"] = train ? "true" : "";
             start.Environment["GITHUB_STEP_SUMMARY"] = Path.Combine(folder, "summary");
             foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command",
                          """
@@ -282,7 +296,8 @@ public class PlanScriptTests
                              $env:WHOLE_RING = $whole['whole-ring']
                              $env:BASE_KNOWN = $whole['base-known']
                              if ($env:CI_PLAN_TEST_RUNS -eq 'release-debt') {
-                                 if ($env:BASE -ne (git rev-parse v0.1.1) -or $env:BASE_KNOWN -ne 'true') { throw 'A green CI must not erase unpublished app changes.' }
+                                 $want = if ($env:RELEASE_TRAIN -eq 'true') { git rev-parse HEAD^1 } else { git rev-parse v0.1.1 }
+                                 if ($env:BASE -ne $want -or $env:BASE_KNOWN -ne 'true') { throw "Expected base $want (train '$env:RELEASE_TRAIN'), got $env:BASE: a green CI must not erase unpublished app changes off the train." }
                              } elseif ($env:BASE -ne 'HEAD^1' -or $env:WHOLE_RING -ne 'true') { throw 'Unknown base must run the whole ring over the tip fallback.' }
                              Clear-Content $env:GITHUB_OUTPUT
                          }
@@ -300,13 +315,13 @@ public class PlanScriptTests
             Assert.Equal(wholeRing ? "true" : "false", outputs["whole-solution"]);
             var expected = packages ? "true" : "false";
             Assert.Equal(expected, outputs["app-pack"]);
-            Assert.Equal($"app={expected}\napp-installer={expected}",
+            Assert.Equal($"app={expected}\napp-installer={((installer ?? packages) ? "true" : "false")}",
                 $"app={outputs["app"]}\napp-installer={outputs["app-installer"]}");
             foreach (var job in new[] { "product", "ha-integration" })
                 Assert.Equal(job == "product" && docsOnly ? "false"
                     : job == "product" && eventName == "push" && changed.StartsWith("tests/", StringComparison.Ordinal)
                     && !wholeRing && anotherFile is null && !unpaidApp && changed != "tests/Example.Tests/Shared.cs" ? "false"
-                    : wholeRing || unpaidApp || changed != "docs/guide.md" ? "true" : "false", outputs[job]);
+                    : wholeRing || unpaidApp && !train || changed != "docs/guide.md" ? "true" : "false", outputs[job]);
             Assert.Equal("true", outputs["light-pwa"]);
             // An unknown tier (app's post_merge) plans as blocking; only exact post-merge names are listed.
             Assert.Equal(new Dictionary<string, string> { ["app-pack"] = "blocking", ["app"] = "blocking", ["app-installer"] = "blocking", ["app-installer (win-arm64)"] = "post-merge" },

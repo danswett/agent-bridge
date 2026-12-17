@@ -242,6 +242,19 @@ public sealed class DeliveryGate
             get { lock (owner.state) { owner.Expire(); return ReferenceEquals(owner.exclusion, this); } }
         }
 
+        // TryBeginCommit's checks without beginning a commit (D3c, a slot install's last look): whether this exclusion
+        // still holds, unexpired and uncommitted, and what is typed, delivered or uncertain now.
+        internal bool StillHeld(out Blocker? blocker)
+        {
+            lock (owner.state)
+            {
+                owner.Expire();
+                blocker = owner.IsUncertain ? Blocker.JournalUncertain : owner.isTyping ? Blocker.Typing
+                    : owner.deliveries > 0 || !owner.sessions.IsEmpty ? Blocker.DeliveryInFlight : null;
+                return ReferenceEquals(owner.exclusion, this) && !Committed && !Committing && owner.time.GetElapsedTime(Started) < Lifetime;
+            }
+        }
+
         internal bool TryBeginCommit(out Blocker? blocker)
         {
             lock (owner.state)

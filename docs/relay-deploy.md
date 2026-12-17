@@ -219,6 +219,34 @@ Roster soft-delete findings already pass and are not suppressed. No authenticati
 retention, replication, production purge-protection or scan-gate behavior is changed.
 These template changes reach Azure only through a separately owner-approved deployment.
 
+## Applying infra from GitHub (`.github/workflows/infra-deploy.yml`)
+
+For the stamp that exists, infra changes no longer need a person (owner ruling, Dec 13, 2026). A push to `main` that
+changes `infra/main.bicep`, `infra/modules/` or `infra/regions/` applies them to **staging**. **Production** is a run by
+hand with `production: true`: `production-preview` shows its what-if, and `production` applies it once the owner
+approves the `infra-production` environment. That apply includes the shared resources but not the staging app
+(`deployStaging` false); staging's own run follows it. A shared change (environment, workspace, registry) fails a
+staging-only run and goes through production's. Each apply takes turns with relay.yml's rollouts of its app
+(`relay-staging`, `relay-production`). Both run `infra/ci-apply.sh`, which, like `deploy.ps1`:
+* re-states each app's running image and version (relay.yml rolls images);
+* adopts production's environment and workspace;
+* runs a what-if first.
+
+It fails before applying when anything outside the target's own resources would change, or anything would be deleted.
+For staging, those are staging's app, identity, vault, stores and certificates. Production adds its own and the shared
+environment, workspace, registry and Application Insights. The what-if is never printed; only each change's type and
+resource id go to the run's summary. The workflow signs in with OIDC as `id-agent-bridge-infra-deploy`, which has:
+* Contributor on the resource group;
+* role assignment limited to the relay identities' data and pull roles.
+
+It passes no deployer, operator or alert address, so those assignments and production's monitoring stay as the last
+`deploy.ps1` left them. Still by hand with `deploy.ps1`:
+* a new stamp;
+* Key Vault keys;
+* a custom domain whose certificate isn't bound yet (the workflow stops and says so);
+* the alert address;
+* the deployer and operator role assignments.
+
 ## Building a stamp
 
 Everything below runs as the subscription's owner, with
@@ -593,6 +621,12 @@ Azure Storage on URLs the relay signs; no blob byte passes through a relay node.
 
   Until then the accepted risk is account-owner tampering; record the lock on #731.
 
+  Once locked, ARM refuses even an identical PUT of the policy (`ContainerImmutabilityPolicyFailure`), so
+  that app's config sets `feedbackRetentionLocked: true` and the deploy leaves the policy alone; production
+  does (#7446). Production's create-only feedback assignment also predates the template's name for it, and ARM
+  refuses a second one (`RoleAssignmentExists`): its config sets `feedbackAccessName` to the existing
+  assignment's name, so the deploy updates that one rather than adding another.
+
 Staging has its account (`abblobstgwus2`, applied with `./infra/deploy.ps1` on 2026-10-29,
 which also registered `Microsoft.Storage` in the subscription). Production gets
 `abblobprodwus2` the first time infra is applied with `-Production` after this change, as
@@ -671,11 +705,37 @@ Off until an app sets `roleSeats: true` in `regions/westus2.bicepparam` (it need
   With them the relay advertises `roleSeatsV1` and answers seat messages, so hosts can open, claim
   and renew seats.
 
-Turn it on as for the roster: staging first (what-if shows only the table service, the table, the
-one role assignment and the four variables), then production with a person's approval. The
+Turn it on as for the roster: staging first (the merge applies it through `infra-deploy.yml`, whose what-if shows only the
+table service, the table, the one role assignment and the four variables), then production with a person's approval. The
 role assignment can take a few minutes; until then seat messages answer `unavailable`.
 `roleSendV1` also needs `Relay__Messages__*`, which stays off until hosts take delivery of
-queued messages.
+queued messages. When it is turned on, the store-and-forward policy is required, or the relay
+refuses to start ([design](design/relay-store-and-forward.md), #7847). The production values,
+approved by the owner (Dec 16): `Relay__Messages__MessageTtl=7.00:00:00`,
+`Relay__Messages__ReceiptRetention=7.00:00:00` and
+`Relay__Messages__RequestBindingLifetime=30.00:00:00`. A sender must never retry a request id
+older than 30 days: past it the id is free, and a retry would be a new message.
+
+### Review records and the GitHub webhook (reviewRecordsV1, dark)
+
+Off until an app sets `reviewRecords: true` (it needs `roleSeats: true`: the account kill is the
+seat fence; [design/review-records.md](design/review-records.md)). Then `roster-store.bicep` adds
+the `reviewrecords` table beside `roleseats`, with **Storage Table Data Contributor on that table
+only** for the app's identity, and the app gets `Relay__ReviewRecords__Enabled=true`,
+`__TableEndpoint`, `__TableName` and `__ManagedIdentityClientId`. No key or secret. Staging sets it
+(`westus2.bicepparam`); production waits for its `roleSeats` (#7306).
+
+`githubWebhook: true` (needs `reviewRecords`) wires the vault secret `github-webhook-secret` to
+`Relay__GitHubWebhook__Secret` by Key Vault reference, so `POST /v1/github/webhook` verifies
+deliveries. The SRE generates `github-webhook-secret` in the app's vault with its existing
+provisioning tools, the value never printed, logged, written to a file or put on a command line.
+Set the flag only after the secret exists (it stays unset until then, as a missing reference
+stops the revision from starting). The owner enters the same value in the GitHub App's webhook
+secret once, when admitting the App; nobody else handles it.
+`githubWebhookInstallations` sets `Relay__GitHubWebhook__Installations`
+(`installationId:owner/name=accountId` entries separated by `;`, ids only); unset, every delivery
+is acknowledged and dropped. Staging first, then production with a person's approval, as for the
+seats; rollback is unsetting the flags and redeploying (the table can stay).
 
 ### Host-gone state (#970, proposed; not built)
 

@@ -345,6 +345,113 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.False(restarted.Task.IsCompleted);
     }
 
+    // D3c, a slot install (KeepRunning): the same policy refusals as a departure (parity, Eng's ruling Dec 13).
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task A_slot_install_is_refused_by_the_same_policy_checks_as_a_departure(bool halted, bool keepRunning)
+    {
+        var (phone, ch) = await OpenAsync();
+        var args = Args();
+        args["batch"] = true;
+        args["unchecked"] = true;
+        var press = Sign(phone.Key, args);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        policy = new(new(1, "{}", halted ? [Release] : []), Now.AddHours(-7), false);
+
+        var result = await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning);
+
+        Assert.Equal((UpdateDepartureOutcome.Refused, halted ? "halted" : "policy-unreadable"), (result.Outcome, result.Code));
+        Assert.False(restarted.Task.IsCompleted);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Policy_that_expires_while_a_slot_install_or_departure_is_prepared_refuses(bool keepRunning)
+    {
+        policy = new(new(1, """{"v":1,"halted":[]}""", []), Now - ReleaseDiscovery.GithubRevalidateEvery + TimeSpan.FromSeconds(1), true);
+        var (phone, ch) = await OpenAsync();
+        var args = Args();
+        args["batch"] = true;
+        var press = Sign(phone.Key, args);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        // Expires during the late look both take, after the lease.
+        composedOtherHosts = () => { time.Advance(TimeSpan.FromSeconds(2)); return null; };
+
+        Assert.Equal("policy-unreadable", (await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning)).Code);
+        Assert.False(restarted.Task.IsCompleted);
+    }
+
+    // Parity with the commit's last look: a lease that ran out during the late look refuses both, changed (try again).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_quiet_lease_that_expires_before_the_last_look_refuses_a_slot_install_as_a_departure(bool keepRunning)
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        composedOtherHosts = () => { time.Advance(LifecycleCoordinator.LeaseLifetime + TimeSpan.FromSeconds(1)); return null; };
+
+        var result = await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning);
+
+        Assert.Equal((UpdateDepartureOutcome.Refused, "changed"), (result.Outcome, result.Code));
+        Assert.False(restarted.Task.IsCompleted);
+    }
+
+    // Eng's one exception (Dec 13): another profile's host refuses a departure, never a slot install, which stops no host.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Another_profiles_host_refuses_a_departure_but_not_a_slot_install(bool keepRunning)
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        composedOtherHosts = () => "another profile's host (pid 77) runs from this installation";
+
+        var result = await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning);
+
+        Assert.Equal(keepRunning ? (UpdateDepartureOutcome.Cleared, null) : (UpdateDepartureOutcome.Refused, UpdateCode.OtherProfile), (result.Outcome, result.Code));
+    }
+
+    // Every other refusal still applies: a machine made read-only since the press refuses both alike.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_machine_made_read_only_since_the_press_refuses_a_slot_install_as_a_departure(bool keepRunning)
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        readOnly = "a sign-in is in progress";
+
+        var result = await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning);
+
+        Assert.Equal(UpdateDepartureOutcome.Refused, result.Outcome);
+        Assert.NotNull(result.Code);
+        Assert.False(restarted.Task.IsCompleted);
+    }
+
+    [Fact]
+    public async Task A_cleared_slot_install_announces_commits_and_stops_nothing_and_lets_the_lease_go()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+
+        Assert.Equal(UpdateDepartureOutcome.Cleared, (await updates.DepartAsync(RequestOf(press), keepRunning: true)).Outcome);
+
+        Assert.False(restarted.Task.IsCompleted);
+        // The press is spent: neither mode can go on it again.
+        foreach (var again in new[] { true, false }) { Assert.Equal("changed", (await updates.DepartAsync(RequestOf(press), keepRunning: again)).Code); }
+        // The lease went: a departure for another press can take it at once.
+        await UpdateNowAsync(phone, ch);
+    }
+
     // #6516: a caller that stops waiting never cancels the host's renewal, nor spends the accepted
     // press: the renewal finishes, and the next departure goes on that press with no second one.
     [Fact]
@@ -804,8 +911,10 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.Equal(Shared - 1, (await ManageStateAsync(ch)).Restarts.Left);
     }
 
-    [Fact]
-    public async Task A_remote_restart_committed_while_an_Update_now_downloads_taking_the_last_shared_slot_with_the_own_slot_spent_leaves_the_Update_now_refused_restart_cap()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_remote_restart_committed_while_an_Update_now_downloads_taking_the_last_shared_slot_with_the_own_slot_spent_leaves_the_Update_now_refused_restart_cap(bool keepRunning)
     {
         var (phone, ch) = await OpenAsync();
         await UpdateNowAsync(phone, ch);
@@ -817,11 +926,31 @@ public sealed class UpdateNowTests : IAsyncLifetime
         // While the app downloads, a remote restart takes the last shared slot; the host comes back.
         time.Advance(TimeSpan.FromMinutes(1));
         await RemoteRestartAsync(phone, ch);
-        var departure = await updates.DepartAsync(RequestOf(press));
+        var departure = await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning);
 
         Assert.Equal((UpdateDepartureOutcome.Refused, UpdateCode.RestartCap), Outcome(departure));
         Assert.Equal(0, (await ManageStateAsync(ch)).Restarts.Left);
         AssertServing();
+    }
+
+    // With the allowance gone and the policy running out at the late look, both answer restart-cap first, as the commit does.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task With_no_restart_left_and_a_policy_running_out_late_both_modes_answer_restart_cap(bool keepRunning)
+    {
+        var (phone, ch) = await OpenAsync();
+        await UpdateNowAsync(phone, ch);
+        Compose();
+        await RemoteRestartAsync(phone, ch);
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        time.Advance(TimeSpan.FromMinutes(1));
+        await RemoteRestartAsync(phone, ch);
+        policy = new(new(1, """{"v":1,"halted":[]}""", []), time.GetUtcNow() - ReleaseDiscovery.GithubRevalidateEvery + TimeSpan.FromSeconds(1), true);
+        composedOtherHosts = () => { time.Advance(TimeSpan.FromSeconds(2)); return null; };
+
+        Assert.Equal((UpdateDepartureOutcome.Refused, UpdateCode.RestartCap), Outcome(await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning)));
     }
 
     [Fact]

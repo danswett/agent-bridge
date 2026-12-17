@@ -19,6 +19,7 @@ public sealed class LaunchSlotChallengerTests : IDisposable
     readonly FakeTimeProvider clock = new(new DateTimeOffset(2026, 12, 12, 15, 0, 0, TimeSpan.Zero));
     readonly byte[] targetStatic = RandomNumberGenerator.GetBytes(32);
     readonly Mode sourceMode = new(), targetMode = new();
+    readonly List<string> logs = [];
     static readonly DateTimeOffset Started = new(2026, 12, 12, 14, 0, 0, TimeSpan.Zero);
     const string Source = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     string Target => Wire.DeviceId(targetStatic);
@@ -33,9 +34,9 @@ public sealed class LaunchSlotChallengerTests : IDisposable
         Assert.Null(proof.Refusal);
         Assert.Null(proof.StillFresh!());
         Assert.Equal(1, link.Asked);
-        // The window is the evidence: past it, the launcher's last look before the start refuses.
+        // The window passing before the start is this host's own wait: an ungranted launch still starts (owner, Dec 14).
         clock.Advance(TimeSpan.FromSeconds(10));
-        Assert.Equal("unavailable", proof.StillFresh!());
+        Assert.Null(proof.StillFresh!());
         targetMode.On = false;
         Assert.Equal("kill-switch", proof.StillFresh!());
     }
@@ -48,15 +49,17 @@ public sealed class LaunchSlotChallengerTests : IDisposable
         Assert.Equal("grant-revoked", (await challenger.ProveAsync(fleet, () => "grant-revoked", CancellationToken.None)).Refusal);
     }
 
+    // The source's own answer refuses with its fixed code. Evidence that cannot be had or verified is logged with its cause, and an
+    // ungranted (Phase 1) launch starts without it (owner, Dec 14: never refused for the hosts' own bookkeeping).
     [Theory]
-    [InlineData("revoked", "policy")]
-    [InlineData("source-kill", "kill-switch")]
-    [InlineData("restarted", "unavailable")]
-    [InlineData("other-binding", "unavailable")]
-    [InlineData("late", "unavailable")]
-    [InlineData("other-key", "unavailable")]
-    [InlineData("no-reply", "unavailable")]
-    public async Task Anything_but_a_verified_live_answer_refuses_with_its_fixed_code(string change, string result)
+    [InlineData("revoked", "policy", null)]
+    [InlineData("source-kill", "kill-switch", null)]
+    [InlineData("restarted", null, "no-answer:InvalidOperationException")]
+    [InlineData("other-binding", null, "no-answer:InvalidOperationException")]
+    [InlineData("late", null, "late")]
+    [InlineData("other-key", null, "answer-signature")]
+    [InlineData("no-reply", null, "no-answer:LitePeerOfflineException")]
+    public async Task Only_the_sources_own_answer_refuses_an_ungranted_launch(string change, string? result, string? cause)
     {
         var (challenger, fleet, link) = await ForwardedAsync();
         if (change == "revoked") { link.Credentials.Revoke(fleet.Subject.Session, "fixture"); }
@@ -66,7 +69,26 @@ public sealed class LaunchSlotChallengerTests : IDisposable
         if (change == "late") { link.During = () => clock.Advance(TimeSpan.FromSeconds(10)); }
         if (change == "other-key") { link.SignWith = ECDsa.Create(ECCurve.NamedCurves.nistP256); }
         if (change == "no-reply") { link.Fail = true; }
-        Assert.Equal(result, (await challenger.ProveAsync(fleet, () => null, CancellationToken.None)).Refusal);
+        var proof = await challenger.ProveAsync(fleet, () => null, CancellationToken.None);
+        Assert.Equal(result, proof.Refusal);
+        Assert.Equal(cause is null ? [] : [$"fleet launch {fleet.Input.Request.ToString("N")[..8]}: slot proof unavailable (cause={cause}); ungranted launch admitted without it"], logs);
+        if (cause is null) { return; }
+        Assert.Null(proof.StillFresh!());
+        targetMode.On = false;
+        Assert.Equal("kill-switch", proof.StillFresh!());
+    }
+
+    // Admitted without the proof, the target's own final checks still run; and a grant's launch still needs the proof.
+    [Fact]
+    public async Task An_unproven_launch_still_meets_the_targets_checks_and_a_grants_is_refused()
+    {
+        var (challenger, fleet, link) = await ForwardedAsync();
+        link.Fail = true;
+        Assert.Equal("grant-revoked", (await challenger.ProveAsync(fleet, () => "grant-revoked", CancellationToken.None)).Refusal);
+        Assert.Equal("unavailable", (await challenger.ProveAsync(fleet, () => null, new CancellationToken(true))).Refusal);
+        var granted = fleet with { Input = fleet.Input with { Grant = Guid.NewGuid() } };
+        Assert.Equal("unavailable", (await challenger.ProveAsync(granted, () => null, CancellationToken.None)).Refusal);
+        Assert.Contains(logs, l => l.EndsWith("); refused", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -87,7 +109,7 @@ public sealed class LaunchSlotChallengerTests : IDisposable
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
         var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
-        Assert.Single(System.Text.RegularExpressions.Regex.Matches(program, @"grantPipe\.RemoteSlotProof = new AgentBridge\.Host\.Lite\.LaunchSlotChallenger\(liteLink, liteMode, hostSigner\)\.ProveAsync;"));
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(program, @"grantPipe\.RemoteSlotProof = new AgentBridge\.Host\.Lite\.LaunchSlotChallenger\(liteLink, liteMode, hostSigner\) \{ Log = Log \}\.ProveAsync;"));
     }
 
     // The source forwards one remote launch through the real sender, which remembers it for its responder; the target holds the
@@ -102,7 +124,7 @@ public sealed class LaunchSlotChallengerTests : IDisposable
         var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.Empty, "Fixture", "App", "claude", Target: Target, Permissions: "ask", Prompt: "fixture");
         Assert.Equal(LaunchOutcome.Started, (await sender.SendAsync(caller, input, CancellationToken.None)).Result.Outcome);
         var subject = new GrantSubject("123", Source, caller.Session, caller.Id, new(caller.RootPid, caller.RootStartUtc));
-        return (new LaunchSlotChallenger(link, targetMode, () => Signer(targetKey), clock), new(input, subject, "binding"), link);
+        return (new LaunchSlotChallenger(link, targetMode, () => Signer(targetKey), clock) { Log = logs.Add }, new(input, subject, "binding"), link);
     }
 
     static byte[] Point(ECDsa key) { var q = key.ExportParameters(false).Q; return [4, .. q.X!, .. q.Y!]; }

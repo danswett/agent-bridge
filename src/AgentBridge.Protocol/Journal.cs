@@ -47,6 +47,8 @@ public enum JournalKind
     HostStarted,
     HostStopped,
     UnhandledException,
+    // #742: the hook's own failure, as the hook left it for the host (SpoolContract.RecordFailure).
+    HookFailed,
 }
 
 // What a record had to leave out, so a missing field never reads as a field that was empty.
@@ -123,7 +125,7 @@ public static partial class JournalContract
         JournalKind.LaunchRequested => JournalFamily.Launch,
         JournalKind.UpdateStep => JournalFamily.Update,
         JournalKind.HostStarted or JournalKind.HostStopped => JournalFamily.HostLifecycle,
-        JournalKind.UnhandledException => JournalFamily.Crash,
+        JournalKind.UnhandledException or JournalKind.HookFailed => JournalFamily.Crash,
         _ => throw new ArgumentOutOfRangeException(nameof(kind)),
     };
 

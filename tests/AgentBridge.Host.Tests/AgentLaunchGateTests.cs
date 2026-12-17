@@ -17,6 +17,23 @@ public sealed class AgentLaunchGateTests : IDisposable
     static string Config(string limits, string launch = """{"enabled":true}""") =>
         """{"agents":{"enabled":true,"launch":""" + launch + ""","limits":""" + limits + "}}";
 
+    // Phase 1 (owner, Dec 13 16:24): with restrictions off the agents' launch options offer every approved workspace the person has not
+    // excluded, plain ones too, since an ungranted launch may use them; with restrictions on only isolated ones, as a grant needs.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Agents_are_offered_plain_workspaces_only_while_restrictions_are_off(bool restrictions)
+    {
+        Write("""{"agents":{"enabled":true,"restrictions":""" + (restrictions ? "\"on\"" : "\"off\"")
+            + ""","inbound":{"local":{"launch":{"workspaces":"approved","permissions":"ask","agents":["copilot"]}},"exclude":{"workspaces":["secret"]}}}}""");
+        var offered = new AgentBridge.Protocol.LaunchOptions { Defaults = new() { Permissions = "ask" },
+            Workspaces = [new() { Label = "repos", Path = "unused" }, new() { Label = "ab", Path = "unused", Isolate = true },
+                new() { Label = "secret", Path = "unused" }] };
+        var projected = JsonSerializer.SerializeToElement(new AgentLaunchGate(folder).ProjectOptions(offered));
+        var labels = projected.GetProperty("workspaces").EnumerateArray().Select(w => w.GetProperty("Label").GetString()).ToArray();
+        Assert.Equal(restrictions ? ["ab"] : ["repos", "ab"], labels);
+    }
+
     [Fact]
     public void A_launch_over_the_hourly_cap_returns_the_named_refusal_and_an_audit_line()
     {

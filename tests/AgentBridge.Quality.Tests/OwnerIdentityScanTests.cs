@@ -39,23 +39,9 @@ public class OwnerIdentityScanTests
     [InlineData("Copyright (c) 2026 Dan Swett. Licensed under the AGPL")]
     public void Detector_allows_fixtures_and_plain_prose(string line) => Assert.False(Hit(line));
 
-    // Pin the subscription's account across every soak call, including -Finish, so the guard cannot strand running VMs.
-    [Fact]
-    public void The_soak_resolves_the_azure_user_passes_it_to_every_rehearsal_call_and_has_no_owner_step()
-    {
-        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
-        var soak = File.ReadAllLines(Path.Combine(root, "build", "shadow-soak-vm.ps1"));
-        var calls = soak.Where(line => line.Contains("& $vmScript", StringComparison.Ordinal)).ToList();
-        Assert.NotEmpty(calls);
-        Assert.All(calls, line => Assert.Contains("@who", line));
-        Assert.Contains(soak, line => line.Contains("$who = @{ ExpectedAzureUser = (& (Join-Path $PSScriptRoot 'resolve-rehearsal-azure-user.ps1') -Subscription $Subscription -AzureConfigDir $AzureConfigDir)", StringComparison.Ordinal));
-        Assert.DoesNotContain(soak, line => line.Contains("[string] $ExpectedAzureUser", StringComparison.Ordinal));
-    }
-
     // Optional account overrides use Windows settings, not an address on a command line.
     [Theory]
     [InlineData("docs/parity-checklist.md")]
-    [InlineData("docs/host-shadow.md")]
     [InlineData("docs/status.md")]
     public void The_operator_docs_name_the_variable_and_never_ask_for_the_address_in_a_command(string doc)
     {
@@ -96,7 +82,6 @@ public class OwnerIdentityScanTests
         var scanned = Scan(ChangedFiles.RepoRoot(AppContext.BaseDirectory)).Scanned;
         Assert.Contains("AGENTS.md", scanned);
         Assert.Contains("build/rehearsal-azure-vmw.ps1", scanned);
-        Assert.Contains("build/shadow-soak-vm.ps1", scanned);
         Assert.Contains("tests/AgentBridge.Quality.Tests/OwnerIdentityScanTests.cs", scanned);
         foreach (var area in new[] { "src/", "tests/", "build/", "docs/", "pwa/", "tools/", "quality/", ".github/" })
         {

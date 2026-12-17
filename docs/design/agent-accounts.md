@@ -11,8 +11,9 @@ owner's P0 preflight fix, is PR #7179.
   (`/user`, then `/copilot_internal/user`) and hands it to the child (`CopilotLaunchAccount`, #1518).
   `launch.copilotAccount` optionally pins the login. A stored `/login` is never used for a launch.
 - **Agency (main today):** Copilot-kind, so it is checked against and handed the user-level Copilot token like a
-  direct launch, which refused a launch on another account's quota (the P0). **With #7179 (open):** not checked, and
-  its `COPILOT_GITHUB_TOKEN` is cleared so the selected profile's sign-in is meant to apply.
+  direct launch, which refused a launch on another account's quota (the P0). #7179 briefly left it unchecked under
+  the profile's sign-in; the owner ruled (Dec 13 19:33) that a profile is not an account, so it is checked and handed
+  the configured Copilot account again (#7239). The profile never picks or implies the account.
 - **Claude, Codex:** each resolves its own credentials under its home (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), which
   is not necessarily the stored login: inherited authentication variables are still passed through. The host checks
   nothing and injects nothing.
@@ -24,16 +25,16 @@ owner's P0 preflight fix, is PR #7179.
 
 | Value | Meaning |
 |---|---|
-| `{ "source": "login" }` | The agent's own stored login (`/login`, Agency's profile sign-in, Claude's or Codex's account file). The host clears **every** variable that agent's credential resolution reads before its stored login (Copilot: `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`), so nothing inherited overrides it. These are cleared in the child only; `gh` in that session then uses its own stored login. |
+| `{ "source": "login" }` | The agent's own stored login (`/login` for Copilot and Agency, Claude's or Codex's account file). The host clears **every** variable that agent's credential resolution reads before its stored login (Copilot: `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`), so nothing inherited overrides it. These are cleared in the child only; `gh` in that session then uses its own stored login. |
 | `{ "source": "token", "name": "<name>" }` | One named token from the machine's token list (below), injected as that agent's variable. `copilot` and `agency` (Agency wraps the Copilot CLI) take this in Phase 1; `claude` and `codex` are login-only (Q3). |
 
-Defaults keep today's behaviour: `copilot` uses `token` with the migrated name (below); `agency`, `claude` and
-`codex` use `login`.
+Defaults keep today's behaviour: `copilot` and `agency` use the configured Copilot account (the user-level token,
+then `token` with the migrated name, below); `claude` and `codex` use `login`.
 
 **Agency is the same as Copilot** (owner, Dec 13 13:42 PT): Agency runs the Copilot CLI, so its block offers the same
 choices as `copilot`, `login` or any named token listed for `copilot` or `agency`, with the same identity check, and
-quota never refuses. Its token's identity check uses the token's own `expectedLogin`; `launch.copilotAccount` pins only
-the direct `copilot` launcher, since an Agency profile may run as another account.
+quota never refuses. Its token's identity check uses the token's own `expectedLogin`, else `launch.copilotAccount`,
+as for `copilot`. **A profile is not an account** (owner, Dec 13 19:33): the Agency profile never picks or implies it.
 
 **Named tokens.** `launch.tokens` lists the machine's tokens by **name only**: `name` (1-64 of
 `A-Za-z0-9 ._-`), `agent` (which agent it is for), optional `expectedLogin`, and an optional note. The **value**
@@ -44,7 +45,8 @@ written to a file the host owns.
 
 **Per-launch override.** A launch may name `account` (a token name, or `login`) for its agent. Only a name listed
 for that agent is accepted; an unknown one refuses before any worktree or process. The launch form offers the
-agent's choices (names and logins, never values). An Agency profile may carry its own default. The launch result
+agent's choices (names and logins, never values) in an Account dropdown separate from Profile, defaulting to the
+agent block's setting (owner, Dec 13 19:49). The launch result
 and status show which source and name were used, never the value.
 
 **Injection.** Each agent has a fixed variable for its token: `copilot` uses `COPILOT_GITHUB_TOKEN`; `claude` and
