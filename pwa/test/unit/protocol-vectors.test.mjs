@@ -472,6 +472,8 @@ const NOT_REPLAYED = {
   PushKeys: 'part of PushSubscribeRequest',
   PushNotify: 'part of PushSubscribeRequest; PushRegistrar builds it from the Settings filters and the pinned set (test/unit/push.test.mjs)',
   PushUnsubscribeRequest: 'PushRegistrar sends the browser\'s own endpoint, from a private method',
+  ThumbnailRequest: 'the PWA does not fetch sent-image thumbnails yet (#8052 slice 4)',
+  ThumbnailResult: 'the PWA does not fetch sent-image thumbnails yet (#8052 slice 4)',
   PushSubscribeResult: 'the PWA does not read push.subscribe\'s result',
   PushUnsubscribeResult: 'the PWA does not read push.unsubscribe\'s result',
   PushListResult: 'the PWA does not call push.list',

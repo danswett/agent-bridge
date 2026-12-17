@@ -1,6 +1,6 @@
 using System.Globalization;
-using AgentBridge.Protocol;
 using System.Text;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Fleet;
 
@@ -84,6 +84,19 @@ internal sealed class RosterStats(TimeProvider time)
                 new(findOutcomes.Values.Sum(), new Dictionary<string, long>(findOutcomes), findMs.Percentile(50), findMs.Percentile(95)),
                 new Dictionary<string, long>(refusals), new(published, publishMs.Percentile(50), publishMs.Percentile(95)), records);
         }
+    }
+
+    // The roster health member (rosterStatsV1, owner Dec 15): a band word only; the figures stay in the log line and E2E reads.
+    // poor or degraded when the read miss rate, a p95 latency or the stalest record crosses its limit; ok otherwise and before
+    // MinReads reads. Refusals are left out: they are cumulative and would pin the band.
+    internal const long MinReads = 20;
+    public static string Band(View v)
+    {
+        var missPercent = v.Reads.Total >= MinReads ? (v.Reads.Total - v.Reads.Ok) * 100 / v.Reads.Total : 0;
+        long list = v.FleetList.P95Ms ?? 0, find = v.FleetFind.P95Ms ?? 0, publish = v.Publication.DelayP95Ms ?? 0, stale = v.Records?.StaleMaxS ?? 0;
+        if (missPercent >= 25 || list >= 2000 || find >= 5000 || publish >= 5000 || stale >= 300) { return "poor"; }
+        if (missPercent >= 5 || list >= (long)SlowCall.TotalMilliseconds || find >= 1000 || publish >= 1000 || stale >= 60) { return "degraded"; }
+        return "ok";
     }
 
     // The figures a pinned person reads in diagnostics.get, end to end only: sums, never the cause or outcome keys.
