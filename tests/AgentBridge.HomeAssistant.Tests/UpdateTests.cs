@@ -704,6 +704,25 @@ public sealed class UpdateTests : IDisposable
         Assert.Empty(ha.NotifiedNow());
     }
 
+    // U7c: a host the update did not restart (a switch recovered to it) is not "restarting" for ever: past the wait the
+    // attempt failed, said so, and Install starts again.
+    [Fact]
+    public async Task A_host_still_running_past_the_restart_wait_fails_the_attempt_and_frees_install()
+    {
+        updates.Newer = Release();
+        await using var c = await Ready();
+        await Press(c, "install_update");
+        await Settle(c, () => updates.Applied.Count == 1);
+        Assert.Equal("restarting", Stage);
+
+        time.Advance(TimeSpan.FromMinutes(10));
+        await PassUntil(c, () => Stage != "restarting");
+        Assert.Contains(LogSnapshot(), l => l.Contains("was not restarted into 0.2.0 within 10 minutes", StringComparison.Ordinal));
+
+        await Press(c, "install_update");
+        await Settle(c, () => updates.Applied.Count == 2);
+    }
+
     [Fact]
     public async Task A_second_press_while_an_update_runs_gets_the_daemons_busy_notice_and_starts_nothing()
     {

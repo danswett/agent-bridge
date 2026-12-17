@@ -288,6 +288,111 @@ public sealed class HostUpdatesTests : IDisposable
         Assert.False(stopped);
     }
 
+    // U7c: the install goes through the root launcher's host-only switch, a person's press, with the downloaded package.
+    static readonly string Sha = new('A', 64);
+    static VelopackAsset Target(string sha = "", string file = "AgentBridgeApp-0.3.0-full.nupkg") =>
+        new() { PackageId = "AgentBridgeApp", Version = SemanticVersion.Parse("0.3.0"), FileName = file, SHA256 = sha is "" ? Sha : sha };
+
+    readonly List<(string Image, string[] Arguments)> switches = [];
+    Func<string, string[], Task<int>> Answer(int code) => (image, arguments) => { switches.Add((image, arguments)); return Task.FromResult(code); };
+
+    string Launcher()
+    {
+        Directory.CreateDirectory(Path.Combine(root, "packages"));
+        File.WriteAllText(Path.Combine(root, "agent-bridge-hostw.exe"), "");
+        return Path.Combine(root, "agent-bridge-hostw.exe");
+    }
+
+    [Fact]
+    public async Task A_switch_that_publishes_keeps_this_host_and_installs_nothing_in_place()
+    {
+        var image = Launcher();
+        var log = new List<string>();
+
+        Assert.True(await VelopackHostUpdates.SwitchedAsync(root, Path.Combine(root, "packages"), Target(), "work", fromSlot: true, Answer(0), log.Add));
+        var (ran, arguments) = Assert.Single(switches);
+        Assert.Equal(image, ran);
+        Assert.Equal(["--update-switch-v1", "--profile", "work", "--package", Path.Combine(root, "packages", "AgentBridgeApp-0.3.0-full.nupkg"),
+            "--version", "0.3.0", "--sha256", new string('a', 64), "--trigger", "explicit"], arguments);
+        Assert.Contains("the update observer restarts this host", Assert.Single(log));
+    }
+
+    // The whole install from a slot, with the setting on (which refuses a native install, C5): the release a check here
+    // found and downloaded into the installation's packages is the one the switch is asked for, and this host stays.
+    [Fact]
+    public async Task A_host_run_from_a_slot_installs_through_the_switch()
+    {
+        var image = Launcher();
+        var packages = Path.Combine(root, "packages");
+        File.WriteAllText(Path.Combine(root, "slot-activation.json"), """{"On":true,"ChangedAt":"2026-12-13T16:00:00+00:00"}""");
+        var feed = Directory.CreateDirectory(Path.Combine(root, "feed")).FullName;
+        var bytes = "package"u8.ToArray();
+        File.WriteAllBytes(Path.Combine(feed, "AgentBridgeApp-0.3.0-full.nupkg"), bytes);
+        var sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+        File.WriteAllText(Path.Combine(feed, "releases.win.json"),
+            $$"""{"Assets":[{"PackageId":"AgentBridgeApp","Version":"0.3.0","Type":"Full","FileName":"AgentBridgeApp-0.3.0-full.nupkg","SHA1":"{{Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(bytes))}}","SHA256":"{{sha256}}","Size":{{bytes.Length}}}]}""");
+        Directory.CreateDirectory(Path.Combine(root, "app"));
+        File.WriteAllText(Path.Combine(root, "app", "feed.txt"), feed);
+        var stopped = false;
+        var updates = new VelopackHostUpdates(root, "work", () => stopped = true, _ => { },
+            new TestVelopackLocator("AgentBridgeApp", "0.2.0", packages, null, root, null, "win"), runSwitch: Answer(0),
+            image: Path.Combine(root, "slots", "0.2.0-" + new string('b', 64), "agent-bridge-host.exe"));
+
+        var release = (await updates.CheckAsync(CancellationToken.None))!;
+        await updates.DownloadAsync(release, _ => { }, CancellationToken.None);
+        await updates.ApplyAndRestartAsync(release);
+
+        var (ran, arguments) = Assert.Single(switches);
+        Assert.Equal((image, Path.Combine(packages, "AgentBridgeApp-0.3.0-full.nupkg"), sha256.ToLowerInvariant()), (ran, arguments[4], arguments[8]));
+        Assert.True(File.Exists(arguments[4]));
+        Assert.False(stopped);
+    }
+
+    // Slot activation off: legacy current goes on to the in-place install (C5 decides it); a slot cannot.
+    [Fact]
+    public async Task With_slot_activation_off_only_a_host_run_from_legacy_current_installs_in_place()
+    {
+        Launcher();
+
+        Assert.False(await VelopackHostUpdates.SwitchedAsync(root, Path.Combine(root, "packages"), Target(), "work", fromSlot: false, Answer(VelopackHostUpdates.SwitchOff), _ => { }));
+        Assert.Contains("activation is off", (await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            VelopackHostUpdates.SwitchedAsync(root, Path.Combine(root, "packages"), Target(), "work", fromSlot: true, Answer(VelopackHostUpdates.SwitchOff), _ => { }))).Message);
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    public async Task A_switch_that_refuses_is_a_refusal_never_an_install_in_place(int code, bool fromSlot)
+    {
+        Launcher();
+
+        Assert.Contains($"exit {code}", (await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            VelopackHostUpdates.SwitchedAsync(root, Path.Combine(root, "packages"), Target(), "work", fromSlot, Answer(code), _ => { }))).Message);
+    }
+
+    // An installation from before the root launcher: in place from legacy current; nothing to switch with from a slot.
+    [Fact]
+    public async Task Without_a_root_launcher_nothing_is_switched()
+    {
+        Assert.False(await VelopackHostUpdates.SwitchedAsync(root, Path.Combine(root, "packages"), Target(), "work", fromSlot: false, Answer(0), _ => { }));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => VelopackHostUpdates.SwitchedAsync(root, Path.Combine(root, "packages"), Target(), "work", fromSlot: true, Answer(0), _ => { }));
+        Assert.Empty(switches);
+    }
+
+    // A feed that names no SHA-256: the downloaded file's own (the download checked it); a package name that is a path: refused.
+    [Fact]
+    public async Task The_package_is_named_by_its_digest_and_must_be_a_file_in_packages()
+    {
+        Launcher();
+        File.WriteAllText(Path.Combine(root, "packages", "AgentBridgeApp-0.3.0-full.nupkg"), "package");
+
+        Assert.True(await VelopackHostUpdates.SwitchedAsync(root, Path.Combine(root, "packages"), Target(sha: "not-a-digest"), "work", false, Answer(0), _ => { }));
+        Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData("package"u8)).ToLowerInvariant(), Assert.Single(switches).Arguments[8]);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            VelopackHostUpdates.SwitchedAsync(root, Path.Combine(root, "packages"), Target(file: Path.Combine("..", "x.nupkg")), "work", false, Answer(0), _ => { }));
+        Assert.Single(switches);
+    }
+
     [Theory]
     [InlineData(@"C:\AgentBridge\slots\0.1.2-abc\agent-bridge-host.exe", true)]
     [InlineData(@"C:\AgentBridge\current\agent-bridge-host.exe", false)]
