@@ -70,12 +70,21 @@ final class BridgeStore {
     /// Which session (lower case) holds which role, from the relay's seat read (#4977 R9): what the
     /// session order's setHolders takes, so a successor keeps its predecessor's row.
     private(set) var roleHolders: [String: String] = [:]
-    @ObservationIgnored private lazy var seatReads = RoleSeatReads(
-        read: { [weak self] () async throws -> [String: String]? in try await self?.relay?.seatRead() },
-        apply: { [weak self] (holders: [String: String]) in
-            if self?.roleHolders != holders { self?.roleHolders = holders }
+    @ObservationIgnored private var seatReadsMade: RoleSeatReads?
+    /// Built on first use, not as a stored initial value: that would be an isolated default argument.
+    private var seatReads: RoleSeatReads {
+        if let seatReadsMade {
+            return seatReadsMade
         }
-    )
+        let made = RoleSeatReads(
+            read: { [weak self] () async throws -> [String: String]? in try await self?.relay?.seatRead() },
+            apply: { [weak self] (holders: [String: String]) in
+                if self?.roleHolders != holders { self?.roleHolders = holders }
+            }
+        )
+        seatReadsMade = made
+        return made
+    }
 
     var isLive: Bool {
         hosts.contains { $0.isLive }
