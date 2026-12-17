@@ -856,6 +856,12 @@ jobs:
     # (#129); this caps what a hang can cost.
     # Keep Windows shard 9's (the remainder's) job cap from cancelling its longer test step.
     timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || 30 }}
+    # A release dispatch's windows-11-arm leg may fail without failing the run: both gates already waive that failure (#2454),
+    # so it never stopped a release, yet it painted one that shipped red (Dec 16: the train's run 49833308434 published
+    # v0.1.14443 and is red on this leg alone), and a red run that shipped teaches everyone to ignore red. The job itself stays
+    # red and says so (the step before the last). Only this leg and only on a dispatch: the daily ring's leg, every x64 shard
+    # and every other job fail their run as before, and a pull request or a main push has no such leg (plan's product-os).
+    continue-on-error: ${{ matrix.os == 'windows-11-arm' && github.event_name == 'workflow_dispatch' }}
     env:
       SUITES: ${{ needs.plan.outputs.suites }}
       WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
@@ -1140,6 +1146,15 @@ jobs:
           path: ${{ runner.temp }}/relay-image.sarif
           if-no-files-found: ignore
           retention-days: 14
+      # The same condition as the job's continue-on-error, plus failure(): the leg that no longer turns the release red is named
+      # in the run's annotations and summary instead. The result recorded below is still this leg's real one.
+      - name: The waived Arm64 leg failed (reported; not fatal to a release dispatch)
+        if: failure() && matrix.os == 'windows-11-arm' && github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $said = "product (windows-11-arm) failed in run $env:GITHUB_RUN_ID (attempt $env:GITHUB_RUN_ATTEMPT). It is a waived leg (the permanent win-arm64 waiver, #2454), so it does not fail this release dispatch; this job stays red, and nothing else is waived."
+          "::warning title=waived leg failed::$said"
+          "### Waived leg failed`n$said" | Add-Content $env:GITHUB_STEP_SUMMARY
       - name: Stop build servers and record this product leg
         if: always()
         shell: pwsh
@@ -1174,6 +1189,9 @@ jobs:
     env:
       PLAN_RESULT: ${{ needs.plan.result }}
       PRODUCT_RESULT: ${{ needs.product.result }}
+      # 'true' exactly when product's windows-11-arm leg is continue-on-error (a release dispatch): GitHub may then give product's
+      # result as success though that leg failed, and the shard gate takes either reading of that one waived failure.
+      PRODUCT_ARM_NONFATAL: ${{ github.event_name == 'workflow_dispatch' }}
       PRODUCT_SELECTED: ${{ needs.plan.outputs.product }}
       PRODUCT_OS: ${{ needs.plan.outputs.product-os }}
       WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
