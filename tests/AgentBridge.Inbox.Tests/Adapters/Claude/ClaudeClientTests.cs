@@ -5,8 +5,8 @@ using AgentBridge.Inbox.Adapters.Copilot;
 using Xunit;
 
 // Plays `claude -p` with stream-json both ways in memory; never a live runtime. The lines are copied from the live capture of Claude Code
-// 2.1.341 (Dec 16), trimmed, with ids and paths replaced by neutral ones. The capture cut the tail of every result line, the initialize
-// answer and system/init: their type, subtype, is_error, user_message_uuids and capabilities members are as the capture's findings name them.
+// 2.1.341 (Dec 16), trimmed, with ids and paths replaced by neutral ones. The capture files cut the tail of every result line, the
+// initialize answer and system/init: those members are as the capture's findings give them from the raw lines.
 public sealed class ClaudeClientTests
 {
     internal static readonly TimeSpan Within = TimeSpan.FromSeconds(5);
@@ -28,7 +28,7 @@ public sealed class ClaudeClientTests
         public async Task<string> Next() => await fromClient.Reader.ReadAsync().AsTask().WaitAsync(Within);
         public async Task<bool> Silent() { await Task.Delay(50); return !fromClient.Reader.TryPeek(out _); }
         public void Say(string json) { Interlocked.Increment(ref said); toClient.Writer.TryWrite(json); }
-        public void Answer(string request, string subtype = "success", string capabilities = """["msg_lifecycle_v1","interrupt_receipt_v1","interrupt_cancel_queued_v1","lifecycle_idle_v1"]""") =>
+        public void Answer(string request, string subtype = "success", string capabilities = """["ui_surface_v1","get_usage_detached_v1","rewind_replaces_restart_v1"]""") =>
             Say("""{"type":"control_response","response":{"subtype":"SUBTYPE","request_id":"ID","response":{"capabilities":CAPS,"pid":4242}}}"""
                 .Replace("SUBTYPE", subtype).Replace("ID", JsonDocument.Parse(request).RootElement.GetProperty("request_id").GetString()).Replace("CAPS", capabilities));
         public void Lifecycle(string uuid, string state, string session = Session) =>
@@ -37,6 +37,9 @@ public sealed class ClaudeClientTests
         public void Result(string subtype, string[] uuids, bool isError = false, string reason = "completed", string session = Session) =>
             Say("""{"duration_api_ms":1909,"stop_reason":"end_turn","session_id":"SESSION","total_cost_usd":0.00454809,"usage":{"input_tokens":4},"permission_denials":[],"terminal_reason":"REASON","type":"result","subtype":"SUBTYPE","is_error":ERROR,"user_message_uuids":UUIDS}"""
                 .Replace("SESSION", session).Replace("REASON", reason).Replace("SUBTYPE", subtype).Replace("ERROR", isError ? "true" : "false").Replace("UUIDS", JsonSerializer.Serialize(uuids)));
+        // system/init as written at the start of each turn; this list, not the initialize answer's, is where msg_lifecycle_v1 is declared.
+        public void TurnInit(string capabilities = """["interrupt_receipt_v1","msg_lifecycle_v1","lifecycle_idle_v1"]""", string session = Session) =>
+            Say("""{"type":"system","subtype":"init","session_id":"SESSION","cwd":"C:\\work","model":"claude-haiku-5-5","permissionMode":"default","capabilities":CAPS}""".Replace("SESSION", session).Replace("CAPS", capabilities));
         public void Close() => toClient.Writer.Complete();
     }
     // A permission request as captured (AskUserQuestion), and the runtime's echo of the answer the capture's harness wrote to it.
@@ -64,7 +67,7 @@ public sealed class ClaudeClientTests
         client = new(fake);
         client.Lifecycle += l => seen.Writer.TryWrite($"lifecycle {l.Uuid} {l.State} {l.SessionId}");
         client.Result += r => seen.Writer.TryWrite($"result {r.Subtype} {r.IsError} {r.TerminalReason} [{string.Join(",", r.UserMessageUuids)}] {r.SessionId}");
-        client.TurnInit += s => seen.Writer.TryWrite($"init {s}");
+        client.TurnInit += i => seen.Writer.TryWrite($"init {i.SessionId} [{string.Join(",", i.Capabilities)}]");
         client.Requested += r => seen.Writer.TryWrite($"request {r.RequestId} {r.Subtype} {r.Request.GetProperty("input").GetProperty("questions")[0].GetProperty("question").GetString()}");
         client.Closed += () => seen.Writer.TryWrite("closed");
         _ = client.RunAsync();
@@ -79,9 +82,9 @@ public sealed class ClaudeClientTests
         Assert.Equal("""{"type":"control_request","request_id":"bridge-1","request":{"subtype":"initialize","hooks":null}}""", request);
         fake.Say(Echo); // an answer naming another request id, which the runtime really writes, completes nothing
         fake.Answer(request);
-        Assert.Equal<string>(["msg_lifecycle_v1", "interrupt_receipt_v1", "interrupt_cancel_queued_v1", "lifecycle_idle_v1"], await init.WaitAsync(Within));
+        Assert.Equal<string>(["ui_surface_v1", "get_usage_detached_v1", "rewind_replaces_restart_v1"], await init.WaitAsync(Within));
         var second = client.InitializeAsync(default);
-        fake.Answer(await fake.Next(), capabilities: """{"msg_lifecycle_v1":true}""");
+        fake.Answer(await fake.Next(), capabilities: """{"ui_surface_v1":true}""");
         Assert.Empty(await second.WaitAsync(Within)); // capabilities in any other shape name nothing
     }
     [Fact] // Not captured: no refused control request was seen. Anything but "success" fails the request.
@@ -111,28 +114,42 @@ public sealed class ClaudeClientTests
     public async Task Captured_lines_surface_lifecycle_result_turn_start_and_permission_requests_and_every_other_line_is_passed_over()
     {
         foreach (var line in PassedOver) { fake.Say(line); }
-        fake.Say("""{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-000000000001","model":"claude-haiku-5-5"}""");
+        fake.TurnInit();
+        fake.TurnInit(capabilities: """{"msg_lifecycle_v1":true}"""); // capabilities in any other shape name nothing
         foreach (var state in new[] { "queued", "started", "completed", "cancelled" }) { fake.Lifecycle(A, state); }
         fake.Say(CanUseTool);
         fake.Result("success", [A, B]);
         fake.Result("error_during_execution", [B], isError: true, reason: "aborted_tools");
         fake.Say("""{"type":"result","user_message_uuids":[7,"22222222-2222-4222-8222-222222222222"],"is_error":"yes"}""");
         var all = new List<string>();
-        while (all.Count < 9) { all.Add(await Seen()); }
-        Assert.Equal<string>([$"init {Session}", $"lifecycle {A} queued {Session}", $"lifecycle {A} started {Session}", $"lifecycle {A} completed {Session}", $"lifecycle {A} cancelled {Session}",
+        while (all.Count < 10) { all.Add(await Seen()); }
+        Assert.Equal<string>([$"init {Session} [interrupt_receipt_v1,msg_lifecycle_v1,lifecycle_idle_v1]", $"init {Session} []", $"lifecycle {A} queued {Session}", $"lifecycle {A} started {Session}", $"lifecycle {A} completed {Session}", $"lifecycle {A} cancelled {Session}",
             "request 33333333-3333-4333-8333-333333333333 can_use_tool Which colour?", $"result success False completed [{A},{B}] {Session}",
             $"result error_during_execution True aborted_tools [{B}] {Session}", $"result  False  [{B}] "], all);
     }
-    // Follows CodexClient: either way the read ends, what is pending fails, Closed is raised once and nothing more is written.
+    // #7800: one stray line must not end a session. The lines after it are still read, and a pending request is still answered.
     [Theory]
     [InlineData("claude: a line that is not JSON")]
     [InlineData("")]
-    [InlineData(null)]
-    public async Task A_line_that_is_not_json_or_a_closed_stream_ends_the_read_and_fails_pending_and_later_writes(string? line)
+    [InlineData("{\"type\":\"command_lifecycle\",")]
+    public async Task A_line_that_is_not_json_is_passed_over_and_the_lines_after_it_are_still_read(string line)
     {
         var init = client.InitializeAsync(default);
         var request = await fake.Next();
-        if (line is null) { fake.Close(); } else { fake.Say(line); fake.Answer(request); fake.Lifecycle(A, "queued"); }
+        fake.Say(line);
+        fake.Answer(request);
+        fake.Lifecycle(A, "queued");
+        Assert.Equal(3, (await init.WaitAsync(Within)).Count);
+        Assert.Equal($"lifecycle {A} queued {Session}", await Seen());
+        await client.SendUserAsync(A, Session, "still open", "later", default).WaitAsync(Within);
+        Assert.Contains("still open", await fake.Next());
+    }
+    [Fact]
+    public async Task A_closed_stream_ends_the_read_and_fails_what_is_pending_and_every_later_write()
+    {
+        var init = client.InitializeAsync(default);
+        await fake.Next();
+        fake.Close();
         await Assert.ThrowsAsync<IOException>(() => init.WaitAsync(Within));
         Assert.Equal("closed", await Seen());
         await Assert.ThrowsAsync<IOException>(() => client.SendUserAsync(A, Session, "late", "later", default).WaitAsync(Within));
