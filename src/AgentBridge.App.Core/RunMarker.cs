@@ -9,6 +9,8 @@ public sealed record PreviousRun(bool Unclean, string? Version = null, DateTimeO
     string? Crash = null, HangRecord? Hang = null)
 {
     public int? CrashHResult { get; init; }
+    // #7765: the app's own methods the crash passed through, by identity (CrashFrames.Of); never parsed out of Crash.
+    public IReadOnlyList<string>? Frames { get; init; }
     public bool ShutdownCompleted { get; init; }
     // Kept once seen: a later crash replaces Crash and CrashHResult, and the run that ends in a layout cycle usually
     // ends with a different error (0x88000FA8 from a queued callback, then a CoreMessaging fail-fast), HOME P0 Dec 14.
@@ -213,6 +215,7 @@ public sealed class RunMarker : IDisposable
             current = current with
             {
                 Crash = DescribeCrash(error), CrashHResult = error?.HResult, ShutdownCompleted = false,
+                Frames = CrashFrames.Of(error) is { Count: > 0 } frames ? frames : null,
                 LayoutCycle = current.LayoutCycle || LayoutReset.IsLayoutCycle(error),
             };
             Save();

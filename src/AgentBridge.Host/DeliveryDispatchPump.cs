@@ -83,7 +83,8 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         if (!lane.HasPending(session))
         {
             // A wake with nothing pending still keeps a due look (after a restart, say) without refreshing the console.
-            if (lane.WakeAt(session) is { } at)
+            // #6858: a session holding a lingering watch goes on to a flight instead, which reads that watch keyless.
+            if (lane.WakeAt(session) is { } at && !lane.Lingering(session))
             {
                 if (!Available() || !lane.Enabled()) { return; }
                 lock (run.Sync)
@@ -97,7 +98,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
                 return;
             }
             // The deadline can pass between the two reads: look at pending work once more before giving up.
-            if (!lane.HasPending(session)) { return; }
+            if (!lane.HasPending(session) && !lane.Lingering(session)) { return; }
         }
         if (!Available() || !lane.Enabled()) { return; }
         lock (run.Sync)
@@ -136,7 +137,13 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
             lock (run.Sync) { slot.Dirty = false; }
             while (Current(session, slot) && Available() && lane.Enabled())
             {
-                if (!lane.HasPending(session)) { drained = true; break; }
+                if (!lane.HasPending(session))
+                {
+                    // #6858: no console refresh and no key, only the lingering watches' transcript reads.
+                    if (lane.Lingering(session) && lane.Resolve() is { Status: LaneStatus.Ready, Scheduler: { } watcher })
+                    { await watcher.ObserveLingeringAsync(session); }
+                    drained = true; break;
+                }
                 lock (run.Sync) { slot.Dirty = false; }
                 if (lane.Resolve() is not { Status: LaneStatus.Ready, Scheduler: { } scheduler }) { return; }
                 await lane.Screens.RefreshAsync(session);
