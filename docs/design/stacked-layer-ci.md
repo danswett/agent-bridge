@@ -88,20 +88,20 @@ bounds the base it tested. The run's `created_at` is set by GitHub, not by the p
 exact tested base (the merge commit's first parent) is stronger evidence; slice 2 checks whether
 the run's API exposes it before choosing, and falls back to `created_at`.
 
-C3. Proposed rule, enforcing the Nov 15 owner policy:
-- `freshness.max_behind: 3`: the head's CI ran on a main at most 3 pushes ago; or
-- more than 3 behind, but none of the main commits since touches a file in the pull request's
-  diff, or a file in the same project (the nearest `*.csproj` or package directory, as the
-  plan job already maps paths); and
-- `freshness.max_age_hours: 24`: never older than 24 hours, whatever the overlap (proposed;
-  decision D3); and
-- always fresh enough if the head's CI run is newer than main's newest push.
+C3. Proposed rule (strict, per the Chief's 09:24 ruling that D3 closes the #6141/#6602 hole):
+- `freshness.max_behind: 3`: the head's CI ran on a main at most 3 commits behind main's tip;
+  and
+- `freshness.max_age_hours: 24`: that run is at most 24 hours old.
+- Both must hold. There is no file- or project-overlap exemption: #6141 and #6602 broke main through
+  tests written against behaviour main no longer had (#8291); a file-overlap check need not
+  catch that. This replaces the Nov 15 policy's "more than 3 behind only with no overlap"
+  clause, so it is an owner-policy change if Fable and Eng Lead agree (section 7).
 - Otherwise merge-rule fails with "CI is stale: ran on main@<sha8>, <n> pushes and <h> hours
   behind; push a merge from main or ask LANE-CI for a refresh". It never starts a run itself.
 
 C4. Fail closed: an unreadable run, an unreadable compare or a missing `created_at` reads as
-stale. `fixes-main` pull requests are exempt only from the age limit (they exist to repair main),
-not from the overlap check.
+stale. `fixes-main` pull requests get no exemption: a fix is judged on a fresh base like
+anything else, and a fresh run is what proves it fixes the current main.
 
 C5. Cost: one compare call per stale-candidate head (main's tip versus the tested main),
 cached per run for the evaluator's pass. No new workflow, no new token, no new required check.
@@ -111,22 +111,22 @@ cached per run for the evaluator's pass. No new workflow, no new token, no new r
 1. `ci.yml`: drop the `branches` filter; the plan job picks R0 for a ready stacked layer; tests in
    `CiWorkflowTests` pin the trigger and the ring choice. (Part A)
 2. Merge-rule: the `freshness` section, the evaluator check and arm-check's reuse of it, with
-   fixtures: 0, 3 and 4 behind with and without overlap, older than the age limit, an
-   unreadable run, a `fixes-main` head. Ships OFF behind `FRESHNESS_RULE=on` with a
+   fixtures: 0, 3 and 4 behind; 4 behind with no overlap (still stale); older than the age
+   limit; an unreadable run; a `fixes-main` head; #6141's real shape (green, a week old). Ships OFF behind `FRESHNESS_RULE=on` with a
    shadow log line (would-refuse) for one day, then Quality decides. (Part C)
 3. Docs: quality/README.md section 4.9 and AGENTS.md "Pull requests" record the rule;
    the reviewer-only wording of the Nov 15 freshness policy points to the evaluator.
 
-## 7. Decisions needed (owner or Quality)
+## 7. Decisions needed (Fable and Eng Lead, per the Chief; the owner only if they escalate)
 
 - D1 (cost): ready stacked layers run R0 only (proposed), or the full PR ring, or nothing
   (status quo). The full ring on every layer roughly doubles hosted use during stack clusters
   (audit 8.3, decision D3 there).
 - D2: run the full ring on the lowest open layer even before its base is main? Proposed: no; it
   already runs once it is retargeted.
-- D3 (freshness): `max_behind` 3 with the overlap rule (the Nov 15 policy), and a hard age
-  limit of 24 hours. Proposed as written; Quality may tighten it.
-- D4: should `fixes-main` keep the overlap check? Proposed: yes.
+- D3 (freshness, strict): at most 3 commits behind AND at most 24 hours old, no overlap
+  exemption. Open: are the numbers 3 and 24 right?
+- D4: `fixes-main` gets no exemption from freshness. Proposed: yes.
 
 ## 8. Metrics, reported each Chief tick in Fable's one line
 
