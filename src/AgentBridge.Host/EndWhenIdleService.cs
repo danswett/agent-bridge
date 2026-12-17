@@ -15,8 +15,8 @@ namespace AgentBridge.Host;
 // Audited under the host's own principal. Not yet here: the expects-reply marker and the reaper effect adapter (#4887).
 // idleReviewer: a session whose current process an agent launched with displayRole reviewer (never a resume or a lead) ends the same way, held
 // ReviewerGrace instead, so one-off readers stop piling up without --end-when-idle and a reader paired with another keeps its pause.
-// The --end-when-idle end is off unless the person sets agents.endWhenIdle.enabled; the reviewer end (reviewersOn) is on unless the person
-// sets it false, so no owner press is needed for it (Chief S53 ruling, Dec 13).
+// Both ends run unless the person states agents.endWhenIdle.enabled false (AgentPolicy.IdleEndOn): no owner press is needed (Chief S53
+// ruling, Dec 13, for reviewers; Chief S54, Dec 16, for --end-when-idle, whose opt-in left off kept headless sessions alive unsaid).
 // #6783 (Chief S54 ruling, Dec 15): a reviewer whose last turn ended on an agent error (Error attention: a provider decline, a model
 // failure) never finishes alone and nobody answers it, so idle with that error it counts as quiet on the reviewer path only, held
 // ReviewerGrace whatever else it was launched with. A sign-in wait, a session not responding, and any session that is not a reviewer stay
@@ -46,6 +46,8 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
     readonly Dictionary<string, Watch> watched = new(StringComparer.OrdinalIgnoreCase);
     // #7512: a held discovery ends nothing (the gates refuse while it lasts); said once per hold, on every pass, sessions or none.
     bool heldSaid;
+    // Chief S54 (Dec 16): an end that never runs is said once per off spell, so a session left running is never a silent mystery.
+    bool offSaid;
 
     public async Task RunAsync(CancellationToken ct)
     {
@@ -60,7 +62,12 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
 
     internal async Task PassAsync()
     {
-        if (!enabled() && reviewersOn?.Invoke() != true) { watched.Clear(); return; }
+        if (!enabled() && reviewersOn?.Invoke() != true)
+        {
+            if (!offSaid) { offSaid = true; log("end when idle: off (agents.endWhenIdle.enabled is false, or the agent settings are unreadable); no session is ended"); }
+            watched.Clear(); return;
+        }
+        offSaid = false;
         if (source.Held is null) { heldSaid = false; }
         else if (!heldSaid) { heldSaid = true; log("end when idle: session discovery is held; no session is ended while it lasts"); }
         var now = time.GetTimestamp();

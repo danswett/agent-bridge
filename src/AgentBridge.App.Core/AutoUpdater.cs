@@ -311,8 +311,8 @@ public sealed class AutoUpdater
         // Nothing installs while one is being read (Due), and every reconnect ends in one.
         // A session read past a field breaks the idle run too, even when one read in full follows
         // it before the next tick: the idle time before it is no evidence about the time after.
-        host.Sessions.Upserted += s => { if (Busy(s) || host.Sessions.Unsure) { idleSince = null; } else { Gap(); } };
-        host.Sessions.Synced += () => { idleSince = null; Gap(); };
+        host.Sessions.Upserted += s => { if (Busy(s) || host.Sessions.Unsure) { (idleSince, healIdleSince) = (null, null); } else { Gap(); } };
+        host.Sessions.Synced += () => { (idleSince, healIdleSince) = (null, null); Gap(); };
         host.Changed += () =>
         {
             lock (asks) { if (!DeferInstallForTpm()) { installTpmDeferred = null; } }
@@ -773,11 +773,13 @@ public sealed class AutoUpdater
     // an update here restarts only this one.
     public bool Idle => host.Sessions.Complete && !host.Sessions.Unsure && !host.Sessions.All.Any(Busy);
 
-    bool IdleSince(DateTimeOffset now, TimeSpan span)
+    bool IdleSince(DateTimeOffset now, TimeSpan span) => IdleSince(ref idleSince, now, span);
+
+    bool IdleSince(ref DateTimeOffset? from, DateTimeOffset now, TimeSpan span)
     {
-        if (!Idle) { idleSince = null; }
-        else { idleSince ??= now; }
-        return host.Sessions.Complete && idleSince is { } since && now - since >= span;
+        if (!Idle) { from = null; }
+        else { from ??= now; }
+        return host.Sessions.Complete && from is { } since && now - since >= span;
     }
 
     // Why the update goes ahead now, or null while it waits: an Update now at once, or at the next
@@ -943,6 +945,14 @@ public sealed class AutoUpdater
     DateTimeOffset? healSentAt, healLast;
     int healFailures;
     bool healSaid;
+    // The heal's own quiet moment: an install's (idleSince) is cleared by every tick that refuses, as one with downloads
+    // off does, and a slot switch is owed whatever that setting (#7819).
+    DateTimeOffset? healIdleSince;
+    // A slot switch that stopped the host but could not start it again: the start is owed, and tried again (with the
+    // same attempts and backoff) without a connected host, which the heal otherwise needs, rather than leaving it down.
+    string? healStartOwed;
+    // The manager's stop count after the switch's own stop: a stop since is someone's, and ends what is owed.
+    int healOwedStops;
 
     async Task HealHostAsync()
     {
@@ -952,10 +962,19 @@ public sealed class AutoUpdater
             // A release waiting (an install in progress is one: Pending is cleared only after it ends), an install
             // Settings began through the host manager, or one a press has claimed: those paths restart the host.
             if (Pending is not null || manager.UpdateUnderWay || Volatile.Read(ref claimed) == 1) { return; }
+            if (healStartOwed is { } owed)
+            {
+                if (host.State == LinkState.Connected || owed != updater.InstalledVersion || manager.Stops != healOwedStops) { healStartOwed = null; }
+                else { await StartOwedAsync(owed, now); return; }
+            }
+            // #7819: a slot install leaves the host running (KeepsHostRunning), so moving it onto the installed slot is the
+            // rest of that install, not an unasked restart: neither "Download updates automatically" nor the update window
+            // holds it, only the quiet moment below.
+            var slots = updater.KeepsHostRunning;
             // "Download updates automatically" off: nothing happens unasked, and this is unasked.
-            if (!prefs().AutoUpdate) { return; }
+            if (!slots && !prefs().AutoUpdate) { return; }
             // Unasked, so only inside the update window (#4468), as an install between turns.
-            if (!InUpdateWindow(now)) { return; }
+            if (!slots && !InUpdateWindow(now)) { return; }
             if (updater.InstalledVersion is not { } app || host.State != LinkState.Connected || host.Status?.Version is not { } running) { return; }
             if (healApp != app) { (healApp, healSentFor, healSentAt, healLast, healFailures, healSaid) = (app, null, null, null, 0, false); }
             var identity = UpdateVersions.Identity(app);
@@ -984,20 +1003,64 @@ public sealed class AutoUpdater
                 if (!healSaid) { healSaid = true; log($"auto-update: the host restart onto {app} failed {healFailures} times; giving up for this release (the banner still says it)"); }
                 return;
             }
-            if (!IdleSince(now, SettleFor)) { return; }
-            log($"auto-update: this app runs {app} and its host {running}, whose files for {app} are installed: restarting the host onto them (no install)");
+            if (!IdleSince(ref healIdleSince, now, SettleFor)) { return; }
+            log(slots ? $"auto-update: this app runs {app} from its slot and its host {running}: switching the host onto the slot (stopped, then started through the stable entry)"
+                : $"auto-update: this app runs {app} and its host {running}, whose files for {app} are installed: restarting the host onto them (no install)");
             (healSentFor, healSentAt) = (decision.Target, now);
             var started = time.GetTimestamp();
-            try { await host.CallAsync(HostOps.Restart, timeout: TimeSpan.FromSeconds(10)); Journalled(UpdateStepCode.HostRestart, started, app); }
+            var stopsBefore = manager.Stops;
+            try
+            {
+                // A slot switch: host.restart (75) would have a legacy launcher start the old host again from its own folder
+                // (#7819). Stopped by the marker, its launcher ends with it, and the start goes through the root alias, which
+                // resolves the active slot (a restart, as HostManager.RestartAsync).
+                // A stop someone pressed while this one waited (a usage probe) is theirs: nothing is started over it.
+                if (slots)
+                {
+                    await manager.StopAsync();
+                    if (manager.Stops != stopsBefore + 1) { log($"auto-update: the host was stopped during the switch onto {app}; not starting it"); return; }
+                    await manager.StartAsync();
+                }
+                else { await host.CallAsync(HostOps.Restart, timeout: TimeSpan.FromSeconds(10)); }
+                Journalled(UpdateStepCode.HostRestart, started, app);
+            }
             catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
             {
                 Journalled(UpdateStepCode.HostRestart, started, app, failure: e);
                 (healSentFor, healSentAt, healLast) = (null, null, now);
                 healFailures++;
                 log($"auto-update: the host did not restart onto {app} ({e.Message}); not trying again for a while");
+                // Owed only when the switch's stop was the one stop since: another's (a person's) is left as it is.
+                if (slots && manager.Stops == stopsBefore + 1 && !await HostRunningAsync()) { (healStartOwed, healOwedStops) = (app, stopsBefore + 1); }
             }
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { log($"auto-update: the host restart check failed: {e.Message}"); }
+    }
+
+    // Unreadable is taken as down: a start owed to a host that runs after all is cleared once it is connected.
+    async Task<bool> HostRunningAsync()
+    {
+        try { return await manager.IsRunningAsync(); }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return false; }
+    }
+
+    async Task StartOwedAsync(string app, DateTimeOffset now)
+    {
+        if (healFailures >= HealAttemptsMax || (healLast is { } last && now < last + UpdateBackoff.After(healFailures))) { return; }
+        var started = time.GetTimestamp();
+        try
+        {
+            await manager.StartAsync();
+            healStartOwed = null;
+            Journalled(UpdateStepCode.HostRestart, started, app);
+            log($"auto-update: the host stopped for the switch onto {app} is started again");
+        }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        {
+            Journalled(UpdateStepCode.HostRestart, started, app, failure: e);
+            (healLast, healFailures) = (now, healFailures + 1);
+            log($"auto-update: the host stopped for the switch onto {app} did not start ({e.Message}); trying again later");
+        }
     }
 
     (bool? WasOpen, InstallWindow Window, bool Open, bool Opened) ObserveWindow()
@@ -1337,7 +1400,8 @@ public sealed class AutoUpdater
                 catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
                 {
                     var held = CheckHeld(e, out var retryAt, out var limited);
-                    Journalled(UpdateStepCode.Check, checkStarted, null, held ? JournalOutcome.Refused : null, e);
+                    // Only the feed's rate limit refused the check; a held discovery failure (TLS, unreachable) failed it.
+                    Journalled(UpdateStepCode.Check, checkStarted, null, held && limited ? JournalOutcome.Refused : null, e);
                     if (held)
                     {
                         relayChanged = false;

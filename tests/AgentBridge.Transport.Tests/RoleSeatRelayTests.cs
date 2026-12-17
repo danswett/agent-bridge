@@ -122,7 +122,7 @@ public sealed class RoleSeatRelayTests
         {
             o.TokenKey = Convert.ToBase64String(new byte[32]);
             if (seats) { o.RoleSeats.Enabled = true; o.RoleSeats.Table = new RoleSeatTestTable(); }
-            if (messages) { o.Messages.Enabled = true; o.Messages.Store = new MemoryRosterStore(); }
+            if (messages) { o.Messages.Enabled = true; o.Messages.Store = new MemoryRosterStore(); MessagePolicy.Set(o.Messages); }
         });
         await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "desk", "host");
         Assert.Equal(advertised, host.Relay.Capabilities.Contains(RelayMessageIngress.RoleSendCapability));

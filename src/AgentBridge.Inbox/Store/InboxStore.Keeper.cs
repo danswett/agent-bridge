@@ -30,12 +30,13 @@ public sealed partial class InboxStore
         return (string?)null;
     });
 
-    // Records the attempt's result: proven no-effect refusals as not-submitted, a provider admission as admitted. Anything else (unknown, an
-    // unqualified refusal, a later cut's control outcome) proves neither and is never recorded, so the row stays submitting.
+    // Records the attempt's result: proven no-effect refusals as not-submitted, a provider admission (a prompt's, or an answer's written
+    // response) as admitted. Anything else (unknown, an unqualified refusal, a later cut's control outcome) proves neither and is never recorded,
+    // so the row stays submitting.
     public string? EndSubmit(Guid operationId, long attempt, AdapterResult result)
     {
         KeeperState? state = result is { ProvenNoEffect: true, Outcome: Contract.Outcome.Refused or Contract.Outcome.Stale or Contract.Outcome.Unsupported }
-            ? KeeperState.NotSubmitted : result.Outcome == Contract.Outcome.Admitted ? KeeperState.Admitted : null;
+            ? KeeperState.NotSubmitted : result.Outcome is Contract.Outcome.Admitted or Contract.Outcome.Answered ? KeeperState.Admitted : null;
         if (state is null) { return "outcome-uncertain"; }
         if (!Fits(result.NativeId, MaxReasonBytes) || !Fits(result.Reason, MaxReasonBytes)) { return "field-too-long"; }
         return Progress(() =>
