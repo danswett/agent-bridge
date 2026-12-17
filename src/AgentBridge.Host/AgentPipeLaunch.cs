@@ -12,7 +12,7 @@ public sealed record AgentLaunchStatus(string Request, string State, string? Ses
     DateTimeOffset QueuedAt, DateTimeOffset ChangedAt, DateTimeOffset? KeptUntil);
 
 // #3237 S3: session.launch on the pipe from a live read+reply+launch agent credential, with the
-// caller's request id on the record HA's launch card uses (#2743), and launch.status to read it.
+// caller's request id on the launch request record (#2743), and launch.status to read it.
 // The record keeps no principal, so an id is kept under a hash of the principal and the id:
 // another caller's id never matches, and reading it finds nothing.
 public sealed class AgentPipeLaunch

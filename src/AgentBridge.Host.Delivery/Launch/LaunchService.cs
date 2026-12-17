@@ -132,8 +132,6 @@ public sealed class LaunchServiceOptions
     // typed into (folder trust, sizing) and would run beside its keeper. Null: no session is inbox-owned.
     public IInputOwnership? InputOwnership { get; init; }
     public bool PlatformSupported { get; init; } = OperatingSystem.IsWindows();
-    public bool HomeAssistantEnabled { get; init; }
-    public Uri? HomeAssistantBaseUrl { get; init; }
 
     // How long a launch request waits for the session to register before it answers
     // unconfirmed. Copilot registers in seconds; a first launch that has to sign in can take
@@ -1043,7 +1041,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (probe.Active() is { } active) { return Refused(active); }
             if (!Config.Enabled) { return Refused("launching is turned off on this machine (launch.enabled in the host's config)", KillSwitchCode); }
             if (starter.Unavailable() is { } unavailable) { return Refused(unavailable); }
-            if (ReplyPathNotReady() is { } replyPath) { return Refused(replyPath); }
             if (LaunchProtocol.Check(request) is { } invalid) { return Refused(invalid); }
             if (request.Headless == true && options.Headless is not { Composed: true }) { return Refused("headless launch is not available on this host"); }
             // Only a person's launch gives a session a coordinator role: a new coordinator needs the owner (Nov 23 decision, item 2).
@@ -1211,7 +1208,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             proofFresh = proved.StillFresh ?? (() => null);
         }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
-            locator.ChildPath(), ReplyUrl());
+            locator.ChildPath());
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
         if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
@@ -1343,16 +1340,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: resuming suspended sessions stopped: {e.GetType().Name}"); }
     }
 
-    // The HA reply address a launched agent is given, when that path is on.
-    Uri? ReplyUrl() => options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null;
-
-    // Why Home Assistant's reply path is not ready, as a launch and a conversion to headless both refuse it.
-    string? ReplyPathNotReady() => !options.HomeAssistantEnabled ? null
-        : options.HomeAssistantBaseUrl is not { } baseUrl ? "Home Assistant reply path is not ready: homeAssistant.baseUrl is not configured on this host"
-        : !baseUrl.IsAbsoluteUri || baseUrl.Query.Length > 0 || baseUrl.Fragment.Length > 0 || baseUrl.UserInfo.Length > 0
-            ? "Home Assistant reply path is not ready: homeAssistant.baseUrl must be an absolute URL without a query, fragment or userinfo"
-        : null;
-
     // Null once the keeper loaded the session; otherwise why not, and the launch was given up.
     // held, when given, is the last fence before the keeper loads it (ACP's load takes no lock): read after every wait the host makes, so a
     // runtime that resumed it since is left alone and the launch given up rather than loaded beside it. The keeper's own spawn and ACP
@@ -1363,7 +1350,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var account = await CheckAccount(s.Key, ct);
         if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
-            locator.ChildPath(), ReplyUrl());
+            locator.ChildPath());
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
         if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
@@ -1402,9 +1389,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public async Task<string?> ToHeadlessAsync(string sessionId, bool allowAll, Func<Guid, Func<string?>, Task<HeadlessExit>> exit, CancellationToken ct)
     {
         if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return "headless-unavailable"; }
-        // Checked before /exit, as a launch is: launching turned off, or no reply path, leaves the console as it is.
+        // Checked before /exit, as a launch is: launching turned off leaves the console as it is.
         if (!Config.Enabled) { return KillSwitchCode; }
-        if (ReplyPathNotReady() is not null) { return "reply-path-not-ready"; }
         if (source.Get(sessionId) is not { Agent: AgentKind.Copilot } session) { return "session-ended"; }
         if (session.Cwd is not { } cwd || !Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) { return "folder-unknown"; }
         var key = Guid.NewGuid();
@@ -2021,8 +2007,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var args = Launchers.Arguments(plan.Launcher, sessionId, plan.Resume is not null || newId is not null, plan.Model, plan.Effort, plan.Context, plan.AllowAll,
                 extras, plan.Profile, prompt, plan.OneShot, name: plan.Name ?? "");
             var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome,
-                options.CodexHome, options.ClaudeConfigDirExplicit, locator.ChildPath(),
-                ReplyUrl());
+                options.CodexHome, options.ClaudeConfigDirExplicit, locator.ChildPath());
             environment[Launchers.SessionVariable] = sessionId.Length > 0 ? sessionId : "launched";
             // Set to nothing when none is issued, so a token of the host's own is never inherited.
             environment[Launchers.TokenVariable] = null;

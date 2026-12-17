@@ -1,9 +1,8 @@
 using System.Text.RegularExpressions;
 using Xunit;
 
-// Quality on #4019: the Home Assistant connector reaches the answer, stop and launch services ONLY through the three composed,
-// audited delegates (HaRunning.AnswerDelegate, StopDelegate, LaunchDelegate), so a press is always an audited HA-path action the
-// windowed gate can count. A direct call anywhere under the HA files would be an unaudited path: this scan turns red on it.
+// HA retirement H3 (#7686): the Home Assistant connector publishes status only. It reaches no answer, stop or launch service at all:
+// the native app, PWA, MCP and fleet paths are the only ones. A call anywhere under the HA files would bring a retired path back.
 public sealed class HaAuditedPathGuardTests
 {
     static readonly (string What, Regex Pattern)[] Forbidden =
@@ -15,25 +14,14 @@ public sealed class HaAuditedPathGuardTests
         ("a SessionService start", new(@"\bSessionService\s*\.\s*Start|\bnew\s+SessionService\b")),
     ];
 
-    // Owner decision (b): a host with no audit log at all still performs the action; these three lines in HaRunning.cs, by their exact
-    // trimmed text, are the only plain calls the scan allows. Anything else, with or without a comment, is red.
-    static readonly string[] AllowedNoAuditLines =
-    [
-        ": (request, ct) => answers.AnswerAsync(request, ct, sender: \"home-assistant\");",
-        ": stops.StopAsync;",
-        "return audit is null ? launcher.LaunchAsync(request, \"home-assistant\", dispatch, ct)",
-    ];
-
     static string Strip(string text) => Regex.Replace(Regex.Replace(text, @"/\*.*?\*/", "", RegexOptions.Singleline), @"//[^\r\n]*", "");
 
-    // The problems in one source file. The connector's own sender is named in exactly one place, HaAnswerAudit.cs.
+    // The problems in one source file.
     internal static List<string> Check(string path, string text)
     {
-        if (path.EndsWith("HaRunning.cs", StringComparison.Ordinal))
-        { text = string.Join('\n', text.Split('\n').Where(l => !AllowedNoAuditLines.Contains(l.Trim()))); }
         var code = Strip(text);
         var problems = Forbidden.Where(f => f.Pattern.IsMatch(code)).Select(f => $"{path}: {f.What}").ToList();
-        if (!path.EndsWith("HaAnswerAudit.cs", StringComparison.Ordinal) && Regex.IsMatch(code, @"\bsender:")) { problems.Add($"{path}: a direct sender"); }
+        if (Regex.IsMatch(code, @"\bsender:")) { problems.Add($"{path}: a direct sender"); }
         return problems;
     }
 
@@ -49,10 +37,10 @@ public sealed class HaAuditedPathGuardTests
     static IEnumerable<string> HaFiles(string src) =>
         Directory.GetFiles(Path.Combine(src, "AgentBridge.HomeAssistant"), "*.cs", SearchOption.AllDirectories)
             .Where(f => !f.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar) && !f.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar))
-            .Concat([Path.Combine(src, "AgentBridge.Host", "HaRunning.cs"), Path.Combine(src, "AgentBridge.Host", "HaAnswerAudit.cs")]);
+            .Append(Path.Combine(src, "AgentBridge.Host", "HaRunning.cs"));
 
     [Fact]
-    public void The_HA_files_reach_the_answer_stop_and_launch_services_only_through_the_composed_audited_delegates()
+    public void The_HA_files_reach_no_answer_stop_or_launch_service()
     {
         var src = SourceRoot();
         var problems = HaFiles(src).SelectMany(f => Check(Path.GetRelativePath(src, f), File.ReadAllText(f))).ToList();

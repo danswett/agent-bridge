@@ -46,27 +46,49 @@ public sealed class GateVerdictTests : IDisposable
     }
 
     [Fact]
-    public void A_legacy_HA_dispatch_fails_even_when_the_thresholds_are_unmet()
+    // HA retirement H3 (#7686): legacy-ha rows left in older logs are display only, never a fault.
+    public void A_legacy_HA_dispatch_is_not_a_fault()
     {
-        var verdict = GateVerdict.Evaluate(Report(launches: 1, answers: 0, stops: 0, ha: 1), new(10, 0));
-        Assert.Equal((GateVerdictKind.Fail, 1), (verdict.Kind, verdict.ExitCode));
-        Assert.Contains(verdict.Reasons, r => r.Contains("ha-fallback"));
+        var verdict = GateVerdict.Evaluate(Report(ha: 1), Messages);
+        Assert.Equal((GateVerdictKind.Pass, 0), (verdict.Kind, verdict.ExitCode));
+        Assert.DoesNotContain(verdict.Reasons, r => r.Contains("ha-fallback"));
     }
 
     [Fact]
-    public void An_HA_success_never_earns_credit_and_is_a_fallback()
+    public void An_HA_success_never_earns_credit()
     {
         var verdict = GateVerdict.Evaluate(Report(launches: 50, answers: 30, stops: 20, ha: 100, path: "legacy-ha", actor: "ha-component"), Messages);
-        Assert.Equal(GateVerdictKind.Fail, verdict.Kind);
+        Assert.Equal(GateVerdictKind.Incomplete, verdict.Kind);
         Assert.Equal(0, verdict.Relay["session.launch"]);
     }
 
     [Fact]
-    public void A_message_recorder_HA_fallback_fails_the_window()
+    public void A_message_recorder_HA_fallback_is_not_a_fault()
     {
         var verdict = GateVerdict.Evaluate(Report(), new(500, 1));
-        Assert.Equal(GateVerdictKind.Fail, verdict.Kind);
-        Assert.Contains(verdict.Reasons, r => r.Contains("ha-fallback"));
+        Assert.Equal(GateVerdictKind.Pass, verdict.Kind);
+    }
+
+    [Fact]
+    public void An_action_with_no_audit_row_fails_the_window()
+    {
+        var report = Report() with { UnauditedWrites = 2 };
+        var verdict = GateVerdict.Evaluate(report, Messages);
+        Assert.Equal((GateVerdictKind.Fail, 1), (verdict.Kind, verdict.ExitCode));
+        Assert.Contains(verdict.Reasons, r => r.StartsWith("unaudited-write", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_person_stop_whose_audit_write_failed_is_counted_in_the_window()
+    {
+        var since = Now.AddMinutes(-1);
+        Directory.CreateDirectory(Profile);
+        var log = new AgentAuditLog(Profile, clock);
+        log.RecordUnauditedPerson("stop", "s1");
+        Assert.True(log.Append(new AgentAuditEntry("local", Guid.NewGuid().ToString(), "person:local", [], "push", "x", "sent")));
+        var report = GateAuditProjection.ReadWindow(Profile, since);
+        Assert.Equal((1, 0), (report.UnauditedWrites, report.LegacyHaDispatches));
+        Assert.Equal(GateVerdictKind.Fail, GateVerdict.Evaluate(report, Messages).Kind);
     }
 
     [Fact]
@@ -146,7 +168,7 @@ public sealed class GateVerdictTests : IDisposable
         Rows("legacy-ha", "ha-component", "ha:connector", "failed", "failed");
         var report = GateAuditProjection.ReadWindow(Profile, since);
         Assert.Equal(1, report.LegacyHaDispatches);
-        Assert.Equal(GateVerdictKind.Fail, GateVerdict.Evaluate(report, Messages).Kind);
+        Assert.NotEqual(GateVerdictKind.Fail, GateVerdict.Evaluate(report, Messages).Kind);
     }
 
     [Fact]
