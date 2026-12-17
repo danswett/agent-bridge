@@ -143,6 +143,34 @@ public sealed partial class SlotPreparationTests
     }
 
     [Fact]
+    public void An_idle_app_moves_to_the_pointers_slot_only_once_no_transaction_pins_it()
+    {
+        Assert.False(IdleRelaunch.Moved(Root, LegacyFile()));
+        var old = PointerTarget("old");
+        new SlotPointer(Root).Publish(old);
+        var oldFolder = Path.Combine(Root, old.Slot.RelativePath);
+        Assert.False(IdleRelaunch.Moved(Root, oldFolder + Path.DirectorySeparatorChar));
+
+        var next = PointerTarget("new");
+        var record = Switching(next, old);
+        new SlotPointer(Root).Publish(next);
+        Assert.False(IdleRelaunch.Moved(Root, oldFolder));
+
+        Cleared(record);
+        Assert.True(IdleRelaunch.Moved(Root, oldFolder));
+        Assert.True(IdleRelaunch.Moved(Root, Path.Combine(Root, "current")));
+        Assert.False(IdleRelaunch.Moved(Root, Path.Combine(Root, next.Slot.RelativePath)));
+
+        // The stable entry would start the old slot again when the new one cannot be used, so it is not a landing.
+        Assert.True(IdleRelaunch.Lands(Root, oldFolder, null));
+        Assert.False(IdleRelaunch.Lands(Root, Path.Combine(Root, next.Slot.RelativePath), null));
+        File.Delete(Path.Combine(Root, next.Package));
+        File.Delete(Path.Combine(Root, next.Slot.RelativePath, "AgentBridge.exe"));
+        Assert.True(IdleRelaunch.Moved(Root, oldFolder));
+        Assert.False(IdleRelaunch.Lands(Root, oldFolder, null));
+    }
+
+    [Fact]
     public void A_failed_recheck_drops_the_lease_it_took()
     {
         var old = PointerTarget("old");

@@ -87,7 +87,8 @@ The new host refreshes Hook's serve copy at startup (src/AgentBridge.Host/Progra
 hooks spool while it is away.
 
 The shown app stays on its slot. Self-relaunch requires tray-only, no question/approval/Needs-you
-prompt AND no unsent text, attachments or in-flight preparation in any view model. Recheck/fence
+prompt AND no attachments, in-flight preparation or unsent text it cannot keep in any view model
+(plain reply text is saved and restored, D3a, U8c below). Recheck/fence
 app input through exit; a new draft cancels relaunch. Otherwise retain the app until person-chosen
 close/open or sign-in: hiding is not proof of no work. Host activation never waits. Host prompts
 reattach; the tray icon re-registers. Serve **every running app generation** (leases) by negotiated
@@ -108,6 +109,20 @@ fails closed: `slot-manifest-unreadable`, `app-lease-unreadable` or `pointer-unr
 app release that is not `0.1.N` counts as older. The reason is logged as `update observer:
 request-refused: <reason>`, as other admission refusals are, and the next trigger retries. Raise
 `OldestApp` in the release that first drops pipe support an older app needs.
+
+**U8c (#6841, ruling D3a).** Once a switch has committed (no transaction left) and the pointer's slot
+is not the app's own folder, the app's one-minute update tick relaunches it from the stable root
+entry with `--background`, only while all of these hold: its window is hidden in the tray; no
+editor, Launch or Settings draft is open; no reply or answer is on its way; no session's turn is
+running and no question waits; and every card's only draft is plain reply text (no attachment,
+file being read, failed reply, question words or parked reply). Those words are saved to the
+profile's `relaunch-drafts.json`, written whole, before the app quits, and put back into each
+card's reply box once it shows again, only while that box is empty; what is not put back stays
+saved. Check, save and quit run in one go on the UI thread, so nothing is typed or sent between
+them. A damaged drafts file is never overwritten and holds the relaunch, as does a new slot the stable
+entry would not start (its launch read falls back to the app's own slot), so it never relaunches in a
+loop. Each reason to wait is
+logged once as `update: not relaunching onto the new slot yet: <reason>`; the next tick looks again.
 
 PWA assets deploy through Pages (.github/workflows/pages.yml); the service worker fills the new
 cache before takeover and offers Reload (pwa/sw.js:1-17). Relay uses Azure Container Apps
@@ -565,7 +580,9 @@ U10 needs every census failure class mapped to a fix slice; it does not defer S0
 
 ## 9. Open questions
 
-1. **Product.** Allow hidden/idle app self-relaunch (§4), or swap only at next open/sign-in?
+1. **Product.** Answered (owner/Chief ruling D3a, #6841): a hidden or idle app relaunches itself
+   onto the new slot, never losing typed input: its draft is saved before the relaunch and restored
+   after, and it never relaunches while a send or a turn is in flight (§4, U8c).
 2. **Engineering.** Track H1 in #6382's gate inventory for Phase 2; no Phase 1 signed-Resume gate.
 3. **Engineering.** Where do the shared slot types go for U7: a new library, or Host.Core? The
    table check gives a new library a row automatically.

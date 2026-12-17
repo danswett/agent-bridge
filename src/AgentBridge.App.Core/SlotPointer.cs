@@ -175,6 +175,13 @@ public sealed class SlotPointer(string root)
         return held?.State.Current.Slot.Version;
     }
 
+    // U8c: the pointer's current slot folder, from its strict metadata only (nothing is pinned); null without a pointer.
+    public string? CurrentDirectory()
+    {
+        using var held = LoadState();
+        return held is null ? null : Path.Combine(root, held.State.Current.Slot.RelativePath);
+    }
+
     // The generation high-water mark a legacy restoration left; null when none. Damaged is refused, never read as none.
     public long? HighWater()
     {
