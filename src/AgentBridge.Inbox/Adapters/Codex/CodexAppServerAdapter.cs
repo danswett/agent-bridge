@@ -13,7 +13,7 @@ namespace AgentBridge.Inbox.Adapters.Codex;
 // request_user_input reaches a client however the model called it (seen live Dec 16: a TUI session wrote the call to its rollout
 // only as code-mode JavaScript), is an open question bound to its turn, with its questions and options as data. It is
 // answered by AnswerAsync with the request's own response.
-public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string version = "1", int capacity = CodexAppServerAdapter.Capacity, string? model = null, bool plan = false) : IInboxAdapter
+public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string version = "1", int capacity = CodexAppServerAdapter.Capacity, string? model = null, bool plan = false, string? approvalPolicy = null) : IInboxAdapter
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
@@ -142,7 +142,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         using var bound = new CancellationTokenSource(NegotiateWithin);
         await rpc.RequestAsync("initialize", new CodexInitialize(new("agent_bridge", "Agent Bridge", version), plan ? new(true) : null), CodexJson.Default.CodexInitialize, bound.Token);
         await rpc.NotifyAsync("initialized", bound.Token);
-        var thread = await rpc.RequestAsync("thread/start", new CodexThreadStart(cwd, model), CodexJson.Default.CodexThreadStart, bound.Token);
+        var thread = await rpc.RequestAsync("thread/start", new CodexThreadStart(cwd, model, approvalPolicy), CodexJson.Default.CodexThreadStart, bound.Token);
         var id = thread.GetProperty("thread").GetProperty("id").GetString();
         // Without a model to name, Plan mode cannot be asked for, and a session launched to plan must not quietly run without it.
         if (plan && (model ?? Text(thread, "model")) is not { Length: > 0 }) { throw new InvalidDataException("codex:plan-mode-needs-a-model"); }

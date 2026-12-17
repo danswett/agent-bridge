@@ -87,4 +87,79 @@ public sealed class KeeperMainTests
     [Theory, MemberData(nameof(NotALaunch))]
     public void Anything_else_on_the_command_line_is_refused(string[] args) =>
         Assert.Equal("keeper:bad-arguments", Assert.Throws<ArgumentException>(() => KeeperArguments.Parse(args)).Message.Split(' ')[0]);
+
+    // X4: a keeper for Codex. A Copilot keeper's command line is exactly what it was before there was a choice.
+    [Fact]
+    public void A_Codex_keepers_arguments_read_back_exactly_and_a_Copilot_keepers_are_unchanged()
+    {
+        var copilot = new KeeperArguments(Request, Nonce, Cwd, AcpPermissions.Ask, "gpt-6.1-sol");
+        Assert.Equal(["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "ask", "--model", "gpt-6.1-sol"], copilot.ToArguments());
+        Assert.Equal((KeeperArguments.Copilot, false), (KeeperArguments.Parse(copilot.ToArguments()).Agent, KeeperArguments.Parse(copilot.ToArguments()).Plan));
+
+        var codex = new KeeperArguments(Request, Nonce, Cwd, AcpPermissions.AllowAll, null, Agent: KeeperArguments.Codex);
+        Assert.Equal(["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--agent", "codex"], codex.ToArguments());
+        Assert.Equal(codex, KeeperArguments.Parse(codex.ToArguments()));
+        var planning = codex with { Model = "gpt-6.1-sol", Plan = true };
+        Assert.Equal(planning, KeeperArguments.Parse(planning.ToArguments()));
+        Assert.Equal(["--mode", "plan"], planning.ToArguments().TakeLast(2));
+        // Named, it is still Copilot: the host may write it either way.
+        Assert.Equal(copilot, KeeperArguments.Parse([.. copilot.ToArguments(), "--agent", "copilot"]));
+    }
+
+    static string[] Codex(string permissions, params string[] more) =>
+        ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", permissions, "--agent", "codex", .. more];
+
+    public static TheoryData<string, string[]> NotACodexLaunch => new()
+    {
+        // Nothing answers Codex's approval requests yet, so a Codex keeper that would ask is refused by name, not left to hang.
+        { KeeperArguments.CodexNeedsAllowAll, Codex("ask") },
+        { KeeperArguments.CodexNeedsAllowAll, Codex("ask", "--mode", "plan") },
+        { KeeperArguments.CodexResumeUnsupported, Codex("allowAll", "--resume", "6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e12") },
+        { "keeper:bad-arguments", Codex("allowAll", "--mode", "default") },
+        { "keeper:bad-arguments", Codex("allowAll", "--mode", "plan", "--mode", "plan") },
+        { "keeper:bad-arguments", Codex("allowAll", "--agent", "codex") },
+        { "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--agent", "claude"] },
+        // Plan mode is Codex's alone.
+        { "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--mode", "plan"] },
+        { "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--agent", "copilot", "--mode", "plan"] },
+    };
+
+    [Theory, MemberData(nameof(NotACodexLaunch))]
+    public void A_Codex_launch_that_cannot_be_served_is_refused_by_name(string why, string[] args) =>
+        Assert.Equal(why, Assert.Throws<ArgumentException>(() => KeeperArguments.Parse(args)).Message.Split(' ')[0]);
+
+    [Fact]
+    public async Task A_Codex_keeper_starts_codex_app_server_with_nothing_of_Copilots_on_it()
+    {
+        var launch = new KeeperArguments(Request, Nonce, Cwd, AcpPermissions.AllowAll, "gpt-6.1-sol", Agent: KeeperArguments.Codex, Plan: true);
+        ProcessStartInfo? info = null;
+
+        var code = await KeeperMain.RunAsync(launch, "4242:638000000000000000", () => { }, a => AcpRuntime.Codex("codex", a.WorkingDirectory),
+            (_, _, _, _) => Task.FromResult<string?>(null), (given, _) => { info = given; return Task.FromResult(7); });
+
+        Assert.Equal(7, code);
+        // The model, the mode and the permissions are the thread's (the adapter's), not the command line's.
+        Assert.Equal(["app-server"], info!.ArgumentList);
+        Assert.Equal(("codex", Cwd, true), (info.FileName, info.WorkingDirectory, info.CreateNoWindow));
+        Assert.Equal("never", CodexPermissions.Policy(AcpPermissions.AllowAll));
+    }
+
+    [Fact]
+    public async Task A_Codex_command_line_that_carries_anything_of_its_own_is_never_started()
+    {
+        var launch = new KeeperArguments(Request, Nonce, Cwd, AcpPermissions.AllowAll, null, Agent: KeeperArguments.Codex);
+        foreach (var preset in new[] { new[] { "app-server", "-c", "approval_policy=\"never\"" }, ["app-server", "--sandbox", "danger-full-access"], ["--profile", "x", "app-server"], [] })
+        {
+            var started = false;
+            var info = new ProcessStartInfo("codex") { WorkingDirectory = Cwd };
+            foreach (var a in preset) { info.ArgumentList.Add(a); }
+            await Assert.ThrowsAsync<ArgumentException>(() => KeeperMain.RunAsync(launch, "4242:1", () => { }, _ => info,
+                (_, _, _, _) => Task.FromResult<string?>(null), (_, _) => { started = true; return Task.FromResult(0); }));
+            Assert.False(started);
+        }
+        Assert.Equal("codex:raw-arguments", Assert.Throws<ArgumentException>(() => CodexPermissions.Apply(new ProcessStartInfo("codex", "app-server"), AcpPermissions.AllowAll)).Message.Split(' ')[0]);
+        // Asked directly, the policy for "ask" is the same refusal, and an unknown word is never a permission.
+        Assert.Equal(KeeperArguments.CodexNeedsAllowAll, Assert.Throws<ArgumentException>(() => CodexPermissions.Policy(AcpPermissions.Ask)).Message.Split(' ')[0]);
+        Assert.Equal("codex:unknown-permissions", Assert.Throws<ArgumentException>(() => CodexPermissions.Policy("yolo")).Message.Split(' ')[0]);
+    }
 }

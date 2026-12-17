@@ -91,6 +91,18 @@ public sealed class CodexPlanModeTests
         Assert.DoesNotContain("collaborationMode", plainTurn);
     }
 
+    // The launch's permissions reach Codex as the thread's approval policy (CodexPermissions.Policy), and only when given.
+    [Fact]
+    public async Task The_approval_policy_is_the_threads()
+    {
+        var adapter = new CodexAppServerAdapter(new CodexClient(server), @"C:\work", approvalPolicy: "never");
+
+        var (_, threadStart, turnStart) = await Wire(adapter);
+
+        Assert.Equal("""{"id":1,"method":"thread/start","params":{"cwd":"C:\\work","approvalPolicy":"never"}}""", threadStart);
+        Assert.DoesNotContain("approvalPolicy", turnStart);
+    }
+
     // A session launched to plan must not quietly run in Default mode.
     [Fact]
     public async Task Plan_mode_with_no_model_to_name_fails_the_negotiation_and_no_turn_is_ever_started()
