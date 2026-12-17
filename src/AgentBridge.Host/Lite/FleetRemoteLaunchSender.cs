@@ -145,13 +145,14 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
                     var why = RosterCause(e);
                     // Dec 15: a sending host that has just restarted or updated is briefly still publishing its own registry update.
                     // That is waited out, a read every PendingRetry until the same 30 s deadline, not counted as one of the two failures.
-                    if (why is "roster-publicationPending" or "roster-registryUnavailable" && !deadline.IsCancellationRequested)
+                    // A permanent registry reason (unsupported) is not waited out: FleetList.TransientLookup decides, as fleet.find does.
+                    if (why is "roster-publicationPending" or "roster-registryUnavailable" && FleetList.TransientLookup(e) && !deadline.IsCancellationRequested)
                     {
                         try { await Task.Delay(PendingRetry, time, deadline.Token); read--; continue; }
                         catch (OperationCanceledException) { }
                     }
                     if (ct.IsCancellationRequested) { return Refuse("unavailable"); }
-                    if (read >= 2 || deadline.IsCancellationRequested) { unread = why; }
+                    if (read >= 2 || deadline.IsCancellationRequested) { unread = why; RosterRefused?.Invoke(why); }
                 }
             }
             if (unread is not null)
@@ -190,23 +191,9 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             subject.Session, subject.Credential, subject.ProcessInstance.Pid, subject.ProcessInstance.StartedAt)), caller, FleetGrantLaunch.Ungranted(input), aliveAt);
 
         // From here a request may have reached the peer: any failure, a cancel, or a kill while waiting is unconfirmed, never a resend with a fresh nonce.
-        using var flight = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        using var watching = new CancellationTokenSource();
-        var watcher = Task.Run(async () =>
-        {
-            try
-            {
-                using var tick = new PeriodicTimer(watchEvery ?? TimeSpan.FromMilliseconds(500));
-                while (await tick.WaitForNextTickAsync(watching.Token))
-                {
-                    if (!On()) { flight.Cancel(); return; }
-                }
-            }
-            catch (OperationCanceledException) { }
-        });
         try
         {
-            var reply = await link.RequestAsync(device, account, FleetRemoteLaunch.Op, request, flight.Token);
+            var (reply, _) = await RequestWatchedAsync(device, account, FleetRemoteLaunch.Op, request, ct);
             if (input.WatchUntil is not null && (!credentials.IsLive(caller) || link.Account != account))
             { return Refuse("policy"); }
             var receipt = FleetLaunchCommands.ReadReceipt(reply);
@@ -217,13 +204,109 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         catch (LitePeerNotTrustedException) { return Refuse("peer-not-trusted"); }
         catch (LitePeerOfflineException) { return Refuse("target-offline"); }
         catch (Exception e) { return Unconfirmed(e.GetType().Name); }
-        finally { watching.Cancel(); await watcher; }
 
         (FleetLaunchReceipt, Pin?) Unconfirmed(string why)
         {
             cause.Value = why;
             return (FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Unconfirmed), input, null), null);
         }
+    }
+
+    // Owner, Dec 13 (Phase 1 is grantless): `fleet end --target` by the target's own launch record (FleetStopCommands decides what is sent).
+    // Sealed and sent once like a launch, with the subject stated beside the envelope; no warm-up retry, the end being repeatable by request id.
+    // Anything after the send that is not a well-formed receipt is unconfirmed, never retried.
+    // `stillChief` re-reads this host's Chief role: an attestation (ChiefOverride) is sealed only if the caller is still the Chief after signing.
+    // `restrictionsOff` re-reads this host's agents.restrictions, as a local by-record end does (FleetStopCommands): with restrictions on
+    // (or unread, null) only a depth-0, non-adopted launch-scoped caller may send one, checked before signing and again before sending.
+    public async Task<FleetStopReceipt> SendEndAsync(AgentCredential caller, FleetStopInput input, Func<bool>? stillChief, CancellationToken ct,
+        Func<bool>? restrictionsOff = null)
+    {
+        bool Ungranted() => restrictionsOff?.Invoke() == true;
+        FleetStopReceipt Done(string outcome, string? reason, string? session = null) => new(input.Request, input.Grant, 0, outcome, reason, session);
+        // As for a launch, a refusal before anything is sent is this host's own refused use, audited with the same row and hourly limiter;
+        // if the row cannot be written, that is the refusal.
+        FleetStopReceipt Refuse(string reason)
+        {
+            if (audit is not null)
+            {
+                try { LocalApi.AuditRefusal(credentials.PrincipalOf(caller), caller.Chain, Ops.SessionStop, JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
+                catch (InvalidOperationException) { return Done("refused", "audit-unavailable"); }
+            }
+            return Done("refused", reason);
+        }
+        if (!On()) { return Refuse("kill-switch"); }
+        var account = link.Account;
+        var device = Resolve(input.Target);
+        if (string.IsNullOrEmpty(account) || device is null) { return Refuse("target-offline"); }
+        if (device == link.Self || input.Grant != Guid.Empty) { return Refuse("policy"); }
+        GrantSubject subject;
+        try { subject = FleetGrantLaunch.Subject(credentials, account, link.Self, caller, Ungranted()); }
+        catch (FleetLaunchDenied) { return Refuse("policy"); }
+        var signed = signer();
+        // Making the key can wait on its file lock: a kill, a caller that lapsed or a Chief role withdrawn meanwhile signs and sends nothing.
+        if (!On()) { return Refuse("kill-switch"); }
+        if (signed is not { } sign || !credentials.IsLive(caller) || link.Account != account) { return Refuse("policy"); }
+        try { FleetGrantLaunch.Subject(credentials, account, link.Self, caller, Ungranted()); }
+        catch (FleetLaunchDenied) { return Refuse("policy"); }
+        if (input.ChiefOverride == true && stillChief?.Invoke() != true) { return Refuse("person-required"); }
+        // The receiver ends only on its own device id, so the payload it verifies names that, never a node id.
+        var end = input with { Target = device };
+        JsonElement request;
+        try
+        {
+            var body = new FleetActionBody(account, link.Self, FleetActionEnvelope.SubjectDigest(subject.Account, subject.SourceHost, subject.Session,
+                subject.Credential, subject.ProcessInstance.Pid, subject.ProcessInstance.StartedAt.UtcTicks), device, FleetActionEnvelope.EndAction,
+                end.Grant.ToString("D"), 0, end.Request, FleetActionEnvelope.NewNonce(), time.GetUtcNow() + Lifetime,
+                FleetActionEnvelope.PayloadSha256(JsonSerializer.SerializeToUtf8Bytes(end, ProtocolJson.Options)));
+            request = JsonSerializer.SerializeToElement(new { envelope = FleetActionEnvelope.Seal(body, sign.Sign), end, signPoint = Codec.Base64Url(sign.Point),
+                subject = FleetGrantLaunch.StatedSubject.Of(subject) }, ProtocolJson.Options);
+        }
+        catch (ArgumentException) { return Refuse("policy"); }
+        // From here the end may have reached the peer: a kill, or a sealed Chief attestation whose role is withdrawn, while the relay opens or the answer
+        // is awaited cancels it, reported unconfirmed.
+        Func<bool>? hold = input.ChiefOverride == true ? () => stillChief?.Invoke() == true : null;
+        try
+        {
+            var (reply, cancelled) = await RequestWatchedAsync(device, account, FleetRemoteEnd.Op, request, ct, hold);
+            if (cancelled) { return Done("unconfirmed", "unavailable"); }
+            var r = reply.Deserialize<FleetStopReceipt>(ProtocolJson.Options);
+            string? session = r?.SessionId is { } full && Guid.TryParseExact(full, "D", out var id) && id != Guid.Empty ? id.ToString("D") : null;
+            // Fixed fields only: an outcome, a known refusal code and a canonical session id; ended only for the very session asked for.
+            return r is null || r.Request != input.Request || r.Grant != input.Grant ? Done("unconfirmed", "unavailable")
+                : r.Outcome == "ended" && r.Reason is null && session is not null && string.Equals(session, input.Session, StringComparison.OrdinalIgnoreCase)
+                    ? Done("ended", null, session)
+                : r.Outcome == "refused" && r.Reason is { } why && FleetEndCommands.Reasons.Contains(why, StringComparer.Ordinal) ? Done("refused", why, session)
+                : Done("unconfirmed", "unavailable", session);
+        }
+        catch (LitePeerNotTrustedException) { return Refuse("peer-not-trusted"); }
+        catch (LitePeerOfflineException) { return Refuse("target-offline"); }
+        catch (Exception) { return Done("unconfirmed", "unavailable"); }
+    }
+
+    // One relay request, cancelled if the lite kill turns on, or `hold` stops holding, while the relay opens or the answer is awaited (checked every tick).
+    // `Cancelled` also reports a request cancelled, killed or no longer held by the time its answer is back, even if the link completed it.
+    async Task<(JsonElement Reply, bool Cancelled)> RequestWatchedAsync(string device, string account, string op, JsonElement request, CancellationToken ct,
+        Func<bool>? hold = null)
+    {
+        bool Holds() => On() && hold?.Invoke() != false;
+        using var flight = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var watching = new CancellationTokenSource();
+        var watcher = Task.Run(async () =>
+        {
+            try
+            {
+                using var tick = new PeriodicTimer(watchEvery ?? TimeSpan.FromMilliseconds(500));
+                while (await tick.WaitForNextTickAsync(watching.Token))
+                {
+                    if (!Holds()) { flight.Cancel(); return; }
+                }
+            }
+            catch (OperationCanceledException) { }
+        });
+        JsonElement reply;
+        try { reply = await link.RequestAsync(device, account, op, request, flight.Token); }
+        finally { watching.Cancel(); await watcher; }
+        return (reply, flight.IsCancellationRequested || !Holds());
     }
 
     static FleetLaunchReceipt? Normalize(FleetLaunchReceipt? r, FleetLaunchInput input)
@@ -247,6 +330,9 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
     }
 
     // A 32-hex device id, or the 29-character node id (agent_bridge_ + first 16 hex) resolved against present hosts only.
+    // RosterStats: each launch whose roster read failed (its availability precheck skipped), by its cause.
+    internal Action<string>? RosterRefused { get; init; }
+
     string? Resolve(string? target)
     {
         if (target is null) { return null; }
