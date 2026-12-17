@@ -53,6 +53,7 @@ import { blobIdOf, fromBase64url, openBlob, storedSize, toBase64url } from './bl
 import { SIGN_IN } from './auth-state.js';
 import { HISTORY, checkHistoryRequest } from './history.js';
 import { INBOX } from './inbox.js';
+import { sessionStatus } from './status.js';
 
 const BLOB_FILE_MAX = 100 * 1024 * 1024;
 
@@ -84,6 +85,7 @@ export class DemoConnection {
 
   constructor(hosts, { known = null } = {}) {
     this.hosts = new Map(hosts.map((h) => [h.machine.id, h]));
+    for (const h of hosts) { h.changed = () => this.emit('registry'); }
     this.presence = hosts.map((h) => ({ id: h.machine.id, name: h.machine.name, kind: 'host' }));
     this.known = known;
   }
@@ -109,6 +111,22 @@ export class DemoConnection {
     t.peerName = host.machine.name;
     return t;
   }
+
+  // The relay's registry as the Fleet page reads it (#7658): each online machine's roster record,
+  // made from its DemoHost when asked. A test sets host.load to a band ({ value, state, measuredAt }).
+  registry = {
+    snapshot: () => this.presence.map(({ id, name }) => {
+      const host = this.hosts.get(id);
+      const at = new Date().toISOString();
+      const sessions = [...host.sessions.values()].map((s) => ({
+        id: s.id, node: id, name: s.displayTitle || s.title, since: s.statusSince ?? at,
+        state: s.status === 'errored' ? 'errored' : sessionStatus(s).tone === 'needs' ? 'awaitingAnswer' : ['working', 'ending'].includes(s.status) ? s.status : 'idle',
+        ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}), ...(s.context ? { contextTier: s.context } : {}),
+      }));
+      const health = host.load ? { load: { ...host.load, observedAt: at } } : {};
+      return { id, name, online: true, live: true, lastSeen: at, verified: false, record: { sessions, health } };
+    }),
+  };
 
   // A machine leaves presence (its channels end with it) or comes back.
   setOnline(id, online) {
@@ -994,12 +1012,14 @@ export class DemoHost {
     this.sessions.set(s.id, s);
     this.revision++;
     this.#broadcast('session.upsert', withoutHistory(s));
+    this.changed?.();
   }
 
   remove(id) {
     this.sessions.delete(id);
     this.revision++;
     this.#broadcast('session.remove', { id });
+    this.changed?.();
   }
 
   // What holds discovery ({ reason, agents }), or null once nothing does, as discovery.changed.

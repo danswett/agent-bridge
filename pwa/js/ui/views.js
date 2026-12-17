@@ -1411,7 +1411,7 @@ function announceUpdates(list, updates, hosts) {
 
 const drawnMachineHealth = new WeakMap();
 
-// A machine's health band: its word, each with a shape-distinct icon, and how old it is.
+// The roster's band (fleet-card.js): its word, each with a shape-distinct icon, and how old it is.
 const HEALTH_WORDS = {
   healthy: ['\u25cf', 'Healthy'], tight: ['\u25d0', 'Tight'], full: ['\u25a0', 'Full'],
   'not-measured': ['\u25cb', 'Not measured yet'], offline: ['\u2298', 'Offline'],
@@ -1433,12 +1433,10 @@ function machineHealth(health) {
     h('span', { class: 'tile-health-word' }, word));
 }
 
-// A held session's place in the Running counts (ui.md §6.6.1 rule 5): one that waits on a person
-// first, as its row says, then what the host says it is doing.
+// A session's place in the Running counts (ui.md §6.6.1 rule 5), as fleet-card.js read its roster state.
 const RUNNING_WORDS = [['working', 'working', 'Working'], ['idle', 'idle', 'Idle'], ['needs', 'needs you', 'Needs you'], ['ending', 'ending', 'Ending']];
 function runningState(session) {
-  if (sessionStatus(session).tone === 'needs') { return 'needs'; }
-  return ['working', 'ending'].includes(session.status) ? session.status : 'idle';
+  return RUNNING_WORDS.some(([s]) => s === session.running) ? session.running : 'idle';
 }
 
 // "3 working · 5 idle · 1 needs you", zero counts left out; null with nothing held.
@@ -1530,7 +1528,7 @@ function machineRow({ id, name, select = null, selected = false, facts, state, o
 
 export function renderMachines(list, { presence, me, current, onSelect, onLaunch = () => {}, status = () => '', facts = null, sessions = () => [], health = () => null, known = null, forget = null, updates = null, signInDevices = null, diagnose = null, now = Date.now() }) {
   const hosts = presence.filter((d) => d.id !== me && d.kind === 'host');
-  // Activity reorders the store, but must not replace a tile's controls mid-press.
+  // Activity reorders the roster's list, but must not replace a tile's controls mid-press.
   const runningSessions = new Map(hosts.map((d) => [
     d.id, [...sessions(d.id)].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
   ]));

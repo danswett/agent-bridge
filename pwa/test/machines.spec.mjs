@@ -149,7 +149,8 @@ test.describe('Fleet running sessions', () => {
     await expect(tab(page, LAPTOP)).toHaveAttribute('aria-selected', 'true');
   });
 
-  test('an unchosen Fleet card has no invented names and gains its list when chosen', async ({ page }) => {
+  // The roster names every machine's sessions (#7658): an unchosen card lists them without a link.
+  test('an unchosen Fleet card lists its roster sessions without linking the machine', async ({ page }) => {
     await openDemo(page);
     await go(page, 'machines');
     await page.locator('#machine-list [data-device-id="demo"] .machine-view').click();
@@ -157,16 +158,26 @@ test.describe('Fleet running sessions', () => {
     await go(page, 'machines');
     const laptop = page.locator(`#machine-list [data-device-id="${LAPTOP}"]`);
     await laptop.locator('.tile-running-toggle').click();
-    await expect(laptop.locator('.tile-running-list')).toHaveCount(0);
-    expect(await page.evaluate((id) => window.agentBridgeDemo.hosts.link(id), LAPTOP)).toBeNull();
-    await laptop.locator('.machine-view').click();
-    await expect(tab(page, LAPTOP)).toHaveAttribute('aria-selected', 'true');
-    await go(page, 'machines');
-    if (await laptop.locator('.tile-running-toggle').getAttribute('aria-expanded') === 'false') {
-      await laptop.locator('.tile-running-toggle').click();
-    }
     await expect(laptop.locator('.tile-running-list > li')).toHaveCount(2);
-    await expect(laptop.locator('.tile-running-list')).toBeVisible();
+    expect(await page.evaluate((id) => window.agentBridgeDemo.hosts.link(id), LAPTOP)).toBeNull();
+  });
+
+  // Health is the roster's band and its age, never a figure; an age-only redraw keeps the card.
+  test('a Fleet card reads its roster health band and moves its age on in place', async ({ page }) => {
+    await openDemo(page);
+    await go(page, 'machines');
+    const laptop = page.locator(`#machine-list [data-device-id="${LAPTOP}"]`);
+    await page.evaluate((id) => {
+      const host = window.agentBridgeDemo.machines[id];
+      host.load = { value: 'tight', state: 'fresh', measuredAt: new Date(Date.now() - 5000).toISOString() };
+      host.changed();
+    }, LAPTOP);
+    await expect(laptop.locator('.tile-health-word')).toHaveText('Tight');
+    await expect(laptop.getByText(/^Updated \d+ s ago$/)).toBeVisible();
+    await expect(laptop.getByRole('meter')).toHaveCount(0);
+    const held = await laptop.locator('.tile-health').elementHandle();
+    await page.evaluate(() => window.agentBridgeDemo.page.drawMachines());
+    expect(await held.evaluate((el) => el.isConnected)).toBe(true);
   });
 
   for (const [width, scale] of [[390, 100], [390, 200], [768, 100], [1024, 200]]) {

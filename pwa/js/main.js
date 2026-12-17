@@ -553,6 +553,7 @@ async function startDemo() {
   demoUpdates.onChange(() => page.drawMachines());
   demoDiagnose?.onChange(() => page.drawMachines());
   fleet.onChange(() => page.drawMachines());
+  connection.on('registry', () => page.drawMachines());
   $('machines').hidden = false;
   hosts.restoreTarget(page.routedHost ?? null);
   fleet.start();
@@ -1046,7 +1047,7 @@ function begin(account) {
   // "last seen 5m ago" moves on with nothing else to redraw the list: every machine may be offline.
   // So does "checked 5m ago" under a machine's updates.
   whileVisible(() => {
-    if (connection.known?.length || connection.presence.some((d) => fleet.update(d.id))) { page.drawMachines(); }
+    if (connection.known?.length || connection.registry?.snapshot().length || connection.presence.some((d) => fleet.update(d.id))) { page.drawMachines(); }
   }, 30000);
 
   connection.on('presence', () => {
@@ -1060,6 +1061,7 @@ function begin(account) {
     forgets.reconcile(now ?? []);
   });
   connection.on('presence', () => page.drawMachines());
+  connection.on('registry', () => page.drawMachines());
   connection.on('log', (line) => {
     const code = line.startsWith('relay message: ') ? 'relay-message-error' : line.startsWith('undeliverable to ') ? 'relay-undeliverable' : 'transport-error';
     feedbackDiagnostics.recordLog(code);

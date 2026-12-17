@@ -70,7 +70,8 @@ const byClass = (node, cls) => typeof node !== 'object' || node === null ? []
   : [...(node.props?.class?.split(' ').includes(cls) ? [node] : []), ...(node.children ?? []).flatMap((child) => byClass(child, cls))];
 const text = (node) => typeof node === 'object' && node !== null ? (node.children ?? []).map(text).join('') : String(node);
 const runningTile = (sessions, more = {}) => tile({ name: 'Test machine', raw: { sessions: '3 sessions' }, sessions, more: [], expanded: true, ...more });
-const held = (status, more = {}) => ({ id: `${status}-${Math.random()}`, title: status, agent: 'copilot', status, activity: {}, ...more });
+// A roster row as fleet-card.js makes it: a person's wait reads as needs you.
+const held = (status, more = {}) => ({ id: `${status}-${Math.random()}`, title: status, running: status === 'waiting' ? 'needs' : status, ...more });
 
 test('the Fleet Running disclosure lists the existing session titles without interpreting them', () => {
   const titles = ['Build service', '<ready> & tests', ''];
@@ -125,7 +126,7 @@ for (const [name, sessions] of [['missing', undefined], ['empty', []]]) {
   });
 }
 
-test('the Fleet Health line reads its band and how old it is, never a figure', () => {
+test('the Fleet Health line reads the roster band and how old it is, from the record', () => {
   const now = Date.parse('2026-12-16T12:00:00Z');
   const said = (health) => [text(byClass(runningTile([], { health, now }), 'tile-health-word')[0]), text(byClass(runningTile([], { health, now }), 'tile-measured')[0])];
   assert.deepEqual(said({ word: 'tight', state: 'fresh', measuredAt: now - 12000 }), ['Tight', 'Updated 12 s ago']);
@@ -135,33 +136,29 @@ test('the Fleet Health line reads its band and how old it is, never a figure', (
   assert.equal(byClass(runningTile([], { health: { word: 'full' }, now }), 'machine-load').length, 0, 'no CPU or Memory figures');
 });
 
-test('Fleet keeps reported names during reconnect grace, then clears stale or unheld lists', () => {
+test('Fleet cards take Running rows and Health only from a live roster record, never a host list', () => {
   const pageSource = readFileSync(new URL('../../js/ui/sessions-page.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
-  let shown, stale = null, linked = true;
-  const sessions = [{ id: 'existing', title: 'Existing session' }];
+  let options;
   const draw = vm.runInNewContext(`${pageSource}\nSessionsPage.prototype.drawMachines`, {
-    renderMachines: (_list, options) => { shown = options.sessions('held-host'); return 1; },
+    renderMachines: (_list, o) => { options = o; return 1; },
     renderMachineTabs() {},
+    rosterCard: (e) => e.live ? { sessions: [{ id: 's', title: 'From the roster' }], health: { word: 'healthy' } } : null,
   }, { filename: 'sessions-page.js' });
+  const facts = () => null;
   const page = {
-    hosts: { staleOf: () => stale, link: () => linked ? { store: { list: () => sessions } } : null, away: () => [] },
-    connection: { presence: [] }, $: () => ({}),
+    facts,
+    hosts: { link: () => ({ store: { list: () => [{ id: 'held', title: 'From the host' }] } }), away: () => [] },
+    connection: { presence: [], registry: { snapshot: () => [{ id: 'a', live: true }, { id: 'b', live: false }] } }, $: () => ({}),
   };
   draw.call(page);
-  assert.deepEqual(shown, sessions);
-  for (const drawn of [false, true]) {
-    stale = { reason: 'confirming', grace: true, drawn };
-    draw.call(page);
-    assert.deepEqual(shown, sessions, 'the last reported names stay throughout reconnect grace');
+  assert.deepEqual(options.sessions('a').map((s) => s.title), ['From the roster']);
+  assert.equal(options.facts, facts, 'the status line stays on the host facts');
+  assert.equal(options.health('a').word, 'healthy');
+  for (const id of ['b', 'unknown']) {
+    assert.equal(options.sessions(id).length, 0, "a host's own list is never shown");
+    assert.equal(options.health(id), null);
   }
-  stale = { reason: 'confirming' };
-  draw.call(page);
-  assert.equal(shown.length, 0);
-  stale = null;
-  linked = false;
-  draw.call(page);
-  assert.equal(shown.length, 0, 'unheld machines do not invent session names');
 });
 
 test('Fleet keeps its controls when activity reorders otherwise unchanged sessions', () => {
