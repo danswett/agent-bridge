@@ -73,6 +73,9 @@ public static class HostOps
     // Roster performance and reliability counters (RosterStats; `agent-bridge-host roster stats`): counts, fixed codes and
     // latencies only, so any local caller may read them.
     public const string RosterStats = "host.roster.stats";
+    // #7041 A3: the person forgives the agent audit's known torn-tail gap (docs/design/ha-gate-counters.md, section 4).
+    // For the app alone, like every host.* op that is not a read; a coverage break is never forgiven.
+    public const string AuditAcknowledge = "host.audit.acknowledge";
     // Update now's departure (#1159, docs/protocol/v1-update.md, Going, step 3): the app, its
     // download checked and its probe hold over, asks the host to leave for the press it carries.
     // The host takes #805's quiet lease as purpose Update, compares what is busy with what the
@@ -124,6 +127,8 @@ public sealed record ProbeHoldResult(bool Busy, string? Why = null);
 
 // host.crashes' answer: each record exactly as JournalCodec writes it (closed fields, no text), newest first.
 public sealed record HostCrashesResult(IReadOnlyList<System.Text.Json.JsonElement> Records);
+// host.audit.acknowledge: the audit streams ("agents", "launches") whose gap was acknowledged.
+public sealed record AuditAcknowledgeResult(IReadOnlyList<string> Streams);
 
 // A device's press of Check or Install, waiting for this machine's app: carried in the host's
 // status, which the app follows, until the app says it has taken it (UpdateReport.Taken). By:

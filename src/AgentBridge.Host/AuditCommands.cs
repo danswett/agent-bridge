@@ -37,7 +37,8 @@ public static class AuditCommands
 
     // The folder is read from a snapshot taken under the shared lock (a caller's, or one taken here), and the lock is released
     // before any hashing or parsing, so a slow read never holds the lock a writer waits two seconds for (Eng audit-cost slice B).
-    internal static int Read(IReadOnlyList<string> args, string profileRoot, TextWriter output, TextWriter error, Action<Row>? receive, Action<string>? fault = null, bool alreadyLocked = false, Action<long, bool>? boundary = null, AuditLockTiming? lockTiming = null, AuditSnapshot? snapshot = null)
+    internal static int Read(IReadOnlyList<string> args, string profileRoot, TextWriter output, TextWriter error, Action<Row>? receive, Action<string>? fault = null, bool alreadyLocked = false, Action<long, bool>? boundary = null, AuditLockTiming? lockTiming = null, AuditSnapshot? snapshot = null,
+        Action<long, DateTimeOffset?>? acknowledged = null)
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 1; i < args.Count; i += 2)
@@ -57,6 +58,8 @@ public static class AuditCommands
 
         try
         {
+            var written = new Watched(error);
+            error = written;
             var folder = Path.Combine(profileRoot, profile, AgentAuditLog.FolderName);
             // Directory.Exists also returns false for access failures: only genuinely missing data is empty.
             try { if ((File.GetAttributes(folder) & FileAttributes.Directory) == 0) { throw new IOException(); } }
@@ -78,12 +81,32 @@ public static class AuditCommands
                 var (floor, adopted) = AgentAuditLog.Within(seen, () => (AgentAuditLog.RetainedThrough(folder), AgentAuditLog.Adopted(folder)));
                 boundary?.Invoke(floor, adopted);
             }
+            // #7041 A3: a stream whose head names an acknowledgement holds its gap errors (a torn record, a recovered tail) until
+            // that acknowledgement row is read, which forgives them; a stream that ends first reports them, and the missing row.
+            (string? Request, long Through, DateTimeOffset? At)[] acks = anchored
+                ? AgentAuditLog.Within(seen, () => new[] { AgentAuditLog.Acknowledged(folder, false), AgentAuditLog.Acknowledged(folder, true) })
+                : [(null, 0, null), (null, 0, null)];
+            acknowledged?.Invoke(acks.Max(a => a.Through), acks.Max(a => a.At));
+            List<string>? pending = null;
+            var (pendingMalformed, forgiven, current) = (false, 0, -1);
+            void Note(string text) { if (pending is not null) { pending.Add(text); } else { error.WriteLine(text); } }
+            bool Release()
+            {
+                if (pending is null) { return true; }
+                foreach (var text in pending) { error.WriteLine(text); }
+                fault?.Invoke("audit-incomplete");
+                error.WriteLine("audit: acknowledgement missing; report incomplete.");
+                pending = null;
+                return !pendingMalformed;
+            }
             void Emit(Parsed line)
             {
-                if (line.Error is { } text) { error.WriteLine(text); return; }
+                if (line.Error is { } text) { Note(text); return; }
                 if (line.Row is not { } row) { return; }
                 if ((row.Gate is not null || row.Action == FleetEndBatch.Op) && !anchored) { fault?.Invoke("audit-incomplete"); error.WriteLine("audit: missing durable head; report incomplete."); }
-                if (row.PreviousTailIncomplete) { error.WriteLine("audit: recovered incomplete final record; report incomplete."); }
+                if (pending is not null && row.Action == AgentAuditLog.AcknowledgeAction && row.Request == acks[current].Request)
+                { pending = null; forgiven++; }
+                else if (row.PreviousTailIncomplete) { Note("audit: recovered incomplete final record; report incomplete."); }
                 if (since is { } start && row.At < start
                     || options.TryGetValue("--action", out var action) && row.Action != action
                     || options.TryGetValue("--outcome", out var outcome) && row.Outcome != outcome) { return; }
@@ -97,6 +120,14 @@ public static class AuditCommands
             var kept = ImmutableDictionary.CreateBuilder<string, Prefix>(StringComparer.Ordinal);
             foreach (var name in seen.Days.Where(IsDaily).Order(StringComparer.Ordinal))
             {
+                // Agents days sort before launches days, so each stream is read whole before the next.
+                if ((name.StartsWith("launches-", StringComparison.Ordinal) ? 1 : 0) is var next && next != current)
+                {
+                    if (!Release()) { return 1; }
+                    current = next;
+                    pending = acks[current].Request is null ? null : [];
+                    pendingMalformed = false;
+                }
                 using var stream = seen.Open(name);
                 var length = stream.Length;
                 var terminated = true;
@@ -116,15 +147,22 @@ public static class AuditCommands
                 while (reader.ReadLine() is { } raw)
                 {
                     number++;
-                    if (reader.EndOfStream && !terminated) { error.WriteLine("audit: unterminated final record; report incomplete."); }
+                    if (reader.EndOfStream && !terminated) { Note("audit: unterminated final record; report incomplete."); }
                     try { Emit(Parse(raw, !reader.EndOfStream || terminated, name, number)); }
                     catch (JsonException)
                     {
-                        error.WriteLine($"audit: {name} line {number}: malformed record or unsupported version; report incomplete.");
+                        var malformed = $"audit: {name} line {number}: malformed record or unsupported version; report incomplete.";
+                        // Before an acknowledgement this may be the torn record it forgives: held, and the read goes on.
+                        if (pending is not null) { pending.Add(malformed); pendingMalformed = true; continue; }
+                        error.WriteLine(malformed);
                         return 1;
                     }
                 }
             }
+            if (!Release()) { return 1; }
+            // The person's view (no receiver): say from when the audit is whole again, so the forgiven gap is not silent.
+            if (receive is null && forgiven > 0 && !written.Used && acks.Max(a => a.At) is { } at)
+            { error.WriteLine($"audit: complete since {TimeZoneInfo.ConvertTime(at, Pacific):yyyy-MM-dd HH:mm:ss zzz}; {forgiven} acknowledged gap(s)."); }
             lock (Prefixes)
             {
                 // The least recently read folder goes first; only files still present are kept, so a day retention removed drops out.
@@ -140,6 +178,16 @@ public static class AuditCommands
             error.WriteLine("audit: could not read the audit files; report incomplete.");
             return 1;
         }
+    }
+
+    // Whether anything was written to the error stream, so a complete read can say so.
+    sealed class Watched(TextWriter inner) : TextWriter
+    {
+        public bool Used { get; private set; }
+        public override Encoding Encoding => inner.Encoding;
+        public override void Write(char value) { Used = true; inner.Write(value); }
+        public override void Write(string? value) { Used = true; inner.Write(value); }
+        public override void WriteLine(string? value) { Used = true; inner.WriteLine(value); }
     }
 
     // One line before anchoring and filters: a row, an error to print, or neither (a header). Malformed throws JsonException.

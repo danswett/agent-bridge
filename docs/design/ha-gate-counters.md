@@ -307,6 +307,11 @@ tail hash, and none is marked `previousTailIncomplete`: a stop between the appen
 the head write lost nothing. A head already storing a fault keeps it. Each head stores
 only its own stream's fault (#7041 A2), so a torn launch line never marks the agents
 head; the profile answer (reports, export, retention and compaction) still asks both.
+A stored `audit-incomplete` is cleared only by the person (#7041 A3, `host.audit.acknowledge`,
+app callers only): over a chain-intact stream it appends a device-key MAC'd
+`audit.acknowledge` row naming the expected and found tails, and the head records the
+gate sequence it covers. Readers forgive only the gaps before that row; a run or
+window that crossed it reports `acknowledged-gap`. A coverage break is never acknowledged.
 Replace stale `.head.new`
 only under the writer lock; checkpoint replacement remains atomic and flushed.
 

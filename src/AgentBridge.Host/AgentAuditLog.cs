@@ -60,7 +60,8 @@ public sealed partial class AgentAuditLog
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool PreviousTailIncomplete = false,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Grant = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FleetRoleAuthorizationAudit? RoleAuthorization = null,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Coverage? Coverage = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Coverage? Coverage = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Acknowledgement? Acknowledgement = null);
 
     static readonly string Genesis = new('0', 64);
     readonly object gate = new();
@@ -136,7 +137,7 @@ public sealed partial class AgentAuditLog
         { Interlocked.Add(ref counter, -count); }
     }
 
-    bool AppendCore(AgentAuditEntry entry, string? text = null, bool retryableLock = false, Action? onFailure = null)
+    bool AppendCore(AgentAuditEntry entry, string? text = null, bool retryableLock = false, Action? onFailure = null, bool acknowledge = false)
     {
         var now = time.GetUtcNow();
         var acquiringLock = false;
@@ -148,6 +149,7 @@ public sealed partial class AgentAuditLog
                 Cap(entry.Action, MaxField), Cap(entry.Target, MaxField), Cap(entry.Outcome, MaxField), Cap(entry.Reason, MaxReason),
                 bytes is null ? null : Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), bytes?.Length,
                 Grant: entry.Grant, RoleAuthorization: entry.RoleAuthorization);
+            if ((entry.Action == AcknowledgeAction) != acknowledge) { throw new IOException("only Acknowledge writes an acknowledgement"); }
             lock (gate)
             {
                 var folder = PrivateFolder.Ensure(Path.Combine(profile, FolderName), "the agent audit folder", "agent actions are not recorded");
@@ -156,7 +158,7 @@ public sealed partial class AgentAuditLog
                 acquiringLock = false;
                 Resume(folder);
                 // A first notice is evidence too, not a legacy prefix for the first answer to adopt.
-                var evidence = entry.Gate is not null || entry.RoleAuthorization is not null
+                var evidence = entry.Gate is not null || entry.RoleAuthorization is not null || acknowledge
                     || entry.Action is "push" or FleetEndBatch.Op or "fleet.role.accounting";
                 if (evidence) { Bootstrap(folder); }
                 if (entry.Gate is { } metadata)
@@ -172,7 +174,7 @@ public sealed partial class AgentAuditLog
                     }
                     line = line with { Gate = metadata, Reason = metadata.ReasonCode, DataSha256 = null, TextLength = null };
                 }
-                var launch = entry.Action is "session.launch" or "fleet.role.accounting";
+                var launch = entry.Action is "session.launch" or "fleet.role.accounting" || acknowledge && entry.Target == "launches";
                 var required = JsonSerializer.SerializeToUtf8Bytes(line, Json).Length + 256L;
                 if (!launch && PayloadBytes(folder, false) > maxBytes - required)
                 { Retain(folder, now, ageOnly: true); }
@@ -183,6 +185,13 @@ public sealed partial class AgentAuditLog
                 // #7041 A2: each head keeps its own stream's fault; a fault in the other stream must not stick to this one.
                 // Readers that answer for the profile still ask both streams.
                 var fault = anchored ? Continuity(profile, launch, log) : "none";
+                (long Through, string Request, DateTimeOffset At)? acknowledged = null;
+                if (acknowledge)
+                {
+                    line = line with { Acknowledgement = Acknowledging(folder, launch, expected, fault, line.Request) };
+                    acknowledged = (line.Acknowledgement.Through, line.Request, now);
+                    fault = "none";
+                }
                 var file = Path.Combine(folder, FileFor(now, launch));
                 // #7814: a clock once ahead across UTC midnight left tomorrow's file, and every audited action was refused until real
                 // time reached it. A newest day file no later than the day AheadTolerance from now takes the line instead, so the chain
@@ -224,7 +233,7 @@ public sealed partial class AgentAuditLog
                 }
                 if (OperatingSystem.IsWindows()) { NarrowFileWindows(file); }
                 else { File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
-                if (anchored) { WriteHead(folder, launch, expected, line.Gate?.Sequence ?? expected?.Sequence ?? 0, fault); }
+                if (anchored) { WriteHead(folder, launch, expected, line.Gate?.Sequence ?? expected?.Sequence ?? 0, fault, acknowledged: acknowledged); }
                 if (entry.Action == FleetEndBatch.Op) { batchDays.Add(Path.GetFileName(file)); }
                 if (failing) { failing = false; log("agent audit log is writing again"); }
                 // The line is already written: a retention fault is its own problem, not a lost event.
@@ -416,6 +425,9 @@ public sealed partial class AgentAuditLog
                         if (proof is null || rootHash is null || previous is null ||
                             !chainOnly && (key is null || !CoverageValid(proof, previous, rootHash, key))) { return false; }
                     }
+                    if (root.TryGetProperty("acknowledgement", out var acknowledged) && !chainOnly
+                        && (key is null || acknowledged.Deserialize<Acknowledgement>(Json) is not { } ack || !AcknowledgementValid(ack, key, root)))
+                    { return false; }
                     // A genesis is only ever the stream's first record, and a full verify needs its signature.
                     if (root.TryGetProperty("rotation", out _) && (previous is not null
                         || !chainOnly && (key is null || GenesisOf(folder, launch, key, retired: true) is null))) { return false; }
@@ -502,7 +514,8 @@ public sealed partial class AgentAuditLog
         [property: JsonRequired] string Tail, [property: JsonRequired] string TailSha256,
         [property: JsonRequired] long Length, [property: JsonRequired] long Sequence = 0,
         [property: JsonRequired] string Fault = "none", long RetainedThrough = 0, string? RetiringRoot = null, bool Adopted = false,
-        long? AdoptedGatedRows = null, AdoptionPrefix? AdoptedPrefix = null);
+        long? AdoptedGatedRows = null, AdoptionPrefix? AdoptedPrefix = null,
+        long AcknowledgedThrough = 0, string? AcknowledgedRequest = null, DateTimeOffset? AcknowledgedAt = null);
     sealed record AdoptionPrefix(string Root, string RootSha256, string Tail, string TailSha256, long Length, long Sequence, bool Empty = false);
     static string HeadFile(string folder, bool launch) => Path.Combine(folder, launch ? "launches.head" : "agents.head");
     internal static bool HasHeads(string folder) => Exists(HeadFile(folder, false)) || Exists(HeadFile(folder, true));
@@ -510,7 +523,7 @@ public sealed partial class AgentAuditLog
     {
         try { return JsonSerializer.Deserialize<Head>(ReadAllText(HeadFile(folder, launch)), Json) is
                 { V: 1, Root: not null, RootSha256: not null, Tail: not null, TailSha256: not null,
-                    Length: > 0, Sequence: >= 0, RetainedThrough: >= 0, Fault: "none" or "audit-incomplete" or "coverage-break" } head
+                    Length: > 0, Sequence: >= 0, RetainedThrough: >= 0, AcknowledgedThrough: >= 0, Fault: "none" or "audit-incomplete" or "coverage-break" } head
                 && head.RetainedThrough <= head.Sequence && (head.RetiringRoot is null
                     || !launch && TryDay(head.RetiringRoot, out _) && StringComparer.Ordinal.Compare(head.RetiringRoot, head.Root) < 0)
                 ? head : throw new IOException("invalid audit head"); }
@@ -663,14 +676,18 @@ public sealed partial class AgentAuditLog
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
         { log($"agent audit continuity unavailable: {e.GetType().Name}"); return "audit-incomplete"; }
     }
-    static void WriteHead(string folder, bool launch, Head? previous, long sequence, string fault, bool adopted = false)
+    static void WriteHead(string folder, bool launch, Head? previous, long sequence, string fault, bool adopted = false,
+        (long Through, string Request, DateTimeOffset At)? acknowledged = null)
     {
         var head = CaptureHead(folder, launch);
         // Advancing the head must not bless a suffix after its original root was lost.
         head = head with { Root = previous?.Root ?? head.Root, RootSha256 = previous?.RootSha256 ?? head.RootSha256,
             Sequence = sequence, Fault = fault, RetainedThrough = previous?.RetainedThrough ?? 0,
             RetiringRoot = previous?.RetiringRoot, Adopted = previous?.Adopted ?? adopted,
-            AdoptedGatedRows = previous?.AdoptedGatedRows, AdoptedPrefix = previous?.AdoptedPrefix };
+            AdoptedGatedRows = previous?.AdoptedGatedRows, AdoptedPrefix = previous?.AdoptedPrefix,
+            AcknowledgedThrough = acknowledged?.Through ?? previous?.AcknowledgedThrough ?? 0,
+            AcknowledgedRequest = acknowledged?.Request ?? previous?.AcknowledgedRequest,
+            AcknowledgedAt = acknowledged?.At ?? previous?.AcknowledgedAt };
         if (adopted && previous is null && fault == "none")
         {
             var prefix = new AdoptionPrefix(head.Root, head.RootSha256, head.Tail, head.TailSha256, head.Length, sequence);
