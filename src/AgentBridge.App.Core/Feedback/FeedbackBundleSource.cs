@@ -325,7 +325,7 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
                     w.WriteEndArray();
                 }
                 items.Add(Item("werRecords", "Windows error reports", werRecords is null ? "Unavailable"
-                    : $"{werRecords.Count} recent Windows error reports of Slipgates' programs: when, the event, versions, module and code; nothing else from the report",
+                    : $"{werRecords.Count} recent Windows error reports of the {Product.Name} programs: when, the event, versions, module and code; nothing else from the report",
                     w, buffer, ref mark, true));
             }
 

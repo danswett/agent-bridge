@@ -1,3 +1,5 @@
+using AgentBridge.Protocol;
+
 namespace AgentBridge.App.Core.Feedback;
 
 // One line of "What's included" on the review screen.
@@ -94,7 +96,7 @@ public sealed class FeedbackReviewViewModel : Observable
     }
 
     public const string AdditionalLabel = "Include additional diagnostic data";
-    public static string AdditionalHelp => $"Adds up to {FeedbackLimits.MaxAdditionalLogLines} earlier lines ({FeedbackLimits.MaxAdditionalLogBytes / 1024} KB) of the activity log, masked the same way, and recent Windows error reports of Slipgates' programs (closed fields only).";
+    public static string AdditionalHelp => $"Adds up to {FeedbackLimits.MaxAdditionalLogLines} earlier lines ({FeedbackLimits.MaxAdditionalLogBytes / 1024} KB) of the activity log, masked the same way, and recent Windows error reports of the {Product.Name} programs (closed fields only).";
 
     // First gather, when the dialog opens.
     public void Start() => Regather();
