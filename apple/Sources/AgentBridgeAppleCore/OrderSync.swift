@@ -37,6 +37,9 @@ public final class OrderSync {
     private var flight: Task<OrderSyncResult, Never>?
     private var again = false
     public private(set) var result = OrderSyncResult.waiting(nil)
+    /// Keeps the sealer's floors, as pwa/js/order-roam.js puts them: before a sealed object is put, and when an
+    /// opened one raises a writer's counter. A throw stops the cycle before the put.
+    public var keepFloors: @MainActor (OrderFloors) async throws -> Void = { _ in }
 
     /// clock: monotonic milliseconds, for the write budget of 30 puts a minute.
     public init(records: any AccountRecords, sealer: OrderSealer, order: any OrderSyncStore,
@@ -107,7 +110,9 @@ public final class OrderSync {
                 if let body {
                     guard Self.bodySizes.contains(body.count), gotVersion != 0 else { return .notFullySynced("remote-body") }
                     phase = "sealer-open"
+                    let held = sealer.floors
                     let text = try sealer.open(body)
+                    if sealer.floors != held { try await keepFloors(sealer.floors) }
                     phase = "remote-record"
                     _ = try OrderRecord.parse(text)
                     opened = text
@@ -131,6 +136,8 @@ public final class OrderSync {
                 if let refusal = spendBudget(reserve: false) { return .notFullySynced(refusal) }
                 phase = "sealer-seal"
                 let sealed = try sealer.seal(merged)
+                // The counter is spent before the object exists, so no two objects share one.
+                try await keepFloors(sealer.floors)
                 guard Self.bodySizes.contains(sealed.count) else { return .notFullySynced("sealed-body") }
                 // Reserve before the put, so conflicts, failures and lost replies all count.
                 if let refusal = spendBudget(reserve: true) { return .notFullySynced(refusal) }
