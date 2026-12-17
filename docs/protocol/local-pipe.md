@@ -292,7 +292,8 @@ agent in it, may call `host.restart`, `session.rename`, `session.title`, `agent.
 but no other app-only op. It is the same rail as the
 app's: the same ancestry check refuses it inside an agent session, and the commands themselves
 refuse first, with exit 4, before reading anything. A copy of the program elsewhere, or one whose
-ancestry is read only in part, is anything else of the user's. An agent that starts the program
+ancestry is read only in part, is anything else of the user's; so is the runtime copy session consoles
+and headless keepers run from ([host-launch.md](../host-launch.md)), which gains no app-only op. An agent that starts the program
 detached from itself gets past this as it could past the app's check; restarting is the only
 host-management op it gains.
 
@@ -834,7 +835,7 @@ How a headless keeper ([inbox-contract.md](inbox-contract.md) §6 and §7.6, lau
 ```
 
 No credential is asked for: the keeper's identity is the pipe client's process id and start time, read by the host from the pipe, never
-anything in the request. The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
+anything in the request or its executable's path (a keeper usually runs from the runtime copy outside the installation, [host-launch.md](../host-launch.md)). The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
 from the process the launch row already holds. `version` is the keeper protocol version; any other than the host's is refused
 `version` (Engineering's L5 condition 3: refused, never half-served). The reply is
 `{ "result": "registered", "account", "store", "copilot" }` (the account id, the store root and the Copilot executable the keeper runs; nothing
@@ -1239,4 +1240,9 @@ and keeps running when it is not, or when the relay refuses it, so an app can si
 over the pipe. A sign-in made with `agent-bridge-host sign-in` while it runs is picked up
 within a few seconds. The relay of a sign-in made during the run is the one the host then
 uses, over `--relay` and `AGENT_BRIDGE_RELAY`, so a token only ever goes to the relay that
-issued it. `serve --local-only` never uses the relay.
+issued it; at start, the account is bound the same way to the relay saved with it (the one it
+last signed in to), over them, and a pipe sign-in that names no relay goes there too. They
+apply to a profile with no account, or one signed in before its relay was saved, and to
+`agent-bridge-host sign-in`. A refused token or proof (4001,
+4002) leaves the host refused, waiting for a sign-in, and trying the relay again after 2, 4,
+8 and 16 minutes, then every 30. `serve --local-only` never uses the relay.
