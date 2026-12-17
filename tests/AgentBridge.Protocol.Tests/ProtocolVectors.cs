@@ -387,7 +387,8 @@ public static class ProtocolVectors
             .Valid("unavailable", new(HealthBand.NotMeasured, "unavailable", null, T0));
         f.Record<MachineHealth>(HostToHost)
             .Valid("full", new(new("0.1.200", T0), new("pending", T0)))
-            .Valid("lane-delivery-stopped", new(new("0.1.200", T0), null, new("pump-exception", T0.AddMinutes(-5), T0)));
+            .Valid("lane-delivery-stopped", new(new("0.1.200", T0), null, new("pump-exception", T0.AddMinutes(-5), T0)))
+            .Valid("roster-stats", new(new("0.1.200", T0), null, RosterStats: new("degraded", T0)));
         f.Record<HelloResult>(Host)
             .Valid("full", new HelloResult(1, Machine, [Capabilities.SessionsRead, Capabilities.SessionsAnswer, Capabilities.SessionsReply, Capabilities.SessionsStop, Capabilities.Push, Capabilities.SessionsAttach, Capabilities.SessionsAttachBlob, Capabilities.SessionsApprove, LaunchProtocol.Capability, UsageProtocol.Capability, UpdateProtocol.Capability]))
             .Valid("read-only", new HelloResult(1, new MachineInfo(MachineId, "DEV-LINUX", "linux", "0.1.200"), [Capabilities.SessionsRead]))
