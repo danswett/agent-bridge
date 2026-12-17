@@ -10,6 +10,8 @@ public struct SessionGroup: Sendable, Equatable {
 public enum SessionGroupError: Error, Equatable {
     /// Blank, or over 40 characters once trimmed.
     case nameLength
+    /// A control character (U+0000-001F, 007F-009F), which order-records.md §3 refuses.
+    case nameCharacters
     /// Another group's name ignoring case, or a section's: Pinned, Sessions or Ended.
     case nameTaken
     /// 32 groups are kept at most.
