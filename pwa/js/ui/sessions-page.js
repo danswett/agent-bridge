@@ -228,7 +228,7 @@ export class SessionsPage {
     this.replies = new ReplyService({ current, accepts, ...timing, blobs, onTap: (e) => this.turns.sent(e.hostId, e.sessionId),
       persistence: replyScope ? { storage, account: replyScope } : null });
     this.stops = new StopService({ current, accepts, ...timing });
-    this.launches = new LaunchService({ current, accepts, ...timing });
+    this.launches = new LaunchService({ current, accepts, ...timing, persistence: replyScope ? { storage, account: replyScope } : null });
     // Each machine's last launch.options, asked for in the background, so Start a session shows at once (#1527).
     this.launchOptions = new LaunchOptionsCache();
     this.launchPanel = new LaunchPanel($('launch'), {
