@@ -61,7 +61,8 @@ public sealed partial class DeliveryLaneSchedulerTests
         f.Scheduler.Offer(Guid.NewGuid(), "target", Quality, "live 1", () => true, verifiedPrincipal: Peer);
         f.Scheduler.Offer(Guid.NewGuid(), "target", Quality, "live 2", () => true, verifiedPrincipal: Peer);
         f.Scheduler.Offer(Guid.NewGuid(), "target", Sre, "live 3", () => true, verifiedPrincipal: Peer with { Session = "sess-10" });
-        Assert.Equal(LaneResult.Unconfirmed, await f.Next());
+        // #7798: no key went, so the batch is offered again under fresh ids, behind the live item still queued.
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
         Assert.Equal((1, "live 1  live 2"), (f.Dispatches, f.LastFrame));
         Assert.Equal("q=1 Quality 0 expired 126, SRE 1 expired 64", f.LastSummary);
         Assert.Equal(190, f.Causes.Count(c => c.Cause == DeliveryNoticeCause.Expired));
@@ -70,7 +71,9 @@ public sealed partial class DeliveryLaneSchedulerTests
         // No key went, so the counts are still owed; once keys go they retire.
         f.DispatchResult = new(AnswerOutcome.Delivered);
         Assert.Equal(LaneResult.HandedOff, await f.Next());
-        Assert.Equal(("live 3", "q=0 Quality 0 expired 126, SRE 0 expired 64"), (f.LastFrame, f.LastSummary));
+        Assert.Equal(("live 3", "q=2 Quality 2 expired 126, SRE 0 expired 64"), (f.LastFrame, f.LastSummary));
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(("live 1  live 2", null), (f.LastFrame, f.LastSummary));
         f.Scheduler.Offer(Guid.NewGuid(), "target", Quality, "live 4", () => true, verifiedPrincipal: Peer);
         Assert.Equal(LaneResult.HandedOff, await f.Next());
         Assert.Equal(("live 4", null), (f.LastFrame, f.LastSummary));

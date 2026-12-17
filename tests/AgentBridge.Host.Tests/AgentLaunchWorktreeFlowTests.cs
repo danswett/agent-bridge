@@ -120,40 +120,51 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
 
     // S3 row 3: a slot proof runs once, after the launch's tree is made (every awaited step) and before the process starts. A refusal,
     // a throw or evidence that lapsed by the start starts nothing and removes the new tree; a passing proof starts the launch. The
-    // queue deadline wins: one that passes during the proof is queue-timeout.
+    // queue deadline wins: one that passes during the proof is queue-timeout. #7492: evidence whose window passed only through the
+    // host's own waits (`unavailable`, at the look before the starter or the starter's last look) is proved again once, by a fresh
+    // challenge; that answer decides, and a second lapse, a kill switch or a deadline is never proved again.
     [Theory]
-    [InlineData("pass", null)]
-    [InlineData("caller-ended", "caller-ended")]
-    [InlineData("throw", "unavailable")]
-    [InlineData("lapsed", "unavailable")]
-    [InlineData("late-kill", "kill-switch")]
-    [InlineData("deadline", "queue-timeout")]
-    [InlineData("late-deadline", "queue-timeout")]
-    [InlineData("starter-lapse", "unavailable")]
-    public async Task A_slot_proof_runs_once_after_the_tree_is_made_and_a_refusal_starts_nothing(string answer, string? refused)
+    [InlineData("pass", null, null, 1)]
+    [InlineData("caller-ended", null, "caller-ended", 1)]
+    [InlineData("throw", null, "unavailable", 1)]
+    [InlineData("lapsed", "pass", null, 2)]
+    [InlineData("lapsed", "lapsed", "unavailable", 2)]
+    [InlineData("lapsed", "caller-ended", "caller-ended", 2)]
+    [InlineData("lapsed", "throw", "unavailable", 2)]
+    [InlineData("lapsed", "starter-lapse", "unavailable", 2)]
+    [InlineData("starter-lapse", "pass", null, 2)]
+    [InlineData("lock-lapse", "pass", null, 2)]
+    [InlineData("lock-lapse", "lapsed", "unavailable", 2)]
+    [InlineData("starter-lapse", "lapsed", "unavailable", 2)]
+    [InlineData("starter-lapse", "kill-switch", "kill-switch", 2)]
+    [InlineData("starter-lapse", "deadline", "queue-timeout", 2)]
+    [InlineData("late-kill", "pass", "kill-switch", 1)]
+    [InlineData("deadline", "pass", "queue-timeout", 1)]
+    [InlineData("late-deadline", "pass", "queue-timeout", 1)]
+    public async Task A_slot_proof_runs_after_the_tree_is_made_is_proved_again_at_most_once_and_a_refusal_starts_nothing(string answer, string? second, string? refused, int proofs)
     {
         Repository();
         var service = Service();
         var request = Request();
         var calls = 0;
-        var looks = 0;
         var treesAtProof = -1;
         Assert.True(service.RequireSlotProof(Guid.Parse(request.Request!), _ =>
         {
-            calls++;
-            looks = 0;
+            var shape = ++calls == 1 ? answer : second ?? "pass";
+            var looks = 0;
             treesAtProof = Directory.GetDirectories(Path.Combine(f.Root, "wt")).Length;
-            if (answer == "deadline") { clock.Advance(TimeSpan.FromMinutes(11)); }
-            return answer == "throw" ? throw new InvalidOperationException("fixture")
-                : Task.FromResult(new SlotProof(answer is "pass" or "lapsed" or "late-kill" or "late-deadline" or "deadline" or "starter-lapse" ? null : answer, answer == "lapsed" ? () => "unavailable" : answer == "late-kill" ? () => "kill-switch"
-                    : answer == "starter-lapse" ? () => ++looks == 1 ? null : "unavailable"
-                    : answer == "late-deadline" ? () => { clock.Advance(TimeSpan.FromMinutes(11)); return "unavailable"; } : null));
+            if (shape == "deadline") { clock.Advance(TimeSpan.FromMinutes(11)); }
+            return shape == "throw" ? throw new InvalidOperationException("fixture")
+                : Task.FromResult(new SlotProof(shape is "pass" or "lapsed" or "late-kill" or "late-deadline" or "deadline" or "starter-lapse" or "lock-lapse" ? null : shape, shape == "lapsed" ? () => "unavailable" : shape == "late-kill" ? () => "kill-switch"
+                    : shape == "starter-lapse" ? () => ++looks <= 2 ? null : "unavailable" // fresh at both of the launcher's looks, lapsed at the starter's
+                    : shape == "lock-lapse" ? () => ++looks == 1 ? null : "unavailable" // lapsed between the launcher's two looks
+                    : shape == "late-deadline" ? () => { clock.Advance(TimeSpan.FromMinutes(11)); return "unavailable"; } : null));
         }));
         Assert.False(service.RequireSlotProof(Guid.Parse(request.Request!), _ => Task.FromResult(new SlotProof(null))));
 
         var result = await service.LaunchAsync(request, Principal);
 
-        Assert.Equal((1, 1), (calls, treesAtProof));
+        Assert.Equal((proofs, 1), (calls, treesAtProof));
         if (refused is null)
         {
             Assert.Equal(LaunchOutcome.Started, result.Outcome);
@@ -261,6 +272,35 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
         foreach (var spec in starter.Specs) { await Unlocked(spec.WorkingDirectory); }
     }
 
+    // Live workspaces: a checked launch is held to the workspace it was settled on. One made isolated, or moved to another folder,
+    // between settling and dispatch, or while the launch prepares (its account check), is refused as "workspace" rather than started
+    // in the folder or isolation it no longer has.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task A_checked_launch_whose_workspace_changes_after_it_was_settled_is_refused_workspace(bool moved, bool preparing)
+    {
+        Repository();
+        IReadOnlyList<WorkspaceConfig> live = [new("App", app, false)];
+        void Change() => live = [moved ? new("App", api, false) : new("App", app, true)];
+        var service = Launcher(Config(c => c with { Workspaces = live }), currentWorkspaces: () => live,
+            account: new ChangingAccount(() => { if (preparing) { Change(); } }));
+
+        var result = await service.LaunchAsync(Copilot(), "person-device", () => { if (!preparing) { Change(); } return null; });
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Equal("workspace", result.Reason);
+        Assert.Empty(starter.Specs);
+    }
+
+    sealed class ChangingAccount(Action change) : AgentBridge.Host.Delivery.ILaunchAccount
+    {
+        public Task<AgentBridge.Host.Delivery.LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken)
+        { change(); return Task.FromResult(AgentBridge.Host.Delivery.LaunchAccount.Allowed("fake-account")); }
+    }
+
     // #5551 S3: a dispatch check that throws just as the turn is granted refuses that launch as a no-start and hands the turn on.
     // A person's launch holds the slot and the agent launch ahead holds the turn; refused, it frees the turn.
     [Fact]
@@ -299,7 +339,7 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
         Assert.Equal("ahead-refused", (await first.WaitAsync(Patience)).Reason);
         release.TrySetResult();
 
-        Assert.Equal(new LaunchResult(LaunchOutcome.Refused, "the machine couldn't start the session"), await queued.WaitAsync(Patience));
+        Assert.Equal(new LaunchResult(LaunchOutcome.Refused, "the machine couldn't start the session") { Code = "start-failed" }, await queued.WaitAsync(Patience));
         Assert.Equal(LaunchOutcome.Started, (await after.WaitAsync(Patience)).Outcome);
         Assert.Contains(Guid.Parse(mid.Request), notStarted);
         await Unlocked(Assert.Single(starter.Specs).WorkingDirectory);
@@ -468,6 +508,7 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
 
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);
         Assert.Contains("fresh isolated worktree", result.Reason);
+        Assert.Equal("workspace", result.Code);
         Assert.Empty(starter.Specs);
         Assert.False(Directory.Exists(Path.Combine(f.Root, "wt")));
         Assert.Equal("refused", Audit().GetProperty("outcome").GetString());

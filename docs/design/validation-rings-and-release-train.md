@@ -60,7 +60,7 @@ the ring-0 fast ring (`quality/README.md:227-243`).
 ### R1, post-merge continuous (FULL)
 
 **Admission (owner ruling A, Dec 13, for §6 (c)).** `full.yml` runs for every push to `main`, at once, beside that push's R0
-run, in a group per commit, and nothing cancels. A commit is validated when both are green; every consumer reads R0's
+run, one at a time in a shared queued group that never cancels (a push `main` has moved past when its turn comes cancels itself; the newer push's run validates it). A commit is validated when both are green; every consumer reads R0's
 result as well as R1's. Measured Dec 13 (`Chief\builder-status\CI-SPEED-20261213.txt`): with R1 following the whole CI run,
 merge to validated was p50 34.5 min even with R1 at 8; R0's run alone was p50 27. The trigger names the pushed commit only when
 an R0 push run exists for exactly it, and takes its number for the version. The plan below, written for R1 after R0, is
@@ -340,6 +340,46 @@ and digests. A beta App may need only a Host contract a beta-eligible Host serve
 promotion promotes that Host before the App, and the beta manifest carries both versions and digests (slices 20-21,
 P4). Per-component discovery (§3.8's route; the hint's `channel`, exactly `win` or `win-arm64` today,
 `docs/protocol/v1-update.md:98`, gains the host channels) is **[prototype]**.
+
+### 3.10 Interim: the release dispatch in `ci.yml` (lane CI-2, Dec 14 2026)
+
+Until §3.2's `release-train.yml` exists, this interim moves the Arm64 app legs and publishing off each push, inside
+`ci.yml`, behind the repository variable `AB_CI_RELEASE_TRAIN` (Eng and the Chief, Dec 14). It supersedes §3.2's
+timing for now, not its design. With the variable unset, nothing changes.
+
+- **A push on main**, with the variable `true`: the app-pack and app jobs build and test win-x64 only; app-installer
+  runs only when an installer input changed (`PlanCommand.InstallerInput`: `ci.yml`, the arm64-foreground action,
+  `build/pack-app.ps1`, `build/app-*.ps1`, `build/host-identity.ps1`, `build/notices/**`, `Directory.Packages.props`,
+  the App's project files), and then with both architectures, since its Arm64 leg installs app-pack's Arm64 package;
+  publish-gate, sign, publish and attest skip. The plan's base drops the release debt: the push diffs from its covered
+  passed base, or the running first parent it relied on, because the release dispatch validates what it publishes.
+  `relay-image-sarif` still runs per push.
+- **main_green** keeps both Arm64 app legs pinned. Its `train_may_omit` lets a push run leave them out while the
+  variable is `true` and their x64 siblings ran (the merge-rule workflow reads the same variable). A present leg counts
+  as before, so a failed Arm64 producer still holds. Arm64 app is covered by the release dispatch and the daily whole
+  ring (R2).
+- **The release dispatch** (the next slice): a `workflow_dispatch` of `ci.yml` at main's head with a reason (`train`,
+  `dev` or `critical`) runs the whole ring, both architectures and the installers included, and publishes through the
+  same publish-gate, sign and publish jobs. It publishes only the commit it validated, re-reads main's head at publish
+  and publishes nothing if main moved to an unvalidated tip, refuses a commit already released, and refuses one whose
+  x64 R0 or R1 (`full.yml`) isn't green or after a red daily whole ring (a daily ring red only on the waived win-arm64
+  legs, #2454, isn't red: Dec 15 one app-installer (win-arm64) failure held the train 20 hours). `dev` and `critical` count against 4 a day;
+  `train`, dispatched by `publish-pending` once the newest release is 4 hours old, doesn't. `publish-pending
+  --release-train true` (the variable's value) dispatches it at main's head only when that head would pass the guard,
+  no release run is going and no train for that head got past the guard (a
+  refused one, as when main moved after the check, may go again after an hour); it wakes on its schedule and when CI or Full finishes on main.
+  The train sets `use_ab_ci`, so its plan, Windows product shards, product-complete and light jobs run on the dedicated
+  release pool (`ab-ci-release`, docs/design/ci-runners.md) instead of queueing behind PR and main CI; packing, signing and
+  publishing stay on fresh hosted runners.
+- **The release ring's x64 evidence** (part E; Quality, Dec 15: option (i) strict, critical releases keep the whole
+  ring). A main push's plan records `plan-ring` (`whole-ring=true|false`) beside `plan-base`. A `dev` or `train` dispatch's
+  plan runs `release-evidence`: an x64 family (product's ubuntu and windows shards, light-node, light-dotnet, light-pwa,
+  ha-integration) has evidence only when the commit's newest R0 run is green, every job in it is on this commit, its plan
+  ran the whole ring, and every job of the family is there once and succeeded; anything else, or a failed read, gives
+  none, and the release runs that family. The summary lists each family's verdict with the R0 run. Slice E1 only
+  reports; E2 skips the evidenced families (job conditions, `product-os`, quality-gate and the catalog check).
+- **Flip order.** The variable stays unset until the release dispatch has shipped and Quality or the Chief has read
+  one dispatched release end to end, and until ACP #7218's dev pre-release has shipped through today's per-push path.
 
 ## 4. Keeping main green and merging fast
 

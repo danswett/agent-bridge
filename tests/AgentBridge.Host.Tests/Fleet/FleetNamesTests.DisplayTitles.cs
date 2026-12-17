@@ -39,11 +39,18 @@ public sealed partial class FleetNamesTests
         async Task ReadAll(string? title)
         {
             await channel.ReadSession(title);
+            // As ReadSession: an upsert from before the change may come first, so each client is read until the change reaches it.
             foreach (var remote in remotes)
             {
-                ChannelEvent ev;
-                do { ev = await remote.Events.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)); } while (ev.Name != Events.SessionUpsert);
-                Assert.Equal(title, Received.Read<Session>(ev.Data).DisplayTitle);
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                var last = "(no upsert)";
+                try
+                {
+                    ChannelEvent ev;
+                    do { ev = await remote.Events.ReadAsync(timeout.Token); }
+                    while (ev.Name != Events.SessionUpsert || (last = Received.Read<Session>(ev.Data).DisplayTitle) != title);
+                }
+                catch (OperationCanceledException) { Assert.Fail($"no upsert titled {title ?? "(none)"} reached a client in 10 s; the last was {last ?? "(none)"}"); }
             }
         }
         var subscription = Assert.IsType<ChannelReply>(await service.HandleAsync(channel, Ops.SessionsSubscribe, JsonSerializer.SerializeToElement(new { })));

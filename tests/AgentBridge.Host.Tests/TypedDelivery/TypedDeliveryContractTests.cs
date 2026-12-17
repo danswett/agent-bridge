@@ -209,6 +209,17 @@ public sealed class TypedDeliveryContractTests
         Assert.True(end.MeetsContract && !end.Results.Contains(','), end.ToString());
     }
 
+    // Every lane handoff opens with its [ab:from=...|id=...] header, one word longer than a row. CLI 1.0.127's plain box cuts it one
+    // cell short of the rule's columns; main read that as not the reply's words, sent no Enter and parked the lane composer-unverified.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_header_longer_than_a_row_is_submitted_as_the_box_cuts_it(bool frame)
+    {
+        var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.None, frame: frame);
+        Assert.True(end.MeetsContract && end.Recorded && !end.Results.Contains(','), end.ToString());
+    }
+
     [Fact]
     public async Task A_relay_offer_during_a_question_waits_then_records_one_typed_delivery_without_launch_records()
     {
@@ -561,7 +572,7 @@ public sealed class TypedDeliveryContractTests
     }
 
     static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault, DeliveryJournalRecord[]? history = null, DeliverySender? from = null,
-        string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2, TimeSpan? between = null)
+        string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2, bool frame = true, TimeSpan? between = null)
     {
         using var fixture = new Fixture();
         var (id, transcript) = Session(fixture, agent);
@@ -571,6 +582,7 @@ public sealed class TypedDeliveryContractTests
         // A session the host started has the environment LaunchService gives it; one it did not start has the person's own.
         var environment = fault == ComposerFault.AdoptedDimSuggestion ? null
             : AgentEnvironment.For(fixture.CopilotHome, fixture.ClaudeHome, fixture.CodexHome, claudeConfigDirExplicit: null);
+        if (!frame) { environment = new Dictionary<string, string?>(environment ?? new Dictionary<string, string?>()) { ["COPILOT_PROMPT_FRAME"] = "0" }; }
         var console = new ComposerConsole(agent, transcript, fault, environment);
         setup?.Invoke(console);
         var gate = new DeliveryGate();

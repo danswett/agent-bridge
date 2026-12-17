@@ -160,7 +160,8 @@ public sealed partial class ReplyService
             if (plainOwned && i > 0 && (start < 2 || box.Rows[1 + i].Text.TrimEnd(' ') != new string(' ', start) + rows[i])) { return false; }
             rest = rest[rows[i].Length..];
             if (i == rows.Length - 1 || rest.IsEmpty) { return rest.IsEmpty && i == rows.Length - 1; }
-            if (rest[0] != ' ') { if (!initialSubmit && rows[i].Contains(' ') || Cells(rows[i]) < columns) { return false; } continue; }
+            // A cut word fills its row. CLI 1.0.127's plain box cuts one cell short of the rule's columns (the cursor's cell), seen live.
+            if (rest[0] != ' ') { if (!initialSubmit && rows[i].Contains(' ') || Cells(rows[i]) < (framed ? columns : columns - 1)) { return false; } continue; }
             // Initial submit preserves legacy full-row wraps and padding between batched frames; recovery stays stricter.
             var spaces = initialSubmit ? rest.Length - rest.TrimStart(' ').Length : 1;
             rest = rest[spaces..];

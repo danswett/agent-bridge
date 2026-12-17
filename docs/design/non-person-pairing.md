@@ -76,7 +76,7 @@ Each rule is decided; component implementation and end-to-end acceptance are dis
 3. **An agent session's credential is minted by the host at launch**, bound to the process, or adopted by a person
    at the machine (agent-principals.md 3.3 to 3.5; client-protocol.md row 20). Launch minting supplies `read`
    normally, `read+reply` with depth 1 for a fleet child, or `read+reply+launch` with depth 0 for a person's launch
-   with **May start agents** explicitly selected and the machine's agent-launch switch enabled.
+   with **May start agents** ticked (the app's default on a new launch; the person may untick it) and the machine's agent-launch switch enabled.
    **Build status: the launch minting and the adoption ops are built** (`AgentCredentials.Prepare`,
    `PrepareFleet` and `PrepareScoped` in `AgentCredentials.cs`; `LaunchService.cs` selects the scoped path
    only when requested and enabled).
