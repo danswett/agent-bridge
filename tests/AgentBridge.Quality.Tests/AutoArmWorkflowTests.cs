@@ -395,7 +395,7 @@ public class AutoArmWorkflowTests
         Assert.Equal(on ? "on" : "off", handed);
         Assert.Equal(on ? "ref merge" : "merge", Act(handed, "false", "CLEAN", $"arm: yes head={Oid}").Calls);
         Assert.Equal(on ? "merge-step" : "auto-arm-7", Value(Jobs["arm"]["concurrency"], "group"));
-        Assert.Equal(on ? "merge-rule-head-head-a" : "merge-rule", Value(mergeRule["concurrency"], "group"));
+        Assert.Equal(on ? "merge-rule-head-head-a" : "merge-rule-writer-v2", Value(mergeRule["concurrency"], "group"));
         Assert.Equal(on ? "head-a" : "", Value(steps.Single(e => ((YamlMappingNode)e).Children.ContainsKey("LOCKED_HEAD")), "LOCKED_HEAD"));
     }
 
