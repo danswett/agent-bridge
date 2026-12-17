@@ -240,17 +240,31 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.False(held.Item2());
     }
 
-    public static TheoryData<string> Fallbacks => new() { "unproven", "claude", "fleet-only", "other-incarnation" };
+    public static TheoryData<string> Fallbacks => new() { "unproven", "codex", "fleet-only", "other-incarnation" };
+
+    // Chief S54: a Claude Code session with a proven reader is filed and rung like Copilot, not typed one message per turn.
+    [Fact]
+    public async Task A_proven_Claude_reader_gets_mail_and_one_doorbell_not_typed_messages()
+    {
+        agent = AgentKind.Claude;
+        var rig = Open();
+        Assert.Equal(DeliveryOfferState.Queued, Offer(rig).State);
+        Assert.Equal(DeliveryOfferState.Queued, Offer(rig).State);
+        Assert.Empty(rig.Journal.PendingRecords(S));
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Contains("n=2 seq=m1-m2", Assert.Single(composer.Typed));
+        Assert.Empty(typed);
+    }
 
     [Theory]
     [MemberData(nameof(Fallbacks))]
-    public async Task Anything_but_a_covered_proven_Copilot_reader_stays_on_the_typed_route(string why)
+    public async Task Anything_but_a_covered_proven_reader_stays_on_the_typed_route(string why)
     {
         var pid = 42;
         switch (why)
         {
             case "unproven": doors.Close(target); break;
-            case "claude": agent = AgentKind.Claude; break;
+            case "codex": agent = AgentKind.Codex; break;
             case "fleet-only": mode = MessageDeliverySettings.Fleet; break;
             default: pid = 43; break;
         }

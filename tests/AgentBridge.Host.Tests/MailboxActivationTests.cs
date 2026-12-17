@@ -598,7 +598,16 @@ public sealed partial class MailboxActivationTests : IDisposable
     }
 
     sealed class Guard : ITargetGuard { public string? Refusal; public string? Refuse(int processId) => Refusal; }
-    sealed class Running : AgentBridge.Host.Core.Processes.IProcessInspector { public List<AgentBridge.Host.Core.Processes.AgentProcess> Listed = [new(42, Started, null)]; public IReadOnlyList<AgentBridge.Host.Core.Processes.AgentProcess> GetAgentProcesses(AgentKind agent) => agent == AgentKind.Copilot ? Listed : []; }
+    sealed class Running : AgentBridge.Host.Core.Processes.IProcessInspector { public List<AgentBridge.Host.Core.Processes.AgentProcess> Listed = [new(42, Started, null)]; public AgentKind Agent = AgentKind.Copilot; public IReadOnlyList<AgentBridge.Host.Core.Processes.AgentProcess> GetAgentProcesses(AgentKind agent) => agent == Agent ? Listed : []; }
+
+    // Chief S54: a Claude Code incarnation's doorbell keys take its reply fence (launch, guard, the running process); a Codex one is never keyed.
+    [Theory, InlineData("ok", true), InlineData("guard", false), InlineData("held", false), InlineData("replaced", false), InlineData("codex", false)]
+    public void A_Claude_incarnation_is_keyed_under_its_reply_fence(string why, bool keyed)
+    {
+        var running = new Running { Agent = why == "codex" ? AgentKind.Codex : AgentKind.Claude };
+        var fence = LiteComposition.KeyFence(null, new Guard { Refusal = why == "guard" ? "refused" : null }, running, _ => why == "held" ? "launch-held" : null);
+        Assert.Equal(keyed, fence(S, new(42, why == "replaced" ? Started.AddSeconds(1) : Started), false));
+    }
 
     // #6191: each key holds the reply path's final effect fence (guard, running incarnation, readable transcript, no later prompt, paste's mark).
     [Theory]

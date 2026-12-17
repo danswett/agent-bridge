@@ -10,7 +10,7 @@ namespace AgentBridge.Host.Delivery;
 // suggested prompt cannot be told from typed words) at idle with no question, whose rows pass the handoff's dialog and turn checks, and
 // only words whose ring and cursor fit the first input row. Enter only on a fresh read that shows exactly the doorbell's own words on one
 // row (ReplyService.AgentExact), under the same checks. Every key also holds idle, the bound process and the reply path's final effect
-// fence. Off unless constructed with `agents`, and mailbox routing still covers Copilot CLI only, so nothing rings through it yet.
+// fence. Off unless constructed with `agents`; the lane constructs it so and mailbox routing covers Claude Code (Chief S54), not Codex.
 internal sealed partial class CopilotDoorbellComposer
 {
     (SessionProcess Process, AgentKind Agent)? AgentBound(string session) =>

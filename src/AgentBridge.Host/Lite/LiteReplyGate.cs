@@ -130,7 +130,8 @@ public static class LiteComposition
             var store = new MailboxStore(folder, journal, queue, log, time, MailboxCaps.For(settings())) { Doubted = gate.MarkJournalUncertain };
             var readers = new ProvenReaderGate(adverts); // subscribed before any read can prove a reader
             var turns = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
-            var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null, source.ProcessOf, new GateTrackedInjector(injector, gate), () => defaultProfile && Writable() && on(), keys); // #6191: and the lane's switch
+            // Chief S54: Claude Code rings too, under the composer's agents rules (CopilotDoorbellComposer.Agents.cs); Codex is never bound here.
+            var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { ProcessId: not null } live && MailboxRouting.Rings(live.Agent) ? live : null, source.ProcessOf, new GateTrackedInjector(injector, gate), () => defaultProfile && Writable() && on(), keys, agents: true); // #6191: and the lane's switch
             // Owner, Dec 13: the doorbell's own lines are drawn as the mailbox's, never the person's (AttributedDoorbellComposer).
             var ringer = new DoorbellRinger(store, journal, drivers is null ? composer : new AttributedDoorbellComposer(composer, drivers, time), time, log, gate, readers.Version, ownership);
             var delivery = new MailboxDelivery(() => on() ? MailboxMode(folder, settings, readOnly) : MessageDeliverySettings.Off, s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, Fleet, readers,
@@ -165,7 +166,12 @@ public static class LiteComposition
         var keyed = new ConcurrentDictionary<string, Keyed>(StringComparer.Ordinal);
         return (session, p, paste) =>
         {
-            if (copilotHome is null || guard is null || processes is null || p.StartedAt is not { } at || !Guid.TryParseExact(session, "D", out _)) { return false; }
+            if (guard is null || processes is null || p.StartedAt is not { } at || !Guid.TryParseExact(session, "D", out _)) { return false; }
+            // Chief S54: a Claude Code incarnation's keys take its reply handoff's fence (ReplyService.AgentAsync): no launch holding it, the guard
+            // passes and the OS runs that Claude process; the composer's own AgentHeld adds idle with no question on the same process.
+            if (processes.GetAgentProcesses(AgentKind.Claude).Any(x => x.Id == p.Id && x.StartedAt == at))
+            { return launchHeld?.Invoke(session) is null && guard.Refuse(p.Id) is null; }
+            if (copilotHome is null) { return false; }
             var ok = launchHeld?.Invoke(session) is null && guard.Refuse(p.Id) is null && processes.GetAgentProcesses(AgentKind.Copilot).Any(x => x.Id == p.Id && x.StartedAt == at);
             var path = Path.Combine(copilotHome, "session-state", session, "events.jsonl");
             var k = keyed.AddOrUpdate(session, _ => new(p, path), (_, old) => old.Process == p ? old : new(p, path));

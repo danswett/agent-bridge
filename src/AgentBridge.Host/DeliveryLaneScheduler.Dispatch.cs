@@ -339,7 +339,7 @@ internal sealed partial class DeliveryLaneScheduler
         try { lock (sync) { using var fence = BeginFence?.Invoke(); if (!uncertain) { DropRefused(session); Expire(session, expired); } } }
         finally { foreach (var n in expired) { notice(n); } }
         bool Live() => !cancellation.IsCancellationRequested && !uncertain && !journal.Uncertain && !gate.HasUncertainWorker &&
-            TargetFailure?.Invoke(session) is null && Adapter(session) == AgentKind.Copilot;
+            TargetFailure?.Invoke(session) is null && MailboxRouting.Rings(Adapter(session));
         // #5979: each call opens its own settings fence, as the typed path's Current() does.
         bool Fenced(Func<bool> check) { using var fence = BeginFence?.Invoke(); return Live() && check(); }
         // #5865: a pending ring settles or retires here, outside the lock, before its fence is judged; a recovery Enter holds the doorbell's fence.

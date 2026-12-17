@@ -27,7 +27,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     MailboxHealth Health => journal.Uncertain ? MailboxHealth.SharedRefuses
         : journal.MailboxDamaged || journal.RingsDamaged ? MailboxHealth.MailboxUnavailable : MailboxHealth.Healthy;
     bool Fleet(string session, string setting, AgentKind kind) =>
-        setting == MessageDeliverySettings.Fleet && kind == AgentKind.Copilot && fleetLaunched(session);
+        setting == MessageDeliverySettings.Fleet && MailboxRouting.Rings(kind) && fleetLaunched(session);
 
     // Mailbox to file, Refused when the shared store refuses, Typed otherwise. Made once per offer, under the scheduler lock:
     // filed mail is never typed, so the composer bound on its body is skipped. The store check covers both routes, since a granted urgent item filed as Mailbox is typed.
@@ -81,7 +81,8 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     {
         if (Current?.Invoke(session) is not { } target || Health != MailboxHealth.Healthy || readers.Proven(target)) { return null; }
         var setting = mode(); var kind = agent(session);
-        return MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Probe(session) is not null ? target : null;
+        // The probe is Copilot's (ProbeReady): an unproven Claude incarnation is never held for one and keeps the typed route until its reader registers.
+        return kind == AgentKind.Copilot && MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Probe(session) is not null ? target : null;
     }
 
     // Landed: the probe was submitted, or its Enter may have landed. Left: its text may sit in the box without its Enter, so it stays
