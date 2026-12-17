@@ -181,6 +181,7 @@ connected, it pulls the keyring and shows Waiting until a holder wraps the key t
 then pulls the `order/p1` record on connect and every 30 s, and pushes 1 s after the last own edit.
 Anything that arrives is drawn only when `MainViewModel`'s list holds end. Turning the switch off
 or signing out forgets the epoch key and the floors. Known gaps:
+- The app does not start it yet. Activation lands with account scoping (W7), so one account's order is never resealed under another's key.
 - The relay has no record-change push yet, so `OnChanged` is not wired.
 - The key and floors are kept in memory only.
 - A TPM-held device key shows as unavailable, because the W2 keyring needs the private half.
