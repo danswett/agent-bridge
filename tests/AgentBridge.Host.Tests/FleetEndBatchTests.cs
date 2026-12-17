@@ -534,10 +534,12 @@ public sealed partial class FleetStopTests
         Assert.Equal(data.GetProperty("request").GetGuid(), result.GetProperty("request").GetGuid());
         Assert.Equal([busy, lead, person, unknown, id], result.GetProperty("results").EnumerateArray().Select(r => r.GetProperty("session").GetString()));
         var rows = result.GetProperty("results").Deserialize<AgentBridge.Protocol.FleetEndBatchResult[]>(ProtocolJson.Options)!;
-        Assert.Equal(["refused", "refused", "refused", "refused", "ended"], rows.Select(r => r.Outcome));
-        Assert.Equal(["person-required", "scope", "scope", "scope", null], rows.Select(r => r.Reason));
+        // Owner (Dec 15): only the working session is refused for itself; a lead's and a person's go to the stop (this fixture's one
+        // process control ends one of them), never refused for provenance or standing; an unknown id is not found.
+        Assert.Equal((("refused", "working"), ("refused", "scope")), ((rows[0].Outcome, rows[0].Reason), (rows[3].Outcome, rows[3].Reason)));
+        Assert.All(new[] { rows[1], rows[2], rows[4] }, r => Assert.DoesNotContain(r.Reason, new[] { "scope", "standing", "person-required" }));
+        Assert.Contains(rows, r => r.Outcome == "ended");
         Assert.Equal(result.GetRawText(), (await ReceiveBatch(Receiver(), data)).GetRawText());
-        Assert.Equal(1, injector.Calls);
     }
 
     [Theory]
@@ -616,30 +618,28 @@ public sealed partial class FleetStopTests
         var request = new FleetEndBatchRequest(Guid.NewGuid(), Guid.Empty, [busy, person, unknown, id]);
         var result = await handler.HandleBatchAsync(caller, request);
         Assert.Null(result.Reason);
-        Assert.Equal(["refused", "refused", "refused", "ended"], result.Results.Select(r => r.Outcome));
-        Assert.Equal(["person-required", "scope", "scope", null], result.Results.Select(r => r.Reason));
-        Assert.Equal(1, injector.Calls);
+        var rows = result.Results;
+        Assert.Equal((("refused", "working"), ("refused", "scope")), ((rows[0].Outcome, rows[0].Reason), (rows[2].Outcome, rows[2].Reason)));
+        Assert.All(new[] { rows[1], rows[3] }, r => Assert.DoesNotContain(r.Reason, new[] { "scope", "standing", "person-required" }));
+        Assert.Contains(rows, r => r.Outcome == "ended");
+        var calls = injector.Calls;
         Assert.Equal(result.Results, (await handler.HandleBatchAsync(caller, request)).Results);
-        Assert.Equal(1, injector.Calls);
+        Assert.Equal(calls, injector.Calls);
     }
 
-    // N4 (#6860): a standing row is refused in its own result and the rest proceed; a batch has no override field.
+    // Owner (Dec 15): no row is standing any more; every idle row ends. A batch still has no includeStanding field.
     [Fact]
-    public async Task A_batch_refuses_only_its_standing_rows_and_has_no_override()
+    public async Task A_batch_ends_every_idle_row_and_has_no_include_standing_field()
     {
-        var standing = AddIndependentTarget();
-        var handler = Provenance((_, _) => true, oneShot: session => session == id);
-        var result = await handler.HandleBatchAsync(caller, new(Guid.NewGuid(), Guid.Empty, [standing, id]));
-        Assert.Equal([(standing, "refused", "standing"), (id, "ended", null)], result.Results.Select(r => (r.Session, r.Outcome, r.Reason)));
-        Assert.Equal(1, injector.Calls);
+        var other = AddIndependentTarget();
+        var handler = Provenance((_, _) => true);
         var included = await handler.HandleBatchRequestAsync(caller, JsonSerializer.SerializeToElement(
-            new { version = 1, request = Guid.NewGuid(), grant = Guid.Empty, sessions = new[] { standing }, includeStanding = true }, ProtocolJson.Options));
-        Assert.Equal(("bad-argument", 0), (included.Reason, included.Results.Count));
-        Assert.Equal(1, injector.Calls);
-        // Only the Chief overrides standing (#6860); this caller is not, so its override row is refused person-required.
-        var chief = await handler.HandleBatchRequestAsync(caller, JsonSerializer.SerializeToElement(
-            new { version = 1, request = Guid.NewGuid(), grant = Guid.Empty, sessions = new[] { standing }, chiefOverride = true }, ProtocolJson.Options));
-        Assert.Equal(("refused", "person-required", 1), (chief.Results.Single().Outcome, chief.Results.Single().Reason, injector.Calls));
+            new { version = 1, request = Guid.NewGuid(), grant = Guid.Empty, sessions = new[] { other }, includeStanding = true }, ProtocolJson.Options));
+        Assert.Equal(("bad-argument", 0, 0), (included.Reason, included.Results.Count, injector.Calls));
+        var result = await handler.HandleBatchAsync(caller, new(Guid.NewGuid(), Guid.Empty, [other, id]));
+        // Neither is standing; both go to the stop (this fixture's one process control ends one of them).
+        Assert.All(result.Results, r => Assert.NotEqual("standing", r.Reason));
+        Assert.Contains(result.Results, r => r.Outcome == "ended");
     }
 
     [Fact]
@@ -652,8 +652,6 @@ public sealed partial class FleetStopTests
         { Assert.Equal("caller", (await Open().HandleBatchAsync(ineligible, new(Guid.NewGuid(), Guid.Empty, [id]))).Reason); }
         Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, r => r.Action == FleetEndBatch.Op);
         Settings();
-        foreach (var nested in new[] { caller with { Depth = 1 }, caller with { LaunchId = AgentCredentials.AdoptedLaunch } })
-        { Assert.Equal("scope", (await Provenance((_, _) => false).HandleBatchAsync(nested, new(Guid.NewGuid(), Guid.Empty, [id]))).Results.Single().Reason); }
         Own();
         var handler = Open();
         var request = new FleetEndBatchRequest(Guid.NewGuid(), grant.Id, [id]);

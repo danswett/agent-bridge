@@ -16,7 +16,30 @@ static class UiCallbacks
 
     public static DispatcherQueueHandler Guarded(Action work) => () => Guard.Run(work);
 
-    static UiCallbackGuard Create(bool survive) => new(new UiExceptionGuard(TimeProvider.System), CrashLog.Write, AppLog.Write, survive);
+    // Every callback the app queues goes through these (HOME P0, Dec 14): a layout cycle raised by a queued callback's explicit
+    // layout (a Measure, an UpdateLayout, a focus or scroll that lays out) left an unguarded callback and ended the process,
+    // though App.UnhandledException had marked it handled. A source test keeps raw TryEnqueue and timer ticks out of the app.
+    public static bool TryEnqueueGuarded(this DispatcherQueue queue, DispatcherQueueHandler work) => queue.TryEnqueue(Guarded(() => work()));
+
+    public static bool TryEnqueueGuarded(this DispatcherQueue queue, DispatcherQueuePriority priority, DispatcherQueueHandler work) =>
+        queue.TryEnqueue(priority, Guarded(() => work()));
+
+    public static Windows.Foundation.TypedEventHandler<DispatcherQueueTimer, object> Ticks(Windows.Foundation.TypedEventHandler<DispatcherQueueTimer, object> tick) =>
+        (timer, args) => Guard.Run(() => tick(timer, args));
+
+    // A XAML DispatcherTimer's tick: a queued callback too.
+    public static EventHandler<object> TimerTicks(EventHandler<object> tick) => (timer, args) => Guard.Run(() => tick(timer, args));
+
+    // Told of a layout cycle a queued callback survived, as App.UnhandledException tells the window of one it saw.
+    internal static Action? LayoutCycled { get; set; }
+
+    static UiCallbackGuard Create(bool survive) => new(new UiExceptionGuard(TimeProvider.System), Record, AppLog.Write, survive);
+
+    static void Record(Exception error)
+    {
+        CrashLog.Write(error);
+        if (LayoutReset.IsLayoutCycle(error)) { LayoutCycled?.Invoke(); }
+    }
 }
 
 // Await continuations and async void exceptions on the UI thread are posted through the synchronization context.

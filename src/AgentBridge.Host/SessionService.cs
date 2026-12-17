@@ -112,6 +112,12 @@ public sealed class SessionService
             FleetNames ?? throw new InvalidOperationException("refused: fleet-name storage is not available on this host"),
             machine.Id, roster, Time, log).RenameAsync(data, closed);
 
+    // The live Copilot sessions and their processes, for agent.hello by ancestry (#7427).
+    internal IReadOnlyList<(string Session, SessionProcess Process)> CopilotProcesses() =>
+        [.. source.Snapshot().Where(s => s.Agent == AgentKind.Copilot).Select(s => (s.Id, Process: source.ProcessOf(s.Id))).Where(s => s.Process is not null).Select(s => (s.Id, s.Process!))];
+
+    internal SessionProcess? ProcessOf(string session) => source.ProcessOf(session);
+
     internal SessionProcess? ProcessForAdoption(string session)
     {
         var process = source.ProcessOf(session);
@@ -174,7 +180,8 @@ public sealed class SessionService
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
     internal Fleet.Grants.StopTarget? GrantTarget(string session) => source.Get(session) is not null
         && source.ProcessOf(session) is { Id: > 0, StartedAt: { } started } process ? new(session, new(process.Id, started)) : null;
-    internal async Task<LaunchResult> LaunchAgentAsync(LaunchRequest request, string principal, AgentAuditLog audit, Func<string?> authorized, string? grant = null, Action<string>? confirmed = null, string[]? chain = null)
+    internal async Task<LaunchResult> LaunchAgentAsync(LaunchRequest request, string principal, AgentAuditLog audit, Func<string?> authorized, string? grant = null, Action<string>? confirmed = null, string[]? chain = null,
+        Func<Func<string?>, CancellationToken, Task<SlotProof>>? slotProof = null)
     {
         if (launcher is null) { return new(LaunchOutcome.Refused, "the launch service is unavailable"); }
         if (ReadOnly?.Invoke() is { } readOnly) { return new(LaunchOutcome.Refused, readOnly); }
@@ -182,11 +189,23 @@ public sealed class SessionService
         // config.json's: extra arguments could still bypass ask.
         string? Dispatch() => authorized() ?? (launcher.FleetConfig is not { } running ? "the launch settings are unavailable"
             : running.Agent(request.Agent ?? "").ExtraArgs.Count > 0 ? "extraArgs: this agent starts with extra arguments on this machine; agents may not launch it"
-            : running.Workspaces.Any(w => w.Isolate && w.Label == request.Workspace) ? null : "the workspace is not an isolated launch workspace on this machine");
+            // An ungranted fleet worker may also use an approved plain workspace (Phase 1, owner Dec 13 16:24).
+            // A resume (owner, Dec 15) names no workspace: the launch service holds its own folder to an approved one when it settles it.
+            : request.Resume is not null && grant == GateLaunchAudit.Ungranted || running.Workspaces.Any(w => (w.Isolate || grant == GateLaunchAudit.Ungranted) && w.Label == request.Workspace) ? null
+            : "the workspace is not an isolated launch workspace on this machine");
         if (Dispatch() is { } problem) { return new(LaunchOutcome.Refused, problem); }
-        var result = await GateLaunchAudit.LaunchAsync(launcher, request, principal, audit, new("local", "agent", principal, null, grant),
-            refusal: Dispatch, confirmed: confirmed, registeredTarget: grant is null ? null : GrantTarget, dispatch: Dispatch, chain: chain);
-        return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null, McpProfiles = null } : null };
+        // S3 row 3b: a remote launch's signed source revalidation, run once just before the process starts; on `live` the target's
+        // own dispatch checks run again right there. A launcher that cannot run a slot proof refuses rather than launching without it.
+        var slot = slotProof is null || !Guid.TryParseExact(request.Request, "D", out var proofKey) ? (Guid?)null : proofKey;
+        if (slotProof is not null && (slot is not { } key || !launcher.RequireSlotProof(key, ct => slotProof(Dispatch, ct))))
+        { return new(LaunchOutcome.Refused, "unavailable"); }
+        try
+        {
+            var result = await GateLaunchAudit.LaunchAsync(launcher, request, principal, audit, new("local", "agent", principal, null, grant),
+                refusal: Dispatch, confirmed: confirmed, registeredTarget: grant is null ? null : GrantTarget, dispatch: Dispatch, chain: chain);
+            return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null, McpProfiles = null } : null };
+        }
+        finally { if (slot is { } registered) { launcher.ForgetSlotProof(registered); } }
     }
 
     // hello's machine.restore (#780): what went with the machine or the host when it last stopped, or
@@ -263,6 +282,8 @@ public sealed class SessionService
 
     // diagnostics.get, through the relay only, to a device pinned as a person's (RemoteDiagnostics).
     public RemoteDiagnostics? Diagnostics { get; init; }
+    // session.attachment.thumbnail, served with history to the same readers; null where no codec runs.
+    public AttachmentThumbnails? Thumbnails { get; init; }
     // The client the host's verified roster says a relay channel's device is, for the audit rows; unset or null, a row carries none.
     internal Func<SecureChannel, ClientIdentity?>? ClientOf { get; init; }
     public Lite.LiteReceiver? LiteReceiver { get; init; }
@@ -271,6 +292,8 @@ public sealed class SessionService
     public Lite.LaunchSlotResponder? LaunchSlotResponder { get; set; }
     public Lite.FleetFlags? FleetFlags { get; init; } // fleet.flags.set (#6873), LocalApi admits only the person; agent.fleet.flags from peers
     public Func<SessionProcess, Task<ShowWindowResult>>? ShowSessionWindow { get; init; }
+    // Owner P0 (Dec 14): a person's remote clear of a Copilot input box (SessionInputClear); null where the host cannot type.
+    public Func<ClearInputRequest, Task<ClearInputResult>>? ClearInput { get; init; }
     // The person's inbox verbs (#5868) for a relay device a current person pin names (#5970, RemoteAuthorization);
     // null until the mailbox is activated (#5865), as on the pipe.
     internal Func<JsonElement, object>? Inbox { get; init; }
@@ -280,6 +303,7 @@ public sealed class SessionService
     // G9: fleet.launch from another host of this account, through the relay only (never this machine's pipe).
     // Set once by FleetRemoteLaunch.Wire after the launch pipeline exists (the service is built before it).
     public FleetRemoteLaunch? FleetRemoteLaunch { get; internal set; }
+    public FleetRemoteEnd? FleetRemoteEnd { get; internal set; }
 
     public SessionService(ISessionSource source, MachineInfo machine, Action<string>? log = null, ISessionAnswerer? answers = null,
         ISessionReplier? replies = null, PushNotifier? push = null, AttachmentStore? attachments = null, ISessionStopper? stops = null,
@@ -358,6 +382,12 @@ public sealed class SessionService
                 if (ShowSessionWindow is null) { return new ShowWindowResult(ShowWindowOutcome.Refused, "this host cannot show session windows"); }
                 return source.Get(windowRequest.Id) is not null && source.ProcessOf(windowRequest.Id) is { Id: > 0, StartedAt: not null } windowProcess
                     ? await ShowSessionWindow(windowProcess) : new ShowWindowResult(ShowWindowOutcome.Refused, "the session has no current console process");
+            case SessionInput.Clear:
+                if (data.ValueKind != JsonValueKind.Object || data.Deserialize<ClearInputRequest>(ProtocolJson.Options) is not { Id: { Length: > 0 and <= 256 } } clearRequest
+                    || clearRequest.Confirm is { Length: > 64 })
+                { throw new ArgumentException("session.input.clear needs a session id"); }
+                if (ClearInput is null) { return new ClearInputResult(ClearInputOutcome.Refused, "this host cannot clear input boxes"); }
+                return source.Get(clearRequest.Id) is null ? new ClearInputResult(ClearInputOutcome.Refused, "no such session") : await ClearInput(clearRequest);
             case AgentSignIn.Start:
                 return SignInEntrypointApproved && SignIn is not null ? SignIn.Start(channel, data)
                     : new { outcome = "refused", reason = "agent sign-in is not enabled" };
@@ -389,6 +419,8 @@ public sealed class SessionService
                 return await LiteReceiver.ServeAsync(secure, data, CancellationToken.None);
             case FleetRemoteLaunch.Op when FleetRemoteLaunch is not null && channel is SecureChannel secure:
                 return await FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data, secure.Closed);
+            case FleetRemoteEnd.Op when FleetRemoteEnd is not null && channel is SecureChannel secure:
+                return await FleetRemoteEnd.ReceiveAsync(Lite.LiteChannel.Of(secure), data);
             case FleetAutoLaunch.Op when FleetAutoLaunch is not null && channel is SecureChannel secure:
                 return await FleetAutoLaunch.ProbeAsync(Lite.LiteChannel.Of(secure), data);
             case Lite.LiteKill.Op when LiteKill is not null && channel is SecureChannel secure:
@@ -446,6 +478,8 @@ public sealed class SessionService
                 return Focus(channel, data);
             case HistoryProtocol.Op when source.ServesHistory:
                 return await HistoryAsync(data);
+            case ThumbnailProtocol.Op when source.ServesHistory && Thumbnails is not null:
+                return await ThumbnailAsync(data);
             default:
                 return null;
         }
@@ -459,6 +493,14 @@ public sealed class SessionService
         var request = data.Deserialize<HistoryRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.history needs a session id");
         if (HistoryProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
         return await source.HistoryAsync(request.Id, request.Before, request.Limit ?? HistoryLimits.DefaultTurns);
+    }
+
+    async Task<ThumbnailResult> ThumbnailAsync(JsonElement data)
+    {
+        if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("session.attachment.thumbnail needs a session and a ref"); }
+        var request = data.Deserialize<ThumbnailRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.attachment.thumbnail needs a session and a ref");
+        if (ThumbnailProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
+        return await Thumbnails!.GetAsync(request, before => source.HistoryAsync(request.Session, before, HistoryLimits.MaxTurns));
     }
 
     // A channel has one subscription. A second subscribe (a client recovering from a gap)
@@ -844,6 +886,7 @@ public sealed class SessionService
         if (DevicesOffered(channel)) { offered.Add(AgentSignIn.DevicesCapability); }
         // Who may read history is narrowed by the channel's caller (LocalApi, RemoteAuthorization).
         if (source.ServesHistory) { offered.Add(HistoryProtocol.Capability); }
+        if (source.ServesHistory && Thumbnails is not null) { offered.Add(ThumbnailProtocol.Capability); }
         if (answers?.Available == true) { offered.Add(Capabilities.SessionsAnswer); }
         if (answers?.ApprovesPermissions == true) { offered.Add(Capabilities.SessionsApprove); }
         if (replies?.Available == true) { offered.Add(Capabilities.SessionsReply); }
@@ -855,6 +898,7 @@ public sealed class SessionService
         if (attachments is not null && replies?.TakesAttachments == true && Direct(channel)) { offered.Add(Capabilities.SessionsAttachDirect); }
         if (stops?.Available == true) { offered.Add(Capabilities.SessionsStop); }
         if (ShowSessionWindow is not null) { offered.Add(SessionWindows.Capability); }
+        if (ClearInput is not null) { offered.Add(SessionInput.Capability); }
         // Web Push is for devices through the relay; an app on this machine has its own toasts.
         if (push is not null && channel is SecureChannel) { offered.Add(Capabilities.Push); }
         if (usage is not null) { offered.Add(UsageProtocol.Capability); }

@@ -44,7 +44,7 @@ public sealed partial class GrantIssueView : UserControl
         if (shownState != viewModel.State)
         {
             shownState = viewModel.State;
-            DispatcherQueue.TryEnqueue(() =>
+            DispatcherQueue.TryEnqueueGuarded(() =>
                 Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(StatusLine)?
                     .RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
         }

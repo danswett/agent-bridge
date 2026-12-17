@@ -45,7 +45,7 @@ public sealed partial class GroupHeaderView : UserControl
     void TakeFocus()
     {
         if (!IsLoaded || Header is not { Focus: not null, Actions: { } actions } h) { return; }
-        DispatcherQueue.TryEnqueue(() =>
+        DispatcherQueue.TryEnqueueGuarded(() =>
         {
             if (!IsLoaded || !ReferenceEquals(Header, h) || !actions.FocusRequested || !Disclosure.Focus(FocusState.Keyboard)) { return; }
             var say = actions.TookFocus();
@@ -58,7 +58,7 @@ public sealed partial class GroupHeaderView : UserControl
     void Left()
     {
         if (Header is not { Actions: { } actions } h) { return; }
-        DispatcherQueue.TryEnqueue(() =>
+        DispatcherQueue.TryEnqueueGuarded(() =>
         {
             if (IsLoaded && ReferenceEquals(Header, h) && Disclosure.FocusState == FocusState.Unfocused) { actions.LostFocus(); }
         });

@@ -628,7 +628,7 @@ public sealed class AgentLiteKillTests : IDisposable
         Assert.Contains("LiteKill = liteKill,", program);
         // The sender gets the kill switch and the fleet flags (liteMode, #6873) through the relay-messages seam (#5671), which is exactly ForHost while relayMessages is off.
         Assert.Contains("RelayMessageComposition.LiteSender(relayMessages, identity.Folder, liteMode, liteLink,", program);
-        Assert.Contains("? AgentLiteSender.ForHost(folder, mode, link, credentials, staticPublic, outbox)",
+        Assert.Contains("? AgentLiteSender.ForHost(folder, mode, link, credentials, staticPublic, outbox, files",
             File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Lite", "RelayMessageComposition.cs")));
         // Kill and fleet flags pushes run on separate loops, so a slow flag peer never delays a kill (#6873).
         Assert.Contains("PushLoop.RunAsync(TimeSpan.FromSeconds(5), t => liteKill.PushAsync(relay, hub, t),", program);
@@ -639,8 +639,12 @@ public sealed class AgentLiteKillTests : IDisposable
         // G9: fleet.launch is a host role's op only (never a person's or service's), served from a SecureChannel by the same channel rule.
         var authorization = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "RemoteAuthorization.cs"));
         Assert.Single(System.Text.RegularExpressions.Regex.Matches(authorization, @"FleetRemoteLaunch\.Op"));
-        Assert.Contains("FleetRemoteLaunch.Op];", authorization);
-        Assert.Contains("FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data, secure.Closed)", File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "SessionService.cs")));
+        // #7172: fleet.end from another host is a host role's op the same way, served from a SecureChannel only.
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(authorization, @"FleetRemoteEnd\.Op"));
+        Assert.Contains("FleetRemoteLaunch.Op, FleetRemoteEnd.Op];", authorization);
+        var service = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "SessionService.cs"));
+        Assert.Contains("FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data, secure.Closed)", service);
+        Assert.Contains("case FleetRemoteEnd.Op when FleetRemoteEnd is not null && channel is SecureChannel secure:", service);
     }
 
     [Fact]
