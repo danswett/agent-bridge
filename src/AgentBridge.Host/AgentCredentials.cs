@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBridge.AgentEnvelope;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -113,6 +114,9 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
         this.time = time ?? TimeProvider.System;
         this.log = log ?? (_ => { });
         Load();
+        // H2 (Eng's hold condition 2): an unnamed headless token's launch did not survive the old host (its pending start is gone), so nothing
+        // can name it; it is dropped now rather than held for the rest of its commit window.
+        if (problem is null) { lock (gate) { Remove(r => r.Credential.Kind == "session" && Provisional(r.Credential.Session), "its headless launch did not survive a host restart"); } }
         ReenrollLive();
     }
 
@@ -195,7 +199,7 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
         lock (gate)
         {
             if (problem is not null) { throw new InvalidOperationException($"agent credentials are unavailable: {problem}"); }
-            if (records.Any(r => r.Credential.Session == session && r.Credential.LaunchId != AdoptedLaunch))
+            if (records.Any(r => r.Credential.Session == session && r.Credential.LaunchId is not (AdoptedLaunch or AncestryLaunch)))
             {
                 throw new InvalidOperationException("this session was launched with its own credential; adoption is only for sessions the host did not launch");
             }
@@ -210,6 +214,7 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
                 { return new(session, rootPid, rootStartUtc, scope, issued.ExpiresAt); }
             }
             pending.RemoveAll(p => p.ExpiresAt <= now || p.Session == session);
+            Unblock(session);
             if (pending.Count >= MaxPending) { throw new InvalidOperationException("too many adoptions waiting"); }
             // A new yes replaces the old one now, not when the session next asks: the earlier
             // credential (maybe a wider scope) and its open connections end here.
@@ -265,13 +270,19 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
     }
 
     // The person withdraws an adoption or the credential it gave. True when anything was there.
-    public bool Revoke(string session, string why)
+    // Its process (live, if the host has one) and any its credential was bound to are no longer attributed by ancestry (#7427).
+    public bool Revoke(string session, string why, SessionProcess? live = null)
     {
         lock (gate)
         {
             var waiting = pending.RemoveAll(p => p.Session == session) > 0;
             if (waiting) { log($"agent credentials: adoption of session {session} withdrawn: {why}"); }
-            return Remove(r => r.Credential.Kind == "session" && r.Credential.Session == session, why) || waiting;
+            var bound = records.Where(r => r.Credential.Kind == "session" && r.Credential.Session == session).Select(r => (r.Credential.RootPid, r.Credential.RootStartUtc));
+            var (_, unsaved) = BlockIncarnations(session, live is { Id: > 0, StartedAt: { } at } ? bound.Append((live.Id, at)).ToArray() : bound.ToArray());
+            var removed = Remove(r => r.Credential.Kind == "session" && r.Credential.Session == session, why);
+            // The credential is gone and this run blocks the process, but a restart would attribute it again: say so.
+            if (unsaved is not null) { throw new InvalidOperationException($"the revocation holds only until the host restarts: {unsaved}"); }
+            return removed || waiting;
         }
     }
 
@@ -393,7 +404,12 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
             catch (IOException e) { Fault($"could not save: {e.Message}"); }
             catch (UnauthorizedAccessException e) { Fault($"could not save: {e.Message}"); }
         }
-        // The session job (§3.4): best effort and outside the gate. A launch that gets none is still bound, and the ancestor rule alone applies.
+        EnrollJob(key, processId, startedAt);
+    }
+
+    // The session job (§3.4): best effort and outside the gate. A launch that gets none is still bound, and the ancestor rule alone applies.
+    void EnrollJob(string key, int processId, DateTimeOffset startedAt)
+    {
         if (jobs is null) { return; }
         try { jobs.Enroll(key, processId, startedAt); }
         catch (Exception e) { log($"agent credentials: no session job was made ({e.GetType().Name}); the ancestor rule alone applies to this session"); return; }
@@ -406,6 +422,60 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
     public void Abandon(string launchId)
     {
         lock (gate) { Remove(r => r.Credential.Kind == "session" && r.Credential.LaunchId == launchId && r.Credential.RootPid == 0, "its launch did not start"); }
+    }
+
+    // H2 (Eng ruling, Dec 14): a headless launch's token, issued before Copilot chooses its session's id. One per launch (launchId), under the
+    // launch's provisional session ("h" + its key, never a session id an agent gives), with a short life to commit (HeadlessCommit). It is bound
+    // to the keeper's pid and start at spawn (Bind), so it is useless from any process outside the keeper's tree, and it answers nothing until
+    // the keeper names its session (Check refuses a provisional session).
+    public static readonly TimeSpan HeadlessCommit = TimeSpan.FromSeconds(120);
+
+    public string? PrepareHeadless(string provisional, string launchId, int depth) =>
+        Provisional(provisional) ? Mint(provisional, launchId, 0, default, AgentProtocol.ScopeRead, depth, lifetime: HeadlessCommit)
+        : throw new ArgumentException("a headless credential's provisional session is \"h\" and 32 hex digits", nameof(provisional));
+
+    internal static bool Provisional(string session) => session is { Length: 33 } && session[0] == 'h' && session.AsSpan(1).ContainsAnyExcept("0123456789abcdef") is false;
+
+    // On keeper.session commit: names the session once, in one save, and gives the token a session credential's life. One credential per
+    // session: any other of it is revoked, as a relaunch's is. False when there is no provisional token to name (never issued, expired, or
+    // named already: a second naming is never a rename). Atomic (Eng's H2 hold condition 2): the named store is written first, and only once
+    // it is on disk do the records change and the replaced credential's job let go; a failed save changes nothing and throws.
+    public bool NameLaunched(string provisional, string session)
+    {
+        if (!ValidSession(session) || Provisional(session)) { return false; }
+        lock (gate)
+        {
+            // Thrown, not false: the caller retries a store that cannot be written, and false means only that there is no token to name.
+            if (problem is not null) { throw new InvalidOperationException($"agent credentials are unavailable: {problem}"); }
+            var now = time.GetUtcNow();
+            // Bound to its keeper (at spawn) only: a token bound to nothing (a replayed launch's, prepared before it answered with the session
+            // its first keeper named) is never named, so it cannot revoke that session's live, keeper-bound credential.
+            bool Unnamed(Record r) => r.Credential.Kind == "session" && r.Credential.Session == provisional && r.Credential.ExpiresAt > now && r.Credential.RootPid != 0;
+            if (records.FindIndex(Unnamed) < 0) { return false; }
+            var replaced = records.Where(r => r.Credential.Session == session).ToList();
+            var next = records.Where(r => r.Credential.Session != session).ToList();
+            var i = next.FindIndex(Unnamed);
+            next[i] = next[i] with { Credential = next[i].Credential with { Session = session, ExpiresAt = now + TimeSpan.FromDays(DefaultDays) } };
+            Save(next);
+            records.Clear();
+            records.AddRange(next);
+            foreach (var r in replaced) { LetGo(r.Hash); log($"agent credentials: revoked {r.Credential.Id} for {PrincipalOf(r.Credential)}: {EndedCredentials.Replaced}"); }
+            if (replaced.Count > 0) { Remember(replaced, EndedCredentials.Replaced); }
+        }
+        return true;
+    }
+
+    public void AbandonUnnamed(string provisional)
+    {
+        lock (gate) { Remove(r => r.Credential.Kind == "session" && r.Credential.Session == provisional, "its headless launch named no session"); }
+    }
+
+    // A keeper that named a second, different session (keeper.session refused "session-named"): its launch's credential is revoked.
+    public void RevokeLaunch(string launchId) => RevokeLaunch(launchId, "its keeper named another session");
+
+    public void RevokeLaunch(string launchId, string why)
+    {
+        lock (gate) { Remove(r => r.Credential.Kind == "session" && r.Credential.LaunchId == launchId, why); }
     }
 
     // Whether this script credential may be used from this ancestry: not inside an agent session, and, for a task-bound one, only from a running instance of its
@@ -473,6 +543,8 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
         }
         if (match is null) { return Unmatched(presented, ancestry); }
         if (match.Kind == "script") { return ScriptDecision(match, ancestry, agentCaller); }
+        // H2: a headless launch's token answers nothing until its keeper names the session.
+        if (Provisional(match.Session)) { return Outside(match, "its headless session is not named yet", ancestry); }
         if (NotInside(match, matchKey!, ancestry) is { } outside) { return Outside(match, outside, ancestry); }
         // The ancestry was read when the pipe connected; the session may have ended since.
         if (!rootAlive(match.RootPid, match.RootStartUtc))
@@ -658,6 +730,16 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
         return credential.Kind == "script" || rootAlive(credential.RootPid, credential.RootStartUtc);
     }
 
+    // #5551 S3 slot revalidation (LaunchSlotResponder): the record with exactly this id while held and unexpired; never a successor.
+    internal AgentCredential? Held(string id)
+    {
+        var now = time.GetUtcNow();
+        lock (gate) { return problem is null ? records.Select(r => r.Credential).FirstOrDefault(c => c.Id == id && c.ExpiresAt > now) : null; }
+    }
+
+    internal bool RootAlive(int pid, DateTimeOffset startedUtc) => rootAlive(pid, startedUtc);
+    internal bool RootGone(int pid, DateTimeOffset startedUtc) => Gone(pid, startedUtc);
+
     public bool RevokeSession(string session, string why)
     {
         lock (gate) { return Remove(r => r.Credential.Kind == "session" && r.Credential.Session == session, why); }
@@ -791,8 +873,9 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
     bool Remove(Predicate<Record> which, string why)
     {
         var gone = records.Where(r => which(r)).ToList();
+        if (why == EndedCredentials.Expired) { gone = gone.Except(BlockExpired(gone)).ToList(); }
         if (gone.Count == 0) { return false; }
-        records.RemoveAll(which);
+        records.RemoveAll(gone.Contains);
         // Revoke, expiry and rotation all end here: a script whose credentials changed is not what an earlier confirmation was asked for.
         foreach (var r in gone.Where(r => r.Credential.Kind == "script" && r.Credential.Principal is not null)) { BumpGeneration(NameOf(r.Credential.Principal!)); }
         foreach (var r in gone) { log($"agent credentials: revoked {r.Credential.Id} for {PrincipalOf(r.Credential)}: {why}"); }
@@ -861,11 +944,13 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
         log($"agent credentials: {why}; no agent credential is accepted or issued until it is fixed");
     }
 
-    void Save()
+    void Save() => Save(records);
+
+    void Save(IReadOnlyCollection<Record> which)
     {
         if (problem is not null) { throw new IOException("the credential store is faulted; no changes were saved"); }
         var temp = path + ".tmp";
-        File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(new Saved(1, [.. records]), Json));
+        File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(new Saved(1, [.. which]), Json));
         File.Move(temp, path, overwrite: true);
     }
 

@@ -1449,6 +1449,161 @@ public sealed class CardTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task An_update_may_quit_the_app_only_while_nothing_typed_or_on_its_way_would_be_cut()
+    {
+        var reply = new TaskCompletionSource<ReplyResult>();
+        host.OnAsync(Ops.SessionReply, async _ => await reply.Task.ConfigureAwait(ConfigureAwaitOptions.ForceYielding));
+        var replying = new SessionCardViewModel(Make.Session("s1"), Context());
+        var offered = new SessionCardViewModel(Make.Session("s2", question: Make.Form(
+            new Field { Name = "why", Type = FieldType.Text, Default = JsonSerializer.SerializeToElement("offered") })), Context());
+        var free = new SessionCardViewModel(Make.Session("s3", question: Make.Free()), Context());
+        SessionCardViewModel[] cards = [replying, offered, free];
+
+        // A default the question offered is not typing; an editor left open is the caller's to name.
+        Assert.Null(UpdateQuit.Refusal(cards, deliveries));
+        Assert.Equal("Settings is open in it", UpdateQuit.Refusal(cards, deliveries, ["Settings is open in it"]));
+        const string Writing = "a reply or an answer is being written in it";
+        offered.Question!.Fields[0].Text = "offered, but";
+        Assert.Equal(Writing, UpdateQuit.Refusal(cards, deliveries));
+        offered.Question!.Fields[0].Text = "offered";
+        free.Question!.FreeText = "Because";
+        Assert.Equal(Writing, UpdateQuit.Refusal(cards, deliveries));
+        free.Question!.FreeText = "";
+        Assert.Null(UpdateQuit.Refusal(cards, deliveries));
+
+        // A file still being read before the reply box has it.
+        using (replying.Reply!.Ingesting()) { Assert.Equal(Writing, UpdateQuit.Refusal(cards, deliveries)); }
+        replying.Reply!.Text = "half a";
+        Assert.Equal(Writing, UpdateQuit.Refusal(cards, deliveries));
+        replying.Reply!.Text = "Done";
+        replying.Reply!.Send();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionReply).Count == 1, "the reply");
+        replying.Reply!.Text = "";
+        Assert.Equal("an answer or reply in it is still on its way", UpdateQuit.Refusal(cards, deliveries));
+
+        reply.SetResult(new ReplyResult(AnswerOutcome.Delivered));
+        await Wait.UntilAsync(() => !deliveries.AnyOnItsWay, "delivered");
+        Assert.Null(UpdateQuit.Refusal(cards, deliveries));
+    }
+    [Fact]
+    public async Task A_reply_on_its_way_to_another_machine_keeps_an_update_from_quitting_the_app()
+    {
+        var reply = new TaskCompletionSource<ReplyResult>();
+        host.OnAsync(Ops.SessionReply, async _ => await reply.Task.ConfigureAwait(ConfigureAwaitOptions.ForceYielding));
+        var other = new Deliveries(connection, new LockedDispatcher(), clock) { RetryDelay = TimeSpan.FromMilliseconds(50) };
+        var r = new ReplyViewModel(Make.Session(), attach: false, other, connection, machineName: "Build server") { Text = "Done" };
+        r.Send();
+        await Wait.UntilAsync(() => other.AnyOnItsWay, "the reply on its way");
+
+        Assert.Null(UpdateQuit.Refusal([], deliveries));
+        Assert.Equal("an answer or reply in it is still on its way", UpdateQuit.Refusal([], [deliveries, other]));
+        reply.SetResult(new ReplyResult(AnswerOutcome.Delivered));
+        await Wait.UntilAsync(() => !other.AnyOnItsWay, "delivered");
+    }
+    [Fact]
+    public async Task A_failed_reply_keeps_an_update_from_quitting_the_app_after_its_box_is_cleared()
+    {
+        host.On(Ops.SessionReply, _ => throw new InvalidOperationException("the host failed after reading it"));
+        var card = new SessionCardViewModel(Make.Session(), Context());
+        card.Reply!.Text = "the only copy";
+        card.Reply!.Send();
+        await Wait.UntilAsync(() => card.Reply!.ShowResend, "the failure");
+
+        card.Reply!.Text = "";
+
+        Assert.True(card.HasDraft);
+        Assert.Equal("a reply or an answer is being written in it", UpdateQuit.Refusal([card], deliveries));
+    }
+    [Fact]
+    public async Task A_failed_tapped_answer_keeps_an_update_from_quitting_the_app()
+    {
+        host.On(Ops.SessionAnswer, _ => throw new InvalidOperationException("the host failed after reading it"));
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice(options: ["a", "b"])), Context());
+        Assert.False(card.HasDraft);
+
+        card.Question!.Choose(card.Question.Fields[0].Options[0]);
+        await Wait.UntilAsync(() => card.Question!.ShowResend, "the failure");
+
+        Assert.True(card.HasDraft);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_file_still_being_read_into_a_reply_box_rebuilt_meanwhile_keeps_an_update_from_quitting_the_app(bool fileArrives)
+    {
+        var caps = new List<string>(connection.Capabilities);
+        var card = new SessionCardViewModel(Make.Session(), Context(caps: () => caps));
+        var first = card.Reply!;
+        var reading = first.Ingesting();
+        // The host stops taking replies and takes them again: the box is rebuilt from the parked one.
+        caps.Remove(Capabilities.SessionsReply);
+        card.Update(Make.Session());
+        caps.Add(Capabilities.SessionsReply);
+        card.Update(Make.Session());
+        Assert.NotSame(first, card.Reply);
+
+        Assert.True(card.HasDraft);
+        // The read finishes into the box it began in, as SessionView's handlers do.
+        if (fileArrives) { await first.AddAsync("notes.txt", "text/plain", [1, 2, 3]); }
+        reading.Dispose();
+
+        // The file is in the box shown now, so it is neither lost nor unseen.
+        Assert.Equal(fileArrives, card.HasDraft);
+        Assert.Equal(fileArrives ? ["notes.txt"] : [], card.Reply!.Attachments.Select(a => a.Name));
+    }
+    [Fact]
+    public async Task A_file_read_into_a_rebuilt_reply_box_counts_against_the_box_shown_now()
+    {
+        var caps = new List<string>(connection.Capabilities);
+        var card = new SessionCardViewModel(Make.Session(), Context(caps: () => caps));
+        var first = card.Reply!;
+        caps.Remove(Capabilities.SessionsReply);
+        card.Update(Make.Session());
+        caps.Add(Capabilities.SessionsReply);
+        card.Update(Make.Session());
+        for (var i = 0; i < AttachmentLimits.PerReply; i++) { await card.Reply!.AddAsync($"f{i}.txt", "text/plain", [1]); }
+
+        await first.AddAsync("one-too-many.txt", "text/plain", [1]);
+
+        Assert.Equal(AttachmentLimits.PerReply, card.Reply!.Attachments.Count);
+        Assert.Equal($"A reply carries at most {AttachmentLimits.PerReply} attachments.", card.Reply!.Error);
+        card.Reply!.Attachments.Clear();
+        Assert.False(card.HasDraft);
+    }
+    sealed class HeldShrinker : IImageShrinker
+    {
+        public readonly TaskCompletionSource<byte[]?> Result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task<byte[]?> ShrinkAsync(byte[] image, int maxBytes) => Result.Task;
+    }
+
+    [Fact]
+    public async Task A_reply_box_rebuilt_while_a_picture_is_made_smaller_waits_for_it_before_sending()
+    {
+        var caps = new List<string>(connection.Capabilities);
+        var shrinker = new HeldShrinker();
+        var ctx = Context(caps: () => caps);
+        var card = new SessionCardViewModel(Make.Session(), new CardContext
+        {
+            Deliveries = ctx.Deliveries, Folds = ctx.Folds, Capabilities = ctx.Capabilities, MachineName = ctx.MachineName, Host = ctx.Host, Time = ctx.Time,
+            Shrinker = shrinker,
+        });
+        var first = card.Reply!;
+        first.Text = "Look at this";
+        var adding = first.AddAsync("big.png", "image/png", new byte[first.MaxBytes + 1]);
+        caps.Remove(Capabilities.SessionsReply);
+        card.Update(Make.Session());
+        caps.Add(Capabilities.SessionsReply);
+        card.Update(Make.Session());
+
+        Assert.False(card.Reply!.CanSend);
+        shrinker.Result.SetResult([1, 2, 3]);
+        await adding;
+
+        Assert.Equal(["big.jpg"], card.Reply!.Attachments.Select(a => a.Name));
+        Assert.True(card.Reply!.CanSend);
+    }
+    [Fact]
     public async Task A_reply_goes_with_its_files_sent_first_in_chunks_and_leaves_what_was_typed_meanwhile()
     {
         host.On(Ops.AttachmentStart, _ => new AttachmentState(0, false));
@@ -1471,6 +1626,76 @@ public sealed class CardTests : IAsyncLifetime
         Assert.Equal(3, host.Sent(Ops.AttachmentChunk).Count);
         var sent = host.Sent(Ops.SessionReply)[0];
         Assert.Equal(host.Sent(Ops.AttachmentStart)[0].GetProperty("attachment").GetString(), sent.GetProperty("attachments")[0].GetProperty("id").GetString());
+    }
+
+    [Fact]
+    public async Task A_reply_over_the_text_limit_goes_whole_as_reply_md_with_a_note_and_clears_the_box()
+    {
+        var chunks = new List<byte>();
+        host.On(Ops.AttachmentStart, _ => new AttachmentState(0, false));
+        host.On(Ops.AttachmentChunk, d => { chunks.AddRange(Convert.FromBase64String(d.GetProperty("data").GetString()!)); return new AttachmentState(chunks.Count, chunks.Count == 40_000); });
+        host.On(Ops.SessionReply, _ => new ReplyResult(AnswerOutcome.Delivered));
+        var r = new ReplyViewModel(Make.Session(), attach: true, deliveries, connection, machineName: "Test PC");
+        var text = "/start " + new string('x', 40_000 - 7);
+
+        r.Text = text;
+        Assert.Equal("39.1 KiB: goes whole as an attached reply.md", r.BytesText);
+        r.Send();
+
+        await Wait.UntilAsync(() => r.StatusMark == ReceiptMark.Check, "delivered");
+        var start = Assert.Single(host.Sent(Ops.AttachmentStart));
+        Assert.Equal(("reply.md", "text/markdown", 40_000), (start.GetProperty("name").GetString(), start.GetProperty("type").GetString(), start.GetProperty("size").GetInt32()));
+        Assert.Equal(text, System.Text.Encoding.UTF8.GetString(chunks.ToArray()));
+        var sent = Assert.Single(host.Sent(Ops.SessionReply));
+        Assert.Equal(LongReply.Note(40_000), sent.GetProperty("text").GetString());
+        Assert.Equal(start.GetProperty("attachment").GetString(), sent.GetProperty("attachments")[0].GetProperty("id").GetString());
+        Assert.Equal("", r.Text);
+        Assert.Empty(r.Attachments);
+    }
+
+    [Fact]
+    public async Task A_reply_over_the_text_limit_is_refused_where_it_cannot_go_as_a_file()
+    {
+        var plain = new ReplyViewModel(Make.Session(), attach: false, deliveries, connection, machineName: "Test PC") { Text = new string('x', Limits.ReplyText + 1) };
+        plain.Send();
+        Assert.Equal("The reply is longer than 16 KiB.", plain.Error);
+
+        var full = new ReplyViewModel(Make.Session(), attach: true, deliveries, connection, machineName: "Test PC");
+        for (var i = 0; i < AttachmentLimits.PerReply; i++) { await full.AddAsync($"f{i}.txt", "text/plain", [1]); }
+        full.Text = new string('x', Limits.ReplyText + 1);
+        full.Send();
+        Assert.Equal($"This reply is over 16 KiB, so it goes as a file, and a reply carries at most {AttachmentLimits.PerReply} attachments. Remove one first.", full.Error);
+
+        var huge = new ReplyViewModel(Make.Session(), attach: true, deliveries, connection, machineName: "Test PC") { Text = new string('x', AttachmentLimits.Bytes + 1) };
+        huge.Send();
+        Assert.Equal("This reply is 256 KiB, over the 256 KiB limit for an attachment.", huge.Error);
+        Assert.Empty(host.Sent(Ops.SessionReply));
+    }
+
+    [Fact]
+    public async Task A_failed_long_reply_keeps_its_reply_md_to_try_again_and_lets_it_go_when_another_reply_replaces_it()
+    {
+        host.On(Ops.AttachmentStart, _ => new AttachmentState(0, false));
+        host.On(Ops.AttachmentChunk, d => new AttachmentState(Convert.FromBase64String(d.GetProperty("data").GetString()!).Length, true));
+        host.On(Ops.AttachmentDiscard, _ => new { discarded = true });
+        host.On(Ops.SessionReply, _ => throw new InvalidOperationException("the host failed after reading it"));
+        var r = new ReplyViewModel(Make.Session(), attach: true, deliveries, connection, machineName: "Test PC") { Text = new string('x', Limits.ReplyText + 1) };
+        r.Send();
+        await Wait.UntilAsync(() => r.ShowResend, "the failure");
+        var first = host.Sent(Ops.SessionReply)[0].GetProperty("attachments")[0].GetProperty("id").GetString();
+
+        r.Resend();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionReply).Count == 2 && r.ShowResend, "the second failure");
+        Assert.Equal(first, host.Sent(Ops.SessionReply)[1].GetProperty("attachments")[0].GetProperty("id").GetString());
+        Assert.Empty(host.Sent(Ops.AttachmentDiscard));
+
+        host.On(Ops.SessionReply, _ => new ReplyResult(AnswerOutcome.Delivered));
+        r.Text = "never mind, short now";
+        r.Send();
+        await Wait.UntilAsync(() => r.StatusMark == ReceiptMark.Check, "delivered");
+        Assert.False(host.Sent(Ops.SessionReply)[2].TryGetProperty("attachments", out _));
+        await Wait.UntilAsync(() => host.Sent(Ops.AttachmentDiscard).Count == 1, "the old reply.md let go");
+        Assert.Equal(first, host.Sent(Ops.AttachmentDiscard)[0].GetProperty("attachment").GetString());
     }
 
     [Fact]
@@ -1576,6 +1801,108 @@ public sealed class CardTests : IAsyncLifetime
         Assert.Equal("Sent, but not confirmed. Check the conversation before sending it again.", r.StatusRoom);
         Assert.Equal("did this land?", r.Text);
         r.Detach();
+    }
+
+    [Theory, InlineData("carry on", ""), InlineData("carry on next", "next"), InlineData("new draft", "new draft")]
+    public async Task A_queued_reply_is_accepted_without_a_delivered_check_and_only_the_sent_draft_is_removed(string draft, string remaining)
+    {
+        host.On(Ops.AttachmentStart, _ => new AttachmentState(1, true));
+        var result = new TaskCompletionSource<ReplyResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(Ops.SessionReply, async _ => await result.Task);
+        var r = new ReplyViewModel(Make.Session() with { Status = SessionStatus.Working }, attach: true, deliveries, connection);
+        try
+        {
+            await r.AddAsync("notes.txt", "text/plain", [1]);
+            r.Text = "carry on";
+            r.Send();
+            await Wait.UntilAsync(() => host.Sent(Ops.SessionReply).Count == 1, "the reply");
+            r.Text = draft;
+            result.SetResult(new ReplyResult(AnswerOutcome.Queued, "unreadable composer"));
+            await Wait.UntilAsync(() => !r.Pending && r.StatusText.Length > 0, "queued acceptance");
+
+            Assert.Equal("queued, will type when the session is ready", r.StatusText);
+            Assert.Equal((true, false, ReceiptMark.None, Tone.Progress), (r.SendRest, r.SendCheck, r.StatusMark, r.StatusTone));
+            Assert.Equal(remaining, r.Text);
+            Assert.Empty(r.Attachments);
+            Assert.False(r.ShowResend);
+            r.Refresh();
+            Assert.Equal(remaining, r.Text);
+            Assert.Single(host.Sent(Ops.SessionReply));
+        }
+        finally { r.Detach(); }
+    }
+
+    [Fact]
+    public async Task A_queued_reply_is_asked_after_with_the_same_request_when_the_session_moves_and_its_line_clears_once_typed()
+    {
+        var calls = 0;
+        host.On(Ops.SessionReply, _ => ++calls == 1 ? new ReplyResult(AnswerOutcome.Queued, null) : calls == 2 ? new ReplyResult(AnswerOutcome.Queued, null) : new ReplyResult(AnswerOutcome.Delivered, null));
+        var working = Make.Session() with { Status = SessionStatus.Working };
+        var r = new ReplyViewModel(working, attach: false, deliveries, connection);
+        try
+        {
+            r.Text = "carry on";
+            r.Send();
+            await Wait.UntilAsync(() => !r.Pending && r.StatusText.Length > 0, "queued acceptance");
+            Assert.Equal("queued, will type when the session is ready", r.StatusText);
+
+            // Unchanged status asks nothing; each change asks once, with the same request and words.
+            r.Update(working, takesFiles: false);
+            Assert.Single(host.Sent(Ops.SessionReply));
+            r.Update(working with { Status = SessionStatus.Idle }, takesFiles: false);
+            await Wait.UntilAsync(() => host.Sent(Ops.SessionReply).Count == 2, "the first recheck");
+            Assert.Equal("queued, will type when the session is ready", r.StatusText);
+            await Task.Delay(100);
+            r.Update(working, takesFiles: false);
+            await Wait.UntilAsync(() => r.StatusText != "queued, will type when the session is ready", "the typed reply");
+
+            var sent = host.Sent(Ops.SessionReply).Select(d => d.Deserialize<ReplyRequest>(ProtocolJson.Options)!).ToList();
+            Assert.Equal(3, sent.Count);
+            Assert.Single(sent.Select(s => s.Request).Distinct());
+            Assert.All(sent, s => Assert.Equal("carry on", s.Text));
+            Assert.Equal((ReceiptMark.Check, Tone.None), (r.StatusMark, r.StatusTone));
+            // Once typed, nothing more is asked.
+            r.Update(working with { Status = SessionStatus.Idle }, takesFiles: false);
+            await Task.Delay(50);
+            Assert.Equal(3, host.Sent(Ops.SessionReply).Count);
+        }
+        finally { r.Detach(); }
+    }
+
+    [Fact]
+    public async Task A_reply_queued_in_an_inbox_is_never_asked_after()
+    {
+        host.On(Ops.SessionReply, _ => new ReplyResult(AnswerOutcome.Queued, "inbox:queued"));
+        var working = Make.Session() with { Status = SessionStatus.Working };
+        var r = new ReplyViewModel(working, attach: false, deliveries, connection);
+        try
+        {
+            r.Text = "carry on";
+            r.Send();
+            await Wait.UntilAsync(() => !r.Pending && r.StatusText.Length > 0, "queued acceptance");
+            r.Update(working with { Status = SessionStatus.Idle }, takesFiles: false);
+            await Task.Delay(50);
+            Assert.Single(host.Sent(Ops.SessionReply));
+        }
+        finally { r.Detach(); }
+    }
+
+    [Theory, InlineData("inbox:queued"), InlineData("inbox:provider-admitted")]
+    public async Task A_reply_queued_in_a_headless_sessions_inbox_says_so_not_that_it_will_type(string reason)
+    {
+        host.On(Ops.SessionReply, _ => new ReplyResult(AnswerOutcome.Queued, reason));
+        var r = new ReplyViewModel(Make.Session() with { Status = SessionStatus.Working }, attach: false, deliveries, connection);
+        try
+        {
+            r.Text = "carry on";
+            r.Send();
+            await Wait.UntilAsync(() => !r.Pending && r.StatusText.Length > 0, "queued acceptance");
+
+            Assert.Equal("queued, delivered to its inbox", r.StatusText);
+            Assert.Equal((ReceiptMark.None, Tone.Progress), (r.StatusMark, r.StatusTone));
+            Assert.Equal("", r.Text);
+        }
+        finally { r.Detach(); }
     }
 
     [Fact]
@@ -2179,6 +2506,15 @@ public sealed class CardTests : IAsyncLifetime
         Assert.Equal("Check the relay.", card.PromptPreview);
     }
 
+    // Owner P1 (Dec 12): the bubble shows the person's words, not the delivery header the host typed before them.
+    [Fact]
+    public void A_delivered_message_shows_its_words_without_the_delivery_header()
+    {
+        var typed = DeliveryEnvelope.Format(new DeliveryHeader("owner:me", "r-1", "u1", DateTimeOffset.UnixEpoch, "urgent", 0), "Ship it now");
+        var card = new SessionCardViewModel(Make.Session() with { Activity = new Activity { UserMessage = typed, TurnCount = 1 } }, Context());
+        Assert.Equal((true, "Ship it now"), (card.HasUserMessage, card.UserMessage));
+    }
+
     [Fact]
     public void A_prompt_from_a_host_that_doesnt_say_who_sent_it_or_from_the_person_keeps_the_bubble()
     {
@@ -2288,6 +2624,8 @@ public sealed class CardTests : IAsyncLifetime
 
         Assert.False(card.Question!.Answerable);
         Assert.Equal("my careful answer", card.OrphanText);
+        // #7004: kept words keep an update from quitting the app.
+        Assert.True(card.HasDraft);
     }
 
     [Fact]

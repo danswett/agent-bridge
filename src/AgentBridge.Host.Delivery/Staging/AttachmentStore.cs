@@ -664,6 +664,14 @@ public static partial class AttachmentFiles
     // Whether a file name is one Stage gives: 32 hex digits, a dash, then the safe name.
     public static bool IsStaged(string fileName) => StagedName().IsMatch(fileName);
 
+    // A staged file's media type, by the extension Name gave it (the file's own bytes for a known format).
+    public static string MimeType(string fileName) => Path.GetExtension(fileName).ToLowerInvariant() switch
+    {
+        ".png" => "image/png", ".jpg" or ".jpeg" => "image/jpeg", ".gif" => "image/gif", ".webp" => "image/webp",
+        ".heic" => "image/heic", ".heif" => "image/heif", ".pdf" => "application/pdf", ".txt" or ".md" or ".log" => "text/plain",
+        ".json" => "application/json", ".csv" => "text/csv", _ => "application/octet-stream",
+    };
+
     [GeneratedRegex(@"^[0-9a-f]{32}-[0-9A-Za-z._-]+$")]
     private static partial Regex StagedName();
 

@@ -12,7 +12,7 @@ internal static class PrResultCi
 {
     const string Repo = "danswett/agent-bridge", Producer = ".github/workflows/pr-result-attest.yml";
     internal static readonly string[] Names = ["plan", "product-complete", "quality-gate",
-        .. from os in new[] { "ubuntu-latest", "windows-latest" } from shard in Enumerable.Range(1, 4) select $"product ({os}, {shard}/4)"];
+        .. from os in new[] { "ubuntu-latest", "windows-latest" } from shard in Enumerable.Range(1, CiPlan.ProductShards(os)) select $"product ({os}, {shard}/{CiPlan.ProductShards(os)})"];
     static string Text(JsonElement value, string name) => value.GetProperty(name).GetString() ?? "";
     static void Require(bool condition) { if (!condition) throw new InvalidDataException("CI result is not proved."); }
     static bool Hash(string value) => Regex.IsMatch(value, @"\A[0-9a-f]{40}\z", RegexOptions.CultureInvariant);
@@ -35,7 +35,7 @@ internal static class PrResultCi
         var rows = execute("git", ["ls-tree", "-r", sha, "-z"]).Split('\0', StringSplitOptions.RemoveEmptyEntries);
         Require(rows.All(row => row.Contains('\t') && !Regex.IsMatch(row[(row.IndexOf('\t') + 1)..], @"[\x00-\x1f\x7f]")));
         var policy = rows.Where(row => Regex.IsMatch(row,
-            @"\t(?:(?:\.github|quality|tools|build|\.config|tests/AgentBridge\.Quality\.Tests)/|src/AgentBridge\.Transport/ProfileFolders\.cs$|.*(?:\.csproj|\.slnx?|\.props|\.targets|global\.json|nuget\.config)$)",
+            @"\t(?:(?:\.github|quality|tools|build|\.config|tests/AgentBridge\.Quality\.Tests)/|src/AgentBridge\.Transport/ProfileFolders\.cs$|src/AgentBridge\.App\.Core/SelfTestShard\.cs$|.*(?:\.csproj|\.slnx?|\.props|\.targets|global\.json|nuget\.config)$)",
             RegexOptions.CultureInvariant)).ToArray();
         Require(policy.Length > 0);
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', policy))));

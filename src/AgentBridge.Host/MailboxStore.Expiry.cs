@@ -31,10 +31,10 @@ internal sealed partial class MailboxStore
         {
             if (journal.Uncertain) { throw new InvalidOperationException("Mailbox journal uncertain; recovery comes first."); }
             // Sampled under the lock: a wait for it may cross a message's deadline.
-            var cutoff = Cutoff();
+            var now = Now();
             var pages = inFlight.GetOrAdd(session, _ => new(StringComparer.Ordinal));
             var own = pages.TryGetValue(page, out var p) ? p : pages[page] = [];
-            var unread = journal.Mailbox(session).Where(e => e.State == "mailboxed" && (!Overdue(e, cutoff) || own.Contains(e.Id) || e.Parts || served?.Contains(e.Id) == true))
+            var unread = journal.Mailbox(session).Where(e => e.State == "mailboxed" && (!Overdue(e, now) || own.Contains(e.Id) || e.Parts || served?.Contains(e.Id) == true))
                 .Select(e => e.Id).ToHashSet();
             var held = ids.Where(unread.Contains).Distinct().ToArray();
             own.UnionWith(held);
@@ -67,32 +67,34 @@ internal sealed partial class MailboxStore
     }
 
     // Journal times are whole milliseconds: one TTL batch per millisecond keeps a summary's Through exact.
-    bool TtlBatchedNow(string session)
+    internal bool TtlBatchedNow(string session)
     {
         var now = DateTimeOffset.FromUnixTimeMilliseconds(time.GetUtcNow().ToUnixTimeMilliseconds());
         return journal.Mailbox(session).Any(e => e.Reason == "ttl" && e.Closed >= now);
     }
 
-    // Owner words never expire; any other unread message is due TTL after host acceptance.
-    static bool Overdue(MailboxEntry e, DateTimeOffset cutoff) => e.Class != "owner" && e.Accepted.RecordedAt <= cutoff;
-    internal bool Overdue(MailboxEntry e) => Overdue(e, Cutoff());
+    // #6415: only what MessageRetention lets expire is ever due, at its own TTL capped by the host setting; reliable words never.
+    bool Overdue(MailboxEntry e, DateTimeOffset now) => Due(e.Class, e.Accepted.Header.Priority, e.Accepted.RecordedAt, now);
+    bool Due(string senderClass, string? priority, DateTimeOffset accepted, DateTimeOffset now) => MessageRetention.Ttl(senderClass, priority) is { } ttl &&
+        accepted <= now - TimeSpan.FromMinutes(Math.Min(ttl.TotalMinutes, caps.TtlMinutes));
+    internal bool Overdue(MailboxEntry e) => Overdue(e, Now());
 
-    DateTimeOffset Cutoff()
+    DateTimeOffset Now()
     {
         // At most the 7-day blob retention, so an expired body is still there for a person's show.
         if (caps.TtlMinutes is < 1 or > MessageDeliverySettings.MaxTtlMinutes) { throw new InvalidOperationException("Mailbox TTL is out of range."); }
-        return time.GetUtcNow() - TimeSpan.FromMinutes(caps.TtlMinutes);
+        return time.GetUtcNow();
     }
 
-    // Run at ring, at read and by the sweep. Unread agent and system messages, urgent included, expire TTL
-    // after host acceptance as one committed batch. Owner words, read messages and messages mid-parts never expire.
+    // Run at ring, at read and by the sweep. Unread expiring messages (an agent's fyi notice) expire TTL after host
+    // acceptance as one committed batch. Reliable words, read messages and messages mid-parts never expire.
     internal int Expire(string session) => Expire(session, () => new HashSet<Guid>(), out _);
     internal int Expire(string session, Func<IReadOnlySet<Guid>> served, out bool deferred)
     {
         lock (sessions.GetOrAdd(session, _ => new()))
         {
-            var cutoff = Cutoff();
-            var due = journal.Mailbox(session).Where(e => e.State == "mailboxed" && Overdue(e, cutoff) && !e.Parts && !Held(session, e.Id))
+            var now = Now();
+            var due = journal.Mailbox(session).Where(e => e.State == "mailboxed" && Overdue(e, now) && !e.Parts && !Held(session, e.Id))
                 .ExceptBy((Served?.Invoke(session) ?? new HashSet<Guid>()).ToArray().Concat(served()), e => e.Id).Select(e => new MailboxChange(e.Id, "dropped", "ttl")).ToArray();
             if ((deferred = due.Length > 0 && TtlBatchedNow(session)) || due.Length == 0) { return 0; }
             journal.CommitMailbox(session, due);

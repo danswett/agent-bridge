@@ -71,7 +71,9 @@ public static class StatusRules
     public static StatusLine For(Session s)
     {
         var line = Pick(s);
-        if (s.QueueDeferral is { Reason: "composerNotEmpty", DraftBlocked: true })
+        if (s.QueueDeferral?.LaneError is not null)
+        { line = line with { Facts = [.. line.Facts, "Delivery lane parked; clear the input box at the machine"] }; }
+        else if (s.QueueDeferral is { Reason: "composerNotEmpty", DraftBlocked: true })
         { line = line with { Facts = [.. line.Facts, "Queue blocked by a draft in the input box"] }; }
         // Driven: the agent's tone, except over rules 10-12 (#800), which keep theirs (the PWA's too).
         return s.Driver == DriverKind.Agent ? line with { Driven = true, Tone = line.Rule is SignIn or Error or NotResponding ? line.Tone : StatusTone.Agent } : line;

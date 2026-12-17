@@ -5,11 +5,25 @@ public sealed class AgentPolicyTests
 {
     static HostSettings Parse(string json) => HostSettings.Parse(json, "config.json").Settings;
 
+    // Phase 1 (owner, Dec 13): a stated switch always stands; with restrictions on, an unstated one is off.
+    [Theory]
+    [InlineData("""{ "version": 1, "agents": { "chiefRole": "chief" } }""", true, true)]
+    [InlineData("""{ "version": 1, "agents": { "enabled": false } }""", false, true)]
+    [InlineData("""{ "version": 1, "agents": { "launch": { "enabled": false } } }""", true, false)]
+    [InlineData("""{ "version": 1, "agents": { "restrictions": "on" } }""", false, false)]
+    public void Unstated_agent_switches_are_on_in_phase_1_and_a_persons_stated_value_stands(string json, bool enabled, bool launch)
+    {
+        var s = Parse(json);
+        Assert.Equal((enabled, launch), (s.Agents.Enabled, s.Agents.LaunchEnabled));
+    }
+
+    // Phase 1 (owner, Dec 13): no agents section, or no config at all, is agents and launch on; every grant stays off.
     [Fact]
-    public void An_absent_agents_section_turns_agents_off_with_the_default_limits()
+    public void An_absent_agents_section_turns_agents_and_launch_on_with_every_grant_off_and_the_default_limits()
     {
         var s = Parse("""{ "version": 1 }""");
-        Assert.False(s.Agents.Enabled);
+        Assert.True(s.Agents.Enabled && s.Agents.LaunchEnabled);
+        Assert.Equal(AgentPolicy.Default, HostSettings.Load(Path.Combine(Path.GetTempPath(), "ab-none-" + Guid.NewGuid().ToString("N"))).Item1.Agents);
         Assert.Equal(AgentInboundPolicy.Off, s.Agents.InboundLocal);
         Assert.Equal(AgentInboundPolicy.Off, s.Agents.InboundRemote);
         Assert.False(s.Agents.OutboundRemote);
@@ -66,6 +80,22 @@ public sealed class AgentPolicyTests
         Assert.Equal(["private"], a.ExcludedWorkspaces);
         Assert.Equal((2, 4, 20), (a.Limits.MaxDepth, a.Limits.PerPairPerMinute, a.Limits.ConversationMessages));
         Assert.Equal("none", a.Label);
+    }
+
+    // #6860: agents.chiefRole is one person-set coordinator role name; absent or invalid, nobody is the Chief.
+    [Fact]
+    public void The_chief_role_is_one_valid_role_name_or_nobody()
+    {
+        Assert.Null(Parse("""{ "agents": { "enabled": true } }""").Agents.ChiefRole);
+        var set = Parse("""{ "agents": { "enabled": true, "chiefRole": "chief" } }""");
+        Assert.Empty(set.AgentsProblems);
+        Assert.Equal("chief", set.Agents.ChiefRole);
+        foreach (var bad in new[] { "\"a b\"", "\"\"", "[\"chief\"]", "1", "null", "\"" + new string('a', 65) + "\"" })
+        {
+            var s = Parse("{ \"agents\": { \"enabled\": true, \"chiefRole\": " + bad + " } }");
+            Assert.NotEmpty(s.AgentsProblems);
+            Assert.Null(s.Agents.ChiefRole);
+        }
     }
 
     [Fact]

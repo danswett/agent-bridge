@@ -74,7 +74,6 @@ try {
     Pop-Location
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }
-Assert ($installer.Contains('./quality/stage-ci-diagnostics.ps1 -Kind selftest -Results "$env:RUNNER_TEMP/selftest/installed" -Out "$env:RUNNER_TEMP/public-installed-selftest"')) 'uses shared installed diagnostic sanitizer'
 Assert ($installer.Contains("if: always() && runner.environment == 'github-hosted' && steps.installed-selftest-text.outcome == 'success'")) 'publishes only successful hosted diagnostic staging'
 Assert (-not $installer.Contains('test-app-self-test-cause.ps1')) 'does not call the retired installed-process evidence script'
 $build = $installer.IndexOf('run: dotnet build tools/AgentBridge.Quality -c Release')

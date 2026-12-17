@@ -14,11 +14,10 @@ public interface IMcpCalls
 }
 
 // The tools, with agent-ha-bridge's names and the results mcp/src/tools.mjs gives, over one host's pipe. Arguments arrive already
-// validated (the server does that, PR7b); nothing here widens what the host allows, and only send reaches another machine, by the host's own agent.send.
+// validated (the server does that, PR7b); nothing here widens what the host allows. Only send, and a launch pinned to another machine,
+// reach another machine, by the host's own agent.send and grantless remote launch route.
 public static class McpTools
 {
-    static readonly string[] LaunchSettings = ["agent", "workspace", "profile", "resume", "model", "effort", "context", "permissions", "role"];
-    const string DefaultWorkerRole = "default";
     const int Remembered = 200;
 
     static JsonNode? Node(JsonElement element) => element.ValueKind is JsonValueKind.Undefined ? null : JsonNode.Parse(element.GetRawText());
@@ -99,7 +98,7 @@ public static class McpTools
         return result;
     }
 
-    // Reads one session. With since (what reply returned) the answer is done only once the turn marker has moved and the session is no
+    // Reads one session. With since (what an earlier read returned) the answer is done only once the turn marker has moved and the session is no
     // longer working, so a stale answer is never handed back as the reply.
     public static async Task<JsonObject> ReadSessionAsync(IMcpCalls host, string id, string? since, double waitSeconds, Func<TimeSpan, Task>? sleep = null, CancellationToken ct = default)
     {
@@ -128,42 +127,27 @@ public static class McpTools
         }
     }
 
-    public static async Task<JsonObject> ReplyAsync(IMcpCalls host, string id, string text, CancellationToken ct = default)
-    {
-        var before = Node(await host.CallAsync("session.get", new { id }, ct: ct));
-        if (before is not JsonObject b || b["missing"] is not null) { return new JsonObject { ["id"] = id, ["outcome"] = "refused", ["reason"] = "No such session." }; }
-        var sent = Encoding.UTF8.GetByteCount(text);
-        var since = TurnMarker(b);
-        JsonObject? result;
-        try { result = Node(await host.CallAsync("session.reply", new { id, request = Guid.NewGuid().ToString(), text }, ct: ct))?.AsObject(); }
-        catch (McpToolException e)
-        {
-            // A timeout leaves the reply possibly delivered: say so, with since, rather than throwing.
-            return e.Kind == McpFailure.Unavailable
-                ? new JsonObject { ["id"] = id, ["outcome"] = "unknown", ["reason"] = e.Message, ["sent"] = sent, ["since"] = since }
-                : new JsonObject { ["id"] = id, ["outcome"] = "refused", ["reason"] = e.Message, ["sent"] = sent };
-        }
-        var outcome = result?["outcome"] is JsonValue o && o.TryGetValue<string>(out var ov) ? ov : null;
-        var answer = new JsonObject { ["id"] = id, ["outcome"] = outcome };
-        if (result?["reason"] is JsonValue r && r.TryGetValue<string>(out var reason) && reason.Length > 0) { answer["reason"] = reason; }
-        answer["sent"] = sent;
-        if (outcome != "refused") { answer["since"] = since; }
-        return answer;
-    }
-
     const string NoGrant = "00000000-0000-0000-0000-000000000000";
-    // Ends a session the host's own launch record shows an agent started (#4286), by the host's fleet.end with no grant. Thin on purpose:
-    // every rule (provenance, own session, unpushed work, kill switch) is the host's. A lost answer is "unknown": resend the SAME request.
-    public static async Task<JsonObject> EndAsync(IMcpCalls host, string id, string? request, CancellationToken ct = default)
+    // Ends a session by the host's fleet.end with no grant (#4286; owner, Dec 15: any session, on this or another of the account's machines,
+    // a working one only with force). Thin on purpose: every rule (own session, working, kill switch) is the host's, and a machine pin is
+    // the host's remote route, as fleet end --target. A lost answer is "unknown": resend the SAME request.
+    public static async Task<JsonObject> EndAsync(IMcpCalls host, string id, string? request, CancellationToken ct = default, string? machine = null, bool force = false)
     {
         request ??= Guid.NewGuid().ToString();
         JsonObject? receipt;
-        try { receipt = Node(await host.CallAsync("fleet.end", new { version = 1, request, grant = NoGrant, session = id }, ct: ct))?.AsObject(); }
+        var data = new JsonObject { ["version"] = 1, ["request"] = request, ["grant"] = NoGrant, ["session"] = id };
+        if (machine is not null) { data["target"] = machine; }
+        if (force) { data["force"] = true; }
+        // A remote end may wait on the far host's answer, as fleet end does.
+        try { receipt = Node(await host.CallAsync("fleet.end", data, machine is null ? null : TimeSpan.FromSeconds(45), ct))?.AsObject(); }
         catch (McpToolException e)
         {
             return new JsonObject { ["id"] = id, ["request"] = request, ["outcome"] = e.Kind == McpFailure.Unavailable ? "unknown" : "refused", ["reason"] = e.Message };
         }
-        var answer = new JsonObject { ["id"] = id, ["request"] = request, ["outcome"] = receipt?["outcome"]?.DeepClone() };
+        // The host's unconfirmed (a lost or late answer, here or from the far host) is the tool's "unknown": resend the SAME request.
+        var outcome = (string?)receipt?["outcome"];
+        var answer = new JsonObject { ["id"] = id, ["request"] = request, ["outcome"] = outcome == "unconfirmed" ? "unknown" : outcome };
+        if (machine is not null) { answer["machine"] = machine; }
         if (receipt?["reason"] is JsonValue r && r.TryGetValue<string>(out var reason) && reason.Length > 0) { answer["reason"] = reason; }
         return answer;
     }
@@ -179,29 +163,94 @@ public static class McpTools
             if (results.Count > Remembered) { results.RemoveAt(0); }
         }
 
-        public JsonObject Read(string request) => results.TryGetValue(request, out var r) ? r.DeepClone().AsObject()
-            : new JsonObject { ["status"] = "unknown", ["reason"] = "No launch with that request id was made through this server." };
+        public JsonObject Read(string request, string? machine = null) =>
+            results.TryGetValue(request, out var r) && (machine is null || (string?)r["machine"] == machine) ? r.DeepClone().AsObject()
+            : new JsonObject { ["status"] = "unknown", ["reason"] = machine is null ? "No launch with that request id was made through this server."
+                : "No launch with that request id was made through this server to that machine." };
     }
 
-    public static async Task<JsonObject> LaunchAsync(IMcpCalls host, LaunchLedger ledger, JsonObject options, CancellationToken ct = default)
+    public static async Task<JsonObject> LaunchAsync(IMcpCalls host, LaunchLedger ledger, JsonObject options, CancellationToken ct = default,
+        FleetRoleLaunch? role = null, TimeProvider? time = null)
     {
         var request = options["request"] is JsonValue rq && rq.TryGetValue<string>(out var key) && key.Length > 0 ? key : Guid.NewGuid().ToString();
-        var data = new JsonObject { ["request"] = request };
-        foreach (var setting in LaunchSettings)
+        // Keep legacy MCP request keys stable across reconnects; the native route requires a UUID.
+        var id = Guid.TryParseExact(request, "D", out var uuid) && uuid != Guid.Empty ? uuid : AgentPipeLaunch.LaunchId("mcp", request);
+        var permissions = (string?)options["permissions"] switch { null or "Ask permission" => "ask", "Allow all" => "allowAll", var p => p };
+        // #6071 (N9): the role class's brief goes first; refused before anything is sent when the two together are too long.
+        var (prompt, tooLong) = FleetRoleCatalog.WithBrief(role, (string?)options["prompt"]);
+        if (tooLong is not null) { throw new McpToolException(tooLong, McpFailure.Refused); }
+        var machine = (string?)options["machine"];
+        // Owner (Dec 14): headless as fleet launch --headless. Its ACP runtime applies only the model, so effort or context (given or from a role)
+        // is refused here with the CLI's words; the host checks the rest (copilot, a plain workspace, agents.headless.copilot).
+        var headless = options["headless"] is JsonValue hv && hv.TryGetValue<bool>(out var on) && on;
+        var (effort, context) = role is null ? ((string?)options["effort"], (string?)options["context"]) : (role.Effort, role.Context);
+        if (headless && (effort is not null || context is not null))
+        { throw new McpToolException("refused: headless takes no effort or context yet (its ACP runtime applies only the model); drop them, or pick a role entry without them", McpFailure.Refused); }
+        // A machine pin is another device of this account: the host's grantless remote route, as fleet launch --target (G9c2).
+        var data = new FleetLaunchInput(1, id, Guid.Empty, (string?)options["name"] ?? $"MCP {id:D}",
+            (string?)options["workspace"] ?? "", (string)options["agent"]!, Target: machine, Model: role is null ? (string?)options["model"] : role.Model,
+            LaunchProfile: (string?)options["profile"], Effort: effort, Context: context, Permissions: permissions, Prompt: prompt,
+            DisplayRole: role?.Kind, Headless: headless ? true : null, Resume: (string?)options["resume"]);
+        var answer = new JsonObject { ["request"] = request, ["launch_request"] = id.ToString("D"), ["registered"] = false };
+        if (machine is not null) { answer["machine"] = machine; }
+        FleetLaunchReceipt Read(JsonElement wire)
         {
-            var value = options[setting];
-            if (setting == "role" && !options.ContainsKey("role")) { value = DefaultWorkerRole; }
-            if (value is null) { continue; }
-            if (setting == "permissions" && value is JsonValue pv && pv.TryGetValue<string>(out var perm)) { value = perm switch { "Ask permission" => "ask", "Allow all" => "allowAll", _ => perm }; }
-            data[setting] = value.DeepClone();
+            if (wire.ValueKind != JsonValueKind.Object || !wire.TryGetProperty("grant", out _)
+                || !wire.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object
+                || !result.TryGetProperty("outcome", out var outcome) || outcome.ValueKind != JsonValueKind.String)
+            { throw new JsonException("Missing native launch outcome."); }
+            var receipt = wire.Deserialize<FleetLaunchReceipt>(ProtocolJson.Options);
+            if (receipt?.Result is null || receipt.Request != id || receipt.Grant != Guid.Empty)
+            { throw new JsonException("Invalid native launch receipt."); }
+            return receipt;
         }
-        if (options["prompt"] is JsonValue p && p.TryGetValue<string>(out var prompt) && prompt.Length > 0) { data["prompt"] = prompt; }
-        JsonNode? result;
-        try { result = Node(await host.CallAsync("session.launch", data, ct: ct)); }
-        catch (McpToolException e) when (e.Kind == McpFailure.Refused) { result = new JsonObject { ["outcome"] = "refused", ["reason"] = e.Message }; }
-        var answer = new JsonObject { ["request"] = request, ["outcome"] = result?["outcome"]?.DeepClone() };
-        if (result?["reason"] is JsonValue r && r.TryGetValue<string>(out var reason) && reason.Length > 0) { answer["reason"] = reason; }
-        if (result?["session"] is { } session) { answer["session"] = session.DeepClone(); }
+        void Apply(FleetLaunchReceipt receipt)
+        {
+            answer.Remove("reason");
+            answer["outcome"] = receipt.Result!.Outcome.ToString().ToLowerInvariant();
+            answer["registered"] = receipt.Registered;
+            answer["permissions"] = receipt.Permissions;
+            // #7524: on a started, registered launch the audit reason is a note that its proof is pending, not a refusal.
+            if (receipt.Registered && receipt.Reason == FleetGrantLaunch.AuditPending) { answer["audit"] = "pending"; }
+            else if ((receipt.Reason ?? receipt.Result.Reason) is { } reason) { answer["reason"] = reason; }
+            if (receipt.Result.Session is { } session) { answer["session"] = session; }
+        }
+        try
+        {
+            // Held for the host's real answer, as fleet launch holds it (local or remote): the host answers within its own queue, ready and
+            // registration waits, while the 15-second pipe default read a slow start (a host just restarted, a headless keeper warming up)
+            // as unconfirmed (Chief, Dec 15).
+            Apply(Read(await host.CallAsync(LaunchProtocol.Launch, data, Lite.FleetRemoteLaunchSender.CallerWait, ct)));
+        }
+        catch (McpToolException e)
+        {
+            answer["outcome"] = e.Kind == McpFailure.Refused ? "refused" : "unconfirmed";
+            answer["reason"] = e.Message;
+        }
+        catch (JsonException)
+        {
+            answer["outcome"] = "unconfirmed";
+            answer["reason"] = "Invalid native launch receipt; the session may have started. Do not retry with a new request.";
+        }
+        // Unconfirmed only for a true unknown: ask once by this request id, as fleet launch does, for up to FollowWait. A watch never launches;
+        // it answers when the host's record settles. Started (registered), failed, or the launch's own recorded refusal (no reason code) is
+        // that launch's outcome; anything else, the watch's own refusal included, leaves it unconfirmed.
+        if ((string?)answer["outcome"] == "unconfirmed")
+        {
+            try
+            {
+                var until = (time ?? TimeProvider.System).GetUtcNow() + FleetLaunchCommands.FollowWait;
+                var watched = Read(await host.CallAsync(FleetLaunchCommands.WatchOp, data with { WatchUntil = until },
+                    FleetLaunchCommands.FollowWait + Lite.FleetRemoteLaunchSender.RequestWait, ct));
+                if (watched.Result!.Outcome == LaunchOutcome.Started && watched.Registered || watched.Result.Outcome == LaunchOutcome.Failed
+                    || watched.Result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Busy && watched.Reason is null)
+                { Apply(watched); }
+                // #7799: still queueing or starting on its machine. Said so, so the agent follows it by this id and never launches it again under a new one.
+                else if (watched.Reason == Delivery.Launch.LaunchService.StartingCode)
+                { answer["reason"] = "starting: the launch is still starting on its machine; call again with the same request to follow it, never a new one"; }
+            }
+            catch (Exception e) when (e is McpToolException or JsonException) { }
+        }
         ledger.Remember(request, answer);
         return answer;
     }
@@ -209,16 +258,19 @@ public static class McpTools
     // #5882: a message to a session on one of this person's machines, this one or another, through the local host's agent.send. The host
     // signs it as this session's credential, judges the target by the same-person rule (#5881) and audits it; every rule and code is the
     // host's. The common mapper preserves its evidence; MCP stays single-attempt so a caller timeout cannot leave a retry running.
-    public static async Task<JsonObject> SendAsync(IMcpCalls host, string? machine, string session, string text, CancellationToken ct = default,
-        string priority = "normal", string? reason = null, bool expectsReply = false)
+    public static async Task<JsonObject> SendAsync(IMcpCalls host, string? machine, string? session, string text, CancellationToken ct = default,
+        string priority = "normal", string? reason = null, bool expectsReply = false, string? role = null)
     {
-        var byId = machine is null || expectsReply || session.Length != 29;
+        // By role (R2, #6866) the target is the role's seat holder, resolved like an ID; the typed send checks the role.
+        var byId = role is not null || machine is null || expectsReply || session!.Length != 29;
         using var error = new StringWriter();
-        var result = await SendCommands.ExecuteAsync(new(machine, byId ? null : session, byId ? session : null, text, priority, reason, expectsReply),
+        var result = await SendCommands.ExecuteAsync(role is not null ? new(machine, null, null, text, priority, reason, expectsReply, Role: role)
+            : new(machine, byId ? null : session, byId ? session : null, text, priority, reason, expectsReply),
             "", "default", null, CallAsync, error, ct: ct, retryBusy: false);
         var answer = JsonSerializer.SerializeToNode(result.Reply, ProtocolJson.Options)!.AsObject();
         answer["machine"] = machine;
         answer["session_id"] = session;
+        if (role is not null) { answer["role"] = role; }
         answer["exit_code"] = result.Exit;
         if (error.GetStringBuilder().Length > 0) { answer["reason"] = error.ToString().TrimEnd(); }
         return answer;
@@ -238,4 +290,19 @@ public static class McpTools
 
     public static async Task<JsonObject> UsageAsync(IMcpCalls host, CancellationToken ct = default) =>
         Node(await host.CallAsync("usage.get", new { }, ct: ct))?.AsObject() ?? [];
+
+    // An exact native fleet name, as sessions find --name: every fleet.list page, live current rows only. Names never route.
+    public static async Task<JsonObject> FindNameAsync(IMcpCalls host, string name, string? machine, CancellationToken ct = default)
+    {
+        List<JsonElement> found;
+        try { found = await SessionsFindCommands.FindNameAsync((op, data) => host.CallAsync(op, data, ct: ct), name, machine); }
+        catch (Exception e) when (e is AgentBridge.Local.HostErrorException or InvalidDataException or KeyNotFoundException or InvalidOperationException or FormatException)
+        { throw new McpToolException(e.Message, McpFailure.Refused); }
+        return found.Count switch
+        {
+            0 => new JsonObject { ["result"] = "notFound" },
+            1 => new JsonObject { ["result"] = "found", ["session"] = Node(found[0]) },
+            _ => new JsonObject { ["result"] = "ambiguous", ["candidates"] = new JsonArray([.. found.Select(Node)]) },
+        };
+    }
 }

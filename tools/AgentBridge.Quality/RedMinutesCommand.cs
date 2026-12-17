@@ -63,6 +63,7 @@ static class RedMinutesCommand
                 _ => throw new FormatException("Run snapshot must be an array or run object.")
             };
             var done = new List<(DateTimeOffset At, string Conclusion, string? Sha, string? Url)>();
+            var ids = new List<long?>();
             foreach (var run in runs)
             {
                 if (run.ValueKind != JsonValueKind.Object || !run.TryGetProperty("conclusion", out _))
@@ -72,7 +73,10 @@ static class RedMinutesCommand
                 if (!run.TryGetProperty("updated_at", out var at))
                     throw new FormatException("Finished red/success runs require updated_at.");
                 done.Add((Clock(at), conclusion, Text(run, "head_sha"), Text(run, "html_url")));
+                ids.Add(run.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number && id.TryGetInt64(out var n) ? n : null);
             }
+            // Main's CI runs finish in any order: a run that finished after a newer one (by id) never set main's state (as RevertCulprit).
+            done = done.Where((r, i) => ids[i] is not { } mine || !done.Where((_, j) => ids[j] > mine).Any(newer => newer.At <= r.At)).ToList();
             var spells = GetSpells(done, now);
             var start = now.AddHours(-hours);
             var hourly = new double[hours];
