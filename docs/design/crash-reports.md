@@ -182,7 +182,8 @@ offered first; the host's waits for a later start.
 and leaves the host a note in the runtime's `agent-bridge-hook-failures` folder ([host-hooks.md](../host-hooks.md)):
 the hook's release and the exception's type name, nothing else, in one of three fixed slots. The host's hook intake reads
 each note (strictly, at most 1 KiB, never through a link or a linked folder), removes it, fit or not, and journals it as `HookFailed`,
-whose release and type the journal keeps only from its closed sets. `host.crashes` carries it like a host crash, and
+whose release and type the journal keeps only from its closed sets. The same release and type is journaled once in ten minutes;
+repeats inside that window are removed unjournaled, so a hook failing on every event cannot fill the journal (#7449). `host.crashes` carries it like a host crash, and
 the app offers it the same way, as "The Slipgates agent hook failed" with `Component: "hook"`. No hook uploads.
 
 ## Opt-in and automatic send

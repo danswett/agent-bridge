@@ -445,14 +445,32 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
                     var read = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
                     if (SpoolContract.ParseFailure(bytes.AsSpan(0, read)) is { } failure)
                     {
-                        journal.Record(JournalContract.Draft(JournalKind.HookFailed, JournalOutcome.Failed, version: failure.Version,
-                            exception: new JournalException(failure.Type, [])));
+                        var draft = JournalContract.Draft(JournalKind.HookFailed, JournalOutcome.Failed, version: failure.Version,
+                            exception: new JournalException(failure.Type, []));
+                        if (FirstHookFailure(JournalContract.Fit(draft) ?? draft)) { journal.Record(draft); }
                     }
                 }
                 File.Delete(note);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
+    }
+
+    // #7449: a hook that fails on every event would fill the journal with the same HookFailed. Each
+    // failure, by the release and type the journal keeps, is journaled once a window; its repeats
+    // are dropped (the entry has no count to carry them in). Kept in memory, for a few at most.
+    internal static readonly TimeSpan HookFailureWindow = TimeSpan.FromMinutes(10);
+    internal const int MaxHookFailureKeys = 64;
+    readonly Dictionary<string, DateTimeOffset> _hookFailures = new(StringComparer.Ordinal);
+
+    bool FirstHookFailure(JournalEntry fit)
+    {
+        var now = _time.GetUtcNow();
+        var key = $"{fit.Version}|{fit.Exception?.Type}";
+        if (_hookFailures.TryGetValue(key, out var since) && now - since < HookFailureWindow && now >= since) { return false; }
+        _hookFailures[key] = now;
+        if (_hookFailures.Count > MaxHookFailureKeys) { _hookFailures.Remove(_hookFailures.MinBy(p => p.Value).Key); }
+        return true;
     }
 
     void StandBack(string why, bool daemon = true)
