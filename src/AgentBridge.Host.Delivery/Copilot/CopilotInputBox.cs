@@ -22,11 +22,12 @@ namespace AgentBridge.Host.Delivery.Copilot;
 //     while empty in shell mode, "@ files · # issues" while it holds text, and first, in vim
 //     mode, "-- NORMAL --" or "-- INSERT --" (`Zlt`/`XDn`). In vim's normal mode typed keys are
 //     commands, and a paste is swallowed.
+//   * Under the idle footer an empty box may draw the CLI's hint in place of words (Hint).
 public sealed record CopilotInputBox(IReadOnlyList<ScreenRow> Rows, string Content)
 {
     public bool Empty => Content.Length == 0;
     public int ViewportHeight { get; init; }
-    // What an empty box drew under the idle footer: the CLI's own hint, which typed words must replace before an Enter.
+    // What an empty box drew under the idle footer: the CLI's own hint, which the box must read back replaced by the typed words before an Enter.
     public string Hint { get; init; } = "";
 }
 
@@ -113,8 +114,9 @@ public static partial class CopilotInputBoxReader
         }
         // An idle footer lists the commands only while the box is empty (`rDo`; 1.0.128 draws "@ files" for words or a single space,
         // seen live), so text drawn under it is the CLI's own hint, not words (an idle 1.0.127 box read 72 minutes as a draft, Dec 16).
-        // The keys still hold the box's rows as drawn, and an Enter after them needs the hint's words gone (HintGone).
-        var hint = !box.Empty && !working && Has(footer, "/ commands");
+        // Only one line under a footer with no "@ files" or "# issues" part counts; a torn redraw can still show a draft under the old
+        // footer, so a reply typed over a hint gets its Enter only once the box reads back exactly its words (InjectHandoffAsync).
+        var hint = !box.Empty && !working && box.Rows.Count == 3 && Has(footer, "/ commands") && !Has(footer, "@ files") && !Has(footer, "# issues");
         if (!box.Empty && !hint)
         {
             return (null, AgentBridge.Protocol.ReplyReasons.Draft(box.Content, Shown(box.Content)), true, state);
@@ -193,11 +195,6 @@ public static partial class CopilotInputBoxReader
     // Whether the window is under 80 columns (`V5.compact`), measured by the box's own bottom
     // edge, which spans the frame.
     public static bool Narrow(CopilotInputBox box) => box.Rows[^1].Text.TrimEnd().Length < CompactWidth;
-
-    // Before an Enter into a box read empty under its hint: the rows that drew the hint no longer hold its words, so a box the
-    // footer misread with words in it sends nothing. A reply holding the hint's words is refused too, never sent with them.
-    public static ScreenRowCheck[] HintGone(CopilotInputBox box) => box.Hint.Length == 0 ? [] :
-        [.. box.Rows.Skip(1).SkipLast(1).Select(r => new ScreenRowCheck(r.Row, ScreenCheck.WithNone, [.. box.Hint.Split('\n').Select(l => l.Trim(' ')).Where(l => l.Length > 0)]))];
 
     // What a handoff may type and still read back (#6110): Copilot CLI 1.0.122 shows at most max(3, (height - 4) / 2) input
     // lines (`Ne`) and scrolls the rest out of a box still drawn whole, each line wrapped after its last space that fits, with

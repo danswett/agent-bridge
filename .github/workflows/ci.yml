@@ -415,6 +415,23 @@ jobs:
         run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q --disable-build-servers
       - name: The catalog is complete
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll check
+      # The merge rule's static rules (quality/README.md, "plan job"), on merge-rule's own facts: main's current quality/merge-rule.yml (never
+      # this tree's, so a pull request can't loosen its own check, and a grant that lands on main counts on a rerun) and GitHub's compare of
+      # main...head. A size_cap failure fails here in a minute, not only in merge-rule's status; outcome_guard only warns, as the description
+      # can satisfy it; a failed read only warns, as merge-rule stays the gate. Both reads need only contents: read.
+      - name: Merge rule's static rules (size cap, paired test)
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+        timeout-minutes: 2
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll merge-rule-static --repository "$env:GITHUB_REPOSITORY" --pr "$env:PR" --head-sha "$env:HEAD_SHA"
+      # Native repository guards (quality/README.md, "Repository guards"): file checks that once failed product shards 15+ min in.
+      - name: Repository guards
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll repo-guards
       # Fleet machine names in the lines this change adds (Chief rule, Dec 15): a minute in, with each file:line, not in a
       # product shard 20 minutes later; a main push doesn't select the machine-name tests at all. Those tests stay the backstop.
       - name: No fleet machine names in this change
@@ -569,6 +586,9 @@ jobs:
     # Cancels the earlier main-push runs plan's main-coalesce step listed, each read again first: one that is no first-attempt
     # main push still going, or whose product shards have left the queue since, is left alone. Its own job, so plan's token stays
     # read-only. Never part of the verdict: outside quality-gate's needs, and every failure only warns.
+    # It stays hosted, whatever AB_CI_MAIN_LINUX says: its actions: write token can cancel, re-run and dispatch runs, and a write
+    # token never runs on a reused machine that has run pull-request code (ab-ci-linux has; turning AB_CI_LINUX_PRODUCT off
+    # cleans no history). Dec 17: it waited 10-25 minutes for a hosted runner; the cure is fewer jobs in that queue, not this.
     needs: plan
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.coalesce != ''
     runs-on: ubuntu-latest
@@ -827,12 +847,16 @@ jobs:
           - { os: ubuntu-latest, shard: 9 }
     # Main and PR pool labels stay disjoint even without inventory admission, so PR work cannot take main's control runners.
     # Same-repo PR Windows shards need AB_CI_PR_SHARDS: with AB_CI_RUNNER_POOLS, the shards admitted to idle ab-ci-pr runners; without, 8-9.
-    # Linux stays hosted until its independently gated pool has been qualified.
+    # Linux stays hosted until its independently gated pool has been qualified: AB_CI_LINUX_PRODUCT, which alone admits a pull
+    # request's Ubuntu shards. AB_CI_MAIN_LINUX true gives a main push its AB_CI_MAIN_PUSH_LINUX_SHARDS list without it (Dec 17:
+    # with AB_CI_LINUX_PRODUCT off for #7594, main's Ubuntu shards queued 10-25 minutes on hosted while ab-ci-linux sat idle).
     # A release dispatch on main with use_ab_ci (the routing guard's one alternative) queues every Windows shard for the release pool
     # (ab-ci-release), unadmitted, only while AB_CI_SELF_HOSTED is on; its Linux stays hosted except the shards listed in
     # AB_CI_RELEASE_LINUX_SHARDS, which queue for the release pool's Linux runners (never shard 1).
     # A main push also takes the shards listed in AB_CI_MAIN_PUSH_SHARDS (Windows) and AB_CI_MAIN_PUSH_LINUX_SHARDS (Linux); a spilled one (plan's main-spill) takes no self-hosted Windows slot at all.
-    runs-on: ${{ ((matrix.os == 'ubuntu-latest' && vars.AB_CI_LINUX_PRODUCT == 'true' && github.event_name != 'workflow_dispatch' && matrix.shard != '1' && (contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_PUSH_LINUX_SHARDS || ''), format(',{0},', matrix.shard)))) || (matrix.os == 'ubuntu-latest' && matrix.shard != '1' && contains(format(',{0},', github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' && vars.AB_CI_RELEASE_LINUX_SHARDS || ''), format(',{0},', matrix.shard))) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' || github.event_name != 'workflow_dispatch' && (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9'))) && (needs.plan.outputs.main-spill != 'true' && (vars.AB_CI_RUNNER_POOLS != 'true' || github.event_name == 'workflow_dispatch' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS || ''), format(',{0},', matrix.shard)))))) && ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && fromJSON(matrix.os == 'ubuntu-latest' && (github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || github.event_name == 'push' && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || github.event_name == 'workflow_dispatch' && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
+    # With AB_CI_MAIN_SHARD_LABEL true and that Windows list set, those shards also need the ab-ci-main-shard label: an ab-ci-main runner
+    # without it is left to plan, product-complete and quality-gate (Dec 16: 6 of 6 ran shards while 7 plans queued 8-33 min).
+    runs-on: ${{ ((matrix.os == 'ubuntu-latest' && github.event_name != 'workflow_dispatch' && matrix.shard != '1' && (vars.AB_CI_LINUX_PRODUCT == 'true' && contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || (vars.AB_CI_LINUX_PRODUCT == 'true' || vars.AB_CI_MAIN_LINUX == 'true') && contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_PUSH_LINUX_SHARDS || ''), format(',{0},', matrix.shard)))) || (matrix.os == 'ubuntu-latest' && matrix.shard != '1' && contains(format(',{0},', github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' && vars.AB_CI_RELEASE_LINUX_SHARDS || ''), format(',{0},', matrix.shard))) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' || github.event_name != 'workflow_dispatch' && (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9'))) && (needs.plan.outputs.main-spill != 'true' && (vars.AB_CI_RUNNER_POOLS != 'true' || github.event_name == 'workflow_dispatch' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS || ''), format(',{0},', matrix.shard)))))) && ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && fromJSON(matrix.os == 'ubuntu-latest' && (github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || github.event_name == 'push' && (vars.AB_CI_MAIN_SHARD_LABEL == 'true' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && '["self-hosted","windows","x64","ab-ci","ab-ci-main","ab-ci-main-shard"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || github.event_name == 'workflow_dispatch' && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     # Keep Windows shard 9's (the remainder's) job cap from cancelling its longer test step.
@@ -1671,9 +1695,10 @@ jobs:
             runner: windows-11-arm
             out: out/app-arm64
             artifact: agent-bridge-windows-arm64
-            timeout: 22
+            timeout: 29
     runs-on: ${{ matrix.runner }}
-    # Twice the slowest healthy installer in the latest 20 main runs, rounded up (#2018).
+    # Twice the slowest healthy installer in the latest 20 main runs, rounded up (#2018); Arm64's adds its one
+    # retried installed self-test (#2026), still under 30.
     timeout-minutes: ${{ matrix.timeout }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1710,11 +1735,11 @@ jobs:
           Assert-AppInstallerInput -InputPath "$env:RUNNER_TEMP/installer-input" -Releases '${{ matrix.out }}/releases' -Version $env:APP_VERSION -Runtime '${{ matrix.runtime }}' -Commit '${{ github.sha }}' -RunId '${{ github.run_id }}' | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/selftest" | Out-Null
           Copy-Item "$env:RUNNER_TEMP/installer-input/installer-input.json" "$env:RUNNER_TEMP/selftest/installer-input.json"
-      - name: The installer installs per user, into its own channel and architecture, and the installed app starts
+      - name: The installer installs per user, into its own channel and architecture
         # The Setup.exe a person downloads, run silently on this throwaway runner: per user, no
         # admin, into %LOCALAPPDATA%\AgentBridgeApp. A silent install starts nothing, so no host or
-        # logon task is registered; the installed copy then runs the same self-test. The channel it
-        # recorded is the feed it will update from, for good (build/app-channels.ps1).
+        # logon task is registered; the installed copy then runs the same self-test (next step). The
+        # channel it recorded is the feed it will update from, for good (build/app-channels.ps1).
         shell: pwsh
         run: |
           . ./build/app-channels.ps1
@@ -1740,7 +1765,31 @@ jobs:
           if ($bad) { exit 1 }
           . ./build/app-notices.ps1
           Write-AppDistributionEvidence -Publish "$env:RUNNER_TEMP/installer-input/publish" -Releases '${{ matrix.out }}/releases' -Version $env:APP_VERSION -Runtime '${{ matrix.runtime }}' -Installed "$root/current" -Out "$logs/distribution-evidence.json"
-          ./build/app-self-test.ps1 -Exe "$root/current/AgentBridge.exe" -Result "$logs/result.json" -TimeoutSeconds 720
+      - name: The installed app starts and passes the self-test
+        id: installed-selftest
+        # Arm64's hosted runner loses the foreground or a timing margin now and then (#2026), as app (win-arm64)
+        # does: one retry below, in this job, instead of a re-run of the whole job. The install above is never retried.
+        continue-on-error: ${{ matrix.runtime == 'win-arm64' }}
+        shell: pwsh
+        run: |
+          ./build/app-self-test.ps1 -Exe "$env:LOCALAPPDATA/AgentBridgeApp/current/AgentBridge.exe" -Result "$env:RUNNER_TEMP/selftest/installed/result.json" -TimeoutSeconds 720
+          exit $LASTEXITCODE
+      - uses: ./.github/actions/arm64-foreground
+        if: steps.installed-selftest.outcome == 'failure' && matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
+      - name: The installed app starts and passes the self-test (win-arm64 retry, #2026)
+        id: installed-selftest-retry
+        if: steps.installed-selftest.outcome == 'failure' && matrix.runtime == 'win-arm64'
+        shell: pwsh
+        # The first attempt's evidence moves aside, so the steps below judge this attempt and its result file can't
+        # stand in for one this attempt never wrote; the install's own evidence comes along.
+        run: |
+          $logs = "$env:RUNNER_TEMP/selftest/installed"
+          $first = "$env:RUNNER_TEMP/selftest/installed-attempt-1"
+          Move-Item $logs $first
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          Copy-Item "$first/setup.log", "$first/distribution-evidence.json" $logs -ErrorAction SilentlyContinue
+          Write-Output "::warning title=app-installer (win-arm64) flake::the installed self-test failed once; retrying it once (#2026)"
+          ./build/app-self-test.ps1 -Exe "$env:LOCALAPPDATA/AgentBridgeApp/current/AgentBridge.exe" -Result "$logs/result.json" -TimeoutSeconds 720
           exit $LASTEXITCODE
       - name: A failed installed self-test includes the app process exit cause
         if: ${{ !cancelled() }}
@@ -2144,9 +2193,11 @@ jobs:
     #    offline (lab-release-verify.yml);
     #  - docs-links: relative links and their #anchors in every Markdown file resolve.
     # Not in plan's own runner: a failing check there would skip every job that needs the plan.
+    # A main push runs all three on ab-ci-linux with AB_CI_LINUX_PRODUCT or AB_CI_MAIN_LINUX true. The second is main's own switch:
+    # turning the first off for pull requests (#7594) had also sent these back to the hosted queue, behind pull-request jobs (Dec 17).
     needs: plan
     if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.light-node == 'true'
-    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' && vars.AB_CI_LINUX_PRODUCT == 'true' || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && fromJSON(github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
+    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' && (vars.AB_CI_LINUX_PRODUCT == 'true' || vars.AB_CI_MAIN_LINUX == 'true') || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && fromJSON(github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     env:
       SUITES: ${{ needs.plan.outputs.suites }}
@@ -2196,7 +2247,7 @@ jobs:
   light-dotnet:
     needs: plan
     if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.light-dotnet == 'true'
-    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' && vars.AB_CI_LINUX_PRODUCT == 'true' || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && fromJSON(github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
+    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' && (vars.AB_CI_LINUX_PRODUCT == 'true' || vars.AB_CI_MAIN_LINUX == 'true') || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && fromJSON(github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     env:
       SUITES: ${{ needs.plan.outputs.suites }}
@@ -2314,7 +2365,7 @@ jobs:
   light-pwa:
     needs: plan
     if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.light-pwa == 'true'
-    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' && vars.AB_CI_LINUX_PRODUCT == 'true' || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && fromJSON(github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
+    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' && (vars.AB_CI_LINUX_PRODUCT == 'true' || vars.AB_CI_MAIN_LINUX == 'true') || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && fromJSON(github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     env:
       SUITES: ${{ needs.plan.outputs.suites }}
