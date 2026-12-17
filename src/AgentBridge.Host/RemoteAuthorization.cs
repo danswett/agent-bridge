@@ -26,7 +26,7 @@ public sealed class RemoteAuthorization : IDisposable
         UpdateProtocol.Get, UpdateProtocol.Subscribe, UpdateProtocol.Check, UpdateProtocol.Install,
         AgentSignIn.Start, AgentSignIn.Cancel, AgentSignIn.Devices,
         ManageProtocol.Get, ManageProtocol.Subscribe, ManageProtocol.Restart, ManageProtocol.HooksRepair,
-        ManageProtocol.Stop, ManageProtocol.ConfigGet, ManageProtocol.ConfigSet, ManageProtocol.HaTokenSet, ManageProtocol.AgentsSet,
+        ManageProtocol.Stop, ManageProtocol.ConfigGet, ManageProtocol.ConfigSet, ManageProtocol.AgentsSet,
         DiagnosticsProtocol.Get,
         "load.get", "load.subscribe", "load.unsubscribe",
     ];

@@ -34,7 +34,7 @@ its client reader or rendering ([#2127](https://github.com/danswett/agent-bridge
 | `push.json` | `push.subscribe`, `push.unsubscribe`, `push.list` and the notice a push carries |
 | `launch.json` | `launch.options`, `session.launch`, folder-trust questions and `launch.trust.answer` |
 | `transfer.json` | A launch's `transfer`, the signed command's parts, `session.transfer` (host to host) |
-| `manage.json` | `manage.get`, `manage.state`, `manage.restart` and `manage.hooks.repair` (#801), the held `manage.config.set` and `manage.haToken.set`, and local parsed `RemoteConfigChange` / `RemoteConfigUndo` helpers ([contract only](../v1-sessions.md#remote-lane-delivery-configuration-contract-only)) |
+| `manage.json` | `manage.get`, `manage.state`, `manage.restart` and `manage.hooks.repair` (#801), the held `manage.config.set`, and local parsed `RemoteConfigChange` / `RemoteConfigUndo` helpers ([contract only](../v1-sessions.md#remote-lane-delivery-configuration-contract-only)) |
 | `update.json` | `update.get`, `update.state`, `update.check` and `update.install`, Update now's press, `busy` and codes (#1159) included |
 | `usage.json` | `usage.get`, `usage.update` and shared readings |
 | `machine-load.json` | Numerical `MachineLoad`, `SessionLoad`, CPU, memory and unattributed readings, replayed by C# and the PWA's complete `load-feed.js` readers (#2158) |

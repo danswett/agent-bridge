@@ -497,7 +497,6 @@ const NOT_REPLAYED = {
   ManageCommand: 'the PWA does not manage machines yet (#801)',
   ManageRepairArgs: 'the PWA does not manage machines yet (#801)',
   ManageConfigArgs: 'held until the signed roster (#55)',
-  ManageHaTokenRequest: 'held until the signed roster (#55)',
   RemoteConfigChange: 'local parsed config-change helper; no receiver or PWA controls are enabled (#4834)',
   RemoteConfigUndo: 'local parsed config-undo helper; no receiver or PWA controls are enabled (#4834)',
   ManageRestarts: 'the PWA does not manage machines yet (#801)',
