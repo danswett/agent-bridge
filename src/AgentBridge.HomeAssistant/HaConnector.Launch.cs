@@ -453,7 +453,8 @@ public sealed partial class HaConnector
         }
         else
         {
-            await OutcomeAsync(id, "busy", "Busy: too many launch requests are waiting on this machine, so nothing was launched. Try again in a moment.", record: false, ct: ct);
+            log($"Home Assistant connector: launch request {id} refused, its id was used already and its outcome is no longer kept");
+            await OutcomeAsync(id, "refused", $"Launch refused: the id {id} was used already and its outcome is no longer kept, so it is not launched again.", record: false, ct: ct);
         }
         return true;
     }

@@ -97,6 +97,36 @@ public sealed class KeeperJournalTests : IDisposable
         await Assert.ThrowsAsync<IOException>(() => keeper.QueryOutcomeAsync(b.Fields.OperationId, default)); // nor reads as a lasting unknown
     }
 
+    // Headless ask_user Q2: a written answer is the runtime's admission and is journaled as one, so after a host crash before its receipt
+    // settled, the restarted host's reconcile still finds it admitted rather than a lasting unknown (and never answers it again).
+    [Fact]
+    public async Task An_answer_whose_receipt_never_settled_is_known_admitted_after_a_restart()
+    {
+        var q = Guid.NewGuid();
+        runtime.Open.Add(q);
+        var bytes = Encoding.UTF8.GetBytes("""{"choice":"yes"}""");
+        var answer = Envelope.Create(new(1, Guid.NewGuid(), "acct", new("ls", AddressMode.Exact, E1), Guid.NewGuid(), 1, 1, Verb.Answer, MessageClass.Normal,
+            Schedule.NextEligibleBoundary, "t1", 0, q, "application/json", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
+            new(OriginKind.Person, "pc", null));
+        var id = answer.Fields.OperationId;
+        var (host, _) = Start();
+        using (host)
+        {
+            await host.StartAsync();
+            host.Admit(answer);
+            host.Fault = p => { if (p == "after-call") { throw new IOException("crash"); } };
+            await Assert.ThrowsAsync<IOException>(() => host.DispatchAsync(id));
+        }
+        (host, _) = Start();
+        using (host)
+        {
+            await host.StartAsync();
+            var r = host.Query(id).Receipt!;
+            Assert.Equal((S.ProviderAdmitted, false, KeeperState.Admitted, 1),
+                (r.State, r.Reconciling, host.Store.Submission(id)!.State, runtime.Answers));
+        }
+    }
+
     [Fact]
     public async Task A_proven_no_effect_attempt_is_retried_on_the_same_row_and_ingested_once()
     {
@@ -225,6 +255,31 @@ public sealed class KeeperJournalTests : IDisposable
         Assert.Equal(((object)6L, 3 * InboxStore.MetaPerOp), (host.Store.Pragma("user_version"), host.Store.Usage().Metadata));
     }
 
+    // #8101 P2: a restart between a cancel's claim and its journal row clears the claim on proof of no call, so the cancel is not stranded.
+    [Fact]
+    public async Task A_cancel_claimed_before_a_crash_is_cleared_and_sent_once_after_restart()
+    {
+        var none = Array.Empty<byte>();
+        var cancel = Envelope.Create(E(1).Fields with { Verb = Verb.CancelTurn, ExpectedTurnId = "t1", ExpectedOwnerRevision = 0, OriginalUtf8Length = 0,
+            PayloadDigest = Convert.ToHexString(SHA256.HashData(none)), Payload = none }, new(OriginKind.Person, "pc", null));
+        var id = cancel.Fields.OperationId;
+        var (host, _) = Start();
+        using (host)
+        {
+            await host.StartAsync();
+            Assert.Equal(S.CancelRequested, host.Admit(cancel).Receipt!.State);
+            host.Fault = p => { if (p == "after-claim") { throw new IOException("crash"); } };
+            await Assert.ThrowsAsync<IOException>(() => host.DispatchAsync(id));
+            Assert.Equal((S.CancelRequested, true), (host.Query(id).Receipt!.State, host.Query(id).Receipt!.Reconciling));
+        }
+        (host, _) = Start();
+        using (host)
+        {
+            await host.StartAsync();
+            Assert.Equal((S.Cancelled, 1), (host.Query(id).Receipt!.State, runtime.Cancels));
+        }
+    }
+
     object? Sql(string text)
     {
         using var c = new SqliteConnection($"Data Source={Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single()};Pooling=False");
@@ -251,8 +306,10 @@ public sealed class KeeperJournalTests : IDisposable
         public Func<AdapterResult> Next = () => new(Outcome.Admitted, "native");
         public TaskCompletionSource<AdapterResult>? Hold;
         public int Sends(Guid id) => sends.GetValueOrDefault(id);
+        public readonly HashSet<Guid> Open = [];
+        public int Answers;
         public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Task.FromResult(new Negotiation(new(Enum.GetValues<Cap>()
-            .Where(c => Query || c != Cap.DurableIngestionQuery).ToDictionary(c => c, _ => Capability.Supported), 256 * 1024), E1, new("t1", new HashSet<Guid>())));
+            .Where(c => Query || c != Cap.DurableIngestionQuery).ToDictionary(c => c, _ => Capability.Supported), 256 * 1024), E1, new("t1", new HashSet<Guid>(Open))));
         public Task<AdapterResult> SendAsync(Envelope e, CancellationToken ct)
         {
             sends[e.Fields.OperationId] = Sends(e.Fields.OperationId) + 1;
@@ -265,12 +322,18 @@ public sealed class KeeperJournalTests : IDisposable
             ? new AdapterResult(Outcome.Evidence, State: S.RuntimeIngested) : new AdapterResult(Outcome.Evidence, ProvenNoEffect: true));
         public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => throw new NotSupportedException();
         // Cancelling the running turn is what frees a held admission.
+        public int Cancels;
         public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct)
         {
+            Cancels++;
             Hold?.TrySetResult(new(Outcome.Admitted, "native"));
             return Task.FromResult(new AdapterResult(Outcome.Cancelled));
         }
-        public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct) => throw new NotSupportedException();
+        public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct)
+        {
+            Answers++;
+            return Task.FromResult(new AdapterResult(Outcome.Answered, "accept", State: S.ProviderAdmitted));
+        }
         public IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, CancellationToken ct) => throw new NotSupportedException();
         public Task QuiesceAsync(CancellationToken ct) => Task.CompletedTask;
         public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => Task.CompletedTask;
