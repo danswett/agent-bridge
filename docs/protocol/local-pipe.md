@@ -885,10 +885,13 @@ The host takes it only from the keeper registered for that request, identified b
 named that session and whose session is still inbox-owned. The reply is `{ "result": "recorded" }` or `{ "result": "refused", "reason",
 "message" }`. Reasons: `unavailable` (the headless path is not composed), `bad-argument` (exactly those five fields: UUIDs for request,
 question and epoch, a turn of 1 to 128 characters), `keeper-not-spawned` and `wrong-keeper`. The host keeps the latest report per session and
-question in memory only (at most 1024, the oldest evicted first; a report again replaces it) and never hears a question close: a late answer
-to one reaches the keeper, whose fence settles it stale. A failed report is tried again each second while the question is open, and a keeper
-that names its session again on a new connection (a host restart) reports every question still open there. The host's answer route for an
-inbox-owned session ([inbox-contract.md](inbox-contract.md), Copilot ACP adapter) needs the form's report. Windows only.
+question in memory only (at most 1024, the oldest evicted first; a report again replaces it) and never hears a question close. A failed
+report is tried again each second while the question is open, and a keeper that names its session again on a new connection (a host restart)
+reports every question still open there. `session.answer` to an inbox-owned session reads the report: it appends one Answer fenced on the
+reported epoch and turn and wakes the keeper ([inbox-contract.md](inbox-contract.md), Copilot ACP adapter), and a form not reported is busy
+(`inbox:question-not-open`). An answer to a question the session no longer shows is stale before anything is appended; one that crosses the
+form closing on the runtime is still appended, since the entry outlives the form, and the keeper's fence settles it `stale:question`. Windows
+only.
 
 ### `inbox.register` (#6156)
 
