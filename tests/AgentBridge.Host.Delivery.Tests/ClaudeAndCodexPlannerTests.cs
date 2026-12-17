@@ -324,6 +324,62 @@ public class AttemptLedgerTests
         Assert.Equal(contents, File.ReadAllText(path));
     }
 
+    // #7828: a file that is not JSON at all is set aside, and a new ledger starts with a floor: a
+    // question asked by then may have been answered in the old one, so is refused; a later one is not.
+    [Fact]
+    public void A_ledger_that_is_not_json_heals_on_the_next_start_with_a_floor_kept_across_restarts()
+    {
+        using var f = new Fixture();
+        var path = Path.Combine(f.Root, "profile", "answer-attempts.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, "{\"Version\":1,\"Attem");
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 3, 1, 12, 0, 0, TimeSpan.Zero));
+        var floor = time.GetUtcNow();
+        var logged = new List<string>();
+        AttemptLedger.Admission Asked(string q, int minutes) => new(new("phone", "s1", q), new byte[32], Asked: floor.AddMinutes(minutes));
+        Session Waiting(string q, int minutes) => new()
+        {
+            Id = "s1", Agent = AgentKind.Claude, Status = SessionStatus.Waiting, UpdatedAt = floor, StatusSince = floor, Activity = new Activity(),
+            Question = new Question { Id = q, Kind = QuestionKind.Form, Message = "Which?", AskedAt = floor.AddMinutes(minutes) },
+        };
+
+        var ledger = new AttemptLedger(path, time, logged.Add);
+        var aside = ledger.SetAside();
+
+        Assert.Equal(path + AttemptLedger.AsideMark + "20260301T120000000Z", aside);
+        Assert.Equal("{\"Version\":1,\"Attem", File.ReadAllText(aside!));
+        Assert.Contains("\"Version\":2", File.ReadAllText(path));
+        Assert.Contains(logged, l => l.Contains(aside!, StringComparison.Ordinal));
+        Assert.True(ledger.IsClaimed(Waiting("early", -1)));
+        Assert.False(ledger.IsClaimed(Waiting("late", 1)));
+        Assert.Contains("already typed", ledger.Claim(AttemptLedger.Key("claude", "s1", "early"), Guid.NewGuid(), Asked("early", -1)));
+        Assert.Null(ledger.Claim(AttemptLedger.Key("claude", "s1", "late"), Guid.NewGuid(), Asked("late", 1)));
+
+        var restarted = new AttemptLedger(path, time);
+        Assert.Null(restarted.SetAside());
+        Assert.True(restarted.IsClaimed(Waiting("early-2", 0)));
+        Assert.Contains("already typed", restarted.Claim(AttemptLedger.Key("claude", "s1", "early-2"), Guid.NewGuid(), Asked("early-2", 0)));
+        Assert.Contains("already typed", restarted.Claim(AttemptLedger.Key("claude", "s1", "late"), Guid.NewGuid(), Asked("late", 1)));
+        Assert.Null(restarted.Claim(AttemptLedger.Key("claude", "s1", "late-2"), Guid.NewGuid(), Asked("late-2", 2)));
+    }
+
+    [Fact]
+    public void Only_the_newest_three_ledgers_set_aside_are_kept()
+    {
+        using var f = new Fixture();
+        var path = Path.Combine(f.Root, "answer-attempts.json");
+        var older = new[] { "20260101T000000000Z", "20260102T000000000Z", "20260103T000000000Z" }
+            .Select(t => path + AttemptLedger.AsideMark + t).ToList();
+        foreach (var file in older) { File.WriteAllText(file, "old"); }
+        File.WriteAllText(path, "not json");
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 3, 1, 12, 0, 0, TimeSpan.Zero));
+
+        var aside = new AttemptLedger(path, time).SetAside();
+
+        Assert.Equal([older[1], older[2], aside!],
+            Directory.GetFiles(f.Root, "answer-attempts.json" + AttemptLedger.AsideMark + "*").Order(StringComparer.Ordinal));
+    }
+
     [Fact]
     public void A_prompt_is_claimed_once_across_restarts_and_only_a_release_frees_it()
     {
@@ -348,7 +404,7 @@ public class AttemptLedgerTests
         using var f = new Fixture();
         var logged = new List<string>();
         var corrupt = Path.Combine(f.Root, "corrupt.json");
-        File.WriteAllText(corrupt, "{\"codex");
+        File.WriteAllText(corrupt, "[\"codex\"]");
         Assert.Equal("the machine couldn't deliver it", new AttemptLedger(corrupt, log: logged.Add).Claim("k"));
         Assert.Contains(logged, l => l.Contains("could not be read", StringComparison.Ordinal) && l.Contains(nameof(System.Text.Json.JsonException), StringComparison.Ordinal));
 
