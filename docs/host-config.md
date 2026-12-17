@@ -274,9 +274,12 @@ state, verdicts and durable stop intents remain unproved; every native session i
 Builders require clean, unstashed, non-operation git state and HEAD contained in
 the fresh same-name origin branch; no tracking upstream is required. Reviewers
 need explicit CLEAN, or NOT CLEAN at least 60 minutes old, and 60 idle minutes.
-The host runs one dry-run cycle when serving, then every 15 minutes; shutdown
-cancels it. This prototype cadence does not meet the
-[session supervisor](https://github.com/danswett/agent-bridge/issues/4887)'s
+The host runs one dry-run cycle when serving; shutdown cancels it. After a
+settled cycle the next one runs when a session changes, when the earliest idle
+or verdict threshold falls due, or after 15 minutes at most, for config, git and
+PR state that raise no event. Cycles never run more than once a minute; a failed
+or partial cycle, or `stalePolicy`, keeps the one-minute pass. This does not yet
+meet the [session supervisor](https://github.com/danswett/agent-bridge/issues/4887)'s
 within-minutes target. The 30-minute builder/60-minute reviewer idle thresholds
 and one-local-reviewer reserve are unchanged.
 It ships with the host, without a separate task or machine-specific
@@ -307,7 +310,7 @@ same native evidence and verified host-enforced stop path in a later slice;
 display state alone never authorizes ending.
 `reaper.stalePolicy` (default false; any non-boolean value is refused) composes
 the shared stale planner into each reaper cycle at a 15-minute threshold on the
-reaper's own cadence, with no second timer. When on, the receipt adds `stale`
+reaper's own one-minute pass, with no second timer. When on, the receipt adds `stale`
 (the planner's proposed intents per session, with state, revision and entry time)
 and a sanitized `staleProblem` for rejected health observations, retaining valid
 sessions' proposals; when off, the receipt is unchanged. It never probes, marks,
@@ -419,7 +422,7 @@ and `agentMessaging.allowAllLaunchedTargets` set to `null` turns that grant off 
 | `launch.workspaces` | `[]` | **The approved folders.** A new session starts only in one of these, and a session is resumed only if it ran in one of these folders itself (or in a worktree this host or agent-ha-bridge made for an isolated one, or in its `.agent-bridge-workspace` start folder, [host-launch.md](host-launch.md)), as agent-ha-bridge has it: not in a folder below one. Each is a path, or `{ "path", "label", "isolate" }`. `path` is absolute (`~` is the home folder); `label` defaults to the folder's name, and is what a client names; `isolate: true` starts each new session in a git worktree of its own ([host-launch.md](host-launch.md#isolation)). A folder that does not exist, or a system folder (Windows, Program Files, ProgramData, temp, a drive root), is not offered. At most 64 |
 | `launch.defaultWorkspace` | first | The label a launch gets when it names none |
 | `launch.defaultAgent` | `auto` | `auto` (the first installed of Agency, Copilot, Claude, Codex) or one of `agency`, `copilot`, `claude`, `codex` |
-| `launch.permissions` | `ask` | What a launch that does not say gets: `ask` keeps permission prompts; `allowAll` launches without them. A client may choose either per launch. The default becomes `allowAll` with #7711 (owner, Dec 15, Phase 1; [ui.md §6.15](design/ui.md#615-launch-7716) rule 4) |
+| `launch.permissions` | `allowAll` | What a launch that does not say gets: `allowAll` launches without permission prompts; `ask` keeps them. A client may choose either per launch, and its Launch form starts at Allow all unless Ask was picked there ([ui.md §6.15](design/ui.md#615-launch-7716) rule 4). Phase 1 default (#7711, owner, Dec 15): it changes only the prompt mode, not approved folders, capability checks or person-only checks. An agent's fleet launch that does not say still asks, and agent verification runs always do |
 | `launch.worktrees.root` | `~/repos/wt` | Where isolated sessions' worktrees go. Shared with agent-ha-bridge and every other session: this host only ever adds its own there |
 | `launch.worktrees.limit` | `10` | Worktrees this host made, per repository, before isolated launches there are refused, counted after finished ones are removed. `0` is no cap |
 | `launch.worktrees.idleHours` | `12` | How long after this host made a worktree it may be removed once finished: clean (no uncommitted, untracked or ignored files but two named build outputs), detached, nothing ahead of its base, unlocked, and no live session in it ([host-launch.md](host-launch.md#reclaiming-finished-worktrees)). `0` removes a finished one at the next isolated launch |
@@ -1009,7 +1012,7 @@ The rest of the file:
 ```
 agent-bridge-host config show
 agent-bridge-host config set launch.defaultAgent copilot
-agent-bridge-host config set launch.permissions allowAll
+agent-bridge-host config set launch.permissions ask
 agent-bridge-host config set launch.agents.copilot.models '["gpt-6.1-sol","claude-opus-5.5"]'
 agent-bridge-host config unset launch.permissions
 ```
