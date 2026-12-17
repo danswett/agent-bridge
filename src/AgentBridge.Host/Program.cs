@@ -1370,7 +1370,7 @@ async Task<int> ServeAsync(HostHandover handover)
             keeperRegister: new KeeperRegisterOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Registration,
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
-                committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))), meter: hostMeter, keeperTurns: headless.Channels)), Log); }
+                committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))), meter: hostMeter, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel))), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);

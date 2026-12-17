@@ -71,6 +71,24 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         }
     }
 
+    // A host-admitted turn cancel (InboxReplies.Cancel) for an inbox-owned session, under the same read-only, account and custody checks as a reply.
+    public ReplyResult Cancel(string session, Guid key, string turn, Guid epoch, Origin origin)
+    {
+        if (readOnly() is { } off) { return new(AnswerOutcome.Refused, off); }
+        if (account() is not { Length: > 0 } owner) { return new(AnswerOutcome.Busy, Unavailable); }
+        try
+        {
+            if (inbox.OrCreate() is not { } store) { return new(AnswerOutcome.Busy, Unavailable); }
+            if (store.OwnerOf(session) != InputOwner.Inbox) { return new(AnswerOutcome.Busy, "inbox:not-owned"); }
+            return new InboxReplies(owner, () => store, s => _ = WakeAsync(s), clock).Cancel(session, key, turn, epoch, origin);
+        }
+        catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
+        {
+            log($"inbox: a turn cancel for {session} did not complete ({e.GetType().Name})");
+            return new(AnswerOutcome.Busy, Unavailable);
+        }
+    }
+
     // A reply with attachments: its files staged and named in the append, or why not. One at a time, so a retry racing its first try never
     // claims the same attachments twice.
     async Task<ReplyResult> AttachedAsync(InboxReplies replies, ReplyRequest request, string? peer, CancellationToken ct)

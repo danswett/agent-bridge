@@ -52,6 +52,31 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
         return Map(inbox.Outcome(key)?.Receipt ?? receipt);
     }
 
+    // FABLE-TURNS-REVIEW step 7 (STEERING-CONTRACT §7): a cancel of the session's open turn, by the owner or a lead. It is a metadata-only
+    // CancelTurn fenced on the exact runtime epoch and turn the keeper last reported, so a turn that ended, or a relaunched runtime, rejects it
+    // stale rather than cancelling something newer; the keeper dispatches it through CancelAsync. A retry of the request key reports the first.
+    public ReplyResult Cancel(string session, Guid key, string turn, Guid epoch, Origin origin)
+    {
+        if (store() is not { } inbox) { return new(AnswerOutcome.Busy, "inbox:unavailable"); }
+        var now = clock();
+        var envelope = Envelope.Create(new(1, key, account, new(session, AddressMode.Exact, epoch), key, 1, 1, Verb.CancelTurn, MessageClass.Normal,
+            Schedule.NextTurn, turn, 0, null, "text/plain", 0, Convert.ToHexStringLower(SHA256.HashData([])), ReadOnlyMemory<byte>.Empty, now, null,
+            key.ToString("D"), null, null), origin);
+        if (Envelope.Validate(envelope, account, now) is { } invalid) { return Refused(invalid); }
+        var (receipt, refused) = inbox.Admit(envelope);
+        if (receipt is null) { return new(AnswerOutcome.Busy, refused ?? "inbox:refused"); }
+        if (receipt.State == IdentityConflict && !IsRetry(inbox, envelope)) { return Refused("identity-conflict"); }
+        wake(session);
+        return (inbox.Outcome(key)?.Receipt ?? receipt) switch
+        {
+            { Reconciling: true } or { State: CancelUnknown } => new(AnswerOutcome.Unconfirmed, "cancel-unknown"),
+            { State: Cancelled } => new(AnswerOutcome.Delivered),
+            { State: CancelRequested } => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + "cancel-requested"),
+            { State: AlreadyCompleted or TargetEnded or RejectedStale } r => new(AnswerOutcome.Stale, r.Reason ?? r.State.ToString()),
+            var r => Refused(r.Reason ?? r.State.ToString()),
+        };
+    }
+
     // Everything its sender set matches but when it was made, which a later envelope always changes. Another sender, destination or text is not.
     static bool IsRetry(InboxStore inbox, Envelope env) => inbox.Sent(env.Fields.OperationId) is { } first && first.Origin == env.Origin &&
         first.Fields with { CreatedAt = default } == env.Fields with { CreatedAt = default, Payload = default };
