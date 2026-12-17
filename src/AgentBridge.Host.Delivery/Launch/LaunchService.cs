@@ -361,10 +361,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     WorkspaceConfig? setupFolder;
     public void ApplyLaunchFolder(WorkspaceConfig workspace) => Volatile.Write(ref setupFolder, workspace);
-    LaunchConfig Config => WithSetupFolder(options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config);
-    LaunchConfig WithSetupFolder(LaunchConfig config) => Volatile.Read(ref setupFolder) is { } folder
-        ? config with { Workspaces = config.Workspaces.Any(w => w.Label == folder.Label) ? config.Workspaces : [.. config.Workspaces, folder], DefaultWorkspace = folder.Label }
-        : config;
+    LaunchConfig Config => options.CurrentWorkspaces is { } current
+        ? WithSetupFolder(options.Config with { Workspaces = current() }, live: true)
+        : WithSetupFolder(options.Config, live: false);
+    // The live list is authoritative: a setup folder removed from it since setup is never approved again here (#5156).
+    LaunchConfig WithSetupFolder(LaunchConfig config, bool live) => Volatile.Read(ref setupFolder) is not { } folder ? config
+        : config.Workspaces.Any(w => w.Label == folder.Label) ? config with { DefaultWorkspace = folder.Label }
+        : live ? config
+        : config with { Workspaces = [.. config.Workspaces, folder], DefaultWorkspace = folder.Label };
     public IReadOnlyList<LaunchStatus> LaunchStatuses() => statusLedger.Read();
     public void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result)
     {
