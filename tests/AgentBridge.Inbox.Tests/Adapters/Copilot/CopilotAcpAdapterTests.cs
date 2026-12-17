@@ -40,12 +40,12 @@ public sealed class CopilotAcpAdapterTests
     static Envelope Env(string text, Guid? op = null, int pad = 0) => Encoding.UTF8.GetBytes(text + new string('x', pad)) is var bytes ? Envelope.Create(new(1, op ?? Guid.NewGuid(), "acct",
         new("ls", AddressMode.SuccessorAllowed, null), Guid.Empty, 1, 1, Verb.Append, MessageClass.Normal, Schedule.NextTurn, null, null, null, "text/plain", bytes.Length,
         Convert.ToHexString(SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "corr", null, null), new(OriginKind.Person, "pc", null)) : null!;
-    async Task<Negotiation> Ready(string capabilities = """{"loadSession":true}""")
+    async Task<Negotiation> Ready(string capabilities = """{"loadSession":true}""", string meta = "{}")
     {
         var negotiate = adapter.NegotiateAsync(default);
         var init = await agent.Next();
         Assert.Equal(("initialize", 1), (init.GetProperty("method").GetString(), init.GetProperty("params").GetProperty("protocolVersion").GetInt32()));
-        agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":""" + capabilities + ""","authMethods":[]}""");
+        agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":""" + capabilities + ""","authMethods":[],"_meta":""" + meta + "}");
         var (session, p) = await agent.Next() is var s ? (s, s.GetProperty("params")) : default;
         Assert.Equal(("session/new", @"C:\work", 0), (session.GetProperty("method").GetString(), p.GetProperty("cwd").GetString(), p.GetProperty("mcpServers").GetArrayLength()));
         agent.Reply(session, """{"sessionId":"sess_1"}""");
@@ -204,6 +204,56 @@ public sealed class CopilotAcpAdapterTests
         await Prompted("third");
         Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await third.WaitAsync(HangGuard) is var r ? (r.Outcome, r.State) : default);
         Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn", "turn-start", "turn-end:max_tokens", "turn-start"], await Events(6));
+    }
+    static Envelope Urgent(string text) => Env(text) is var e ? Envelope.Create(e.Fields with { Class = MessageClass.Urgent }, e.Origin) : null!;
+    const string Steering = """{"steering":{"supported":true}}""";
+    // Urgent mail during a turn goes into it with _session/steering when the agent advertises steering: provider-admitted on that turn, never
+    // cancelling it and never claimed ingested. promptRequired (the turn just ended) or an error answer sends it the usual way, as the next prompt.
+    [Theory]
+    [InlineData("injected")]
+    [InlineData("promptRequired")]
+    [InlineData("error")]
+    public async Task Urgent_mail_during_a_turn_is_steered_into_it_and_otherwise_becomes_the_next_prompt(string answer)
+    {
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var urgent = Urgent("now");
+        var sent = adapter.SendAsync(urgent, default);
+        var (steer, p) = await agent.Next() is var m ? (m, m.GetProperty("params")) : default;
+        Assert.Equal(("_session/steering", "sess_1", "now", "promptRequired"), (steer.GetProperty("method").GetString(), p.GetProperty("sessionId").GetString(),
+            p.GetProperty("prompt")[0].GetProperty("text").GetString(), p.GetProperty("_meta").GetProperty("steering").GetProperty("idleBehavior").GetString()));
+        if (answer == "error") { agent.Say("""{"jsonrpc":"2.0","id":ID,"error":{"code":-32601,"message":"no"}}""".Replace("ID", steer.GetProperty("id").GetInt64().ToString())); }
+        else { agent.Reply(steer, $$"""{"outcome":"{{answer}}"}"""); }
+        if (answer == "injected")
+        {
+            Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await sent.WaitAsync(HangGuard) is var r ? (r.Outcome, r.State) : default);
+            Assert.Equal(r.NativeId, (await adapter.NegotiateAsync(default)).Snapshot.TurnId);
+            agent.Reply(first, """{"stopReason":"end_turn"}""");
+            Assert.Equal<string>(["negotiated", "turn-start", "steered", "turn-end:end_turn"], await Events(4));
+            Assert.Equal(S.ProviderAdmitted, (await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default)).State);
+            Assert.True(await agent.Silent());
+            return;
+        }
+        Assert.True(await agent.Silent() && !sent.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("now");
+        Assert.Equal(Outcome.Admitted, (await sent.WaitAsync(HangGuard)).Outcome);
+    }
+    // Without the agent's steering advertisement, or with no turn running, urgent mail is a prompt like any other.
+    [Fact]
+    public async Task Urgent_mail_is_never_steered_unless_advertised_and_a_turn_runs()
+    {
+        await Ready();
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var held = adapter.SendAsync(Urgent("held"), default);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        agent.Reply(await Prompted("held"), """{"stopReason":"end_turn"}""");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal(Outcome.Admitted, (await adapter.SendAsync(Urgent("idle"), default).WaitAsync(HangGuard)).Outcome);
+        await Prompted("idle");
     }
     // #7800: one line on the runtime's stdout that was not a message ended the reader, and every later prompt read as transport-closed.
     [Theory]

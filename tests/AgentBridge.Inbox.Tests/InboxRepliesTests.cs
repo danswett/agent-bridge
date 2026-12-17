@@ -38,10 +38,13 @@ public sealed class InboxRepliesTests : IDisposable
         Assert.Equal([id], store!.Outbox(0).Select(o => o.Op).Distinct());
         var sent = store.Load(id)!;
         Assert.Equal(request.Text, Encoding.UTF8.GetString(sent.Fields.Payload.Span));
-        Assert.Equal((Verb.Append, Schedule.NextTurn), (sent.Fields.Verb, sent.Fields.Schedule));
+        Assert.Equal((Verb.Append, Schedule.NextTurn, MessageClass.Normal), (sent.Fields.Verb, sent.Fields.Schedule, sent.Fields.Class));
+        var urgent = Request() with { Urgent = true }; // the lane scheduler's urgent mail, which a steering adapter takes into a running turn
+        await replies.ReplyAsync(urgent, "phone", default);
+        Assert.Equal(MessageClass.Urgent, store.Load(Guid.Parse(urgent.Request))!.Fields.Class);
         Assert.Equal(new Destination("ls", AddressMode.SuccessorAllowed, null), sent.Fields.Destination);
         Assert.Equal(new Origin(OriginKind.Person, "phone", null), sent.Origin);
-        Assert.Equal(["ls", "ls"], woken);
+        Assert.Equal(["ls", "ls", "ls"], woken);
     }
 
     // Attachments the host staged go as an InboxPrompt body naming them, words optional; the files must be the request's, one for one.

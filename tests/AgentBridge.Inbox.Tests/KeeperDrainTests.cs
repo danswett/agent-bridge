@@ -23,10 +23,10 @@ public sealed class KeeperDrainTests : IDisposable
     KeeperDrain? Drain(InboxStore store, string session = "ls", IInboxAdapter? runtime = null) =>
         KeeperDrain.TryOpen(Path.Combine(root, "locks"), store, "acct", session, runtime ?? this.runtime, () => now);
 
-    Envelope E(string session = "ls", Schedule schedule = Schedule.NextEligibleBoundary)
+    Envelope E(string session = "ls", Schedule schedule = Schedule.NextEligibleBoundary, MessageClass cls = MessageClass.Normal)
     {
         var bytes = Encoding.UTF8.GetBytes("hi " + ++seq);
-        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, E1), stream, 1, seq, Verb.Append, MessageClass.Normal,
+        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, E1), stream, 1, seq, Verb.Append, cls,
             schedule, null, null, null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
             new(OriginKind.Agent, "pc", "s1"));
     }
@@ -71,6 +71,28 @@ public sealed class KeeperDrainTests : IDisposable
         await pass.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(S.ProviderAdmitted, host.Outcome(a)!.Value.Receipt.State);
         Assert.Equal([answer], runtime.Answered); // never sent twice
+    }
+
+    // Urgent mail is dispatched outside the ordered pass too, so an adapter that can steer (ACP) takes it into the running turn while the pass
+    // waits on a held prompt; normal mail behind that prompt still waits its turn.
+    [Fact]
+    public async Task Urgent_mail_is_dispatched_while_the_pass_waits_on_a_held_append_and_normal_mail_still_waits()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        runtime.Boundary = false;
+        var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var a = Admit(host, E(schedule: Schedule.NextTurn));
+        var pass = drain.DrainAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var (normal, urgent) = (Admit(host, E(schedule: Schedule.NextTurn)), Admit(host, E(schedule: Schedule.NextTurn, cls: MessageClass.Urgent)));
+        await drain.DrainAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitUntil(() => host.Outcome(urgent)!.Value.Receipt.State == S.ProviderAdmitted);
+        Assert.Equal((false, 0), (pass.IsCompleted, runtime.Sends(normal)));
+        held.SetResult(new(Outcome.Admitted, "native"));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal([a, urgent, normal], runtime.Order);
     }
 
     [Fact]

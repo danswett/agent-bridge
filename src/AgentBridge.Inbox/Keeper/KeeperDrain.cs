@@ -21,8 +21,11 @@ public sealed class KeeperDrain : IDisposable
     readonly InboxStore store;
     readonly string session;
     readonly FileStream held;
-    readonly SemaphoreSlim pass = new(1, 1), reconciling = new(1, 1), answering = new(1, 1);
-    int again, answersAgain;
+    readonly SemaphoreSlim pass = new(1, 1), reconciling = new(1, 1);
+    readonly Sweep answering = new(Kind.Answer), urging = new(Kind.Urgent);
+    int again;
+    enum Kind { Ordered, Answer, Urgent }
+    sealed class Sweep(Kind kind) { public readonly Kind Kind = kind; public readonly SemaphoreSlim Gate = new(1, 1); public int Again; }
 
     KeeperDrain(InboxHost host, InboxStore store, string session, FileStream held) => (this.host, this.store, this.session, this.held) = (host, store, session, held);
 
@@ -62,7 +65,8 @@ public sealed class KeeperDrain : IDisposable
         // the progress of work already handed off now; the pass's own claim is live and skipped. Headless ask_user Q2: that call also dispatches
         // queued answers, since the turn holding the prompt may be waiting on one of them (contract §2: answers go ahead of blocked next-turn appends).
         // Answers never wait on reconciliation: each is fenced to its own open question, and a retained uncertain claim is never queued.
-        if (pass.CurrentCount == 0) { await ReconcileAsync(ct); await AnswersAsync(ct); }
+        // Urgent mail likewise never waits behind the pass: an adapter that can steer takes it into the running turn (CopilotAcpAdapter).
+        if (pass.CurrentCount == 0) { await ReconcileAsync(ct); await SweepAsync(answering, ct); Urge(ct); }
         while (Volatile.Read(ref again) == 1 && await pass.WaitAsync(0, ct))
         {
             try
@@ -72,9 +76,10 @@ public sealed class KeeperDrain : IDisposable
                 // Retained claims the start could not reconcile (its negotiation or a query failed) are retried first; an unreachable runtime
                 // hands nothing off this pass, so a later pass retries both.
                 var reconciled = await ReconcileAsync(ct);
-                await AnswersAsync(ct);
+                await SweepAsync(answering, ct);
                 if (!reconciled) { continue; }
-                foreach (var id in Queued(answers: false))
+                Urge(ct);
+                foreach (var id in Queued(Kind.Ordered))
                 {
                     ct.ThrowIfCancellationRequested();
                     if (Waiting((await host.DispatchAsync(id, ct)).Receipt)) { break; }
@@ -93,22 +98,24 @@ public sealed class KeeperDrain : IDisposable
     }
 
     // The session's queued answers, outside the ordered pass: none waits behind mail or another answer's retry, and each is fenced to its own
-    // question. One sweep at a time; a call meanwhile marks it, so an answer admitted mid-sweep is still taken.
-    async Task AnswersAsync(CancellationToken ct)
+    // question. Urgent appends sweep the same way, in their own order, so a steering adapter delivers them while the pass waits on a held
+    // prompt (contract: urgent grants priority, not an abort). One sweep of each at a time; a call meanwhile marks it, so work admitted
+    // mid-sweep is still taken.
+    async Task SweepAsync(Sweep sweep, CancellationToken ct)
     {
-        Volatile.Write(ref answersAgain, 1);
-        while (Volatile.Read(ref answersAgain) == 1 && await answering.WaitAsync(0, ct))
+        Volatile.Write(ref sweep.Again, 1);
+        while (Volatile.Read(ref sweep.Again) == 1 && await sweep.Gate.WaitAsync(0, ct))
         {
             try
             {
-                Volatile.Write(ref answersAgain, 0);
-                foreach (var id in Queued(answers: true))
+                Volatile.Write(ref sweep.Again, 0);
+                foreach (var id in Queued(sweep.Kind))
                 {
                     ct.ThrowIfCancellationRequested();
                     await host.DispatchAsync(id, ct);
                 }
             }
-            finally { answering.Release(); }
+            finally { sweep.Gate.Release(); }
         }
     }
 
@@ -142,7 +149,10 @@ public sealed class KeeperDrain : IDisposable
         catch (Exception error) when (error is not OutOfMemoryException && !ct.IsCancellationRequested) { failed?.Invoke(error); }
     }
 
-    IEnumerable<Guid> Queued(bool answers)
+    // Not awaited: an urgent message held until the turn ends (no steering) never holds back the caller or the ordered pass.
+    void Urge(CancellationToken ct) => _ = SweepAsync(urging, ct).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+
+    IEnumerable<Guid> Queued(Kind kind)
     {
         var latest = new Dictionary<Guid, ReceiptState>();
         var order = new List<Guid>();
@@ -152,7 +162,7 @@ public sealed class KeeperDrain : IDisposable
             latest[op] = state;
         }
         return order.Where(op => latest[op] == ReceiptState.Queued && store.Load(op) is { } env && env.Fields.Destination.LogicalSessionId == session
-            && (env.Fields.Verb == Verb.Answer) == answers).ToList();
+            && (env.Fields.Verb == Verb.Answer ? Kind.Answer : env.Fields is { Verb: Verb.Append, Class: MessageClass.Urgent } ? Kind.Urgent : Kind.Ordered) == kind).ToList();
     }
 
     public void Dispose()
@@ -161,6 +171,6 @@ public sealed class KeeperDrain : IDisposable
         held.Dispose();
         pass.Dispose();
         reconciling.Dispose();
-        answering.Dispose();
+        answering.Gate.Dispose(); urging.Gate.Dispose();
     }
 }

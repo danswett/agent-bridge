@@ -14,7 +14,8 @@ namespace AgentBridge.Inbox.Host;
 // - the request key is the operation id and its own sender stream (epoch 1, sequence 1), so a retry finds the same operation and reports
 //   its receipt instead of admitting again; ordering across replies is the store's admission order, which the keeper drains in;
 // - the destination is the logical session, successor allowed, so a relaunched or adopted incarnation still receives it;
-// - ACP has no steer, so every reply is a next-turn append; a console box clear is unsupported here. Attachments come only as files the host
+// - every reply is a next-turn append, urgent when the host's lane scheduler marked it (ReplyRequest.Urgent), so an adapter that can steer
+//   takes it into a running turn; a console box clear is unsupported here. Attachments come only as files the host
 //   already staged (HostInboxDelivery): the payload is then an InboxPrompt body naming them, and a request with attachments but none is refused;
 // - delivered means the runtime ingested it (runtime-ingested or later, inbox-contract §1); provider admission (the runtime API took the
 //   write) is still queued, "provider-admitted"; custody not yet admitted is queued; reconciling is unconfirmed. A queued reason starts
@@ -39,7 +40,7 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
             ? new Origin(OriginKind.Agent, peer ?? "local", agent.Id) : new Origin(OriginKind.Person, peer ?? "local", null);
         var now = clock();
         var envelope = Envelope.Create(new(1, key, account, new(request.Id, AddressMode.SuccessorAllowed, null), key, 1, 1, Verb.Append,
-            MessageClass.Normal, Schedule.NextTurn, null, null, null, attached == 0 ? "text/plain" : InboxPrompt.ContentType, bytes.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)),
+            request.Urgent ? MessageClass.Urgent : MessageClass.Normal, Schedule.NextTurn, null, null, null, attached == 0 ? "text/plain" : InboxPrompt.ContentType, bytes.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)),
             bytes, now, null, key.ToString("D"), null, null), origin);
         if (Envelope.Validate(envelope, account, now) is { } invalid) { return Refused(invalid); }
         var (receipt, refused) = inbox.Admit(envelope);
