@@ -20,13 +20,9 @@ internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
 {
     // The account kill, for review-record writes (review-records.md); unreadable counts as killed.
     internal Task<bool> KilledAsync(string account, CancellationToken ct = default) => fence.KilledAsync(account, ct);
-
-    // Told after every kill, unkill and host revocation this store answers (gpt #7379 and #7288 P1s): mirrors the account's kill state
-    // and authority version onto the review-record fence. Its own writes refuse a killed account, and a revocation's new version makes
-    // any write in flight lose its CAS and re-check admission. Each completes only once mirrored; a failed mirror answers unavailable,
-    // and the retry (a no-op here) mirrors again.
+    // Mirrors kill state and authority version onto the review-record fence after every kill, unkill and host revocation (gpt #7379
+    // and #7288 P1s). Each completes only once mirrored; a failed mirror answers unavailable and the retry (a no-op here) mirrors again.
     internal Func<string, CancellationToken, Task<bool>>? AuthorityChanged { get; set; }
-
     // The kill state and the authority version, for that mirror; null when F cannot be read.
     internal Task<(bool Killed, long Version)?> AuthorityStateAsync(string account, CancellationToken ct = default) => fence.AuthorityStateAsync(account, ct);
 

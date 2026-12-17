@@ -4,8 +4,7 @@ using Xunit;
 
 namespace AgentBridge.Transport.Tests;
 
-// S2b-1: review-record writes come only from the reader's own host, for a reader session it publishes; the holder is derived from
-// the socket and the session, and kill and revocation refuse every write.
+// S2b-1: writes only from the reader's own host for a session it publishes; holder from socket+session; kill and revocation refuse.
 public sealed class ReviewRecordIngressTests
 {
     const string Account = "account-a", HostA = "host-a", HostB = "host-b", Session = "reader-1", Other = "reader-2";
@@ -83,7 +82,6 @@ public sealed class ReviewRecordIngressTests
         Assert.Equal("bad-request", Error(await Send(HostA, "review-claim", extra: new { model = "m", extra = 1 })));
         Assert.Null(Error(await Claim(HostA)));
         Assert.Equal("bad-request", Error(await Send(HostA, "review-verdict", extra: new { verdict = "CLEAN", summary = 5 })));
-
         killed = true;
         Assert.Equal("not-allowed", Error(await Send(HostA, "review-verdict", extra: new { verdict = "CLEAN" })));
         killed = false;
