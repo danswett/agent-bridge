@@ -736,7 +736,7 @@ public sealed class CopilotAcpAdapterTests
         adapter.Scheduled += n => { lock (seen) { seen.Add(n); } };
         var prompt = await Working("/every 1h report");
         Runtime("session.schedule_created", """{"id":1,"intervalMs":3600000,"prompt":"report","recurring":true,"origin":"user"}""");
-        Runtime("session.schedule_created", """{"id":2,"prompt":"tidy","recurring":true,"selfPaced":true}""");
+        Runtime("session.schedule_created", """{"id":2,"prompt":"tidy","selfPaced":true}"""); // self-paced without the recurring flag is still recurring
         Runtime("session.schedule_created", """{"id":3,"intervalMs":60000,"prompt":"x","recurring":false}""", session: "sess_2");
         Runtime("session.schedule_created", """{"id":4,"intervalMs":60000,"prompt":"x","recurring":false}""", agentId: "sub-1");
         Runtime("session.schedule_created", """{"id":5,"recurring":false}"""); // no prompt, no interval: not a schedule
