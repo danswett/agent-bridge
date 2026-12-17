@@ -105,6 +105,51 @@ public partial class AgentLiteSenderTests
         Assert.Equal(2, calls);
     }
 
+    // agent.receipt asks later under the same rule (#7468 on #7458's P1): delivered or queued is told only with the digest of the text
+    // that send sealed. Another body's, or none, is neither proved nor denied; what claims no success (unconfirmed) needs no digest.
+    [Theory]
+    [InlineData("delivered", "same", "delivered", null)]
+    [InlineData("queued", "same", "queued", null)]
+    [InlineData("delivered", "other", "unknown", "lookup:unproven:delivered")]
+    [InlineData("queued", "none", "unknown", "lookup:unproven:queued")]
+    [InlineData("unconfirmed", "none", "unconfirmed", null)]
+    public async Task A_later_receipt_tells_success_only_for_the_text_that_send_sealed(string held, string digest, string outcome, string? code)
+    {
+        using var r = new Rig();
+        const string request = "7468aaaa-0000-4000-8000-000000000001";
+        var calls = 0;
+        r.Link.Reply = (_, _) => Interlocked.Increment(ref calls) <= 4 ? throw new IOException("channel lost")
+            : Task.FromResult(new LiteAck("receipt", held, request, 0)
+            { DataSha256 = digest switch { "same" => EnvelopeBody.HashOf("edited"u8), "other" => EnvelopeBody.HashOf("hello"u8), _ => null } });
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => r.Signer, OwnStatic, null, TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1))
+        { LookupGap = TimeSpan.FromMilliseconds(10) };
+        // The send and its three lookups all lose the channel: told unconfirmed, and remembered without its text.
+        Assert.Equal(LiteKind.Unconfirmed, (await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "edited", Request: request), default).WaitAsync(TimeSpan.FromSeconds(5))).Kind);
+
+        var reply = await sender.ReceiptAsync(Caller, request, default).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal((outcome, code, request), (reply!.Outcome, reply.Code, reply.Request));
+        Assert.Equal(5, calls);
+    }
+
+    // A reply send's receipt carries no reply marker, so even a matching digest proves nothing of it: asked later, it is unproven.
+    [Fact]
+    public async Task A_later_receipt_for_a_reply_send_is_never_told_delivered()
+    {
+        using var r = new Rig();
+        const string request = "7468aaaa-0000-4000-8000-000000000002";
+        var calls = 0;
+        r.Link.Reply = (_, _) => Interlocked.Increment(ref calls) == 1 ? throw new IOException("channel lost")
+            : Task.FromResult(new LiteAck("receipt", "delivered", request, 0) { DataSha256 = EnvelopeBody.HashOf("hello"u8) });
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => r.Signer, OwnStatic, null, TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1));
+        var caller = Caller with { Kind = "session", Session = "11111111-2222-4333-8444-555555555555" };
+        Assert.Equal(LiteKind.Unconfirmed, (await sender.SendAsync(caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request, ReplyTo: Guid.NewGuid()), default).WaitAsync(TimeSpan.FromSeconds(5))).Kind);
+
+        var reply = await sender.ReceiptAsync(caller, request, default).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(("unknown", "lookup:unproven:delivered"), (reply!.Outcome, reply.Code));
+    }
+
     // A receipt carries no reply marker, so a lost reply ack is not looked up: it stays unconfirmed and nothing more is sent.
     [Fact]
     public async Task A_lost_reply_ack_is_not_looked_up()

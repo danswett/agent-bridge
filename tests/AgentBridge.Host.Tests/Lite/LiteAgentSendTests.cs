@@ -682,6 +682,8 @@ public sealed class LiteAgentSendTests : IDisposable
         Assert.Equal(("unconfirmed", code), (reply.Outcome, reply.Code));
         Assert.Null(reply.NothingSent);
         Assert.Equal(Assert.Single(MarkersOnDisk()), reply.Correlation?.ToString("D"));
+        // The sender is told, so it keeps this send for agent.receipt like any other unconfirmed one.
+        Assert.True(Assert.Single(sender.Calls).Input.ExpectsReply);
     }
 
     [Theory]

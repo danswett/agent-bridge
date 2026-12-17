@@ -37,7 +37,7 @@ public interface ILiteLink
 // one typed outcome. Never resends, and never reports delivered without the receiver's acknowledgement.
 public sealed class AgentLiteSender(
     ILiteMode mode, ILiteLink link, Func<AgentCredential, bool> credentialLive, Func<(IEnvelopeSigner Sign, byte[] Point)?> signer,
-    byte[] staticPublic, TimeProvider? time = null, TimeSpan? ackTimeout = null, TimeSpan? watchEvery = null) : ILiteSender
+    byte[] staticPublic, TimeProvider? time = null, TimeSpan? ackTimeout = null, TimeSpan? watchEvery = null) : ILiteSender, ILiteReceipts
 {
     public const string OfflineText = "that machine is offline; nothing was queued";
     public const string OfflineKept = "offline now, but an earlier or overlapping attempt with this request id may have arrived";
@@ -118,10 +118,12 @@ public sealed class AgentLiteSender(
         {
             // Signed only when the outbox prepares a new capsule: a retry of one it holds re-puts that capsule without the key.
             var relayFrom = From(account, caller, script);
-            return await relay.SendAsync(account, machine, caller.Session, input, request,
+            var put = await relay.SendAsync(account, machine, caller.Session, input, request,
                 (text, issuedAt) => LiteProfile.Seal(relayFrom, new LiteTarget(input.Machine, input.Session, Zero12), request, text, issuedAt,
                     (signer() ?? throw new RelayMessageSender.NoSignerException()).Sign),
                 Open, () => credentialLive(caller), ct).ConfigureAwait(false);
+            if (Uncertain(put, input)) { Remember(new(caller.Id, relayFrom, input.Machine, input.Session, account, time.GetUtcNow(), Digest(input, [])), put.Request); }
+            return put;
         }
         Observe();
         var ids = input.Machine == link.Self ? [link.Self]
@@ -149,7 +151,13 @@ public sealed class AgentLiteSender(
         if (!credentialLive(caller)) { return Out(LiteKind.Refused, NoCredential); }
 
         var from = From(account, caller, script);
-        if (input.Files.Count == 0) { return await FlyAsync(from, input, request, peerId, account, key, Open, send, ct, heldText, retryAfter).ConfigureAwait(false); }
+        // agent.receipt asks about this send later: the sender's own small record, never its text (docs/protocol/agent-lite.md, sender B).
+        LiteOutcome Kept(LiteOutcome outcome, IReadOnlyList<LiteFile> with)
+        {
+            if (Uncertain(outcome, input) && !script) { Remember(new(caller.Id, from, peerId, input.Session, account, time.GetUtcNow(), Digest(input, with)), request); }
+            return outcome;
+        }
+        if (input.Files.Count == 0) { return Kept(await FlyAsync(from, input, request, peerId, account, key, Open, send, ct, heldText, retryAfter).ConfigureAwait(false), []); }
         // Put in the store under the principal the receiver names this sender by, so only this agent's message can claim them.
         var store = Files!.Invoke() ?? throw new InvalidOperationException();
         var peer = LiteAttachments.Peer(link.Self, caller.Session);
@@ -167,7 +175,7 @@ public sealed class AgentLiteSender(
         catch { LiteAttachments.Discard(store, peer, files); throw; }
         // Kept only where the receiver may have taken them: one it claimed is its own, and Discard leaves it.
         if (sent.Kind is not (LiteKind.Delivered or LiteKind.Queued or LiteKind.Unconfirmed)) { LiteAttachments.Discard(store, peer, files); }
-        return sent;
+        return Kept(sent, files);
     }
 
     LiteSender From(string account, AgentCredential caller, bool script) =>
@@ -281,34 +289,9 @@ public sealed class AgentLiteSender(
         for (var attempt = 0; attempt < LookupTries; attempt++)
         {
             if (attempt > 0) { await Task.Delay(LookupGap * attempt, time, ct).ConfigureAwait(false); }
+            var (ack, _) = await ProbeAsync(from, peerId, session, request, account, key, Open, ct).ConfigureAwait(false);
             if (!Open()) { return null; }
-            LiteAck ack;
-            // Each probe watches the mode as a send does: switched off or killed while it opens or waits, it is cancelled and sends nothing.
-            using var limit = new CancellationTokenSource(LookupWait, time);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, limit.Token);
-            using var watching = new CancellationTokenSource();
-            async Task WatchAsync()
-            {
-                try
-                {
-                    using var tick = new PeriodicTimer(watchEvery, time);
-                    while (await tick.WaitForNextTickAsync(watching.Token).ConfigureAwait(false)) { if (!Open()) { linked.Cancel(); return; } }
-                }
-                catch (OperationCanceledException) { }
-            }
-            var watcher = WatchAsync();
-            try
-            {
-                var probe = LiteProfile.SealReceipt(from, new LiteTarget(peerId, session, Zero12), request, time.GetUtcNow().ToUnixTimeSeconds(), key.Sign);
-                ack = await link.SendAsync(peerId, account, new Dictionary<string, object?>
-                { ["envelope"] = Codec.Base64Url(probe), ["text"] = "", ["killEpoch"] = mode.KillEpoch, ["signPoint"] = Codec.Base64Url(key.Point) }, linked.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { if (!Open()) { return null; } continue; }
-            catch (Exception e) when (e is not OperationCanceledException) { continue; }
-            finally { watching.Cancel(); await watcher.ConfigureAwait(false); }
-            if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
-            if (!Open()) { return null; }
-            if (ack.Request != request) { continue; }
+            if (ack is null || ack.Request != request) { continue; }
             // Another body's outcome, or one the receiver cannot bind to a body: nothing learned about this text.
             if (ack.Status == "receipt" && ack.Code is "delivered" or "queued" && ack.DataSha256 != dataSha256) { return null; }
             if (ack.Status == "receipt" && ack.Code == "delivered") { return new(LiteKind.Delivered, null, request); }
@@ -317,6 +300,106 @@ public sealed class AgentLiteSender(
             if (ack.Status is not ("unknown" or "receipt")) { return null; }
         }
         return null;
+    }
+
+    // One signed receipt probe, bounded, watching the mode as a send does: switched off or killed while it opens or waits, it is
+    // cancelled and sends nothing. Null with why it learned nothing (off, timeout, channel).
+    async Task<(LiteAck? Ack, string? Failure)> ProbeAsync(LiteSender from, string peerId, string session, string request, string account,
+        (IEnvelopeSigner Sign, byte[] Point) key, Func<bool> Open, CancellationToken ct)
+    {
+        if (!Open()) { return (null, "off"); }
+        using var limit = new CancellationTokenSource(LookupWait, time);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, limit.Token);
+        using var watching = new CancellationTokenSource();
+        async Task WatchAsync()
+        {
+            try
+            {
+                using var tick = new PeriodicTimer(watchEvery, time);
+                while (await tick.WaitForNextTickAsync(watching.Token).ConfigureAwait(false)) { if (!Open()) { linked.Cancel(); return; } }
+            }
+            catch (OperationCanceledException) { }
+        }
+        var watcher = WatchAsync();
+        LiteAck ack;
+        try
+        {
+            var probe = LiteProfile.SealReceipt(from, new LiteTarget(peerId, session, Zero12), request, time.GetUtcNow().ToUnixTimeSeconds(), key.Sign);
+            ack = await link.SendAsync(peerId, account, new Dictionary<string, object?>
+            { ["envelope"] = Codec.Base64Url(probe), ["text"] = "", ["killEpoch"] = mode.KillEpoch, ["signPoint"] = Codec.Base64Url(key.Point) }, linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return (null, Open() ? "timeout" : "off"); }
+        catch (TimeoutException) { return (null, Open() ? "timeout" : "off"); }
+        catch (Exception e) when (e is not OperationCanceledException) { return (null, Open() ? "channel" : "off"); }
+        finally { watching.Cancel(); await watcher.ConfigureAwait(false); }
+        if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
+        return Open() ? (ack, null) : (null, "off");
+    }
+
+    // Sender B (docs/protocol/agent-lite.md): each credential's unconfirmed sends, so agent.receipt can ask about one later. No text;
+    // at most 64 per credential and 256 in all, oldest out first, kept a day (the receiver's durable record outlives its 150 s memory);
+    // lost on restart.
+    // DataSha256: the digest of the body this send sealed (never the body), so a later answer is believed only for this text, as the
+    // lookup after a timeout believes it (#7458 P1). Null for a reply send: a receipt carries no reply marker, so it proves nothing of one.
+    sealed record Retained(string Credential, LiteSender From, string Peer, string Session, string Account, DateTimeOffset At, string? DataSha256);
+
+    static string? Digest(LiteSendInput input, IReadOnlyList<LiteFile> files) =>
+        input.ReplyTo is null ? EnvelopeBody.HashOf(LiteAttachments.Bind(input.Text, files)) : null;
+    readonly Dictionary<(string Credential, string Request), Retained> retained = [];
+    readonly Lock retainedGate = new();
+    internal static readonly TimeSpan ReceiptKept = TimeSpan.FromDays(1);
+    // The receiver holds a delivered or queued message under this id, but not one it can show to be this text; the code ends with which.
+    internal const string Unproven = "unproven";
+
+    // What the caller is told is unconfirmed: an unconfirmed send, or an expects-reply send a receiver refused (LiteAgentSend reports it so).
+    static bool Uncertain(LiteOutcome outcome, LiteSendInput input) =>
+        outcome.Kind == LiteKind.Unconfirmed || input.ExpectsReply && outcome is { Kind: LiteKind.Refused, NothingSent: false };
+
+    void Remember(Retained sent, string request)
+    {
+        lock (retainedGate)
+        {
+            Prune();
+            retained[(sent.Credential, request)] = sent;
+            foreach (var (key, _) in retained.Where(r => r.Value.Credential == sent.Credential).OrderBy(r => r.Value.At).SkipLast(64).ToArray()) { retained.Remove(key); }
+            foreach (var (key, _) in retained.OrderBy(r => r.Value.At).SkipLast(256).ToArray()) { retained.Remove(key); }
+        }
+    }
+
+    void Prune()
+    {
+        var now = time.GetUtcNow();
+        foreach (var (key, _) in retained.Where(r => now - r.Value.At >= ReceiptKept).ToArray()) { retained.Remove(key); }
+    }
+
+    // agent.receipt: what this credential's own retained unconfirmed send became, asked of the receiver's durable record. Null (refused
+    // unknownRequest by the op) for an id this credential did not leave unconfirmed here. Never a resend.
+    public async Task<LiteReceiptReply?> ReceiptAsync(AgentCredential caller, string request, CancellationToken ct)
+    {
+        Retained? sent;
+        lock (retainedGate) { Prune(); sent = retained.GetValueOrDefault((caller.Id, request)); }
+        if (sent is null) { return null; }
+        bool Open() => sent.Peer != link.Self && mode is FleetMode fleet ? fleet.RelayOn : mode.On;
+        if (!Open()) { return new("unknown", "lookup:off", request); }
+        if (signer() is not { } key) { return new("unknown", "lookup:" + NoSigner, request); }
+        var (ack, failure) = await ProbeAsync(sent.From, sent.Peer, sent.Session, request, sent.Account, key, Open, ct).ConfigureAwait(false);
+        if (ack is null) { return new("unknown", "lookup:" + failure, request); }
+        // A receiver may refuse before it reads the envelope (off, rate) and name no request: its code is still the reason.
+        if (ack.Status == "refused" && (ack.Request == request || string.IsNullOrEmpty(ack.Request))) { return new("unknown", "lookup:" + (string.IsNullOrEmpty(ack.Code) ? "refused" : ack.Code), request); }
+        if (ack.Request != request) { return new("unknown", "lookup:" + BadAck, request); }
+        // Success is believed only for the text this send sealed (#7458 P1): a reused id with edited text whose refusal was lost must not
+        // borrow the earlier message's outcome, and a receiver that cannot bind its record to a body names none. Not proved, not denied:
+        // the outcome stays unknown, and the code says what the receiver holds under the id, since that is what the asker came for and
+        // a receiver lends a digest only from its 150 s replay memory (so every ask later than that would otherwise learn nothing).
+        if (ack.Status == "receipt" && ack.Code is "delivered" or "queued" && (sent.DataSha256 is null || ack.DataSha256 != sent.DataSha256))
+        { return new("unknown", $"lookup:{Unproven}:{ack.Code}", request); }
+        return ack.Status switch
+        {
+            "receipt" when ack.Code is "delivered" or "pending" or "queued" or "unconfirmed" or "in-flight" => new(ack.Code, null, request),
+            "receipt-refused" when !string.IsNullOrEmpty(ack.Code) => new("refused", ack.Code, request),
+            "unknown" => new("unknown", null, request),
+            _ => new("unknown", "lookup:" + BadAck, request),
+        };
     }
 
     internal static string MachineRefusal(string? machine, string code, string reason)

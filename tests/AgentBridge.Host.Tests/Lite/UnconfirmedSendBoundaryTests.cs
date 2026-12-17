@@ -72,6 +72,41 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         AssertAudit("unconfirmed");
     }
 
+    // agent.receipt (ILiteReceipts): the sender keeps its own unconfirmed send and asks the receiver's durable record again later; another
+    // request id, or one this credential never sent, is unknown locally and asks nothing. Never a resend.
+    [Fact]
+    public async Task Agent_receipt_asks_the_receivers_durable_record_about_a_retained_unconfirmed_send()
+    {
+        ReceiveThen("channel-loss", restartAfter: true);
+        delivery.Durable = false;
+        var result = await RunAsync();
+        Assert.Equal("unconfirmed", result.Reply.Outcome);
+
+        Task<object?> Ask(string request) => LiteAgentReceipt.HandleAsync(credentials, lastSender!, channel,
+            JsonSerializer.SerializeToElement(new { request }), windows: true, appendAttempt: audit.Append);
+        Assert.Equal(("unknown", (string?)null), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
+        delivery.Durable = true;
+        // The restarted receiver holds the request durably but can no longer show it to be this text (P1, #7458): not proved, not denied.
+        Assert.Equal(("unknown", "lookup:unproven:queued"), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
+        Assert.Contains("unknownRequest", (await Assert.ThrowsAsync<ArgumentException>(() => Ask(Guid.NewGuid().ToString("D")))).Message);
+        // A receiver refusing before it reads the envelope (messaging off there) names no request: its refusal code is still the reason.
+        var answering = link.Reply;
+        link.Reply = (_, _) => { link.Probes++; return Task.FromResult(new LiteAck("refused", "off", "", 0)); };
+        Assert.Equal(("unknown", "lookup:off"), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
+        // A channel that times out is a timeout; one that faults after messaging went off is off.
+        link.Reply = (_, _) => { link.Probes++; throw new TimeoutException("channel open timed out"); };
+        Assert.Equal(("unknown", "lookup:timeout"), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
+        link.Reply = (_, _) => { link.Probes++; mode.On = false; throw new IOException("closed"); };
+        Assert.Equal(("unknown", "lookup:off"), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
+        mode.On = true;
+        link.Reply = answering;
+        mode.On = false;
+        Assert.Equal(("unknown", "lookup:off"), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
+        AssertSingleDelivery(probes: 8);
+
+        static (string, string?) Shape(LiteReceiptReply reply) => (reply.Outcome, reply.Code);
+    }
+
     // A receiver that does not know the request answers unknown to every bounded lookup: the send stays uncertain and is never resent.
     [Fact]
     public async Task An_unknown_answer_stays_uncertain_after_the_bounded_lookups()
@@ -145,10 +180,12 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         };
     }
 
+    AgentLiteSender? lastSender;
+
     async Task<(int Exit, LiteSendReply Reply, string Error)> RunAsync(bool losePipeReply = false)
     {
         var point = key.ExportParameters(false).Q;
-        var sender = new AgentLiteSender(mode, link, credentials.IsLive,
+        var sender = lastSender = new AgentLiteSender(mode, link, credentials.IsLive,
             () => (new EcdsaEnvelopeSigner(key), [0x04, .. point.X!, .. point.Y!]), StaticKey,
             ackTimeout: ackTimeout, watchEvery: TimeSpan.FromMilliseconds(1)) { LookupGap = TimeSpan.FromMilliseconds(10) };
         using var output = new StringWriter();

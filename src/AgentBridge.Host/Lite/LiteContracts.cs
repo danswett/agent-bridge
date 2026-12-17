@@ -18,6 +18,8 @@ public sealed record LiteSendInput(string Machine, string Session, string Text, 
 {
     // send --role (#6866, R2b): the seat this send was resolved through, so the relay route can have the put admitted by that seat.
     public RoleSeatPut? Seat { get; init; }
+    // agent.send expectsReply: a receiver's refusal is reported unconfirmed (keys may have gone), so the sender keeps it for agent.receipt.
+    public bool ExpectsReply { get; init; }
     // Agent attachments (S1, LiteAttachments): full paths of files to send with the text, to a session on this machine only.
     public IReadOnlyList<string> Files { get; init; } = [];
 }

@@ -343,8 +343,7 @@ cannot say whether the text was typed, and `reply-session` prints "Delivery is u
 resend automatically". On one machine that was 190 of 1,384 sends in about twelve hours (14%). A channel that never opened, whatever
 ended the open (an I/O error, a refused or failed handshake, a closed relay socket, no answer), is not a lost channel: nothing was
 sent, so the send is offline and the sender's custody holds it for resend under the same request id (#7502). The receiver/probe and pipe foundation A
-are merged ([A](https://github.com/danswett/agent-bridge/pull/5250)); sender B is **NOT YET BUILT**. The sender contract below is prospective.
-Fleet-tool slice 3 is **DEFERRED**. No new envelope action is added: the vectors in `docs/protocol/vectors/agent-envelope.json` do not change.
+are merged ([A](https://github.com/danswett/agent-bridge/pull/5250)); sender B is built (`AgentLiteSender` implements `ILiteReceipts`).Fleet-tool slice 3 is **DEFERRED**. No new envelope action is added: the vectors in `docs/protocol/vectors/agent-envelope.json` do not change.
 
 **What already holds.** The envelope id is the request id. The receiver remembers `peer/request` for 150 s (in memory, at most 4,096
 ids, a restart forgets them), and a same-id offer from the same peer never types a second time: it is refused `replay` (or, with the
@@ -360,7 +359,7 @@ first attempt became. The receiver journal/probe answers it; that alone does not
   channel, an offline host, an unreadable answer, or `status: "unknown"`. Nothing was learned and the text may have been typed: the send
   stays uncertain. A lookup result never feeds `reply-session`'s busy retry or the Home Assistant fallback, and never invites a resend.
 
-**Landed receiver contract (items 1 to 3); sender B requirements (item 4) and deferred fleet tool (item 5).**
+**Landed receiver contract (items 1 to 3), sender B (item 4) and deferred fleet tool (item 5).**
 
 1. **Receiver journal.** Beside the replay id the receiver records what the first attempt became, exactly as it acknowledged it and
    nothing stronger: `in-flight`, `delivered`, `refused` with its code, or the lane's `pending`/`queued`/`unconfirmed`. If delivery throws
@@ -385,10 +384,10 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    legacy restart/reoffers without history, stay `unconfirmed`. An answer from the replay memory carries the first-seen signed
    `dataSha256`, unchanged by reoffers or completion; a durable-record answer carries it only as the durable answer below allows, and
    otherwise none. A sender must require it to match the text it sent, and never takes an answer without it as proof.
-4. **Sender B contract: a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host must keep the request id, target
-   machine, session and credential in memory until signed `issuedAt` + 120 s (at most 64 entries per credential, 256 total;
-   all credentials' expired records pruned on insert/lookup, oldest evicted at capacity, all lost on restart) and serve `agent.receipt { request }`. Caller rules are
-   `agent.send`'s: an agent connection with its session credential, the same scope, the same refusals; script connections are
+4. **Sender B contract: a small record, not the envelope.** For a send that ends `unconfirmed` (including an expects-reply send a receiver refused, which `agent.send` reports so), the sender's host must keep the request id, target
+   machine, session, credential and the digest of the body it sealed (never the body; none for a reply send) in memory for 24 h, because the receiver's durable record answers long after its 150 s replay memory
+   (at most 64 entries per credential, 256 total; all credentials' expired records pruned on insert/lookup, oldest evicted at capacity,
+   all lost on restart) and serve `agent.receipt { request }` with one bounded probe (3 s) per ask. Caller rules are   `agent.send`'s: an agent connection with its session credential, the same scope, the same refusals; script connections are
    refused; an audit entry like `agent.send`'s. A request id that is unknown, or was made by another credential, is refused locally as
    unknown and sent nowhere. See [agent operations](agent-operations.md) and [the pipe contract](local-pipe.md#agentreceipt-ap5-lite).
 5. **Fleet tool (deferred).** After `unconfirmed`, the planned `reply-session` lookup asks `agent.receipt` up to three times, 5 s apart (about 40 s with each ask up to
@@ -415,11 +414,14 @@ whose refusal was lost never borrows the earlier message's outcome. The durable 
 a digest only from an attempt of the same request whose body the lane itself took against that record (a lane offer that was not
 refused); after a restart, or behind an inbox, refused or rate-limited attempt, it carries none and the send stays `unconfirmed`. A receipt carries no reply marker, so a
 reply send (`replyTo`) is not looked up. The original is never sent again
-and never under a new id. Switched off or killed, nothing is asked. `agent.receipt` (`ILiteReceipts`) is a separate slice.
+and never under a new id. Switched off or killed, nothing is asked. `agent.receipt` (`ILiteReceipts`) asks the same way later, one probe
+per ask: `receipt <code>` answers that outcome, with `delivered` and `queued` believed under the same rule (the digest of the text that
+send sealed; another digest, none, or a reply send answers `unknown` with `lookup:unproven:delivered` or `lookup:unproven:queued`: not proved, not denied, but saying what the receiver holds under the id, since a receiver lends a digest only from its 150 s replay memory), `receipt-refused <code>`
+answers `refused` with the code, `unknown` answers `unknown` without a code, and a refused probe, timeout or lost channel answers
+`unknown` with `lookup:<reason>`.
 
-**Limits that stay.** The replay journal is memory only (a restart forgets it, and the durable record above cannot prove a body without it, so a lookup after one stays `unconfirmed` or is `unknown`); beyond the envelope's 120 s
-a lookup cannot be made; the Home Assistant fallback keeps its own separate memory, so a double delivery across the two routes remains
-the known rare limit above. Sender B must return `unknown` with `lookup:off` when the mode is off or killed.
+**Limits that stay.** The replay journal is memory only (a restart forgets it, and the durable record above cannot prove a body without it, so a lookup after one stays `unconfirmed` or is `unknown`); the sender's lookup records are memory only, so after a sender restart `agent.receipt`
+refuses `unknownRequest`; the Home Assistant fallback keeps its own separate memory, so a double delivery across the two routes remainsthe known rare limit above. Sender B must return `unknown` with `lookup:off` when the mode is off or killed.
 An in-flight lookup must watch the same mode as a send: switching off cancels it, returning `unknown` with `lookup:off`.
 Caller cancellation must propagate; an ordinary timeout stays `unknown` with `lookup:timeout`.
 A channel that finishes opening after cancellation must close without sending the probe; late faults must be observed.
@@ -437,8 +439,8 @@ after one, but without a digest, so the sender's lookup stays `unconfirmed` (#74
 ### Durable lane terminal prerequisite
 
 [Terminal outcomes](https://github.com/danswett/agent-bridge/issues/5315) add a **host-store prerequisite only**,
-separate from the 150-second receiver replay memory above. Production `AgentLiteSender` still does not
-implement `ILiteReceipts`; `agent.receipt` remains unavailable. This is not end-to-end sender status support.
+separate from the 150-second receiver replay memory above. Production `AgentLiteSender` implements `ILiteReceipts`, so
+`agent.receipt` answers from the receiver's record; the `at` field below is not emitted yet.
 
 The existing lane `delivery.jsonl` records the first terminal fact for a request UUID in the same flushed
 append as its delivery transition: `delivered`, `targetEnded`, or `refused` with a named cause.
@@ -467,8 +469,8 @@ same UUID cannot renew authority, alter priority or enqueue it. A cold unavailab
 Pending/queued/busy are interim. A possibly submitted request stays `unconfirmed` if confirmation cannot
 be durably written; it is never fabricated as delivered or as a safe-to-resend refusal.
 
-**Next sender-adapter slice, not emitted today:** retain credential/account/target ownership of the original
-request, implement `ILiteReceipts`, and extend its reply additively with `at`. Reuse the existing authenticated
+**Next sender-adapter slice, not emitted today:** extend the `ILiteReceipts` reply (which already retains credential/account/target
+ownership of the original request) additively with `at`. Reuse the existing authenticated
 pipe call (lowercase canonical UUID), never a new channel:
 
 ```json
@@ -560,7 +562,7 @@ never a resend or HA fallback; fleet-tool receipt lookup remains deferred indepe
 | `off` (including the mode turned off while the signing key was made; nothing sent) or `undeliverable` (machine offline and not held, nothing queued; a device id matches only the present host with that id, never a host name) | falls back to Home Assistant once |
 | `pending` with code `held: ...` (#6952: an agent's send to a host offline now, or absent but present to this sender within 24 h, held by the sending host and resent under the same request id when that host is back) | exit 6: no resend and no fallback |
 | `pending` with code `pending: host-updating` and optional `retryAfter` seconds (e-s: the absent host's update supervisor reports a matching open generation; held and resent the same way; `retryAfter` is a hint, at most 120) | exit 6: no resend and no fallback |
-| `unconfirmed` (no acknowledgement in 10 seconds, or the mode went off while waiting) | no fallback over any transport: the first message may already have been typed, so a resend could deliver it twice. The sender B contract above specifies bounded receipt lookup, but fleet-tool slice 3 is deferred: today's `reply-session` still reports uncertainty. A host restart loses lookup records; no missing record or lookup failure proves non-delivery. |
+| `unconfirmed` (no acknowledgement in 10 seconds, or the mode went off while waiting) | no fallback over any transport: the first message may already have been typed, so a resend could deliver it twice. The sending host looks up a receipt before it reports, and `agent.receipt` can ask again later; fleet-tool slice 3 is deferred. A host restart loses lookup records; no missing record or lookup failure proves non-delivery. |
 | `refused` with `busy` or `notReplyTarget` | falls back to Home Assistant once; such a refusal means nothing was typed: Lite refuses before any key goes, which is its own proof until the planned `KeyDisposition.NoKeysSent` exists (reply-deduplication.md, cut 3), after which the fallback requires it. Never after a queued (Accepted) or `unconfirmed` result |
 | `refused` with `rate` | final failure shown to the sender; never sent over Home Assistant |
 | `refused` with `senderRate` | the sending host's own 6-a-minute pair cap (#5412); nothing left the host, so it carries `nothingSent` and an `--expects-reply` send reports it `refused`. Final, as `rate` |

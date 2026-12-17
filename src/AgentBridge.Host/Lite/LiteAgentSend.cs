@@ -124,7 +124,7 @@ public static partial class LiteAgentSend
         // node, which the relay admits as the holder's routed node; the audit and any reply marker are bound as before.
         var target = seat is null ? FleetSessionId.ForNode(addressee, session) ?? session : session;
         LiteOutcome outcome;
-        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, target, text, sentAt, priority.Priority, priority.Reason, request, priority.Topic, replyTo) { Seat = seat, Files = files }, ct); }
+        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, target, text, sentAt, priority.Priority, priority.Reason, request, priority.Topic, replyTo) { Seat = seat, Files = files, ExpectsReply = correlation is not null }, ct); }
         catch (Exception)
         {
             AppendTerminal("unconfirmed");
