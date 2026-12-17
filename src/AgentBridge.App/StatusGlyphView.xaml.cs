@@ -107,7 +107,7 @@ public sealed partial class StatusGlyphView : UserControl
         // was drawn before the first of them, and the fade already under way carries the rest.
         if (fading) { return; }
         fading = true;
-        if (!DispatcherQueue.TryEnqueue(() => fading = false)) { fading = false; }
+        if (!DispatcherQueue.TryEnqueueGuarded(() => fading = false)) { fading = false; }
         Old.Width = Old.Height = size;
         Old.Style = was;
         Old.Foreground = wasBrush;
@@ -163,7 +163,7 @@ public sealed partial class StatusGlyphView : UserControl
 
     // Raised off the UI thread.
     void OnAnimationsChanged(Windows.UI.ViewManagement.UISettings sender, Windows.UI.ViewManagement.UISettingsAnimationsEnabledChangedEventArgs args) =>
-        DispatcherQueue.TryEnqueue(() => { if (IsLoaded) { Turn(); } });
+        DispatcherQueue.TryEnqueueGuarded(() => { if (IsLoaded) { Turn(); } });
 
     void Stop()
     {

@@ -13,7 +13,7 @@ public sealed class AgentSwitchesView : UserControl
     readonly ToggleSwitch enabled = new() { Header = "Agents on", IsOn = true };
     readonly ToggleSwitch launch = new() { Header = "Agents may launch sessions", IsOn = true };
     readonly ToggleSwitch allowAll = new() { Header = "Allow-all launches", IsOn = true };
-    readonly ToggleSwitch endWhenIdle = new() { Header = "End launched sessions when idle" };
+    readonly ToggleSwitch endWhenIdle = new() { Header = "End launched sessions when idle", IsOn = true };
     readonly TextBox chief = new() { Header = "Chief role (empty: none)", Text = "chief", MaxLength = 64 };
     readonly TextBox roles = new()
     {

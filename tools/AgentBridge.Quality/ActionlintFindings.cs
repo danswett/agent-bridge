@@ -37,6 +37,7 @@ internal static class ActionlintFindings
         [".github/workflows/merge-rule.yml"] = "evaluate",
         [".github/workflows/full-red.yml"] = "report",
         [".github/workflows/relay.yml"] = "staging",
+        [".github/workflows/infra-deploy.yml"] = "staging",
         // "" is the workflow's own concurrency.
         [".github/workflows/full.yml"] = ""
     };

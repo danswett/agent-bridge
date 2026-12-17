@@ -31,6 +31,13 @@ public sealed partial class FleetFindTests : IDisposable
 
     public void Dispose() { try { Directory.Delete(root, true); } catch (IOException) { } }
 
+    sealed class Mutable : IScopedFleetRoster
+    {
+        public FleetMachine[] Machines = [];
+        public Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<FleetMachine>>(Machines);
+        public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct) => Task.FromResult(new FleetRosterSnapshot("account-a", Machines));
+    }
+
     sealed class Roster(params FleetMachine[] machines) : IScopedFleetRoster
     {
         public string Scope { get; init; } = "account-a";
@@ -144,6 +151,24 @@ public sealed partial class FleetFindTests : IDisposable
         Assert.False(FleetSessionMatch.Matches(successor, "Old"));
         Assert.False(FleetSessionMatch.Matches(renamed with { State = "ended" }, id));
         Assert.False(FleetSessionMatch.Matches(renamed with { Evidence = SessionEvidence.Read(Body(new { stale = true })) }, id));
+    }
+
+    // Battery B10 (#7704): one log line per answer; the same lookup answered the same way again says nothing.
+    [Fact]
+    public async Task A_repeated_identical_lookup_logs_once_and_a_changed_answer_logs_again()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var lines = new List<string>();
+        var session = new FleetSession(Node, "Session", "idle", Started, SessionId: Uuid);
+        var machine = M("a", true, null, verified: true) with { Sessions = [session] };
+        var roster = new Mutable { Machines = [machine] };
+        var op = new FleetList(store, roster, audit: new AgentAuditLog(root)) { AuditFleetList = audited.Add, LookupRetryDelay = (_, _) => Task.CompletedTask, LogLookup = lines.Add };
+        for (var i = 0; i < 3; i++) { await Find(op, new { sessionId = Uuid }); }
+        Assert.Equal(["fleet.find outcome=found"], lines);
+        roster.Machines = [machine with { Sessions = [] }];
+        await Find(op, new { sessionId = Uuid });
+        await Find(op, new { sessionId = Uuid });
+        Assert.Equal(["fleet.find outcome=found", "fleet.find outcome=notFound"], lines);
     }
 
     [Theory]
