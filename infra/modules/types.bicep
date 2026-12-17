@@ -41,4 +41,8 @@ type appConfig = {
   githubWebhookInstallations: string?
   @description('Name of a user-assigned identity that may only READ this app\'s feedback container (Storage Blob Data Reader, no condition). Unset: none. Staging only for now; docs/relay-deploy.md says how the inbox gets a token as it.')
   feedbackReaderIdentityName: string?
+  @description('True once this app\'s feedback retention policy is locked: the deploy no longer PUTs it (a locked policy refuses even an identical one). Unset: false, the template creates and keeps the policy (#7446).')
+  feedbackRetentionLocked: bool?
+  @description('Name of an existing assignment of the relay\'s create-only feedback role, to adopt instead of the template\'s computed name (#7446). Unset: the computed name.')
+  feedbackAccessName: string?
 }

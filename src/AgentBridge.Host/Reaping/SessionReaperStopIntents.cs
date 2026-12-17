@@ -27,12 +27,14 @@ internal static class SessionReaperStopIntents
     // Roster cut 16a (#5743): each session's stop intent from the same verified journal the reaper reads, by its latest stop row
     // (journal sequence): the stop operation's id, its state and that sequence. Null when the journal cannot be verified, so the
     // roster says unknown; a session with no stop row is absent from the map and published as known none. A refused or busy stop
-    // stays reserved, as the reaper keeps it: a reservation is never released.
+    // stays reserved, as the reaper keeps it: a reservation is never released. A row refused before its target was bound names the
+    // caller's own request UUID as its target (FleetStopCommands), so it says nothing of any session and is left out: otherwise a caller
+    // could pick another session's id as its request and publish that session as reserved.
     internal static IReadOnlyDictionary<string, RosterStopIntent.Intent>? Project(Func<SessionReaperStopHistory> read, Func<int> pendingUnaudited,
         DateTimeOffset now)
     {
         if (Verified(read, pendingUnaudited, now) is not { } history) { return null; }
-        return history.Rows.Where(row => row.Action == "session.stop")
+        return history.Rows.Where(row => row.Action == "session.stop" && !string.Equals(row.Target, row.Request, StringComparison.OrdinalIgnoreCase))
             .GroupBy(row => row.Target!, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.MaxBy(row => row.Gate!.Sequence)! is var last
                 ? new RosterStopIntent.Intent(StateOf(last.Outcome), last.Gate!.Operation.ToString("D"), last.Gate.Sequence) : RosterStopIntent.None,

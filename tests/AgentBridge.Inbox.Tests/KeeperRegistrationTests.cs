@@ -64,6 +64,19 @@ public sealed class KeeperRegistrationTests : IDisposable
         Assert.Equal(Keeper.Identity, store.Launch(request)!.Keeper);
     }
 
+    // A late original whose row was given up after a restart (inbox-contract §7.6) is told so, not keeper-not-spawned, though nothing spawned it.
+    [Fact]
+    public async Task After_a_restart_a_given_up_row_refuses_its_late_original_as_given_up()
+    {
+        var (launch, _, _) = Host(Keeper);
+        await launch.LaunchAsync(request);
+        var nonce = Assert.Single(started).Nonce;
+        var (_, _, registration) = Host(Keeper);
+        Assert.True(store!.GiveUpStarting(request, nonce));
+        Assert.Equal(LaunchRow.GiveUpCode, await registration.RegisterAsync(request, nonce, Keeper));
+        Assert.Equal("", store.Launch(request)!.Keeper);
+    }
+
     [Fact]
     public async Task After_a_restart_the_registered_keeper_is_acked_again_and_an_unregistered_one_is_refused()
     {

@@ -121,6 +121,13 @@ test('launch options leave out launchers this app does not know and anything unr
   assert.deepEqual(o.resumable.map((r) => r.id), ['x']);
   assert.deepEqual(o.defaults, { agent: 'codex', workspace: 'B', permissions: 'ask' });
   assert.equal(readLaunchOptions(undefined).defaults.agent, null);
+  assert.equal(o.headless, null);
+  assert.equal(readLaunchOptions({ headless: true }).headless, true);
+  assert.equal(readLaunchOptions({ headless: false }).headless, false);
+  assert.equal(readLaunchOptions({ headless: 'true' }).headless, null);
+  assert.deepEqual([o.agents[0].headless, o.agents[0].plan], [false, false]);
+  const codex = readLaunchOptions({ agents: [{ id: 'codex', label: 'Codex', kind: 'codex', headless: true, plan: true }, { id: 'copilot', label: 'Copilot', kind: 'copilot', headless: 'yes', plan: 1 }] }).agents;
+  assert.deepEqual(codex.map((a) => [a.headless, a.plan]), [[true, true], [false, false]]);
 });
 
 test('launch options keep well-formed resumable omissions without requiring a known reason', () => {
@@ -152,6 +159,14 @@ test('a launch the machine would refuse is caught before it is sent, in the mach
   assert.equal(checkLaunch({ agent: 'copilot', workspace: 'B', prompt: 'hello' }), null);
   assert.equal(checkLaunch({ agent: 'copilot', resume: 'x', prompt: '' }), null);
   assert.match(checkLaunch({ agent: 'gemini' }), /unknown agent 'gemini'/);
+  assert.equal(checkLaunch({ agent: 'copilot', workspace: 'B', headless: true }), null);
+  for (const l of [{ agent: 'claude' }, { resume: 'x' }, { transfer: {} }, { oneShot: true }, { attachments: [{ id: REQUEST }] }]) {
+    assert.match(checkLaunch({ agent: 'copilot', workspace: 'B', headless: true, ...l }), /headless is only for an explicit new copilot or codex session/);
+  }
+  assert.equal(checkLaunch({ agent: 'codex', workspace: 'B', headless: true, plan: true }), null);
+  for (const l of [{ agent: 'codex' }, { agent: 'copilot', headless: true }, { agent: 'codex', headless: false }]) {
+    assert.equal(checkLaunch({ workspace: 'B', plan: true, ...l }), 'plan is only for a headless codex session');
+  }
   assert.match(checkLaunch({ workspace: 'B', resume: 'x' }), /not both/);
   assert.match(checkLaunch({ workspace: 'B', permissions: 'yolo' }), /unknown permissions/);
   assert.match(checkLaunch({ workspace: 'B', model: '--yolo' }), /not a model/);
@@ -163,6 +178,8 @@ test('a launch the machine would refuse is caught before it is sent, in the mach
   assert.match(checkLaunch({ workspace: 'B\u0007' }), /control characters/);
   assert.match(checkLaunch({ workspace: 'B', attachments: [{ id: 'nope' }] }), /UUID/);
   assert.match(checkLaunch({ workspace: 'B', attachments: [{ id: REQUEST }, { id: REQUEST.toUpperCase() }] }), /twice/);
+  assert.equal(checkLaunch({ workspace: 'B', fleetName: 'SG Headless 1' }), null);
+  assert.equal(checkLaunch({ resume: 'x', fleetName: 'SG Headless 1' }), 'fleetName is only for a new session');
 });
 
 test('a transfer is refused in the host\'s words for its source, session or missing command', () => {

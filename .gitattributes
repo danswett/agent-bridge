@@ -3,3 +3,13 @@ build/notices/markdig/0.43.0/license.txt -text -whitespace
 build/notices/microsoft.windows.sdk.net.ref/10.0.22621.57/sdk_license.rtf -text -whitespace
 build/notices/tomlyn/2.11.1/license.txt -text -whitespace
 build/notices/velopack/1.2.161/LICENSE -text -whitespace
+build/notices/microsoft.data.sqlite/10.0.2/LICENSE.txt -text -whitespace
+build/notices/microsoft.data.sqlite.core/10.0.2/LICENSE.txt -text -whitespace
+build/notices/sqlitepclraw.bundle_e_sqlite3/2.1.14/LICENSE.TXT -text -whitespace
+build/notices/sqlitepclraw.bundle_e_sqlite3/2.1.14/NOTICE.TXT -text -whitespace
+build/notices/sqlitepclraw.core/2.1.14/LICENSE.TXT -text -whitespace
+build/notices/sqlitepclraw.core/2.1.14/NOTICE.TXT -text -whitespace
+build/notices/sqlitepclraw.lib.e_sqlite3/2.1.14/LICENSE.TXT -text -whitespace
+build/notices/sqlitepclraw.lib.e_sqlite3/2.1.14/NOTICE.TXT -text -whitespace
+build/notices/sqlitepclraw.provider.e_sqlite3/2.1.14/LICENSE.TXT -text -whitespace
+build/notices/sqlitepclraw.provider.e_sqlite3/2.1.14/NOTICE.TXT -text -whitespace
