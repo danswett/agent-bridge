@@ -1771,9 +1771,10 @@ public partial class MergeRuleTests
     //   Playwright browser cache    the same push-to-main-only trigger, the same reason.
     //   Upload release halt policy  push to main and dispatch; its one job runs only on refs/heads/main, so a dispatch
     //                               on a pull request's branch ends skipped, which the judge counts as passing.
+    //   Infra deploy                the same: push to main and dispatch, every job only on refs/heads/main.
     // None of them posts a commit status or a check by API (no statuses: write or checks: write). A workflow that is not
     // here and not listed in merge-rule.yml fails A_finished_run_of_every_other_workflow_has_the_merge_rule_judge_again.
-    static readonly string[] CannotReachAPullRequestHead = ["Attest PR test results", "Full", "Full red", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
+    static readonly string[] CannotReachAPullRequestHead = ["Attest PR test results", "Full", "Full red", "Infra deploy", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
 
     // The second set: workflows with no pull_request, pull_request_target or push trigger, only schedule, workflow_call, a
     // workflow_run of CI on main, or workflow_dispatch. Their scheduled and workflow_run runs sit on the default branch's tip,
@@ -1843,7 +1844,7 @@ public partial class MergeRuleTests
             var workflow = LoadWorkflow(file!);
             var on = (YamlMappingNode)workflow.Children[new YamlScalarNode("on")];
             var triggers = on.Children.Keys.Select(k => k.ToString()).Order(StringComparer.Ordinal).ToArray();
-            if (name == "Upload release halt policy")
+            if (name is "Upload release halt policy" or "Infra deploy")
             {
                 Assert.All(triggers, t => Assert.Contains(t, new[] { "push", "workflow_dispatch" }));
                 var push = (YamlMappingNode)on.Children[new YamlScalarNode("push")];
@@ -2018,7 +2019,7 @@ public partial class MergeRuleTests
         // Off, every writer, scoped or not, takes the one global group again.
         var group = Scalar(concurrency, "group").Trim();
         Assert.Contains("format('merge-rule-head-{0}'", group, StringComparison.Ordinal);
-        Assert.Equal("merge-rule", IfExpression.Value(group[3..^2], new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+        Assert.Equal("merge-rule-writer-v2", IfExpression.Value(group[3..^2], new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
         {
             ["vars.FLEET_MERGERULE"] = "off", ["github.event_name"] = "pull_request_target", ["github.event.pull_request.head.sha"] = Head,
             ["github.repository"] = "danswett/agent-bridge",
@@ -4173,19 +4174,19 @@ public partial class MergeRuleTests
                     IfExpression.Value(name[3..^2], github));
                 // A scoped writer holds only its head's lock, and judges exactly that head; a sweep holds the global one.
                 // Labels (holds) and the MERGE_RULE_HEAD_LOCK switch keep the global lock too. Two heads, two locks.
-                Assert.Equal(sweep is null ? "merge-rule-head-" + head : "merge-rule", IfExpression.Value(writerGroup[3..^2], github));
+                Assert.Equal(sweep is null ? "merge-rule-head-" + head : "merge-rule-writer-v2", IfExpression.Value(writerGroup[3..^2], github));
                 Assert.Equal(sweep is null ? head : "", IfExpression.Value(lockedHead[3..^2], github));
                 foreach (var (key, value) in new[] { ("vars.FLEET_MERGERULE", "off"), ("vars.MERGE_RULE_HEAD_LOCK", "off") })
                 {
                     github[key] = value;
-                    Assert.Equal("merge-rule", IfExpression.Value(writerGroup[3..^2], github));
+                    Assert.Equal("merge-rule-writer-v2", IfExpression.Value(writerGroup[3..^2], github));
                     Assert.Equal("", IfExpression.Value(lockedHead[3..^2], github));
                     github[key] = null;
                 }
                 if (eventName == "pull_request_target")
                 {
                     github["github.event.action"] = "labeled";
-                    Assert.Equal("merge-rule", IfExpression.Value(writerGroup[3..^2], github));
+                    Assert.Equal("merge-rule-writer-v2", IfExpression.Value(writerGroup[3..^2], github));
                     Assert.Equal("", IfExpression.Value(lockedHead[3..^2], github));
                     github["github.event.action"] = action;
                 }
