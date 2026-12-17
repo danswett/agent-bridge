@@ -797,10 +797,24 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(("agent:user (Sender)", "fyi", "first line", 15L),
             (message.Sender, message.Priority, message.Preview, message.AgeSeconds));
         Assert.Equal(System.Text.Encoding.UTF8.GetByteCount("first line second line"), message.SizeBytes);
+        Assert.Null(message.Owner);
         Assert.Equal(writes, f.Disk.Count);
         Assert.Empty(f.Sent);
         Assert.Equal(LaneResult.HandedOff, await f.Next());
         Assert.Empty(f.Scheduler.ReadQueue("target").Messages);
+    }
+
+    [Fact]
+    public void Queue_reads_mark_only_the_owners_own_entries_as_the_owner()
+    {
+        using var f = new Fake();
+        var (owner, agent) = (Guid.NewGuid().ToString(), Guid.NewGuid().ToString());
+        f.Scheduler.Enqueue("target", new("agent:user (Owner)", owner, null, f.Clock.GetUtcNow(), "urgent", 0), "steer", DeliveryClass.Owner);
+        // The envelope's display text claims the owner; only the lane's own class decides.
+        f.Scheduler.Enqueue("target", new("agent:user (Owner)", agent, null, f.Clock.GetUtcNow(), "normal", 0), "claims", DeliveryClass.Agent);
+        var messages = f.Scheduler.ReadQueue("target").Messages;
+        Assert.True(messages.Single(m => m.Request == owner).Owner);
+        Assert.Null(messages.Single(m => m.Request == agent).Owner);
     }
 
     [Fact]
@@ -1047,6 +1061,55 @@ public sealed partial class DeliveryLaneSchedulerTests
 
     static DeliveryQueueItem Saved(Guid id, string body, DeliverySender sender) =>
         new(id, "target", "target", sender, body, "account", new(42, DateTimeOffset.UnixEpoch), DateTimeOffset.UnixEpoch);
+
+    [Fact]
+    public async Task An_update_drains_active_typing_then_readopts_only_the_checkpointed_pending_delivery()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-update-drain-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new DeliveryQueueStore(folder);
+            using var original = new Fake(dispatch: true, store: store);
+            var active = Saved(Guid.NewGuid(), "active payload", new("sender-a"));
+            var pending = Saved(Guid.NewGuid(), "pending payload", new("sender-b"));
+            foreach (var item in new[] { active, pending })
+            {
+                Assert.Equal(DeliveryOfferState.Queued, original.Scheduler.Offer(item.Request, item.Target,
+                    item.Sender, item.Body, () => true, durable: item).State);
+            }
+            var typing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            original.Sending = () => { typing.SetResult(); return finish.Task; };
+            var delivery = original.Next();
+            await typing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var stops = new PlannedStops(original.Gate, TimeSpan.FromSeconds(5), original.Logs.Add);
+            var stop = stops.PrepareStopAsync();
+            Assert.False(stop.IsCompleted);
+            Assert.Null(original.Gate.TryEnterDelivery());
+            finish.SetResult();
+            Assert.Equal(LaneResult.HandedOff, await delivery);
+            using var lease = await stop;
+            Assert.NotNull(lease);
+            Assert.Equal(DeliveryState.Delivered, original.Journal.State(active.Target, active.Request.ToString()));
+
+            var reopenedStore = new DeliveryQueueStore(folder);
+            using var reopened = new Fake(original.Records, dispatch: true, store: reopenedStore);
+            var current = false;
+            reopened.Scheduler.Restore(reopenedStore.ReadAll(Assert.Fail), _ => (() => current, () => false));
+            Assert.Equal(LaneResult.Waiting, await reopened.Next());
+            Assert.Empty(reopened.Sent);
+            current = true;
+            Assert.Equal(LaneResult.HandedOff, await reopened.Next());
+            Assert.Equal(pending.Request.ToString(), Assert.Single(reopened.Sent).Id);
+            Assert.Equal(DeliveryOfferState.Delivered, reopened.Scheduler.Offer(active.Request, active.Target,
+                active.Sender, active.Body, () => true).State);
+            Assert.Equal(LaneResult.Waiting, await reopened.Next());
+            Assert.Equal(1, original.Dispatches);
+            Assert.Equal(1, reopened.Dispatches);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
 
     [Theory]
     [InlineData(false)]

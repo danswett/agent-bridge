@@ -1,6 +1,7 @@
 # Crash reports on the next launch
 
-**Proposed design, not implemented or enabled.** Part of
+**Proposed design, except the shipped #6741 exception in
+[Opt-in and automatic send](#opt-in-and-automatic-send).** Part of
 [crash reports](https://github.com/danswett/agent-bridge/issues/742) in
 [Dogfood readiness](https://github.com/danswett/agent-bridge/issues/747).
 This document owns crash capture, next-launch offers and automatic crash-report
@@ -12,14 +13,14 @@ proof of privacy clearance, operational custody or a working upload service.
 
 [Local crash evidence](../app-windows.md#local-crash-evidence) already includes
 app crash logging and profile-owned run markers. A marker has a lifetime lease;
-startup selects an abandoned run, not another running app. Today startup saves a
-new marker and removes abandoned records, retaining the selected previous run
-in memory. Reporting needs durable custody of that snapshot before removal:
-otherwise closing the new app loses the pending offer.
+startup selects an abandoned run, not another running app. Startup now retains
+its strict recovery projection in bounded custody before removing abandoned
+records, and keeps the selected previous run in memory. Failed custody preserves
+those records while allowing the new run's marker and layout recovery to work.
 
 [RecoveryFeedback](../../src/AgentBridge.App.Core/Feedback/RecoveryFeedback.cs)
 already builds a strict structured-only bundle from a previous app run.
-It has no production offer, consent or send caller. It deliberately excludes
+The #6741 exception supplies the foreground recovery offer and send caller. It excludes
 legacy diagnostic strings, names, machine/session identifiers, notes, images
 and turns. Keep this boundary; do not fall back to the free-text collector.
 
@@ -166,17 +167,59 @@ Host/hook evidence is read through a new, bounded, local person-app seam, not by
 reusing remote diagnostics on the local pipe: that contract excludes the pipe.
 The seam must verify the actual local person-app caller, current profile and
 incident identity, expose no arbitrary file reader and grant no agent access.
-Until that separately reviewed seam ships, the app reports host/hook evidence
-unavailable rather than scraping their logs or relaxing authorization.
+**Shipped for the host (#742):** that seam is `host.crashes` ([local-pipe.md](../protocol/local-pipe.md)),
+refused to anything but the app beside the host by the local pipe's existing `host.*` caller check, and it reads
+only the host's own journal: no file path, no other profile. The host's journal keeps an `UnhandledException` its
+handler saw, as type and frames only (written on the thread pool and waited for at most 2 s, so a stuck journal never
+holds the dying host), beside a failed `HostStopped`. On its next launch the app reads the newest crash it has not
+offered before (remembered by its record id, the journal seq and time, with any record within 10 s of it as the same failure, in the profile's `runs\<profile>\host-crash-offered.txt`, written only once
+its dialog has opened, sending or not, so an offer that waited and was never seen comes again) and offers it through the
+same recovery dialog and send path as its own run: "The Slipgates host stopped unexpectedly", a report with the
+host's release, the allowlisted exception type and `Component: "host"`, nothing else. The app's own unclean run is
+offered first; the host's waits for a later start.
+
+**Shipped for the hook (#742):** a hook run that fails unexpectedly still gives the agent its fixed reply and exits 0,
+and leaves the host a note in the runtime's `agent-bridge-hook-failures` folder ([host-hooks.md](../host-hooks.md)):
+the hook's release and the exception's type name, nothing else, in one of three fixed slots. The host's hook intake reads
+each note (strictly, at most 1 KiB, never through a link or a linked folder), removes it, fit or not, and journals it as `HookFailed`,
+whose release and type the journal keeps only from its closed sets. `host.crashes` carries it like a host crash, and
+the app offers it the same way, as "The Slipgates agent hook failed" with `Component: "hook"`. No hook uploads.
 
 ## Opt-in and automatic send
 
 **Shipped exception ([#6741](https://github.com/danswett/agent-bridge/issues/6741),
 owner P0, December 10).** When the start-up recovery dialog opens, the unchanged
 structured recovery projection (version, stage, times, allowlisted exception type,
-HResult; no frames or log text) is sent once with no click, and closing the dialog
-does not cancel it. The dialog says it is being sent, or why it was not. Everything
-else in this section, including consent, quotas and durable custody, is still proposed.
+HResult; no log text; from December 16 the closed frames below) is sent once with no click, and closing the dialog
+does not cancel it. The dialog says it is being sent, or why it was not.
+Durable custody now stores that exact projection before marker cleanup, under the
+profile's run directory: three reports, at most 16 KiB each / 48 KiB total, oldest
+dropped first with typed outcomes. Malformed entries are discarded when possible;
+unreadable entries stay; failed reads or cleanup block new custody, not later valid reads. A failed transfer preserves
+the original marker without disabling current-run recording or layout-reset evidence.
+A report cannot send while its marker remains.
+The existing random `bundleId` is generated once at transfer and reused in the payload
+and encrypted envelope on retries. Only proven acceptance deletes a sent report;
+the bounded eviction and invalid-entry discard rules still apply.
+Proven-unsent failures retry on a later launch's foreground recovery dialog, at most
+once per run. A durable request-started disposition survives process death; uncertain
+uploads remain local and are never automatically replayed, including after relaunch.
+Receiver-side idempotency is deferred to the inbox follow-up (#6309); no exactly-once
+receiver guarantee is claimed.
+Each report also carries `UncleanExits`: how many runs of that version (1 to 9999) ended
+uncleanly on this profile, so the team can track crash frequency per version even when an
+earlier report was dropped or never sent. The app keeps a local count (`unclean-exits.state`,
+the eight newest versions) and adds every recovered abandoned run once, not only the one
+reported: the last 64 counted markers are remembered, so one read again after a failed cleanup
+is not counted again. A run an update ended is never counted, and a count that cannot be kept is
+sent as null, never guessed. The field is optional when read, so reports stored before it
+existed stay valid. Consent, quotas and other proposed behavior remain unshipped.
+**Setting ([#742](https://github.com/danswett/agent-bridge/issues/742)).** Settings > This app >
+"Send crash reports automatically" (`autoSendCrashReports`, default on per #6741) gates the
+no-click send for app, host and hook reports alike. Off, the dialog shows the same projection
+with a Send button and sends only when pressed; closing it unsent deletes that pending custody
+entry (matched by `bundleId`), so it is never offered again. A failed or uncertain send keeps
+the rules above.
 
 Automatic crash reports are **off by default, worldwide**. A person's local
 Settings choice explains exactly which closed metadata is sent, its destination,
@@ -187,11 +230,27 @@ agents, hooks and remote devices cannot enable it or broaden it.
 
 Automatic reports use a strict versioned crash-only projection through the same
 encrypted sender. No raw log tail, note, image, session turn or identifier from
-the general collector is attached. Automatic projection excludes all stack frames,
-including trusted ones, matching
-the optional-diagnostics privacy boundary in
-[Observability](../design.md#510-observability-required-decided-2026-10-27).
-Closed frames remain local or part of a manually previewed report only.
+the general collector is attached.
+
+**Frames in the automatic payload (owner ruling, December 16,
+[#7765](https://github.com/danswett/agent-bridge/issues/7765)).** Until then the automatic
+projection excluded all stack frames, trusted ones included, and every crash group reached
+triage as a type and a code with nothing to tell two apart. The projection now carries
+`Frames`: at most 20 entries, each either the name of one of the product's own methods
+(`AgentBridge.<Type>.<Method>`) or `[external]` for a run of anything else. `CrashFrames`
+names a frame by identity only: its method is declared in an assembly the process handed
+over as its own (the journal's `JournalIdentifiers.Trust`), and the name is that
+type's and method's metadata name. The exception's message, data, `ToString` and stack
+text are never read and no file or line is looked up, so no path, argument, prompt or
+title can be in one. Inner exceptions' frames follow the outer one's within the same 20.
+Nothing is parsed out of the legacy crash string. Read back from the run marker on the next
+start, which may be another version whose own names differ, each entry is checked again by
+grammar and anything else becomes `[external]`; a stored or outgoing bundle whose `Frames`
+is not exactly that is refused. `Frames` is optional when read, so reports stored before it
+stay valid, and it is written only for a crash, never a hang or an unclean exit. The row a
+person reads under "What's included", and the Settings line, say that method names are sent.
+The [Observability](../design.md#510-observability-required-decided-2026-10-27) diagnostics
+tier is unchanged: its events still carry no exception text and no frames.
 The local incident key stays local; only the feedback bundle's random transport
 identity leaves the device. Keep the existing structured recovery projection
 unchanged until an explicit, reviewed schema extension adds other sources.
@@ -262,8 +321,9 @@ for encrypted-upload retention, private plaintext deletion, provider residuals
 and access; seven-day local retention is not a promise of server-side erasure.
 Compliance's lawful-basis and notice review under
 [the tester guide](https://github.com/danswett/agent-bridge/issues/744) must cover
-automatic crash reporting before enablement. The manual attachment notice must
-distinguish locally retained closed frames from the frame-free automatic payload.
+automatic crash reporting before enablement. The notice must say that the automatic
+payload names the product's own methods the error passed through (#7765), and nothing
+else of the error.
 Only fixed outcome codes, counts and durations enter logs or alerts. No report
 content enters agent context, shell output, CI artifacts or public issues.
 
@@ -336,7 +396,7 @@ Use focused test files in the existing test project corresponding to each owner.
     lost response and process-boundary reconciliation. No auto coordinator yet.
 11. **Strict crash projections.** New feedback crash projection/validator,
     sender allowlist, inbox schema acceptance and focused schema tests,
-    depending on slices 1 and 10. Prove frame-free automatic payload, manually
+    depending on slices 1 and 10. Prove the automatic payload's frames are closed names only (#7765), manually
     reviewed closed shapes, unknown-schema refusal and no generic-collector
     fallback. Coordinate with the feedback owner; no recipient/key provisioning.
 12. **Bounded send coordinator.** New App.Core coordinator/quota store and fake

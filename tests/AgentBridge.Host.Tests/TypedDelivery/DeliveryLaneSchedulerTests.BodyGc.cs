@@ -35,6 +35,8 @@ public sealed partial class DeliveryLaneSchedulerTests : IDisposable
         Assert.True(store.Save(orphan));
         Assert.Equal(deliveredBodyPresent ? 3 : 2, Bins(folder).Length);
         var unsignedTerminal = history == "unsigned-terminal";
+        // A legacy handoff without replay identity keeps its body: only that body reconciles it at the next restart.
+        var keepDelivered = unsignedTerminal || history == "legacy" && deliveredBodyPresent;
         var latest = new CountingLatest();
         using var restarted = new Fake(original.Records.Select(r => history switch
         {
@@ -45,7 +47,7 @@ public sealed partial class DeliveryLaneSchedulerTests : IDisposable
         latest.Scans = 0;
         restarted.Scheduler.Restore(store.ReadAll(Assert.Fail), _ => (() => true, () => false));
         Assert.InRange(latest.Scans, 1, 2);
-        Assert.Equal(unsignedTerminal ? 3 : deliveredBodyPresent ? 1 : 2, Bins(folder).Length);
+        Assert.Equal(unsignedTerminal ? 3 : deliveredBodyPresent && !keepDelivered ? 1 : 2, Bins(folder).Length);
         Assert.Equal(unsignedTerminal || !deliveredBodyPresent, store.Exists(orphan.Request));
         Assert.Equal(unsignedTerminal ? DeliveryOfferState.Unconfirmed : DeliveryOfferState.Delivered, restarted.Scheduler.Query(delivered.Request, delivered.Target, sender).State);
         Assert.Equal(unsignedTerminal ? DeliveryOfferState.Unconfirmed : DeliveryOfferState.Delivered,
@@ -55,7 +57,7 @@ public sealed partial class DeliveryLaneSchedulerTests : IDisposable
         Assert.Equal(recover ? LaneResult.HandedOff : LaneResult.Waiting, await restarted.Next());
         Assert.Equal(recover ? [pending.Request.ToString()] : Array.Empty<string>(), restarted.Sent.Select(h => h.Id));
         Assert.Equal(LaneResult.Waiting, await restarted.Next());
-        Assert.Equal(new[] { delivered, pending, orphan }.Where(i => i == delivered && unsignedTerminal ||
+        Assert.Equal(new[] { delivered, pending, orphan }.Where(i => i == delivered && keepDelivered ||
             i == pending && !recover || i == orphan && (unsignedTerminal || !deliveredBodyPresent))
             .Select(i => i.Request.ToString("N")).Order(), Bins(folder).Order());
     }
@@ -109,7 +111,7 @@ public sealed partial class DeliveryLaneSchedulerTests : IDisposable
         var store = new DeliveryQueueStore(folder);
         var saved = Saved(Guid.NewGuid(), "readmitted body", new("user"));
         Assert.True(store.Save(saved));
-        using var original = new Fake(dispatch: true, store: store) { Screen = (false, true) };
+        using var original = new Fake([], dispatch: true, store: store) { Screen = (false, true) };
         var file = Assert.Single(Directory.GetFiles(Path.Combine(folder, "delivery-queue"), "*.bin"));
         using (var held = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
@@ -204,6 +206,43 @@ public sealed partial class DeliveryLaneSchedulerTests : IDisposable
             Assert.Equal(saved, store.TryLoad(saved.Request));
             Assert.Contains(replay.Logs, l => l.Contains("typed history cannot be reconciled", StringComparison.Ordinal));
         }
+    }
+
+    [Theory]
+    [InlineData("dropped", false, true)]
+    [InlineData("unsigned-dropped", false, false)]
+    [InlineData("unsigned-dropped", true, true)]
+    [InlineData("handoff", false, false)]
+    [InlineData("handoff", true, true)]
+    [InlineData("legacy-handoff", true, false)]
+    [InlineData("forged-dropped", true, false)]
+    public async Task Restart_collects_a_body_the_journal_is_done_with_but_keeps_legacy_replay_evidence(string history, bool aged, bool collected)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var store = new DeliveryQueueStore(folder);
+        var saved = Saved(Guid.NewGuid(), "finished body", new("user"));
+        using var original = new Fake(dispatch: true, store: store);
+        Assert.Equal(DeliveryOfferState.Queued, original.Scheduler.Offer(saved.Request, saved.Target, saved.Sender,
+            saved.Body, () => true, durable: saved).State);
+        var header = Assert.Single(original.Journal.PendingRecords()).Header;
+        if (history is "dropped" or "unsigned-dropped")
+        { original.Journal.Write(saved.Target, header, saved.Body, DeliveryState.Dropped, reason: "test"); }
+        else if (history != "forged-dropped") { original.Journal.ReserveHandoff(saved.Target, header, saved.Body, 'q'); }
+        Assert.True(store.Exists(saved.Request));
+        using var restarted = new Fake(original.Records.Select(r => history switch
+        {
+            "unsigned-dropped" when r.State == "dropped" => r with { TerminalHmac = null },
+            "forged-dropped" => r with { State = "dropped" },
+            "legacy-handoff" => r with { ReplayHmac = null },
+            _ => r,
+        }), dispatch: true, store: store);
+        if (aged) { restarted.Clock.SetUtcNow(DateTimeOffset.UtcNow.AddDays(8)); }
+        restarted.Scheduler.Restore(store.ReadAll(Assert.Fail), _ => (() => true, () => false));
+        Assert.False(restarted.Journal.Uncertain);
+        Assert.Equal(!collected, store.Exists(saved.Request));
+        Assert.NotEqual(DeliveryOfferState.Queued, restarted.Scheduler.Query(saved.Request, saved.Target, saved.Sender).State);
+        Assert.Equal(LaneResult.Waiting, await restarted.Next());
+        Assert.Empty(restarted.Sent);
     }
 
 }

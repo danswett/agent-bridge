@@ -36,7 +36,8 @@ public sealed class LaunchLifecycleFlowTests : LaunchFlowFixture
     {
         starter.Registers = false;
         screens.Rows = null;
-        var launcher = Launcher(Config(), wait: TimeSpan.FromSeconds(1), follow: TimeSpan.FromSeconds(10));
+        var follow = TimeSpan.FromSeconds(10);
+        var launcher = Launcher(Config(), wait: TimeSpan.FromSeconds(1), follow: follow);
         var ended = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var registering = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
@@ -57,7 +58,7 @@ public sealed class LaunchLifecycleFlowTests : LaunchFlowFixture
         try
         {
             await registering.Task.WaitAsync(Patience);
-            clock.Run();
+            clock.Advance(follow);
             Assert.Equal(session, await ended.Task.WaitAsync(Patience));
         }
         finally { release.Set(); }

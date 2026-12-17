@@ -148,6 +148,9 @@ public sealed class FleetActionReplayCache
         warmUntil = startedAt + TimeSpan.FromSeconds(FleetActionEnvelope.MaxLifetimeSeconds) + skew;
     }
 
+    // Still inside the restart warm-up: TryAdd refuses everything until then. Callers name this reason instead of a generic refusal.
+    public bool WarmingUp(DateTimeOffset now) => now < warmUntil;
+
     public bool TryAdd(FleetActionBody body, DateTimeOffset now)
     {
         lock (gate)

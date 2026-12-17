@@ -29,7 +29,7 @@ public sealed partial class SessionView
             return;
         }
         // A scroll correction inside LayoutUpdated starts another layout pass (#3782). Coalesce it after the event.
-        laidOut.Request(work => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => work()), CorrectAfterLayout);
+        laidOut.Request(work => DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => work()), CorrectAfterLayout);
     }
 
     readonly CoalescedRetry stormRetry = new();
@@ -40,7 +40,7 @@ public sealed partial class SessionView
             var timer = DispatcherQueue.CreateTimer();
             timer.Interval = delay;
             timer.IsRepeating = false;
-            timer.Tick += (_, _) => fire();
+            timer.Tick += UiCallbacks.Ticks((_, _) => fire());
             timer.Start();
         },
         () => { if (attached && ConversationCorrectionPending) { OnConversationLaidOut(null, null!); } });
@@ -129,7 +129,7 @@ public sealed partial class SessionView
         SetEndPin(true);
         var (session, releases) = (shownHistory, pinReleases);
         // A reentrant request on DeferredPass's second pass is discarded; post a fresh turn instead.
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
             if (session == shownHistory && releases == pinReleases && restoreReading is null && pinEnd)
             { OnConversationLaidOut(null, null!); }

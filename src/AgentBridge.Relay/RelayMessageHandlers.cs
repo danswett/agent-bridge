@@ -83,6 +83,14 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
                     { throw new RelayQueueException("not-target"); }
                     receipt = await queue.AcknowledgeAsync(peer.Account, peer.Device, request, session, lifetime.Token);
                 }
+                // S9: the target host's session outcome for its own bound request (O3); a malformed outcome is bad-request.
+                else if (type == "message-outcome")
+                {
+                    if (!string.Equals(host, peer.Device, StringComparison.OrdinalIgnoreCase))
+                    { throw new RelayQueueException("not-target"); }
+                    if (Text(message, "outcome") is not { } outcome) { throw new RelayQueueException("bad-request"); }
+                    receipt = await queue.OutcomeAsync(peer.Account, peer.Device, request, session, outcome, Text(message, "reason"), lifetime.Token);
+                }
                 else { throw new RelayQueueException("bad-request"); }
             }
         }
@@ -99,6 +107,7 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
             ["state"] = receipt?.State, ["error"] = error
         };
         if (receipt?.Reason is { } reason) { result["reason"] = reason; }
+        RelayMessageQueue.AddOutcome(result, receipt);
         await peer.SendAsync(result, lifetime.Token);
     }
 
@@ -144,7 +153,7 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
                     if (queue.IsExpired(delivery)) { continue; }
                     await peer.SendAsync(new { t = "message-deliver", request = offer.Request, host = peer.Device,
                         session = offer.Session, senderHost = offer.SenderHost, principal = offer.Principal,
-                        capsule = Convert.ToBase64String(offer.Capsule) }, send.Token).WaitAsync(send.Token);
+                        capsule = Convert.ToBase64String(offer.Capsule), acceptedAt = delivery.AcceptedAt.ToUnixTimeSeconds() }, send.Token).WaitAsync(send.Token);
                 }
                 catch (Exception e) when (e is WebSocketException or IOException or TimeoutException ||
                     e is OperationCanceledException && !lifetime.IsCancellationRequested)

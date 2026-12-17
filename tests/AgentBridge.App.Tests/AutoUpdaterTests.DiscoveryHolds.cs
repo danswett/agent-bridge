@@ -52,6 +52,7 @@ public sealed partial class AutoUpdaterTests
     public async Task A_transient_discovery_hold_keeps_an_accepted_install_and_its_download_until_recheck_succeeds()
     {
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(connection.Sessions.Get("s1")?.Status == SessionStatus.Working));
         await AskedAsync(UpdateAskKind.Install);
         Assert.Equal(("0.2.0", Press), (auto.Pending, auto.State.Request));
         time.Advance(AutoUpdater.CheckEvery);

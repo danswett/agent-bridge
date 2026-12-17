@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.Updates;
@@ -56,6 +57,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
     string folder = "";
     HaltPolicySnapshot? policy;
     Exception? policyFailure;
+    Func<CancellationToken, Task<HaltPolicySnapshot>>? readPolicy;
 
     public async Task InitializeAsync()
     {
@@ -90,7 +92,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
         updates = new UpdateService("0.4.0", Log, time)
         {
             ReadOnly = () => readOnly,
-            ReadHaltPolicy = _ => policyFailure is { } error ? Task.FromException<HaltPolicySnapshot>(error)
+            ReadHaltPolicy = ct => readPolicy is { } read ? read(ct) : policyFailure is { } error ? Task.FromException<HaltPolicySnapshot>(error)
                 : Task.FromResult(policy ?? new(new(1, """{"v":1,"halted":[]}""", []), time.GetUtcNow(), true)),
             Now = composed.UpdateNow(sessions, folder),
             DepartWait = TimeSpan.Zero,
@@ -343,6 +345,218 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.False(restarted.Task.IsCompleted);
     }
 
+    // D3c, a slot install (KeepRunning): the same policy refusals as a departure (parity, Eng's ruling Dec 13).
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task A_slot_install_is_refused_by_the_same_policy_checks_as_a_departure(bool halted, bool keepRunning)
+    {
+        var (phone, ch) = await OpenAsync();
+        var args = Args();
+        args["batch"] = true;
+        args["unchecked"] = true;
+        var press = Sign(phone.Key, args);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        policy = new(new(1, "{}", halted ? [Release] : []), Now.AddHours(-7), false);
+
+        var result = await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning);
+
+        Assert.Equal((UpdateDepartureOutcome.Refused, halted ? "halted" : "policy-unreadable"), (result.Outcome, result.Code));
+        Assert.False(restarted.Task.IsCompleted);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Policy_that_expires_while_a_slot_install_or_departure_is_prepared_refuses(bool keepRunning)
+    {
+        policy = new(new(1, """{"v":1,"halted":[]}""", []), Now - ReleaseDiscovery.GithubRevalidateEvery + TimeSpan.FromSeconds(1), true);
+        var (phone, ch) = await OpenAsync();
+        var args = Args();
+        args["batch"] = true;
+        var press = Sign(phone.Key, args);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        // Expires during the late look both take, after the lease.
+        composedOtherHosts = () => { time.Advance(TimeSpan.FromSeconds(2)); return null; };
+
+        Assert.Equal("policy-unreadable", (await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning)).Code);
+        Assert.False(restarted.Task.IsCompleted);
+    }
+
+    // Parity with the commit's last look: a lease that ran out during the late look refuses both, changed (try again).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_quiet_lease_that_expires_before_the_last_look_refuses_a_slot_install_as_a_departure(bool keepRunning)
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        composedOtherHosts = () => { time.Advance(LifecycleCoordinator.LeaseLifetime + TimeSpan.FromSeconds(1)); return null; };
+
+        var result = await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning);
+
+        Assert.Equal((UpdateDepartureOutcome.Refused, "changed"), (result.Outcome, result.Code));
+        Assert.False(restarted.Task.IsCompleted);
+    }
+
+    // Eng's one exception (Dec 13): another profile's host refuses a departure, never a slot install, which stops no host.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Another_profiles_host_refuses_a_departure_but_not_a_slot_install(bool keepRunning)
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        composedOtherHosts = () => "another profile's host (pid 77) runs from this installation";
+
+        var result = await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning);
+
+        Assert.Equal(keepRunning ? (UpdateDepartureOutcome.Cleared, null) : (UpdateDepartureOutcome.Refused, UpdateCode.OtherProfile), (result.Outcome, result.Code));
+    }
+
+    // Every other refusal still applies: a machine made read-only since the press refuses both alike.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_machine_made_read_only_since_the_press_refuses_a_slot_install_as_a_departure(bool keepRunning)
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        readOnly = "a sign-in is in progress";
+
+        var result = await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning);
+
+        Assert.Equal(UpdateDepartureOutcome.Refused, result.Outcome);
+        Assert.NotNull(result.Code);
+        Assert.False(restarted.Task.IsCompleted);
+    }
+
+    [Fact]
+    public async Task A_cleared_slot_install_announces_commits_and_stops_nothing_and_lets_the_lease_go()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+
+        Assert.Equal(UpdateDepartureOutcome.Cleared, (await updates.DepartAsync(RequestOf(press), keepRunning: true)).Outcome);
+
+        Assert.False(restarted.Task.IsCompleted);
+        // The press is spent: neither mode can go on it again.
+        foreach (var again in new[] { true, false }) { Assert.Equal("changed", (await updates.DepartAsync(RequestOf(press), keepRunning: again)).Code); }
+        // The lease went: a departure for another press can take it at once.
+        await UpdateNowAsync(phone, ch);
+    }
+
+    // #6516: a caller that stops waiting never cancels the host's renewal, nor spends the accepted
+    // press: the renewal finishes, and the next departure goes on that press with no second one.
+    [Fact]
+    public async Task A_departure_whose_caller_stops_waiting_keeps_the_renewal_and_the_press()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        var renewal = new TaskCompletionSource<HaltPolicySnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var given = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        readPolicy = ct => { given.TrySetResult(ct); return renewal.Task; };
+        using var closed = new CancellationTokenSource();
+        var leaving = updates.DepartAsync(RequestOf(press), closed.Token);
+        var token = await given.Task.WaitAsync(Bound);
+
+        closed.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => leaving.WaitAsync(Bound));
+        Assert.False(token.IsCancellationRequested);
+        readPolicy = null;
+        var again = updates.DepartAsync(RequestOf(press));
+        Assert.False(again.IsCompleted);
+        renewal.SetResult(new(new(1, """{"v":1,"halted":[]}""", []), time.GetUtcNow(), true));
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await again.WaitAsync(Bound)).Outcome);
+    }
+
+    // #6516: an accepted press whose departure finds a renewal failed for now (a timeout) waits for
+    // its retry and goes on with no second press; a known halt refuses at once, and a batch never
+    // goes on a policy that stays stale past PolicyWait. Reads: the retry's, and the last before commit.
+    [Theory]
+    [InlineData("recovers")]
+    [InlineData("halted")]
+    [InlineData("stays-stale")]
+    public async Task A_departure_waits_for_a_renewal_due_again_and_goes_on_without_a_second_press(string then)
+    {
+        var (phone, ch) = await OpenAsync();
+        var args = Args();
+        args["batch"] = true;
+        var press = Sign(phone.Key, args);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        var reads = 0;
+        readPolicy = _ => Task.FromResult(++reads > 1 && then == "recovers" ? new HaltPolicySnapshot(new(1, "{}", []), time.GetUtcNow(), true)
+            : new HaltPolicySnapshot(new(1, "{}", then == "halted" ? [Release] : []), Now.AddHours(-7), false)
+            { Phase = HaltPolicyPhase.RetryPending, RetryAt = time.GetUtcNow() + ReleaseDiscovery.FirstBackoff });
+
+        var leaving = updates.DepartAsync(RequestOf(press));
+        for (var i = 0; i < 60 && !leaving.IsCompleted; i++) { time.Advance(TimeSpan.FromSeconds(5)); await Task.Delay(20); }
+        var result = await leaving.WaitAsync(Bound);
+
+        Assert.Equal(then switch { "recovers" => (UpdateDepartureOutcome.Committed, (string?)null, 3), "halted" => (UpdateDepartureOutcome.Refused, "halted", 1),
+            _ => (UpdateDepartureOutcome.Refused, "policy-unreadable", 3) }, (result.Outcome, result.Code, reads));
+    }
+
+    // #6516: a cancellation the lease answers as a result, before any commit, gives the accepted
+    // press back as a thrown one does: the next departure goes on it with no second press.
+    [Fact]
+    public async Task A_departure_cancelled_as_its_lease_is_asked_for_gives_the_press_back()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        using var closed = new CancellationTokenSource();
+        readPolicy = _ =>
+        {
+            closed.Cancel();
+            return Task.FromResult(new HaltPolicySnapshot(new(1, """{"v":1,"halted":[]}""", []), time.GetUtcNow(), true));
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => updates.DepartAsync(RequestOf(press), closed.Token));
+
+        Assert.False(restarted.Task.IsCompleted);
+        readPolicy = null;
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(RequestOf(press))).Outcome);
+    }
+
+    // #6516: a retry due near PolicyWait's edge whose renewal runs past DepartBound never commits
+    // after the app stops waiting: the press goes back to waiting, kept, and the next attempt goes on.
+    [Fact]
+    public async Task A_departure_that_would_outrun_the_apps_wait_goes_back_to_waiting_with_its_press()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        var reads = 0;
+        async Task<HaltPolicySnapshot> Slow()
+        {
+            await Task.Delay(TimeSpan.FromSeconds(40), time);
+            return new(new(1, "{}", []), time.GetUtcNow(), true);
+        }
+        readPolicy = _ => ++reads == 1
+            ? Task.FromResult(new HaltPolicySnapshot(new(1, "{}", []), Now.AddHours(-7), false)
+                { Phase = HaltPolicyPhase.RetryPending, RetryAt = time.GetUtcNow() + TimeSpan.FromSeconds(115) })
+            : Slow();
+
+        var leaving = updates.DepartAsync(RequestOf(press));
+        for (var i = 0; i < 60 && !leaving.IsCompleted; i++) { time.Advance(TimeSpan.FromSeconds(5)); await Task.Delay(20); }
+        var result = await leaving.WaitAsync(Bound);
+
+        Assert.Equal((UpdateDepartureOutcome.Waiting, UpdateWaitingCode.Unknown, 2), (result.Outcome, result.Code, reads));
+        Assert.False(restarted.Task.IsCompleted);
+        readPolicy = null;
+        time.Advance(TimeSpan.FromSeconds(10));
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(RequestOf(press)).WaitAsync(Bound)).Outcome);
+    }
+
     [Fact]
     public async Task Update_now_on_a_quiet_machine_is_accepted_on_one_press()
     {
@@ -368,7 +582,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task The_apps_departure_op_answers_committed_with_the_departure_and_a_press_already_gone_refused_changed()
+    public async Task The_apps_departure_op_answers_committed_with_the_departure_and_again_for_the_same_press()
     {
         var (phone, ch) = await OpenAsync();
         var press = Press(phone);
@@ -378,7 +592,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
 
         Assert.Equal(UpdateDepartOutcome.Committed, left.Outcome);
         Assert.False(string.IsNullOrEmpty(left.Transition));
-        Assert.Equal(new UpdateDepartResult(UpdateDepartOutcome.Refused, ManageReason.Changed), await updates.DepartForAppAsync(RequestOf(press)));
+        Assert.Equal(left, await updates.DepartForAppAsync(RequestOf(press)));
         // The app's host.stop, which follows, still takes the host's stop fence: the departure's
         // own fence doesn't keep the host from stopping.
         using var stop = await gate.PrepareStopAsync(TimeSpan.FromSeconds(5));
@@ -697,8 +911,10 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.Equal(Shared - 1, (await ManageStateAsync(ch)).Restarts.Left);
     }
 
-    [Fact]
-    public async Task A_remote_restart_committed_while_an_Update_now_downloads_taking_the_last_shared_slot_with_the_own_slot_spent_leaves_the_Update_now_refused_restart_cap()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_remote_restart_committed_while_an_Update_now_downloads_taking_the_last_shared_slot_with_the_own_slot_spent_leaves_the_Update_now_refused_restart_cap(bool keepRunning)
     {
         var (phone, ch) = await OpenAsync();
         await UpdateNowAsync(phone, ch);
@@ -710,11 +926,31 @@ public sealed class UpdateNowTests : IAsyncLifetime
         // While the app downloads, a remote restart takes the last shared slot; the host comes back.
         time.Advance(TimeSpan.FromMinutes(1));
         await RemoteRestartAsync(phone, ch);
-        var departure = await updates.DepartAsync(RequestOf(press));
+        var departure = await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning);
 
         Assert.Equal((UpdateDepartureOutcome.Refused, UpdateCode.RestartCap), Outcome(departure));
         Assert.Equal(0, (await ManageStateAsync(ch)).Restarts.Left);
         AssertServing();
+    }
+
+    // With the allowance gone and the policy running out at the late look, both answer restart-cap first, as the commit does.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task With_no_restart_left_and_a_policy_running_out_late_both_modes_answer_restart_cap(bool keepRunning)
+    {
+        var (phone, ch) = await OpenAsync();
+        await UpdateNowAsync(phone, ch);
+        Compose();
+        await RemoteRestartAsync(phone, ch);
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        time.Advance(TimeSpan.FromMinutes(1));
+        await RemoteRestartAsync(phone, ch);
+        policy = new(new(1, """{"v":1,"halted":[]}""", []), time.GetUtcNow() - ReleaseDiscovery.GithubRevalidateEvery + TimeSpan.FromSeconds(1), true);
+        composedOtherHosts = () => { time.Advance(TimeSpan.FromSeconds(2)); return null; };
+
+        Assert.Equal((UpdateDepartureOutcome.Refused, UpdateCode.RestartCap), Outcome(await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning)));
     }
 
     [Fact]
@@ -785,20 +1021,17 @@ public sealed class UpdateNowTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_turn_started_after_the_press_sends_the_Update_now_back_to_waiting_with_its_download_when_the_host_acts()
+    public async Task A_turn_started_after_acceptance_does_not_send_the_Update_now_back_to_waiting()
     {
         var (phone, ch) = await OpenAsync();
         var press = Press(phone);
         Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
         sessions.Set(S(Id(1), SessionStatus.Working));
 
-        var waiting = await updates.DepartAsync(RequestOf(press));
+        var departure = await updates.DepartAsync(RequestOf(press));
 
-        Assert.Equal((UpdateDepartureOutcome.Waiting, UpdateWaitingCode.TurnRunning), Outcome(waiting));
-        AssertServing();
-        // The press is kept: at the next quiet moment within its life it goes.
-        sessions.Set(S(Id(1), SessionStatus.Idle));
-        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(await updates.DepartAsync(RequestOf(press))));
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(departure));
+        Assert.Equal(SessionStatus.Working, sessions.Get(Id(1))!.Status);
     }
 
     [Fact]
@@ -810,6 +1043,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.Equal(UpdateCode.ReleaseChanged, (await PressAsync(ch, stale)).Code);
         var taken = Press(phone);
         Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, taken)).Outcome);
+        updates.Report(app, new UpdateReport(Reported, [RequestOf(taken)], true));
 
         Compose();
         updates.Report(app, new UpdateReport(Reported with { Available = "0.4.9" }, null, true));
@@ -820,6 +1054,145 @@ public sealed class UpdateNowTests : IAsyncLifetime
         // Taken before the restart, it is never handed to the app again.
         Assert.Equal(UpdateAck.Accepted, resent.Outcome);
         Assert.Empty(updates.Asks);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_unacknowledged_Update_now_is_dispatched_after_its_transport_lifetime_without_a_new_press(bool restart)
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        var request = RequestOf(press);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+
+        time.Advance(UpdateProtocol.NowLife + TimeSpan.FromHours(1));
+        if (restart) { Compose(); }
+        Assert.Equal(request, Assert.Single(updates.Asks).Request);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        Assert.Single(updates.Asks);
+
+        updates.Report(app, new UpdateReport(Reported, [request], true));
+        Compose();
+        Assert.Empty(updates.Asks);
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(request)).Outcome);
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(request)).Outcome);
+        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task An_Update_now_waits_for_a_capable_app_instead_of_losing_its_dispatch()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        updates.Report(app, new UpdateReport(Reported, null, false));
+        Assert.Empty(updates.Asks);
+
+        time.Advance(UpdateProtocol.NowLife + TimeSpan.FromMinutes(1));
+        var changed = 0;
+        updates.AsksChanged += () => changed++;
+        updates.Report(app, new UpdateReport(Reported, null, true));
+
+        Assert.Equal(RequestOf(press), Assert.Single(updates.Asks).Request);
+        Assert.Equal(1, changed);
+    }
+
+    [Fact]
+    public async Task An_Update_now_is_not_accepted_when_its_durable_dispatch_cannot_be_written()
+    {
+        var (phone, ch) = await OpenAsync();
+        var previous = Press(phone);
+        var request = RequestOf(previous);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, previous)).Outcome);
+        updates.Report(app, new UpdateReport(Reported with
+        {
+            Phase = UpdatePhase.Waiting,
+            Request = request,
+            RequestNow = true,
+        }, [request], true));
+        sessions.OnSnapshot = () => BlockWrites("update-now.json");
+
+        var result = await PressAsync(ch, Press(phone));
+
+        Assert.Equal((UpdateAck.Refused, ManageReason.Unavailable), (result.Outcome, result.Code));
+        Assert.Empty(updates.Asks);
+        Assert.Contains(log, l => l.Contains("could not be written", StringComparison.Ordinal));
+        UnblockWrites("update-now.json");
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(request)).Outcome);
+    }
+
+    [Fact]
+    public async Task An_Update_now_acknowledgement_that_cannot_be_saved_keeps_its_dispatch_for_retry()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        var request = RequestOf(press);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        BlockWrites("update-now.json");
+
+        Assert.Throws<InvalidOperationException>(() => updates.Report(app, new UpdateReport(Reported, [request], true)));
+        Assert.Equal(request, Assert.Single(updates.Asks).Request);
+        UnblockWrites("update-now.json");
+        updates.Report(app, new UpdateReport(Reported, [request], true));
+        Compose();
+        Assert.Empty(updates.Asks);
+    }
+
+    [Fact]
+    public async Task Becoming_read_only_cancels_an_undispatched_Update_now_across_host_restart()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        readOnly = "read-only";
+        Assert.Empty(updates.Asks);
+
+        readOnly = null;
+        Compose();
+
+        Assert.Empty(updates.Asks);
+        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(RequestOf(press))));
+    }
+
+    [Fact]
+    public async Task Read_only_status_withholds_dispatch_and_retries_a_cancellation_that_cannot_be_written()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        BlockWrites("update-now.json");
+        readOnly = "read-only";
+
+        Assert.Empty(updates.Asks);
+        Assert.Contains(log, l => l.Contains("could not be written", StringComparison.Ordinal));
+        UnblockWrites("update-now.json");
+        Assert.Empty(updates.Asks);
+        readOnly = null;
+        Compose();
+
+        Assert.Empty(updates.Asks);
+        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(RequestOf(press))));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_retained_dispatch_with_a_changed_signature_or_request_is_not_handed_to_the_app(bool changedRequest)
+    {
+        var (phone, ch) = await OpenAsync();
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, Press(phone))).Outcome);
+        var path = Path.Combine(folder, "update-now.json");
+        var saved = JsonNode.Parse(File.ReadAllText(path))!;
+        var entry = saved["presses"]![0]!;
+        if (changedRequest) { entry["request"] = Id(3); }
+        else { entry["command"]!["mac"] = "invalid"; }
+        File.WriteAllText(path, saved.ToJsonString());
+
+        Compose();
+
+        Assert.Empty(updates.Asks);
+        Assert.Contains(log, l => l == "update now: a retained dispatch did not verify and was not handed to the app");
     }
 
     [Fact]
@@ -846,8 +1219,9 @@ public sealed class UpdateNowTests : IAsyncLifetime
         updates.Report(app, new UpdateReport(Reported, null, true));
 
         Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(await updates.DepartAsync(RequestOf(press))));
-        // Replayed, it does no work twice.
-        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(RequestOf(press))));
+        // Replayed, it is answered the same and does no work twice.
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(await updates.DepartAsync(RequestOf(press))));
+        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -896,9 +1270,26 @@ public sealed class UpdateNowTests : IAsyncLifetime
 
         Assert.Null(gate.TryEnterDelivery());
         await Assert.ThrowsAsync<InvalidOperationException>(gate.WaitToTypeAsync);
-        // Nor does the same press leave twice.
+        // The same press asked again (its answer lost) is answered committed again, never leaving twice.
         var again = await updates.DepartAsync(request);
-        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(again));
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(again));
+        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
+    }
+
+    // The re-answer holds only while this host's departure is in progress: a host restarted since
+    // (its departure fence gone) answers the same press changed, so a fresh press is needed.
+    [Fact]
+    public async Task A_committed_answer_is_not_repeated_by_a_restarted_host()
+    {
+        var (phone, ch) = await OpenAsync();
+        var request = await UpdateNowAsync(phone, ch);
+
+        Compose();
+        updates.Report(app, new UpdateReport(Reported, null, true));
+
+        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(request)));
+        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
+        AssertServing();
     }
 
     [Fact]
@@ -1096,7 +1487,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_turn_that_starts_while_the_departures_conditions_are_read_sends_it_back_to_waiting_spending_no_slot()
+    public async Task A_turn_that_starts_while_the_departures_conditions_are_read_does_not_undo_acceptance()
     {
         var (phone, ch) = await OpenAsync();
         var press = Press(phone);
@@ -1105,13 +1496,8 @@ public sealed class UpdateNowTests : IAsyncLifetime
 
         var departure = await updates.DepartAsync(RequestOf(press));
 
-        Assert.Equal((UpdateDepartureOutcome.Waiting, UpdateWaitingCode.TurnRunning), Outcome(departure));
-        AssertServing();
-        Assert.Equal(Shared, (await ManageStateAsync(ch)).Restarts.Left);
-        // Its own slot is still there for it at the next quiet moment.
-        composedOtherHosts = null;
-        sessions.Set(S(Id(1), SessionStatus.Idle));
-        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(RequestOf(press))).Outcome);
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(departure));
+        Assert.Equal(SessionStatus.Working, sessions.Get(Id(1))!.Status);
         Compose();
         Assert.Equal(Shared, (await ManageStateAsync(ch)).Restarts.Left);
     }

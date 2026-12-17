@@ -99,6 +99,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     public bool? Downloaded => !inner.ReportsDownloadFacts ? null : Ready is not null ? true : Found is not null ? false : null;
 
     public string? InstalledVersion => inner.InstalledVersion;
+    public bool KeepsHostRunning => inner.KeepsHostRunning;
     public string? PendingNotes => inner.PendingNotes;
     public PackageDigest? PendingDigest => inner.PendingDigest;
     public string? Ready
@@ -249,7 +250,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
                     Raise();
                 });
             }
-            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException) && !InternalCancellation(e))
             {
                 // Held against this source only: one that changed meanwhile owes it nothing.
                 var failure = UpdatePackageTlsException.IsTls(e) ? new UpdatePackageTlsException("downloading", e) : e;
@@ -288,10 +289,25 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
         }
     }
 
-    public void ApplyAndRestart(string version, Action? handedOver = null)
+    // Work cancelled from within the app (not an HttpClient timeout, whose token was never
+    // cancelled): an interruption, retried, never a failure or the owner's cancellation.
+    internal static bool InternalCancellation(Exception error) =>
+        error is AggregateException { InnerExceptions.Count: > 0 } aggregate ? aggregate.InnerExceptions.All(InternalCancellation)
+        : error is InvalidOperationException { InnerException: { } inner } ? InternalCancellation(inner)
+        : error is OperationCanceledException cancelled && error.InnerException is not TimeoutException
+        && (error is not TaskCanceledException || cancelled.CancellationToken.IsCancellationRequested);
+
+    public void ApplyAndRestart(string version, Action? handedOver = null) => Apply(version, handedOver, null);
+    public void ApplyAndRestart(string version, Action? handedOver, bool keepsHostRunning) => Apply(version, handedOver, keepsHostRunning);
+
+    void Apply(string version, Action? handedOver, bool? keepsHostRunning)
     {
         RefuseHalted(version);
-        try { inner.ApplyAndRestart(version, handedOver); }
+        try
+        {
+            if (keepsHostRunning is { } keep) { inner.ApplyAndRestart(version, handedOver, keep); }
+            else { inner.ApplyAndRestart(version, handedOver); }
+        }
         catch (Exception e) when (UpdatePackageTlsException.IsTls(e)) { throw new UpdatePackageTlsException("applying", e); }
     }
 
@@ -350,6 +366,8 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     }
     int changes;
     public string Source => $"{changes}|{Bound()}";
+    // Persist only the stable feed identity, never its location or this process's change counter.
+    internal string SourceKey => UpdateDownloadTarget.SourceKey(Bound());
 
     // The inner updater's source as this last saw it (the feed, and Include pre-releases): when
     // feed.txt changes it, with no SourceChanged from the app, what the last check found and a

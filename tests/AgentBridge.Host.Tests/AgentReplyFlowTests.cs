@@ -13,7 +13,7 @@ using Xunit;
 // the real ReplyService into a fake console that shows a screen, honours KeySend.Expect as the
 // injector does, and plays the agent by writing what it records. The screens are the rows
 // Claude Code 2.1.312 and Codex 0.165 showed live.
-public sealed class AgentReplyFlowTests : IAsyncLifetime
+public sealed partial class AgentReplyFlowTests : IAsyncLifetime
 {
     const string ClaudeId = "c1a0de00-0000-4000-8000-000000000011";
     const string CodexId = "c0de0000-0000-4000-8000-000000000012";
@@ -918,10 +918,11 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
             typed += Typed(plan);
             Assert.StartsWith(typed, frame);
             console.Rows = id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed);
-            var lines = typed.Chunk(8).Select(chars => new string(chars)).ToArray();
+            // Claude Code 2.1.334 reserves four rule cells and keeps a two-cell gutter on continuation rows.
+            var lines = typed.Chunk(id == ClaudeId ? Rule.Length - 4 : 8).Select(chars => new string(chars)).ToArray();
             var row = id == ClaudeId ? 5 : 4;
             console.Rows[row] = (id == ClaudeId ? "> " : "› ") + lines[0];
-            console.Rows.InsertRange(row + 1, lines.Skip(1));
+            console.Rows.InsertRange(row + 1, lines.Skip(1).Select(line => id == ClaudeId ? "  " + line : line));
             if (record && plan.Sends.Any(s => s.Submit != SubmitKey.None))
             { Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(frame) : CodexPrompt(frame)); }
         };

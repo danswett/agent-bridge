@@ -5,7 +5,7 @@ using AgentBridge.Host.Core.Usage;
 namespace AgentBridge.Host.Delivery.Launch;
 
 // Host-internal `--probe-custodian <lease file> <ceiling ms> <program> <arguments...>` (#6729).
-// The copied runtime holds both leases until Codex exits; keep input until close or ceiling, never kill mid-refresh (spike #197, E4).
+// The copied runtime holds both leases until the agent exits; Codex keeps input until close or ceiling, never killed mid-refresh.
 internal static class ProbeCustodian
 {
     // Never in Codex's UTF-8 input: the host's own close, as against the end of a host that went.
@@ -33,8 +33,19 @@ internal static class ProbeCustodian
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             { Console.Error.WriteLine("probe runtime lease unavailable"); return 4; }
             using var runtimeHold = runtime;
-            using var probe = start(new ProbeCommand(args[2], args[3..], Environment.CurrentDirectory,
-                new Dictionary<string, string?>(), Stdio: true));
+            var collect = args[2] == "--collect";
+            if (collect && args.Length < 4) { return 2; }
+            var program = collect ? 3 : 2;
+            using var probe = start(new ProbeCommand(args[program], args[(program + 1)..], Environment.CurrentDirectory,
+                new Dictionary<string, string?>(), Stdio: !collect));
+            if (collect)
+            {
+                if (probe is null) { return 4; }
+                var exit = await probe.Exited;
+                try { await hostOutput.WriteAsync(System.Text.Encoding.UTF8.GetBytes(await probe.Output)); }
+                catch (IOException) { /* The host may have gone; the probe still finished with its lease held. */ }
+                return exit;
+            }
             if (probe?.Input is not { } input || probe.Reader is not { } reader) { return 4; }
             using var host = hostOutput;
             var relayed = RelayAsync(reader, host);

@@ -118,6 +118,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         public int? Height;
         public bool Current = true;
         public int Submits;
+        public SubmitKey LastSubmit;
         public string? Footer, Cleared;
         public Action? AfterPaste;
         public Action? BeforeInject, AfterInject, Attached;
@@ -165,7 +166,7 @@ public sealed partial class DeliveryLaneSchedulerTests
             // While the worker starts and attaches; then its Final, asked before the (one) send of a handoff plan (#5993).
             Attached?.Invoke();
             if (plan.Final?.Invoke() is { } stop) return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {stop}"));
-            foreach (var send in plan.Sends)
+            foreach (var (send, index) in plan.Sends.Select((send, index) => (send, index)))
             {
                 var rows = Rows();
                 if ((send.Expect ?? []).Any(r => r.Row >= rows.Length || rows[r.Row].TrimEnd(' ') != r.Text.TrimEnd(' '))
@@ -196,7 +197,10 @@ public sealed partial class DeliveryLaneSchedulerTests
                     if (InterruptSubmit)
                     {   InterruptSubmit = false; evidence.Read("writing 0 enter"); if (!SubmitUnknown) evidence.Read("fail partial 0");
                         return Task.FromResult(evidence.Apply(new(InjectionStatus.Interrupted, "submit interrupted"))); }
+                    evidence.Read($"writing {index} {send.Submit.ToString().ToLowerInvariant()}");
+                    evidence.Read($"wrote {index}");
                     Submits++;
+                    LastSubmit = send.Submit;
                     // The Enter went but Copilot kept the text and recorded nothing (SRE incident, Dec 6 14:23).
                     if (SwallowEnter) { SwallowEnter = false; continue; }
                     var recorded = recordedChange == "leading" ? " " + Text : recordedChange == "separator"

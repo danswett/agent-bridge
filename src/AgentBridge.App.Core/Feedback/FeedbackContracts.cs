@@ -1,3 +1,5 @@
+using AgentBridge.Protocol;
+
 namespace AgentBridge.App.Core.Feedback;
 
 // The shared interface of the Windows "Send feedback" flow (#738). S1 (gather and redact) owns it;
@@ -11,7 +13,16 @@ public static class FeedbackLimits
     public const int MaxBundleBytes = 2 * 1024 * 1024;
     public const int MaxScreenshotBytes = 1024 * 1024;
     public const int MaxJournalLines = 200;
+    // The app.log window around a report (Eng ruling m266): the lines from LogBefore ahead of it to LogAfter past it, at most MaxJournalLines.
+    public static readonly TimeSpan LogBefore = TimeSpan.FromSeconds(60);
+    public static readonly TimeSpan LogAfter = TimeSpan.FromSeconds(10);
+    // "Include additional diagnostic data" (m266): the log before the report, to these bounds, masked the same way.
+    public const int MaxAdditionalLogLines = 2000;
+    public const int MaxAdditionalLogBytes = 256 * 1024;
     public const int MaxCrashRecords = 5;
+    // The diagnostics journal's records (#737): the newest, within both bounds.
+    public const int MaxDiagnosticsEntries = 200;
+    public const int MaxDiagnosticsBytes = 64 * 1024;
     public const int MaxSessionTurns = 20;
     public const int MaxTurnChars = 2000;
     public static readonly TimeSpan GatherTimeout = TimeSpan.FromSeconds(10);
@@ -60,6 +71,10 @@ public sealed record FeedbackRequest
     public byte[]? ScreenshotPng { get; init; }
     // The one session whose last turns are attached; null (the default) sends none.
     public string? SessionTurnsFor { get; init; }
+    // When the person asked to report (Eng ruling m266): the report's time and its log window's anchor. Null: when it gathers.
+    public DateTimeOffset? ReportedAt { get; init; }
+    // "Include additional diagnostic data" (Eng ruling m266); off by default.
+    public bool IncludeAdditional { get; init; }
 }
 
 public enum FeedbackRefusalReason
@@ -71,6 +86,9 @@ public enum FeedbackRefusalReason
     BundleTooLarge,
     // The session source failed (as opposed to the session not existing); appended so existing values keep their order.
     SessionUnavailable,
+    RecoveryUnavailable,
+    // The masking could not run on the log (Eng ruling m266: fail closed); nothing is sent.
+    RedactionFailed,
 }
 
 // A source that cannot be read leaves its item out and the bundle says "unavailable", so gathering
@@ -99,6 +117,7 @@ public enum FeedbackFailureReason
     UploadRejected,
     KeyUnavailable,
     Cancelled,
+    Unconfirmed,
 }
 
 public enum FeedbackRetry { Now, AfterDelay, WhenOnline, Never }
@@ -146,4 +165,15 @@ public interface IFeedbackSources
     Task<IReadOnlyList<string>> CrashRecordsAsync(int max, CancellationToken cancellationToken);
     // Last turns of one session, newest last; null when the session is unknown.
     Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string sessionId, int max, CancellationToken cancellationToken);
+    // The log around a report made at `at` (Eng ruling m266), newest last, and its newest last-state line. Raw; the gatherer masks it.
+    // Wide: everything before it too, to MaxAdditionalLogLines, for "Include additional diagnostic data".
+    async Task<FeedbackLogWindow?> LogWindowAsync(DateTimeOffset at, bool wide, CancellationToken cancellationToken) =>
+        new(await JournalTailAsync(wide ? FeedbackLimits.MaxAdditionalLogLines : FeedbackLimits.MaxJournalLines, cancellationToken), null);
+    // The diagnostics journal (#737), newest first: closed records only, no text. Null when there is none to read.
+    Task<FeedbackDiagnostics?> DiagnosticsAsync(int max, CancellationToken cancellationToken) => Task.FromResult<FeedbackDiagnostics?>(null);
 }
+
+// Records read, newest first, and how many more the journal kept beyond what was read.
+public sealed record FeedbackDiagnostics(IReadOnlyList<JournalEntry> Entries, int Omitted);
+
+public sealed record FeedbackLogWindow(IReadOnlyList<string> Lines, string? LastState);

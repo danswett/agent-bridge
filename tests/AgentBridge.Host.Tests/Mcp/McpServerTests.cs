@@ -18,6 +18,7 @@ public sealed class McpServerTests
     {
         public readonly List<string> Ops = [];
         public readonly List<JsonNode?> Data = [];
+        public readonly List<TimeSpan?> Timeouts = [];
         public bool Open = true;
         public Func<string, JsonNode?> Answer = op => op == "session.get" ? new JsonObject { ["status"] = "idle", ["activity"] = new JsonObject { ["response"] = "r" } } : new JsonObject { ["sessions"] = new JsonArray(), ["outcome"] = "delivered", ["session"] = "s9" };
         public string? Principal => principal;
@@ -27,15 +28,17 @@ public sealed class McpServerTests
         {
             Ops.Add(op);
             Data.Add(JsonSerializer.SerializeToNode(data, ProtocolJson.Options));
+            Timeouts.Add(timeout);
             return Task.FromResult(JsonSerializer.SerializeToElement(Answer(op)));
         }
     }
 
-    static async Task<List<JsonNode>> RunAsync(Func<Task<IMcpConnection?>> ensure, params string[] lines)
+    static async Task<List<JsonNode>> RunAsync(Func<Task<IMcpConnection?>> ensure, params string[] lines) => await RunInAsync(ensure, null, lines);
+    static async Task<List<JsonNode>> RunInAsync(Func<Task<IMcpConnection?>> ensure, string? folder, params string[] lines)
     {
         var input = new MemoryStream(Encoding.UTF8.GetBytes(string.Join("\n", lines) + "\n"));
         var output = new MemoryStream();
-        await new McpServer(ensure).RunAsync(input, output);
+        await new McpServer(ensure, folder).RunAsync(input, output);
         return Encoding.UTF8.GetString(output.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => JsonNode.Parse(l)!).ToList();
     }
 
@@ -52,9 +55,49 @@ public sealed class McpServerTests
             """{"jsonrpc":"2.0","method":"notifications/initialized"}""");
         var result = replies.Single()["result"]!;
         Assert.Equal("2025-03-26", (string?)result["protocolVersion"]);
-        Assert.NotNull(result["capabilities"]!["tools"]);
+        Assert.True((bool?)result["capabilities"]!["tools"]!["listChanged"]);
         Assert.Equal("slipgates", (string?)result["serverInfo"]!["name"]);
         Assert.Contains("refused", (string?)result["instructions"]);
+    }
+
+    // #7427: a tokenless hello the host answered pending. The server lists the unattributed tools, asks again as told, and once the
+    // host attributes the session tells the client its tools changed.
+    sealed class Pending : IMcpConnection
+    {
+        public int Retries;
+        public string? Principal { get; private set; }
+        public bool IsOpen => true;
+        public bool Has(string capability) => capability == "sessions.read";
+        public TimeSpan? RetryAttributionAfter { get; private set; } = TimeSpan.FromMilliseconds(20);
+        public Task<bool> RetryAttributionAsync(CancellationToken ct = default)
+        {
+            if (++Retries < 2) { return Task.FromResult(false); }
+            (Principal, RetryAttributionAfter) = ("agent:m/s", null);
+            return Task.FromResult(true);
+        }
+        public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default) =>
+            Task.FromResult(JsonSerializer.SerializeToElement(new JsonObject()));
+    }
+
+    [Fact]
+    public async Task A_pending_attribution_is_asked_again_and_the_client_is_told_when_its_tools_change()
+    {
+        var conn = new Pending();
+        var input = new Pipe();
+        var output = new Pipe();
+        var server = new McpServer(() => Task.FromResult<IMcpConnection?>(conn)).RunAsync(input.Reader.AsStream(), output.Writer.AsStream());
+        using var reader = new StreamReader(output.Reader.AsStream());
+        await input.Writer.WriteAsync(Encoding.UTF8.GetBytes(List + "\n"));
+        var lines = new[] { await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)), await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)) }
+            .Select(l => JsonNode.Parse(l!)!).ToArray();
+        Assert.Equal(["list_agent_sessions", "read_agent_session"], Names(lines.Single(l => l["id"] is not null)));
+        var notice = lines.Single(l => l["id"] is null);
+        Assert.Equal("notifications/tools/list_changed", (string?)notice["method"]);
+        Assert.Equal(2, conn.Retries);
+        await input.Writer.WriteAsync(Encoding.UTF8.GetBytes(List.Replace("\"id\":1", "\"id\":2") + "\n"));
+        Assert.Contains("send_to_agent_session", Names(JsonNode.Parse((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!));
+        await input.Writer.CompleteAsync();
+        await server.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
     [Fact]
@@ -71,10 +114,10 @@ public sealed class McpServerTests
         var unattributed = await RunAsync(With(new Conn(null, "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
         Assert.Equal(["list_agent_sessions", "read_agent_session"], Names(unattributed[0]));
         var agent = await RunAsync(With(new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "end_agent_session", "resume_agent_session", "wait_for_launch"], Names(agent[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "read_machine_load", "end_agent_session", "resume_agent_session", "wait_for_launch"], Names(agent[0]));
         // agent.send needs no capability, only the accepted principal: a real agent's hello offers sessions.read and usage alone.
         var readOnly = await RunAsync(With(new Conn("agent:m/s", "sessions.read")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session"], Names(readOnly[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "read_machine_load"], Names(readOnly[0]));
     }
 
     // #6401 (F05): agents message through one path, send_to_agent_session (agent.send). The legacy reply tool typed straight into a
@@ -136,6 +179,132 @@ public sealed class McpServerTests
         Assert.Equal("s9", (string?)replies[2]["result"]!["structuredContent"]!["session"]);
     }
 
+    const string OtherHost = "0123456789abcdef0123456789abcdef";
+
+    // Chief P0 (Dec 13): a machine pin sends the launch to that device through the same grantless route as fleet launch --target;
+    // read_launch_result honours the pin; without one the launch stays on this machine. Either is held as long as the CLI holds a launch (Dec 15).
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_machine_pin_launches_on_that_device_and_read_launch_result_answers_only_for_that_machine(bool pinned)
+    {
+        var conn = new Conn("agent:m/s", "sessions.read", "sessions.launch");
+        conn.Answer = op => JsonSerializer.SerializeToNode(new FleetLaunchReceipt(Guid.Parse((string)conn.Data.Last()!["request"]!), Guid.Empty, 0,
+            new(LaunchOutcome.Started) { Session = "s9" }, "ask", true, null, null), ProtocolJson.Options);
+        var pin = pinned ? $",\"machine\":\"{OtherHost}\"" : "";
+        var replies = await RunAsync(With(conn), Call(1, "launch_agent_session", $$"""{"request":"k1","agent":"copilot","workspace":"repos"{{pin}}}"""),
+            Call(2, "read_launch_result", $$"""{"request":"k1"{{pin}}}"""), Call(3, "read_launch_result", """{"request":"k1","machine":"fedcba9876543210fedcba9876543210"}"""));
+        Assert.Equal(["session.launch"], conn.Ops);
+        Assert.Equal(pinned ? OtherHost : null, (string?)conn.Data[0]!["target"]);
+        Assert.Equal(Lite.FleetRemoteLaunchSender.CallerWait, conn.Timeouts[0]);
+        var launched = replies[0]["result"]!["structuredContent"]!;
+        Assert.Equal("started", (string?)launched["outcome"]);
+        Assert.Equal(pinned ? OtherHost : null, (string?)launched["machine"]);
+        Assert.Equal("s9", (string?)replies[1]["result"]!["structuredContent"]!["session"]);
+        Assert.Equal("unknown", (string?)replies[2]["result"]!["structuredContent"]!["status"]);
+    }
+
+    // Owner (Dec 14): launch_agent_session can start a headless Copilot session, as fleet launch --headless: the native launch carries
+    // headless, and the host applies its own rules (copilot, a plain workspace, agents.headless.copilot). A non-boolean is refused before any
+    // call, and effort or context with headless is refused as the CLI refuses it (the ACP runtime applies only the model).
+    [Fact]
+    public async Task A_headless_launch_carries_headless_and_bad_headless_arguments_are_refused_before_any_call()
+    {
+        var conn = new Conn("agent:m/s", "sessions.read", "sessions.launch");
+        conn.Answer = op => JsonSerializer.SerializeToNode(new FleetLaunchReceipt(Guid.Parse((string)conn.Data.Last()!["request"]!), Guid.Empty, 0,
+            new(LaunchOutcome.Started) { Session = "s9" }, "allowAll", true, null, null), ProtocolJson.Options);
+        var replies = await RunAsync(With(conn),
+            Call(1, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"permissions":"Allow all","prompt":"Say PILOT UP."}"""),
+            Call(2, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":"yes"}"""),
+            Call(3, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"effort":"high"}"""),
+            Call(4, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":false}"""));
+        Assert.Equal(["session.launch", "session.launch"], conn.Ops);
+        Assert.True((bool?)conn.Data[0]!["headless"]);
+        Assert.Null(conn.Data[1]!["headless"]);
+        Assert.Equal("started", (string?)replies[0]["result"]!["structuredContent"]!["outcome"]);
+        Assert.Contains("headless must be a boolean", replies[1].ToJsonString());
+        Assert.Contains("takes no effort or context", replies[2].ToJsonString());
+    }
+
+    // Chief P0 (Dec 13): find_fleet_session by an exact name reads every fleet.list page, as sessions find --name does; never fleet.find.
+    [Theory]
+    [InlineData("SG Lead", null, "ambiguous")]
+    [InlineData("SG Lead", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "found")]
+    [InlineData("sg lead", null, "notFound")]
+    public async Task Find_by_exact_name_reads_the_fleet_list_and_answers_found_ambiguous_or_notFound(string name, string? machine, string result)
+    {
+        const string A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        var conn = new Conn("agent:m/s", "sessions.read", "fleet.list");
+        conn.Answer = _ => JsonSerializer.SerializeToNode(new
+        {
+            machines = new[] { new { machine = A, state = "online", machineName = "VM", complete = true }, new { machine = B, state = "online", machineName = "VM", complete = true } },
+            sessions = new[]
+            {
+                new { machine = A, node = "agent_bridge_1234567890abcdef", name = "SG Lead", state = "idle", machineOnline = true, stale = false },
+                new { machine = B, node = "agent_bridge_fedcba0987654321", name = "SG Lead", state = "working", machineOnline = true, stale = false },
+                new { machine = B, node = "agent_bridge_0000000000000001", name = "SG Lead", state = "dead", machineOnline = true, stale = false },
+            },
+        });
+        var pin = machine is null ? "" : $",\"machine\":\"{machine}\"";
+        var replies = await RunAsync(With(conn), Call(1, "find_fleet_session", $$"""{"name":"{{name}}"{{pin}}}"""));
+        Assert.Equal(["fleet.list"], conn.Ops);
+        var answer = replies[0]["result"]!["structuredContent"]!;
+        Assert.Equal(result, (string?)answer["result"]);
+        if (result == "found") { Assert.Equal("agent_bridge_fedcba0987654321", (string?)answer["session"]!["node"]); }
+        if (result == "ambiguous") { Assert.Equal(2, answer["candidates"]!.AsArray().Count); }
+    }
+
+    // #6862 N8c: role names a catalog class whose launch settings fill the request; a conflict or unknown class reaches nothing.
+    [Fact]
+    public async Task A_role_takes_the_catalogs_launch_settings_and_a_conflict_is_refused_before_anything_is_sent()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "mcp-role-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{ "fleet": { "roles": { "reviewer": { "kind": "reviewer", "agent": "claude", "models": [ { "model": "gpt-6.1-sol", "effort": "high" } ] } } } }""");
+            var conn = new Conn("agent:m/s", "sessions.read", "sessions.launch");
+            var connects = 0;
+            var replies = await RunInAsync(() => { connects++; return With(conn)(); }, folder,
+                Call(1, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"reviewer","effort":"low"}"""),
+                Call(2, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"tester"}"""),
+                Call(3, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"reviewer","context":"long_context"}"""));
+            Assert.Contains("role reviewer launches with effort high, not low", (string?)replies[0]["result"]!["content"]![0]!["text"]);
+            Assert.Contains("not in the role catalog", (string?)replies[1]["result"]!["content"]![0]!["text"]);
+            Assert.Single(conn.Ops, op => op == "session.launch");
+            var sent = conn.Data[conn.Ops.IndexOf("session.launch")]!;
+            Assert.Equal(("gpt-6.1-sol", "high", "long_context", "reviewer"),
+                ((string?)sent["model"], (string?)sent["effort"], (string?)sent["context"], (string?)sent["displayRole"]));
+            Assert.Null(sent["role"]);
+            // A refused role never connects: opening the connection itself sends hello and registers the inbox reader.
+            Assert.Equal(1, connects);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // #6071 (N9): the class's brief goes ahead of the prompt; a brief and prompt over the limit together never connect.
+    [Fact]
+    public async Task A_role_brief_goes_ahead_of_the_prompt_and_too_long_together_reaches_nothing()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "mcp-role-brief-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{ "fleet": { "roles": { "reviewer": { "kind": "reviewer", "models": [ { "model": "gpt-6.1-sol" } ], "brief": "Read it whole." } } } }""");
+            var conn = new Conn("agent:m/s", "sessions.read", "sessions.launch");
+            var connects = 0;
+            var tooLong = new string('a', LaunchProtocol.MaxPrompt - 4);
+            var replies = await RunInAsync(() => { connects++; return With(conn)(); }, folder,
+                Call(1, "launch_agent_session", $$"""{"agent":"claude","workspace":"App","role":"reviewer","prompt":"{{tooLong}}"}"""),
+                Call(2, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"reviewer","prompt":"PR 42"}"""));
+            Assert.Contains("role brief and prompt together are over", (string?)replies[0]["result"]!["content"]![0]!["text"]);
+            Assert.Single(conn.Ops, op => op == "session.launch");
+            Assert.Equal("Read it whole.\n\nPR 42", (string?)conn.Data[conn.Ops.IndexOf("session.launch")]!["prompt"]);
+            Assert.Equal(1, connects);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     [Theory]
     [InlineData("list_agent_sessions", """{"include":"all"}""")]
     [InlineData("read_agent_session", "{}")]
@@ -146,7 +315,11 @@ public sealed class McpServerTests
     [InlineData("launch_agent_session", """{"agent":"claude","workspace":"App","resume":"old-session"}""")]
     [InlineData("read_launch_result", "{}")]
     [InlineData("read_agent_usage", """{"x":1}""")]
+    [InlineData("launch_agent_session", """{"agent":"claude"}""")]
     [InlineData("end_agent_session", "{}")]
+    [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","force":"yes"}""")]
+    [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","machine":"EXAMPLE-HOST-2"}""")]
+    [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","grant":"x"}""")]
     [InlineData("end_agent_session", """{"session_id":"0123456789abcdef"}""")]
     [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","request":"not-a-uuid"}""")]
     [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111 "}""")]
@@ -161,9 +334,16 @@ public sealed class McpServerTests
     [InlineData("send_to_agent_session", """{"session_id":"agent_bridge_0123456789abcdef","text":"x","priority":"urgent"}""")]
     [InlineData("send_to_agent_session", """{"session_id":"agent_bridge_0123456789abcdef","text":"x","priority":"normal","reason":"unused"}""")]
     [InlineData("send_to_agent_session", """{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":""}""")]
+    [InlineData("launch_agent_session", """{"agent":"claude","workspace":"App","machine":"EXAMPLE-HOST-2"}""")]
+    [InlineData("launch_agent_session", """{"agent":"claude","workspace":"App","machine":"0123456789ABCDEF0123456789ABCDEF"}""")]
+    [InlineData("read_launch_result", """{"request":"k1","machine":"agent_bridge_0123456789abcdef"}""")]
+    [InlineData("find_fleet_session", """{"name":"SG Lead","sessionId":"0123456789abcdef"}""")]
+    [InlineData("find_fleet_session", """{"name":"SG Lead","fresh":true}""")]
+    [InlineData("find_fleet_session", """{"name":"SG Lead","machine":"HOST2"}""")]
+    [InlineData("find_fleet_session", """{"name":""}""")]
     public async Task Bad_arguments_are_refused_before_anything_is_sent_to_the_host(string tool, string args)
     {
-        var conn = new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "usage");
+        var conn = new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "usage", "fleet.list");
         var replies = await RunAsync(With(conn), Call(1, tool, args));
         Assert.True((bool?)replies[0]["result"]!["isError"]);
         Assert.Empty(conn.Ops);
@@ -386,7 +566,7 @@ public sealed class McpServerTests
             return Names(JsonNode.Parse((await receive.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!);
         }
         Assert.Empty(await Listed());
-        await using (Serve()) { Assert.Equal(["send_to_agent_session"], await Listed()); }
+        await using (Serve()) { Assert.Equal(["send_to_agent_session", "read_machine_load"], await Listed()); }
         await using (Serve())
         {
             for (var i = 0; i < 100 && tokens.Count < 2; i++) { await Task.Delay(50); await Listed(); }

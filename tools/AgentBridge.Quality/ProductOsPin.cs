@@ -41,10 +41,11 @@ static class ProductOsPin
             "static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };",
             """static readonly string[] Platforms = ["linux-x64", "win-x64", "win-arm64"];""",
             $"static readonly string[] Runners = [{string.Join(", ", RunnerRouting.ProductRunners.Select(r => $"\"{r}\""))}];",
-            """static readonly string[] AppInputs = ["AgentBridge.slnx", "nuget.config", "global.json", "**/Directory.Build.*", "**/Directory.Packages.props"];"""];
+            """static readonly string[] AppInputs = ["AgentBridge.slnx", "nuget.config", "global.json", "**/Directory.Build.*", "**/Directory.Packages.props"];""",
+            """static readonly Regex InstallerInput = new(@"^(\.github/workflows/ci\.yml|\.github/actions/arm64-foreground/.+|build/(pack-app|host-identity|app-[^/]+)\.ps1|build/notices/.+|Directory\.Packages\.props|src/AgentBridge\.App/[^/]+\.csproj)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);"""];
         foreach (var pin in fieldPins) Pin(fields.Where(f => Text(f.ToString()) == Text(pin)), pin);
         var usage = fields.Where(f => f.Declaration.Variables.Count == 1 && f.Declaration.Variables[0].Identifier.ValueText == "Usage").ToArray();
-        if (fields.Length != 5 || usage.Length != 1 || usage[0].Modifiers.ToString() != "const" ||
+        if (fields.Length != 6 || usage.Length != 1 || usage[0].Modifiers.ToString() != "const" ||
             usage[0].Declaration.Type.ToString() != "string" || usage[0].Declaration.Variables[0].Initializer?.Value is not LiteralExpressionSyntax)
             problems.Add("PlanCommand.cs changes its constant help or fields");
         if (usage.Length == 1) safe.Add(usage[0]);
@@ -80,7 +81,7 @@ static class ProductOsPin
             "Order", "OrderBy", "Ordinal", "OrdinalIgnoreCase", "os", "outputs", "p", "postMerge", "prJobs",
             "projects", "r", "Reasons", "ring", "ring1", "ring1Ci", "Rule", "s", "Select", "selection", "SelectMany",
             "StartsWith", "Status", "StringComparer", "StringComparison", "Suite", "Suites", "Text", "tier",
-            "tiers", "ToArray", "ValidationPlan", "var", "Where", "whole", "WholeReason", "whys"];
+            "tiers", "ToArray", "train", "ValidationPlan", "var", "Where", "whole", "WholeReason", "whys"];
         foreach (var node in all.Where(n => !Safe(n)))
         {
             if (node is IdentifierNameSyntax id)
@@ -131,7 +132,7 @@ static class ProductOsPin
             else foreach (var line in lines) output.WriteLine(line);
         }
         static IEnumerable<KeyValuePair<string, string[]>> Parse(IReadOnlyList<string> args) {
-            string[] flags = ["--fast-ring", "--pull-request", "--main-push", "--compare-ring1"];
+            string[] flags = ["--fast-ring", "--pull-request", "--main-push", "--compare-ring1", "--release-train"];
             string[] lists = ["--jobs", "--narrow", "--exclude-platform"];
             string[] valued = ["--base", "--head", "--repo", "--ring", "--github-output", "--summary"];
             for (var i = 0; i < args.Count; i++) {
@@ -166,6 +167,8 @@ static class ProductOsPin
             if (fast && compare) throw new ArgumentException("--compare-ring1 is for a ring-2 run, not --fast-ring.");
             if (fast) ring = 0;
             if (compare && ring <= 1) throw new ArgumentException("--compare-ring1 needs a ring-2 or later run.");
+            var train = Flag("--release-train");
+            if (train && !Flag("--main-push")) throw new ArgumentException("--release-train is for a --main-push plan.");
             var root = options.GetValueOrDefault("--repo")?.Single() ?? ChangedFiles.RepoRoot(Directory.GetCurrentDirectory());
             var catalog = Catalog.Load(Path.Combine(root, "quality", "catalog.yml"));
             var graph = ProjectGraph.Load(root);
@@ -184,7 +187,7 @@ static class ProductOsPin
             if (os.Length == 0 && product.Length > 0) os = Platforms.Where(p => !fast || p == "linux-x64").Select(Runner).ToArray();
             var ring1 = ring > 1 && (narrow.Length > 0 || compare) ? selector.Select(files, 1) : null;
             var ring1Ci = ring1 is null ? [] : Jobs(ring1);
-            var packaging = ring1 is not null && ChangedFiles.Git(root, "diff", "--name-only", $"{baseRef}...{head}").Split('\n', StringSplitOptions.TrimEntries).Any(f =>
+            var packaging = ring1 is not null && ChangedFiles.Git(root, "diff", "--name-only", "--find-renames=100%", $"{baseRef}...{head}").Split('\n', StringSplitOptions.TrimEntries).Any(f =>
                 f.Equals(".github/workflows/ci.yml", StringComparison.OrdinalIgnoreCase) || f.StartsWith(".github/actions/install-trivy/", StringComparison.OrdinalIgnoreCase));
             bool Own(string job) => packaging && Has(["app-pack", "app", "app-installer"], job) || ring1!.Suites.Any(s =>
                 Has(ring1Ci.GetValueOrDefault(job) ?? [], s.Suite.Id) && s.Reasons.Any(r =>
@@ -195,6 +198,7 @@ static class ProductOsPin
                 var runs = Has(narrow, job) && ring1 is not null ? Own(job) : ci.ContainsKey(job);
                 if (Flag("--main-push") && job.Equals("product", StringComparison.OrdinalIgnoreCase) && !whole && selection.NonProductOnly) runs = false;
                 if (docsOnly && Has(["product", "app-pack", "app", "app-installer"], job)) runs = false;
+                if (train && job.Equals("app-installer", StringComparison.OrdinalIgnoreCase) && !files.Any(InstallerInput.IsMatch)) runs = false;
                 outputs[job] = runs ? "true" : "false";
             }
             var tiers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
