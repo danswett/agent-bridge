@@ -92,12 +92,12 @@ public sealed class EndWhenIdleServiceTests
         Assert.Equal(on ? 1 : 0, rig.Stops.Count(s => s.Dispatched));
     }
 
-    // Chief S53 ruling (Dec 13): the reviewer end needs no owner press; only the person stating it off stops it.
+    // The service obeys each end's own delegate; the host wires both to AgentPolicy.IdleEndOn (below).
     [Theory]
     [InlineData(true, true, 1)]
     [InlineData(true, false, 0)]
     [InlineData(false, true, 0)]
-    public async Task The_reviewer_end_runs_by_default_and_the_end_when_idle_opt_in_still_does_not(bool reviewer, bool reviewersOn, int ended)
+    public async Task Each_end_follows_its_own_switch(bool reviewer, bool reviewersOn, int ended)
     {
         var rig = new Rig { Enabled = false, EndsWhenIdle = !reviewer, Reviewer = reviewer, ReviewersOn = reviewersOn };
         await rig.After(TimeSpan.Zero);
@@ -105,6 +105,35 @@ public sealed class EndWhenIdleServiceTests
         await rig.After(TimeSpan.Zero);
         await rig.After(EndWhenIdleService.ReviewerGrace);
         Assert.Equal(ended, rig.Stops.Count(s => s.Dispatched));
+    }
+
+    // Chief S53 (Dec 13, reviewers) and S54 (Dec 16, --end-when-idle: headless sessions on hosts that never set the opt-in stayed up):
+    // the host's idle end needs no owner press and no agents.enabled; only agents.endWhenIdle.enabled stated false turns it off.
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("{}", true)]
+    [InlineData("{\"enabled\":false}", true)]
+    [InlineData("{\"endWhenIdle\":{\"enabled\":true}}", true)]
+    [InlineData("{\"enabled\":true,\"endWhenIdle\":{\"enabled\":false}}", false)]
+    public void The_idle_end_is_on_unless_the_person_states_it_off(string? agents, bool on)
+    {
+        using var doc = agents is null ? null : System.Text.Json.JsonDocument.Parse(agents);
+        var (policy, problems) = AgentPolicy.Read(doc?.RootElement);
+        Assert.Empty(problems);
+        Assert.Equal(on, policy.IdleEndOn);
+    }
+
+    [Fact]
+    public async Task An_end_that_is_off_is_said_once_per_off_spell()
+    {
+        var rig = new Rig { Enabled = false, ReviewersOn = false };
+        await rig.After(TimeSpan.Zero);
+        await rig.After(EndWhenIdleService.Grace);
+        rig.Enabled = true;
+        await rig.After(TimeSpan.Zero);
+        rig.Enabled = false;
+        await rig.After(TimeSpan.Zero);
+        Assert.Equal(2, rig.Logs.Count(l => l.StartsWith("end when idle: off (", StringComparison.Ordinal)));
     }
 
     [Fact]

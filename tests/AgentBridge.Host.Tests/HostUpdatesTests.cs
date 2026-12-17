@@ -30,6 +30,20 @@ public sealed class HostUpdatesTests : IDisposable
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { StartedAt = null }]));
         Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe mcp --profile work" }]));
         Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe inbox read --session-id 0123456789abcdef" }]));
+        Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe send --session-id 0123456789abcdef --text-file \"C:\\Agent Data\\m.txt\"" }]));
+        Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe fleet launch --role coder" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe \"send\"" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe migrate" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe hooks install --agent codex" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe hooks remove --agent claude" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe hooks cleanup" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe sign-in --relay https://relay.example" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe config set messageDelivery.mailbox off" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe audit archive" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe whoami" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe agents lite kill" }]));
+        Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe audit gate --since 2026-12-16T00:00:00Z" }]));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe keeper --profile work" }]));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe serve --profile work" }]));
         Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { Image = Path.Combine(root + "-other", "host.exe") }]));
@@ -245,12 +259,13 @@ public sealed class HostUpdatesTests : IDisposable
         Assert.Equal("https://api.github.com/repos/danswett/agent-bridge/releases?per_page=10&page=1", github.Url);
     }
 
-    // C5: once slots are in use or the setting is on, a host-side native install would replace root\current under them,
-    // so it is refused before anything is stopped or applied; otherwise the legacy install goes on as before.
+    // C5: once a slot is active or the setting is on, a host-side native install would replace root\current under them,
+    // so it is refused before anything is stopped or applied; otherwise the legacy install goes on as before. The
+    // bootstrap ledger alone, with no slot active, refuses nothing (#7820): current is what runs then.
     [Theory]
     [InlineData(null, false)]
     [InlineData("active-slot.json", true)]
-    [InlineData("stable-entry.json", true)]
+    [InlineData("stable-entry.json", false)]
     [InlineData("slot-activation.json", true)]
     public async Task A_native_install_is_refused_once_slots_are_in_use_or_the_setting_is_on(string? file, bool refused)
     {
