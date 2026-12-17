@@ -102,8 +102,7 @@ public sealed class TableReviewRecordStoreTests
     }
 }
 
-// gpt #7379 P1: the account kill lives on the seat fence, and review writes commit on their own table's fence. The kill is mirrored
-// onto the review fence before it completes, and the review fence refuses row writes while it says killed, in each attempt.
+// gpt #7379 P1: the seat fence's kill is mirrored onto the review fence before it completes; that fence then refuses row writes.
 public sealed class ReviewRecordKillFenceTests
 {
     const string Account = "account-a", Reader = "device-a/reader-1";
@@ -125,19 +124,16 @@ public sealed class ReviewRecordKillFenceTests
         Assert.Null((await reviews.ClaimAsync(Account, Gpt, Reader, "reader-session", "gpt-6.1-sol")).Error);
         string? killed = "not run";
         reviewTable.BeforeSubmit = async () => killed = (await seats.KillAsync(Account, "host-a", 1)).Error;
-
         Assert.Equal("not-allowed", (await reviews.WriteVerdictAsync(Account, Gpt, Reader, "CLEAN", null)).Error);
         Assert.Null(killed);
         Assert.False((await reviews.ReadAsync(Account, Gpt.Repository, Gpt.Pr, Gpt.Head)).Records!.Single().Final);
         Assert.Equal("not-allowed", (await reviews.ClaimAsync(Account, Gpt with { Family = "claude" }, "device-b/reader-2", "s", "m")).Error);
-
         // A person's unkill is mirrored too, and review writes resume.
         Assert.Null((await seats.UnkillAsync(Account)).Error);
         Assert.Null((await reviews.WriteVerdictAsync(Account, Gpt, Reader, "CLEAN", null)).Error);
     }
 
-    // gpt #7288 P1: a host revocation completed between a write's admission check and its commit is ordered against the review fence
-    // too (the authority version is mirrored), so the write loses its CAS, re-checks admission and is refused.
+    // gpt #7288 P1: a revocation's mirrored authority version makes an in-flight write lose its CAS, re-check admission and be refused.
     [Fact]
     public async Task A_revocation_completed_between_a_writes_authorization_and_its_commit_refuses_the_write()
     {
@@ -146,7 +142,6 @@ public sealed class ReviewRecordKillFenceTests
         Assert.Null((await reviews.ClaimAsync(Account, Gpt, Reader, "reader-session", "gpt-6.1-sol", Admitted)).Error);
         string? revoked = "not run";
         reviewTable.BeforeSubmit = async () => { admitted = false; revoked = (await seats.RevokeHostAsync(Account, "device-a")).Error; };
-
         Assert.Equal("not-allowed", (await reviews.WriteVerdictAsync(Account, Gpt, Reader, "CLEAN", null, Admitted)).Error);
         Assert.Null(revoked);
         Assert.False((await reviews.ReadAsync(Account, Gpt.Repository, Gpt.Pr, Gpt.Head)).Records!.Single().Final);
