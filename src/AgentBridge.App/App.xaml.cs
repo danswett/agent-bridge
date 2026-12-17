@@ -382,6 +382,12 @@ public partial class App : Application
         var stopsSeen = manager.Stops;
         _ = StartupChores.RunAsync(setUp, options.Demo ? null : () => StartHostAsync(stopsSeen), AppLog.Write);
 
+        // How a sign-in ended, in the journal a feedback report carries (#7608); not the demo's pretend host.
+        if (!options.Demo && options.SelfTest is null)
+        {
+            var signInJournal = new SignInJournal(CrashLog.Journal.Value);
+            connection.Changed += () => { if (connection.Status is { } status) { signInJournal.Observe(status.SignIn, status.StartedAt); } };
+        }
         // Updates without being asked (AutoUpdater): any installed copy of the real app, whatever
         // its profile, never the demo or a development copy. The first start after one says what
         // changed.
