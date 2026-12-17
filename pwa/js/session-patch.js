@@ -96,12 +96,16 @@ export function readHandles(raw) {
 // The session a client holds once it has applied the patch to `held`, the JSON it last received
 // of it, from the event numbered heldSeq (held null: it holds none). Held is not changed. Throws
 // PatchError, with the reason, for a patch that cannot be applied.
+// Copied on write (#7846): only the objects on the paths the patch changes are new; every other part
+// is held's own, shared, so a one-token append copies a few small objects, not the whole session.
+// Neither held nor what it returns is ever changed in place after (host-client.js keeps one, then
+// the other, and readSession builds the shown session afresh).
 export function applyPatch(held, heldSeq, patch, handles) {
   const id = resolveId(patch, handles);
   let target;
   if (patch.base !== undefined) {
     if (!isObject(held) || heldSeq !== patch.base || held.id !== id) { throw new PatchError(PatchReasons.notOnHeld); }
-    target = structuredClone(held);
+    target = { ...held };
   } else {
     target = {};
   }
@@ -123,8 +127,9 @@ function merge(target, patch) {
   for (const [key, value] of Object.entries(patch)) {
     if (value === null) { delete target[key]; continue; }
     if (isObject(value)) {
-      if (!has(target, key) || !isObject(target[key])) { put(target, key, {}); }
-      merge(target[key], value);
+      const child = has(target, key) && isObject(target[key]) ? { ...target[key] } : {};
+      put(target, key, child);
+      merge(child, value);
       continue;
     }
     put(target, key, structuredClone(value));
@@ -134,7 +139,7 @@ function merge(target, patch) {
 function append(target, more) {
   for (const [key, value] of Object.entries(more)) {
     const was = has(target, key) ? target[key] : undefined;
-    if (isObject(value) && isObject(was)) { append(was, value); continue; }
+    if (isObject(value) && isObject(was)) { const child = { ...was }; put(target, key, child); append(child, value); continue; }
     if (typeof value === 'string' && typeof was === 'string') { put(target, key, was + value); continue; }
     throw new PatchError(PatchReasons.notAMerge);
   }
@@ -154,18 +159,17 @@ function ids(list) {
 function applySubagents(target, patch) {
   const current = has(target, 'subagents') ? target.subagents : null;
   if (current !== null && ids(current) === null) { throw new PatchError(PatchReasons.notByIds); }
-  let entries = (current ?? []).map((e) => structuredClone(e));
+  // Each entry copied only as a set changes it.
+  let entries = [...(current ?? [])];
   if (patch.remove) {
     const gone = new Set(patch.remove);
     entries = entries.filter((e) => !gone.has(e.id));
   }
   for (const e of patch.set ?? []) {
     if (!isObject(e) || typeof e.id !== 'string') { throw new PatchError(PatchReasons.notByIds); }
-    let entry = entries.find((x) => x.id === e.id);
-    if (!entry) {
-      entry = {};
-      entries.push(entry);
-    }
+    const at = entries.findIndex((x) => x.id === e.id);
+    const entry = at < 0 ? {} : { ...entries[at] };
+    if (at < 0) { entries.push(entry); } else { entries[at] = entry; }
     merge(entry, e);
     if (entry.id !== e.id) { throw new PatchError(PatchReasons.notByIds); }
   }

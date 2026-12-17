@@ -55,6 +55,7 @@ public static class Program
             .Run();
 
         var options = AppOptions.Parse(args);
+        CrashLog.Profile = options.Demo ? "demo" : options.Profile;
         if (options.HistoryScrollPreserve) { Paths.DiagnosticRoot = Path.Combine(Path.GetDirectoryName(options.SelfTest!)!, "scroll-preserve-logs"); }
         if (options.LiveListReplay) { Paths.DiagnosticRoot = Path.Combine(Path.GetDirectoryName(options.SelfTest!)!, "live-list-logs"); }
         if (options.WheelNotch) { Paths.DiagnosticRoot = Path.Combine(Path.GetDirectoryName(options.SelfTest!)!, "wheel-notch-logs"); }

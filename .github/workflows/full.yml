@@ -55,12 +55,15 @@ jobs:
       ci-run-id: ${{ steps.commit.outputs.ci-run-id }}
       ci-run-number: ${{ steps.commit.outputs.ci-run-number }}
       ok: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.commit.outputs.tested != '') }}
+      # The tip that validates this commit, set only just before the run cancels itself: full-gate stands aside for that cancel alone (#7477).
+      superseded: ${{ steps.superseded.outputs.tip }}
     steps:
       # A push's first attempt admitted after main moved on stands down when main's head has its own pushed FULL run that is waiting
       # (full-push, queue: max), running, or finished having tested: that run validates this commit as its ancestor. Cancelled, never
       # passed, so release-full-run, Pages, the train and full-red read it as having tested nothing. Otherwise, or if the cancel doesn't
-      # take, the run tests its commit as usual.
-      - name: A push main has moved past cancels itself
+      # take, the run tests its commit as usual. This step only decides, and names the tip in an output the next step's cancel can't
+      # cut off, so full-gate can tell this stand-down from a trigger that failed or was cancelled for any other reason (#7477).
+      - name: Whether main has moved past this push
         id: superseded
         if: github.event_name == 'push' && github.run_attempt == '1'
         env:
@@ -79,9 +82,18 @@ jobs:
             *) echo "main is at $main, whose FULL run is '${state:-absent}'; testing $SHA" >> "$GITHUB_STEP_SUMMARY"; exit 0 ;;
           esac
           echo "main is at $main, past $SHA; its FULL run ($state) validates this commit" >> "$GITHUB_STEP_SUMMARY"
-          gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/cancel" >/dev/null || { echo "::warning::couldn't cancel; testing $SHA"; exit 0; }
+          echo "tip=$main" >> "$GITHUB_OUTPUT"
+      - name: A push main has moved past cancels itself
+        id: stand-down
+        if: steps.superseded.outputs.tip != ''
+        env:
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/cancel" >/dev/null || { echo "::warning::couldn't cancel; testing this commit"; exit 0; }
           sleep 120
-          echo "::warning::the cancel didn't take; testing $SHA"
+          echo "::warning::the cancel didn't take; testing this commit"
       # A proof's checks must not land on main's current head or an open PR's head.
       # The commit step below still requires a successful FAST push to main at this exact commit.
       - name: A run by hand is for main, or a fallback proof at an older FAST-proved main commit
@@ -457,9 +469,11 @@ jobs:
   full-gate:
     # The one result for this workflow, as quality-gate is for ci.yml (the catalog check requires this shape): it needs every other
     # job, runs whatever they did, and fails when any ended other than success, a skipped one included, so a FULL run whose lane
-    # did not run is no pass. It passes only when the trigger said there was nothing to test, and then says so.
+    # did not run is no pass. It passes only when the trigger said there was nothing to test, and then says so. It is skipped, never
+    # passed, only when the trigger was cancelled after naming the newer tip whose run validates this commit (#7477): the run reads
+    # cancelled, which every reader passes over, and a trigger that failed, or was cancelled before naming a tip, still fails it.
     needs: [trigger, spikes, spikes-linux, pwa-e2e, pwa-ui]
-    if: always()
+    if: always() && !(needs.trigger.result == 'cancelled' && needs.trigger.outputs.superseded != '')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
