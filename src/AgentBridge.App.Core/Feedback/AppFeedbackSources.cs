@@ -67,6 +67,7 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
         if (WerFolders.Count == 0) { return Task.FromResult<IReadOnlyList<string>?>(null); }
         var found = new List<(DateTime At, string Text)>();
         var readable = false;
+        var unreadable = false;
         foreach (var root in WerFolders)
         {
             List<string> folders;
@@ -79,7 +80,7 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
                 // WER names a folder after the program (cut short), so most are skipped unread.
                 var name = Path.GetFileName(folder);
                 if (!name.Contains("agentbridge", StringComparison.OrdinalIgnoreCase) && !name.Contains("agent-bridge", StringComparison.OrdinalIgnoreCase)) { continue; }
-                if (ReadWer(Path.Combine(folder, "Report.wer")) is not { } text) { continue; }
+                if (ReadWer(Path.Combine(folder, "Report.wer"), ref unreadable) is not { } text) { continue; }
                 var pairs = WerReport.Parse(text);
                 if (WerReport.Program(pairs) is { } program && WerReport.OwnPrograms.Contains(program))
                 {
@@ -87,12 +88,14 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
                 }
             }
         }
-        if (!readable) { return Task.FromResult<IReadOnlyList<string>?>(null); }
+        // A report of ours that could not be read is not "no reports": with nothing read, the item is unavailable.
+        if (!readable || (found.Count == 0 && unreadable)) { return Task.FromResult<IReadOnlyList<string>?>(null); }
         return Task.FromResult<IReadOnlyList<string>?>([.. found.OrderByDescending(r => r.At).Take(Math.Max(0, max)).Select(r => r.Text)]);
     }
 
     // Report.wer is UTF-16 with a byte order mark. Read at most one byte past the bound, so a file still growing cannot pass it.
-    static string? ReadWer(string path)
+    // A folder with no Report.wer is skipped; any other read failure sets unreadable.
+    static string? ReadWer(string path, ref bool unreadable)
     {
         try
         {
@@ -104,7 +107,8 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
             using var reader = new StreamReader(new MemoryStream(buffer, 0, read), Encoding.Unicode, true);
             return reader.ReadToEnd();
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { unreadable = true; return null; }
     }
 
     public FeedbackEnvironment Environment() => environment();
