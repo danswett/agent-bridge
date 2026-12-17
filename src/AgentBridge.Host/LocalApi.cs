@@ -288,6 +288,13 @@ public static class LocalApi
                 if (keeperTurns is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: keeper.turn isn't available on this host"); }
                 return keeperTurns.Report(channel, data, DateTimeOffset.UtcNow);
             }
+            if (op == AgentBridge.Inbox.Keeper.KeeperTurnReport.WaitingOp)
+            {
+                if (keeperTurns is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: inbox.waiting isn't available on this host"); }
+                if (callers.Classify(channel) is not { Kind: CallerKind.Agent } || credentials?.Of(channel) is not { Kind: "session" } waiting)
+                { throw new InvalidOperationException("refused: inbox.waiting answers an attributed agent session about its own turn"); }
+                return keeperTurns.Waiting(waiting.Session, DateTimeOffset.UtcNow);
+            }
             if (op == InboxReadOps.Register)
             { return InboxReadOps.HandleRegister(mailbox, channel, data, mailbox is null ? null : credentials?.Of(channel) is { Kind: "session" } held ? held.Session : null, log); }
             // Pipe only, and Windows only for now (§3.4): a relay channel never reaches this handler.
@@ -504,7 +511,8 @@ public static class LocalApi
                 .. control.HasAgentVerification ? new[] { HostOps.AgentVerificationCapability } : [],
                 .. control.HasAgentSignIn ? new[] { HostOps.AgentSignInCapability } : []] },
             CallerKind.Agent => hello with { Capabilities = [.. hello.Capabilities.Where(AgentCapabilities.Contains),
-                .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AncestryHelloCapability } : []] },
+                .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AncestryHelloCapability } : [],
+                .. keeperTurns is not null && OperatingSystem.IsWindows() ? new[] { AgentBridge.Inbox.Keeper.KeeperTurnReport.WaitingOp } : []] },
             _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability))] },
         }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop)
             && callers.Classify(channel).Kind is (CallerKind.App or CallerKind.HostCli) ? audit : null,

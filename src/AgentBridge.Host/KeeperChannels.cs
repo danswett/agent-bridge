@@ -66,6 +66,12 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     public (KeeperTurn Turn, DateTimeOffset At)? TurnOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report : null;
 
+    // inbox.waiting: the caller's own mail held behind its open turn, and how long the turn has run (whole minutes). Zeros between turns or
+    // once the report is stale, so a nudge never claims mail it cannot vouch for.
+    public object Waiting(string session, DateTimeOffset now) => TurnOf(session, now) is { } open
+        ? new { held = open.Turn.Held, urgent = open.Turn.Urgent, minutes = (int)Math.Max(0, (now - open.Turn.Since).TotalMinutes) }
+        : new { held = 0, urgent = 0, minutes = 0 };
+
     // StopOptions.InboxEnd: true once the keeper was asked to end its runtime.
     public Task<bool> EndAsync(string session, CancellationToken ct) => SendAsync(session, KeeperServe.End, ct);
 

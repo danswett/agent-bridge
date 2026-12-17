@@ -589,4 +589,31 @@ public sealed class McpServerTests
                     string[] allowed = ["sessions.list", "session.get", "session.launch", "launch.options", "usage.get", "fleet.end", "agent.send"];
         Assert.All(conn.Ops, op => Assert.Contains(op, allowed));
     }
+
+    // FABLE step 5 (interim nudge): urgent mail held behind a headless turn is unreachable by read_inbox, so each tool result says it is
+    // waiting, in a second content item; only when the host offers inbox.waiting, and silently nothing when the host cannot answer.
+    [Fact]
+    public async Task Urgent_mail_held_behind_the_open_turn_is_named_after_each_tool_result()
+    {
+        var conn = new Conn("agent:m/s", "sessions.read", "inbox.waiting");
+        var inner = conn.Answer;
+        conn.Answer = op => op == "inbox.waiting" ? new JsonObject { ["held"] = 3, ["urgent"] = 2, ["minutes"] = 41 } : inner(op);
+        var content = (await RunAsync(With(conn), Call(2, "list_agent_sessions")))[0]["result"]!["content"]!.AsArray();
+        Assert.Equal(2, content.Count);
+        Assert.StartsWith("{", (string?)content[0]!["text"]);
+        Assert.Equal("Slipgates: 2 urgent messages are held for you behind your open turn (running 41 min). read_inbox cannot show them; they arrive as your next prompt when this turn ends. Finish or stop any background agents you no longer need, and end the turn.", (string?)content[1]!["text"]);
+        Assert.Equal(["sessions.list", "inbox.waiting"], conn.Ops.Where(o => o is "sessions.list" or "inbox.waiting"));
+        Assert.Equal(TimeSpan.FromSeconds(2), conn.Timeouts[conn.Ops.IndexOf("inbox.waiting")]);
+
+        conn.Answer = op => op == "inbox.waiting" ? new JsonObject { ["held"] = 1, ["urgent"] = 0, ["minutes"] = 41 } : inner(op);
+        Assert.Single((await RunAsync(With(conn), Call(3, "list_agent_sessions")))[0]["result"]!["content"]!.AsArray());
+        conn.Answer = op => op == "inbox.waiting" ? throw new InvalidOperationException("refused: unknown op") : inner(op);
+        var failed = (await RunAsync(With(conn), Call(4, "list_agent_sessions")))[0]["result"]!;
+        Assert.Null(failed["isError"]);
+        Assert.Single(failed["content"]!.AsArray());
+
+        var older = new Conn("agent:m/s", "sessions.read");
+        Assert.Single((await RunAsync(With(older), Call(5, "list_agent_sessions")))[0]["result"]!["content"]!.AsArray());
+        Assert.DoesNotContain("inbox.waiting", older.Ops);
+    }
 }

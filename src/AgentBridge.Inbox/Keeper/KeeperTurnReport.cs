@@ -10,6 +10,9 @@ public sealed record KeeperTurn(string Turn, DateTimeOffset Since, int Held, int
 public static class KeeperTurnReport
 {
     public const string Op = "keeper.turn";
+    // FABLE step 5 (interim nudge): an agent session asks its host how much of its own mail is held behind its open turn. Offered in the agent's
+    // hello under the same name when the host takes turn reports.
+    public const string WaitingOp = "inbox.waiting";
     public static readonly TimeSpan Every = TimeSpan.FromSeconds(15), Refresh = TimeSpan.FromMinutes(2), Stale = TimeSpan.FromMinutes(5);
 
     // Whether to report now, given what was last reported, over which connection and when (null: nothing reported yet, or the last send failed).

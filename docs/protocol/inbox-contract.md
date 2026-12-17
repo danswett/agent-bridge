@@ -175,6 +175,8 @@ A keeper has no stdio, so its own log lines also go to its host's `logs/host.log
 
 The keeper also tells its host which turn it is in, with the `keeper.turn` op over its registered pipe connection: `{request, turn, since, held, urgent}`, where `turn` and `since` (ISO 8601) are null or absent between turns and `held`/`urgent` count the prompts waiting behind the turn. It sends on each change, again over each new connection (a restarted host has forgotten every report), and every 2 minutes while a turn stays open. The host takes a report only from the connection registered for that launch, logs `[keeper-turn]` when a turn opens, when its held counts change and when it ends, forgets it when the connection closes, and treats a report older than 5 minutes as unknown. The host uses it to say what mail is held behind (FABLE-TURNS-REVIEW step 1).
 
+An agent session may ask its own host `inbox.waiting` (offered in its hello when the host takes turn reports; answered only for the caller's own attributed session): `{held, urgent, minutes}` from that live report, all zero between turns or once stale. Until the keeper can steer urgent mail into a running turn, the MCP server asks after each tool call and, when `urgent` is above zero, adds a second text item to the result saying that many urgent messages are held behind the open turn, that `read_inbox` cannot show them, and that ending the turn delivers them (FABLE-TURNS-REVIEW step 5, interim).
+
 | State | Copilot | Claude | Codex |
 |---|---|---|---|
 | busy / turn start | Turn/assistant events (Q exact names) [R2] | Streaming messages after send [R7] | `turn/started` [R9] |

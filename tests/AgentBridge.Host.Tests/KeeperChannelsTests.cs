@@ -124,4 +124,20 @@ public sealed class KeeperChannelsTests
         Assert.False(await channels.EndAsync(Session, default));
         Assert.False(await channels.WakeAsync(Session, default));
     }
+
+    // FABLE step 5 (interim nudge): inbox.waiting answers the session's own held mail from the live report, and zeros once it is stale.
+    [Fact]
+    public void Waiting_answers_the_held_and_urgent_counts_and_the_turns_age_only_from_a_live_report()
+    {
+        var channels = Channels();
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        var now = DateTimeOffset.Parse("2026-12-16T18:12:30Z");
+        static string Shape(object o) => JsonSerializer.Serialize(o);
+        Assert.Equal("""{"held":0,"urgent":0,"minutes":0}""", Shape(channels.Waiting(Session, now)));
+        channels.Report(keeper, Turn(request, "acp-turn-1", held: 3, urgent: 2), now);
+        Assert.Equal("""{"held":3,"urgent":2,"minutes":12}""", Shape(channels.Waiting(Session, now)));
+        Assert.Equal("""{"held":0,"urgent":0,"minutes":0}""", Shape(channels.Waiting(Session, now + KeeperTurnReport.Stale)));
+        Assert.Equal("""{"held":0,"urgent":0,"minutes":0}""", Shape(channels.Waiting("0e7a2b1c-3d4f-4a5b-8c6d-7e8f9a0b1c2d", now)));
+    }
 }
