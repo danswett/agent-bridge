@@ -225,10 +225,14 @@ the latest exchange's first frame and pauses during active navigation or scrolli
 Sent person-message bubbles recognise host-staged attachment references, including earlier
 turns. Images available on a local disk show thumbnails that open a named image viewer;
 missing, oversized and non-image attachments keep filename chips without exposing paths.
-No remote paths are probed and no bytes are fetched. Chips for what is not an image on a local
-disk now are drawn with the message's words; only image boxes, sized from their headers, are
-added after the bubble is loaded, never in `Loaded` itself, and a bubble unloaded and loaded again
-keeps its drawing. Rebuilding it in `Loaded` changed rows' heights inside the layout tick, the likely
+No remote paths are probed and no bytes are fetched. An image this app sent shows its kept copy
+when the file is on another machine: on a delivered reply the app saves each bound image (the
+result's `attachments[{id, ref}]`) as a PNG at most 240 px on its longer side, re-encoded without
+metadata, under the app data folder's `sent-thumbnails`, named by a hash of the reference; at most
+200 are kept, for 30 days. Opening one says it is a smaller copy. Chips for what is not an image
+here, and a fixed box for each image (240x160 alone, 114x114 in a grid), are drawn with the
+message's words; pictures fill those boxes after the bubble is loaded, never in `Loaded` itself,
+an image that cannot be read keeps its box, and a bubble unloaded and loaded again keeps its drawing. Rebuilding it in `Loaded` changed rows' heights inside the layout tick, the likely
 reason a virtualised history never settled (`0x802B0014`, #7529). Preview reads are limited to 32 MiB
 and 16 million pixels.
 

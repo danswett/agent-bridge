@@ -31,7 +31,11 @@ public sealed partial class SentMessageView : StackPanel
     [GeneratedRegex(@"^@((?:[a-z]:[\\/]|/|\\\\)[^\s]*[\\/]attachments[\\/][0-9a-f]{32}-([0-9a-z._-]+))$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex Reference();
 
-    sealed record Attachment(string Path, string Name, bool Image);
+    sealed record Attachment(string Path, string Name, bool Image, string? Cached = null)
+    {
+        // A thumbnail this device kept when it sent the image, read when the file itself is not here.
+        public string Source => Cached ?? Path;
+    }
     sealed record Picture(Attachment File, long Bytes, uint Width, uint Height, BitmapImage Thumbnail);
 
     public SentMessageView()
@@ -63,7 +67,8 @@ public sealed partial class SentMessageView : StackPanel
             var name = match.Groups[2].Value;
             var image = Path.GetExtension(name).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".gif" or ".webp" or ".bmp" or ".tif" or ".tiff";
             if (image && name.StartsWith("pasted.", StringComparison.OrdinalIgnoreCase)) { name = $"Pasted image{(++pasted > 1 ? $" {pasted}" : "")}"; }
-            files.Add(new(match.Groups[1].Value, name, image));
+            var path = match.Groups[1].Value;
+            files.Add(new(path, name, image, image && !Here(path) ? SentThumbnails.Find(path) : null));
             parts[i] = "";
             if (i + 1 < parts.Length) { parts[i + 1] = ""; }
         }
@@ -74,6 +79,8 @@ public sealed partial class SentMessageView : StackPanel
         var chips = files.Where(f => !decode.Contains(f)).ToList();
         if (chips.Count > 0) { AppLog.Write($"sent files shown as chips: {chips.Count}"); }
         if (attachments is not null) { AddChips(attachments, chips, null); }
+        // The images' boxes, at the sizes their pictures will have, so decoding never changes the bubble's height.
+        if (attachments is not null && decode.Count > 0) { var boxes = Boxes(decode.Count); attachments.Children.Insert(0, boxes); decoded.Add(boxes); }
         drawnImages = decode.Count == 0;
         var text = files.Count > 0 ? string.Concat(parts).Trim() : Message;
         if (!string.IsNullOrEmpty(text))
@@ -93,11 +100,38 @@ public sealed partial class SentMessageView : StackPanel
         _ = DrawAttachments(decode, attachments, ++generation);
     }
 
-    // An image on a local disk that is there now; anything else is a chip from the start.
-    static bool Readable(Attachment file)
+    // An image on a local disk that is there now, or one with a kept thumbnail; anything else is a chip from the start.
+    static bool Readable(Attachment file) => file.Image && (file.Cached is not null || Here(file.Path));
+
+    static bool Here(string path)
     {
-        try { return file.Image && Local(file.Path) && File.Exists(file.Path); }
+        try { return Local(path) && File.Exists(path); }
         catch (Exception e) when (Unavailable(e)) { return false; }
+    }
+
+    static (double Width, double Height) BoxSize(int count) => count == 1 ? (242, 162) : (116, 116);
+
+    static Grid Layout(int count)
+    {
+        var grid = new Grid { ColumnSpacing = 4, RowSpacing = 4, HorizontalAlignment = HorizontalAlignment.Left };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        if (count > 1) { grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); }
+        for (var i = 0; i < Math.Min(count, 4); i += 2) { grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); }
+        return grid;
+    }
+
+    static Grid Boxes(int count)
+    {
+        var grid = Layout(count);
+        var (width, height) = BoxSize(count);
+        for (var i = 0; i < Math.Min(count, 4); i++)
+        {
+            var box = new Border { Width = width, Height = height, CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1), BorderBrush = Ui.Brush("AbStroke") };
+            Grid.SetRow(box, i / 2);
+            Grid.SetColumn(box, i % 2);
+            grid.Children.Add(box);
+        }
+        return grid;
     }
 
     static void AddChips(StackPanel panel, List<Attachment> chips, List<UIElement>? added)
@@ -125,8 +159,8 @@ public sealed partial class SentMessageView : StackPanel
         try
         {
             // Never probe UNC paths or mapped network drives, even if a remote host mentioned one.
-            if (!Local(file.Path)) { return null; }
-            using var input = File.OpenRead(file.Path);
+            if (file.Cached is null && !Local(file.Path)) { return null; }
+            using var input = File.OpenRead(file.Source);
             if (input.Length > 32 * 1024 * 1024) { return null; }
             using var stream = input.AsRandomAccessStream();
             var decoder = await BitmapDecoder.CreateAsync(stream);
@@ -154,58 +188,62 @@ public sealed partial class SentMessageView : StackPanel
         // Never inside the layout tick that raised Loaded: what is added waits for a later turn.
         await Task.Yield();
         if (version != generation) { return; }
-        var pictures = new List<Picture>();
-        var chips = new List<Attachment>();
+        var read = new List<(Attachment File, Picture? Picture)>();
         foreach (var file in files)
         {
             var picture = await Read(file);
             if (version != generation) { return; }
-            if (picture is not null) { pictures.Add(picture); } else { chips.Add(file); }
+            read.Add((file, picture));
         }
-        var grid = new Grid { ColumnSpacing = 4, RowSpacing = 4, HorizontalAlignment = HorizontalAlignment.Left };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        if (pictures.Count > 1) { grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); }
-        var count = Math.Min(pictures.Count, 4);
+        // Every image keeps the box Draw reserved for it, decoded or not, so the bubble's height stays.
+        var pictures = read.Where(r => r.Picture is not null).Select(r => r.Picture!).ToList();
+        var grid = Layout(read.Count);
+        var (width, height) = BoxSize(read.Count);
+        var count = Math.Min(read.Count, 4);
         var previews = new List<(Picture Picture, Button Button, ProgressRing Busy)>();
         for (var i = 0; i < count; i++)
         {
-            if (i % 2 == 0) { grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); }
-            var index = i;
-            var p = pictures[i];
-            var more = i == 3 && pictures.Count > 4;
-            var scale = Math.Min(1, 238.0 / Math.Max(p.Width, p.Height));
-            var image = new Image { Source = p.Thumbnail, Stretch = pictures.Count == 1 ? Stretch.Uniform : Stretch.UniformToFill };
-            if (pictures.Count == 1) { image.Width = p.Width * scale; image.Height = p.Height * scale; image.HorizontalAlignment = HorizontalAlignment.Center; image.VerticalAlignment = VerticalAlignment.Center; }
+            var (file, p) = read[i];
+            var more = i == 3 && read.Count > 4;
             var busy = new ProgressRing { Width = 20, Height = 20, IsActive = false, Visibility = Visibility.Collapsed };
-            AutomationProperties.SetAutomationId(image, "SentImage");
-            AutomationProperties.SetName(image, p.File.Name);
+            object content;
+            if (more) { content = new TextBlock { Text = $"+{read.Count - 3}" }; }
+            else if (p is null) { content = Chip(file); }
+            else
+            {
+                var image = new Image { Source = p.Thumbnail, Stretch = read.Count == 1 ? Stretch.Uniform : Stretch.UniformToFill };
+                AutomationProperties.SetAutomationId(image, "SentImage");
+                AutomationProperties.SetName(image, p.File.Name);
+                content = new Border { CornerRadius = new CornerRadius(8), Child = new Grid { Children = { image, busy } } };
+            }
             var button = new Button
             {
-                Content = more ? (object)new TextBlock { Text = $"+{pictures.Count - 3}" } : new Border { CornerRadius = new CornerRadius(8), Child = new Grid { Children = { image, busy } } },
-                Width = pictures.Count == 1 ? Math.Max(44, p.Width * scale + 2) : 116,
-                Height = pictures.Count == 1 ? Math.Max(44, p.Height * scale + 2) : 116,
-                MinWidth = 44, MinHeight = 44, Padding = new Thickness(0), CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1),
+                Content = content, Width = width, Height = height, IsEnabled = pictures.Count > 0 && (more || p is not null),
+                Padding = new Thickness(0), CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1),
             };
             AutomationProperties.SetAutomationId(button, "SentAttachment");
-            AutomationProperties.SetName(button, more ? $"{pictures.Count - 3} more images. Opens larger." : $"Image, {p.File.Name}, {Size(p.Bytes)}. Opens larger.");
-            button.Click += async (_, _) => await Enlarge(pictures, index);
+            AutomationProperties.SetName(button, more ? $"{read.Count - 3} more images. Opens larger."
+                : p is null ? $"{file.Name}, Not available on this device"
+                : p.File.Cached is not null ? $"Image, {p.File.Name}. Opens a smaller copy." : $"Image, {p.File.Name}, {Size(p.Bytes)}. Opens larger.");
+            var index = p is null ? Math.Min(3, pictures.Count - 1) : pictures.IndexOf(p);
+            button.Click += async (_, _) => await Enlarge(pictures, Math.Max(0, index));
             Grid.SetRow(button, i / 2);
-            Grid.SetColumn(button, pictures.Count == 1 ? 0 : i % 2);
+            Grid.SetColumn(button, i % 2);
             grid.Children.Add(button);
-            if (!more) { previews.Add((p, button, busy)); }
+            if (p is not null && !more) { previews.Add((p, button, busy)); }
         }
-        // An earlier decode, stopped by Unloaded, is replaced only now, by boxes of the same sizes.
+        // The reserved boxes, or an earlier decode stopped by Unloaded, are replaced only now, by boxes of the same sizes.
         foreach (var element in decoded) { panel.Children.Remove(element); }
         decoded.Clear();
-        if (count > 0) { panel.Children.Insert(0, grid); decoded.Add(grid); }
-        AddChips(panel, chips, decoded);
+        panel.Children.Insert(0, grid);
+        decoded.Add(grid);
         // Reserve each box from its header before decoding pixels, so loading cannot reflow the bubble.
         foreach (var (picture, button, busy) in previews)
         {
             if (version != generation) { return; }
             try
             {
-                using var input = File.OpenRead(picture.File.Path);
+                using var input = File.OpenRead(picture.File.Source);
                 if (input.Length > 32 * 1024 * 1024) { throw new IOException("Image exceeds the display limit."); }
                 using var stream = input.AsRandomAccessStream();
                 var loading = picture.Thumbnail.SetSourceAsync(stream).AsTask();
@@ -244,12 +282,12 @@ public sealed partial class SentMessageView : StackPanel
             var token = ++request;
             var p = pictures[index];
             dialog.Title = $"{p.File.Name} · {Size(p.Bytes)}";
-            note.Text = "";
+            note.Text = p.File.Cached is not null ? "A smaller copy, kept when this device sent it. The original is on the machine that ran the session." : "";
             image.Source = null;
             dialog.IsPrimaryButtonEnabled = dialog.IsSecondaryButtonEnabled = false;
             try
             {
-                using var input = File.OpenRead(p.File.Path);
+                using var input = File.OpenRead(p.File.Source);
                 if (input.Length > 32 * 1024 * 1024) { throw new IOException("Image exceeds the display limit."); }
                 using var stream = input.AsRandomAccessStream();
                 var decoder = await BitmapDecoder.CreateAsync(stream);
@@ -277,11 +315,11 @@ public sealed partial class SentMessageView : StackPanel
             try
             {
                 var p = pictures[index];
-                var file = await StorageFile.GetFileFromPathAsync(p.File.Path);
+                var file = await StorageFile.GetFileFromPathAsync(p.File.Source);
                 if (save)
                 {
                     var picker = new FileSavePicker { SuggestedFileName = p.File.Name };
-                    picker.FileTypeChoices.Add("Image", [Path.GetExtension(p.File.Path)]);
+                    picker.FileTypeChoices.Add("Image", [Path.GetExtension(p.File.Source)]);
                     WinRT.Interop.InitializeWithWindow.Initialize(picker, MainWindow.CurrentHandle);
                     if (await picker.PickSaveFileAsync() is { } destination) { await file.CopyAndReplaceAsync(destination); }
                 }
