@@ -268,7 +268,7 @@ public class CiRunnerPoolTests
     public void Missing_credentials_and_failed_or_skipped_pool_steps_keep_every_shard_hosted()
     {
         var outputs = (YamlMappingNode)Pool()["outputs"];
-        Assert.Equal("${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}", Text(outputs, "shards"));
+        Assert.Equal("${{ steps.runner-pool.outcome == 'success' && !contains(github.event.pull_request.labels.*.name, 'fixes-main') && steps.runner-pool.outputs.shards || '[]' }}", Text(outputs, "shards"));
         var credentials = Step("pool-credentials");
         Assert.StartsWith("vars.AB_CI_SELF_HOSTED == 'true' && ", Text(credentials, "if"), StringComparison.Ordinal);
         Assert.Equal("${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.ubuntu-product || '[]' }}", Text(outputs, "ubuntu-product"));

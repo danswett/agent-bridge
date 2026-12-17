@@ -295,7 +295,7 @@ public sealed class PackageProcessesTests
 
         Assert.NotNull(why);
         Assert.Equal($"bridge profile 'work' {kind} (pid 4242) runs from this installation", why);
-        Assert.Equal($"The update didn't install because {why}.", AppUpdateViewModel.DidNotInstall(why, true));
+        Assert.Equal($"The update didn't install because {why}. {AppUpdateViewModel.SlotInstallsHint}", AppUpdateViewModel.DidNotInstall(why, true));
     }
 
     [Theory]
