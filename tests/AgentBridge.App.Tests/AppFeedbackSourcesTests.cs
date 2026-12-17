@@ -80,7 +80,8 @@ public sealed class AppFeedbackSourcesTests : IDisposable
         Assert.False(all.Partial);
     }
 
-    [Fact]
+    // Elsewhere, listing a file fails as a missing folder (ENOTDIR), not as an unlistable one; WER is Windows-only.
+    [WindowsFact("Windows Error Reporting folders exist only on Windows")]
     public async Task A_root_that_cannot_be_listed_next_to_an_empty_one_is_unavailable_not_zero()
     {
         var empty = Directory.CreateDirectory(Path.Combine(dir, "ReportQueue")).FullName;
