@@ -49,9 +49,9 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     // Steers (§5a): reserved before turn/steer is written, so a retry shares the one attempt and another fingerprint conflicts. Now is
     // the steer's receipt: provider-admitted once the server accepts it, runtime-ingested on an item that names it, processed when its
     // turn completes.
-    sealed class Steered(string fingerprint, string turn, TaskCompletionSource<AdapterResult> attempt)
+    sealed class Steered(string fingerprint, string digest, string turn, TaskCompletionSource<AdapterResult> attempt)
     {
-        public readonly string Fingerprint = fingerprint, Turn = turn;
+        public readonly string Fingerprint = fingerprint, Digest = digest, Turn = turn;
         public readonly TaskCompletionSource<AdapterResult> Attempt = attempt;
         public ReceiptState? Now;
     }
@@ -178,31 +178,21 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         lock (gate) { (threadId, planModel) = (id, plan ? model ?? Text(thread, "model") : null); Emit("negotiated", null, null); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
     }
-    // §5a: an urgent append (class urgent: urgent and owner mail, as the inbox path writes them; or one scheduled for the next eligible
-    // boundary) is delivered into the turn this adapter has open,
-    // by turn/steer naming that turn, and not held for the turn's end. The adapter decides, not the keeper: it is the one that knows
-    // its open turn. With no turn open, or one whose turn/start is not answered yet, it goes as any send does, first in line. If the
-    // server refuses the steer (the turn ended meanwhile: its own check), nothing was delivered and it is queued first in line; if
-    // the outcome is unknown it is never sent again by either door. Ordinary mail (next turn) is untouched.
+    // §5a: the keeper decides. It steers through SteerAsync with the turn it read, and it holds the rules about when (one a minute for
+    // agents' mail, the owner's exemption, ordinary mail held two minutes). So a send never steers on its own: if it did, a message the
+    // keeper chose to send because the limit said "not now" would be steered anyway. An urgent append that is sent (no turn open, the
+    // limit, or a steer refused or stale with no effect) waits for the turn's end like any other, ahead of ordinary mail and behind
+    // earlier urgent mail. A message whose steer was admitted, or whose outcome is unknown, is never written again by this door:
+    // that attempt answers it.
     public Task<AdapterResult> SendAsync(Envelope envelope, CancellationToken ct)
     {
         var f = envelope.Fields;
-        if (f.Verb != Verb.Append || f.Class != MessageClass.Urgent && f.Schedule != Schedule.NextEligibleBoundary) { return QueueAsync(envelope, ct, first: false); }
-        if (f.Payload.Length > MaxInputBytes) { return Done(Outcome.Unsupported, "unsupported:max-input-bytes"); }
-        string? open;
         lock (gate)
         {
-            // A retry of one already steered shares that attempt; one already queued is answered by the queue's own record.
-            if (steers.TryGetValue(f.OperationId, out var known)) { return known.Fingerprint == envelope.Fingerprint ? known.Attempt.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
-            open = ops.ContainsKey(f.OperationId) || writing is not null ? null : current?.Id;
+            if (steers.TryGetValue(f.OperationId, out var known))
+            { return known.Digest.Equals(f.PayloadDigest, StringComparison.OrdinalIgnoreCase) ? known.Attempt.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
         }
-        return open is null ? QueueAsync(envelope, ct, first: true) : Boundary(open);
-
-        async Task<AdapterResult> Boundary(string turn)
-        {
-            var steered = await SteerInto(envelope, turn);
-            return steered is { Outcome: Outcome.Refused or Outcome.Stale, ProvenNoEffect: true } && steered.Reason != "identity-conflict" ? await QueueAsync(envelope, ct, first: true) : steered;
-        }
+        return QueueAsync(envelope, ct, first: f.Verb == Verb.Append && f.Class == MessageClass.Urgent);
     }
     // Admitted only once turn/start is answered with a turn id; until it is sent a caller cancel withdraws it without effect.
     // first: ahead of what already waits (urgent and owner mail), behind any other such message.
@@ -233,7 +223,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     // was taken into the turn (runtime-ingested), and the turn's completed end that it was processed.
     public Task<AdapterResult> SteerAsync(Envelope envelope, CancellationToken ct) => SteerInto(envelope, envelope.Fields.ExpectedTurnId);
 
-    // turn: the turn the message is meant for: the sender's (the steer verb) or this adapter's own open turn (an urgent append).
+    // turn: the turn the message is meant for, as the keeper read it.
     Task<AdapterResult> SteerInto(Envelope envelope, string? turn)
     {
         var f = envelope.Fields;
@@ -247,7 +237,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             if (string.IsNullOrEmpty(turn) || current?.Id != turn) { return Done(Outcome.Stale, "stale:turn", RejectedStale); }
             if (steers.Count >= capacity && steers.FirstOrDefault(s => s.Value.Attempt.Task.IsCompleted) is { Value: not null } done) { steers.Remove(done.Key); }
             if (steers.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
-            steers[f.OperationId] = steer = new(envelope.Fingerprint, turn, new(TaskCreationOptions.RunContinuationsAsynchronously));
+            steers[f.OperationId] = steer = new(envelope.Fingerprint, f.PayloadDigest, turn, new(TaskCreationOptions.RunContinuationsAsynchronously));
             call = new(threadId, [new("text", Encoding.UTF8.GetString(f.Payload.Span))], turn, f.OperationId.ToString("D"));
         }
         return Written();
