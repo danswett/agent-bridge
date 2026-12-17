@@ -35,8 +35,8 @@ public sealed class CopilotAcpAdapterTests
     readonly FakeAgent agent = new();
     CopilotAcpAdapter adapter;
     public CopilotAcpAdapterTests() => adapter = new(new AcpClient(agent), @"C:\work");
-    static Envelope Env(string text, Guid? op = null, int pad = 0) => Encoding.UTF8.GetBytes(text + new string('x', pad)) is var bytes ? Envelope.Create(new(1, op ?? Guid.NewGuid(), "acct",
-        new("ls", AddressMode.SuccessorAllowed, null), Guid.Empty, 1, 1, Verb.Append, MessageClass.Normal, Schedule.NextTurn, null, null, null, "text/plain", bytes.Length,
+    static Envelope Env(string text, Guid? op = null, int pad = 0, MessageClass cls = MessageClass.Normal) => Encoding.UTF8.GetBytes(text + new string('x', pad)) is var bytes ? Envelope.Create(new(1, op ?? Guid.NewGuid(), "acct",
+        new("ls", AddressMode.SuccessorAllowed, null), Guid.Empty, 1, 1, Verb.Append, cls, Schedule.NextTurn, null, null, null, "text/plain", bytes.Length,
         Convert.ToHexString(SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "corr", null, null), new(OriginKind.Person, "pc", null)) : null!;
     async Task<Negotiation> Ready(string capabilities = """{"loadSession":true}""")
     {
@@ -192,14 +192,17 @@ public sealed class CopilotAcpAdapterTests
         var first = await Prompted("first");
         agent.Update("available_commands_update");
         agent.Update("current_mode_update");
-        var (second, third) = (adapter.SendAsync(Env("second"), default), adapter.SendAsync(Env("third"), default));
+        var (second, third) = (adapter.SendAsync(Env("second"), default), adapter.SendAsync(Env("third", cls: MessageClass.Urgent), default));
         Assert.True(await agent.Silent() && !second.IsCompleted && !third.IsCompleted);
         // The keeper's watch sees the turn holding them (KeeperWatch).
         Assert.Equal(("acp-turn-1", 2), adapter.Running is { } r1 ? (r1.Turn, r1.Held) : default);
+        // And the keeper's report to its host counts the urgent one (KeeperTurnReport).
+        Assert.Equal(("acp-turn-1", 2, 1), adapter.TurnReport is { } t1 ? (t1.Turn, t1.Held, t1.Urgent) : default);
         agent.Reply(first, """{"stopReason":"end_turn"}""");
         var next = await Prompted("second");
         Assert.Equal(Outcome.Admitted, (await second.WaitAsync(HangGuard)).Outcome);
         Assert.Equal(("acp-turn-2", 1), adapter.Running is { } r2 ? (r2.Turn, r2.Held) : default);
+        Assert.Equal(1, adapter.TurnReport?.Urgent);
         Assert.True(await agent.Silent() && !third.IsCompleted);
         agent.Reply(next, """{"stopReason":"max_tokens"}""");
         await Prompted("third");

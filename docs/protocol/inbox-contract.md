@@ -173,6 +173,8 @@ Each keeper owns runtime stdio, lock and cursor and journals to the account DB; 
 
 A keeper has no stdio, so its own log lines also go to its host's `logs/host.log`, prefixed `keeper <launch request, first 8>:`. ACP takes one prompt per turn, so a turn that never ends (an agent looping on compaction, a lost response) holds all later mail at `queued` while keeper and runtime look alive. Once such a turn has run 30 minutes with prompts held behind it, the keeper logs `[keeper-turn-long]` naming the turn, its age and the held count, and again each time that age doubles. It reports, never recovers: ending or restarting the session stays a person's or lead's call.
 
+The keeper also tells its host which turn it is in, with the `keeper.turn` op over its registered pipe connection: `{request, turn, since, held, urgent}`, where `turn` and `since` (ISO 8601) are null or absent between turns and `held`/`urgent` count the prompts waiting behind the turn. It sends on each change, again over each new connection (a restarted host has forgotten every report), and every 2 minutes while a turn stays open. The host takes a report only from the connection registered for that launch, logs `[keeper-turn]` when a turn opens, when its held counts change and when it ends, forgets it when the connection closes, and treats a report older than 5 minutes as unknown. The host uses it to say what mail is held behind (FABLE-TURNS-REVIEW step 1).
+
 | State | Copilot | Claude | Codex |
 |---|---|---|---|
 | busy / turn start | Turn/assistant events (Q exact names) [R2] | Streaming messages after send [R7] | `turn/started` [R9] |
