@@ -36,7 +36,9 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
         public bool Claimed(DateTimeOffset now) => !Final && Holder is not null && now < LeaseEnds;
     }
 
-    internal sealed record ReviewResult(string? Error, ReviewRecord? Record = null, IReadOnlyList<ReviewRecord>? Records = null, DateTimeOffset? At = null);
+    // Owner: on a read, the PR's owner binding read in the same attempt (S5b-2), or null with none or an unreadable one.
+    internal sealed record ReviewResult(string? Error, ReviewRecord? Record = null, IReadOnlyList<ReviewRecord>? Records = null, DateTimeOffset? At = null,
+        Owner? Owner = null);
 
     // A new claim, or the holder's renewal; another reader's live claim is held, a final record is final.
     public Task<ReviewResult> ClaimAsync(string account, Key key, string holder, string readerSession, string model,
@@ -97,12 +99,20 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
     {
         if (Bad(account) || !Valid(new Key(repository, pr, head, "x"))) { return new("bad-request"); }
         var prefix = HeadPrefix(repository, pr, head);
-        var (status, result) = await fence.RunAsync(account, [prefix], s =>
+        // The owner row too, so the owner view (S5b-2) is judged in the same attempt as the records. An unreadable owner row gives no
+        // owner view: the read grants less, never fails, and claims still fail closed on it.
+        var ownerRow = OwnerRow(repository, pr);
+        var (status, result) = await fence.RunAsync(account, [prefix, ownerRow], s =>
         {
             try
             {
-                var records = s.Rows.Values.Select(Read).OrderBy(r => r.Key.Family, StringComparer.Ordinal).ToList();
-                return new Decision<ReviewResult>(new(null, Records: records, At: s.Now), [], ExpirySeen(s, records) ? s.Fence : null);
+                var records = s.Rows.Values.Where(e => e.RowKey.StartsWith(prefix, StringComparison.Ordinal)).Select(Read)
+                    .OrderBy(r => r.Key.Family, StringComparer.Ordinal).ToList();
+                Owner? owner = null;
+                try { owner = s.Rows.TryGetValue(ownerRow, out var e) ? ReadOwner(e) : null; }
+                catch (Exception error) when (error is RequestFailedException or FormatException or InvalidOperationException) { }
+                return new Decision<ReviewResult>(new(null, Records: records, At: s.Now, Owner: owner), [],
+                    ExpirySeen(s, records) || OwnerExpirySeen(s, owner) ? s.Fence : null);
             }
             catch (Exception e) when (e is RequestFailedException or FormatException or InvalidOperationException) { return new Decision<ReviewResult>(new("unavailable"), []); }
         }, ct, authorized);
