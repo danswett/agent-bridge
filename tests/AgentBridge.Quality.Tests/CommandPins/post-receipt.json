@@ -7,5 +7,6 @@
   "               [--key-path FILE] [--app-id ID] [--repo owner/name] [--dry-run]",
   "      After a stack rebase: re-posts OLD-HEAD's clean receipts on SHA, marked carried, only",
   "      when the layer's own diff has the same verbatim patch-id. DIR (default .) holds all four",
-  "      commits and quality/merge-rule.yml; the new base must be the PR's base now."
+  "      commits and a fetched origin/main (posters come from its quality/merge-rule.yml); the new",
+  "      base must be the PR's base now, and the old base a reviewed parent head or the fork point."
 ]}

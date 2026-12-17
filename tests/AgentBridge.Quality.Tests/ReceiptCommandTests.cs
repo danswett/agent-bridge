@@ -207,8 +207,10 @@ public sealed class ReceiptCommandTests
     static object Status(string context, string state, string description, string url, string login = "danswett", int minute = 0) =>
         new { context, state, description, target_url = url, creator = new { login }, created_at = $"2026-12-16T10:{minute:00}:00Z" };
 
-    int Carry(string[]? extra = null, bool samePatch = true, object[]? oldStatuses = null, object[]? newStatuses = null, string baseSha = NewBase)
+    int Carry(string[]? extra = null, bool samePatch = true, object[]? oldStatuses = null, object[]? newStatuses = null, string baseSha = NewBase,
+        object[]? oldBaseStatuses = null, string fork = "")
     {
+        oldBaseStatuses ??= [Status("independent-review", "success", "parent read", Comment), Status("independent-review-2", "success", "parent read", Comment)];
         oldStatuses ??= [Status("independent-review", "success", "gpt-6.1-sol CLEAN FULL exact head", Comment),
             Status("independent-review-2", "failure", "claude-sonnet-5.5 P1", Comment, minute: 1),
             Status("independent-review-2", "success", "claude-sonnet-5.5 CLEAN FULL exact head", Comment, "agent-bridge-receipts[bot]", 2),
@@ -220,15 +222,14 @@ public sealed class ReceiptCommandTests
             var body = path == "/repos/danswett/agent-bridge/pulls/7" ? JsonSerializer.Serialize(new { state = "open", head = new { sha = Head }, @base = new { sha = baseSha } })
                 : path.EndsWith($"/commits/{Old}/statuses", StringComparison.Ordinal) ? JsonSerializer.Serialize(oldStatuses)
                 : path.EndsWith($"/commits/{Head}/statuses", StringComparison.Ordinal) ? JsonSerializer.Serialize(newStatuses ?? [])
+                : path.EndsWith($"/commits/{OldBase}/statuses", StringComparison.Ordinal) ? JsonSerializer.Serialize(oldBaseStatuses)
                 : null;
             return body is null ? Reply(request) : new(HttpStatusCode.OK) { Content = new StringContent(body) };
         }));
-        ReceiptCarry.Git git = (args, input) => args[0] switch
-        {
-            "diff" => (0, args[^2] == OldBase || samePatch ? "diff A" : "diff B"),
-            "patch-id" => (0, (input == "diff A" ? new string('1', 40) : new string('2', 40)) + " " + new string('0', 40)),
-            _ => (0, "")
-        };
+        ReceiptCarry.Git git = (args, input) => args.Contains("diff") ? (0, args[^2] == OldBase || samePatch ? "diff A" : "diff B")
+            : args[0] == "patch-id" ? (0, (input == "diff A" ? new string('1', 40) : new string('2', 40)) + " " + new string('0', 40))
+            : args[0] == "merge-base" && args[1] != "--is-ancestor" ? (0, fork + "\n")
+            : (0, "");
         string[] args = ["--pr", "7", "--head", Head, "--carry-from", Old, "--old-base", OldBase, "--new-base", NewBase, "--key-path", "fixture.pem", .. extra ?? []];
         return ReceiptCommand.Run(args, output, http, _ => null, path => path == "fixture.pem" ? Pem : throw new IOException(),
             _ => git, _ => ["danswett", "agent-bridge-receipts"]);
@@ -254,6 +255,7 @@ public sealed class ReceiptCommandTests
     [InlineData("new-has-receipt")]
     [InlineData("base")]
     [InlineData("none")]
+    [InlineData("unread-base")]
     public void A_changed_diff_or_unsafe_receipts_carry_nothing(string why)
     {
         var other = "https://github.com/danswett/agent-bridge/pull/8#issuecomment-1";
@@ -265,10 +267,20 @@ public sealed class ReceiptCommandTests
             _ => null
         };
         object[]? fresh = why == "new-has-receipt" ? [Status("independent-review-2", "failure", "P1 at new head", Comment)] : null;
-        Assert.Equal(2, Carry(samePatch: why != "diff", oldStatuses: old, newStatuses: fresh, baseSha: why == "base" ? OldBase : NewBase));
+        object[]? baseRead = why == "unread-base" ? [Status("independent-review", "success", "half read", Comment),
+            Status("independent-review-2", "success", "spoof", Comment, "someone-else")] : null;
+        Assert.Equal(2, Carry(samePatch: why != "diff", oldStatuses: old, newStatuses: fresh, baseSha: why == "base" ? OldBase : NewBase,
+            oldBaseStatuses: baseRead, fork: NewBase));
         Assert.DoesNotContain(calls, c => c.Method == "POST" && c.Path.Contains("/statuses/", StringComparison.Ordinal));
         if (why == "diff") Assert.Empty(calls); else Assert.Equal("DELETE", calls[^1].Method);
         Assert.Contains("nothing carried", output.ToString(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void A_bottom_layer_whose_old_base_is_the_trunk_fork_point_carries_without_base_receipts()
+    {
+        Assert.Equal(0, Carry(oldBaseStatuses: [], fork: OldBase));
+        Assert.Equal(2, calls.Count(c => c.Method == "POST" && c.Path.Contains("/statuses/", StringComparison.Ordinal)));
     }
 
     [Theory]
@@ -309,6 +321,11 @@ public sealed class ReceiptCommandTests
             var changed = Commit("a.txt", "one\nTWO \nthree\n", "whitespace only");
             Assert.Contains("fresh reads", ReceiptCarry.CheckDiff(git, oldBase, oldHead, newBase, changed));
             Assert.Contains("not an ancestor", ReceiptCarry.CheckDiff(git, newBase, oldHead, newBase, newHead));
+            var rule = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
+            Directory.CreateDirectory(Path.Combine(dir, "quality"));
+            Run("update-ref", "refs/remotes/origin/main", Commit("quality/merge-rule.yml", rule, "trusted rule"));
+            File.WriteAllText(Path.Combine(dir, "quality", "merge-rule.yml"), rule.Replace("posters: [danswett, agent-bridge-receipts]", "posters: [mallory]", StringComparison.Ordinal));
+            Assert.Equal(["danswett", "agent-bridge-receipts"], ReceiptCarry.Posters(git));
         }
         finally
         {

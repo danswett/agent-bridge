@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -31,7 +32,8 @@ static class ReceiptCarry
 
     static string? PatchId(Git git, string from, string to)
     {
-        var diff = git(["diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", from, to]);
+        var diff = git(["-c", "diff.ignoreSubmodules=none", "-c", "diff.noprefix=false", "-c", "diff.relative=false", "diff", "--binary", "--full-index",
+            "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/", from, to]);
         if (diff.Code != 0 || diff.Output.Length == 0) return null;
         var id = git(["patch-id", "--verbatim"], diff.Output);
         var token = id.Output.Split(' ', 2)[0].Trim();
@@ -46,11 +48,7 @@ static class ReceiptCarry
     internal static (List<(string Context, string Description, string Url)>? Posts, string? Refusal) Plan(
         JsonElement oldStatuses, JsonElement newStatuses, IReadOnlyCollection<string> posters, string repo, int pr, string oldHead)
     {
-        static string Creator(JsonElement s) => s.TryGetProperty("creator", out var c) && c.ValueKind == JsonValueKind.Object
-            && c.GetProperty("login").GetString() is { } login ? (login.EndsWith("[bot]", StringComparison.Ordinal) ? login[..^5] : login) : "";
-        IEnumerable<JsonElement> Receipts(JsonElement statuses, string context) => statuses.EnumerateArray()
-            .Where(s => s.GetProperty("context").GetString() == context && posters.Contains(Creator(s), StringComparer.OrdinalIgnoreCase))
-            .OrderByDescending(s => s.GetProperty("created_at").GetDateTimeOffset());
+        IEnumerable<JsonElement> Receipts(JsonElement statuses, string context) => ReceiptsIn(statuses, context, posters);
         if (oldStatuses.GetArrayLength() >= 100 || newStatuses.GetArrayLength() >= 100) return (null, "too many statuses to read in one page");
         if (Contexts.Any(c => Receipts(newStatuses, c).Any())) return (null, "the new head already has a receipt");
         var suffix = $" (carried from {oldHead[..8]})";
@@ -68,16 +66,60 @@ static class ReceiptCarry
         return posts.Count == 0 ? (null, "the old head has no receipt to carry") : (posts, null);
     }
 
+    static IEnumerable<JsonElement> ReceiptsIn(JsonElement statuses, string context, IReadOnlyCollection<string> posters)
+    {
+        static string Creator(JsonElement s) => s.TryGetProperty("creator", out var c) && c.ValueKind == JsonValueKind.Object
+            && c.GetProperty("login").GetString() is { } login ? (login.EndsWith("[bot]", StringComparison.Ordinal) ? login[..^5] : login) : "";
+        return statuses.EnumerateArray()
+            .Where(s => s.GetProperty("context").GetString() == context && posters.Contains(Creator(s), StringComparer.OrdinalIgnoreCase))
+            .OrderByDescending(s => s.GetProperty("created_at").GetDateTimeOffset());
+    }
+
+    /// <summary>
+    /// Null when the old base is what the old head's receipts were read against: a parent layer's head whose
+    /// newest poster receipt is success in every context, or the trunk fork point (merge-base of the old head
+    /// and the new base). Otherwise why nothing may be carried.
+    /// </summary>
+    internal static string? CheckOldBase(Git git, JsonElement oldBaseStatuses, IReadOnlyCollection<string> posters,
+        string oldBase, string oldHead, string newBase)
+    {
+        if (oldBaseStatuses.GetArrayLength() >= 100) return "too many statuses on the old base to read in one page";
+        if (Contexts.All(c => ReceiptsIn(oldBaseStatuses, c, posters).FirstOrDefault() is { ValueKind: JsonValueKind.Object } s
+            && s.GetProperty("state").GetString() == "success")) return null;
+        var fork = git(["merge-base", oldHead, newBase]);
+        return fork.Code == 0 && fork.Output.Trim() == oldBase ? null
+            : "the old base is neither a reviewed parent head nor the fork point of the old head and the new base";
+    }
+
+    /// <summary>Independent-review posters from the fetched origin/main merge rule, never the working tree.</summary>
+    internal static IReadOnlyCollection<string> Posters(Git git)
+    {
+        var rule = git(["show", "refs/remotes/origin/main:quality/merge-rule.yml"]);
+        if (rule.Code != 0) throw new IOException("could not read quality/merge-rule.yml from origin/main; fetch origin first");
+        return MergeRuleConfig.Parse(rule.Output).IndependentReview.Posters;
+    }
+
+    /// <summary>Byte-preserving (Latin-1) I/O; a git that runs past 60 seconds is killed and reported as failed.</summary>
     internal static Git Runner(string directory) => (args, input) =>
     {
-        var start = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = input is not null, UseShellExecute = false };
+        var start = new ProcessStartInfo("git")
+        {
+            RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = input is not null, UseShellExecute = false,
+            StandardOutputEncoding = Encoding.Latin1, StandardInputEncoding = input is not null ? Encoding.Latin1 : null
+        };
         start.ArgumentList.Add("-C"); start.ArgumentList.Add(directory);
         foreach (var arg in args) start.ArgumentList.Add(arg);
         using var process = Process.Start(start) ?? throw new InvalidOperationException("git did not start.");
         var error = process.StandardError.ReadToEndAsync();
+        var text = process.StandardOutput.ReadToEndAsync();
         if (input is not null) { process.StandardInput.Write(input); process.StandardInput.Close(); }
-        var text = process.StandardOutput.ReadToEnd();
-        process.WaitForExit(); _ = error.GetAwaiter().GetResult();
-        return (process.ExitCode, text);
+        if (!process.WaitForExit(TimeSpan.FromSeconds(60)))
+        {
+            process.Kill(entireProcessTree: true);
+            process.WaitForExit();
+            return (-1, "");
+        }
+        _ = error.GetAwaiter().GetResult();
+        return (process.ExitCode, text.GetAwaiter().GetResult());
     };
 }
