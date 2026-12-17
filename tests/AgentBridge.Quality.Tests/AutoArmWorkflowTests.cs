@@ -103,6 +103,8 @@ public class AutoArmWorkflowTests
     {
         Assert.Contains("enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head})", Raw, StringComparison.Ordinal);
         Assert.Contains("disablePullRequestAutoMerge(input: {pullRequestId: $id})", Raw, StringComparison.Ordinal);
+        Assert.Contains("enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head})", Raw, StringComparison.Ordinal);
+        Assert.Contains("dequeuePullRequest(input: {id: $id})", Raw, StringComparison.Ordinal);
         Assert.Contains("s/^arm: yes head=\\([0-9a-f]\\{40\\}\\)$/\\1/p", Raw, StringComparison.Ordinal);
         Assert.Equal("mergePullRequest(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head})",
             Assert.Single(Regex.Matches(Raw, @"mergePullRequest\([^)]*\)")).Value);
@@ -144,7 +146,7 @@ public class AutoArmWorkflowTests
         }
         Walk(fixture.RootElement);
 
-        var missing = keys.Append("id").Append("autoMergeRequest").Append("history").Append("reviews").Where(k => !words.Contains(k)).ToList();
+        var missing = keys.Append("id").Append("autoMergeRequest").Append("mergeQueue").Append("isInMergeQueue").Append("history").Append("reviews").Where(k => !words.Contains(k)).ToList();
         Assert.True(missing.Count == 0, "the query lacks: " + string.Join(", ", missing));
         Assert.Matches(@"history: commits\(first: 100\) \{ totalCount", query);
     }
@@ -167,8 +169,18 @@ public class AutoArmWorkflowTests
     [InlineData("false", "CLEAN", true, "", "GraphQL: Head branch was modified", "merge", true, "::warning::#7 not merged at " + Oid)]
     [InlineData("true", "CLEAN", false, "", "", "disable", true, "disarmed at " + Oid)]
     [InlineData("false", "CLEAN", false, "", "", "", true, "")]
+    // Merge queue slice 3 (queued queue stacked): with a queue a ready head is enqueued, a turned verdict dequeues, a
+    // later state still arms (GitHub enqueues it once ready), and a stack's top is never merged alone.
+    [InlineData("false", "CLEAN", true, "", "", "enqueue", true, "#7 enqueued at " + Oid, "false true false")]
+    [InlineData("false", "UNSTABLE", true, "", "", "enqueue", true, "#7 enqueued at " + Oid, "false true true")]
+    [InlineData("false", "BLOCKED", true, "", "", "enable", true, "#7 armed at " + Oid, "false true false")]
+    [InlineData("false", "CLEAN", true, "", "", "", true, "", "true true false")]
+    [InlineData("false", "CLEAN", false, "", "", "dequeue", true, "#7 dequeued at " + Oid, "true true false")]
+    [InlineData("true", "CLEAN", false, "", "", "dequeue disable", true, "disarmed at " + Oid, "true true false")]
+    [InlineData("false", "CLEAN", true, "", "", "enqueue merge", true, "#7 merged at " + Oid, "false true false", "GraphQL: not mergeable")]
+    [InlineData("false", "CLEAN", true, "", "", "enqueue", false, "(a stack's top) not enqueued at " + Oid, "false true true", "GraphQL: not mergeable")]
     public void It_merges_a_clean_head_arms_any_other_and_never_merges_without_arm_checks_yes(
-        string armed, string state, bool yes, string enableError, string mergeError, string calls, bool succeeds, string logged)
+        string armed, string state, bool yes, string enableError, string mergeError, string calls, bool succeeds, string logged, string queue = "", string enqueueError = "")
     {
         var step = Steps(Jobs).Single(s => s.Step.Children.ContainsKey("name") && Scalar(s.Step, "name").StartsWith("Merge, arm or disarm", StringComparison.Ordinal)).Step;
         var script = Scalar(step, "run").ReplaceLineEndings("\n");
@@ -176,7 +188,7 @@ public class AutoArmWorkflowTests
             exec 3>&1
             gh() {
               local m e=""
-              case "$*" in *'mergePullRequest('*) m=merge e=$MERGE_ERR ;; *enablePullRequestAutoMerge*) m=enable e=$ENABLE_ERR ;; *) m=disable ;; esac
+              case "$*" in *enqueuePullRequest*) m=enqueue e=$ENQUEUE_ERR ;; *dequeuePullRequest*) m=dequeue ;; *'mergePullRequest('*) m=merge e=$MERGE_ERR ;; *enablePullRequestAutoMerge*) m=enable e=$ENABLE_ERR ;; *) m=disable ;; esac
               echo "CALL $m $(tr '\n' ' ' <<< "$*")" >&3
               [ -z "$e" ] || { echo "$e" >&2; return 1; }
             }
@@ -186,9 +198,9 @@ public class AutoArmWorkflowTests
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true };
         start.ArgumentList.Add("-c");
         start.ArgumentList.Add((Stub + script[..script.IndexOf("arm_one() {", StringComparison.Ordinal)]
-            + $"act 7 PR_x {armed} {state} {(yes ? 0 : 1)} \"$VERDICT\" {Oid}").ReplaceLineEndings("\n"));
+            + $"act 7 PR_x {armed} {state} {(yes ? 0 : 1)} \"$VERDICT\" {Oid} {queue}").ReplaceLineEndings("\n"));
         foreach (var (key, value) in new Dictionary<string, string> { ["GITHUB_REPOSITORY"] = "danswett/agent-bridge", ["ENABLE_ERR"] = enableError,
-            ["MERGE_ERR"] = mergeError, ["VERDICT"] = yes ? $"arm: yes head={Oid}" : "arm: no reason=hold label 'hold'" })
+            ["MERGE_ERR"] = mergeError, ["ENQUEUE_ERR"] = enqueueError, ["VERDICT"] = yes ? $"arm: yes head={Oid}" : "arm: no reason=hold label 'hold'" })
             start.Environment[key] = value;
         using var process = System.Diagnostics.Process.Start(start)!;
         var output = process.StandardOutput.ReadToEnd();
@@ -196,7 +208,7 @@ public class AutoArmWorkflowTests
 
         var made = output.Split('\n').Where(l => l.StartsWith("CALL ", StringComparison.Ordinal)).ToList();
         Assert.Equal(calls, string.Join(" ", made.Select(l => l.Split(' ')[1])));
-        Assert.All(made.Where(l => l.Split(' ')[1] is "merge" or "enable"), l => Assert.Contains($"-f head={Oid} ", l, StringComparison.Ordinal));
+        Assert.All(made.Where(l => l.Split(' ')[1] is "merge" or "enable" or "enqueue"), l => Assert.Contains($"-f head={Oid} ", l, StringComparison.Ordinal));
         Assert.All(made.Where(l => l.Split(' ')[1] == "merge"), l => Assert.Contains("mergePullRequest(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head})", l, StringComparison.Ordinal));
         Assert.Equal(succeeds, process.ExitCode == 0);
         Assert.Contains(logged, output, StringComparison.Ordinal);

@@ -175,6 +175,26 @@ A native stack lands when its **top** PR is enqueued: GitHub queues the whole co
   out), it warns and leaves the stack for a person, who lands it by its top through the stack merge endpoint.
 - The `"not supported for stacked pull requests"` branch stays only as the fallback when the rule is off.
 
+Slice 3 as built (`auto-arm.yml`, `ArmCheckCommand.cs`, `quality/auto-arm-snapshot.graphql`) settles §3.4-3.5:
+
+- **Queue signal.** The snapshot reads `repository.mergeQueue(branch: "main")`. Null (no queue) runs exactly
+  today's flow: no stack read, no enqueue, no dequeue. Non-null: CLEAN or UNSTABLE enqueues with `expectedHeadOid`;
+  any other state arms (enqueue when ready); a refused enqueue of a lone PR falls back to the merge once.
+- **Queued PRs.** The snapshot and the sweep read `isInMergeQueue`. A queued PR on `yes` is left alone; on `no` it
+  is dequeued, then disarmed if armed.
+- **Stacks.** With a queue, `GET repos/{o}/{r}/stacks?pull_request=N`; if the PR's stack has more than one open
+  member, each is snapshotted and `arm-check --stack-json` judges them together (`stack #N <reason>` refusals): the
+  snapshots must be exactly the open members of one stack on main, each passes on the stack's head and is based on
+  the member below, and only the top closes an issue. Only the top is acted on; a lower member is never enqueued.
+  An unreadable stack is judged alone (and is then refused, being stacked).
+- **Deviation.** A refused enqueue of a stack's top warns and fails the run instead of the REST stack merge: a
+  stack lands only through the queue until that endpoint is proven live.
+- **Gap.** `merge-rule.yml` and auto-arm trigger on `branches: [main]`, so an upper member (based on a lane branch)
+  gets no `merge-rule` success or event of its own. Stack mode then fails closed; widening the trigger is slice 4's.
+- **Live-only.** `mergeQueue` null with no rule; the App token accepted by enqueue and dequeue; the stacks
+  `?pull_request=` filter and shape. Batch culprits (§3.6) did not fit: slice 3b (ownership intersection) and 3c
+  (prefix R0 dispatch).
+
 ### 3.6 When the batch turns main red
 
 `RevertCulprit.cs:98-107` refuses to name a culprit when more than one commit landed between green and red. With
@@ -231,9 +251,12 @@ Until slice 4 is live, the report covers the same measures for direct merges, so
 2. **`merge-rule --merge-group`.** The evaluator mode and a `merge-rule.yml` route for CI runs whose event is
    `merge_group`; the branch name only routes, and authority comes only from the merge queue API (§3.3). It never
    posts `success` on an open PR's own head. Fixtures: entries green, one stale head, a missing PR, a moved head, and
-   fail-closed cases (a zero-entry queue, a short entry read, a PR head pushed to a queue-named branch). Built (§3.3, "Slice 2 as built").
-3. **Auto-arm enqueue and stack top.** `act()` enqueue (with a queue, an enqueue error never falls back to a direct merge, §3.4), dequeue on disarm, `arm-check` stack mode,
-   and the snapshot query fields. Also revert-culprit batches (§3.6), if it fits under the cap; else its own slice.
+   fail-closed cases (a zero-entry queue, a short entry read, a PR head pushed to a queue-named branch). Built (§3.3,
+   "Slice 2 as built").
+3. **Auto-arm enqueue and stack top.** `act()` enqueue (with a queue, an enqueue error never falls back to a direct
+   merge, §3.4), dequeue on disarm, `arm-check` stack mode, and the snapshot query fields. Built (§3.5, "Slice 3 as
+   built"). Revert-culprit batches (§3.6) did not fit: 3b names the one batch PR whose files meet the failing suite's
+   ownership; 3c dispatches R0 on prefixes.
 4. **Report and switch-on.** `merge-queue-report`, this note's status set to Accepted, and the ruleset JSON for the
    owner. Switch-on order: slices 1-3 merged and green; owner adds the rule; first enqueue watched by the lane (see
    §8); the report runs from the next Chief tick on.

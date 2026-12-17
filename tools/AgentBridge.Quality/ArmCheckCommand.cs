@@ -45,6 +45,10 @@ static class ArmCheckCommand
               GraphQL PR snapshot and DIR's quality/merge-rule.yml and ruleset-main.json. Prints
               "arm: yes head=<oid>" (exit 0) or one "arm: no reason=<code>" line per refusal
               (exit 1); 2 = usage or unreadable input. Never arms, merges or calls GitHub.
+          arm-check --stack-json FILE --pr-json FILE... --repo DIR
+              Stack mode (merge queue): FILE is REST's stacks for the pull request, and one
+              snapshot per open member. Yes, naming the top's head, only when every open member
+              passes on its own head, based on the member below (main for the lowest).
         """;
 
     // A new pull request's WHOLE cap; a fix round (a receipt on an earlier head) may reach the hard
@@ -58,61 +62,136 @@ static class ArmCheckCommand
 
     public static int Run(IReadOnlyList<string> args, TextWriter output)
     {
-        var options = new Dictionary<string, string>(StringComparer.Ordinal);
-        for (var i = 0; i + 1 < args.Count && args[i] is "--pr-json" or "--repo"; i += 2)
-            options.TryAdd(args[i], args[i + 1]);
-        if (args.Count != 4 || options.Count != 2)
+        var files = new List<string>();
+        string? repo = null, stackFile = null;
+        var ok = args.Count % 2 == 0;
+        for (var i = 0; ok && i < args.Count; i += 2)
+            switch (args[i])
+            {
+                case "--pr-json": files.Add(args[i + 1]); break;
+                case "--repo" when repo is null: repo = args[i + 1]; break;
+                case "--stack-json" when stackFile is null: stackFile = args[i + 1]; break;
+                default: ok = false; break;
+            }
+        if (!ok || repo is null || files.Count == 0 || (stackFile is null && files.Count != 1))
         {
-            output.WriteLine("arm-check: usage: arm-check --pr-json FILE --repo DIR");
+            output.WriteLine("arm-check: usage: arm-check [--stack-json FILE] --pr-json FILE... --repo DIR");
             return 2;
         }
         MergeRuleConfig config;
         (string Context, long App)[] required;
-        JsonDocument snapshot;
+        var snapshots = new List<JsonDocument>();
+        JsonDocument? stack = null;
         try
         {
-            config = MergeRuleConfig.Load(Path.Combine(options["--repo"], "quality", "merge-rule.yml"));
-            using (var ruleset = JsonDocument.Parse(File.ReadAllText(Path.Combine(options["--repo"], "quality", "ruleset-main.json"))))
+            config = MergeRuleConfig.Load(Path.Combine(repo, "quality", "merge-rule.yml"));
+            using (var ruleset = JsonDocument.Parse(File.ReadAllText(Path.Combine(repo, "quality", "ruleset-main.json"))))
                 required = ruleset.RootElement.GetProperty("rules").EnumerateArray()
                     .Where(r => r.GetProperty("type").GetString() == "required_status_checks")
                     .SelectMany(r => r.GetProperty("parameters").GetProperty("required_status_checks").EnumerateArray())
                     .Select(c => (c.GetProperty("context").GetString() ?? "", c.GetProperty("integration_id").GetInt64()))
                     .Append((MergeRule.StatusContext, 0L)).DistinctBy(c => c.Item1).ToArray();
-            snapshot = JsonDocument.Parse(File.ReadAllText(options["--pr-json"]));
+            foreach (var file in files)
+                snapshots.Add(JsonDocument.Parse(File.ReadAllText(file)));
+            stack = stackFile is null ? null : JsonDocument.Parse(File.ReadAllText(stackFile));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or JsonException
             or FormatException or KeyNotFoundException or InvalidOperationException or YamlDotNet.Core.YamlException)
         {
-            output.WriteLine($"arm-check: cannot read the snapshot, merge-rule.yml or ruleset-main.json ({e.GetType().Name}).");
+            snapshots.ForEach(s => s.Dispose());
+            output.WriteLine($"arm-check: cannot read the snapshot, stack, merge-rule.yml or ruleset-main.json ({e.GetType().Name}).");
             return 2;
         }
-        using (snapshot)
+        try
         {
-            var root = snapshot.RootElement;
-            JsonElement repository = default;
-            if (root.TryGetProperty("data", out var data))
+            if (stack is null)
             {
-                repository = data.GetProperty("repository");
-                root = repository.GetProperty("pullRequest");
+                var (no, head, warning, _) = JudgeSnapshot(config, required, snapshots[0].RootElement, config.Base);
+                return Verdict(output, no, head, warning);
             }
-            List<string> no;
-            string head = "", warning = "";
-            try { no = Judge(config, required, root, CurrentGeneration(config, repository), out head, out warning); }
-            catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or JsonException)
-            {
-                no = [$"incomplete the snapshot lacks a field the decision needs ({e.GetType().Name})"];
-            }
-            if (warning.Length > 0)
-                output.WriteLine($"warning: {warning}");
-            if (no.Count == 0)
-            {
-                output.WriteLine($"arm: yes head={head}");
-                return 0;
-            }
-            foreach (var reason in no)
-                output.WriteLine($"arm: no reason={MergeRule.Printable(reason)}");
-            return 1;
+            return JudgeStack(output, config, required, stack.RootElement, snapshots);
         }
+        finally
+        {
+            snapshots.ForEach(s => s.Dispose());
+            stack?.Dispose();
+        }
+    }
+
+    static int Verdict(TextWriter output, IReadOnlyList<string> no, string head, string warning)
+    {
+        if (warning.Length > 0)
+            output.WriteLine($"warning: {warning}");
+        if (no.Count == 0)
+        {
+            output.WriteLine($"arm: yes head={head}");
+            return 0;
+        }
+        foreach (var reason in no)
+            output.WriteLine($"arm: no reason={MergeRule.Printable(reason)}");
+        return 1;
+    }
+
+    static JsonElement PullRequest(JsonElement root) =>
+        root.TryGetProperty("data", out var data) ? data.GetProperty("repository").GetProperty("pullRequest") : root;
+
+    static (List<string> No, string Head, string Warning, int Number) JudgeSnapshot(MergeRuleConfig config,
+        (string Context, long App)[] required, JsonElement root, string baseRef)
+    {
+        string head = "", warning = "";
+        var number = 0;
+        try
+        {
+            var repository = root.TryGetProperty("data", out var data) ? data.GetProperty("repository") : default;
+            var pr = PullRequest(root);
+            number = pr.TryGetProperty("number", out var n) && n.ValueKind == JsonValueKind.Number ? n.GetInt32() : 0;
+            var no = Judge(config, required, pr, CurrentGeneration(config, repository), baseRef, out head, out warning);
+            return (no, head, warning, number);
+        }
+        catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or JsonException)
+        {
+            return ([$"incomplete the snapshot lacks a field the decision needs ({e.GetType().Name})"], head, warning, number);
+        }
+    }
+
+    // Merge queue slice 3 (docs/design/merge-queue.md §3.5): a native stack lands by its top, as one group. The top is yes
+    // only when the snapshots are exactly the stack's open members, each passes on its own head (the stack's, unmoved) and
+    // is based on the member below (main for the lowest), and only the top closes an issue.
+    static int JudgeStack(TextWriter output, MergeRuleConfig config, (string Context, long App)[] required, JsonElement stacks, List<JsonDocument> snapshots)
+    {
+        var no = new List<string>();
+        var warnings = new List<string>();
+        var head = "";
+        try
+        {
+            var byNumber = snapshots.ToDictionary(s => PullRequest(s.RootElement).GetProperty("number").GetInt32(), s => s.RootElement);
+            static int Number(JsonElement p) => p.GetProperty("number").GetInt32();
+            var stack = (stacks.ValueKind == JsonValueKind.Array ? stacks.EnumerateArray().ToList() : [stacks])
+                .FirstOrDefault(s => byNumber.Keys.All(n => s.GetProperty("pull_requests").EnumerateArray().Any(p => Number(p) == n)));
+            var open = stack.ValueKind == JsonValueKind.Object
+                ? stack.GetProperty("pull_requests").EnumerateArray().Where(p => p.GetProperty("state").GetString() == "open").ToList() : [];
+            if (open.Count == 0 || stack.GetProperty("base").GetProperty("ref").GetString() != config.Base
+                || !open.Select(Number).Order().SequenceEqual(byNumber.Keys.Order()))
+                return Verdict(output, [$"stack the snapshots are not exactly the open members of one stack on {config.Base}"], "", "");
+            for (var i = 0; i < open.Count; i++)
+            {
+                var number = Number(open[i]);
+                var member = JudgeSnapshot(config, required, byNumber[number],
+                    i == 0 ? config.Base : open[i - 1].GetProperty("head").GetProperty("ref").GetString() ?? "");
+                if (member.Head != open[i].GetProperty("head").GetProperty("sha").GetString())
+                    member.No.Add($"head-moved #{number}'s head is not the stack's");
+                if (i < open.Count - 1 && PullRequest(byNumber[number]).GetProperty("closingIssuesReferences").GetProperty("nodes").GetArrayLength() > 0)
+                    member.No.Add($"closes-issue #{number} is below the stack's top; only the last slice closes it");
+                no.AddRange(member.No.Select(r => $"stack #{number} {r}"));
+                warnings.AddRange(member.Warning.Length > 0 ? [$"#{number} {member.Warning}"] : []);
+                head = member.Head;
+            }
+        }
+        catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or JsonException or ArgumentException)
+        {
+            no.Add($"incomplete the stack or a member's snapshot lacks a field the decision needs ({e.GetType().Name})");
+        }
+        return Verdict(output, no, head, string.Join("; ", warnings));
     }
 
     // Barrier slice 3: the main generation merge-rule last judged against, from the merge-rule-generation checkpoint on
@@ -128,7 +207,7 @@ static class ArmCheckCommand
         && checkpoint.GetProperty("description").GetString() is { } generation && Regex.IsMatch(generation, @"\A[0-9a-f]{64}\z")
             ? generation[..16] : null;
 
-    static List<string> Judge(MergeRuleConfig config, (string Context, long App)[] required, JsonElement json, string? generation, out string head, out string warning)
+    static List<string> Judge(MergeRuleConfig config, (string Context, long App)[] required, JsonElement json, string? generation, string baseRef, out string head, out string warning)
     {
         var pr = MergeRuleCommand.ParseFacts(json, config);
         head = pr.HeadSha;
@@ -157,7 +236,7 @@ static class ArmCheckCommand
         if (pr.State != "OPEN") no.Add($"not-open state={pr.State}");
         if (pr.IsDraft) no.Add("draft");
         if (json.GetProperty("isCrossRepository").GetBoolean()) no.Add("fork");
-        if (pr.BaseRef != config.Base) no.Add($"base {pr.BaseRef} is not {config.Base}");
+        if (pr.BaseRef != baseRef) no.Add($"base {pr.BaseRef} is not {baseRef}");
         foreach (var (context, app) in required)
         {
             var verdict = pr.Statuses.Where(s => s.Context == MergeRule.StatusContext && s.Creator == config.StatusPoster)

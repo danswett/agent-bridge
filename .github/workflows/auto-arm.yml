@@ -4,6 +4,8 @@ name: Auto arm
 # `agent-bridge-quality arm-check` passes its exact head, and disarms it once that stops being
 # so (a hold label, a new head, back to draft, a receipt that isn't clean). A pull request already
 # CLEAN or UNSTABLE on that head is merged at once, pinned to it (owner ruling (A)).
+# Once main has a merge queue, that pull request is enqueued instead (and dequeued when the verdict turns), and a
+# native stack is enqueued by its top only once every open member passes (merge queue design, §3.5).
 # quality/README.md, "Mechanical arming", has the rule and the owner's steps to switch it on.
 #
 # Dormant: every job needs the repository variable AUTO_ARM_ENABLED set to true (unset by
@@ -81,16 +83,24 @@ jobs:
           # shellcheck disable=SC2016 # $id and $head are GraphQL variables, not shell expansions
           enable='mutation($id: ID!, $head: GitObjectID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { clientMutationId } }' \
           merge='mutation($id: ID!, $head: GitObjectID!) { mergePullRequest(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { clientMutationId } }' \
-          disable='mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }'
-          # Acts on one verdict: merges or arms only on arm-check's yes, pinned to the head it names.
+          disable='mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }' \
+          enqueue='mutation($id: ID!, $head: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) { clientMutationId } }' \
+          dequeue='mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }'
+          # Acts on one verdict: merges, enqueues or arms only on arm-check's yes, pinned to the head it names.
+          # queued: already in main's merge queue; queue: main has one (merge queue slice 3); stacked: a stack's top.
           act() {
-            local pr=$1 id=$2 armed=$3 state=$4 rc=$5 out=$6 oid=$7 head err
+            local pr=$1 id=$2 armed=$3 state=$4 rc=$5 out=$6 oid=$7 queued=${8:-false} queue=${9:-false} stacked=${10:-false} head err
             head=$(sed -n 's/^arm: yes head=\([0-9a-f]\{40\}\)$/\1/p' <<< "$out")
             if [ "$rc" -ne 0 ] || [ -z "$head" ]; then
+              if [ "$queued" = true ]; then
+                gh api graphql -f id="$id" -f query="$dequeue" > /dev/null || return 1
+                echo "#$pr dequeued at $oid"
+              fi
               [ "$armed" = true ] || return 0
               gh api graphql -f id="$id" -f query="$disable" > /dev/null || return 1
               echo "#$pr disarmed at $oid"; return 0
             fi
+            [ "$queued" = true ] && return 0
             # Owner ruling (A): all requirements met (CLEAN, or UNSTABLE: only checks that are not required
             # fail) merges at once, else arm; GitHub refuses to arm either, so that refusal falls back to the merge, once.
             if [ "$state" != CLEAN ] && [ "$state" != UNSTABLE ]; then
@@ -103,21 +113,52 @@ jobs:
                 *) echo "::warning::#$pr could not be armed at $head: $err"; return 1 ;;
               esac
             fi
+            # With a merge queue, the ready pull request joins it; the queue's group build merges it.
+            if [ "$queue" = true ]; then
+              if err=$(gh api graphql -f id="$id" -f head="$head" -f query="$enqueue" 2>&1); then echo "#$pr enqueued at $head"; return 0; fi
+              # A stack's top merged alone would land on the member below it, not main: only the queue lands a stack.
+              [ "$stacked" = true ] && { echo "::warning::#$pr (a stack's top) not enqueued at $head: $err"; return 1; }
+              echo "#$pr not enqueued at $head, merging: $err"
+            fi
             if err=$(gh api graphql -f id="$id" -f head="$head" -f query="$merge" 2>&1); then echo "#$pr merged at $head"
             else echo "::warning::#$pr not merged at $head: $err"; fi
           }
-          arm_one() {
-            local pr=$1 out rc=0 id
-            gh api graphql -F owner="$owner" -F name="$name" -F number="$pr" -F query=@quality/auto-arm-snapshot.graphql > snap.json || return 1
-            if jq -e '[.data.repository.pullRequest.files.nodes[] | select(.changeType == "RENAMED" or .changeType == "COPIED")] | length > 0' snap.json > /dev/null; then
-              gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$pr/files?per_page=100" --jq '.[] | select(.previous_filename) | {(.filename): .previous_filename}' | jq -s 'add // {}' > previous.json || return 1
-              jq --slurpfile p previous.json '.data.repository.pullRequest.files.nodes |= map(if $p[0][.path] then . + {previousPath: $p[0][.path]} else . end)' snap.json > renamed.json && mv renamed.json snap.json || return 1
+          # Snapshots pull request $1 into file $2, with REST's previous path for a renamed or copied file.
+          snap() {
+            gh api graphql -F owner="$owner" -F name="$name" -F number="$1" -F query=@quality/auto-arm-snapshot.graphql > "$2" || return 1
+            if jq -e '[.data.repository.pullRequest.files.nodes[] | select(.changeType == "RENAMED" or .changeType == "COPIED")] | length > 0' "$2" > /dev/null; then
+              gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$1/files?per_page=100" --jq '.[] | select(.previous_filename) | {(.filename): .previous_filename}' | jq -s 'add // {}' > previous.json || return 1
+              jq --slurpfile p previous.json '.data.repository.pullRequest.files.nodes |= map(if $p[0][.path] then . + {previousPath: $p[0][.path]} else . end)' "$2" > renamed.json && mv renamed.json "$2" || return 1
             fi
-            id=$(jq -er .data.repository.pullRequest.id snap.json) || return 1
-            out=$(dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll arm-check --pr-json snap.json --repo .) || rc=$?
+          }
+          arm_one() {
+            local pr=$1 out rc=0 id file=snap.json queue stacked=false members m
+            local -a args=(--pr-json snap.json)
+            snap "$pr" snap.json || return 1
+            queue=$(jq -r '.data.repository.mergeQueue != null' snap.json)
+            # With a merge queue a native stack lands by its top, judged with every open member below it (design §3.5).
+            if [ "$queue" = true ]; then
+              if ! gh api "repos/$GITHUB_REPOSITORY/stacks?pull_request=$pr" > stack.json; then
+                echo "::warning::#$pr: its stack is unreadable; judged alone"; echo '[]' > stack.json
+              fi
+              members=$(jq -r --argjson n "$pr" '[(if type == "array" then .[] else . end) | select(any(.pull_requests[]; .number == $n))][0]
+                | (.pull_requests // []) | map(select(.state == "open") | .number) | .[]' stack.json) || return 1
+              if [ "$(wc -w <<< "$members")" -gt 1 ]; then
+                args=(--stack-json stack.json) stacked=true
+                for m in $members; do
+                  [[ "$m" =~ ^[0-9]+$ ]] || return 1
+                  snap "$m" "member-$m.json" || return 1
+                  args+=(--pr-json "member-$m.json") file=member-$m.json
+                done
+                [ "$m" = "$pr" ] || echo "#$pr lands with its stack's top #$m"
+              fi
+            fi
+            id=$(jq -er .data.repository.pullRequest.id "$file") || return 1
+            out=$(dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll arm-check "${args[@]}" --repo .) || rc=$?
             printf '#%s %s\n' "$pr" "$out"
-            act "$pr" "$id" "$(jq -r '.data.repository.pullRequest.autoMergeRequest != null' snap.json)" \
-              "$(jq -r '.data.repository.pullRequest.mergeStateStatus' snap.json)" "$rc" "$out" "$(jq -r .data.repository.pullRequest.headRefOid snap.json)"
+            act "$(jq -r .data.repository.pullRequest.number "$file")" "$id" "$(jq -r '.data.repository.pullRequest.autoMergeRequest != null' "$file")" \
+              "$(jq -r '.data.repository.pullRequest.mergeStateStatus' "$file")" "$rc" "$out" "$(jq -r .data.repository.pullRequest.headRefOid "$file")" \
+              "$(jq -r '.data.repository.pullRequest.isInMergeQueue == true' "$file")" "$queue" "$stacked"
           }
           prs=""
           case "$EVENT" in
@@ -129,10 +170,10 @@ jobs:
             # shellcheck disable=SC2016 # $owner and $name are GraphQL variables, not shell expansions
             prs=$(gh api graphql -F owner="$owner" -F name="$name" -f query='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
               pullRequests(states: OPEN, baseRefName: "main", first: 50, orderBy: {field: CREATED_AT, direction: ASC}) { nodes {
-                number isDraft isCrossRepository autoMergeRequest { enabledAt }
+                number isDraft isCrossRepository isInMergeQueue autoMergeRequest { enabledAt }
                 commits(last: 1) { nodes { commit { status { context(name: "merge-rule") { state } } } } } } } } }' \
               --jq '.data.repository.pullRequests.nodes[] | select(.isCrossRepository | not)
-                | select(.autoMergeRequest != null or ((.isDraft | not) and .commits.nodes[0].commit.status.context.state == "SUCCESS")) | .number') || exit 1
+                | select(.isInMergeQueue or .autoMergeRequest != null or ((.isDraft | not) and .commits.nodes[0].commit.status.context.state == "SUCCESS")) | .number') || exit 1
           fi
           failed=0
           for pr in $prs; do

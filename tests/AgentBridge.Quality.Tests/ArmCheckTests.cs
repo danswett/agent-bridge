@@ -16,6 +16,12 @@ public sealed class ArmCheckTests : IDisposable
 
     (int Exit, string Output) Run(Action<JsonNode> change, Action<JsonNode>? checkpoint = null)
     {
+        using var output = new StringWriter();
+        return (Program.Run(["arm-check", "--pr-json", Write(change, checkpoint), "--repo", Root], output), output.ToString());
+    }
+
+    string Write(Action<JsonNode> change, Action<JsonNode>? checkpoint = null, string name = "pr.json")
+    {
         var pr = JsonNode.Parse(File.ReadAllText(Path.Combine(Root, "tests", "AgentBridge.Quality.Tests", "Fixtures", "arm-check-clear.json")))!;
         Status(pr, "merge-rule")["targetUrl"] = "https://run/1?generation=" + Generation[..16];
         change(pr);
@@ -31,10 +37,9 @@ public sealed class ArmCheckTests : IDisposable
             },
         };
         checkpoint?.Invoke(main);
-        var path = Path.Combine(directory, "pr.json");
+        var path = Path.Combine(directory, name);
         File.WriteAllText(path, new JsonObject { ["data"] = new JsonObject { ["repository"] = new JsonObject { ["pullRequest"] = pr, ["main"] = main } } }.ToJsonString());
-        using var output = new StringWriter();
-        return (Program.Run(["arm-check", "--pr-json", path, "--repo", Root], output), output.ToString());
+        return path;
     }
 
     static JsonNode Status(JsonNode pr, string context) =>
@@ -323,10 +328,40 @@ public sealed class ArmCheckTests : IDisposable
             }
         }));
 
+    // Merge queue slice 3: a stack (#7001 on main, #7002 on lane/a) is yes, naming its top's head, only when every open
+    // member passes on the stack's head and base and only the top closes an issue; a member left out refuses.
+    [Theory]
+    [InlineData("clear", "")]
+    [InlineData("lower-draft", "stack #7001 draft")]
+    [InlineData("lower-closes", "stack #7001 closes-issue")]
+    [InlineData("top-on-main", "stack #7002 base main is not lane/a")]
+    [InlineData("top-moved", "stack #7002 head-moved")]
+    [InlineData("member-missing", "stack the snapshots are not exactly the open members")]
+    [InlineData("merged-lower", "")]
+    public void A_stack_arms_only_its_top_and_only_when_every_open_member_below_passes(string change, string reason)
+    {
+        var lower = Write(pr => { if (change == "lower-draft") pr["isDraft"] = true;
+            if (change == "lower-closes") pr["closingIssuesReferences"] = JsonNode.Parse("""{"totalCount":1,"nodes":[{"number":9}]}"""); }, name: "lower.json");
+        var top = Write(pr => { pr["number"] = 7002; pr["baseRefName"] = change == "top-on-main" ? "main" : "lane/a"; }, name: "top.json");
+        var members = new JsonArray(
+            new JsonObject { ["number"] = 7000, ["state"] = change == "merged-lower" ? "closed" : "open", ["head"] = new JsonObject { ["ref"] = "lane/0", ["sha"] = Head } },
+            new JsonObject { ["number"] = 7001, ["state"] = "open", ["head"] = new JsonObject { ["ref"] = "lane/a", ["sha"] = Head } },
+            new JsonObject { ["number"] = 7002, ["state"] = "open", ["head"] = new JsonObject { ["ref"] = "lane/b", ["sha"] = change == "top-moved" ? new string('3', 40) : Head } });
+        if (change != "merged-lower") members.RemoveAt(0);
+        var stack = Path.Combine(directory, "stack.json");
+        File.WriteAllText(stack, new JsonArray(new JsonObject { ["number"] = 1, ["base"] = new JsonObject { ["ref"] = "main" }, ["pull_requests"] = members }).ToJsonString());
+        using var output = new StringWriter();
+        var exit = Program.Run(change == "member-missing" ? ["arm-check", "--stack-json", stack, "--pr-json", top, "--repo", Root]
+            : ["arm-check", "--stack-json", stack, "--pr-json", lower, "--pr-json", top, "--repo", Root], output);
+        if (reason.Length == 0) Clear((exit, output.ToString()));
+        else No(reason, (exit, output.ToString()));
+    }
+
     [Fact]
     public void Missing_options_are_a_usage_error()
     {
         using var output = new StringWriter();
         Assert.Equal(2, Program.Run(["arm-check", "--repo", Root], output));
+        Assert.Equal(2, Program.Run(["arm-check", "--pr-json", "a", "--pr-json", "b", "--repo", Root], output));
     }
 }
