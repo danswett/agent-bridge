@@ -610,6 +610,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // Before the source starts, so a headless session listed at start already reads as its fleet name. Only a title: a store that
     // can't be read leaves it the agent's own, where typing fails closed (InboxInputOwnership).
     source.FleetTitle = fleetNames.HeadlessTitle(id => { try { return hostInbox.Owns(id); } catch (Exception) { return false; } });
+    source.Headless = id => { try { return hostInbox.Owns(id); } catch (Exception) { return false; } };
     // A process is held by every session discovery binds to it, by recorded pid or tracked process, so either binding refuses.
     IEnumerable<string> InboxHolders(int pid) => source.Snapshot().Where(s => s.ProcessId == pid || source.ProcessOf(s.Id)?.Id == pid).Select(s => s.Id);
     IConsoleInjector Fenced(IConsoleInjector inner) => new InboxOwnedConsoleFence(inner, InboxHolders, inputOwnership, Log);
