@@ -85,7 +85,9 @@ public sealed class BaselineHandoff(string root, TimeProvider? time = null)
                 || transaction.OldPair != record.OldPair || transaction.UpdateDeadline != record.UpdateDeadline)
             { return "no-takeover"; }
         }
-        File.Delete(HandoffFile);
+        // Still held open by something: kept, and tried again (its record still stands as the takeover).
+        try { File.Delete(HandoffFile); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return "handoff-held"; }
         return null;
     }
 
