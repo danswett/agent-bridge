@@ -207,9 +207,11 @@ Until slice 4 is live, the report covers the same measures for direct merges, so
 1. **`merge_group` R0-light.** `ci.yml` trigger and plan ring 0 for `merge_group`; jobs gated off; PR pool. Plus
    tests pinning triggers, ring and pool. Dormant until the rule exists. A `merge_group` run never happens without a
    queue.
-2. **`merge-rule --merge-group`.** The evaluator mode, a `merge-rule.yml` route for `gh-readonly-queue/main/*`
-   heads, and fixtures (entries green, one stale head, a missing PR, a moved head).
-3. **Auto-arm enqueue and stack top.** `act()` enqueue with fallback, dequeue on disarm, `arm-check` stack mode,
+2. **`merge-rule --merge-group`.** The evaluator mode and a `merge-rule.yml` route for CI runs whose event is
+   `merge_group`; the branch name only routes, and authority comes only from the merge queue API (§3.3). It never
+   posts `success` on an open PR's own head. Fixtures: entries green, one stale head, a missing PR, a moved head, and
+   fail-closed cases (a zero-entry queue, a short entry read, a PR head pushed to a queue-named branch).
+3. **Auto-arm enqueue and stack top.** `act()` enqueue (with a queue, an enqueue error never falls back to a direct merge, §3.4), dequeue on disarm, `arm-check` stack mode,
    and the snapshot query fields. Also revert-culprit batches (§3.6), if it fits under the cap; else its own slice.
 4. **Report and switch-on.** `merge-queue-report`, this note's status set to Accepted, and the ruleset JSON for the
    owner. Switch-on order: slices 1-3 merged and green; owner adds the rule; first enqueue watched by the lane (see
