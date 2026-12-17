@@ -112,16 +112,31 @@ public sealed class ClaudeSteerTests
         await adapter.ResumeAsync(adapter.RuntimeEpoch, default).WaitAsync(Within);
         Assert.Equal((Stale, true), (Brief(await late.WaitAsync(Within)), await claude.Silent()));
         await Admitted(Env("late", op: lateSteer.Fields.OperationId), "late", "later"); // forgotten too, so it may be sent
-        // Written while its turn was open, but the turn ends before the runtime reads it: the runtime starts a turn with it. Once, not lost.
+        // Written while its turn was open, but that turn reaches no tool boundary (seen live: the model was only writing): its result
+        // names only its own message, and the steered one, still only admitted, is then started in a turn of its own. Once, not lost.
         var second = await Opened("second");
         var steered = await Admitted(Env("steered", Uuid(second)), "steered", "next");
         claude.Result("success", [Uuid(second)]);
+        await claude.Handled();
+        Assert.Equal((S.Processed, S.ProviderAdmitted, (TurnPhase.Idle, null, null)), (await State(second), await State(steered), await Snapshot()));
         claude.Lifecycle(Uuid(steered), "started");
         Assert.Equal(("turn-start", Uuid(steered)), (await Events(8))[7]);
         Assert.Equal((S.RuntimeIngested, (TurnPhase.Working, Uuid(steered), null)), (await State(steered), await Snapshot()));
         claude.Result("success", [Uuid(steered)]);
         Assert.Equal(("turn-end:success", Uuid(steered)), (await Events(10))[9]);
         Assert.Equal((S.Processed, (TurnPhase.Idle, null, null), true), (await State(steered), await Snapshot(), await claude.Silent()));
+    }
+    [Fact] // Seen live: two "next" messages behind one tool call were started together and the one result named all three.
+    public async Task Two_steers_into_one_turn_share_its_id_and_the_one_result_naming_all_three_messages_processes_each_and_ends_it_once()
+    {
+        await Ready();
+        var first = await Opened("first");
+        var (one, two) = (await Admitted(Env("one", Uuid(first)), "one", "next"), await Admitted(Env("two", Uuid(first)), "two", "next"));
+        claude.Lifecycle(Uuid(one), "started");
+        claude.Lifecycle(Uuid(two), "started");
+        claude.Result("success", [Uuid(first), Uuid(one), Uuid(two)]);
+        Assert.Equal([("ingested", Uuid(first)), ("ingested", Uuid(first)), ("turn-end:success", Uuid(first)), ("turn-end:success", Uuid(first)), ("turn-end:success", Uuid(first))], (await Events(8))[3..]);
+        Assert.Equal((S.Processed, S.Processed, S.Processed, (TurnPhase.Idle, null, null), true), (await State(first), await State(one), await State(two), await Snapshot(), NothingAfter(8)));
     }
     [Fact]
     public async Task A_result_naming_only_the_first_message_leaves_the_steered_one_unsettled_until_its_own_evidence_which_ends_no_other_turn()
@@ -195,8 +210,8 @@ public sealed class ClaudeSteerTests
         await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, Uuid(first), 0, CancelScope.Turn, default).WaitAsync(Within);
         var caps = (await adapter.NegotiateAsync(default).WaitAsync(Within)).Capabilities;
         Capability Of(Cap cap) => caps.Declared[cap];
-        Assert.Equal((new(Support.Qualified, "claude:priority-next:joins-or-starts"), new(Support.Unsupported, "claude:no-turn-on-the-wire"), new(Support.Qualified, "claude:priority-next"),
-            new(Support.Qualified, "claude:tool-boundary-only-seen"), new(Support.Unsupported, "claude:not-observed"), new(Support.Unsupported, "claude:no-background-signal")),
+        Assert.Equal((new(Support.Qualified, "claude:priority-next:tool-boundary-or-next-turn"), new(Support.Unsupported, "claude:no-turn-on-the-wire"), new(Support.Qualified, "claude:priority-next"),
+            new(Support.Qualified, "claude:tool-boundary-only"), new(Support.Unsupported, "claude:not-observed"), new(Support.Unsupported, "claude:no-background-signal")),
             (Of(Cap.Steer), Of(Cap.EffectTimeFencing), Of(Cap.NextEligibleBoundary), Of(Cap.SafePoints), Of(Cap.ConcurrentOwnerInput), Of(Cap.BackgroundPhase)));
         Assert.Equal((null, null, null), (caps.Missing(Env("u")), caps.Missing(Env("b", cls: MessageClass.Normal, schedule: Schedule.NextEligibleBoundary)), caps.Missing(Env("s", Uuid(first)))));
         Assert.True(await claude.Silent());

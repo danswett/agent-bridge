@@ -59,6 +59,8 @@ public sealed class ClaudeClientTests
         """{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Reply with the single word LATER."}]},"session_id":"00000000-0000-4000-8000-000000000001","parent_tool_use_id":null,"uuid":"11111111-1111-4111-8111-111111111111","timestamp":"2026-12-17T03:58:54.736Z","isReplay":true}""",
         """{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01","type":"tool_result","content":"(PowerShell completed with no output)","is_error":false}]},"parent_tool_use_id":null,"session_id":"00000000-0000-4000-8000-000000000001","uuid":"55555555-5555-4555-8555-555555555555","tool_use_result":{"stdout":"","stderr":"","interrupted":false,"isImage":false}}""",
         Echo,
+        // The runtime withdrawing its own permission request after an interrupt (seen live): not surfaced yet; the questions slice reads it.
+        """{"type":"control_cancel_request","request_id":"33333333-3333-4333-8333-333333333333"}""",
         """{"type":"command_lifecycle","command_uuid":7,"state":"queued"}""", """{"type":"command_lifecycle","command_uuid":"11111111-1111-4111-8111-111111111111","state":{"now":"queued"}}""",
         """{"type":"control_request","request":{"subtype":"can_use_tool"}}""", """{"type":"control_response","response":"success"}""", """{"type":"system","subtype":7}""",
         """{"type":5,"state":"queued"}""", """{"type":"a_line_type_from_a_later_version","command_uuid":"11111111-1111-4111-8111-111111111111","state":"queued"}""", "{}", "[1,2]", "\"text\"", "7",
