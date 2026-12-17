@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Core.AgentMessaging;
+using AgentBridge.Host.Core.Diagnostics;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
 using AgentBridge.Host.Fleet.Grants;
@@ -73,11 +74,24 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         Time = time ?? TimeProvider.System;
         TypingRate = new(Time);
         this.open = open ?? (() => new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), log, Time));
+        this.open = Attached(this.open);
         // Option A: fresh authority/quota each host run; old run files remain audit evidence only.
         this.openPriority = openPriority ?? (() => new DeliveryJournal(Path.Combine(folder, "priority", Guid.NewGuid().ToString("N"), "diagnostics-journal.jsonl"), log));
     }
 
     public TimeProvider Time { get; }
+    // #737 S3: where the delivery journal's live transitions leave content-free records, repeat-capped; null records nothing.
+    // Only this run's main journal records: the priority journal's authority evidence is not delivery.
+    internal IDiagnosticsJournal? Diagnostics { get; init; }
+    RepeatCappedJournal? capped;
+
+    Func<DeliveryJournal> Attached(Func<DeliveryJournal> opener) => () =>
+    {
+        var journal = opener();
+        if (Diagnostics is { } sink) { journal.Diagnostics = capped ??= new RepeatCappedJournal(sink, Time); }
+        return journal;
+    };
+
     internal Func<string?>? ReceivingAccount { get; init; }
     internal Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? OwnerRecovery { get; set; }
     // #5672: the same fence a restored item gets, so a relay offer is held to it at admission and drain too.
@@ -178,7 +192,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
                 queue?.CollectScratch(journal, log);
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
-                { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal, Enabled), Flag = Flag, Log = log };
+                { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, RefreshScreen = session => Screens.RefreshAsync(session), QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal, Enabled), Flag = Flag, Log = log };
                 if (mailbox is not null) { mailbox.ReaderChanged += ReaderChanged; }
                 if (queue is not null)
                 { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = item.Owner is not null ? OwnerRecovery?.Invoke(item) : recovery?.Invoke(item); return (() => Enabled() && fence?.Current() == true, () => fence?.Revoked() != false); }); }
@@ -339,6 +353,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     public bool HasPending(string session) { RetryResidues(session); return Built?.HasPending(session) == true; }
     internal string[] PendingTargets() => Built?.PendingTargets() ?? [];
     internal DateTimeOffset? WakeAt(string session) => Built?.WakeAt(session);
+    internal bool Lingering(string session) => Built?.Lingering(session) == true;
 
     internal QueueDeferral? ReadDeferral(string session)
     {

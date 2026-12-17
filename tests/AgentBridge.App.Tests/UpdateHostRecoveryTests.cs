@@ -18,7 +18,8 @@ public sealed partial class UpdateHostRecoveryTests : IAsyncLifetime
     readonly Package package = new();
     readonly List<string> log = [];
     FakeTimeProvider clock = new(Make.T0);
-    AppPreferences prefs = new();
+    // A press from another device is what these follow: a machine set to Restart to update installs nothing by itself.
+    AppPreferences prefs = new() { WhenUpdateReady = UpdateWhenReady.RestartToUpdate };
     bool saveFails;
     Exception? freshStatusFailure;
     readonly List<AppPreferences> saves = [];
@@ -291,8 +292,16 @@ public sealed partial class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.Contains(log, line => line.Contains("not starting it, as only the person"));
         channel = new();
         connection.Reconnect();
-        clock.Advance(TimeSpan.FromSeconds(3));
-        await connection.WhenConnectedAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        // The loop arms its retry delay on the fake clock only after the link has left Connected, so a
+        // single advance can come before it and never be seen (#7752): time moves on until it connects.
+        var reconnected = connection.WhenConnectedAsync();
+        for (var looks = 0; !reconnected.IsCompleted; looks++)
+        {
+            Assert.True(looks < FakeHost.Patience / Wait.Look, "the same host was not reconnected");
+            clock.Advance(connection.RetryDelay);
+            await Task.WhenAny(reconnected, Task.Delay(Wait.Look));
+        }
+        await reconnected;
         await auto.TickAsync();
         Assert.True(package.Applied, string.Join("\n", log));
         Assert.Empty(processes.Started);

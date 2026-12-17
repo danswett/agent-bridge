@@ -112,6 +112,83 @@ public sealed class SettledRestartTests
         Assert.True(ending.IsCancellationRequested);
     }
 
+    // #7794: a restart whose stop fence was refused once returned without a word, though the app had been answered `restarting`.
+    sealed class Fence(int refusals)
+    {
+        public int Asked;
+        public readonly SemaphoreSlim Each = new(0);
+        public readonly List<string> Said = [];
+        public Task<IDisposable?> Prepare(CancellationToken _) => Task.FromResult<IDisposable?>(++Asked > refusals ? new MemoryStream() : null);
+        // The wait between tries: the test hears of each one and ends it itself, so no clock is involved.
+        TaskCompletionSource waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task Wait(TimeSpan asked, CancellationToken ending)
+        {
+            Assert.Equal(SettledRestart.RetryAfter, asked);
+            var mine = waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            ending.Register(() => mine.TrySetCanceled(ending));
+            Each.Release();
+            return mine.Task;
+        }
+        public void Elapse() => waiting.TrySetResult();
+    }
+
+    [Fact]
+    public async Task A_restart_whose_stop_is_refused_while_a_delivery_finishes_asks_again_and_then_hands_over()
+    {
+        var fence = new Fence(refusals: 2);
+        var handovers = 0;
+        using var ending = new CancellationTokenSource();
+        var restart = new SettledRestart(null, () => handovers++, ending.Cancel, ending.Token, fence.Prepare, log: fence.Said.Add, wait: fence.Wait);
+
+        var running = restart.RunAsync();
+        for (var refused = 1; refused <= 2; refused++)
+        {
+            Assert.True(await fence.Each.WaitAsync(Bound));
+            Assert.Equal((refused, 0), (fence.Asked, handovers));
+            fence.Elapse();
+        }
+        await running.WaitAsync(Bound);
+
+        Assert.Equal((3, 1, true), (fence.Asked, handovers, ending.IsCancellationRequested));
+        Assert.Equal(2, fence.Said.Count(line => line.StartsWith("restart waiting", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task A_restart_refused_every_time_says_it_was_not_done_and_hands_nothing_over()
+    {
+        var fence = new Fence(refusals: int.MaxValue);
+        var handovers = 0;
+        using var ending = new CancellationTokenSource();
+        var restart = new SettledRestart(null, () => handovers++, ending.Cancel, ending.Token, fence.Prepare, log: fence.Said.Add, wait: fence.Wait);
+
+        var running = restart.RunAsync();
+        for (var refused = 1; refused < SettledRestart.Attempts; refused++)
+        {
+            Assert.True(await fence.Each.WaitAsync(Bound));
+            fence.Elapse();
+        }
+        await running.WaitAsync(Bound);
+
+        Assert.Equal((SettledRestart.Attempts, 0, false), (fence.Asked, handovers, ending.IsCancellationRequested));
+        Assert.StartsWith("restart not done", fence.Said[^1]);
+    }
+
+    [Fact]
+    public async Task A_stop_while_a_refused_restart_waits_to_ask_again_ends_it_without_another_try()
+    {
+        var fence = new Fence(refusals: int.MaxValue);
+        var handovers = 0;
+        using var ending = new CancellationTokenSource();
+        var restart = new SettledRestart(null, () => handovers++, () => { }, ending.Token, fence.Prepare, log: fence.Said.Add, wait: fence.Wait);
+
+        var running = restart.RunAsync();
+        Assert.True(await fence.Each.WaitAsync(Bound));
+        ending.Cancel();
+        await running.WaitAsync(Bound);
+
+        Assert.Equal((1, 0), (fence.Asked, handovers));
+    }
+
     [Fact]
     public async Task A_stop_before_the_restart_commits_wins_even_after_the_restart_has_the_fence()
     {

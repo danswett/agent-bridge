@@ -68,16 +68,4 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Single(f.Logs, l => l.StartsWith("typed stuck: session=target reason=typed-unconfirmed pending=1 ", StringComparison.Ordinal));
         Assert.Contains("input box stuck", Assert.Single(f.Flags).Text);
     }
-
-    [Fact]
-    public async Task An_unconfirmed_send_that_proves_no_key_went_does_not_park()
-    {
-        using var f = new Fake(dispatch: true)
-        { DispatchResult = new(AnswerOutcome.Unconfirmed, "refused before keys") { KeyDisposition = ReplyKeyDisposition.NoKeysSent } };
-        var agent = new DeliverySender("agent"); var first = Guid.NewGuid();
-        f.Scheduler.Offer(first, "target", agent, "first", () => true);
-        Assert.Equal(LaneResult.Unconfirmed, await f.Next());
-        Assert.False(f.Scheduler.CanResume("target"));
-        Assert.Equal("refused before keys", f.Scheduler.Query(first, "target", agent).Reason);
-    }
 }

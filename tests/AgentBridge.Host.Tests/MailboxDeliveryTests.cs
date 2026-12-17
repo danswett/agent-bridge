@@ -75,6 +75,15 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             (Entered, Holding) = (Entered + 1, false);
             return true;
         }
+        public bool? Clears = false; // ClearOwn: true clears its own held words, null may have keyed but never reads empty
+        public int Wiped;
+        public bool? ClearOwn(string session, string text, Func<bool> clear, (int Pid, long StartedAt)? incarnation = null)
+        {
+            Wiped++;
+            if (Clears == false || !Holding || Foreign is not null || !clear()) { return false; }
+            if (Clears == true) { Holding = false; }
+            return Clears;
+        }
     }
 
     // #5968: parked locally as doorbell-parked, and on the fleet wire only as one of LaneErrors' closed reasons.
@@ -123,12 +132,12 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         return new(journal, lane, lines, blobs, ringer, gate, store, mail);
     }
 
-    DeliveryOfferStatus Offer(Rig rig, string body = "private words", bool owner = false, Guid? id = null, int pid = 42,     Func<string, bool>? budget = null, bool keep = true, string? priority = null)
+    DeliveryOfferStatus Offer(Rig rig, string body = "private words", bool owner = false, Guid? id = null, int pid = 42,     Func<string, bool>? budget = null, bool keep = true, string? priority = null, bool queued = false)
     {
         var request = id ?? Guid.NewGuid();
         var sender = new DeliverySender(owner ? "me" : "peer", Owner: owner);
         var item = new DeliveryQueueItem(request, S, S, sender, body, "account",
-            new(pid, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+            new(pid, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow()) { Owner = queued ? new OwnerReplyAuthority("me") : null };
         return rig.Lane.Offer(request, S, sender, body, () => current, durable: keep ? item : null, composerFit: budget,
             priority: priority is null ? null : new(priority));
     }
@@ -187,6 +196,53 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Single(composer.Typed);
         Assert.All(rig.Lines, l => Assert.DoesNotContain("private words", System.Text.Encoding.UTF8.GetString(l)));
         Assert.Equal(0, unfenced); // #5979: the fences at paste and Enter each read under their own settings fence
+    }
+
+    // #6215: the app's queued owner reply is sized at offer. One the composer cannot show is filed as owner mail where the mailbox
+    // covers the session, and refused at offer (naming about how much fits) where it does not; a short one keeps the typed route.
+    [Fact]
+    public void A_queued_owner_reply_too_large_for_the_composer_is_filed_or_refused_at_offer_and_a_short_one_stays_typed()
+    {
+        var rig = Open();
+        Func<string, bool> small = t => t.Length <= 400;
+        var (big, shortId) = (Guid.NewGuid(), Guid.NewGuid());
+        Assert.Equal(DeliveryOfferState.Queued, Offer(rig, new string('w', 1000), owner: true, id: big, budget: small, queued: true).State);
+        Assert.Equal(big, Assert.Single(rig.Journal.Mailbox(S)).Id);
+        Assert.NotNull(rig.Blobs[big].Owner);
+        Assert.NotEqual(DeliveryOfferState.Refused, Offer(rig, "short words", owner: true, id: shortId, budget: small, queued: true).State);
+        Assert.Single(rig.Journal.Mailbox(S));
+        Assert.Contains(rig.Journal.PendingRecords(S), r => r.Header.Id == shortId.ToString("D"));
+
+        doors.Close(target);
+        var refusedId = Guid.NewGuid();
+        var refused = Offer(rig, new string('w', 1000), owner: true, id: refusedId, budget: small, queued: true);
+        Assert.Equal((DeliveryOfferState.Refused, "tooLargeToVerify"), (refused.State, refused.Code));
+        var room = int.Parse(System.Text.RegularExpressions.Regex.Match(refused.Reason ?? "", @"about (\d+) characters fit now").Groups[1].Value);
+        Assert.InRange(room, 1, 399);
+        Assert.Single(rig.Journal.Mailbox(S));
+        Assert.DoesNotContain(rig.Journal.PendingRecords(S), r => r.Header.Id == refusedId.ToString("D"));
+        // Sized only between Unicode scalars: an emoji body is refused by name, never thrown on half a surrogate pair.
+        Assert.Equal("tooLargeToVerify", Offer(rig, string.Concat(Enumerable.Repeat("\U0001F600", 500)), owner: true, budget: small, queued: true).Code);
+    }
+
+    [Fact]
+    public void Owner_mail_recovers_on_the_owner_queue_fence_and_is_held_without_one_never_on_a_lite_grant()
+    {
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("me", Owner: true), "words", "account", new(42, time.GetUtcNow()), time.GetUtcNow());
+        (Func<bool>, Func<bool>) Lite(DeliveryQueueItem _) => (() => true, () => false);
+        (Func<bool>, Func<bool>) Queue(DeliveryQueueItem _) => (() => false, () => true);
+        (Func<bool>, Func<bool>) Live(DeliveryQueueItem _) => (() => true, () => false);
+        var on = true;
+        Assert.True(AgentBridge.Host.Lite.LiteComposition.MailRecovery(Lite, () => Queue, () => on)(item with { Owner = null }).Item1());
+        var owned = item with { Owner = new OwnerReplyAuthority("me") };
+        Assert.True(AgentBridge.Host.Lite.LiteComposition.MailRecovery(Lite, () => Queue, () => on)(owned).Item2());
+        var live = AgentBridge.Host.Lite.LiteComposition.MailRecovery(Lite, () => Live, () => on)(owned);
+        Assert.True(live.Item1());
+        on = false; // the lane's switch (kill or lane delivery off) holds recovered owner mail, as it holds its typed restore
+        Assert.False(live.Item1());
+        var held = AgentBridge.Host.Lite.LiteComposition.MailRecovery(Lite, () => null, () => true)(owned);
+        Assert.False(held.Item1());
+        Assert.False(held.Item2());
     }
 
     public static TheoryData<string> Fallbacks => new() { "unproven", "claude", "fleet-only", "other-incarnation" };

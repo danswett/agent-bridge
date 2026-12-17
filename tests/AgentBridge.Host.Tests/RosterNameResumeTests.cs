@@ -63,6 +63,9 @@ public sealed class RosterNameResumeTests : LaunchFlowFixture
         }, "fixture");
         Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
         Assert.NotNull(launcher.HeldForReply(result.Session!));
+        // An Unconfirmed launch keeps its name claim and binds it when a later pass sees the registered process (FleetLaunchNames,
+        // LaunchService.Noted), which can trail the 50 ms ReadyWait on a slow runner (#7479). Bounded: a bind that never comes fails.
+        await WaitAsync(async () => { await source.RefreshAsync(); return names.Get(result.Session!) is not null; });
         Assert.Equal("Build api", names.Get(result.Session!));
         Fixture.Append(Path.Combine(f.CopilotHome, "session-state", result.Session!, "events.jsonl"),
             Copilot.User("A person typed this", 1).Replace(Copilot.At(1), DateTimeOffset.UtcNow.ToString("O")));
