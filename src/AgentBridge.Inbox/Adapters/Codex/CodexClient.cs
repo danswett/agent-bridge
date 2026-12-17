@@ -84,7 +84,7 @@ public sealed record CodexInitialize(CodexClientInfo ClientInfo, [property: Json
 public sealed record CodexCapabilities(bool ExperimentalApi);
 public sealed record CodexClientInfo(string Name, string Title, string Version);
 public sealed record CodexThreadStart(string Cwd, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Model = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ApprovalPolicy = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ApprovalPolicy = null, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Sandbox = null);
 public sealed record CodexText(string Type, string Text);
 public sealed record CodexTurnStart(string ThreadId, IReadOnlyList<CodexText> Input, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CodexCollaborationMode? CollaborationMode = null);
 // EXPERIMENTAL in the app-server protocol (TurnStartParams.collaborationMode, read from the generated schema and run live Dec 16).
