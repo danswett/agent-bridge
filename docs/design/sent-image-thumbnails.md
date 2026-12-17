@@ -47,7 +47,9 @@ no reason, so the reply leaks nothing about which check failed:
 - `ref` matches an `@<path>` reference in one of that session's recorded prompts, as
   history already parses them.
 - `ref`'s full path, resolved, lies directly inside the store's `attachments` folder, has
-  a name the store issued (`<32 hex>-<name>`), and is not a reparse point.
+  a name the store issued (`<32 hex>-<name>`), and is not a reparse point. On Windows the
+  checks are repeated on the opened handles: the folder, held open, is no reparse point, and
+  the file's final path sits directly in the folder's final path.
 - The file still exists, is an image by extension and by its decoded header, and is at
   most 100 MiB.
 

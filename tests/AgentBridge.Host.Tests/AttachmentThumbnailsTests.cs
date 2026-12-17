@@ -109,17 +109,32 @@ public sealed class AttachmentThumbnailsTests : IDisposable
         foreach (var link in links)
         {
             Assert.Equal(ThumbnailProtocol.NotFound, (await Get("@" + link)).Outcome);
-            Assert.Null(AttachmentThumbnails.OpenStaged(link));
+            Assert.Null(AttachmentThumbnails.OpenStaged(link, root));
         }
+        // A junction needs no privilege, so on Windows it must be made: its coverage is never skipped.
         var junction = root + "-junction";
-        if (Linked(() => { if (OperatingSystem.IsWindows()) { MkLink("/J", junction, root + "-other"); } else { Directory.CreateSymbolicLink(junction, root + "-other"); } }))
+        var made = Linked(() => { if (OperatingSystem.IsWindows()) { MkLink("/J", junction, root + "-other"); } else { Directory.CreateSymbolicLink(junction, root + "-other"); } });
+        Assert.True(made || !OperatingSystem.IsWindows(), "mklink /J failed");
+        if (made)
         {
             var through = "@" + Path.Combine(junction, Path.GetFileName(outside));
             var result = await new AttachmentThumbnails(junction, codec).GetAsync(new ThumbnailRequest { Session = "s", Ref = through }, Prompts(through));
             Assert.Equal(ThumbnailProtocol.NotFound, result.Outcome);
         }
+        if (made && OperatingSystem.IsWindows())
+        {
+            // The handle checks alone, as if the staging folder were swapped after the path checks:
+            // a junction standing as the folder, and a file whose real folder is not the staging one
+            // (a fresh file: the one above has a hard link, which the link count refuses by itself).
+            var lone = Path.GetFileName(Stage(folder: root + "-other")[1..]);
+            Assert.Null(AttachmentThumbnails.OpenStaged(Path.Combine(junction, lone), junction));
+            Assert.Null(AttachmentThumbnails.OpenStaged(Path.Combine(junction, lone), root));
+            Assert.Null(AttachmentThumbnails.OpenStaged(Path.Combine(root + "-other", lone), root));
+            using var inOther = AttachmentThumbnails.OpenStaged(Path.Combine(root + "-other", lone), root + "-other");
+            Assert.NotNull(inOther);
+        }
         Assert.Equal(0, codec.Calls);
-        using var plain = AttachmentThumbnails.OpenStaged(Stage()[1..]);
+        using var plain = AttachmentThumbnails.OpenStaged(Stage()[1..], root);
         Assert.NotNull(plain);
     }
 

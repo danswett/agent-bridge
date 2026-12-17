@@ -1532,7 +1532,8 @@ formats staging takes (PNG, JPEG, GIF always; WebP or HEIC only with the system 
 over 32 megapixels is `too-large` without being decoded. Transparent parts of a JPEG picture are
 white. EXIF orientation is not applied, so a rotated phone photo shows as stored. The
 file is checked again on the opened handle: a link of any kind (symbolic, junction or a second
-hard link) is `not-found`.
+hard link) is `not-found`, and so is a file whose real folder (as the open handle names it) is
+not the attachments folder, which is held open meanwhile and must not itself be a link.
 
 ### `session.stop`
 

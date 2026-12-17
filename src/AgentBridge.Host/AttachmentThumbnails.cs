@@ -121,7 +121,7 @@ public sealed class AttachmentThumbnails(string stagingRoot, IThumbnailCodec cod
     {
         try
         {
-            using var stream = OpenStaged(file);
+            using var stream = OpenStaged(file, stagingRoot);
             if (stream is null) { return NotFound; }
             var head = new byte[64];
             var n = stream.ReadAtLeast(head, head.Length, throwOnEndOfStream: false);
@@ -143,8 +143,10 @@ public sealed class AttachmentThumbnails(string stagingRoot, IThumbnailCodec cod
 
     // The file opened so the checks hold for what is read, not just for the path checked before:
     // on Windows a reparse point is opened, not followed, and the handle must be a plain file with
-    // one link, within the size cap. Null when it is not.
-    internal static FileStream? OpenStaged(string file)
+    // one link, within the size cap. The staging folder is held open (it cannot be renamed or swapped
+    // for a junction meanwhile), must be no reparse point itself, and the file's final path must sit
+    // directly in the folder's final path. Null when any of that fails.
+    internal static FileStream? OpenStaged(string file, string root)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -153,10 +155,15 @@ public sealed class AttachmentThumbnails(string stagingRoot, IThumbnailCodec cod
             plain.Dispose();
             return null;
         }
+        using var folder = CreateFile(root, ReadAttributes, (int)(FileShare.Read | FileShare.Write), IntPtr.Zero, OpenExisting, OpenReparsePoint | BackupSemantics, IntPtr.Zero);
+        if (folder.IsInvalid || !GetFileInformationByHandle(folder, out var at)
+            || (at.Attributes & (int)(FileAttributes.ReparsePoint | FileAttributes.Directory)) != (int)FileAttributes.Directory
+            || FinalPath(folder) is not { } folderPath) { return null; }
         var handle = CreateFile(file, GenericRead, (int)(FileShare.Read | FileShare.Delete), IntPtr.Zero, OpenExisting, OpenReparsePoint | SequentialScan, IntPtr.Zero);
         if (handle.IsInvalid) { handle.Dispose(); throw new IOException("not opened", Marshal.GetHRForLastWin32Error()); }
         if (!GetFileInformationByHandle(handle, out var info) || (info.Attributes & (int)(FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0
-            || info.Links != 1 || ((long)info.SizeHigh << 32 | info.SizeLow) > ThumbnailProtocol.MaxSourceBytes)
+            || info.Links != 1 || ((long)info.SizeHigh << 32 | info.SizeLow) > ThumbnailProtocol.MaxSourceBytes
+            || FinalPath(handle) is not { } filePath || !string.Equals(Path.GetDirectoryName(filePath), folderPath, StringComparison.OrdinalIgnoreCase))
         {
             handle.Dispose();
             return null;
@@ -164,8 +171,19 @@ public sealed class AttachmentThumbnails(string stagingRoot, IThumbnailCodec cod
         return new FileStream(handle, FileAccess.Read, 64 * 1024);
     }
 
-    const uint GenericRead = 0x80000000;
-    const int OpenExisting = 3, OpenReparsePoint = 0x00200000, SequentialScan = 0x08000000;
+    // The path the handle really opened, as \\?\ form, without a trailing separator; null if unknown.
+    static string? FinalPath(SafeFileHandle handle)
+    {
+        var buffer = new char[1024];
+        var n = GetFinalPathNameByHandle(handle, buffer, buffer.Length, 0);
+        return n is > 0 and < 1024 ? Path.TrimEndingDirectorySeparator(new string(buffer, 0, (int)n)) : null;
+    }
+
+    const uint GenericRead = 0x80000000, ReadAttributes = 0x80;
+    const int OpenExisting = 3, OpenReparsePoint = 0x00200000, SequentialScan = 0x08000000, BackupSemantics = 0x02000000;
+
+    [DllImport("kernel32", EntryPoint = "GetFinalPathNameByHandleW", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandle(SafeFileHandle file, [Out] char[] path, int length, int flags);
 
     [DllImport("kernel32", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern SafeFileHandle CreateFile(string name, uint access, int share, IntPtr security, int disposition, int flags, IntPtr template);
