@@ -210,43 +210,46 @@ public sealed partial class SentMessageView : StackPanel
     static string Named(Picture p) =>
         p.File.Cached is not null ? $"Image, {p.File.Name}. Opens a smaller copy." : $"Image, {p.File.Name}, {Size(p.Bytes)}. Opens larger.";
 
-    // An image from the host fills the box reserved for it, at the same size; otherwise the box says why not.
-    async Task Fill(Attachment file, Task<SentThumbnail> fetch, Button button, Button? more, List<Picture> pictures, bool single, int version, SessionCardViewModel card)
+    // An image from the host, checked, kept under its (host, ref) key and decoded; null and why not, otherwise.
+    async Task<(Picture? Picture, string Note)> Fetched(Attachment file, Task<SentThumbnail> fetch, int version, SessionCardViewModel card)
     {
         var got = await fetch;
         if (got.State == SentThumbnailState.Busy)
         {
             // A busy host is asked once more, a little later, into the same box; not once the bubble has moved on.
             await Task.Delay(TimeSpan.FromSeconds(3));
-            if (version != generation) { return; }
-            if (IsLoaded && card.AskThumbnail("@" + file.Path) is { } again) { got = await again; }
-            if (version != generation) { return; }
+            if (version != generation) { return (null, got.Note); }
+            // Scrolled away meanwhile: asked once it is shown again, as Loaded no longer redraws a drawn bubble.
+            if (!IsLoaded) { var back = new TaskCompletionSource(); void Shown(object s, RoutedEventArgs e) { Loaded -= Shown; back.TrySetResult(); } Loaded += Shown; await back.Task; }
+            if (version == generation && card.AskThumbnail("@" + file.Path) is { } again) { got = await again; }
+            if (version != generation) { return (null, got.Note); }
         }
-        var kept = got is { State: SentThumbnailState.Ready, Bytes: { } bytes } ? await SentThumbnails.SaveBytesAsync(file.Path, bytes) : null;
+        var kept = got is { State: SentThumbnailState.Ready, Bytes: { } bytes } ? await SentThumbnails.SaveBytesAsync(card.HostKey, file.Path, bytes) : null;
         if (got.State != SentThumbnailState.Ready) { AppLog.Write($"sent image from the host: {got.State}"); }
         var picture = kept is null || version != generation ? null : await Read(file with { Cached = kept });
-        if (version != generation) { return; }
+        if (picture is null || version != generation) { return (null, got.Note); }
         try
         {
-            if (picture is null) { throw new IOException(got.Note); }
             using var input = File.OpenRead(kept!);
             using var stream = input.AsRandomAccessStream();
             await picture.Thumbnail.SetSourceAsync(stream);
-            if (version != generation) { return; }
-            pictures.Add(picture);
-            button.Content = Preview(picture, single, new ProgressRing { IsActive = false, Visibility = Visibility.Collapsed }, button.Width, button.Height);
-            button.Tag = picture;
-            button.IsEnabled = true;
-            if (more is not null) { more.IsEnabled = true; }
-            AutomationProperties.SetName(button, Named(picture));
+            return (picture, got.Note);
         }
-        catch (Exception e) when (Unavailable(e))
-        {
-            var note = got.Note;
-            button.Content = Chip(file, note);
-            button.IsEnabled = false;
-            AutomationProperties.SetName(button, $"{file.Name}, {note}");
-        }
+        catch (Exception e) when (Unavailable(e)) { return (null, got.Note); }
+    }
+
+    // An image from the host fills the box reserved for it, at the same size; otherwise the box says why not.
+    async Task Fill(Attachment file, Task<SentThumbnail> fetch, Button button, Button? more, List<Picture> pictures, bool single, int version, SessionCardViewModel card)
+    {
+        var (picture, note) = await Fetched(file, fetch, version, card);
+        if (version != generation) { return; }
+        if (picture is null) { button.Content = Chip(file, note); button.IsEnabled = false; AutomationProperties.SetName(button, $"{file.Name}, {note}"); return; }
+        pictures.Add(picture);
+        button.Content = Preview(picture, single, new ProgressRing { IsActive = false, Visibility = Visibility.Collapsed }, button.Width, button.Height);
+        button.Tag = picture;
+        button.IsEnabled = true;
+        if (more is not null) { more.IsEnabled = true; }
+        AutomationProperties.SetName(button, Named(picture));
     }
 
     async Task DrawAttachments(List<Attachment> files, StackPanel panel, int version)
@@ -254,9 +257,13 @@ public sealed partial class SentMessageView : StackPanel
         // Never inside the layout tick that raised Loaded: what is added waits for a later turn.
         await Task.Yield();
         if (version != generation) { return; }
+        var card = Card();
         var read = new List<(Attachment File, Picture? Picture)>();
-        foreach (var file in files)
+        foreach (var listed in files)
         {
+            // One this bubble's host made for this device before is read from disk, never another host's for the same path.
+            var file = listed.Cached is null && card is not null && !Here(listed.Path) && SentThumbnails.Find(listed.Path, card.HostKey) is { } made
+                ? listed with { Cached = made } : listed;
             var picture = await Read(file);
             if (version != generation) { return; }
             read.Add((file, picture));
@@ -268,8 +275,15 @@ public sealed partial class SentMessageView : StackPanel
         var count = Math.Min(read.Count, 4);
         var previews = new List<(Picture Picture, Button Button, ProgressRing Busy)>();
         var fetches = new List<(Attachment File, Task<SentThumbnail> Fetch, Button Button)>();
-        var card = Card();
         Button? moreButton = null;
+        // Those behind "+N more" are asked for only once the gallery opens, through the same per-host bound.
+        var behind = read.Count > 4 && card is not null ? read.Skip(3).Where(r => r.Picture is null && r.File.Cached is null && !Here(r.File.Path)).Select(r => r.File).ToList() : [];
+        async Task Behind(Attachment file, Task<SentThumbnail> fetch) { if (await Fetched(file, fetch, version, card!) is ({ } picture, _) && version == generation) { pictures.Add(picture); } }
+        void Open()
+        {
+            foreach (var file in behind) { if (card!.AskThumbnail("@" + file.Path) is { } fetch) { _ = Behind(file, fetch); } }
+            behind.Clear();
+        }
         for (var i = 0; i < count; i++)
         {
             var (file, p) = read[i];
@@ -289,7 +303,7 @@ public sealed partial class SentMessageView : StackPanel
             AutomationProperties.SetAutomationId(button, "SentAttachment");
             AutomationProperties.SetName(button, more ? $"{read.Count - 3} more images. Opens larger."
                 : p is not null ? Named(p) : fetch is not null ? $"{file.Name}, loading" : $"{file.Name}, Not available on this device");
-            button.Click += async (_, _) => await Enlarge(pictures, Math.Max(0, button.Tag is Picture held ? pictures.IndexOf(held) : Math.Min(3, pictures.Count - 1)));
+            button.Click += async (_, _) => { Open(); await Enlarge(pictures, Math.Max(0, button.Tag is Picture held ? pictures.IndexOf(held) : Math.Min(3, pictures.Count - 1))); };
             Grid.SetRow(button, i / 2);
             Grid.SetColumn(button, i % 2);
             grid.Children.Add(button);

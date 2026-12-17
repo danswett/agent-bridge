@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core;
@@ -83,6 +85,11 @@ public sealed class SentThumbnailFetcher
         }
         return new(SentThumbnailState.Ready, bytes[..count], r.Type);
     }
+
+    // The name a thumbnail is kept under: this device's own copy by its reference; one a host made by (host, reference),
+    // so the same path on two hosts never shares a file.
+    public static string CacheName(string reference, string? host = null) => Convert.ToHexStringLower(SHA256.HashData(
+        Encoding.UTF8.GetBytes((host is null ? "" : $"host\n{host}\n") + reference.Replace('/', '\\').ToLowerInvariant()))) + ".png";
 
     // ".png" or ".jpg" by the bytes' signature; null for anything else.
     public static string? ExtensionOf(ReadOnlySpan<byte> head) =>

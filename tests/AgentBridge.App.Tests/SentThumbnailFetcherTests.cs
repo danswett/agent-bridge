@@ -120,4 +120,15 @@ public sealed class SentThumbnailFetcherTests
         }
         finally { Directory.Delete(folder, recursive: true); }
     }
+
+    [Fact]
+    public void What_a_host_made_is_kept_apart_per_host_and_from_this_devices_own()
+    {
+        const string Ref = @"C:\work\attachments\0123456789abcdef0123456789abcdef-a.png";
+        var mine = SentThumbnailFetcher.CacheName(Ref);
+        Assert.Equal(mine, SentThumbnailFetcher.CacheName(Ref.Replace('\\', '/').ToUpperInvariant()));
+        Assert.Equal(SentThumbnailFetcher.CacheName(Ref, "a"), SentThumbnailFetcher.CacheName(Ref, "a"));
+        Assert.Equal(3, new[] { mine, SentThumbnailFetcher.CacheName(Ref, "a"), SentThumbnailFetcher.CacheName(Ref, "b") }.Distinct().Count());
+        Assert.NotEqual(SentThumbnailFetcher.CacheName(Ref, ""), mine);
+    }
 }
