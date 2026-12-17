@@ -347,6 +347,7 @@ public sealed partial class MainWindow : Window
         GrantsPane.Visibility = Visibility.Collapsed;
         var tag = (args.SelectedItem as NavigationViewItem)?.Tag as string;
         page = tag;
+        Program.Marker?.NotePage(tag);
         SessionsView.Visibility = Ui.Show(tag == "sessions");
         SyncSessionsOnScreen();
         MachinesPage.Visibility = Ui.Show(tag == "machines");
@@ -451,7 +452,11 @@ public sealed partial class MainWindow : Window
         var update = ViewModel.AppUpdate;
         if (!update.CanRestart) { return; }
         // async void: an escape would end the app, the very thing this must never do unasked.
-        try { await update.RestartAsync(RestartDialog.For(Content.XamlRoot)); }
+        try
+        {
+            if (update.OffersRebootstrap) { await update.RebootstrapAsync(); }
+            else { await update.RestartAsync(RestartDialog.For(Content.XamlRoot)); }
+        }
         catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException) { AppLog.Write($"update: Restart to update: {ex.Message}"); }
     }
 

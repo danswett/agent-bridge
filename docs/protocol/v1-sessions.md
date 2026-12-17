@@ -1165,7 +1165,8 @@ The app and PWA show `queued, will type when the session is ready`, without a
 delivered check or an error. The host sends no word when a queued reply types, so the
 app and PWA ask again with the same `request` and words each time the session's status changes
 (for up to an hour from the first send, and only of the host process that queued it; the PWA,
-only on the channel it was sent on),
+only on the channel it was sent on, and also once on each reconnect while it still holds the
+request, which the host's journal answers without a second send),
 and show the later outcome in place of the queued line. A reply to an inbox-owned (headless) session is never
 typed: the host appends it to the session's inbox and answers `queued` with a
 `reason` starting `inbox:` (`inbox:queued`, `inbox:provider-admitted`), and the app

@@ -23,6 +23,7 @@ Schema `slipgates-feedback.v1`, the PWA's, with `platform: "Windows"`. In order:
 | screenshot | optional PNG, base64 | 1 MiB |
 | sessionTurns | optional, off by default, one session the person names | 20 turns of 2000 chars |
 | additionalLog | optional, off by default: "Include additional diagnostic data" (Eng ruling m266). The activity log before the report (no 60 s floor; up to 10 s after), masked and left out entry by entry exactly as `journal`; if masking fails, nothing is sent | the newest 2000 lines of 400 chars, and at most 256 KB as written in the bundle |
+| werRecords | optional, with additionalLog (Eng ruling m21: WER records). Windows Error Reporting records of Slipgates' own programs (AgentBridge.exe and the agent-bridge-host family), newest first, as closed fields: the UTC time, the event type, the program, and the version, timestamp, fault module, exception code/offset and hang signature fields when each is a plain token (otherwise `<value masked>`); a module, assembly or exception type name is kept only when it is Slipgates' own or on a fixed list of Windows and .NET names. Paths, loaded modules, command lines, UI text and every other key are never read; "unavailable" when no report folder could be read | at most 10 records of 8000 chars; reports past 512 KB are skipped |
 
 The whole bundle is capped at 2 MiB and gathering at 10 s. A source that cannot be read
 becomes `"unavailable"`; the error is never recorded, since it could carry content.
