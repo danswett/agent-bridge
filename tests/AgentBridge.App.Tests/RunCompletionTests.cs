@@ -87,6 +87,37 @@ public sealed class RunCompletionTests : IDisposable
         Assert.Single(Directory.GetFiles(folder, "run-marker*.json"));
     }
 
+    // U7e: a host-only switch under way (its writer intent standing) holds the in-place install before anything is copied or
+    // started.
+    [Fact]
+    public void A_host_only_switch_under_way_holds_the_in_place_install()
+    {
+        var now = DateTimeOffset.UtcNow;
+        File.WriteAllText(Path.Combine(folder, "writer-intent.json"), System.Text.Json.JsonSerializer.Serialize(
+            new WriterIntent.Record(10, 20, new string('a', 32), 3, now, now + WriterIntent.UpdateBudget, now + WriterIntent.WriterBudget)));
+
+        Assert.Contains("a host-only switch is being admitted, so nothing was installed",
+            Assert.Throws<TargetInvocationException>(() => Run("Update", false)).InnerException!.Message);
+        Assert.True(Started().Exe is null && !Directory.Exists(Path.Combine(folder, "profile", "app-update-helper")));
+    }
+
+    // The helper itself, once the app has gone: a switch registered meanwhile holds Update.exe; the app is started again.
+    [Fact]
+    public void The_in_place_helper_installs_nothing_over_a_host_only_switch_and_still_restarts_the_app()
+    {
+        var now = DateTimeOffset.UtcNow;
+        File.WriteAllText(Path.Combine(folder, "writer-intent.json"), System.Text.Json.JsonSerializer.Serialize(
+            new WriterIntent.Record(10, 20, new string('a', 32), 3, now, now + WriterIntent.UpdateBudget, now + WriterIntent.WriterBudget)));
+        var (ran, restarted, said) = (false, false, new List<string>());
+
+        var code = new InPlaceHandoff(Path.Combine(folder, "Update.fake"), new(PackageDigest.Sha256, "00"), folder, folder, 1, 2, ["--background"])
+            .Run(() => null, Path.Combine(folder, "staged"), _ => { ran = true; return 0; }, () => [], _ => restarted = true, said.Add);
+
+        Assert.Equal((1, false, true), (code, ran, restarted));
+        Assert.Contains("update: a host-only switch is being admitted", said);
+        Assert.Null(SwitchFence.InPlaceUnderWay(folder));
+    }
+
     [Fact]
     public void A_helper_copy_that_fails_starts_nothing_and_keeps_the_run_unclean()
     {

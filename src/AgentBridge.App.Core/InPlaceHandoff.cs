@@ -12,6 +12,9 @@ namespace AgentBridge.App.Core;
 // waits for the app, runs Update.exe's apply, and only when that is refused over a held file installs in place.
 public sealed record InPlaceHandoff(string Package, PackageDigest Digest, string Root, string Packages, int Pid, long Started, IReadOnlyList<string> Restart)
 {
+    // For tests: the fence against a host-only switch, in place of SwitchFence.Enter for this process.
+    public Func<IDisposable>? Fence { get; init; }
+
     public const string Flag = "--inplace-apply";
     static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
     public IReadOnlyList<string> Arguments() => [Flag, Package, Digest.Algorithm, Digest.Hex, Root, Packages, Pid.ToString(Inv), Started.ToString(Inv), .. Restart];
@@ -37,7 +40,12 @@ public sealed record InPlaceHandoff(string Package, PackageDigest Digest, string
         try
         {
             if (!WaitForApp(TimeSpan.FromMinutes(1))) { throw new InvalidOperationException("the app that handed the update over did not exit; nothing was installed"); }
-            log(Install(staged, updateExe, held, log) ? "update: installed in place; the held files were left as they were" : "update: installed");
+            // U7e: never over a host-only switch under way (SwitchFence): held, and inherited by Update.exe, until it has ended;
+            // let go before the app is started again below.
+            using (Fence?.Invoke() ?? SwitchFence.Enter(Root))
+            {
+                log(Install(staged, updateExe, held, log) ? "update: installed in place; the held files were left as they were" : "update: installed");
+            }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or InvalidDataException or Win32Exception or ArgumentException)
         { log($"update: {e.Message}"); code = 1; }
