@@ -8,7 +8,11 @@ namespace AgentBridge.Inbox.Adapters.Codex;
 
 // §5/§6 Codex over `codex app-server` (X1, INERT until r-t). One thread per adapter; one turn at a time: turn/start answers with the
 // turn's id, and turn/completed (completed | interrupted | failed) ends it. A send during a turn waits in this adapter's FIFO, never refused
-// or typed. Steer (turn/steer, expected turn) is X2 and approvals/questions X3; until then approval requests stay unanswered.
+// or typed. Steer (turn/steer, expected turn) is X2 and approvals X3; until then approval requests stay unanswered.
+// X3 user input, first part (#7947, INERT): the server's own item/tool/requestUserInput request, which is how Codex's
+// request_user_input reaches a client however the model called it (seen live Dec 16: a TUI session wrote the call to its rollout
+// only as code-mode JavaScript), is an open question bound to its turn, with its questions and options as data. It is shown, not
+// yet answered: Answer stays unsupported until the next slice, and the request stays unanswered as an approval's does.
 public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string version = "1", int capacity = CodexAppServerAdapter.Capacity) : IInboxAdapter
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
@@ -19,7 +23,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         [Cap.CancelTurn] = new(Support.Qualified, "cancel-unknown-only"), [Cap.CancelScope] = new(Support.Qualified, "turn"),
         [Cap.EffectTimeFencing] = new(Support.Unsupported, "deferred:x2"), [Cap.KeyedIdempotence] = new(Support.Unsupported, "codex:no-client-message-id"),
         [Cap.DurableIngestionQuery] = new(Support.Unsupported, "adapter-lifetime-only"), [Cap.StateEvents] = new(Support.Qualified, "codex:turn-started-completed"),
-        [Cap.Answer] = new(Support.Unsupported, "deferred:x3"), [Cap.Questions] = new(Support.Unsupported, "deferred:x3"), [Cap.AnswerResolution] = new(Support.Unsupported, "deferred:x3"),
+        [Cap.Answer] = new(Support.Unsupported, "deferred:x3"), [Cap.Questions] = new(Support.Qualified, "codex:request-user-input-shown-not-answered"), [Cap.AnswerResolution] = new(Support.Unsupported, "deferred:x3"),
     }, MaxInputBytes);
     sealed class Op(Guid id, string fingerprint, ReadOnlyMemory<byte> payload)
     {
@@ -29,6 +33,11 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
     }
     sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End);
+    // An open item/tool/requestUserInput: the server's request id as written (to answer it by, next slice), its turn, and what it asks.
+    sealed record Asked(JsonElement NativeId, string Turn, CodexQuestion Question);
+    readonly Dictionary<Guid, Asked> questions = [];
+    // Questions opened and since closed, so a request the server repeats never reopens one. Past the cap nothing new opens.
+    readonly HashSet<Guid> retired = [];
     readonly Lock gate = new();
     readonly Dictionary<Guid, Op> ops = [];
     readonly List<Op> held = [];
@@ -51,12 +60,60 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     {
         lock (gate) { negotiation ??= NegotiateOnceAsync(); }
         var n = await negotiation.WaitAsync(ct);
-        lock (gate) { return n with { Snapshot = new(current?.Id, new HashSet<Guid>()) }; }
+        lock (gate) { return n with { Snapshot = new(current?.Id, new HashSet<Guid>(questions.Keys)) }; }
+    }
+    // What an open question asks a person. Null once it is closed.
+    public CodexQuestion? Question(Guid questionId) { lock (gate) { return questions.GetValueOrDefault(questionId)?.Question; } }
+    // Bound to this thread and to the turn the request names; its identity includes both and the request id, so an id the server uses
+    // again in a later turn is another question. Opened only when every question in it can be shown whole: an id and a text each, ids
+    // distinct, an option a label. Anything else, a request outside this thread, or one past the cap, opens nothing.
+    void OnRequested(JsonElement id, string method, JsonElement p)
+    {
+        if (method != "item/tool/requestUserInput" || Text(p, "turnId") is not { Length: > 0 } turn || Text(p, "itemId") is not { } item) { return; }
+        var asked = new List<CodexAsked>();
+        if (Prop(p, "questions") is not { ValueKind: JsonValueKind.Array } list) { return; }
+        foreach (var q in list.EnumerateArray())
+        {
+            if (Text(q, "id") is not { Length: > 0 } name || Text(q, "question") is not { Length: > 0 } text || asked.Any(a => a.Id == name)) { return; }
+            List<CodexOption>? options = null;
+            if (Prop(q, "options") is { ValueKind: JsonValueKind.Array } offered)
+            {
+                options = [];
+                foreach (var o in offered.EnumerateArray())
+                {
+                    if (Text(o, "label") is not { Length: > 0 } label) { return; }
+                    options.Add(new(label, Text(o, "description") ?? ""));
+                }
+            }
+            asked.Add(new(name, Text(q, "header") ?? "", text, Prop(q, "isOther").ValueKind == JsonValueKind.True, Prop(q, "isSecret").ValueKind == JsonValueKind.True, options));
+        }
+        if (asked.Count == 0) { return; }
+        lock (gate)
+        {
+            if (lost || threadId is null || Text(p, "threadId") != threadId) { return; }
+            var qid = new Guid(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes($"{RuntimeEpoch:N}|{threadId}|{turn}|{id.GetRawText()}")).AsSpan(0, 16));
+            if (questions.ContainsKey(qid) || retired.Contains(qid) || questions.Count + retired.Count >= capacity) { return; }
+            // Only in this adapter's own turn: the one open, or the one whose turn/start is not answered yet (its id is not known
+            // here until then; a question that turns out to be another turn's is closed when the answer names it). A turn this
+            // adapter did not start, or one already over, would leave a question nothing here could ever close.
+            if (current is not null ? current.Id != turn : writing is null) { return; }
+            questions[qid] = new(id, turn, new(qid, item, asked));
+            Emit("question", current?.Op ?? writing, null, qid);
+        }
+    }
+    // The questions of a turn that is over, or all of them once nothing more can be read: closed for good.
+    void CloseQuestions(string? turn, bool others = false)
+    {
+        foreach (var q in questions.Values.Where(q => turn is null || q.Turn == turn != others).ToArray())
+        {
+            questions.Remove(q.Question.Id); retired.Add(q.Question.Id);
+            Emit("question-closed", null, null, q.Question.Id);
+        }
     }
     // initialize, the initialized notification, then thread/start in the session's working directory.
     async Task<Negotiation> NegotiateOnceAsync()
     {
-        rpc.Notified += OnNotified; rpc.Closed += OnClosed;
+        rpc.Notified += OnNotified; rpc.Requested += OnRequested; rpc.Closed += OnClosed;
         _ = rpc.RunAsync();
         await rpc.RequestAsync("initialize", new CodexInitialize(new("agent_bridge", "Agent Bridge", version)), CodexJson.Default.CodexInitialize, default);
         await rpc.NotifyAsync("initialized", default);
@@ -99,7 +156,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         // The server answered with an error, so no turn runs and dispatch goes on; the refusal is not proven no-effect, so the op reconciles.
         catch (CodexException e)
         {
-            lock (gate) { (writing, op.Now) = (null, op.Now with { Reconciling = true, Settled = true }); Emit("unknown", op, null); }
+            lock (gate) { (writing, op.Now) = (null, op.Now with { Reconciling = true, Settled = true }); Emit("unknown", op, null); CloseQuestions(null); }
             op.Admission.TrySetResult(new(Outcome.Refused, Reason: $"codex:turn-start-error:{e.Code}")); _ = PumpAsync(); return;
         }
         // No answer, or one without a turn id: a turn may run, so `writing` stays set and dispatch stays blocked until exit or close.
@@ -114,6 +171,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             var seen = earlyContent.Contains(id);
             (current, writing, op.Now.Turn, op.Now.State) = (new(id, op, new(TaskCreationOptions.RunContinuationsAsynchronously)), null, id, seen ? RuntimeIngested : ProviderAdmitted);
             Emit("turn-start", op, ProviderAdmitted); if (seen) { Emit("ingested", op, RuntimeIngested); }
+            CloseQuestions(id, others: true);
             endedEarly = earlyEnd.GetValueOrDefault(id);
         }
         op.Admission.TrySetResult(new(Outcome.Admitted, id, State: ProviderAdmitted));
@@ -132,6 +190,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             ended[id] = status; endedOrder.Enqueue(id);
             if (endedOrder.Count > capacity && endedOrder.Dequeue() is var old) { ended.Remove(old); cancels.Remove(old); }
             Emit("turn-end:" + status, t.Op, status == "completed" ? Processed : null);
+            CloseQuestions(id);
         }
         t.End.TrySetResult(status);
         _ = PumpAsync();
@@ -186,6 +245,17 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         lock (gate)
         {
             if (threadId is null || Text(p, "threadId") != threadId) { return; }
+            // The server settled a request itself (answered elsewhere, or its turn interrupted): that question is closed.
+            if (method == "serverRequest/resolved")
+            {
+                if (Prop(p, "requestId") is { ValueKind: JsonValueKind.String or JsonValueKind.Number } settled
+                    && questions.Values.FirstOrDefault(q => q.NativeId.GetRawText() == settled.GetRawText()) is { } done)
+                {
+                    questions.Remove(done.Question.Id); retired.Add(done.Question.Id);
+                    Emit("question-closed", null, null, done.Question.Id);
+                }
+                return;
+            }
             if (method == "turn/completed") { turnId = Text(Prop(p, "turn"), "id"); status = Text(Prop(p, "turn"), "status") ?? "unknown"; }
             else if (method.StartsWith("item/", StringComparison.Ordinal)) { turnId = Text(p, "turnId"); }
             else { return; }
@@ -205,6 +275,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             (lost, dropped, open) = (true, [.. held], current);
             foreach (var op in new[] { writing, current?.Op }) { if (op is not null) { op.Now.Reconciling = true; } }
             Emit("unknown", current?.Op ?? writing, null);
+            CloseQuestions(null);
         }
         // No turn end will come: a cancel waiting on it settles cancel-unknown. `current` stays set, so nothing dispatches after it.
         open?.End.TrySetResult(null);
@@ -215,11 +286,17 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         lock (gate) { if (!held.Remove(op)) { return; } ops.Remove(op.Key.Id); op.Payload = null; }
         op.Admission.TrySetResult(new(Outcome.Refused, Reason: reason, ProvenNoEffect: true));
     }
-    void Emit(string kind, Op? op, ReceiptState? state)
+    void Emit(string kind, Op? op, ReceiptState? state, Guid? question = null)
     {
-        log.Add(new(++cursor, kind, op?.Key.Id, op?.Now.Turn, null, state));
+        log.Add(new(++cursor, kind, op?.Key.Id, op?.Now.Turn, question, state));
         if (log.Count > capacity) { log.RemoveAt(0); }
         Interlocked.Exchange(ref changed, new(TaskCreationOptions.RunContinuationsAsynchronously)).SetResult();
     }
     static Task<AdapterResult> Done(Outcome outcome, string reason, ReceiptState? state = null) => Task.FromResult(new AdapterResult(outcome, Reason: reason, ProvenNoEffect: true, State: state));
 }
+// What Codex's request_user_input asks, as the app-server sends it (ToolRequestUserInputParams; read from the installed Codex's
+// generated schema, Dec 16): one or more questions, each with its own id, to be answered together. Other: free text is allowed.
+// Secret: the answer is one, and must not be shown or carried as ordinary text.
+public sealed record CodexQuestion(Guid Id, string ItemId, IReadOnlyList<CodexAsked> Questions);
+public sealed record CodexAsked(string Id, string Header, string Text, bool Other, bool Secret, IReadOnlyList<CodexOption>? Options);
+public sealed record CodexOption(string Label, string Description);
