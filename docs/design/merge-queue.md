@@ -4,7 +4,7 @@ Status: Proposed, Dec 17 2026. Owner order, Dec 17 05:10 PT: "GitHub merge queue
 main CI once per batch; keep merge-rule and quality-gate required; auto-arm feeds the queue; stacks land by their
 top." Target: **five-minute merges** (enqueue to merged, p50). This note is design only. Each slice below changes a
 workflow or the merge gate, so it is sensitive and needs two distinct-family receipts (`quality/README.md:825-833`).
-**[decision]** marks choices that are not settled here (§9).
+**[decision]** marks a choice still open; §9 records the owner's decisions (Dec 17 07:02 PT) and what remains open.
 
 Builds on [validation rings](validation-rings-and-release-train.md) (R0 is the merge gate, R1 `full.yml` runs
 post-merge), [the publication barrier](merge-rule-publication-barrier.md) (auto-arm arms only on a current-generation
@@ -58,7 +58,7 @@ add one `merge_queue` rule:
 | Parameter | Value | Why |
 |---|---|---|
 | `merge_method` | `SQUASH` | Matches the ruleset and keeps one commit per PR (revert-culprit, §3.6) |
-| `grouping_strategy` | `HEADGREEN` | Only the group's head commit is checked: one group CI run per batch, not one per PR. `ALLGREEN` checks each prefix and costs N runs **[decision]** |
+| `grouping_strategy` | `HEADGREEN` | Only the group's head commit is checked: one group CI run per batch, not one per PR. `ALLGREEN` checks each prefix and costs N runs (decided: `HEADGREEN`, §9) |
 | `max_entries_to_merge` | 5 | Large enough to batch a burst, small enough that a red batch has a short culprit list |
 | `min_entries_to_merge` | 1 | Never hold a lone PR back |
 | `min_entries_to_merge_wait_minutes` | 0 | No waiting: batches form only when PRs arrive while a group is building |
@@ -120,9 +120,9 @@ default branch's copy:
    goes red after enqueue reaches the group through the PRs' own re-judged verdicts on main's CI completion. A group
    run grants no waiver of its own: the flake and Arm64 waivers count only through each PR's own verdict. A red
    group run removes the group, as GitHub does.
-3. To get under five minutes, the verdict should not wait on the group's CI. **[decision]** Either add `requested` to
+3. To get under five minutes, the verdict could skip waiting on the group's CI by adding `requested` to
    the CI `workflow_run` types for `merge_group` runs only (the #4104 objection was a sweep per start, and this is one
-   head), or accept about one extra minute after CI completes. The default is to wait for completion: one more minute,
+   head), or accept about one extra minute after CI completes. Decided (§9): wait for completion; one more minute,
    no trigger change.
 4. Concurrency: the group head gets its own `merge-rule-head-<sha>` lock, like any scoped head
    (`merge-rule.yml` evaluate `concurrency`).
@@ -232,13 +232,19 @@ Until slice 4 is live, the report covers the same measures for direct merges, so
   The report counts batches that went red to measure it.
 - **Group CI waits for runners.** Group runs are hosted (§3.2), so they avoid the main pool's 12.9 min p50 plan queue,
   but they spend hosted slots: about one R0-light run per batch. If hosted queueing exceeds a minute, give
-  `merge_group` its own small self-hosted PR-pool label **[decision]**.
+  `merge_group` its own small self-hosted PR-pool label (decided, §9; slice 4's report measures the trigger).
 
 ## 9. Decisions for the owner
 
-1. `HEADGREEN` (one run per batch) or `ALLGREEN` (one per PR, culprit known at once). Recommended: `HEADGREEN`.
-2. Wait for group CI to complete before posting `merge-rule` (+1 min), or answer on CI `requested` (§3.3).
-   Recommended: wait.
-3. A dedicated self-hosted pool label for `merge_group` runs if hosted queueing exceeds 1 minute (§8).
+Decided by the owner, Dec 17 07:02 PT:
+
+1. **Decided: `HEADGREEN`** (one run per batch), not `ALLGREEN` (one per PR, culprit known at once).
+2. **Decided: wait** for group CI to complete before posting `merge-rule` (+1 min), rather than answer on CI
+   `requested` (§3.3).
+3. **Decided: yes.** A dedicated self-hosted pool label for `merge_group` runs once hosted queueing exceeds 1 minute
+   (§8). Slice 4's report measures hosted queueing; the label lands as its own change when the report crosses that.
+
+Open:
+
 4. Keep or drop the live ruleset's admin `pull_request` bypass when applying the queue rule (§5). Recommended: drop,
    as `quality/README.md` §4.9 already says.
