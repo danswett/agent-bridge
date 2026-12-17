@@ -2417,6 +2417,9 @@ machine, online ones first, then the account's offline machines (#213):
     9. **The page.** One line heads the list: "5 machines · 4 online · 1 tight", text only. The
        "All machines" row does not exist: it is a filter on the Sessions page, not a machine. The
        machine rows stay online first, then offline (§6.6).
+       In Windows the page reads only the roster (fleet.list; #7657): until a read completes the line
+       says "Not confirmed yet" with no machines, and while none can be read, "Can't read the machine
+       list.", never this machine's host's own view of the account.
     10. **Phone, and any width under 760 px.** One column. Header, Health and Actions always show. Can
         run and Running are disclosure rows: real buttons, `aria-expanded`, closed by default; a
         machine's open state is kept while the page is shown, and is not saved. At most 640 px wide.

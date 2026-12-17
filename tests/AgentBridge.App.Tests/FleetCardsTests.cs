@@ -77,7 +77,7 @@ public sealed class FleetCardsTests : IAsyncLifetime
         // A read that fails keeps the same cards, with nothing confirmed and no rows; its update is not reported, and offers nothing.
         var lab = main.FleetCards[0];
         Assert.Equal(("Update available", true), (lab.Updates, lab.UpdatePending));
-        roster = _ => throw new HostErrorException("refused: fleet.list is for an agent connection that has passed agent.hello");
+        roster = _ => throw new HostErrorException("refused: not now");
         await main.ReadRosterAsync();
         Assert.Same(lab, main.FleetCards[0]);
         Assert.Equal((FleetViewModel.NotConfirmed, FleetViewModel.NotConfirmed), (lab.Line2, lab.RunningLine));
@@ -156,20 +156,23 @@ public sealed class FleetCardsTests : IAsyncLifetime
         Assert.Equal("Claude", Assert.Single(lab.CanRunAgents).Name);
     }
 
-    // #7737 review: this app's connection makes an ordinary hello, so the host refuses fleet.list (FleetList.Authorize). The page keeps
-    // its machine rows and their summary until a roster is read; once one has been, a refusal keeps the cards, nothing confirmed.
+    // Fleet F6b (#7657): the page reads only the roster, which this app reads over the local pipe as a person (PersonRead, #7672).
+    // Until a read completes it says "Not confirmed yet", with no cards; a failed read says it can't read the list, never this
+    // machine's host's machines. Once a roster has been read, a failed read keeps the cards, nothing confirmed.
     [Fact]
-    public async Task A_refused_roster_keeps_the_machine_rows_until_one_is_read()
+    public async Task Until_a_roster_is_read_the_page_shows_no_machines_and_says_why()
     {
-        roster = _ => throw new HostErrorException("refused: fleet.list is for an agent connection that has passed agent.hello");
+        Assert.Equal((FleetViewModel.NotConfirmed, false), (main.FleetPageSummary, main.FleetCardsShown));
+        Assert.Empty(main.FleetCards);
+        roster = _ => throw new HostErrorException("refused: not now");
         var raised = new List<string?>();
         main.PropertyChanged += (_, e) => raised.Add(e.PropertyName);
         await main.ReadRosterAsync();
         Assert.Single(asked);
         Assert.False(main.FleetCardsShown);
         Assert.Empty(main.FleetCards);
-        Assert.NotEmpty(main.MachineRows);
-        Assert.Equal(main.FleetSummary, main.FleetPageSummary);
+        Assert.Equal(MainViewModel.RosterUnreadable, main.FleetPageSummary);
+        Assert.Contains(nameof(MainViewModel.FleetPageSummary), raised);
         Assert.DoesNotContain(nameof(MainViewModel.FleetCardsShown), raised);
 
         var refused = roster;
@@ -178,11 +181,13 @@ public sealed class FleetCardsTests : IAsyncLifetime
         Assert.True(main.FleetCardsShown);
         Assert.Contains(nameof(MainViewModel.FleetCardsShown), raised);
         Assert.Equal(3, main.FleetCards.Count);
+        Assert.Equal("3 machines · 2 online", main.FleetPageSummary);
 
         roster = refused;
         await main.ReadRosterAsync();
         Assert.True(main.FleetCardsShown);
         Assert.Equal(3, main.FleetCards.Count);
+        Assert.Equal("3 machines · 2 online", main.FleetPageSummary);
     }
 
     // Rules 10 and 11: one column under 760 px, where Running starts closed; two from 760, three from 1100, four from 1500.

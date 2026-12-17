@@ -101,15 +101,16 @@ namespace AgentBridge.App.Core
     public sealed partial class MainViewModel
     {
         public ObservableCollection<FleetCardViewModel> FleetCards { get; } = [];
-        public string FleetPageSummary { get; private set; } = "";
-        // The cards show once a roster has been read; until then the page keeps its machine rows. fleet.list admits only connections
-        // that passed agent.hello, which this app's does not yet (#7737 review), so a refusal must not empty the page.
+        // The page's one line: until a roster has been read, "Not confirmed yet", or once a read has failed, that it can't be read;
+        // never a figure from this machine's host. This app reads fleet.list over the local pipe as a person (PersonRead, #7672).
+        public string FleetPageSummary { get; private set; } = FleetViewModel.NotConfirmed;
+        public const string RosterUnreadable = "Can't read the machine list.";
         public bool FleetCardsShown => fleetRoster is not null;
 
         // The last roster read whole, and whether the latest read was. A failed read keeps the machines, every figure unconfirmed.
         FleetRoster? fleetRoster;
         IReadOnlyDictionary<string, FleetCanRun>? fleetCanRun;
-        bool rosterCurrent;
+        bool rosterCurrent, rosterTried;
         int rosterReading;
         bool fleetShown;
 
@@ -150,6 +151,7 @@ namespace AgentBridge.App.Core
             var shown = FleetCardsShown;
             if (read is not null) { fleetRoster = read; }
             rosterCurrent = read is not null;
+            rosterTried = true;
             SyncFleetCards();
             if (shown != FleetCardsShown) { Raise(nameof(FleetCardsShown)); }
         }
@@ -193,7 +195,7 @@ namespace AgentBridge.App.Core
                 if (at < 0) { FleetCards.Insert(i, want[i]); }
                 else if (at != i) { FleetCards.Move(at, i); }
             }
-            var summary = FleetCardsShown ? page.Summary : FleetSummary;
+            var summary = FleetCardsShown ? page.Summary : rosterTried ? RosterUnreadable : FleetViewModel.NotConfirmed;
             if (FleetPageSummary != summary) { FleetPageSummary = summary; Raise(nameof(FleetPageSummary)); }
             DrawUpdateAll();
             SyncFleetLoads();

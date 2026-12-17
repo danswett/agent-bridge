@@ -18,7 +18,6 @@ public sealed class MachineRowViewModel : Observable
     string? heldWhy;
     bool canShowSessions;
     bool canCheckHere;
-    string hostVersionText = "Host version: Not confirmed yet";
     MachineUpdateViewModel? update;
     MachineDiagnosisViewModel? diagnosis;
 
@@ -43,33 +42,20 @@ public sealed class MachineRowViewModel : Observable
     public string Facts { get => facts; internal set => Set(ref facts, value); }
     public string Status { get => status; internal set { if (Set(ref status, value)) { RaiseTile(); } } }
     int? sessions;
-    string? seenAgo;
     bool offersLaunch;
-    // What the tile reads from the fields above (#1147): see MachineTile.
-    internal void Tile(int? count, string? seen, bool launch)
+    // What the row's Launch here and Running read (#1147): see MachineTile. The Fleet card's words are the roster's.
+    internal void Tile(int? count, bool launch)
     {
-        (sessions, seenAgo, offersLaunch) = (count, seen, launch);
+        (sessions, offersLaunch) = (count, launch);
         RaiseTile();
     }
     void RaiseTile()
     {
-        Raise(nameof(HealthText));
-        Raise(nameof(HealthIcon));
         Raise(nameof(RunningText));
         Raise(nameof(CanLaunchHere));
-        Raise(nameof(LaunchWhy));
-        Raise(nameof(HasLaunchWhy));
-        Raise(nameof(ShowTile));
     }
-    public string HealthText => MachineTile.Health(status == "Offline", seenAgo).Text;
-    public string HealthIcon => MachineTile.Health(status == "Offline", seenAgo).Icon;
     public string RunningText => MachineTile.Running(sessions);
     public bool CanLaunchHere => !IsOffline && offersLaunch && MachineTile.CanLaunchHere(status, ViewOnly, Held);
-    public string? LaunchWhy => MachineTile.LaunchWhy(status, ViewOnly, Held);
-    public bool HasLaunchWhy => LaunchWhy is not null;
-    // An offline machine shows its header and Forget only.
-    public bool ShowTile => !IsOffline && status != "Offline";
-    public bool ShowHealth => !IsOffline;
     public string LaunchHereName => $"Launch a session on {name}";
     public bool ViewOnly => viewOnlyWhy is not null;
     // Why the machine takes no answers, replies or End session from here: the host's words.
@@ -104,7 +90,6 @@ public sealed class MachineRowViewModel : Observable
         internal set { if (Set(ref update, value)) { Raise(nameof(HasUpdate)); } }
     }
     public bool HasUpdate => update is not null;
-    public string HostVersionText { get => hostVersionText; internal set => Set(ref hostVersionText, value); }
     // Diagnose (#802): another machine's, while it is connected; never this one's.
     public MachineDiagnosisViewModel? Diagnosis
     {
@@ -121,9 +106,6 @@ public sealed class MachineRowViewModel : Observable
 public sealed partial class MainViewModel
 {
     public ObservableCollection<MachineRowViewModel> MachineRows { get; } = [];
-
-    // One line heading the page: text only, no health figure until one is reported.
-    public string FleetSummary => MachineTile.Fleet(MachineRows.Count, MachineRows.Count(r => r.Status is "Online" or "This machine"));
 
     // Called whenever a machine, its sessions, its update or the offline list may have changed.
     void SyncMachineRows()
@@ -151,14 +133,10 @@ public sealed partial class MainViewModel
             row.Facts = m.OfflineSince is { } since ? $"Last seen {Words.Ago(since, Time.GetUtcNow())}"
                 : string.Join(" · ", new[] { count is { } known ? Words.Plural(known, "session", "sessions") : MachineTile.Running(null), row.Held ? "Discovery held" : row.ViewOnly ? "View only" : null }.Where(s => s is not null));
             row.Status = leaving ? UpdateNowWords.Restarting : m.Offline ? "Offline" : !connected ? "Connecting" : m.IsLocal ? "This machine" : "Online";
-            row.Tile(count, m.OfflineSince is { } off ? Words.Ago(off, Time.GetUtcNow()) : null, m.Host.Can(LaunchProtocol.Capability));
+            row.Tile(count, m.Host.Can(LaunchProtocol.Capability));
             row.CanShowSessions = connected && !m.Offline && machines.Count > 1;
             row.CanCheckHere = m.IsLocal && CheckLocal is not null;
             row.Update = MachineUpdates.FirstOrDefault(u => u.Key == m.Key);
-            var version = m.Host.Hello?.Machine.HostVersion;
-            row.HostVersionText = connected && !m.Offline && m.SnapshotCurrent && m.Host.Sessions.Held is null
-                ? string.IsNullOrWhiteSpace(version) ? "Host version: Not reported" : $"Host version: {version}"
-                : "Host version: Not confirmed yet";
             // This machine's host is reached over the local pipe, which never serves diagnostics.
             if (m.IsLocal || m.Offline || !connected) { row.Diagnosis?.Close(); row.Diagnosis = null; }
             else if (row.Diagnosis?.Machine != m) { row.Diagnosis = new MachineDiagnosisViewModel(m, Time); }
@@ -180,7 +158,6 @@ public sealed partial class MainViewModel
             if (at < 0) { MachineRows.Insert(i, want[i]); }
             else if (at != i) { MachineRows.Move(at, i); }
         }
-        Raise(nameof(FleetSummary));
         // A card's actions are its machine's row's, so a row that comes or goes is reflected on the Fleet page.
         SyncFleetCards();
     }
