@@ -118,7 +118,7 @@ public sealed partial class SentMessageView : StackPanel
         catch (Exception e) when (Unavailable(e)) { return false; }
     }
 
-    static (double Width, double Height) BoxSize(int count) => count == 1 ? (242, 162) : (116, 116);
+    static (double Width, double Height) BoxSize(int count) => count == 1 ? (240, 160) : (116, 116);
 
     static Grid Layout(int count)
     {
@@ -192,9 +192,16 @@ public sealed partial class SentMessageView : StackPanel
         Child = new TextBlock { Text = file.Name + (file.Image ? "\n" + note : ""), TextWrapping = TextWrapping.Wrap, Style = (Style)Application.Current.Resources["AbTypeRow"] },
     };
 
-    static Border Preview(Picture p, bool single, ProgressRing busy)
+    static Border Preview(Picture p, bool single, ProgressRing busy, double width, double height)
     {
         var image = new Image { Source = p.Thumbnail, Stretch = single ? Stretch.Uniform : Stretch.UniformToFill };
+        // Alone, an image is never drawn larger than its pixels, inside the box's border.
+        if (single)
+        {
+            var scale = Math.Min(1, Math.Min((width - 2) / Math.Max(1u, p.Width), (height - 2) / Math.Max(1u, p.Height)));
+            image.Width = p.Width * scale;
+            image.Height = p.Height * scale;
+        }
         AutomationProperties.SetAutomationId(image, "SentImage");
         AutomationProperties.SetName(image, p.File.Name);
         return new Border { CornerRadius = new CornerRadius(8), Child = new Grid { Children = { image, busy } } };
@@ -227,7 +234,7 @@ public sealed partial class SentMessageView : StackPanel
             await picture.Thumbnail.SetSourceAsync(stream);
             if (version != generation) { return; }
             pictures.Add(picture);
-            button.Content = Preview(picture, single, new ProgressRing { IsActive = false, Visibility = Visibility.Collapsed });
+            button.Content = Preview(picture, single, new ProgressRing { IsActive = false, Visibility = Visibility.Collapsed }, button.Width, button.Height);
             button.Tag = picture;
             button.IsEnabled = true;
             if (more is not null) { more.IsEnabled = true; }
@@ -270,7 +277,7 @@ public sealed partial class SentMessageView : StackPanel
             var busy = new ProgressRing { Width = 20, Height = 20, IsActive = false, Visibility = Visibility.Collapsed };
             var fetch = more || p is not null || file.Cached is not null || Here(file.Path) ? null : card?.AskThumbnail("@" + file.Path);
             object content = more ? new TextBlock { Text = $"+{read.Count - 3}" }
-                : p is not null ? Preview(p, read.Count == 1, busy)
+                : p is not null ? Preview(p, read.Count == 1, busy, width, height)
                 : fetch is null ? Chip(file)
                 : new ProgressRing { Width = 20, Height = 20, IsActive = true };
             var button = new Button
