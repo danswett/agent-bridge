@@ -34,6 +34,9 @@ public sealed record AgentPolicy
     // Copilot launches and adoptions on this host. On unless stated false (owner, Dec 15: headless is the default); turning it
     // off never strands an inbox-owned or adopting session.
     public bool HeadlessCopilot { get; init; }
+    // agents.headless.codex (X4): the same switch for headless Codex launches. OFF unless stated true (Chief's ruling, Dec 16):
+    // a headless Codex launch has not yet been proved end to end on a real machine, so it never follows agents.enabled.
+    public bool HeadlessCodex { get; init; }
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -102,6 +105,8 @@ public sealed record AgentPolicy
                     foreach (var h in headless.EnumerateObject())
                     {
                         if (h.Name == "copilot") { policy = policy with { HeadlessCopilot = Bool(h.Value, "agents.headless.copilot", problems) }; headlessStated = true; }
+                        // Its own value and nothing of Copilot's: stating codex leaves copilot unstated, still following agents.enabled.
+                        else if (h.Name == "codex") { policy = policy with { HeadlessCodex = Bool(h.Value, "agents.headless.codex", problems) }; }
                         else { Unknown($"agents.headless.{h.Name}", problems); }
                     }
                     break;
