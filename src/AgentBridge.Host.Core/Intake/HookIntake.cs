@@ -401,7 +401,8 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
         if (!ReconcileApprovals(beat)) { return 0; }
         EnsureWatcher();
         var handled = Consume();
-        ConsumeHookFailures();
+        // #7449: the daemon may have been found during Consume; its failure notes are its own.
+        if (Paused is null) { ConsumeHookFailures(); }
         _passed = true;
         // Each deletion asks first: the markers are the daemon's once it has started.
         if (_handlers.WithdrawalsPending && Paused is null) { _handlers.RetryWithdrawals(); }
