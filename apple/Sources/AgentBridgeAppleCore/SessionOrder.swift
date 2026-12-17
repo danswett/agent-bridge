@@ -27,6 +27,47 @@ public struct SessionArrangement: Sendable, Equatable {
     public let sessions: [SessionOrderEntry]
 }
 
+public enum SessionOrderGroup: Sendable, Equatable {
+    case pinned
+    case sessions
+}
+
+/// Where a row on screen stands in its group, 1-based, for what a grab says.
+public struct SessionOrderPosition: Sendable, Equatable {
+    public let group: SessionOrderGroup
+    public let at: Int
+    public let of: Int
+}
+
+public enum SessionOrderFailure: Sendable, Equatable {
+    case none
+    case loadFailed
+    case saveFailed
+}
+
+/// Where this device keeps the order: the record as JSON text under one key, as
+/// pwa/js/session-order.js keeps it in localStorage. A throw is storage that can't be read or written.
+public protocol SessionOrderStorage {
+    func load(_ key: String) throws -> String?
+    func save(_ value: String, forKey key: String) throws
+}
+
+public struct UserDefaultsSessionOrderStorage: SessionOrderStorage {
+    private let defaults: UserDefaults
+
+    public init(_ defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    public func load(_ key: String) -> String? {
+        defaults.string(forKey: key)
+    }
+
+    public func save(_ value: String, forKey key: String) {
+        defaults.set(value, forKey: key)
+    }
+}
+
 /// The order of the sessions list: the person's, not the host's. Rule for rule the same as
 /// src/AgentBridge.App.Core/SessionOrder.cs and pwa/js/session-order.js.
 ///
@@ -35,19 +76,23 @@ public struct SessionArrangement: Sendable, Equatable {
 ///   * Pinned rows sit above the rest. Most recent: meaningful activity. Machine: by machine
 ///     name, then your order. Each sorts within Pinned and within the rest.
 ///
-/// Kept in memory for now. Saving it on this device (falling back to Most recent when storage
-/// fails), groups (#767), roaming (#759), Ended and unread are later slices.
+/// Kept on this device, saved on each change. Storage that can't be read or written falls back
+/// to Most recent: an order that can't be kept would be lost at the next start. Groups (#767),
+/// roaming (#759), Ended and unread are later slices.
 public final class SessionOrder {
     /// Rows remembered whose sessions aren't shown now, bounded so the record never grows without end.
     static let maxKeys = 300
+    static let storageKey = "agent-bridge.app.order"
 
-    /// The record a later slice saves, in pwa/js/session-order.js's shape.
+    /// The record kept, in pwa/js/session-order.js's shape.
     private struct State: Codable {
         var sort: SessionSort = .yours
         var pinned: [String] = []
         var order: [String] = []
     }
 
+    private let storage: (any SessionOrderStorage)?
+    public private(set) var failure = SessionOrderFailure.none
     private var state = State()
     private var activity: [String: (session: BridgeSession, at: String)] = [:]
     /// What the last arrange showed: moves are among the rows on screen, not rows remembered.
@@ -56,15 +101,64 @@ public final class SessionOrder {
     /// Rows shown whose machine hasn't sent its whole list: they have no place yet.
     private var pending: Set<String> = []
 
-    public init() {}
+    /// storage: where the order is kept, or nil to keep it only while the app runs.
+    public init(storage: (any SessionOrderStorage)? = nil) {
+        self.storage = storage
+        do {
+            state = try Self.read(storage?.load(Self.storageKey))
+        } catch {
+            failure = .loadFailed
+            state.sort = .recent
+        }
+    }
+
+    /// A stored record, sanitised as pwa/js/session-order.js's read() does: what isn't readable
+    /// is left out, fields it doesn't know are dropped, and a sort it doesn't know is Your order.
+    private static func read(_ raw: String?) -> State {
+        let json = try? JSONSerialization.jsonObject(with: Data((raw ?? "").utf8))
+        let record = json as? [String: Any] ?? [:]
+        func strings(_ field: String) -> [String] {
+            var seen = Set<String>()
+            let list = (record[field] as? [Any] ?? []).compactMap { $0 as? String }
+            return list.filter { seen.insert($0).inserted }
+        }
+        let pinned = strings("pinned")
+        let pins = Set(pinned)
+        let sort = (record["sort"] as? String).flatMap(SessionSort.init(rawValue:)) ?? .yours
+        return State(sort: sort, pinned: pinned, order: strings("order").filter { !pins.contains($0) })
+    }
+
+    private func save() {
+        // A failed read left fallback state, not the person's saved order. Never overwrite it.
+        guard failure != .loadFailed, let storage else { return }
+        do {
+            let data = try JSONEncoder().encode(state)
+            try storage.save(String(decoding: data, as: UTF8.self), forKey: Self.storageKey)
+            failure = .none
+        } catch {
+            // The list says Most recent rather than pretend. Recovery enables Your order
+            // without selecting it.
+            state.sort = .recent
+            failure = .saveFailed
+        }
+    }
 
     public static func key(machine: String, session: String) -> String {
         "\(machine)\n\(session)"
     }
 
+    /// Whether the order can be kept. When it can't, the list is Most recent.
+    public var usable: Bool {
+        failure == .none
+    }
+
     public var sort: SessionSort {
-        get { state.sort }
-        set { state.sort = newValue }
+        get { usable ? state.sort : .recent }
+        set {
+            guard state.sort != newValue else { return }
+            state.sort = newValue
+            save()
+        }
     }
 
     public func isPinned(_ key: String) -> Bool {
@@ -156,6 +250,7 @@ public final class SessionOrder {
         for index in state.order.indices.reversed() where state.order.count + state.pinned.count > Self.maxKeys && !live.contains(state.order[index]) {
             state.order.remove(at: index)
         }
+        save()
     }
 
     /// The shown rows a row moves among. Groups (#767) will narrow Sessions to the row's own group.
@@ -169,6 +264,24 @@ public final class SessionOrder {
         guard sort == .yours, !pending.contains(key), let group = shownGroup(key),
               let index = group.firstIndex(of: key) else { return false }
         return group.indices.contains(index + delta) && !pending.contains(group[index + delta])
+    }
+
+    public func isPending(_ key: String) -> Bool {
+        pending.contains(key)
+    }
+
+    /// Where a row on screen stands in its group; nil if it isn't shown.
+    public func position(_ key: String) -> SessionOrderPosition? {
+        guard let group = shownGroup(key), let index = group.firstIndex(of: key) else { return nil }
+        let name: SessionOrderGroup = shownPinned.contains(key) ? .pinned : .sessions
+        return SessionOrderPosition(group: name, at: index + 1, of: group.count)
+    }
+
+    /// The rows either side of a shown one in its group, so a cancelled move can put it back.
+    public func neighbours(_ key: String) -> (previous: String?, next: String?)? {
+        guard let group = shownGroup(key), let index = group.firstIndex(of: key) else { return nil }
+        let previous = index > 0 ? group[index - 1] : nil
+        return (previous, group.indices.contains(index + 1) ? group[index + 1] : nil)
     }
 
     /// Moves a row past its neighbour on screen. Rows remembered for sessions not shown keep
@@ -203,6 +316,7 @@ public final class SessionOrder {
         } else {
             put(&state.order)
         }
+        save()
     }
 
     private func drop(_ key: String) {
@@ -219,6 +333,7 @@ public final class SessionOrder {
         } else {
             state.order.insert(key, at: 0)
         }
+        save()
     }
 
     /// A machine's complete list: rows remembered for its sessions that aren't in it ended while
@@ -229,7 +344,11 @@ public final class SessionOrder {
             key.hasPrefix(prefix) && !liveIDs.contains(String(key.dropFirst(prefix.count)))
         }
         activity = activity.filter { !gone($0.key) }
+        let before = state.order.count + state.pinned.count
         state.order.removeAll(where: gone)
         state.pinned.removeAll(where: gone)
+        if state.order.count + state.pinned.count != before {
+            save()
+        }
     }
 }
