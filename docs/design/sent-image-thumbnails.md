@@ -1,6 +1,6 @@
-# Sent-image thumbnails from the host (design, not built)
+# Sent-image thumbnails from the host
 
-**Status:** proposed. Owner ask, tied to #7529.
+**Status:** slices 1-3 built. Owner ask, tied to #7529.
 
 ## Problem
 
@@ -93,5 +93,8 @@ Result: `{ "width": <px>, "height": <px>, "type": "image/png" | "image/jpeg", "d
 2. Host: `session.attachment.thumbnail` with protocol vectors and tests, including one that
    the largest reply stays under 48 KiB. `too-large` is sent only after every check above
    passes, so it reveals nothing `not-found` hides.
-3. App: fetch from the host for cache misses.
+3. App: fetch from the host for cache misses (built). While a request runs the box shows a
+   progress ring; `not-found` says "No longer on the host", `too-large` "Preview too large",
+   and `busy` is asked once more on a later draw. Replies are checked (type, size, signature)
+   and kept in the same cache.
 4. PWA: show sent images.

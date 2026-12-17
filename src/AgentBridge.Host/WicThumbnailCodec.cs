@@ -17,7 +17,7 @@ sealed class WicThumbnailCodec(long maxPixels = WicThumbnailCodec.MaxPixels) : I
     static readonly Guid Jpeg = new("19e4a5aa-5662-4fc5-a0c0-1758028e1057");
     static readonly Guid Bgra = new("6fddc324-4e03-4bfe-b185-3d77768dc90f");
     static readonly Guid Bgr = new("6fddc324-4e03-4bfe-b185-3d77768dc90c");
-    const int OnDemand = 0, NoCache = 2, CacheOnLoad = 1, Fant = 3;
+    const int OnDemand = 0, NoCache = 2, CacheOnLoad = 2, Fant = 3;
 
     // The stream must be a file's, read from its start; anything else throws and reads as not found.
     public ThumbnailImage? Make(Stream image, int maxSide, int maxBytes)

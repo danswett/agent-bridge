@@ -68,12 +68,12 @@ static partial class SelfTest
                 && ById<Image>(b, "SentImage")?.Source is BitmapImage { PixelWidth: > 0 }
                 && Find<TextBlock>(b).All(t => !t.Text.Contains(folder, StringComparison.Ordinal))), TimeSpan.FromSeconds(10)),
                 "renders an image-only historical sent bubble as a thumbnail without path text");
-            // #7529: chips are drawn with the message, and a bubble loaded again is not rebuilt (no size change in Loaded).
+            // #7529: chips and image boxes are drawn with the message, and a bubble loaded again is not rebuilt (no size change in Loaded).
             var loose = new SentMessageView { Message = $"@{missing}\n@{document}\nWords", Opacity = 0, IsHitTestVisible = false };
             var before = loose.Children.ToList();
             var chipWords = before.OfType<StackPanel>().SelectMany(p => p.Children.OfType<Border>()).Select(b => (b.Child as TextBlock)?.Text ?? "").ToList();
-            check(chipWords.Count == 2 && chipWords.Any(t => t.Contains("missing.png\nNot available on this device", StringComparison.Ordinal))
-                && chipWords.Any(t => t == "report.pdf"), "draws missing-file and document chips before the bubble is loaded");
+            check(chipWords.SequenceEqual(["report.pdf"]) && before.OfType<StackPanel>().SelectMany(p => p.Children.OfType<Grid>()).Single().Children.Count == 1,
+                "draws a missing image's box and a document chip before the bubble is loaded");
             var root = (Panel)window.RootElement;
             root.Children.Add(loose);
             await Until(() => loose.IsLoaded, TimeSpan.FromSeconds(5));

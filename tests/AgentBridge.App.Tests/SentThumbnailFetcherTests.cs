@@ -1,0 +1,123 @@
+using AgentBridge.App.Core;
+using AgentBridge.Protocol;
+using Xunit;
+
+// docs/design/sent-image-thumbnails.md, slice 3: what the app asks a host for, how often, and what it accepts.
+public sealed class SentThumbnailFetcherTests
+{
+    const string Png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    static ThumbnailResult Image(string type = "image/png", string data = Png, int width = 4, int height = 3) =>
+        new() { Type = type, Data = data, Width = width, Height = height };
+
+    [Fact]
+    public async Task One_request_per_reference_shared_in_flight_and_kept_after()
+    {
+        var fetcher = new SentThumbnailFetcher();
+        var host = new object();
+        var answer = new TaskCompletionSource<ThumbnailResult?>();
+        var calls = 0;
+        Task<ThumbnailResult?> Ask(CancellationToken _) { Interlocked.Increment(ref calls); return answer.Task; }
+
+        var first = fetcher.FetchAsync(host, "@a", Ask);
+        Assert.Same(first, fetcher.FetchAsync(host, "@a", Ask));
+        answer.SetResult(Image());
+        Assert.Equal(SentThumbnailState.Ready, (await first).State);
+        Assert.Equal(SentThumbnailState.Ready, (await fetcher.FetchAsync(host, "@a", Ask)).State);
+        Assert.Equal(1, calls);
+        await fetcher.FetchAsync(new object(), "@a", Ask);
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task At_most_two_at_once_per_host()
+    {
+        var fetcher = new SentThumbnailFetcher();
+        var host = new object();
+        var gate = new TaskCompletionSource<ThumbnailResult?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int running = 0, most = 0, started = 0, otherStarted = 0;
+        async Task<ThumbnailResult?> Ask(CancellationToken _)
+        {
+            var now = Interlocked.Increment(ref running);
+            Interlocked.Increment(ref started);
+            lock (gate) { most = Math.Max(most, now); }
+            try { return await gate.Task; } finally { Interlocked.Decrement(ref running); }
+        }
+
+        var all = Enumerable.Range(0, 5).Select(i => fetcher.FetchAsync(host, $"@{i}", Ask)).ToList();
+        var other = fetcher.FetchAsync(new object(), "@0", _ => { Interlocked.Increment(ref otherStarted); return gate.Task; });
+        for (var i = 0; i < 200 && (Volatile.Read(ref started) < 2 || Volatile.Read(ref otherStarted) < 1); i++) { await Task.Delay(10); }
+        await Task.Delay(50);
+        Assert.Equal(SentThumbnailFetcher.PerHost, Volatile.Read(ref started));
+        Assert.Equal(1, Volatile.Read(ref otherStarted));
+        gate.SetResult(Image());
+        await Task.WhenAll([.. all, other]);
+        Assert.Equal(5, started);
+        Assert.Equal(SentThumbnailFetcher.PerHost, most);
+    }
+
+    [Theory]
+    [InlineData(ThumbnailProtocol.NotFound, SentThumbnailState.NotFound, "No longer on the host")]
+    [InlineData(ThumbnailProtocol.TooLarge, SentThumbnailState.TooLarge, "Preview too large")]
+    [InlineData(ThumbnailProtocol.Busy, SentThumbnailState.Busy, "Not available on this device")]
+    [InlineData("something-new", SentThumbnailState.Failed, "Not available on this device")]
+    public void Outcomes_map_to_what_the_box_says(string outcome, SentThumbnailState state, string note)
+    {
+        var got = SentThumbnailFetcher.Check(new ThumbnailResult { Outcome = outcome });
+        Assert.Equal(state, got.State);
+        Assert.Equal(note, got.Note);
+        Assert.Null(got.Bytes);
+    }
+
+    [Fact]
+    public void Only_a_png_or_jpeg_within_the_limit_is_taken()
+    {
+        var ok = SentThumbnailFetcher.Check(Image());
+        Assert.Equal(SentThumbnailState.Ready, ok.State);
+        Assert.Equal(Convert.FromBase64String(Png), ok.Bytes);
+        var oversize = Convert.ToBase64String([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, .. new byte[ThumbnailProtocol.MaxBytes]]);
+        foreach (var bad in new ThumbnailResult?[]
+        {
+            null, Image(type: "image/gif"), Image(type: "image/svg+xml"), Image(data: oversize), Image(data: "not base64!"),
+            Image(type: "image/jpeg"), Image(width: 0), Image(height: -1), Image() with { Data = null },
+        })
+        {
+            Assert.Equal(SentThumbnailState.Failed, SentThumbnailFetcher.Check(bad).State);
+        }
+    }
+
+    [Fact]
+    public async Task A_busy_host_is_asked_once_more_and_a_failure_is_kept()
+    {
+        var fetcher = new SentThumbnailFetcher();
+        var host = new object();
+        var calls = 0;
+        Task<ThumbnailResult?> Busy(CancellationToken _) { calls++; return Task.FromResult<ThumbnailResult?>(new() { Outcome = ThumbnailProtocol.Busy }); }
+        Task<ThumbnailResult?> Throws(CancellationToken _) { calls++; throw new IOException("gone"); }
+
+        Assert.Equal(SentThumbnailState.Busy, (await fetcher.FetchAsync(host, "@a", Busy)).State);
+        Assert.Equal(SentThumbnailState.Busy, (await fetcher.FetchAsync(host, "@a", Busy)).State);
+        Assert.Equal(SentThumbnailState.Busy, (await fetcher.FetchAsync(host, "@a", Busy)).State);
+        Assert.Equal(2, calls);
+
+        Assert.Equal(SentThumbnailState.Failed, (await fetcher.FetchAsync(host, "@b", Throws)).State);
+        Assert.Equal(SentThumbnailState.Failed, (await fetcher.FetchAsync(host, "@b", Throws)).State);
+        Assert.Equal(3, calls);
+    }
+
+    [Fact]
+    public async Task A_write_whose_move_fails_leaves_no_part()
+    {
+        var folder = Directory.CreateTempSubdirectory("sent-thumbs-").FullName;
+        try
+        {
+            var path = Path.Combine(folder, "a.png");
+            await Assert.ThrowsAsync<IOException>(() => SentThumbnailFetcher.WriteAtomicAsync(path, [1, 2], (_, _) => throw new IOException("locked")));
+            Assert.Empty(Directory.GetFiles(folder));
+
+            await SentThumbnailFetcher.WriteAtomicAsync(path, [3]);
+            Assert.Equal([path], Directory.GetFiles(folder));
+            Assert.Equal([3], await File.ReadAllBytesAsync(path));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+}

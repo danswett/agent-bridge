@@ -66,10 +66,7 @@ static class SentThumbnails
                 var bytes = new byte[output.Size];
                 output.Seek(0);
                 await output.ReadAsync(bytes.AsBuffer(), (uint)bytes.Length, InputStreamOptions.None);
-                var path = For(reference);
-                var part = path + ".part";
-                await File.WriteAllBytesAsync(part, bytes);
-                File.Move(part, path, overwrite: true);
+                await SentThumbnailFetcher.WriteAtomicAsync(For(reference), bytes);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or COMException or ArgumentException or NotSupportedException)
             {
@@ -77,6 +74,24 @@ static class SentThumbnails
             }
         }
         Prune();
+    }
+
+    // A thumbnail the host made (slice 3), already checked, kept under the reference's key; its path, or null if not written.
+    public static async Task<string?> SaveBytesAsync(string reference, byte[] bytes)
+    {
+        try
+        {
+            Directory.CreateDirectory(Folder);
+            var path = For(reference);
+            await SentThumbnailFetcher.WriteAtomicAsync(path, bytes);
+            Prune();
+            return path;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            AppLog.Write($"sent image from the host not kept: {e.GetType().Name}");
+            return null;
+        }
     }
 
     // At most Keep of them, none older than KeepFor; leftovers of an interrupted write go too.

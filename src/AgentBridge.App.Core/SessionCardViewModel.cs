@@ -123,6 +123,12 @@ public sealed partial class SessionCardViewModel : Observable
         result.Changed += OnStoredChanged;
         return result;
     }
+    // A sent image's thumbnail from the host (reference: "@<path>"); null when it cannot be asked.
+    public Task<SentThumbnail>? AskThumbnail(string reference) =>
+        ctx.Host is { State: LinkState.Connected } host && host.Can(ThumbnailProtocol.Capability)
+            ? SentThumbnailFetcher.Shared.FetchAsync(host, reference, ct => host.CallAsync<ThumbnailResult?>(ThumbnailProtocol.Op,
+                new ThumbnailRequest { Session = session.Id, Ref = reference }, TimeSpan.FromSeconds(15), ct))
+            : null;
     // Its delegates (ui.md §6.3): the strip, the Delegates tab, the inspector and the
     // conversation's one-line events.
     public DelegatesViewModel Delegates { get; }
