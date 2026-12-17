@@ -110,11 +110,11 @@ static class ArmCheckCommand
                 var facts = MergeRuleCommand.ParseFacts(root, config);
                 var maxAge = double.TryParse(Environment.GetEnvironmentVariable("FRESHNESS_MAX_AGE_HOURS"), System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out var hours) && hours > 0 ? hours : 24;
-                output.WriteLine(MergeRuleCommand.FreshnessLine(facts, DateTimeOffset.UtcNow, maxAge, () => null));
+                output.WriteLine(MergeRuleCommand.FreshnessLine(facts, $"arm={(no.Count == 0 ? "yes" : "no")}", DateTimeOffset.UtcNow, maxAge, () => null));
             }
             catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or JsonException)
             {
-                output.WriteLine("freshness (shadow): unreadable");
+                output.WriteLine($"freshness (shadow): head={(head.Length > 0 ? head : "unknown")} arm={(no.Count == 0 ? "yes" : "no")} unreadable");
             }
             if (no.Count == 0)
             {

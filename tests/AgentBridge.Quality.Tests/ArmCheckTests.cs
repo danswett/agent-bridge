@@ -63,7 +63,7 @@ public sealed class ArmCheckTests : IDisposable
     [Theory]
     [InlineData(2.0, "hours=2.0 commits_behind=unreadable would_refuse=no (over 24h)")]
     [InlineData(30.0, "hours=30.0 commits_behind=unreadable would_refuse=yes (over 24h)")]
-    [InlineData(null, "run=9 unreadable")]
+    [InlineData(null, "arm=yes run=9 unreadable")]
     public void The_freshness_shadow_logs_the_CI_runs_age_and_never_changes_the_answer(double? hoursAgo, string expected)
     {
         var result = Run(pr =>
@@ -72,7 +72,7 @@ public sealed class ArmCheckTests : IDisposable
                 pr["commits"]!["nodes"]![0]!["commit"]!["checkSuites"]!["nodes"]![0]!["workflowRun"]!["createdAt"] = DateTimeOffset.UtcNow.AddHours(-h).ToString("o");
         });
         Clear(result);
-        Assert.Contains($"freshness (shadow): {(hoursAgo is null ? "" : "run=9 tested_at=")}", result.Output, StringComparison.Ordinal);
+        Assert.Matches($@"freshness \(shadow\): pr=\d+ head=[0-9a-f]{{40}} arm=yes run=9 {(hoursAgo is null ? "unreadable" : "tested_at=")}", result.Output);
         Assert.Contains(expected, result.Output, StringComparison.Ordinal);
     }
 

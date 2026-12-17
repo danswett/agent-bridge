@@ -771,7 +771,7 @@ static partial class MergeRuleCommand
                     output.WriteLine($"    reason: {MergeRule.Printable(reason)}");
                 foreach (var file in verdict.SensitiveFiles)
                     output.WriteLine($"    sensitive: {MergeRule.Printable(file)}");
-                output.WriteLine($"    {FreshnessLine(session, pr)}");
+                output.WriteLine($"    {FreshnessLine(session, pr, verdict.State)}");
                 rows.Add($"| #{pr.Number} | `{MergeRule.Short(pr.HeadSha)}` | {verdict.State} | {MergeRule.Cell(verdict.Description)} | {string.Join("<br>", verdict.Reasons.Select(r => MergeRule.Cell(MergeRule.Printable(r))))} | {MergeRule.Cell(action)} |");
             }
             if (judged.Count > 1)
@@ -882,11 +882,13 @@ static partial class MergeRuleCommand
     /// Freshness shadow (#8304 D3, Chief S54 09:40): how old the tested base is, in hours and in main commits, for every judgement.
     /// Logged only; it never changes a verdict, and a read that fails says so. The base is approximated by the CI run's creation time
     /// (a re-run keeps it), and commits behind counts main's commits since then (one read of main per evaluation).
+    /// The line carries the pull request, its head and the answer (verdict= or arm=), so the pass rates are one grep.
     /// </summary>
-    internal static string FreshnessLine(PullRequestFacts pr, DateTimeOffset now, double maxAgeHours, Func<IReadOnlyList<DateTimeOffset>?> mainCommitTimes)
+    internal static string FreshnessLine(PullRequestFacts pr, string answer, DateTimeOffset now, double maxAgeHours, Func<IReadOnlyList<DateTimeOffset>?> mainCommitTimes)
     {
+        var who = string.Create(CultureInfo.InvariantCulture, $"freshness (shadow): pr={pr.Number} head={pr.HeadSha} {answer}");
         if (pr.TestedRunId is not { } runId || pr.TestedAt is not { } testedAt)
-            return $"freshness (shadow): run={(pr.TestedRunId?.ToString(CultureInfo.InvariantCulture) ?? "none")} unreadable (no CI pull_request run time)";
+            return $"{who} run={(pr.TestedRunId?.ToString(CultureInfo.InvariantCulture) ?? "none")} unreadable (no CI pull_request run time)";
         var hours = (now - testedAt).TotalHours;
         string behind;
         var times = mainCommitTimes();
@@ -897,10 +899,10 @@ static partial class MergeRuleCommand
             behind = count >= times.Count && times.Count >= FreshnessLookback ? $">={count}" : count.ToString(CultureInfo.InvariantCulture);
         }
         return string.Create(CultureInfo.InvariantCulture,
-            $"freshness (shadow): run={runId} tested_at={testedAt.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ} hours={hours:0.0} commits_behind={behind} would_refuse={(hours > maxAgeHours ? "yes" : "no")} (over {maxAgeHours:0.#}h)");
+            $"{who} run={runId} tested_at={testedAt.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ} hours={hours:0.0} commits_behind={behind} would_refuse={(hours > maxAgeHours ? "yes" : "no")} (over {maxAgeHours:0.#}h)");
     }
 
-    static string FreshnessLine(Session session, PullRequestFacts pr) => FreshnessLine(pr, session.Now(), session.FreshnessMaxAgeHours, () =>
+    static string FreshnessLine(Session session, PullRequestFacts pr, string verdict) => FreshnessLine(pr, $"verdict={verdict}", session.Now(), session.FreshnessMaxAgeHours, () =>
     {
         try
         {

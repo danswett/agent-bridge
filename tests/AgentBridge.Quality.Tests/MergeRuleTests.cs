@@ -1309,9 +1309,9 @@ public partial class MergeRuleTests
             var unreadable = Judge(new FakeGitHub(GraphQLPullRequest(Head, extraSuites: [ci])));
             var none = Judge(new FakeGitHub(GraphQLPullRequest(Head)));
 
-            Assert.Matches(@"    freshness \(shadow\): run=11 tested_at=\S+Z hours=30\.0 commits_behind=2 would_refuse=yes \(over 24h\)", read);
+            Assert.Matches($@"    freshness \(shadow\): pr=42 head={Head} verdict=\w+ run=11 tested_at=\S+Z hours=30\.0 commits_behind=2 would_refuse=yes \(over 24h\)", read);
             Assert.Contains("hours=30.0 commits_behind=unreadable would_refuse=yes", unreadable, StringComparison.Ordinal);
-            Assert.Contains("freshness (shadow): run=none unreadable", none, StringComparison.Ordinal);
+            Assert.Matches($@"freshness \(shadow\): pr=42 head={Head} verdict=\w+ run=none unreadable", none);
             static string Verdict(string output) => output.Split('\n').First(line => line.StartsWith("#42 ", StringComparison.Ordinal));
             Assert.Equal(Verdict(none), Verdict(read));
             Assert.Equal(Verdict(none), Verdict(unreadable));
@@ -1331,8 +1331,8 @@ public partial class MergeRuleTests
         var tested = new DateTimeOffset(2026, 12, 16, 0, 0, 0, TimeSpan.Zero);
         var facts = new PullRequestFacts(42, "OPEN", false, "main", Head, [], [], true, [], [], null, null) { TestedRunId = 7, TestedAt = tested };
         var times = Enumerable.Range(0, read).Select(i => i < newer ? tested.AddMinutes(1 + i) : tested.AddMinutes(-1 - i)).ToList();
-        Assert.Equal($"freshness (shadow): run=7 tested_at=2026-12-16T00:00:00Z hours=6.0 commits_behind={expected} would_refuse=no (over 8h)",
-            MergeRuleCommand.FreshnessLine(facts, tested.AddHours(6), 8, () => times));
+        Assert.Equal($"freshness (shadow): pr=42 head={Head} verdict=success run=7 tested_at=2026-12-16T00:00:00Z hours=6.0 commits_behind={expected} would_refuse=no (over 8h)",
+            MergeRuleCommand.FreshnessLine(facts, "verdict=success", tested.AddHours(6), 8, () => times));
     }
 
     [Fact]
