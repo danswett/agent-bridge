@@ -30,7 +30,7 @@ on:
         type: string
         default: ''
       use_ab_ci:
-        description: Run this release's plan, Windows product shards, product-complete and light jobs on the release pool (ab-ci-release) instead of waiting for hosted ones (AB_CI_SELF_HOSTED still turns it off). AB_CI_RELEASE_RUNNER true adds quality-gate, app-gate and publish-gate on its Linux runners. Untick to run it all hosted. Signing, packing and publishing stay hosted
+        description: Run this release's plan, Windows product shards, product-complete and light jobs on the release pool (ab-ci-release) instead of waiting for hosted ones (AB_CI_SELF_HOSTED still turns it off). AB_CI_RELEASE_RUNNER true adds quality-gate and app-gate on its Linux runners. Untick to run it all hosted. Signing, packing and publishing stay hosted
         type: boolean
         default: true
   # Daily, off peak (04:17 PST / 05:17 PDT), on main only: the whole ring with both Arm64 legs, to catch runner image and
@@ -1798,8 +1798,7 @@ jobs:
     if: >-
       !cancelled() && github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && !(github.event_name == 'push' && vars.AB_CI_RELEASE_TRAIN == 'true') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge'
       && needs.quality-gate.result == 'success' && needs.app-gate.result == 'success' && needs.app-gate.outputs.app == 'success'
-    # Only reads this run's artifact list (no signing identity, nothing shipped), so a release dispatch may take the release pool (quality-gate).
-    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && vars.AB_CI_RELEASE_RUNNER == 'true' && github.event_name == 'workflow_dispatch' && inputs.use_ab_ci && github.ref == 'refs/heads/main' && fromJSON('["self-hosted","linux","x64","ab-ci-release"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: read
@@ -2491,8 +2490,8 @@ jobs:
     if: always()
     # main_green waits on this seconds-long job, which queued behind every hosted job of a merge burst (Dec 14: the burst's
     # main pushes each held about 160 hosted job-minutes). A push to main runs it on main's own pool, as plan and
-    # product-complete do; a release dispatch (use_ab_ci) with AB_CI_RELEASE_RUNNER true runs it, app-gate and publish-gate on
-    # the release pool's Linux runners (hosted Ubuntu starves behind PR runs); everything else stays hosted.
+    # product-complete do; a release dispatch (use_ab_ci) with AB_CI_RELEASE_RUNNER true runs it and app-gate on the release
+    # pool's Linux runners (hosted Ubuntu starves behind PR runs); everything else, publish-gate included (it ships), stays hosted.
     runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci && vars.AB_CI_RELEASE_RUNNER == 'true') && github.ref == 'refs/heads/main' && fromJSON(github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:

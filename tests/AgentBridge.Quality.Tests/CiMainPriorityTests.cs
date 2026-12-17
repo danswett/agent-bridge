@@ -52,7 +52,6 @@ public class CiMainPriorityTests
 
     [Theory]
     [InlineData("app-gate")]
-    [InlineData("publish-gate")]
     public void Release_gates_take_the_release_pool_only_on_a_release_dispatch_with_the_switch_on(string name)
     {
         var job = Job("ci.yml", name);
@@ -64,6 +63,11 @@ public class CiMainPriorityTests
         Assert.Equal("ubuntu-latest", Route(job, "push", "refs/heads/main", releaseRunner: "true"));
         Assert.Equal("ubuntu-latest", Route(job, "pull_request", "refs/pull/42/merge", releaseRunner: "true"));
     }
+
+    // Q11 R2 P1 on #8262: publish-gate is on the shipping chain, so it stays hosted even with the release runner on.
+    [Fact]
+    public void Publish_gate_stays_hosted_on_a_release_dispatch_with_the_switch_on()
+        => Assert.Equal("ubuntu-latest", Route(Job("ci.yml", "publish-gate"), "workflow_dispatch", "refs/heads/main", useAbCi: "true", releaseRunner: "true"));
 
     [Theory]
     [InlineData("backstop")]
