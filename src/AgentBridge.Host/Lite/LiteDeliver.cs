@@ -183,6 +183,9 @@ public sealed class LiteDeliver(
         if (session is null) { return Refused(UnresolvedCode(target, sawHold)); }
         // Codex takes text only through the lane, and images only: no direct send with files.
         if (direct && session.Agent == AgentKind.Codex) { return Refused(LiteAttachments.Unsupported); }
+        // #7670 review P1: Copilot's handoff does not take @path mentions, so its files go unfenced; a strict (ask) Copilot target is
+        // promised the guarded handoff (host-replies.md), so it refuses files rather than risk sending a draft typed partway.
+        if (direct && session.Agent == AgentKind.Copilot && EmptyOnly(id)) { return Refused(LiteAttachments.Unsupported); }
         if (priority.Priority == "urgent" && (lane is null || !SubmitGuard.Supports(session.Agent)))
         { return Refused("urgent-unavailable"); }
         var stillAllowed = targetFence?.Invoke(id);

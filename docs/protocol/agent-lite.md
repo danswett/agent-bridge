@@ -321,8 +321,9 @@ a name of at most 255 UTF-8 bytes with no control characters.
   this host has no relay blob store is refused `unsupported:attachments` before anything is read or sent. A typed (console) Copilot or
   Claude session takes them directly (slice S3), as a person's attached reply goes (host-replies.md): idle only, never queued, and never
   through the delivery lane, which journals text only. The host claims them under the sender's
-  principal, stages them and types each as `@path` ahead of the framed words. Copilot's go with no fenced handoff, so a strict-composer
-  target still needs a strictly empty box. Claude's go in the fenced handoff, `@path` mentions and all, into a box proven empty: a draft,
+  principal, stages them and types each as `@path` ahead of the framed words. Copilot's go with no fenced handoff, so only an allow-all
+  Copilot target takes them; a strict-composer (`ask`) Copilot target, promised the guarded handoff, refuses files `unsupported:attachments`
+  before any key. Claude's go in the fenced handoff, `@path` mentions and all, into a box proven empty: a draft,
   turn or dialog drawn before any key, between chunks or before Enter stops it, and a Claude screen that still shows a turn or a dialog
   refuses `busy` even when discovery says idle. A Codex session, and a request the lane already holds or its journal names (even with the lane off), refuse files
   `unsupported:attachments`, before anything is typed. A file the replier cannot claim or stage is refused `attachmentFailed: <why>`

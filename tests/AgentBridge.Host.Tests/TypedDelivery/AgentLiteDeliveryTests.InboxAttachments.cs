@@ -60,7 +60,9 @@ public sealed partial class AgentLiteDeliveryTests
     [InlineData(AgentKind.Claude)]
     public async Task Files_go_to_an_idle_typed_session_directly_under_the_senders_principal_never_through_the_lane(AgentKind agent)
     {
-        var f = new Fixture { Agent = agent, Rows = agent == AgentKind.Claude ? ClaudeBox : EmptyBox }; f.Launch(LaunchProtocol.Ask);
+        var f = new Fixture { Agent = agent, Rows = agent == AgentKind.Claude ? ClaudeBox : EmptyBox };
+        // A strict Copilot target refuses files (below); an allow-all one takes them directly.
+        if (agent == AgentKind.Copilot) { f.LaunchGranted(); } else { f.Launch(LaunchProtocol.Ask); }
         using var lane = Composition(f);
         var envelope = Bound("hello", TwoFiles);
 
@@ -72,7 +74,7 @@ public sealed partial class AgentLiteDeliveryTests
         // Idle only: nothing queued behind a working agent. Claude's goes through the fenced handoff, @path mentions and all, into a
         // positively empty box (#7670 review).
         Assert.Equal(agent == AgentKind.Claude, typed.HandoffText is not null);
-        Assert.True(typed.RequireEmptyBox);
+        Assert.Equal(agent == AgentKind.Claude, typed.RequireEmptyBox);
         Assert.True(typed.RequireIdle);
         Assert.Equal(LiteAttachments.Peer(envelope.Body.Principal.Machine, envelope.Body.Principal.Session), f.LastPeer);
         Assert.Empty(f.Plans);
@@ -82,6 +84,17 @@ public sealed partial class AgentLiteDeliveryTests
     public async Task A_codex_session_refuses_files_before_anything_is_typed()
     {
         var f = new Fixture { Agent = AgentKind.Codex }; f.Launch(LaunchProtocol.Ask);
+
+        var result = await f.Build().DeliverAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default);
+
+        Assert.Equal((false, LiteAttachments.Unsupported), (result.Typed, result.Code));
+        Assert.Empty(f.Typed);
+    }
+
+    [Fact]
+    public async Task A_strict_copilot_session_refuses_files_since_its_handoff_cannot_fence_them()
+    {
+        var f = new Fixture { Rows = EmptyBox }; f.Launch(LaunchProtocol.Ask);
 
         var result = await f.Build().DeliverAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default);
 
@@ -126,7 +139,7 @@ public sealed partial class AgentLiteDeliveryTests
     [Fact]
     public async Task A_file_the_replier_could_not_claim_is_refused_as_failed_with_its_reason()
     {
-        var f = new Fixture { Outcome = AnswerOutcome.Refused, KeysGo = false, Reason = "attachment notes.txt has not finished arriving" }; f.Launch(LaunchProtocol.Ask);
+        var f = new Fixture { Outcome = AnswerOutcome.Refused, KeysGo = false, Reason = "attachment notes.txt has not finished arriving" }; f.LaunchGranted();
 
         var result = await f.Build().DeliverAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default);
 
