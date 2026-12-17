@@ -60,7 +60,7 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         var live = (alive ?? WriterIntent.Alive);
         // Every stop is an effect of its own: none is begun past the transaction's deadline, and the real one waits no longer
         // than what is left of it, so recovery reaches its terminal state on time.
-        TimeSpan Left() => record.UpdateDeadline - Time.GetUtcNow();
+        TimeSpan Left() => UpdateTransaction.Deadline(record) - Time.GetUtcNow();
         var ending = end ?? ((pid, started) => End(pid, started, Left));
         bool Stop(Process p)
         {
@@ -131,10 +131,10 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         // The update's own watchdog and observer run the root image too: they are no root alias.
         if (!running && install.RootAliasMayRun(control)) { return false; }
         // The lock's wait never outlasts the transaction's deadline, and past it nothing is changed or started.
-        var left = record.UpdateDeadline - Time.GetUtcNow();
+        var left = UpdateTransaction.Deadline(record) - Time.GetUtcNow();
         if (left <= TimeSpan.Zero) { return false; }
         using var held = HostLauncherContract.LockStopMarker(profileFolder, left < LockWait ? left : LockWait);
-        if (held is null || Time.GetUtcNow() >= record.UpdateDeadline) { return false; }
+        if (held is null || Time.GetUtcNow() >= UpdateTransaction.Deadline(record)) { return false; }
         // Proven again under the lock: a pair that ended while it was awaited is not done; the next look takes the start path.
         if (running && install.PairIn(previous) is null) { return false; }
         var marker = Path.Combine(profileFolder, HostLauncherContract.StopMarker);
@@ -147,11 +147,11 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
                 if (!running) { Log("switch recovery: the host was stopped by a person; the previous pair is not started"); }
                 return running;
             }
-            if (Time.GetUtcNow() >= record.UpdateDeadline) { return false; }
+            if (Time.GetUtcNow() >= UpdateTransaction.Deadline(record)) { return false; }
             File.Delete(marker);
         }
         if (running) { return true; }
-        if (Time.GetUtcNow() >= record.UpdateDeadline) { return false; }
+        if (Time.GetUtcNow() >= UpdateTransaction.Deadline(record)) { return false; }
         (start ?? ObserverHosts.Start)(ObserverHosts.RootAliasStart(root, profile)); // started while the lock is held
         return false;
     }
