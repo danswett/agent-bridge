@@ -84,6 +84,19 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Attachments = files.Length == 0 ? null : [.. files.Select(a => new AttachmentRef { Id = a })],
     }, Peer);
 
+    [Theory]
+    [InlineData(ClaudeId)]
+    [InlineData(CodexId)]
+    public async Task Unverified_native_queue_requests_type_no_keys(string id)
+    {
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        var result = await Replier().ReplyAsync(new ReplyRequest
+        { Id = id, Request = Guid.NewGuid().ToString(), Text = "next turn", QueueSubmit = true }, Peer);
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        Assert.Empty(console.Plans);
+    }
+
     // ---- screens, as the agents drew them ----
 
     static List<string> ClaudeIdle(string typed = "") =>
@@ -289,17 +302,32 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         var failed = await ReplyAsync(ClaudeId, "Ship it again");
         Assert.Equal((AnswerOutcome.Unconfirmed, ReplyKeyDisposition.MayHaveBeenSent), (failed.Outcome, failed.KeyDisposition));
     }
-    // #3926 review, non-blocking P2s (R10): a result that skips the typing attempt, or fails before any key, says NoKeysSent, so a busy-Claude slot is
-    // freed instead of held with nothing typed.
-    [Fact]
-    public async Task A_foreign_request_and_a_reply_refused_during_a_stop_are_NoKeysSent()
+    // Foreign callers cannot use another request's outcome to claim no earlier keys went (#804).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_foreign_request_stays_conservative_whether_the_original_sent_keys_or_not(bool delivered)
     {
         console.Rows = ClaudeIdle();
-        var key = Guid.NewGuid().ToString();
-        var first = await (replier ??= Replier()).ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = key, Text = "Ship it", RequireIdle = true, StillCurrent = () => true }, Peer);
-        Assert.Equal(AnswerOutcome.Refused, first.Outcome);
-        var foreign = await replier.ReplyAsync(new ReplyRequest { Id = "another-session", Request = key, Text = "Ship it" }, Peer);
-        Assert.Equal((AnswerOutcome.Refused, ReplyKeyDisposition.NoKeysSent), (foreign.Outcome, foreign.KeyDisposition));
+        console.OnInject = plan => Fixture.Append(claude, ClaudePrompt(Typed(plan)));
+        var request = new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "Ship it", RequireIdle = !delivered, StillCurrent = () => true };
+        var first = await (replier ??= Replier()).ReplyAsync(request, Peer);
+        Assert.Equal(delivered ? AnswerOutcome.Delivered : AnswerOutcome.Refused, first.Outcome);
+        Assert.Equal(delivered ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent, first.KeyDisposition);
+        var foreign = await replier.ReplyAsync(request with { Id = "another-session" }, Peer);
+        Assert.Equal((AnswerOutcome.Refused, ReplyKeyDisposition.MayHaveBeenSent), (foreign.Outcome, foreign.KeyDisposition));
+        Assert.Null(foreign.Input);
+        Assert.Null(foreign.Cleared);
+        Assert.DoesNotContain("use a new request", foreign.Reason);
+        var replay = await replier.ReplyAsync(request, Peer);
+        Assert.Equal(first, replay);
+        Assert.Equal(first.KeyDisposition, replay.KeyDisposition);
+        Assert.Equal(delivered ? 1 : 0, console.Plans.Count);
+    }
+    [Fact]
+    public async Task A_reply_refused_during_a_stop_is_NoKeysSent()
+    {
+        console.Rows = ClaudeIdle();
         var gate = new DeliveryGate(); replier = Replier(gate);
         using var stop = await gate.PrepareStopAsync(TimeSpan.FromSeconds(5));
         var blocked = await ReplyAsync(ClaudeId, "Ship it");

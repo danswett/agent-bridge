@@ -128,7 +128,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         if (gate.CheckPolicy() is { Allowed: false } off) { throw Refusal(off.Reason ?? "agent launch is off on this machine"); }
         var binding = fleet?.Binding ?? LaunchService.RequestBinding(request);
         EnqueueResult held;
-        try { held = store.Enqueue(key, binding); }
+        try { held = store.Enqueue(key, binding, request); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         { throw Refusal("the launch request record could not be written; nothing was launched"); }
         if (held.Status == EnqueueStatus.Existing) { return Told(held.Record!); }
@@ -207,6 +207,19 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
             ?? throw new InvalidOperationException($"refused: no launch request {request} of this caller is kept; outcomes are kept {LaunchRequestStore.Retention.TotalMinutes:0} minutes");
         return new(request, record.State.ToString().ToLowerInvariant(), record.Session, record.Code, record.QueuedAt, record.ChangedAt,
             record.Finished ? record.ChangedAt + LaunchRequestStore.Retention : null);
+    }
+
+    public async Task<AgentLaunchStatus> WatchAsync(AgentCredential caller, JsonElement data, Task closed)
+    {
+        var (request, deadline) = LaunchWatch.Read(data);
+        Status(caller, data);
+        using var stop = new CancellationTokenSource();
+        var watching = store!.WatchAsync(Key(credentials.PrincipalOf(caller), request), deadline, stop.Token);
+        await Task.WhenAny(watching, closed);
+        if (closed.IsCompleted) { stop.Cancel(); }
+        await watching;
+        if (!credentials.IsLive(caller)) { throw new InvalidOperationException("refused: the credential is no longer live"); }
+        return Status(caller, data);
     }
 
     // The launcher's word on a launch (ISessionLauncher's events), also after it answered unconfirmed.

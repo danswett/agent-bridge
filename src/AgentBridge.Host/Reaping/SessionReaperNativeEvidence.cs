@@ -26,7 +26,8 @@ internal static class SessionReaperNativeEvidence
                 && current.Agent is AgentKind.Copilot or AgentKind.Claude or AgentKind.Codex;
             rows.Add(new(current.Id, current.Title ?? "", machine)
             {
-                At = began, IdleSince = current.StatusSince, State = current.Status.ToString().ToLowerInvariant(),
+                At = began, State = current.Status.ToString().ToLowerInvariant(),
+                IdleSince = known && process?.StartedAt is { } start && current.StatusSince >= start ? current.StatusSince : null,
                 // Retain the stop path's unaged work, not the roster's trimmed presentation.
                 RunningTools = !known ? null : Busy(current) ? 1 : 0,
                 AskingQuestion = !known ? null : current.Question is not null || current.WaitingOn is not null

@@ -9,6 +9,8 @@ public interface ILaunchCredentials
     // (design/agent-launch-scope.md §4); a caller that does not say gets 1.
     string? Prepare(string session, string launchId, int depth = 1);
     string? PrepareFleet(string session, string launchId) => null;
+    // The wider scope a person's launch asked for (the May start agents tick, #2777), or null when unsupported.
+    string? PrepareScoped(string session, string launchId, string scope) => null;
 
     // The launch started: the token now answers only to this process.
     void Bind(string launchId, int processId, DateTimeOffset startedAt);

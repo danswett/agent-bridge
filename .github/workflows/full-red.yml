@@ -21,7 +21,7 @@ jobs:
       github.event.workflow_run.head_branch == 'main' &&
       (github.event.workflow_run.event == 'workflow_run' || github.event.workflow_run.event == 'workflow_dispatch')
     # Queued, not dropped: with a plain group GitHub keeps one pending run and drops the rest, and a dropped run is a dropped alert. One at a time, so two runs
-    # never race to open the same job's issue. At job level, where build/actionlint-findings.ps1 lets actionlint's queue-key error through.
+    # never race to open the same job's issue. At job level, where the native actionlint-findings command lets actionlint's queue-key error through.
     concurrency:
       group: full-red
       queue: max

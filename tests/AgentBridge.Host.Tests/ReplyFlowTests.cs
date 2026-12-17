@@ -1576,6 +1576,17 @@ public sealed class ReplyFlowTests : IAsyncLifetime
             shell ? line == "Execute shell command" ? " \u2190 open sidebar \u00B7 Shell \u00B7 Allow All \u00B7 / commands \u00B7 ? help \u00B7 esc exit shell mode" : " Shell \u00B7 Allow All"
             : " Interactive \u00B7 Allow All \u00B7 @ files \u00B7 # issues"];
 
+    [Fact]
+    public async Task A_relay_caller_the_host_does_not_offer_clear_to_is_told_the_box_is_not_clearable()
+    {
+        injector.Screen = _ => CopilotBox("a person's draft");
+        // A person-class reply through the relay, on a host that accepts no device for Clear and send (#804).
+        host.Hub.Handler = (c, op, data) => served.HandleAsync(c, op, data, null, null, replyIntent: () => ReplyIntent.Steer);
+        var channel = await OpenAsync();
+        var response = await channel.RequestAsync(Ops.SessionReply, new { id = Id, request = Guid.NewGuid().ToString(), text = "go on" });
+        Assert.False(response.GetProperty("result").GetProperty("input").GetProperty("clearable").GetBoolean());
+    }
+
     // ---- Copilot's input box, read before a reply is typed (#825) ----
 
     [Fact]

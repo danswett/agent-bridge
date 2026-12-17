@@ -1,7 +1,8 @@
 namespace AgentBridge.Relay;
 
 public sealed record RelayMessageBounds(int? SenderCount = null, int? SenderBytes = null,
-    int? TargetCount = null, int? TargetBytes = null, int? SenderSharePercent = null);
+    int? TargetCount = null, int? TargetBytes = null, int? SenderSharePercent = null,
+    int? AccountCount = null, int? AccountBytes = null);
 
 public sealed partial class RelayMessageQueue
 {
@@ -12,11 +13,21 @@ public sealed partial class RelayMessageQueue
         if (value is null) { return null; }
         if (value.SenderCount is <= 0 || value.SenderBytes is <= 0 ||
             value.TargetCount is <= 0 || value.TargetBytes is <= 0 ||
+            value.AccountCount is <= 0 || value.AccountBytes is <= 0 ||
             value.SenderSharePercent is <= 0 or >= 100)
         { throw new ArgumentOutOfRangeException(nameof(bounds)); }
         if (value.SenderSharePercent is not null && value.TargetCount is null && value.TargetBytes is null)
         { throw new ArgumentException("Sender share requires a target count or byte bound.", nameof(bounds)); }
         return value;
+    }
+
+    void CheckAccountBounds(List<Entry> entries, Offer offer)
+    {
+        if (admissionBounds is not { } limits) { return; }
+        var queued = entries.Where(e => e.State == Queued).ToArray();
+        if (queued.LongLength + 1 > (limits.AccountCount ?? long.MaxValue) ||
+            queued.Sum(e => (long)e.Capsule!.Length) + offer.Capsule.Length > (limits.AccountBytes ?? long.MaxValue))
+        { throw new RelayQueueException("account-bound"); }
     }
 
     void CheckAdmissionBounds(List<Entry> entries, Offer offer)

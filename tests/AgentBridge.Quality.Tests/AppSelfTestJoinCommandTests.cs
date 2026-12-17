@@ -204,6 +204,38 @@ public sealed class AppSelfTestJoinCommandTests : IDisposable
     }
 
     [Theory]
+    [InlineData("failed", "[\"private-failure\"]")]
+    [InlineData("unfinished", "\"private-stage\"")]
+    [InlineData("shard", "\"2/1\"")]
+    [InlineData("stages", "[\"private-stage\"]")]
+    [InlineData("stagesAll", "[\"private-stage\"]")]
+    [InlineData("passed", "null")]
+    [InlineData("fa\\u0069led", "[\"private-failure\"]")]
+    public void Duplicate_metadata_cannot_hide_a_failure_behind_a_later_green_value(string field, string earlier)
+    {
+        var json = "{\"" + field + "\":" + earlier + "," + Result().ToJsonString()[1..];
+        var (code, text) = Run(1, Write(json));
+        Assert.Equal(1, code);
+        Assert.Contains("result 1 has invalid JSON or shard/stage metadata", text);
+        Assert.DoesNotContain("checks passed", text);
+        Assert.DoesNotContain("private", text);
+    }
+
+    [Fact]
+    public void Ambiguous_results_do_not_prevent_other_shard_failures_from_being_reported()
+    {
+        var ambiguous = "{\"failed\":[],\"failed\":[],\"shard\":\"1/2\","
+            + "\"stages\":[\"layout\"],\"stagesAll\":[\"layout\",\"launch\"],\"passed\":[]}";
+        var failed = Result("2/2", ["launch"], ["layout", "launch"]);
+        failed["failed"] = new JsonArray("private-failure");
+        var (code, text) = Run(2, Write(ambiguous), Write(failed.ToJsonString()));
+        Assert.Equal(1, code);
+        Assert.Contains("result 1 has invalid JSON or shard/stage metadata", text);
+        Assert.Contains("shard 2/2: failed check(s)", text);
+        Assert.DoesNotContain("private", text);
+    }
+
+    [Theory]
     [InlineData("")]
     [InlineData("--count")]
     [InlineData("--count 0 --results secret")]

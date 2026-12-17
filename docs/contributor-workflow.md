@@ -80,8 +80,12 @@ obligations until an explicit handoff or stand-down.
 The [Fleet register](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md)
 is the single standing pipeline register; its dated owner-decisions companion
 retains quotes/provenance. Do not copy its exception/decision register into Bridge.
-Operationally: 400 WHOLE changed lines in either repo includes docs, tests and
-carried changes; larger cuts need written exact-head Chief authority.
+Operationally: during the
+[size-cap trial](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md#L108)
+to Dec 8 (decision then), non-sensitive PRs read by `gpt-6.1-sol` may be 800 WHOLE
+changed lines in either repo, including docs, tests and carried changes; sensitive
+PRs as classified by `quality/merge-rule.yml` stay at 400 WHOLE, with review fixes
+up to 460; larger cuts need written exact-head Chief authority.
 Quality opens PRs/edits bodies, alone gates/arms; GitHub merges on required checks.
 General per-push admission is lifted, not specific held-head/sensitive-cut orders.
 Builders/reviewers never poll: at most one conditional own-PR failure-evidence read

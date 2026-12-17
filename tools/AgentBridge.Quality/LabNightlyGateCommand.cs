@@ -14,7 +14,7 @@ static class LabNightlyGateCommand
 
     static readonly string[] Required = ["root", "relay", "event-name", "ref", "repository", "github-run-id", "run-attempt"];
 
-    // All ten prerequisites remain FALSE in nightly-gate.ps1; no input is execution authority.
+    // All ten prerequisites remain unmet; no input is execution authority.
     static readonly string[] UnmetPrerequisites =
     [
         "contract-approval (owner, Quality): Owner approval of the #357 lab contract. The merged nonexecuting drafts (#849, #1115) are not execution approval.",

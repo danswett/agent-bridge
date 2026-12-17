@@ -7,6 +7,7 @@ using System.Security.Principal;
 using System.Text;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 using AgentBridge.Host.Core.Usage;
 
 namespace AgentBridge.App.Core;
@@ -283,6 +284,7 @@ public sealed class HostManager
             await ch.HelloAsync(ct);
             return true;
         }
+        catch (HostErrorException e) when (e.Message == DeviceKeyNotReadyException.StatusDetail) { return true; }
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or OperationCanceledException && !ct.IsCancellationRequested) { return false; }
     }
 
@@ -298,6 +300,7 @@ public sealed class HostManager
             return true;
         }
         catch (LocalRefusedException e) { throw new HostRefusedException(e.Message); }
+        catch (HostErrorException e) when (e.Message == DeviceKeyNotReadyException.StatusDetail) { throw new HostRefusedException(e.Message); }
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or OperationCanceledException && !ct.IsCancellationRequested) { return false; }
     }
 
@@ -589,7 +592,7 @@ public sealed class HostManager
             // The stop waits for probes and other profiles, minutes at most, after the last scan;
             // a process taking an image meanwhile refuses here and the host comes back (#2884 review).
             await CheckInstallationFilesAsync(preflight, fileBudget, fresh: true);
-            // A host started from the package during that scan (up to 120 s) was never held, and the
+            // A host started from the package during that bounded file check was never held, and the
             // scan passes the package's own processes: the update would end it mid-probe. One not
             // held with a known start time, or since restarted under its pid, refuses (#2884 review);
             // settled carries each start time as held, not as read once the holds were done (#3241).
@@ -629,13 +632,7 @@ public sealed class HostManager
     public async Task CheckInstallationFilesAsync(Func<CancellationToken, string?>? preflight, InstallationFiles.Budget budget, bool fresh = false)
     {
         budget.LockedFiles ??= () => InstallationFiles.LockedImages(layout.AppFolder);
-        string? blockers;
-        try { blockers = await budget.ProbeOnceAsync(preflight, quit.Token, fresh); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
-        {
-            Log($"installation file holders could not be checked: {e.Message}");
-            blockers = InstallationFiles.Unknown;
-        }
+        var blockers = await budget.ProbeForInstallAsync(preflight, quit.Token, fresh, Log);
         if (blockers is not null) { throw new UpdateBlockedException(blockers); }
     }
 
@@ -824,6 +821,7 @@ public sealed class HostManager
         // Refused at the connection (one of the host and this app elevated, the other not): the
         // host is there and said no, as a refused stop does (#106 review).
         catch (LocalRefusedException e) { throw new HostRefusedException(e.Message); }
+        catch (HostErrorException e) when (e.Message == DeviceKeyNotReadyException.StatusDetail) { throw new HostRefusedException(e.Message); }
         // No host answering (none running, a launcher between crash restarts, or one not responding):
         // stopped on purpose all the same, so the launcher starts none (#106).
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException)

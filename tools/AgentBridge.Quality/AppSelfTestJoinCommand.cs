@@ -51,7 +51,9 @@ static class AppSelfTestJoinCommand
                 var offset = bytes.AsSpan().StartsWith(System.Text.Encoding.UTF8.Preamble) ? System.Text.Encoding.UTF8.Preamble.Length : 0;
                 using var document = JsonDocument.Parse(new System.Text.UTF8Encoding(false, true).GetString(bytes.AsSpan(offset)));
                 var result = document.RootElement;
+                var propertyNames = new HashSet<string>(StringComparer.Ordinal);
                 if (result.ValueKind != JsonValueKind.Object ||
+                    result.EnumerateObject().Any(property => !propertyNames.Add(property.Name)) ||
                     !result.TryGetProperty("shard", out var shard) || shard.ValueKind != JsonValueKind.String)
                     throw new FormatException();
                 var label = shard.GetString()!;

@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Text;
 using System.Text.Json;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Transport;
 
@@ -9,7 +10,7 @@ public sealed record RelayRegistrySnapshot(string Generation, long Revision, Imm
 // Connection/account-owned process memory; replacement connections must bootstrap a fresh instance.
 public sealed class RelayRegistryCache
 {
-    const int MaxBufferedChanges = 256, MaxBufferedBytes = 1024 * 1024;
+    const int MaxBufferedChanges = 256, MaxBufferedBytes = 16 * RegistryStreamProtocol.MaxFrameBytes;
     readonly object gate = new();
     readonly List<JsonElement> buffered = [];
     Dictionary<string, JsonElement> rows = new(StringComparer.Ordinal);

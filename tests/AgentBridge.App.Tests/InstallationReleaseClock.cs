@@ -3,8 +3,8 @@ using AgentBridge.App.Core;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
-// Only the release-loop delay acknowledges a completed scan. Advancing its independent
-// scan watchdog while Task.Run is still queued fabricates a Restart Manager timeout.
+// Only retry/release-loop delays acknowledge a completed scan. Advancing a CancellationTokenSource
+// watchdog while Task.Run is still queued fabricates a Restart Manager timeout.
 internal sealed class InstallationReleaseClock(DateTimeOffset start) : FakeTimeProvider(start)
 {
     readonly Channel<DateTimeOffset> delays = Channel.CreateUnbounded<DateTimeOffset>();
@@ -12,7 +12,7 @@ internal sealed class InstallationReleaseClock(DateTimeOffset start) : FakeTimeP
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {
         var timer = base.CreateTimer(callback, state, dueTime, period);
-        if (dueTime > TimeSpan.Zero && dueTime < InstallationFiles.ReleaseWait)
+        if (dueTime > TimeSpan.Zero && dueTime < InstallationFiles.ReleaseWait && state is not CancellationTokenSource)
             Assert.True(delays.Writer.TryWrite(GetUtcNow() + dueTime));
         return timer;
     }

@@ -1,5 +1,3 @@
-using System.Diagnostics;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using Xunit;
 
@@ -7,17 +5,10 @@ namespace AgentBridge.Quality.Tests;
 
 // main's win-arm64 installer job failed four "bottom bounce" checks that all read one sticky latch, invalidSurface, and
 // nothing in the job's output said WHICH frame or term tripped it: the trace the app writes
-// (app.history-bottom-bounce.json) was not part of what the job keeps. build/app-self-test-trace.ps1 reads it on a
+// (app.history-bottom-bounce.json) was not part of what the job keeps. The native trace-summary command reads it on a
 // failure and names the first invalid frame and the validity terms it failed, bounded; no assertion changes.
 public sealed class BounceTraceSummaryTests
 {
-    static string Root()
-    {
-        var root = AppContext.BaseDirectory;
-        while (!File.Exists(Path.Combine(root, "AgentBridge.slnx"))) { root = Path.GetDirectoryName(root) ?? throw new InvalidOperationException("No AgentBridge.slnx above the test's output."); }
-        return root;
-    }
-
     // One recorded frame, as SelfTest.HistoryBottomBounce writes it.
     static JsonObject Frame(int ms, bool valid = true, int drawn = 9, int visibleHistory = 2, int visibleResponse = 0, double extent = 63403, double extentFloor = 60000, double viewport = 700, double offset = 100) => new()
     {
@@ -33,14 +24,9 @@ public sealed class BounceTraceSummaryTests
         File.WriteAllText(file, new JsonArray(frames.Select(f => (JsonNode?)f).ToArray()).ToJsonString());
         try
         {
-            var script = Path.Combine(Root(), "build", "app-self-test-trace.ps1").Replace("'", "''");
-            var command = $". '{script}'; $s = Get-BounceTraceSummary -Path '{file.Replace("'", "''")}'; if ($null -eq $s) {{ 'null' }} else {{ $s | ConvertTo-Json -Depth 6 -Compress }}";
-            var start = new ProcessStartInfo("pwsh", ["-NoProfile", "-Command", command]) { RedirectStandardOutput = true, RedirectStandardError = true };
-            using var p = Process.Start(start)!;
-            var output = p.StandardOutput.ReadToEnd().Trim();
-            p.StandardError.ReadToEnd();
-            p.WaitForExit();
-            return output == "null" ? null : JsonNode.Parse(output);
+            using var output = new StringWriter();
+            Assert.Equal(0, Program.Run(["app-self-test-trace-summary", "--path", file], output));
+            return JsonNode.Parse(output.ToString())!["summary"];
         }
         finally { File.Delete(file); }
     }
@@ -89,10 +75,8 @@ public sealed class BounceTraceSummaryTests
         Assert.Null(s["firstInvalid"]);
 
         var missing = Path.Combine(Path.GetTempPath(), $"none-{Guid.NewGuid():N}.json");
-        var script = Path.Combine(Root(), "build", "app-self-test-trace.ps1").Replace("'", "''");
-        var start = new ProcessStartInfo("pwsh", ["-NoProfile", "-Command", $". '{script}'; $s = Get-BounceTraceSummary -Path '{missing}'; if ($null -eq $s) {{ 'null' }} else {{ 'something' }}"]) { RedirectStandardOutput = true };
-        using var p = Process.Start(start)!;
-        Assert.Equal("null", p.StandardOutput.ReadToEnd().Trim());
-        p.WaitForExit();
+        using var output = new StringWriter();
+        Assert.Equal(0, Program.Run(["app-self-test-trace-summary", "--path", missing], output));
+        Assert.Null(JsonNode.Parse(output.ToString())!["summary"]);
     }
 }

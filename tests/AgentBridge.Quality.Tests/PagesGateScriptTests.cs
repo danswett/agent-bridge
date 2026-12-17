@@ -19,8 +19,8 @@ public class PagesGateScriptTests
     [Fact]
     public void The_rollback_fences_exact_title_edge_stays_documented()
     {
-        var header = string.Join("\n", File.ReadAllLines(Quality("pages-rollback.ps1")).TakeWhile(l => l.StartsWith('#')));
-        Assert.Contains("matched by exact run title", header, StringComparison.Ordinal);
-        Assert.Contains("renamed title", header, StringComparison.Ordinal);
+        var documentation = File.ReadAllText(Quality("README.md"));
+        Assert.Contains("matched by exact run title", documentation, StringComparison.Ordinal);
+        Assert.Contains("renamed title", documentation, StringComparison.Ordinal);
     }
 }

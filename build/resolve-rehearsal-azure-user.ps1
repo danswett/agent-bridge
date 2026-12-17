@@ -15,6 +15,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($env:AGENT_BRIDGE_REHEARSAL_AZURE_USER) {
+    # Skip az by design: the rehearsal verifies its signed-in account against this override.
     Write-Host "Rehearsal az account: $env:AGENT_BRIDGE_REHEARSAL_AZURE_USER (from AGENT_BRIDGE_REHEARSAL_AZURE_USER)"
     return $env:AGENT_BRIDGE_REHEARSAL_AZURE_USER
 }

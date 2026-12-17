@@ -60,8 +60,23 @@ public sealed class SessionReaperNativeEvidenceTests
         var result = await Read(source);
         var row = Assert.Single(result.Snapshot.Sessions);
         Assert.Null(row.Role);
+        Assert.Null(row.IdleSince);
         Assert.Null(row.RunningTools);
         Assert.Null(row.AskingQuestion);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task Idle_age_cannot_begin_before_the_bound_process_started(int ticks)
+    {
+        var idleSince = Process.StartedAt!.Value.AddTicks(ticks);
+        await using var source = new Source { Current = Idle with { StatusSince = idleSince } };
+        var row = Assert.Single((await Read(source)).Snapshot.Sessions);
+        Assert.Equal(ticks < 0 ? (DateTimeOffset?)null : idleSince, row.IdleSince);
+        Assert.Equal(0, row.RunningTools);
+        Assert.False(row.AskingQuestion);
     }
 
     [Theory]

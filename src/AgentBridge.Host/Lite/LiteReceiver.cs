@@ -100,6 +100,10 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             return Replays.Peek(key, body.Principal.SenderId) is { } o ? new LiteAck("receipt", o.State == "refused" ? o.State + ":" + o.Code : o.State, body.Request, mode.KillEpoch)
                 : new LiteAck("unknown", null, body.Request, mode.KillEpoch);
         }
+        DeliveryPriorityRequest priority;
+        try { priority = DeliveryPriorityRequest.Read(data); }
+        catch (ArgumentException) { return Refuse(Malformed, body.Request); }
+        verified = verified with { RequestedPriority = priority.Priority, PriorityReason = priority.Reason };
         var query = deliver as ILiteReplayQuery;
         var replay = false;
         switch (Replays.Add(key, out var generation, body.Principal.SenderId))

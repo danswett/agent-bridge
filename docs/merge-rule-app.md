@@ -25,6 +25,24 @@ request's workflow can reach the key.
 - No webhook, no user authorization, installed on this account's `agent-bridge` only.
 - Reading pull requests, checks, workflow runs and labels stays with the workflow's own
   read-only `GITHUB_TOKEN`; the App's token is used only to post (`MERGE_RULE_POST_TOKEN`).
+  An `--all` writer reuses unchanged authorized `merge-rule-generation` pending/success checkpoints,
+  otherwise posts pending on origin/main, even under `--allow-non-main`; legacy scoped runs post none, even widened.
+  Unreadable/failed invalidation withholds head successes but permits failure/error revocations. A fresh main
+  probe precedes final PR revalidation for each head success and completes each full drain even after errors;
+  changed evidence restarts it without narrowing an already widened scope. Only a complete,
+  error-free full drain records success, without reposting an identical success. The fingerprint includes
+  gating facts, not diagnostic logs or non-gating progress; probe costs appear in `API` output.
+  Checkpoint events are ignored by the workflow.
+
+Fast writers use `--coalesce` within the non-cancelling single writer: only a matching successful
+App checkpoint suppresses duplicate sweeps. Changed or unfinished evidence promotes the next writer
+to recovery, giving its own shared head one turn first with the same invalidation safeguards.
+Scoped heads are always judged, including while main stays red. Sweeps probe between heads at
+20-second intervals and at completion; changed evidence or moved heads drain again.
+Timer/manual writers use `--force-sweep` for unconditional drains with recovery probes.
+Admission retains the active plus newest waiting run per key, never cancelling promoted recovery.
+State lives on GitHub, not a runner. Sub-minute recovery is a target, not a hosted latency guarantee.
+`FLEET_MERGERULE=off` keeps the legacy full-sweep path; verdict gates and fresh pre-success probes remain.
 
 ## Owner's steps (about 10 minutes, all in the browser)
 

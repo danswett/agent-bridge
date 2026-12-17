@@ -80,6 +80,12 @@ public sealed class MachineTileTests
     [InlineData(3, "3 sessions")]
     public void Running_says_none_or_just_the_count(int count, string want) => Assert.Equal(want, MachineTile.Running(count));
 
+    [Fact]
+    public void Running_without_a_confirmed_snapshot_is_not_zero()
+    {
+        Assert.Equal("Not confirmed yet", new MachineRowViewModel(Machine.LocalKey).RunningText);
+    }
+
     [Theory]
     [InlineData("Online", false, false, true)]
     [InlineData("This machine", false, false, true)]

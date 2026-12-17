@@ -14,7 +14,7 @@ Require ($on -match '(?m)^\s+types: \[completed\]') 'workflow_run must fire on c
 Require ($on -match '(?m)^\s+branches: \[main\]') 'workflow_run must be limited to main'
 Require ($on -match '(?ms)^  workflow_dispatch:.*?^\s+ref:') 'workflow_dispatch needs a ref input, for rollback'
 Require ($on -match "cron: '\*/5 \* \* \* \*'") 'Pages needs a five-minute named-job check'
-Require ($text -match '(?m)^run-name: .*Pages rollback.*Pages resume' -and $text -match 'event=workflow_dispatch&per_page=100' -and $text -match 'quality/pages-rollback\.ps1' -and $text -match '-RollbackStatus \$rollbackStatus') 'manual rollback must fence automatic deployment until a newer head or successful explicit resume'
+Require ($text -match '(?m)^run-name: .*Pages rollback.*Pages resume' -and $text -match 'event=workflow_dispatch&per_page=100' -and $text -match 'dotnet \$quality pages-rollback --history \$historyFile\.FullName' -and $text -match '-RollbackStatus \$rollbackStatus') 'manual rollback must fence automatic deployment until a newer head or successful explicit resume'
 
 $gate = [regex]::Match($text, '(?ms)^  gate:\r?\n(.*?)^  build:').Groups[1].Value
 $gateOutputs = [regex]::Match($gate, '(?ms)^    outputs:\r?\n(.*?)(?=^    \S)').Groups[1].Value

@@ -117,6 +117,26 @@ public sealed class LaunchPieceTests : IDisposable
     [Trait("Category", "Process")]
     public Task A_version_probe_timeout_terminates_an_orphaned_grandchild_holding_its_output() => ProbeDescendant(false, false);
 
+    [WindowsTheory]
+    [InlineData(0), InlineData(1), InlineData(2)]
+    public async Task Directory_aware_probes_use_the_requested_cwd_without_changing_the_host(int mode)
+    {
+        var cwd = Directory.CreateDirectory(Path.Combine(root, "probe cwd")).FullName;
+        var before = Environment.CurrentDirectory;
+        AgentBridge.Host.Core.Usage.ICommandRunner runner = new AgentBridge.Host.Core.Usage.CommandRunner();
+        var program = Echo;
+        if (mode > 0) { runner = new BatchFileRunner(runner); }
+        if (mode == 2)
+        {
+            program = Path.Combine(root, "probe.cmd");
+            File.WriteAllText(program, $"@\"{Echo}\" %*\r\n");
+        }
+        var result = await runner.RunAsync(program, ["--args", "relative.json", "fixture"], cwd, TimeSpan.FromSeconds(30));
+        Assert.Equal((true, false, 0), (result.Ran, result.TimedOut, result.ExitCode));
+        Assert.Equal(["fixture"], Assert.IsType<string[]>(JsonSerializer.Deserialize<string[]>(File.ReadAllText(Path.Combine(cwd, "relative.json")))));
+        Assert.Equal(before, Environment.CurrentDirectory);
+    }
+
     [WindowsFact]
     [Trait("Category", "Process")]
     public async Task A_probe_resolves_a_new_runtime_from_its_fresh_child_PATH_without_changing_the_host()
@@ -353,12 +373,14 @@ public sealed class LaunchPieceTests : IDisposable
     }
 
     [Theory]
-    [InlineData(@"C:\bin\copilot.exe")]
-    [InlineData(@"C:\npm & tools\copilot.cmd")]
-    public void Agent_consoles_use_a_dedicated_conhost_and_preserve_the_exact_client_command(string executable)
+    [InlineData(@"C:\bin\copilot.exe", false)]
+    [InlineData(@"C:\bin\copilot.exe", true)]
+    [InlineData(@"C:\npm & tools\copilot.cmd", false)]
+    [InlineData(@"C:\npm & tools\copilot.cmd", true)]
+    public void Agent_consoles_use_a_dedicated_conhost_and_preserve_the_exact_client_command(string executable, bool hidden)
     {
         var spec = new StartSpec(executable, ["--session-id", "S", .. Nasty], root);
-        var plan = ConsoleStartup.Command(spec, "fixture-pipe", hidden: false, out var problem);
+        var plan = ConsoleStartup.Command(spec, "fixture-pipe", hidden, out var problem);
         Assert.Null(problem);
         Assert.NotNull(plan);
         var system = Environment.GetFolderPath(Environment.SpecialFolder.System);
@@ -368,7 +390,7 @@ public sealed class LaunchPieceTests : IDisposable
             plan.Console.CommandLine);
         var client = WindowsCommandLine.For(spec.Executable, spec.Arguments, out _)!.Value;
         Assert.Equal((client.Application, client.CommandLine), (plan.Application, plan.CommandLine));
-        Assert.False(plan.Hidden);
+        Assert.Equal(hidden, plan.Hidden);
         Assert.Null(ConsoleStartup.Command(new(@"C:\npm\copilot.cmd", ["-i", new string('a', 9000)], root),
             "fixture-pipe", false, out problem));
         Assert.Contains("cmd.exe takes at most 8191", problem);

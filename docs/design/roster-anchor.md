@@ -160,7 +160,7 @@ for every admitted seat's lane/open-PR capacity, preserving complete snapshots.
 R9 routing cannot enable before that contract and transport exist. Incomplete
 custody means unknown/HOLD, never an empty set or a side-store lookup.
 
-Keep existing 16 KiB signed-record, 64-session, 24 KiB registry-frame and 60,000-byte
+Keep the negotiated signed-record and registry-frame caps (roster.md), 64-session and 60,000-byte
 list-page limits; budget includes signatures/JSON overhead. Richer rows can reach
 the byte cap before 64 sessions: publisher keeps `truncated/total`, reader exposes
 `complete:false`, and counts/capacity decisions HOLD on incomplete scope. Paging

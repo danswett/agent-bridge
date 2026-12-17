@@ -11,8 +11,8 @@ public sealed class SessionsFindCommandTests
     const string Uuid = "12345678-90ab-cdef-1111-111111111111";
     const string Session = """{"node":"agent_bridge_1234567890abcdef","machine":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","machineName":"VM-A","state":"idle","online":true,"trust":"own-account"}""";
 
-    [Theory, InlineData("SG Lead"), InlineData("SG L"), InlineData("agent_bridge_1234567890abcdef")]
-    public async Task Name_selectors_are_refused_without_contacting_the_host(string name)
+    [Theory, InlineData(""), InlineData("SG\nLead"), InlineData("SG|Lead")]
+    public async Task Invalid_name_selectors_are_refused_without_contacting_the_host(string name)
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
@@ -23,7 +23,7 @@ public sealed class SessionsFindCommandTests
         Assert.Equal(2, code);
         Assert.Equal(0, calls);
         Assert.Contains("refused:", error.ToString());
-        Assert.Contains(name, error.ToString());
+        Assert.Contains(JsonSerializer.Serialize(name), error.ToString());
     }
 
     [Theory, InlineData("unknown"), InlineData("stale")]
@@ -126,17 +126,62 @@ public sealed class SessionsFindCommandTests
         Assert.Contains("ambiguous", error.ToString());
     }
 
-    [Fact]
-    public async Task An_unreachable_pipe_reports_connect_and_the_underlying_reason()
+    [Theory, InlineData(0), InlineData(1), InlineData(2)]
+    public async Task A_profile_option_used_as_a_name_is_not_a_profile_flag(int arrangement)
+    {
+        var args = new[]
+        {
+            new[] { "sessions", "find", "--name", "--profile" },
+            ["sessions", "find", "--name", "--profile", "--profile", "work"],
+            ["sessions", "find", "--profile", "work", "--name", "--profile"]
+        }[arrangement];
+        using var output = new StringWriter(); using var error = new StringWriter();
+        LocalEndpoint? endpoint = null;
+        var root = Path.Combine(Path.GetTempPath(), "find-profile-fixture");
+        var code = await SessionsFindCommands.RunAsync(args, root, output, error, value =>
+        {
+            endpoint = value;
+            throw new HostNotRunningException("fixture connect");
+        });
+        Assert.Equal(6, code);
+        Assert.Equal(LocalEndpoint.For(Path.Combine(root, args.Length == 4 ? "default" : "work")), endpoint);
+        Assert.Contains("fixture connect", error.ToString());
+    }
+
+    [Theory]
+    [InlineData("--profile"), InlineData("--profile", "work", "--profile", "other")]
+    [InlineData("--profile", "../invalid")]
+    public async Task Invalid_profile_options_are_refused_before_connecting(params string[] options)
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        Assert.Equal(2, await SessionsFindCommands.RunAsync(["sessions", "find", "--name", "--profile", .. options],
+            Path.GetTempPath(), output, error, _ => throw new Exception("must not connect")));
+        Assert.Contains("usage:", error.ToString());
+    }
+
+    [Theory]
+    [InlineData(false, "--name", "--json")]
+    [InlineData(true, "--name", "--json", "--json")]
+    [InlineData(false, "--session-id", Node, "--profile", "--json")]
+    [InlineData(true, "--session-id", Node, "--profile", "--json", "--json")]
+    [InlineData(true, "--session-id", Node, "--json")]
+    public async Task An_unreachable_pipe_uses_the_parsed_output_mode_and_reports_the_underlying_reason(bool json, params string[] options)
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
-        var code = await SessionsFindCommands.RunAsync(["sessions", "find", "--session-id", Node, "--json"],
+        var code = await SessionsFindCommands.RunAsync(["sessions", "find", .. options],
             Path.GetTempPath(), output, error, _ => throw new HostNotRunningException("host unavailable", new TimeoutException("pipe deadline")));
         Assert.Equal(6, code);
         Assert.Contains("connect", error.ToString());
         Assert.Contains("pipe deadline", error.ToString());
-        Assert.Equal("error", Json(output.ToString()).GetProperty("result").GetString());
+        if (json)
+        {
+            var result = Json(output.ToString());
+            Assert.Equal("error", result.GetProperty("result").GetString());
+            Assert.Equal("connect", result.GetProperty("stage").GetString());
+            Assert.Contains("pipe deadline", result.GetProperty("reason").GetString());
+        }
+        else { Assert.Equal("", output.ToString()); }
     }
 
     [Theory, InlineData("Old name", null), InlineData("12345678", null), InlineData(" Copilot: 1234567890abcdef Status ", null), InlineData(Node, "VM-A")]

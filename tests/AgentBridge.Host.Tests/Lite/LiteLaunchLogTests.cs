@@ -31,12 +31,27 @@ public sealed class LiteLaunchLogTests : IDisposable
         AllowAllLaunchedTargets = true
     };
 
-    [Fact]
-    public async Task A_restart_keeps_a_host_launched_forced_ask_target_with_exact_process_ticks()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_ask_launch_record_is_not_proof_of_forced_ask_isolation_even_after_restart(bool restart)
     {
-        Launch(Open());
-        Assert.True((await new ForcedAskGate(Open()).CheckAsync(null!, Id)).Allowed);
+        var launches = Open(); Launch(launches);
+        if (restart) { launches = Open(); }
+        Assert.Equal(LaunchProtocol.Ask, launches.PermissionsOf(Id));
+        var refused = await new ForcedAskGate(launches).CheckAsync(null!, Id);
+        Assert.Equal(GateDecision.Refuse("forcedAskUnproven"), refused);
         Assert.Single(Directory.GetFiles(root));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void The_production_target_fence_never_promotes_an_ask_record_into_isolation_proof(bool restart)
+    {
+        var launches = Open(); Launch(launches);
+        if (restart) { launches = Open(); }
+        Assert.False(LiteComposition.TargetFence(launches, () => Enabled, () => true)(Id)());
     }
 
     [Theory]

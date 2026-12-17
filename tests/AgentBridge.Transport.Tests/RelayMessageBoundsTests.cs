@@ -94,6 +94,70 @@ public class RelayMessageBoundsTests
         Assert.Equal(1, store.Inner.Writes);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Account_ceiling_spans_mailboxes_and_preserves_receipts_and_other_accounts(bool bytes)
+    {
+        var limits = bytes ? new RelayMessageBounds(AccountBytes: 4) : new RelayMessageBounds(AccountCount: 2);
+        var first = Offer(); var second = Offer(Host); var refused = Offer();
+        await Queue(limits).AcceptAsync("7", Host, first);
+        await Queue(limits).AcceptAsync("7", Sender, second);
+        await Code("account-bound", () => Queue(limits).AcceptAsync("7", Sender.ToUpperInvariant(), refused));
+        Assert.Equal("queued", (await Queue(limits).AcceptAsync("7", Host, first)).State);
+        await Code("request-conflict", () => Queue(limits).AcceptAsync("7", Host, first with { Capsule = [9] }));
+        Assert.Equal(first.Request, Assert.Single(await Queue(limits).PendingAsync("7", Host)).Message.Request);
+        Assert.Equal(second.Request, Assert.Single(await Queue(limits).PendingAsync("7", Sender)).Message.Request);
+        Assert.Null(await Queue(limits).LookupAsync("7", Sender, refused.SenderHost, refused.Principal, refused.Request));
+        await Queue(limits).AcceptAsync("8", Host, refused);
+        await Queue(limits).AcknowledgeAsync("7", Host, first.Request);
+        await Queue(limits).AcceptAsync("7", Sender, refused);
+        Assert.Equal("delivered-to-host", (await Queue(limits).LookupAsync("7", Host, Sender, "principal", first.Request))!.State);
+        Assert.Null(await Queue(limits).LookupAsync("7", Sender, Sender, "principal", first.Request));
+    }
+
+    [Fact]
+    public async Task Account_CAS_rechecks_a_different_mailbox_winner_before_accepting()
+    {
+        var limits = new RelayMessageBounds(AccountCount: 1); var winner = Offer();
+        store.BeforeWrite = () => Queue(limits).AcceptAsync("7", Sender, winner);
+        await Code("account-bound", () => Queue(limits).AcceptAsync("7", Host, Offer()));
+        Assert.Empty(await Queue(limits).PendingAsync("7", Host));
+        Assert.Equal(winner.Request, Assert.Single(await Queue(limits).PendingAsync("7", Sender)).Message.Request);
+        Assert.Equal(1, store.Inner.Writes);
+    }
+
+    [Fact]
+    public async Task Shared_account_storage_keeps_request_session_and_lookup_scoped_to_the_target_mailbox()
+    {
+        var limits = new RelayMessageBounds(AccountCount: 2); var offer = Offer();
+        await Queue(limits).AcceptAsync("7", Host, offer);
+        await Queue(limits).AcceptAsync("7", Sender, offer);
+        await Queue(limits).AcknowledgeAsync("7", Host, offer.Request);
+        Assert.Equal("queued", (await Queue().LookupAsync("7", Sender, Sender, "principal", offer.Request))!.State);
+        Assert.Equal(offer.Request, Assert.Single(await Queue().PendingAsync("7", Sender)).Message.Request);
+        Assert.Empty(await Queue().PendingAsync("7", Host));
+        Assert.Null(await Queue().LookupAsync("7", Sender, Host, "principal", offer.Request));
+        Assert.Null(await Queue().LookupAsync("7", Sender, Sender, "other", offer.Request));
+        Assert.Equal("delivered-to-host", (await Queue().AcceptAsync("7", Host, offer)).State);
+    }
+
+    [Fact]
+    public async Task Account_TTL_releases_other_mailboxes_only_after_the_expiry_commit()
+    {
+        var limits = new RelayMessageBounds(AccountCount: 1, AccountBytes: 2); var first = Offer();
+        var queue = Queue(limits, TimeSpan.FromMinutes(1));
+        await queue.AcceptAsync("7", Host, first);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        store.RejectWrite = true;
+        await Code("unavailable", () => queue.AcceptAsync("7", Sender, Offer()));
+        Assert.Equal(first.Request, Assert.Single(await Queue(limits).PendingAsync("7", Host)).Message.Request);
+        store.RejectWrite = false;
+        var next = Offer(); await queue.AcceptAsync("7", Sender, next);
+        Assert.Equal("expired", (await Queue(limits).LookupAsync("7", Host, Sender, "principal", first.Request))!.Reason);
+        Assert.Equal(next.Request, Assert.Single(await Queue(limits).PendingAsync("7", Sender)).Message.Request);
+    }
+
     [Fact]
     public async Task Unset_or_empty_bounds_leave_admission_and_receipt_lifetimes_unchanged()
     {
@@ -117,6 +181,8 @@ public class RelayMessageBoundsTests
         Assert.Throws<ArgumentOutOfRangeException>(() => Queue(new(SenderBytes: value)));
         Assert.Throws<ArgumentOutOfRangeException>(() => Queue(new(TargetCount: value)));
         Assert.Throws<ArgumentOutOfRangeException>(() => Queue(new(TargetBytes: value)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Queue(new(AccountCount: value)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Queue(new(AccountBytes: value)));
     }
 
     [Theory]
@@ -135,9 +201,11 @@ public class RelayMessageBoundsTests
     {
         public readonly MemoryRosterStore Inner = new();
         public Func<Task>? BeforeWrite;
+        public bool RejectWrite;
         public Task<StoredRoster?> ReadAsync(string name, CancellationToken ct) => Inner.ReadAsync(name, ct);
         public async Task<string?> WriteAsync(string name, byte[] body, string? etag, CancellationToken ct)
         {
+            if (RejectWrite) { return null; }
             if (BeforeWrite is { } before) { BeforeWrite = null; await before(); }
             return await Inner.WriteAsync(name, body, etag, ct);
         }

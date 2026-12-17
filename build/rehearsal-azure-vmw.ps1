@@ -1352,13 +1352,14 @@ function Expand-Guest([string] $Script) {
 # ---------------------------------------------------------------------------------------------
 # Before anything that writes: the az profile in -AzureConfigDir must be the expected sign-in.
 $signedIn = (Invoke-Az account show --query user.name -o tsv).Trim()
-if (-not $ExpectedAzureUser) { $ExpectedAzureUser = $signedIn; Write-Host "Rehearsal az account: $signedIn (the account az is signed in as)" }
+if (-not $ExpectedAzureUser) { $ExpectedAzureUser = $signedIn }
 if ($signedIn -ne $ExpectedAzureUser) {
     if (-not $AllowOtherAzureUser) {
         throw "az is signed in as '$signedIn', not '$ExpectedAzureUser' (AZURE_CONFIG_DIR=$AzureConfigDir). Sign in with that profile, fix AGENT_BRIDGE_REHEARSAL_AZURE_USER, or pass -AllowOtherAzureUser."
     }
     Write-Warning "continuing as '$signedIn' because -AllowOtherAzureUser was given"
 }
+Write-Host "Rehearsal az account: $signedIn (the account az is signed in as)"
 
 # Every operation on an existing group first proves it is the rehearsal's: the names are fixed, so
 # an unrelated group of the same name must never be started, stopped, adopted or deleted.

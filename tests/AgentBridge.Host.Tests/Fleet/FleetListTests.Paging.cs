@@ -145,6 +145,27 @@ public sealed partial class FleetListTests
     }
 
     [Fact]
+    public async Task Held_pages_recheck_health_record_and_observation_age_without_changing_sessions()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started.AddSeconds(59));
+        roster.Machines = BigFleet().Select((m, i) => m with
+        {
+            HasRegistryRecord = true, Order = ("0123456789abcdef", 1, i == 0 ? Started : time.GetUtcNow()),
+            Health = new(new("0.1.0", i == 0 ? time.GetUtcNow() : Started), i == 3 ? new("current", Started.AddSeconds(120)) : null),
+        }).ToList();
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var first = await List(op, chan, First);
+        Assert.All(first.GetProperty("machines").EnumerateArray(), m => Assert.True(m.TryGetProperty("health", out _)));
+        var cursor = first.GetProperty("page").GetProperty("next").GetString()!;
+        var before = await List(op, chan, Next(cursor));
+        time.Advance(TimeSpan.FromSeconds(10));
+        var after = await List(op, chan, Next(cursor));
+        Assert.All(after.GetProperty("machines").EnumerateArray(), m => Assert.False(m.TryGetProperty("health", out _)));
+        Assert.Equal(before.GetProperty("sessions").GetRawText(), after.GetProperty("sessions").GetRawText());
+    }
+
+    [Fact]
     public async Task An_empty_fleet_is_one_page_with_no_cursor()
     {
         if (!OperatingSystem.IsWindows()) { return; }

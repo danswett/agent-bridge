@@ -108,10 +108,11 @@ build, establish signing, prove #54 setup/approval, or admit the beta.
 
 ## Validation
 
-`pwsh -NoProfile -File build/test-release-manifest.ps1` exercises offline metadata
-fixtures in `ci.yml`'s fast `light` job, including raw wire timestamps under
-non-Gregorian/time-separator cultures and publication reruns against a stand-in
-`gh`. Native `ReleaseManifestCommandTests` preserve those cases and exact wire bytes.
+Native `ReleaseManifestCommandTests` exercise offline metadata fixtures in
+`ci.yml`'s `product` job, including exact wire bytes and raw timestamps under
+non-Gregorian/time-separator cultures, publication reruns against a stand-in `gh`,
+and refusals before writing a manifest or making a GitHub call. The
+`beta-release-manifest` catalog suite runs these tests without PowerShell.
 The default native producer makes no network calls; only `--publish` enables them.
 Existing Windows publisher fixtures also
 cover the new-upload versus manifest-repair outputs, without changing attest's
