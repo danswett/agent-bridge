@@ -89,6 +89,9 @@ public sealed class UpdateCoordinatorAdapter(UpdateCoordinatorRequest request,
                 return new(true, 0, null, generation);
             }
             applyStep = "apply-start";
+            // U7e: never Update.exe over a host-only switch under way (it would end the hosts its health gate and recovery
+            // watch); the fence is held until Update.exe has ended.
+            using var fence = SwitchFence.Enter(request.Root);
             using var updater = (pinUpdater ?? PinUpdater)(Path.Combine(request.Root, "Update.exe"));
             ct.ThrowIfCancellationRequested();
             using var child = starter(ApplyStart());
