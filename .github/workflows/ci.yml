@@ -965,7 +965,7 @@ jobs:
       # build instead of compiling the same tree again (13 builds a run, median 148 s on Windows, 141 s on Linux). Producer and
       # taker are shards of one pull-request run: the same code, the same read-only token, no secrets, so no trust boundary is
       # crossed, and CiPlan keeps every other job and event away from the artifact. The manifest check is against corruption
-      # and a stale copy, not tampering. Nothing here can fail the shard: with no build taken it builds, exactly as before.
+      # and a stale copy, not tampering. Each step here tolerates its own failure: with no build taken the shard builds, as before.
       - name: Look for a solution build another shard of this run shared
         id: look-build
         if: env.BUILD_ONCE == 'true' && runner.environment == 'github-hosted'
@@ -1001,12 +1001,32 @@ jobs:
             $head = git rev-parse HEAD
             $got = (Get-FileHash -LiteralPath $tar -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($made.commit -cne $head -or $made.os -cne $env:PRODUCT_OS -or $got -cnotmatch '^[0-9a-f]{64}$' -or $made.sha256 -cne $got) { throw "it is commit $($made.commit) for $($made.os) with digest $($made.sha256); this is commit $head on $env:PRODUCT_OS and the tar's digest is $got" }
+            # From here the tree may hold part of a build. The marker outlives this step if it is killed (its timeout, a
+            # cancel) or tar fails, and the next step then removes what the tar holds before anything builds on it.
+            $null = New-Item -ItemType File (Join-Path $dir 'unpacking')
             & ($IsWindows ? "$env:SystemRoot\System32\tar.exe" : 'tar') -xf $tar
-            # A half-unpacked tree is no starting point for the build below: back to the clean checkout.
-            if ($LASTEXITCODE) { git clean -ffdx; throw "tar could not unpack it ($LASTEXITCODE)" }
+            if ($LASTEXITCODE) { throw "tar could not unpack it ($LASTEXITCODE)" }
             "taken=true" >> $env:GITHUB_OUTPUT
+            Remove-Item -Recurse -Force -LiteralPath $dir
           } catch { "::warning title=product-build::the shared build was not taken ($("$_" -replace '[\r\n%:]', ' ')), so this shard builds the solution itself" }
-          Remove-Item -Recurse -Force -LiteralPath $dir
+          exit 0
+      # A half-unpacked tree is no starting point for the build below (a truncated output can look newer than its sources).
+      # Only the untracked files the tar names go: nothing an earlier step left is touched. Its own failure is a warning.
+      - name: Remove a build that was not taken whole
+        id: clean-build
+        if: steps.shared-build.outcome == 'success' && steps.take-build.outputs.taken != 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'product-build'
+          try {
+            if (Test-Path -LiteralPath (Join-Path $dir 'unpacking')) {
+              $held = [Collections.Generic.HashSet[string]]::new([string[]]@(& ($IsWindows ? "$env:SystemRoot\System32\tar.exe" : 'tar') -tf (Join-Path $dir 'build.tar')))
+              @(git -c core.quotepath=off ls-files --others) | Where-Object { $held.Contains($_) } | ForEach-Object { Remove-Item -Force -LiteralPath $_ }
+            }
+            Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction Ignore
+          } catch { "::warning title=product-build::a partly unpacked shared build could not be removed ($("$_" -replace '[\r\n%:]', ' ')); this shard builds over it" }
           exit 0
       - run: dotnet build AgentBridge.slnx -c Release --nologo
         if: steps.take-build.outputs.taken != 'true'

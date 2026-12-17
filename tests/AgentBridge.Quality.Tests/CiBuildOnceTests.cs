@@ -27,8 +27,8 @@ public sealed class CiBuildOnceTests
         var product = Product();
         context["env.BUILD_ONCE"] = MergeRuleTests.IfExpression.Value(product["env"]["BUILD_ONCE"].ToString().Replace("${{", "", StringComparison.Ordinal).Replace("}}", "", StringComparison.Ordinal), context) as string;
         bool Runs(string id) => MergeRuleTests.IfExpression.Evaluate(Step(id)["if"].ToString(), context);
-        // Every one of the five continues on error, so a step that fails leaves only its outcome behind.
-        foreach (var id in new[] { "look-build", "shared-build", "take-build", "stage-build", "share-build" })
+        // Every one of the six continues on error, so a step that fails leaves only its outcome behind.
+        foreach (var id in new[] { "look-build", "shared-build", "take-build", "clean-build", "stage-build", "share-build" })
             Assert.Equal("true", Step(id)["continue-on-error"].ToString());
         var looks = Runs("look-build");
         (context["steps.look-build.outcome"], context["steps.look-build.outputs.found"]) = (looks ? "success" : "skipped", looks ? found : null);
@@ -107,6 +107,10 @@ public sealed class CiBuildOnceTests
     [InlineData("another system", false)]
     [InlineData("no manifest", false)]
     [InlineData("no digest in the manifest", false)]
+    // The unpack was killed part way (its timeout, a cancel): the marker is there, some of the tar's files are, cut short.
+    [InlineData("killed part way", false)]
+    // The recorded bytes, but tar stops in the middle of them: the unpack itself leaves the marker.
+    [InlineData("a tar that ends early", false)]
     public void A_shared_build_is_unpacked_only_for_its_own_commit_and_system_with_the_recorded_bytes_and_a_refusal_fails_nothing(string what, bool taken)
     {
         var root = Directory.CreateTempSubdirectory("build-once-").FullName;
@@ -128,12 +132,28 @@ public sealed class CiBuildOnceTests
             if (what == "another commit")
                 Assert.Equal(0, Start("git", work, temp, output, "", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "two").Exit);
             if (what == "no manifest") File.Delete(manifest);
+            if (what == "a tar that ends early")
+            {
+                File.WriteAllBytes(tar, File.ReadAllBytes(tar)[..513]);
+                File.WriteAllText(manifest, System.Text.RegularExpressions.Regex.Replace(File.ReadAllText(manifest), "[0-9a-f]{64}", Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(tar))).ToLowerInvariant()));
+            }
             if (what == "no digest in the manifest") File.WriteAllText(manifest, System.Text.RegularExpressions.Regex.Replace(File.ReadAllText(manifest), "\"sha256\":\\s*\"[0-9a-f]+\"", "\"sha256\": \"\""));
 
-            var take = Script("take-build", work, temp, output, what == "another system" ? "ubuntu-latest" : "windows-latest");
+            // Something an earlier step left, which no cleanup may touch.
+            var earlier = Path.Combine(work, "src", "earlier.txt");
+            Directory.CreateDirectory(Path.GetDirectoryName(built)!);
+            File.WriteAllText(earlier, "kept");
+            var take = what == "killed part way" ? (Exit: 0, Output: "::warning title=product-build::the shared build was not taken") : Script("take-build", work, temp, output, what == "another system" ? "ubuntu-latest" : "windows-latest");
+            if (what == "killed part way") { File.WriteAllBytes(built, [1]); File.WriteAllText(Path.Combine(temp, "product-build", "unpacking"), ""); }
             Assert.Equal(0, take.Exit);
+            Assert.Equal(taken, !Directory.Exists(Path.Combine(temp, "product-build")));
+            Assert.Equal(what is "killed part way" or "a tar that ends early", File.Exists(Path.Combine(temp, "product-build", "unpacking")));
+            // The step between the unpack and the build, whenever nothing was taken: no part of the tar's build is left.
+            if (!taken && Script("clean-build", work, temp, output, "windows-latest") is var clean) Assert.True(clean.Exit == 0 && !clean.Output.Contains("::warning", StringComparison.Ordinal), clean.Output);
+            Assert.Equal("kept", File.ReadAllText(earlier));
             Assert.Equal(taken, File.Exists(output) && File.ReadAllText(output).Contains("taken=true", StringComparison.Ordinal));
-            Assert.Equal(taken, File.Exists(built) && File.ReadAllBytes(built).SequenceEqual(new byte[] { 1, 2, 3 }));
+            Assert.Equal(taken, File.Exists(built));
+            Assert.True(!taken || File.ReadAllBytes(built).SequenceEqual(new byte[] { 1, 2, 3 }));
             Assert.Equal(!taken, take.Output.Contains("::warning title=product-build::the shared build was not taken", StringComparison.Ordinal));
             Assert.False(Directory.Exists(Path.Combine(temp, "product-build")));
         }
@@ -169,6 +189,13 @@ public sealed class CiBuildOnceTests
     // Another job touches the build: one that signs, self-tests the package or attests, by name, by pattern or by taking every artifact.
     [InlineData("          name: ${{ matrix.artifact }}-publish-${{ env.APP_VERSION }}\n", "          name: product-build-windows-latest\n")]
     [InlineData("          pattern: sbom-*-${{ env.APP_VERSION }}\n", "          pattern: product-*-latest\n")]
+    // By a pattern that reaches only the Linux build, by ? or a set, by a name that is all expression, or by the CLI.
+    [InlineData("          pattern: product-result-*\n", "          pattern: product-*-ubuntu-latest\n")]
+    [InlineData("          pattern: product-result-*\n", "          pattern: product-?uild-[u-w]*\n")]
+    [InlineData("          pattern: product-result-*\n", "          pattern: product-{result,build}-*\n")]
+    [InlineData("          name: relay-image-sarif\n          path: ${{ runner.temp }}/sarif\n", "          name: ${{ matrix.artifact }}\n          path: ${{ runner.temp }}/sarif\n")]
+    [InlineData("          name: ${{ env.APP_SIGNING == 'true' && 'agent-bridge-windows-signed' || 'agent-bridge-windows' }}-${{ env.APP_VERSION }}\n", "          name: ${{ env.APP_SIGNING == 'true' && 'agent-bridge-windows-signed' || 'product-b' }}uild-${{ env.APP_VERSION }}\n")]
+    [InlineData("      - run: echo \"::notice::main's CI passed", "      - run: gh run download \"$RUN_ID\"\n      - run: echo \"::notice::main's CI passed")]
     [InlineData("          pattern: sbom-*-${{ env.APP_VERSION }}\n          path: ${{ runner.temp }}/sbom\n", "          path: ${{ runner.temp }}/sbom\n")]
     [InlineData("          name: relay-image-sarif\n          path: ${{ runner.temp }}/sarif\n", "          name: product-build-ubuntu-latest\n          path: ${{ runner.temp }}/sarif\n")]
     // A self-hosted shard, a main push, a dispatch or the daily ring looks for one, or the switch is ignored.
@@ -181,6 +208,11 @@ public sealed class CiBuildOnceTests
     [InlineData("      - run: dotnet build AgentBridge.slnx -c Release --nologo\n        if: steps.take-build.outputs.taken != 'true'\n        timeout-minutes: 10\n", "")]
     [InlineData("        if: steps.take-build.outputs.taken != 'true'\n        timeout-minutes: 10", "        if: steps.shared-build.outcome != 'success'\n        timeout-minutes: 10")]
     [InlineData("        if: steps.take-build.outputs.taken != 'true'\n        timeout-minutes: 10", "        if: steps.take-build.outputs.taken != 'true'\n        continue-on-error: true\n        timeout-minutes: 10")]
+    // A build that was not taken whole is left under the build, the cleanup may fail the shard, or it removes more than the tar holds.
+    [InlineData("        if: steps.shared-build.outcome == 'success' && steps.take-build.outputs.taken != 'true'\n        continue-on-error: true\n", "        if: steps.shared-build.outcome == 'success' && steps.take-build.outputs.taken != 'true'\n")]
+    [InlineData("        if: steps.shared-build.outcome == 'success' && steps.take-build.outputs.taken != 'true'\n", "        if: steps.take-build.outcome == 'failure'\n")]
+    [InlineData("        id: clean-build\n", "        id: tidy\n")]
+    [InlineData(" | Where-Object { $held.Contains($_) }", "")]
     // A build of another commit or system, or with other bytes, is accepted; or the manifest no longer says which it is.
     [InlineData("$made.commit -cne $head -or ", "")]
     [InlineData("$made.os -cne $env:PRODUCT_OS -or ", "")]
