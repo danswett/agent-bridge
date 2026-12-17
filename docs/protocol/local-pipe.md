@@ -742,6 +742,8 @@ No text may be retained or resent. Reply: `{ "outcome", "code", "request" }`, wi
 `lookup:unproven:delivered` and `lookup:unproven:queued` say the receiver holds that state under the id but did not show it to be
 this send's text. The sender names the digest of the text it sealed in its probe, and a receiver whose record kept a keyed digest
 of it (#8018) proves it long after its 150 s replay memory and across its restart; an older record or receiver does not.
+A send to a headless (inbox-owned) session is always answered this way once that memory has gone: the inbox store tells its state
+but cannot show the text, so the answer is `lookup:unproven:queued` or `lookup:unproven:delivered`, never a proved outcome.
 Neither is a recorded refusal, proof of non-delivery or permission to resend,
 reoffer or fall back to Home Assistant. See [receipt semantics](agent-lite.md#receipt-lookup-for-an-unconfirmed-send-slices-1-to-3).
 

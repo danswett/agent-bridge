@@ -59,6 +59,9 @@ public sealed class LiteDeliver(
     // (the host binds HostInboxDelivery.ReplyAsync, over InboxReplies). Such mail never enters the typed lane, its doorbell or a screen read. Unset changes nothing.
     internal IInputOwnership? InputOwnership { get; init; }
     internal Func<ReplyRequest, string?, CancellationToken, Task<ReplyResult>>? InboxReply { get; init; }
+    // #8018: the inbox store's record of a request it took (HostInboxDelivery.Recorded): request, signed account, peer and sender. Unset
+    // (a host with no inbox), a receipt for an inbox-owned target is unknown once the replay memory has gone, as before.
+    internal Func<Guid, string, string, string, (string Session, LiteDelivery Became)?>? InboxRecord { get; init; }
 
     public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => DeliverAsync(envelope, text, [], ct);
 
@@ -82,7 +85,20 @@ public sealed class LiteDeliver(
 
     // A receipt probe: the lane's durable history (journal or mailbox row) for this sender's request to this target. Never initializes a
     // lane, never offers; a request the lane does not hold for this sender is null (unknown), and a refusal or drop is not said here.
-    LiteDelivery? ILiteReceiptRecord.Recorded(VerifiedEnvelope envelope) => Held(envelope) is { } held ? FromLane(held.Status) : null;
+    // The lane answers first: a request it holds is its own, whatever the inbox may also have taken under that id since.
+    LiteDelivery? ILiteReceiptRecord.Recorded(VerifiedEnvelope envelope) => Held(envelope) is { } held ? FromLane(held.Status) : InboxHeld(envelope);
+
+    // #8018, state only: mail to an inbox-owned (headless) session never enters the lane, so its receipt had no record to answer from and
+    // a late ask learned nothing. The inbox store's record answers the state, for the sender and target that request was taken for (a
+    // node id still names its session, as for a lane binding). Proves stays the lane's alone, so this state is never lent a digest.
+    LiteDelivery? InboxHeld(VerifiedEnvelope envelope)
+    {
+        var body = envelope.Body;
+        if (InboxRecord is not { } record || !Guid.TryParseExact(body.Request, "D", out var request)) { return null; }
+        var sender = body.Principal.Kind == "script" ? body.Principal.SenderId : $"{body.Principal.Machine}/{body.Principal.SenderId}";
+        var target = body.Target.Session ?? "";
+        return record(request, body.Account, Principal(body.Principal), sender) is { } held && (held.Session == target || NamesNode(held.Session, target)) ? held.Became : null;
+    }
 
     // #8018: asked of the same record, for the same sender and target, that Recorded answers from.
     bool ILiteReceiptRecord.Proves(VerifiedEnvelope envelope, string dataSha256) =>

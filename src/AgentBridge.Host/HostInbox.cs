@@ -30,6 +30,10 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
 
     public InboxStore? OrCreate() => Open(account());
 
+    // #8018: the signed-in account's store only when it is already on disk. A receipt probe reads through this, so asking what became of
+    // a message is never the reason a store exists: a host that never ran a headless session keeps no inbox folder, as before.
+    public InboxStore? Existing() => account() is { Length: > 0 } now && File.Exists(InboxStore.FileOf(root, now)) ? Open(now) : null;
+
     // The signed-in account's store, kept open; a sign-out or another account closes it, and a read racing that close throws (refused).
     InboxStore? Open(string? now)
     {
