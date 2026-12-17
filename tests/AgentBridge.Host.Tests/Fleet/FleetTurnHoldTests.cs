@@ -4,6 +4,7 @@ using AgentBridge.Host;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Protocol;
 using AgentBridge.Relay;
+using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -53,6 +54,28 @@ public sealed class FleetTurnHoldTests
         var row = Assert.Single(sent[^1].GetProperty("sessions").EnumerateArray());
         Assert.Equal(2, row.GetProperty(RosterTurnHold.Member).GetProperty("held").GetInt32());
         Assert.False(row.GetProperty("fieldObservedAt").TryGetProperty(RosterTurnHold.Member, out _));
+    }
+
+    // A machine that stopped reporting keeps its rows for a while; its held count says nothing about now, so the list drops it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Fleet_list_carries_the_held_count_only_from_a_live_machine(bool online)
+    {
+        source.Sessions = [FleetPublisherTests.NewSession(1)];
+        var holds = new Dictionary<string, (DateTimeOffset, int, int)> { [source.Sessions[0].Id] = (Since, 2, 0) };
+        Assert.True(await Publisher(holds).PublishAsync(Put, force: true, relaySupportsTurnHold: true));
+        var cache = new RelayRegistryCache();
+        Assert.True(cache.CompleteBaseline(cache.BeginBaseline(), [
+            JsonSerializer.SerializeToElement(new { t = "registry", generation = "aaaaaaaaaaaaaaaa", revision = 0, part = 1, of = 1, machine = "machine", online = true, record = sent[^1] }),
+            JsonSerializer.SerializeToElement(new { t = "registry", generation = "aaaaaaaaaaaaaaaa", revision = 0, known = new object[0] })]));
+        var reader = new RelayFleetRoster(time: time);
+        reader.Read(cache.Snapshot!.Frames);
+        if (!online)
+            cache.ApplyChanged(JsonSerializer.SerializeToElement(new { t = "registry-changed", generation = "aaaaaaaaaaaaaaaa", revision = 1, machine = "machine", online = false, record = (object?)null }));
+        var list = JsonSerializer.SerializeToElement(Assert.Single(FleetList.Pack("t", reader.Read(cache.Snapshot!.Frames), true, time.GetUtcNow())), ProtocolJson.Options);
+        var row = Assert.Single(list.GetProperty("sessions").EnumerateArray());
+        Assert.Equal(online, row.TryGetProperty(RosterTurnHold.Member, out _));
     }
 
     [Fact]

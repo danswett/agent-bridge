@@ -255,6 +255,31 @@ public sealed class KeeperJournalTests : IDisposable
         Assert.Equal(((object)6L, 3 * InboxStore.MetaPerOp), (host.Store.Pragma("user_version"), host.Store.Usage().Metadata));
     }
 
+    // #8101 P2: a restart between a cancel's claim and its journal row clears the claim on proof of no call, so the cancel is not stranded.
+    [Fact]
+    public async Task A_cancel_claimed_before_a_crash_is_cleared_and_sent_once_after_restart()
+    {
+        var none = Array.Empty<byte>();
+        var cancel = Envelope.Create(E(1).Fields with { Verb = Verb.CancelTurn, ExpectedTurnId = "t1", ExpectedOwnerRevision = 0, OriginalUtf8Length = 0,
+            PayloadDigest = Convert.ToHexString(SHA256.HashData(none)), Payload = none }, new(OriginKind.Person, "pc", null));
+        var id = cancel.Fields.OperationId;
+        var (host, _) = Start();
+        using (host)
+        {
+            await host.StartAsync();
+            Assert.Equal(S.CancelRequested, host.Admit(cancel).Receipt!.State);
+            host.Fault = p => { if (p == "after-claim") { throw new IOException("crash"); } };
+            await Assert.ThrowsAsync<IOException>(() => host.DispatchAsync(id));
+            Assert.Equal((S.CancelRequested, true), (host.Query(id).Receipt!.State, host.Query(id).Receipt!.Reconciling));
+        }
+        (host, _) = Start();
+        using (host)
+        {
+            await host.StartAsync();
+            Assert.Equal((S.Cancelled, 1), (host.Query(id).Receipt!.State, runtime.Cancels));
+        }
+    }
+
     object? Sql(string text)
     {
         using var c = new SqliteConnection($"Data Source={Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single()};Pooling=False");
@@ -297,8 +322,10 @@ public sealed class KeeperJournalTests : IDisposable
             ? new AdapterResult(Outcome.Evidence, State: S.RuntimeIngested) : new AdapterResult(Outcome.Evidence, ProvenNoEffect: true));
         public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => throw new NotSupportedException();
         // Cancelling the running turn is what frees a held admission.
+        public int Cancels;
         public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct)
         {
+            Cancels++;
             Hold?.TrySetResult(new(Outcome.Admitted, "native"));
             return Task.FromResult(new AdapterResult(Outcome.Cancelled));
         }

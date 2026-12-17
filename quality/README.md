@@ -230,6 +230,11 @@ progress pushes often. So a push to a draft PR runs, in CI:
   `Network` or `HomeAssistantIntegration` tests);
 - the catalog check (the plan job);
 - the silent-revert guard (#4465), a warning-only step of that job;
+- once the PR is ready (never on a draft or a main push), the merge rule's static rules in that job
+  (`merge-rule-static`): `size_cap` on merge-rule's own facts (main's current `quality/merge-rule.yml`
+  and GitHub's compare of main...head), which fails the job with merge-rule's own text, and
+  `outcome_guard`, a warning only, since the description can satisfy it (a failed read warns too);
+- the repository guards (`repo-guards`, below), native checks of the tracked files that fail that job in seconds, on every pull request and main push;
 - the machine-name scan (`machine-name-scan`, Chief rule Dec 15), a step of that job on every pull request and main
   push: a line the change adds that names a fleet machine (MachineNameScanTests' and NeutralMachineNameTests' rules)
   fails the plan with its file:line, in about a minute;
@@ -1988,6 +1993,17 @@ post-receipt --pr <N> --head <40-lowercase-hex> --comment-url <PR-comment-URL>
 network access. It records approved evidence, not review or merge authorization.
 Effects are never retried automatically; a transport failure is unconfirmed.
 Failed token revocation fails the command even when posting succeeded.
+
+After a stack rebase (GitHub's "Rebase stack" or an auto-retarget), `post-receipt --pr <N>
+--head <new-head> --carry-from <old-head> --old-base <old-parent-head> --new-base <new-base>
+[--git-dir <clone>]` carries a layer's receipts when its own diff is byte-identical: the
+verbatim `git patch-id` of old-base..old-head must equal new-base..new-head, both bases
+must be ancestors of their heads, and the PR's base must be the new base now. It then
+re-posts the newest poster receipt in each context from the old head on the new head,
+with the same comment link and " (carried from <old8>)" appended. It refuses, and posts
+nothing, when any carried receipt is not success, links another PR, or the new head
+already has a poster's receipt. Any change to the layer's own diff needs fresh reads.
+Merge-rule and arm-check stay exact-head: they read the carried statuses like any other.
 The PowerShell publisher and its script tests are retired. CI's `post-receipt`
 suite runs `ReceiptCommandTests` and `ReceiptWorkflowTests` with fake HTTP and a
 throwaway key; it never publishes receipts or reads an authorized host's key.
@@ -2001,6 +2017,9 @@ subject, the change's own number left out. It names the deleted test methods (a 
 `git diff main...HEAD --stat` and confirm it removes nothing that is not yours); this is the automatic backstop. It is **bounded** (#4490): the step fetches only the base's last 1000 commits, a line older than that
 is reported as not checked (never blamed on the shallow boundary), and a 90 s time box (read before each blame call of at most 500 lines; a git call itself has no timeout; the deleted tests are then named with one more git call, skipped with a note if the box is spent) and a 20,000-line budget stop it and say what it left (the clock is read only between blame calls and before the grep, so the only hard bound is the 5-minute step timeout, and a killed step prints no note). A local `blame.showRoot`, `diff.noprefix`, `diff.external` or `GIT_EXTERNAL_DIFF` cannot change what it reads (it passes `--no-root --no-ext-diff --no-textconv --inter-hunk-context=0` and fixed prefixes; `GIT_DIFF_OPTS` is not neutralised). On a pull request it runs as a step of `ci.yml`'s plan job (so on a draft too); through the catalog's command (`run.ps1`, Linux, ring 1) it compares only `HEAD^1` to `HEAD`, without `--pr`.
 
+### Repository guards
+
+`agent-bridge-quality repo-guards [--guard NAME ...] [--root DIR]` runs native checks that read only the working tree, as a gating step of `ci.yml`'s plan job, so a red guard fails in seconds instead of 15-25 minutes into a product shard. Each violation is a `::error` annotation, each clean guard prints one OK line, and any failure exits 1 (with none registered it says so and exits 0). To add a guard (or port a repo-guard xUnit test), write `tools/AgentBridge.Quality/RepoGuards/<Name>.cs` with a static method taking the repository root and returning its `RepoGuardViolation`s, mark that method `[RepoGuard("name")]` (the command discovers it), and keep the old xUnit class, under its name, as a thin backstop that calls the method and asserts no violations, with its fixture cases against the same API.
 ### Offline slice-form lint
 
 `agent-bridge-quality slice-form-check --body FILE --size-lines N` checks the nine

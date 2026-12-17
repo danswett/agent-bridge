@@ -201,4 +201,119 @@ public sealed class ReceiptCommandTests
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
             Task.FromResult(respond(request));
     }
+
+    const string Old = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", OldBase = "cccccccccccccccccccccccccccccccccccccccc", NewBase = "dddddddddddddddddddddddddddddddddddddddd";
+
+    static object Status(string context, string state, string description, string url, string login = "danswett", int minute = 0) =>
+        new { context, state, description, target_url = url, creator = new { login }, created_at = $"2026-12-16T10:{minute:00}:00Z" };
+
+    int Carry(string[]? extra = null, bool samePatch = true, object[]? oldStatuses = null, object[]? newStatuses = null, string baseSha = NewBase)
+    {
+        oldStatuses ??= [Status("independent-review", "success", "gpt-6.1-sol CLEAN FULL exact head", Comment),
+            Status("independent-review-2", "failure", "claude-sonnet-5.5 P1", Comment, minute: 1),
+            Status("independent-review-2", "success", "claude-sonnet-5.5 CLEAN FULL exact head", Comment, "agent-bridge-receipts[bot]", 2),
+            Status("independent-review", "failure", "spoof", Comment, "someone-else", 3)];
+        using var http = new HttpClient(new Fake(request =>
+        {
+            calls.Add((request.Method.Method, request.RequestUri!.AbsolutePath, request.Content?.ReadAsStringAsync().GetAwaiter().GetResult() ?? ""));
+            var path = request.RequestUri.AbsolutePath;
+            var body = path == "/repos/danswett/agent-bridge/pulls/7" ? JsonSerializer.Serialize(new { state = "open", head = new { sha = Head }, @base = new { sha = baseSha } })
+                : path.EndsWith($"/commits/{Old}/statuses", StringComparison.Ordinal) ? JsonSerializer.Serialize(oldStatuses)
+                : path.EndsWith($"/commits/{Head}/statuses", StringComparison.Ordinal) ? JsonSerializer.Serialize(newStatuses ?? [])
+                : null;
+            return body is null ? Reply(request) : new(HttpStatusCode.OK) { Content = new StringContent(body) };
+        }));
+        ReceiptCarry.Git git = (args, input) => args[0] switch
+        {
+            "diff" => (0, args[^2] == OldBase || samePatch ? "diff A" : "diff B"),
+            "patch-id" => (0, (input == "diff A" ? new string('1', 40) : new string('2', 40)) + " " + new string('0', 40)),
+            _ => (0, "")
+        };
+        string[] args = ["--pr", "7", "--head", Head, "--carry-from", Old, "--old-base", OldBase, "--new-base", NewBase, "--key-path", "fixture.pem", .. extra ?? []];
+        return ReceiptCommand.Run(args, output, http, _ => null, path => path == "fixture.pem" ? Pem : throw new IOException(),
+            _ => git, _ => ["danswett", "agent-bridge-receipts"]);
+    }
+
+    [Fact]
+    public void An_unchanged_layer_diff_carries_the_old_heads_latest_poster_receipts_with_their_links()
+    {
+        Assert.Equal(0, Carry());
+        var posts = calls.Where(c => c.Method == "POST" && c.Path.Contains("/statuses/", StringComparison.Ordinal)).ToList();
+        Assert.Equal(2, posts.Count);
+        Assert.All(posts, p => Assert.Equal("/repos/danswett/agent-bridge/statuses/" + Head, p.Path));
+        Assert.Equal(JsonSerializer.Serialize(new { state = "success", context = "independent-review",
+            description = "gpt-6.1-sol CLEAN FULL exact head (carried from bbbbbbbb)", target_url = Comment }), posts[0].Body);
+        Assert.Contains("claude-sonnet-5.5 CLEAN FULL exact head (carried from bbbbbbbb)", posts[1].Body);
+        Assert.Equal("DELETE", calls[^1].Method);
+    }
+
+    [Theory]
+    [InlineData("diff")]
+    [InlineData("failure")]
+    [InlineData("other-pr")]
+    [InlineData("new-has-receipt")]
+    [InlineData("base")]
+    [InlineData("none")]
+    public void A_changed_diff_or_unsafe_receipts_carry_nothing(string why)
+    {
+        var other = "https://github.com/danswett/agent-bridge/pull/8#issuecomment-1";
+        object[]? old = why switch
+        {
+            "failure" => [Status("independent-review", "success", "gpt-6.1-sol CLEAN FULL exact head", Comment), Status("independent-review-2", "failure", "P1", Comment)],
+            "other-pr" => [Status("independent-review", "success", "gpt-6.1-sol CLEAN FULL exact head", other)],
+            "none" => [Status("independent-review", "success", "gpt-6.1-sol CLEAN FULL exact head", Comment, "someone-else")],
+            _ => null
+        };
+        object[]? fresh = why == "new-has-receipt" ? [Status("independent-review-2", "failure", "P1 at new head", Comment)] : null;
+        Assert.Equal(2, Carry(samePatch: why != "diff", oldStatuses: old, newStatuses: fresh, baseSha: why == "base" ? OldBase : NewBase));
+        Assert.DoesNotContain(calls, c => c.Method == "POST" && c.Path.Contains("/statuses/", StringComparison.Ordinal));
+        if (why == "diff") Assert.Empty(calls); else Assert.Equal("DELETE", calls[^1].Method);
+        Assert.Contains("nothing carried", output.ToString(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("--receipt", "independent-review=gpt-6.1-sol")]
+    [InlineData("--comment-url", Comment)]
+    [InlineData("--old-base", "short")]
+    public void Carry_mode_refuses_review_options_and_bad_bases_before_any_key_or_network(string name, string value)
+    {
+        string[] args = name == "--old-base" ? ["--pr", "7", "--head", Head, "--carry-from", Old, "--old-base", value, "--new-base", NewBase]
+            : ["--pr", "7", "--head", Head, "--carry-from", Old, "--old-base", OldBase, "--new-base", NewBase, name, value];
+        using var http = new HttpClient(new Fake(_ => throw new Xunit.Sdk.XunitException("network")));
+        Assert.Equal(2, ReceiptCommand.Run(args, output, http, _ => null, _ => throw new Xunit.Sdk.XunitException("key read"),
+            _ => (_, _) => throw new Xunit.Sdk.XunitException("git")));
+    }
+
+    [Fact]
+    public void Patch_id_check_passes_a_rebased_layer_and_refuses_one_whose_own_diff_changed()
+    {
+        var dir = Directory.CreateTempSubdirectory("carry-").FullName;
+        try
+        {
+            var git = ReceiptCarry.Runner(dir);
+            string Run(params string[] args) { var r = git(args); Assert.Equal(0, r.Code); return r.Output.Trim(); }
+            string Commit(string file, string text, string message)
+            {
+                File.WriteAllText(Path.Combine(dir, file), text);
+                Run("add", file);
+                Run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", message);
+                return Run("rev-parse", "HEAD");
+            }
+            Run("init", "-q", "-b", "main");
+            var oldBase = Commit("a.txt", "one\ntwo\nthree\n", "base");
+            var oldHead = Commit("a.txt", "one\nTWO\nthree\n", "layer");
+            Run("checkout", "-q", "-b", "parent", oldBase);
+            var newBase = Commit("b.txt", "parent work\n", "parent moved");
+            var newHead = Commit("a.txt", "one\nTWO\nthree\n", "layer rebased");
+            Assert.Null(ReceiptCarry.CheckDiff(git, oldBase, oldHead, newBase, newHead));
+            var changed = Commit("a.txt", "one\nTWO \nthree\n", "whitespace only");
+            Assert.Contains("fresh reads", ReceiptCarry.CheckDiff(git, oldBase, oldHead, newBase, changed));
+            Assert.Contains("not an ancestor", ReceiptCarry.CheckDiff(git, newBase, oldHead, newBase, newHead));
+        }
+        finally
+        {
+            foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)) File.SetAttributes(file, FileAttributes.Normal);
+            Directory.Delete(dir, true);
+        }
+    }
 }
