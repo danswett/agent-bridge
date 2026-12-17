@@ -18,7 +18,7 @@ public sealed record SentThumbnail(SentThumbnailState State, byte[]? Bytes = nul
 
 // A sent image's thumbnail from the host, for one neither on this device nor kept by it (session.attachment.thumbnail,
 // docs/design/sent-image-thumbnails.md slice 3). One request per (host, ref) per run: shared while in flight and its
-// outcome kept, failures included; a busy host is asked once more, on a later draw. At most PerHost at once per host.
+// outcome kept, failures included; a busy host may be asked once more, by a later call. At most PerHost at once per host.
 public sealed class SentThumbnailFetcher
 {
     public const int PerHost = 2;

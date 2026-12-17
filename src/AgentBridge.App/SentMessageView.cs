@@ -204,9 +204,17 @@ public sealed partial class SentMessageView : StackPanel
         p.File.Cached is not null ? $"Image, {p.File.Name}. Opens a smaller copy." : $"Image, {p.File.Name}, {Size(p.Bytes)}. Opens larger.";
 
     // An image from the host fills the box reserved for it, at the same size; otherwise the box says why not.
-    async Task Fill(Attachment file, Task<SentThumbnail> fetch, Button button, List<Picture> pictures, bool single, int version)
+    async Task Fill(Attachment file, Task<SentThumbnail> fetch, Button button, Button? more, List<Picture> pictures, bool single, int version, SessionCardViewModel card)
     {
         var got = await fetch;
+        if (got.State == SentThumbnailState.Busy)
+        {
+            // A busy host is asked once more, a little later, into the same box; not once the bubble has moved on.
+            await Task.Delay(TimeSpan.FromSeconds(3));
+            if (version != generation) { return; }
+            if (IsLoaded && card.AskThumbnail("@" + file.Path) is { } again) { got = await again; }
+            if (version != generation) { return; }
+        }
         var kept = got is { State: SentThumbnailState.Ready, Bytes: { } bytes } ? await SentThumbnails.SaveBytesAsync(file.Path, bytes) : null;
         if (got.State != SentThumbnailState.Ready) { AppLog.Write($"sent image from the host: {got.State}"); }
         var picture = kept is null || version != generation ? null : await Read(file with { Cached = kept });
@@ -222,6 +230,7 @@ public sealed partial class SentMessageView : StackPanel
             button.Content = Preview(picture, single, new ProgressRing { IsActive = false, Visibility = Visibility.Collapsed });
             button.Tag = picture;
             button.IsEnabled = true;
+            if (more is not null) { more.IsEnabled = true; }
             AutomationProperties.SetName(button, Named(picture));
         }
         catch (Exception e) when (Unavailable(e))
@@ -253,6 +262,7 @@ public sealed partial class SentMessageView : StackPanel
         var previews = new List<(Picture Picture, Button Button, ProgressRing Busy)>();
         var fetches = new List<(Attachment File, Task<SentThumbnail> Fetch, Button Button)>();
         var card = Card();
+        Button? moreButton = null;
         for (var i = 0; i < count; i++)
         {
             var (file, p) = read[i];
@@ -268,6 +278,7 @@ public sealed partial class SentMessageView : StackPanel
                 Content = content, Width = width, Height = height, IsEnabled = pictures.Count > 0 && (more || p is not null),
                 Padding = new Thickness(0), CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1), Tag = p,
             };
+            if (more) { moreButton = button; }
             AutomationProperties.SetAutomationId(button, "SentAttachment");
             AutomationProperties.SetName(button, more ? $"{read.Count - 3} more images. Opens larger."
                 : p is not null ? Named(p) : fetch is not null ? $"{file.Name}, loading" : $"{file.Name}, Not available on this device");
@@ -283,7 +294,7 @@ public sealed partial class SentMessageView : StackPanel
         decoded.Clear();
         panel.Children.Insert(0, grid);
         decoded.Add(grid);
-        foreach (var (file, fetch, button) in fetches) { _ = Fill(file, fetch, button, pictures, read.Count == 1, version); }
+        foreach (var (file, fetch, button) in fetches) { _ = Fill(file, fetch, button, moreButton, pictures, read.Count == 1, version, card!); }
         // Reserve each box from its header before decoding pixels, so loading cannot reflow the bubble.
         foreach (var (picture, button, busy) in previews)
         {
