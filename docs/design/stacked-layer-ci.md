@@ -4,7 +4,10 @@ Status: design only, Dec 17, 2026 PT. This changes no workflow, evaluator, rules
 permission. It proposes the code slices and the decisions they need. Owner-ordered item: Fable's
 CI audit, plan item 2.6 (CI on stacked layers), and audit finding 8.4 (freshness). The owner's
 target is a five-minute merge into main. The merge-queue route was closed (owner decision B,
-Dec 17 08:40 PT; GitHub offers no merge queue on a personal account's repository).
+Dec 17 08:42 PT, recorded in the Chief's state, slipgates-fleet `state/CHIEF-STATE.txt`; GitHub
+offers no merge queue on a personal account's repository, as the owner first ruled Dec 13 18:45
+when he dropped CI lever 6). Stacks land by the top (owner, Dec 17 07:12 PT, relayed by the Chief,
+same file: "bottom-up stack landing unacceptable ... lands by top"); B4 says what that changes.
 
 ## 1. The problem, measured
 
@@ -20,8 +23,9 @@ Dec 17 08:40 PT; GitHub offers no merge queue on a personal account's repository
   new reads and another 50-minute run.
 - The reverse problem, freshness: two pull requests whose green CI was a week old merged and
   turned main red (#8291, Dec 17). The owner's policy of Nov 15 allows a PR to be "at most three
-  commits behind main only with no file or same-project overlap" (quality/README.md, CI
-  carry-over). It is a reviewer rule only: merge-rule and arm-check do not check it.
+  commits behind main only with no file or same-project overlap" (slipgates-fleet
+  `docs/pipeline-rules.md`, the row "Freshness: all PRs may be up to three commits behind main",
+  with its CI-config and shared-infra guards). It is a reviewer rule only: merge-rule and arm-check do not check it.
 
 ## 2. What must not change
 
@@ -45,13 +49,22 @@ A2. Cost guard: a stacked layer runs only when it is ready (not draft), as today
 already does for pull requests into main (a draft runs only the fast ring). A ready stacked
 layer runs ring R0 (Linux, the plan's light ring), not the full Windows product shards. The full
 PR ring still runs once, when the layer's base is main. The plan job decides from
-`github.event.pull_request.base.ref`. A layer's R0 run tests the layer on top of its
+`github.event.pull_request.base.ref`, and that check comes first: a ready stacked layer that
+touches `ci.yml`, the catalog or the build (which today makes the plan run the whole ring) still
+runs R0, or R0 is not R0. A layer's R0 run tests the layer on top of its
 parent's head, which is what it will land on, apart from main's later commits.
 
 A3. Merge-rule does not judge a stacked layer: there is nothing to merge into main yet, and
 its `base: main` rule is unchanged. A stacked layer's CI is an early signal, not a verdict.
-`quality-gate` on a stacked head reports the light ring's result under its usual name, so a
-red layer shows red in the stack.
+R0's gate on a stacked head keeps the draft rule's other name, `quality-gate (fast ring)` (the
+same expression extended to `base.ref != 'main'`), never the required `quality-gate`, so a red
+layer shows red in the stack and a green one counts for nothing. This matters at landing: a layer
+retargeted to main without a push (a plain chain's auto-retarget, or the top retargeted to land
+by the top) starts no run, because `ci.yml` does not trigger on `edited`; under the required name
+its old R0 green would satisfy main's required check with no ring 1 ever run. Under the other name
+the head has no required `quality-gate` until the full ring runs on it with base main, so it fails
+closed. Slice 1 pins the name with a test and with merge-rule and arm-check fixtures (a head whose
+only green gate is `quality-gate (fast ring)` is refused).
 
 What A saves: an upper layer's compile and test failures are found when it is pushed, not at
 landing. It does not shorten the landing run by itself.
@@ -63,7 +76,8 @@ cluster measured, 13 pull requests, would hold at most 26 of the 40 hosted slots
 minutes, on the pool with the shortest wait (hosted Linux, median 1.6 minutes). Over the window,
 116 pull requests had a base other than main; at two ready pushes each that is about 230 runs,
 about 3,500 job-minutes, 4% of the window's 91,300. The existing per-PR concurrency group cancels
-a layer's run overtaken by its own newer push, as for any pull request. Drafts and forks add
+a layer's run overtaken by its own newer push, as for any pull request. That is today's behaviour
+for a superseded head, not a cancel to make room, so it is within the Dec 17 no-cancel rule. Drafts and forks add
 nothing.
 
 ## 4. Part B: the landing run, and which tree a result belongs to
@@ -101,10 +115,18 @@ several layers against one tested main (another design). Proposed: Option 1 now;
 2 when M1 shows main's push gap above the full run's wall. Only full-ring results are ever
 reusable; R0 never satisfies a full-ring requirement.
 
-B4. The landing run starts as early as possible: when the layer below merges, GitHub's
-server-side rebase pushes the upper layer, whose full run starts at once (`synchronize`, base
-main). That already happens; nothing waits on a person. Shortening it is Fable's 1.x and 2.x
-items.
+B4. The landing run, under the owner's ruling that stacks land by the top (Dec 17 07:12 PT):
+the run that counts is the full ring on the head that lands, with base main. Two cases:
+- Native stack (Quality lands with `merge-async` on the top): GitHub's server-side rebase pushes
+  each upper layer as the ones below it merge (`synchronize`, base main), so its full run starts
+  at once. Each member GitHub merges must meet main's required checks on its own head; this design
+  does not change how Quality satisfies that (its 07:12 interim exact-head grants for layer heads).
+- Plain base-branch chain (the fleet's pipeline rules allow it): retargeting a layer to main,
+  whether GitHub's auto-retarget after the branch below is deleted or the top retargeted to land
+  by the top, changes only the base (`edited`) and starts no CI. The landing run starts when the
+  layer is pushed, normally the rebase onto main that the chain needs anyway, or when LANE-CI
+  reopens it (C6). Until then the head has only R0's non-required gate (A3), so it cannot merge.
+Shortening the run itself is Fable's 1.x and 2.x items.
 
 B5. D2: the full ring runs on a layer only once its base is main (as now). No extra cost.
 
@@ -189,14 +211,18 @@ at a time, each on its own stale refusal. The Dec 16 close/reopen sweeps made du
 ## 6. Slices (each under 520 lines, each with both reviewer families: CI and quality paths are sensitive)
 
 1. `ci.yml`: drop the `branches` filter; the plan job picks R0 for a ready stacked layer; tests in
-   `CiWorkflowTests` pin the trigger and the ring choice. (Part A)
+   `CiWorkflowTests` pin the trigger, the ring choice (base.ref overrides the whole-ring step),
+   and R0's gate name, `quality-gate (fast ring)` on a stacked layer; merge-rule and arm-check
+   fixtures refuse a head whose only green gate has that name. (Part A)
 2. Merge-rule: the `freshness` section, the evaluator check and arm-check's reuse of it, with
    fixtures: just under and just over the age limit; many commits behind but within the
    limit (fresh, logged); over the limit with no overlap (still stale); the limit variable unset (24); an unreadable run; a run whose `pull_requests[].base.sha` disagrees with `created_at` (ignored); a re-run of a
    stale run (still stale); a `fixes-main` head; #6141's real shape (green, a week old). Ships OFF behind `FRESHNESS_RULE=on` with a
    shadow log line (would-refuse) for one day, then Quality decides. (Part C)
 3. Docs: quality/README.md section 4.9 and AGENTS.md "Pull requests" record the rule;
-   the reviewer-only wording of the Nov 15 freshness policy points to the evaluator; the
+   the reviewer-only wording of the Nov 15 freshness policy, slipgates-fleet
+   `docs/pipeline-rules.md` row "Freshness: all PRs may be up to three commits behind main",
+   is replaced by a pointer to the evaluator; the
    refresh (C6 R1) and its owner go in LANE-CI's runbook.
 
 ## 7. Decisions needed (Fable and Eng Lead, per the Chief; the owner only if they escalate)
