@@ -78,6 +78,10 @@ public static class KeeperCommand
                     var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume) { NegotiateWithin = NegotiateWithin };
                     // Headless ask_user Q3: each form opened is reported to the host (keeper.question); forms are offered once the host answers them.
                     var forms = new KeeperQuestionReports(launch.RequestId, () => adapter.SessionId, adapter.RuntimeEpoch, () => link.Current, error.WriteLine);
+                    // #8288 row 1 (N1b): the runtime's schedules go to the keeper's ledger, which outlives the runtime's memory.
+                    var schedules = new KeeperSchedules();
+                    adapter.Scheduled += schedules.Post;
+                    _ = schedules.RunAsync(() => InboxStore.Open(host!.Store, host.Account, () => DateTimeOffset.UtcNow), error.WriteLine, linked.Token);
                     linking = link.RunAsync(linked.Token);
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
                     // events outlive any one host connection, so these wakes do too.
