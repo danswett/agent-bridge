@@ -59,6 +59,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     // Answered requests awaiting the server's serverRequest/resolved for that request id: the correlated evidence that it took the answer.
     sealed class Resolving(Guid question, Guid op) { public readonly Guid Question = question, Op = op; public bool Written, Seen; }
     readonly Dictionary<string, Resolving> resolving = [];
+    readonly List<(JsonElement Id, string Turn, CodexQuestion Question)> secrets = []; // secret-only requests read before turn/start was answered
     readonly Lock gate = new();
     readonly Dictionary<Guid, Op> ops = [];
     readonly List<Op> held = [];
@@ -106,6 +107,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         {
             if (Text(q, "id") is not { Length: > 0 } name || Text(q, "question") is not { Length: > 0 } text || asked.Any(a => a.Id == name)) { return; }
             List<CodexOption>? options = null;
+            // Options that are there and are not a list cannot be shown: the request opens nothing, rather than open without them.
+            if (Prop(q, "options") is { ValueKind: not (JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.Array) }) { return; }
             if (Prop(q, "options") is { ValueKind: JsonValueKind.Array } offered)
             {
                 options = [];
@@ -132,17 +135,28 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             if (asked.All(a => a.Secret))
             {
                 retired.Add(qid);
-                Emit("question-secret-skipped", current?.Op ?? writing, null, qid);
-                _ = rpc.RespondAsync(id, Response("{}"u8, new(qid, item, asked))!, CancellationToken.None).ContinueWith(_ => { }, TaskScheduler.Default);
+                // While turn/start is unanswered the turn this request names cannot be checked, and unlike an opened question an answer
+                // already written cannot be taken back: it waits for the turn id, and is settled only if that is the turn it names.
+                if (current is null) { secrets.Add((id, turn, new(qid, item, asked))); return; }
+                SkipSecrets(id, new(qid, item, asked));
                 return;
             }
             questions[qid] = new(id, turn, new(qid, item, asked));
             Emit("question", current?.Op ?? writing, null, qid);
         }
     }
+    // Caller holds the gate.
+    void SkipSecrets(JsonElement id, CodexQuestion question)
+    {
+        Emit("question-secret-skipped", current?.Op ?? writing, null, question.Id);
+        _ = rpc.RespondAsync(id, Response("{}"u8, question)!, CancellationToken.None).ContinueWith(_ => { }, TaskScheduler.Default);
+    }
     // The questions of a turn that is over, or all of them once nothing more can be read: closed for good.
     void CloseQuestions(string? turn, bool others = false)
     {
+        // Secret-only requests that waited for the turn id: those of the turn now confirmed are settled; another turn's are never answered.
+        if (others) { foreach (var s in secrets.Where(s => s.Turn == turn)) { SkipSecrets(s.Id, s.Question); } }
+        if (others || turn is null) { secrets.Clear(); }
         foreach (var q in questions.Values.Where(q => turn is null || q.Turn == turn != others).ToArray())
         {
             questions.Remove(q.Question.Id); retired.Add(q.Question.Id);
@@ -301,13 +315,21 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         async Task<AdapterResult> Written()
         {
             AdapterResult result;
-            try { await rpc.RespondAsync(asked.NativeId, response, CancellationToken.None); result = new(Outcome.Answered, asked.Question.ItemId, State: ProviderAdmitted); }
+            var key = asked.NativeId.GetRawText();
+            // The server may settle the request (its turn interrupted, or answered elsewhere) while this answer waits behind another
+            // write. Asked at the moment of writing: an answer to a request already settled is not written, and is not credited with a
+            // resolution that was never its own (review of #8055).
+            bool Open() { lock (gate) { return !(resolving.TryGetValue(key, out var waiting) && waiting.Op == op && waiting.Seen); } }
+            try
+            {
+                result = await rpc.RespondAsync(asked.NativeId, response, CancellationToken.None, Open) ? new(Outcome.Answered, asked.Question.ItemId, State: ProviderAdmitted)
+                    : new(Outcome.Stale, asked.Question.ItemId, "stale:question-settled", ProvenNoEffect: true, State: RejectedStale);
+            }
             catch (Exception e) when (e is not OutOfMemoryException) { result = new(Outcome.Unknown, asked.Question.ItemId, "outcome-unknown:" + e.GetType().Name); }
             lock (gate)
             {
-                Emit(result.Outcome == Outcome.Answered ? "question-answered" : "question-unknown", null, result.State, questionId, op);
+                Emit(result.Outcome switch { Outcome.Answered => "question-answered", Outcome.Stale => "question-closed", _ => "question-unknown" }, null, result.State, questionId, op);
                 if (result.Outcome == Outcome.Answered && asked.Question.Questions.Any(q => q.Secret)) { Emit("question-secret-skipped", null, null, questionId, op); }
-                var key = asked.NativeId.GetRawText();
                 if (resolving.TryGetValue(key, out var r) && r.Op == op)
                 {
                     if (result.Outcome != Outcome.Answered) { resolving.Remove(key); }
