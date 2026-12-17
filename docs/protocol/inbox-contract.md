@@ -148,6 +148,27 @@ Quiesce() / Resume(runtimeEpoch)
 The core selects only these declarations. An unsupported capability never causes typing, screen reading or process killing.
 Our fence compares `runtimeEpoch`, `expectedTurnId`, the effective owner revision (person queue rule in §2, otherwise `expectedOwnerRevision`) and, for answers, `questionId`, just before the API call under the keeper's per-session lock. Runtime effect-time gaps remain explicit (§8).
 
+## 5a. Steering: reaching a session that is in a turn (owner decision, Dec 16)
+
+One rule for every agent. Urgent mail, and anything from the owner, is **steered now** into the turn that is running. Normal mail waits for the **next turn**. Both are delivered at once, as a new turn, when a turn is only being **held open by background agents**. A steer never cancels: urgent grants priority, not permission to abort (§2).
+
+A session is in one of three phases, which every adapter reports in its snapshot (`RuntimeSnapshot.Phase`): `Idle` (no turn), `Working` (the main agent is in a turn), `Background` (a turn is still open only because background agents run; a person at a console would simply type now). An adapter that cannot tell `Working` from `Background` says `Working`, never `Background`: a message delivered as a new turn into a main agent still at work is the harm to avoid. Left unstated, an open turn is `Working`.
+
+**A sender never sends a steer.** A steer must name the turn it is meant for, and only the keeper knows the turn. A sender sends an `append` with its class and schedule (urgent and owner mail: `urgent`, `next-eligible-boundary`; normal mail: `normal`, `next-turn`), and the keeper decides from the adapter's phase at the moment of dispatch:
+
+| Phase | Urgent or owner mail | Normal mail |
+|---|---|---|
+| `Idle` | `Send`: starts a turn | `Send`: starts a turn |
+| `Working` | `Steer` into the open turn, the keeper adding the turn id, epoch and owner revision it read. An adapter that cannot steer: queued first in line, and held | Queued until the turn ends or the phase becomes `Background` |
+| `Background` | `Send`: delivered now, as a new turn. An adapter that cannot start one then: queued first, and held | The same |
+
+Order is kept within a kind; urgent and owner mail goes ahead of queued normal mail; answers go ahead of everything. One steer a minute per session, as typed sessions have; owner mail is not limited. A message is steered or queued, never both, unless the steer was proven to have had no effect.
+
+`SteerAsync` delivers the payload, unaltered, into the turn named by `ExpectedTurnId` and only that turn. If that turn is no longer open it writes nothing and is `stale:turn`, proven no effect; it never starts a turn and never cancels or interrupts (an adapter whose only mid-turn door is an interrupt does not have steering and declares it unsupported). It is idempotent by operation id as `SendAsync` is. A steer whose outcome is unknown is never sent again by any door. Receipts are the usual ones: provider-admitted when the runtime accepts the call, runtime-ingested only on evidence that names the message, processed at the end of the turn that consumed it.
+
+Capabilities say the truth, with a reason when qualified or unsupported: `Steer`, `NextEligibleBoundary`, `EffectTimeFencing` (the runtime itself refuses a steer for an ended turn), `SafePoints` (where in a turn a steered message is read), `ConcurrentOwnerInput`, and `BackgroundPhase` (the adapter can report `Background` and start a turn in it). A message queued behind a turn for any of these reasons is **held**: a state, not an outcome, shown by the keeper's turn report and, after ten minutes for urgent and owner mail, told to the owner and the sender.
+
+Steering is not cancel (a person's or a lead's decision, or the automatic rule for a provably stuck turn, through `CancelAsync`), not an answer (`AnswerAsync`, ahead of all mail), and not for typed sessions, which have the keyboard and their own rule.
 ## 6. Launch mode, state and questions
 
 r-0 owns the shared `sessions` gate keyed by logical session ID: persist launch mode and exclusive `inputOwner = legacy | inbox`; a missing pre-upgrade record means legacy, never inbox. Stage g, r-q, r-c/r-k/r-x, r-l and r-s API routes inertly behind that gate; landing a cut never disables a legacy session's input. At r-t, activate a runtime only after its complete answer/resolution, reply, lane and stop/recovery paths (`Cancel`, keeper shutdown/liveness) plus f-u/e-s/adapter qualify. Persist ownership before publishing: new headless launch and all required API routes activate together, never a partial switch or console fallback. Before activation new launches remain legacy. Today [Launchers.cs](../../src/AgentBridge.Host.Delivery/Launch/Launchers.cs) uses Copilot `-i <prompt>` and Claude/Codex `--`.
