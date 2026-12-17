@@ -8,6 +8,7 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 | `agent.receipt` | agent.send caller rules; no scripts | Pipe foundation only; sender B is not yet built. Prospective own-unconfirmed-send lookup without text; see [local-pipe.md](local-pipe.md#agentreceipt-ap5-lite). |
 | `fleet.list` | read | Lists the sessions and online/offline machines of the agent's own account, with optional machine display names. |
 | `fleet.find` | read | Looks up an exact session ID under the trust rules below, or discovers display-role candidates without routing; own-account scope only. |
+| `review.verdict` | a live session credential; no scripts | A review reader's own verdict (`agent-bridge-host review verdict`). The host writes `review-verdict` as the caller's session, for the head and family it handed that session; anything else is refused `not-reading`. Dark (`unavailable`) until readers are wired; see [review-records.md](../design/review-records.md). |
 
 ## Local session lists: CLI and native MCP
 

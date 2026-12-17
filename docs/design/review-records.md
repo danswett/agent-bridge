@@ -79,5 +79,12 @@ Quality or the Chief watcher arms or merges.
   no release from a session the host no longer publishes.
   At most 8 readers run per host, each counted until it stops, handed over or not; past that, a claim is released and
   nothing is launched. The host keeps which head and family each handed-over reader holds, for S4b-2. **S4b-2**: `agent-bridge-host
-  review verdict`, the reader's own verdict, written as its host-verified session. **S4b-3**: the host's launch path and wiring.
+  review verdict`, the reader's own verdict, written as its host-verified session. The CLI carries only the session's own agent
+  credential; the host's `review.verdict` takes the session from that credential and the family from the reading it handed that
+  session, and sends `review-verdict` only when the repository, number and head the reader names are that reading's. A session
+  holding no reading, or naming another head, is refused `not-reading` and nothing is sent. A summary is at most 4 KB of UTF-8 with no
+  control characters but line breaks and tabs, as the record stores it. A refusal is one of a closed set of codes; a write the host or
+  relay cannot confirm (no answer, the relay's `unknown` or `unavailable`, which it also answers for a submit that may have landed, or
+  any code outside that set) is reported unconfirmed, exit 7, never refused. Running it again answers `final` if it was written, or
+  `not-reading` once the host's renewal has seen the record final and let the reading go. **S4b-3**: the host's launch path and wiring.
 - Later: retention (pruning old heads).
