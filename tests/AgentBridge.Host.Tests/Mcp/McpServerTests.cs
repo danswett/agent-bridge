@@ -344,6 +344,10 @@ public sealed class McpServerTests
     [InlineData("send_to_agent_session", """{"role_id":"0F3C2A1B-4D5E-4F60-8A7B-9C8D7E6F5A4B","text":"x"}""")]
     [InlineData("send_to_agent_session", """{"role_id":"0f3c2a1b-4d5e-1f60-8a7b-9c8d7e6f5a4b","text":"x"}""")]
     [InlineData("send_to_agent_session", """{"role_id":5,"text":"x"}""")]
+    [InlineData("send_to_agent_session", """{"role_class":"builder","text":"x"}""")]
+    [InlineData("send_to_agent_session", """{"subject":"pr:github:x/y:1","text":"x"}""")]
+    [InlineData("send_to_agent_session", """{"role_class":"builder","subject":"pr:github:x/y:1","role":"chief","text":"x"}""")]
+    [InlineData("send_to_agent_session", """{"role_class":"builder","subject":"pr:github:x/y:1","role_id":"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b","text":"x"}""")]
     [InlineData("send_to_agent_session", """{"role_id":"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b","role":"chief","text":"x"}""")]
     [InlineData("send_to_agent_session", """{"role_id":"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b","session_id":"agent_bridge_0123456789abcdef","text":"x"}""")]
     public async Task Bad_arguments_are_refused_before_anything_is_sent_to_the_host(string tool, string args)
@@ -443,11 +447,15 @@ public sealed class McpServerTests
         Assert.Equal(1, conn.Ops.Count(op => op == "agent.send"));
     }
 
-    // #6866: role_id is CLI send --role-id: every look asks fleet.find for that seat, and the put carries it.
-    [Fact]
-    public async Task A_send_by_role_id_finds_that_seats_holder_and_sends_with_the_seat()
+    // #6866: role_id is CLI send --role-id, and role_class with subject is send --role-class --subject: every look asks
+    // fleet.find for that selector, and the put carries the seat it answered.
+    [Theory]
+    [InlineData(""" "role_id":"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b" """)]
+    [InlineData(""" "role_class":"builder","subject":"pr:github:danswett/agent-bridge:6866" """)]
+    public async Task A_send_by_role_id_finds_that_seats_holder_and_sends_with_the_seat(string selector)
     {
         const string seat = "0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b", full = "01234567-89ab-cdef-0123-456789abcdef";
+        var byClass = selector.Contains("role_class");
         var conn = new Conn("agent:m/s")
         {
             Answer = op => op == "fleet.find"
@@ -455,14 +463,15 @@ public sealed class McpServerTests
                     session = new { node = "agent_bridge_0123456789abcdef", sessionId = full, machine = "0123456789abcdef0123456789abcdef", state = "idle", online = true, trust = "own-account" } })
                 : new JsonObject { ["outcome"] = "delivered", ["request"] = Guid.NewGuid().ToString("D") },
         };
-        var replies = await RunAsync(With(conn), Call(1, "send_to_agent_session", $$"""{"role_id":"{{seat}}","text":"hello"}"""));
+        var replies = await RunAsync(With(conn), Call(1, "send_to_agent_session", $$"""{{{selector}},"text":"hello"}"""));
         var finds = conn.Ops.Select((op, i) => (op, i)).Where(x => x.op == "fleet.find").Select(x => conn.Data[x.i]!).ToList();
         Assert.Equal(2, finds.Count);
-        Assert.All(finds, f => Assert.Equal(seat, (string?)f["roleId"]));
+        Assert.All(finds, f => Assert.Equal(byClass ? null : seat, (string?)f["roleId"]));
+        Assert.All(finds, f => Assert.Equal(byClass ? 6866 : null, (int?)f["subject"]?["number"]));
         var sent = conn.Data[conn.Ops.IndexOf("agent.send")]!;
         Assert.Equal((seat, 2, full), ((string?)sent["roleId"], (int?)sent["epoch"], (string?)sent["sessionId"]));
         var reply = replies.Single()["result"]!["structuredContent"]!;
-        Assert.Equal(("delivered", seat, 0), ((string?)reply["outcome"], (string?)reply["role_id"], (int?)reply["exit_code"]));
+        Assert.Equal(("delivered", byClass ? "builder" : seat, 0), ((string?)reply["outcome"], (string?)reply[byClass ? "role_class" : "role_id"], (int?)reply["exit_code"]));
     }
 
     [Theory]

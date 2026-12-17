@@ -785,7 +785,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     }
 
     // Custody first (roster-custody-index.md): an assigned subject resolves only its seat's holder now. Unknown custody, or an
-    // assigned seat with no holder, HOLDS; a proven no-match would fall back to the least-loaded seat, which is not built yet.
+    // assigned seat with no holder, HOLDS; only a proven no-match falls back to the least-loaded seat (#6866). Nothing is assigned.
     async Task<(SeatHolder, long, string, Func<bool>)> CustodyHolderAsync(string roleClass, JsonElement subject, CancellationToken ct)
     {
         if (Seats is null) { throw new InvalidOperationException("refused: fleet.find roleClass: this host reads no role seats"); }
@@ -799,9 +799,29 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                     ? throw new InvalidOperationException($"{at}: custody unknown (no account it was read for); held, never routed elsewhere")
                     : (new SeatHolder(null, roleId, holder, held.Epoch), held.Revision, held.Account, held.Current),
             "assigned" => throw new InvalidOperationException($"{at}: the subject's seat has no holder now; held, never routed elsewhere"),
-            "noMatch" => throw new InvalidOperationException($"{at}: no custody for that subject; least-loaded fallback is not built yet"),
+            // The class's seats are read for the same account and connection as the custody, rechecked with the registry read.
+            "noMatch" => string.IsNullOrWhiteSpace(held.Account) || held.Current is null
+                ? throw new InvalidOperationException($"{at}: custody unknown (no account it was read for); held, never routed elsewhere")
+                : (await LeastLoadedAsync(roleClass, at, ct), held.Revision, held.Account, held.Current),
             _ => throw new InvalidOperationException($"{at}: custody unknown (expired or unconfirmed); held, never routed elsewhere"),
         };
+    }
+
+    // A proven no-match: of the class's seats at one store view, the open seat with a holder now and the smallest
+    // (assignedSubjects, queuedMessages, roleId) tuple. One eligible seat's unknown load holds the whole choice; queuedMessages,
+    // which the relay does not count yet, reads as 0 for every seat alike. The holder is then verified live in the registry, as
+    // for any seat; an offline choice refuses, never moving to the next seat.
+    async Task<SeatHolder> LeastLoadedAsync(string roleClass, string at, CancellationToken ct)
+    {
+        var read = await Seats!.ReadClassAsync(roleClass, ct);
+        if (read.Error is { } why) { throw new InvalidOperationException($"{at}: seats {why}"); }
+        var eligible = read.Seats.Where(s => s.Open && s.HolderSessionId is { } h && FleetSessionMatch.IsId(h) && s.Epoch >= 1 && RoleSeatId.IsCanonical(s.RoleId)).ToList();
+        // Queued counts from some seats but not others would bias the choice: that holds too.
+        if (eligible.Any(s => s.AssignedSubjects is null) || eligible.Select(s => s.QueuedMessages is null).Distinct().Count() > 1)
+        { throw new InvalidOperationException($"{at}: seats load unknown; held, never guessed"); }
+        var least = eligible.OrderBy(s => s.AssignedSubjects).ThenBy(s => s.QueuedMessages ?? 0).ThenBy(s => s.RoleId, StringComparer.Ordinal).FirstOrDefault()
+            ?? throw new InvalidOperationException($"{at}: no custody for that subject and no open seat of that class has a holder now");
+        return new(null, least.RoleId, least.HolderSessionId, least.Epoch);
     }
 
     async Task<SeatHolder> HolderAsync(string name, CancellationToken ct)

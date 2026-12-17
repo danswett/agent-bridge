@@ -250,7 +250,7 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
             var roleId = custody?.GetProperty("roleId").GetString();
             var revision = custody?.GetProperty("revision").GetInt64() ?? 0;
             if (outcome is not ("assigned" or "noMatch")) { return new(null, "unknown", roleId, null, 0, revision); }
-            if (outcome == "noMatch") { return new(null, outcome, roleId, null, 0, revision, pinned.Account); }
+            if (outcome == "noMatch") { return new(null, outcome, roleId, null, 0, revision, pinned.Account, Same); }
             if (roleId is null) { return new("unavailable", "unknown", null, null, 0, revision); }
             var seatRead = await RequestAsync(id => new { t = "seat-read", id, roleId }, ct, on: on);
             if (!Same()) { return new("unavailable", "unknown", null, null, 0, 0); }
@@ -261,6 +261,27 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
                 seat.GetProperty("holderEpoch").GetInt32(), revision, pinned.Account, Same);
         }
         catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { return new("unavailable", "unknown", null, null, 0, 0); }
+    }
+
+    // A class's seats and their S.load, read together in one store view (seat-read by roleClass); anything malformed is unavailable.
+    public async Task<ClassSeats> ReadClassAsync(string roleClass, CancellationToken ct = default)
+    {
+        var read = await RequestAsync(id => new { t = "seat-read", id, roleClass }, ct);
+        if (Error(read) is { } refused) { return new(refused, []); }
+        try
+        {
+            return new(null, [.. read!.Value.GetProperty("seats").EnumerateArray().Select(s =>
+            {
+                var binding = s.GetProperty("binding");
+                var load = s.TryGetProperty("load", out var l) && l.ValueKind == JsonValueKind.Object ? l : (JsonElement?)null;
+                int? Count(string name) => load is { } x && x.TryGetProperty(name, out var n) && n.ValueKind == JsonValueKind.Number ? n.GetInt32() : null;
+                return new ClassSeat(s.GetProperty("roleId").GetString() ?? throw new FormatException(),
+                    s.GetProperty("roleClass").GetString() == roleClass && s.GetProperty("state").GetString() == "open",
+                    binding.GetProperty("state").GetString() == "active" ? binding.GetProperty("holderSessionId").GetString() : null,
+                    s.GetProperty("holderEpoch").GetInt32(), Count("assignedSubjects"), Count("queuedMessages"));
+            })]);
+        }
+        catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { return new("unavailable", []); }
     }
 
     // Sent: the request was handed to a connection, so a missing reply leaves its outcome unknown.

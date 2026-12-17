@@ -7,8 +7,11 @@ using Xunit;
 // R2 (#6866): fleet.find { role } resolves a catalog role's seat holder through the relay's seat store, then finds it by its ID.
 public sealed partial class FleetFindTests
 {
-    sealed class Seats(SeatHolder holder, CustodyHolder? custody = null) : IRoleSeatClient
+    sealed class Seats(SeatHolder holder, CustodyHolder? custody = null, ClassSeats? inClass = null) : IRoleSeatClient
     {
+        public readonly List<string> Classes = [];
+        public Task<ClassSeats> ReadClassAsync(string roleClass, CancellationToken ct = default)
+        { Classes.Add(roleClass); return Task.FromResult(inClass ?? new ClassSeats(null, [])); }
         public readonly List<string> Read = [];
         public readonly List<(string RoleClass, string Subject)> Custody = [];
         public Task<CustodyHolder> ResolveCustodyAsync(string roleClass, JsonElement subject, CancellationToken ct = default)
@@ -170,17 +173,54 @@ public sealed partial class FleetFindTests
     }
 
     // Custody first: an assigned seat with no holder, unknown custody or an unreadable store HOLDS (never another seat); a proven
-    // no-match would fall back to the least-loaded seat, which is not built yet.
+    // no-match with no open seat of the class held now refuses too.
     [Theory]
     [InlineData("assigned", null, null, "the subject's seat has no holder now; held")]
     [InlineData("unknown", null, null, "custody unknown")]
-    [InlineData("noMatch", null, null, "least-loaded fallback is not built yet")]
+    [InlineData("noMatch", null, null, "no open seat of that class has a holder now")]
     [InlineData("unknown", "unavailable", null, "custody unavailable")]
     [InlineData("assigned", null, "not-a-session-id", "has no holder now")]
     public async Task A_subject_whose_custody_names_no_holder_now_is_refused(string outcome, string? error, string? holder, string says)
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var seats = new Seats(new(null, "", null, 0), new(error, outcome, RoleSeatId.For("builder-1"), holder, holder is null ? 0 : 1, 3));
+        var seats = new Seats(new(null, "", null, 0), new(error, outcome, RoleSeatId.For("builder-1"), holder, holder is null ? 0 : 1, 3, "account-a", () => true));
+
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(WithSeats(seats, DiscoveryMachine("a") with { Verified = true }), new { roleClass = "builder", subject = Pr }));
+
+        Assert.StartsWith("refused: fleet.find roleClass builder", refused.Message);
+        Assert.Contains(says, refused.Message);
+    }
+
+    // #6866: a subject in no custody goes to the open, held seat of its class with the least (assignedSubjects, queuedMessages,
+    // roleId); closed or unheld seats never count, and nothing is assigned by the find.
+    [Fact]
+    public async Task A_subject_in_no_custody_finds_the_least_loaded_held_seat_with_the_lower_seat_id_on_a_tie()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        const string other = "11111111-1111-4111-8111-111111111111";
+        var ids = new[] { RoleSeatId.For("builder-1"), RoleSeatId.For("builder-2") }.Order(StringComparer.Ordinal).ToArray();
+        var seats = new Seats(new(null, "", null, 0), new(null, "noMatch", null, null, 0, 9, "account-a", () => true), new(null, [
+            new(RoleSeatId.For("builder-3"), true, other, 1, 3, null), new(ids[1], true, other, 1, 1, null), new(ids[0], true, Uuid, 5, 1, null),
+            new(RoleSeatId.For("builder-4"), false, other, 1, 0, null), new(RoleSeatId.For("builder-5"), true, null, 0, 0, null)]));
+        var row = new FleetSession(Node, "Builder", "idle", Started, SessionId: Uuid);
+
+        var result = await Find(WithSeats(seats, DiscoveryMachine("a", row) with { Verified = true }), new { roleClass = "builder", subject = Pr });
+
+        Assert.Equal("found", result.GetProperty("result").GetString());
+        Assert.Equal((ids[0], 5), (result.GetProperty("seat").GetProperty("roleId").GetString(), result.GetProperty("seat").GetProperty("epoch").GetInt32()));
+        Assert.Equal(["builder"], seats.Classes);
+    }
+
+    // The choice is never guessed: an unreadable class, or a held seat whose load is unknown, refuses rather than picking another.
+    [Theory]
+    [InlineData("unavailable", null, "seats unavailable")]
+    [InlineData(null, null, "seats load unknown")]
+    [InlineData(null, 2, "seats load unknown")]
+    public async Task A_subject_in_no_custody_whose_seats_or_load_cannot_be_read_is_refused(string? error, int? queued, string says)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var seats = new Seats(new(null, "", null, 0), new(null, "noMatch", null, null, 0, 1, "account-a", () => true), new(error, error is not null ? [] : [
+            new(RoleSeatId.For("builder-1"), true, Uuid, 1, queued is null ? null : 0, queued), new(RoleSeatId.For("builder-2"), true, Uuid, 1, 4, null)]));
 
         var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(WithSeats(seats, DiscoveryMachine("a") with { Verified = true }), new { roleClass = "builder", subject = Pr }));
 
