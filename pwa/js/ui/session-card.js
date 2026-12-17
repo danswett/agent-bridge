@@ -39,6 +39,7 @@ import { escapedApprove } from '../escaped.js';
 import { ReplyBox } from './reply-view.js';
 import { EndSession } from './stop-view.js';
 import { SessionWindow } from './session-window.js';
+import { ClearInput, confirmClear } from './clear-input.js';
 import { SessionInbox, confirmInbox } from './inbox-view.js';
 import { INBOX } from '../inbox.js';
 import { lastSegment, pathView, setFacts } from './meta.js';
@@ -488,6 +489,7 @@ export class SessionCard {
   #stop = null;
   #stopHost = null;
   #window = null;
+  #clear = null;
   #inbox = null;
   #selected = false;
   #pinned = false;
@@ -550,8 +552,8 @@ export class SessionCard {
   // (on a phone) Back. layout() -> { inspector, wide }: whether the inspector is a pane of its own
   // now, and whether the window is wide enough for one (the strip's width).
   // stale: why its machine's sessions can't be acted on now ({ reason, since }), or null.
-  constructor(session, { hostId = null, history = null, fetchDetail, fetchDelegate = null, machineName, labelled = false, answering = () => null, onSelect = () => {}, onPin = () => {}, onBack = () => {}, layout = () => ({ inspector: false, wide: false }), viewing = () => true, stale = null }) {
-    Object.assign(this, { hostId, historyStore: history, fetchDetail, fetchDelegate, machineName, labelled, answering, onSelect, onPin, onBack, layout, viewing });
+  constructor(session, { hostId = null, history = null, fetchDetail, fetchDelegate = null, machineName, machineNameOf = () => null, labelled = false, answering = () => null, onSelect = () => {}, onPin = () => {}, onBack = () => {}, layout = () => ({ inspector: false, wide: false }), viewing = () => true, stale = null }) {
+    Object.assign(this, { hostId, historyStore: history, fetchDetail, fetchDelegate, machineName, machineNameOf, labelled, answering, onSelect, onPin, onBack, layout, viewing });
     this.#stale = stale;
     const n = ++seq;
     this.ids = { row: `s${n}-row`, glyph: `s${n}-glyph`, unread: `s${n}-unread`, title: `s${n}-title`, conversation: `s${n}-conversation`, tools: `s${n}-tools`, details: `s${n}-details`, tabC: `s${n}-tab-c`, tabD: `s${n}-tab-d`, tabT: `s${n}-tab-t`, delegates: `s${n}-delegates`, delegate: `s${n}-delegate`, prompt: `s${n}-prompt`, events: `s${n}-events` };
@@ -619,6 +621,7 @@ export class SessionCard {
         const { inspector, wide } = this.layout();
         if ((wide && !inspector) || (!inspector && this.#tab !== 'delegates')) { this.openDelegate(this.#delegate); } else { this.closeDelegate(); }
       },
+      shown: () => this.#selected,
     });
 
     // Conversation / Delegates / Tools, where the inspector isn't a pane of its own (ui.md §6.3).
@@ -711,6 +714,7 @@ export class SessionCard {
     e.replyCopy = h('div', { class: 'reply-copy', 'aria-hidden': 'true' }, h('span'));
     e.replyBar = h('div', { class: 'reply-bar' }, e.replyCopy);
     this.turns = new HistoryView();
+    this.turns.machineName = (id) => this.machineNameOf(id);
     this.turns.anchor = (change) => {
       const sc = this.els.scroll;
       const before = sc.scrollHeight;
@@ -755,13 +759,18 @@ export class SessionCard {
       if (!this.#s || !ctx?.capabilities?.includes('sessions.window.show')) { throw new Error('the session window is no longer available'); }
       return ctx.showWindow(this.#s.id);
     } });
+    this.#clear = new ClearInput({ machineName: this.machineName, confirm: (chars, signal) => confirmClear(chars, this.machineName ?? 'the machine', signal), clear: (confirm) => {
+      const ctx = this.answering();
+      if (!this.#s || !ctx?.capabilities?.includes('sessions.input.clear')) { throw new Error('clearing the input box is no longer available'); }
+      return ctx.clearInput(this.#s.id, confirm);
+    } });
     this.#inbox = new SessionInbox({ machineName: this.machineName, confirm: (verb, signal) => confirmInbox(verb, this.machineName ?? 'the machine', signal), ask: (verb) => {
       const ctx = this.answering();
       if (!this.#s || !ctx?.capabilities?.includes(INBOX.capability)) { throw new Error('the inbox is no longer available'); }
       return ctx.inbox(verb, this.#s.id);
     } });
     e.details = h('section', { class: 'details', id: this.ids.details, 'aria-labelledby': `${this.ids.details}-h` },
-      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, this.#window.element, this.#inbox.element, e.stop);
+      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, this.#window.element, this.#clear.element, this.#inbox.element, e.stop);
     e.historyBody = h('div', { class: 'history-body' });
     e.tools = h('section', { class: 'tools-panel', id: this.ids.tools, role: 'tabpanel', 'aria-labelledby': this.ids.tabT },
       h('h3', { class: 'section-head' }, 'Tools'), e.historyBody);
@@ -821,7 +830,8 @@ export class SessionCard {
       input: this.view,
       content: () => e.scroll.querySelectorAll('.response, .history-reply, .history-prompt, .history-tool, .user-message .bubble, .prompt-preview, .tool-line'),
       scroll: (fn) => this.collapse ? this.collapse.appScroll(fn) : fn(),
-      visible: () => this.viewing() && e.scroll.getClientRects().length > 0,
+      // A card not chosen has its view hidden: nothing to measure, so nothing laid out to learn so.
+      visible: () => this.#selected && this.viewing() && e.scroll.getClientRects().length > 0,
       canFollow: (revealed) => !this.#s?.question || (!revealed && (!this.#placed || (!this.#touches && !this.#pressing && !this.#hovering))),
       canDefer: () => !!this.historyStore && (!e.user.hidden || !e.prompt.hidden || !e.agentBlock.hidden),
       onFollow: () => this.update(this.#s),
@@ -981,9 +991,7 @@ export class SessionCard {
     // The main agent's own words only (ui.md §1 principle 3); a delegate's are on its own row.
     const voice = liveVoice(displayed);
     const response = currentReply(this.historyStore?.get(this.hostId, displayed.id), displayed);
-    if (this.#changed('response', response)) {
-      e.response.replaceChildren(renderMarkdown(response));
-    }
+    this.#drawResponse(response);
     e.response.hidden = !voice.response;
     e.truncated.hidden = !voice.responseTruncated;
     e.dropped.hidden = !voice.responseDropped;
@@ -1237,7 +1245,7 @@ export class SessionCard {
     const seen = this.#prompts.observe(s);
     // A new prompt starts collapsed; an update to the same one keeps it as the person left it.
     if (seen.fresh) { this.#promptOpen = false; }
-    const origin = promptOrigin(s, { repeat: seen.repeat });
+    const origin = promptOrigin(s, { repeat: seen.repeat, machineName: this.machineNameOf });
     e.prompt.hidden = !origin;
     if (!origin) { return; }
     e.user.hidden = true;
@@ -1272,7 +1280,7 @@ export class SessionCard {
   #setPromptOpen(open) {
     const e = this.els;
     this.#promptOpen = open;
-    const origin = promptOrigin(this.#follow.shown ?? this.#s);
+    const origin = promptOrigin(this.#follow.shown ?? this.#s, { machineName: this.machineNameOf });
     e.promptFull.hidden = !open;
     e.prompt.toggleAttribute('data-open', open);
     e.promptToggle.setAttribute('aria-expanded', String(open));
@@ -1420,6 +1428,10 @@ export class SessionCard {
     this.element.classList.toggle('selected', selected);
     if (selected) { this.els.open.setAttribute('aria-current', 'true'); } else { this.els.open.removeAttribute('aria-current'); }
     this.view.hidden = !selected;
+    if (selected && this.#s) {
+      const s = this.#follow.shown ?? this.#s;
+      this.#drawResponse(currentReply(this.historyStore?.get(this.hostId, s.id), s));
+    }
     if (selected) {
       if (this.#fromRow) {
         this.#placed = false;
@@ -1560,6 +1572,7 @@ export class SessionCard {
     this.#reply = null;
     this.#stop?.destroy();
     this.#window?.destroy();
+    this.#clear?.destroy();
     this.#inbox?.destroy();
     this.#stop = null;
     this.#menu.close(false);
@@ -1746,6 +1759,13 @@ export class SessionCard {
     if (reveal?.view.isConnected) { reveal.view.scrollIntoView({ block: 'nearest', behavior: reveal.behavior }); }
   }
 
+  // Its words drawn only while its view shows (#7703 P12): a hidden card's reply streams in
+  // without being parsed, and is drawn as it stands when the view is chosen.
+  #drawResponse(response) {
+    if (!this.#selected) { return; }
+    if (this.#changed('response', response)) { this.els.response.replaceChildren(renderMarkdown(response)); }
+  }
+
   // A stored latest turn with questions supplies their order, including after reload. Only words
   // not in that record still need the live exchange below it.
   #syncStoredLatest() {
@@ -1755,7 +1775,7 @@ export class SessionCard {
     const focus = [e.userTime, e.promptAge, e.agentAge].map(holdTimeFocus);
     const voice = liveVoice(s);
     const response = currentReply(this.historyStore?.get(this.hostId, s.id), s);
-    if (this.#changed('response', response)) { e.response.replaceChildren(renderMarkdown(response)); }
+    this.#drawResponse(response);
     const recorded = (kind) => t?.parts.filter((p) => p.kind === kind && p.text).at(-1)?.text;
     e.user.hidden = !!t || !s.activity.userMessage || !!promptOrigin(s);
     e.prompt.hidden = !!t || !promptOrigin(s);
@@ -1792,6 +1812,8 @@ export class SessionCard {
     const ctx = this.answering();
     this.#window.update({ offered: ctx?.capabilities?.includes('sessions.window.show') && typeof ctx.showWindow === 'function',
       held: staleNote(ctx?.stale, this.machineName, 'shown') });
+    this.#clear.update({ offered: s.agent === 'copilot' && ctx?.capabilities?.includes('sessions.input.clear') && typeof ctx.clearInput === 'function',
+      held: staleNote(ctx?.stale, this.machineName, 'cleared') });
     this.#inbox.update({ offered: ctx?.capabilities?.includes(INBOX.capability) && typeof ctx.inbox === 'function',
       held: staleNote(ctx?.stale, this.machineName, 'read') });
     const hostId = ctx?.stops && ctx.capabilities?.includes('sessions.stop') ? ctx.hostId : null;
