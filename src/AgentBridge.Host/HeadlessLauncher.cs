@@ -100,7 +100,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         this.ancestry = ancestry ?? ProcessChain.Read;
         this.clock = clock ?? (() => DateTimeOffset.UtcNow);
         this.log = log ?? (_ => { });
-        Channels = new(session => Existing()?.LaunchOf(session));
+        Channels = new(session => Existing()?.LaunchOf(session)) { Log = this.log };
     }
 
     // The launch path over the current store; a sign-in to another account composes it again over that account's store.
