@@ -1771,9 +1771,10 @@ public partial class MergeRuleTests
     //   Playwright browser cache    the same push-to-main-only trigger, the same reason.
     //   Upload release halt policy  push to main and dispatch; its one job runs only on refs/heads/main, so a dispatch
     //                               on a pull request's branch ends skipped, which the judge counts as passing.
+    //   Infra deploy                the same: push to main and dispatch, every job only on refs/heads/main.
     // None of them posts a commit status or a check by API (no statuses: write or checks: write). A workflow that is not
     // here and not listed in merge-rule.yml fails A_finished_run_of_every_other_workflow_has_the_merge_rule_judge_again.
-    static readonly string[] CannotReachAPullRequestHead = ["Attest PR test results", "Full", "Full red", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
+    static readonly string[] CannotReachAPullRequestHead = ["Attest PR test results", "Full", "Full red", "Infra deploy", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
 
     // The second set: workflows with no pull_request, pull_request_target or push trigger, only schedule, workflow_call, a
     // workflow_run of CI on main, or workflow_dispatch. Their scheduled and workflow_run runs sit on the default branch's tip,
@@ -1843,7 +1844,7 @@ public partial class MergeRuleTests
             var workflow = LoadWorkflow(file!);
             var on = (YamlMappingNode)workflow.Children[new YamlScalarNode("on")];
             var triggers = on.Children.Keys.Select(k => k.ToString()).Order(StringComparer.Ordinal).ToArray();
-            if (name == "Upload release halt policy")
+            if (name is "Upload release halt policy" or "Infra deploy")
             {
                 Assert.All(triggers, t => Assert.Contains(t, new[] { "push", "workflow_dispatch" }));
                 var push = (YamlMappingNode)on.Children[new YamlScalarNode("push")];

@@ -119,12 +119,20 @@ writer lock are `FileFeedbackProcessedReceipts` and `FeedbackInboxWorker` above.
 worker: a scheduled workflow in `danswett/slipgates-feedback` signs in to Azure through GitHub OIDC (`azure/login`, read
 by `DefaultAzureCredential`) and runs it with that repository's `GITHUB_TOKEN`. It takes `--container` and `--vault`
 (https only), `--key` (the recipient key ID), `--secret` and an optional `--secret-version`, and `--public-key`, the
-recorded public key. The secret must carry content type `x25519-raw-base64url` and derive that public key; any other key
-stops the run before anything is filed. Every bundle is filed as a private issue through `FeedbackGitHubPrivateStore`;
+recorded public key. The secret must carry content type `x25519-raw-base64url` and derive that public key. The key is read and checked
+only when the first bundle that needs it is opened, so a run with no such bundle never checks it; when it is checked, any
+other key stops the run before that bundle or any later one is filed (#7449). Every bundle is filed as a private issue through `FeedbackGitHubPrivateStore`;
 there is no public issue store and no receipt store, so each run reads every stored bundle again and the private store
 files each one once. The workflow's concurrency group keeps one writer. It prints one fixed line and exits 0 (done),
 1 (failed: names the exception type only), 2 (usage), 3 (paused: the repository is public) or 4 (unavailable for now:
 pending bundles retry at the next run). It never prints decrypted content, a key or an exception message.
+
+When `FEEDBACK_SCREENSHOTS_DIR` is set and the run's `GITHUB_SERVER_URL`, `GITHUB_REPOSITORY` and `GITHUB_RUN_ID` are
+present, each report it files with a top-level `screenshotPng` (a valid PNG of at most 1 MiB) is written there as
+`<bundle hash>.png`, and its issue gets one comment per run naming the file and linking the run. The workflow is to upload
+that folder as the run's short-lived `feedback-screenshots` artifact (slipgates-feedback#50, not yet merged; until then
+the folder is not set and nothing is written), so repository readers can view the image with no write
+permission added (slipgates-feedback#49, option 1). A screenshot that cannot be written is skipped; the record keeps it.
 
 ## Dispatch
 
@@ -162,8 +170,10 @@ unreadable file included, blocks. A blocked report stays private and is labelled
   outside letters, digits, spaces and `.,:;()?!+-`, then `unknown-word` for any word not on the reviewed
   list (`PublicFeedbackWords`), so an alias nobody listed, a secret or encoded data cannot pass. Labels
   and the Area, Symptom and Reason values get the same rules; each part of a frame or exception name
-  must be a reviewed word.
+  must be a reviewed word (an acronym such as `IO` in `System.IO.IOException` is one part).
 - `non-ascii` blocks any character outside printable ASCII anywhere, which takes Unicode
   lookalikes and invisible characters with it; `length`, `label`, `report-id` (`fb-<private issue
-  number>`, no reporter, host or path), `body-line`, `foreign-frame`, `malformed` and `internal`
-  complete the codes. The `--deny` list is private and never committed.
+  number>`, no reporter, host or path), `known-id` (a `--known-ids` entry that is not a GUID or a
+  report id), `body-line`, `foreign-frame`, `malformed` and `internal` complete the codes. A one-line
+  value (title, label, step, report id) with a trailing newline blocks, and `Count:` is at most five
+  digits. The `--deny` list is private and never committed.
