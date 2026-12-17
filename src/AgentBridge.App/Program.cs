@@ -81,6 +81,15 @@ public static class Program
             AppLog.Write($"app started: {version}");
         }
 
+        // U8b: while it runs, the installed app's lease holds a host switch that would no longer serve it.
+        AppLease? lease = null;
+        if (options.SelfTest is null && !options.Demo)
+        {
+            try { lease = AppLease.Take(AppContext.BaseDirectory, JournalEvents.Version(typeof(Program).Assembly) ?? "0.0.0"); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or System.ComponentModel.Win32Exception)
+            { AppLog.Write($"app lease not written: {e.GetType().Name}"); }
+        }
+
         // Only an installed app owns the AUMID and the toast activator; a development copy or
         // the demo registers nothing on the machine.
         var installed = !options.Demo && options.IsDefaultProfile && Lifecycle.Installed;
@@ -98,6 +107,7 @@ public static class Program
             new App(options, single, installed);
         });
         ToastActivator.Stop();
+        lease?.Dispose();
         // Said in the self-test's log: on CI, a run whose result showed no failure once ended with
         // exit code 1, and this tells the app's own code from what happened after it.
         if (options.SelfTest is not null) { AppLog.Write($"self-test: the app ends with exit code {App.ExitCode}"); }

@@ -74,6 +74,7 @@ public sealed class UpdateRequest(string root, Action? claimed = null)
             if (request.Generation <= Math.Max(pointer ?? 0, mark ?? 0)) { return "generation-not-newer"; }
             if (!Directory.Exists(Path.Combine(root, request.Next.Slot.RelativePath))) { return "slot-missing"; }
             if (AdmissionGates.Lockout(root, request.Next.Slot.Version) is { } lockedOut) { return lockedOut; }
+            if (AdmissionGates.AppsServed(root, request.Next.Slot, WriterIntent.Alive) is { } unserved) { return unserved; }
             // The trigger and the release, as late as possible: a window that closed, a hold set or a halt published while
             // the request waited still refuses it.
             return trigger(request.Trigger) ?? halt(request.Next.Slot.Version);

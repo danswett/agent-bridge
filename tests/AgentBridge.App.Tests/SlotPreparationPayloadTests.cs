@@ -132,6 +132,18 @@ public sealed partial class SlotPreparationTests : IDisposable
         Assert.False(File.Exists(Path.Combine(Slot, "createdump.exe")));
     }
 
+    // U8b: staging stamps the slot's floor beside it, a fresh slot and one already prepared alike.
+    [Fact]
+    public void Staging_stamps_the_oldest_app_the_slot_serves()
+    {
+        MakePackage();
+        var prepared = Prepare();
+        Assert.Equal("""{"oldestApp":null}""", File.ReadAllText(SlotFloor.PathOf(Root, prepared.RelativePath)));
+        File.Delete(SlotFloor.PathOf(Root, prepared.RelativePath));
+        Prepare();
+        Assert.True(File.Exists(SlotFloor.PathOf(Root, prepared.RelativePath)));
+    }
+
     [Fact]
     public void An_empty_crash_dumper_or_another_missing_native_asset_is_still_incomplete()
     {

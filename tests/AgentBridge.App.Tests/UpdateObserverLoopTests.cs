@@ -549,6 +549,20 @@ public sealed class UpdateObserverLoopTests : IDisposable
         Assert.Equal("halt-policy-unavailable", new UpdateObserverLoop(root, profile, time, _ => { }).Halt("0.2.0"));
     }
 
+    // U8b: a switch whose host no longer serves a running app is held, explained in the observer's log as any refusal is.
+    [Fact]
+    public async Task A_switch_an_older_running_app_cannot_use_is_held_at_admission()
+    {
+        new UpdateObserver(root).Ready(Me(), Me());
+        Directory.CreateDirectory(Path.Combine(root, Next.Slot.RelativePath));
+        File.WriteAllText(SlotFloor.PathOf(root, Next.Slot.RelativePath), """{"oldestApp":"0.1.5"}""");
+        using var lease = AppLease.Write(root, Me().Pid, Me().Started, "0.1.4");
+        new UpdateRequest(root).Write(Asked());
+
+        Assert.Equal("request-refused: app-older-than-slot: 0.1.4 < 0.1.5", await Step());
+        Assert.Null(new WriterIntent(root, time).Read());
+    }
+
     // U5: a window's trigger is refused at admission once its window has closed (or a hold is set); an explicit one is not,
     // and unset, only an explicit trigger is admitted. A request with no trigger is damage.
     [Theory]

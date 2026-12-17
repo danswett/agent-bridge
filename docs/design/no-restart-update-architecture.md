@@ -96,6 +96,19 @@ apps opened during pending health pin there (§5 step 2). Defer activation if ei
 rollback host drops any such generation. "Reopen Slipgates to finish updating" is still a defect.
 `VersionSkewHeal` heals host-older-than-app; app-older-than-host is expected.
 
+**U8b (#6640, ruling D2a).** Staging stamps `slots\<slot>.manifest.json` beside each slot with
+`{"oldestApp":"0.1.N"}`: the slot's `PipeCompatibility.OldestApp` (src/AgentBridge.Local), read from
+its own `AgentBridge.Local.dll` metadata, never by loading it. Without a stamp, admission reads that
+library itself. Each installed app writes `app-leases\<pid>-<start ticks>.json` (`{"version":...}`)
+once it runs and removes it on a clean exit; a lease whose process no longer runs is ignored and
+removed. `AdmissionGates.AppsServed`, beside the lockout under the observer's lock, refuses the
+switch with `app-older-than-slot: <app> < <floor>` while a live lease or the last-healthy app (the
+pointer's current release, else legacy `current\AgentBridge.exe`) is older than the floor. It
+fails closed: `slot-manifest-unreadable`, `app-lease-unreadable` or `pointer-unreadable`, and an
+app release that is not `0.1.N` counts as older. The reason is logged as `update observer:
+request-refused: <reason>`, as other admission refusals are, and the next trigger retries. Raise
+`OldestApp` in the release that first drops pipe support an older app needs.
+
 PWA assets deploy through Pages (.github/workflows/pages.yml); the service worker fills the new
 cache before takeover and offers Reload (pwa/sw.js:1-17). Relay uses Azure Container Apps
 staging/prod revision swaps and smoke rollback (docs/relay-deploy.md), with hosts reconnecting.
@@ -438,6 +451,7 @@ Updates never wait on sessions or questions. Every remaining skip or defer, with
 - **Halt policy** (#2230/#2234). An owner/Quality stop on a bad release; it gates commit only.
 - **Pipe-compatibility defer** (§4, U8). The candidate and rollback host must serve leased app
   generations and the last-healthy app generation, including an app opened during pending health.
+  The candidate's side is `AdmissionGates.AppsServed` (U8b, §4); the rollback host already served them.
 - **Transaction serialization** (§5 step 1). Existing staging completes BEFORE timed helper admission;
   no outage/effect fence or clock starts while waiting. The observer registers intent under the mutex
   before releasing it to the helper. Stagers check intent AND transaction there before extraction:
