@@ -212,10 +212,14 @@ public sealed class RunMarker : IDisposable
             ObjectDisposedException.ThrowIf(disposed, this);
             completed = false;
             // Exception messages can contain transcript text; only type and frames belong here.
+            // The frames are extra: reading a stack must never be why the crash itself goes unrecorded (#7981 review, P3-1).
+            IReadOnlyList<string>? frames = null;
+            try { frames = CrashFrames.Of(error) is { Count: > 0 } named ? named : null; }
+            catch (Exception) { }
             current = current with
             {
                 Crash = DescribeCrash(error), CrashHResult = error?.HResult, ShutdownCompleted = false,
-                Frames = CrashFrames.Of(error) is { Count: > 0 } frames ? frames : null,
+                Frames = frames,
                 LayoutCycle = current.LayoutCycle || LayoutReset.IsLayoutCycle(error),
             };
             Save();

@@ -20,6 +20,8 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     static readonly string Rule = new('─', 60);
 
     public string Box { get; private set; } = "";
+    // What Copilot's empty box draws in place of words (Dec 16: an idle box read as holding words).
+    public string Hint { get; init; } = "";
     public string HostTyped { get; private set; } = "";
     public List<string> Recorded { get; } = [];
     public List<SubmitKey> Submits { get; } = [];
@@ -58,7 +60,7 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
 
     string[] Draw(string? drawn)
     {
-        var lines = (drawn ?? Box).Split('\n');
+        var lines = (drawn ?? (Box.Length == 0 && agent == AgentKind.Copilot ? Hint : Box)).Split('\n');
         var frame = environment?.GetValueOrDefault("COPILOT_PROMPT_FRAME") != "0";
         if (agent == AgentKind.Claude)
         {
