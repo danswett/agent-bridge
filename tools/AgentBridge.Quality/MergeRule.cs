@@ -28,6 +28,7 @@ sealed class MergeRuleConfig
     public List<string> SensitivePaths { get; set; } = [];
     public SizeCapConfig? SizeCap { get; set; }
     public OutcomeGuardConfig? OutcomeGuard { get; set; }
+    public DesignLineConfig? DesignLine { get; set; }
     public AutoArmConfig AutoArm { get; set; } = new();
 
     public static MergeRuleConfig Parse(string yaml)
@@ -94,6 +95,7 @@ sealed class MergeRuleConfig
             throw new FormatException("codex_waiver needs CODEX_WAIVER and a description with no surrounding spaces.");
         config.SizeCap?.Validate();
         config.OutcomeGuard?.Validate();
+        config.DesignLine?.Validate();
         (config.AutoArm ??= new()).Validate(config);
         return config;
     }
@@ -226,6 +228,10 @@ sealed record PullRequestFacts(
     public string Title { get; init; } = "";
     /// <summary>The description, read only with the head's checks (outcome_guard's statement).</summary>
     public string Body { get; init; } = "";
+    /// <summary>When it was opened (design_line's cutover); null when not read, which design_line judges.</summary>
+    public DateTimeOffset? CreatedAt { get; init; }
+    /// <summary>Docs its Design: line names that the diff doesn't change and that aren't at the head (MergeRuleCommand.MissingDocs).</summary>
+    public IReadOnlyList<string> MissingDocs { get; init; } = [];
     public long? Whole { get; init; }
 
     /// <summary>Every other check run and status on the head (MergeRuleCommand.ReadChecks says which count).</summary>
@@ -326,6 +332,8 @@ static class MergeRule
             failures.Add(size.Failure);
         if (outcome is not null)
             failures.Add(outcome);
+        if (pr.FullyRead && config.DesignLine?.Evaluate(pr) is { } design)
+            failures.Add(design);
         var marked = MarkedSecurity(config, pr);
         var needsReceipt = marked || (pr.FullyRead && (sensitive.Count > 0 || !pr.FilesComplete));
         // A file list GitHub cut short could hide a sensitive file, so it counts as one.

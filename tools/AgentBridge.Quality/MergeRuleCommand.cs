@@ -230,7 +230,7 @@ static partial class MergeRuleCommand
 
     static string Fragment(bool checks) => """
         fragment pr on PullRequest {
-          number title state isDraft baseRefName headRefOid
+          number title state isDraft baseRefName headRefOid createdAt
         """ + (checks ? " body" : "") + """
 
           labels(first: 100) { totalCount nodes { name } }
@@ -1806,7 +1806,25 @@ static partial class MergeRuleCommand
     {
         var facts = FetchOne(session, number, checks: true, history: true);
         var (files, complete, whole) = FilesOf(session, facts.HeadSha);
-        return facts with { Files = files, FilesComplete = complete, Whole = whole };
+        facts = facts with { Files = files, FilesComplete = complete, Whole = whole };
+        return facts with { MissingDocs = MissingDocs(session, facts) };
+    }
+
+    /// <summary>
+    /// design_line's typo guard: the docs the Design: line names that the diff doesn't change, looked up at the head. Only a 404 means
+    /// missing; any other failed read throws, so the verdict errors rather than guesses.
+    /// </summary>
+    static List<string> MissingDocs(Session session, PullRequestFacts facts)
+    {
+        var missing = new List<string>();
+        if (session.Config.DesignLine is not { } rule || !rule.Applies(facts))
+            return missing;
+        foreach (var doc in DesignLineConfig.Docs(facts.Body).Where(d => !facts.Files.Contains(d, StringComparer.Ordinal)))
+        {
+            try { using var _ = session.Rest($"repos/{session.Slug}/contents/{doc}?ref={facts.HeadSha}"); }
+            catch (InvalidOperationException e) when (e.Message.Contains("(HTTP 404)", StringComparison.Ordinal)) { missing.Add(doc); }
+        }
+        return missing;
     }
 
     /// <summary>
@@ -2059,6 +2077,8 @@ static partial class MergeRuleCommand
         {
             Title = pr.TryGetProperty("title", out var title) ? title.GetString() ?? "" : "",
             Body = pr.TryGetProperty("body", out var prBody) && prBody.ValueKind == JsonValueKind.String ? prBody.GetString() ?? "" : "",
+            CreatedAt = pr.TryGetProperty("createdAt", out var opened) && opened.ValueKind == JsonValueKind.String
+                ? DateTimeOffset.Parse(opened.GetString()!, CultureInfo.InvariantCulture) : null,
             Checks = checks,
             FullyRead = checksRead,
             LabelsComplete = !Truncated(pr.GetProperty("labels"), labels.Count),
