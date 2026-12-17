@@ -17,11 +17,13 @@ internal static class GateLaunchAudit
         string[]? chain = null)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var id)) { return Refused("request must be a UUID"); }
+        LaunchResult Expired() => Refused($"launch request {id} has expired; its record is no longer kept and it is not launched again");
         Task<LaunchResult> Unaudited() => dispatch is null ? launcher.LaunchAsync(request, peer, ct) : launcher.LaunchAsync(request, peer, dispatch, ct);
         // Owner decision (b): an HA launch is still started when its audit cannot be written or read; the failure is recorded and counted.
         if (!audit.Bootstrap())
         {
             if (ingress.Path != "legacy-ha") { return Refused("the launch audit could not establish its existing evidence"); }
+            if (audit.LaunchRetired(id) == true) { return Expired(); }
             audit.RecordUnauditedHa("launch", id.ToString());
             return await Unaudited();
         }
@@ -34,7 +36,12 @@ internal static class GateLaunchAudit
         if (!complete || (first is not null && report.Invalidated) || report.IncompleteReasons.Contains("sequence-break")
             || !audit.ActionVerified())
         {
-            if (ingress.Path == "legacy-ha" && first is null) { audit.RecordUnauditedHa("launch", id.ToString()); return await Unaudited(); }
+            if (ingress.Path == "legacy-ha" && first is null)
+            {
+                if (audit.LaunchRetired(id) == true) { return Expired(); }
+                audit.RecordUnauditedHa("launch", id.ToString());
+                return await Unaudited();
+            }
             return Refused("the launch audit is incomplete; check for an existing launch at the machine");
         }
         var binding = LaunchService.RequestBinding(request);
@@ -63,6 +70,14 @@ internal static class GateLaunchAudit
 
         string? denied = null;
         bool? terminalWritten = null;
+        // Retention deleted this request's day, so it is older than the 30-day window (the idempotency window): never launched again.
+        // Read after the rows above, so a day retired in between is listed here, since its ids are carried before it goes.
+        switch (audit.LaunchRetired(id))
+        {
+            case true: return Expired();
+            case null when ingress.Path == "legacy-ha": audit.RecordUnauditedHa("launch", id.ToString()); return await Unaudited();
+            case null: return Refused("the launch audit is incomplete; check for an existing launch at the machine");
+        }
         Action<string>? Prepare(Guid operation)
         {
             if ((denied = refusal?.Invoke()) is not null) { return null; }

@@ -946,7 +946,7 @@ closed `agents-*.jsonl` days unchanged into the owner-only `<profile>\audit\arch
 using automatic retention's 30-day cutoff, clock-jump safeguard and durable head advancement.
 It never changes today's file or overwrites an archive; it prints the number moved.
 Unlike automatic size pruning, it does not retire recent days just to meet the byte quota.
-Launch files remain untouched: launch-evidence pruning is still deferred as described below.
+Launch files are not archived: automatic launch retention (below) deletes expired launch days instead.
 An archive is not an evidence repair; later retained-tail truncation still reports a coverage break.
 Before retention or `audit archive` retires an agents day, the host carries that day's `session.stop` rows (request id and
 target) into `<profile>\audit\stops.index`. The index is MACed with the device key and bound to the agents root, root hash
@@ -965,7 +965,24 @@ the new UTF-8 line and any separator after a torn line must fit. Exact fit is al
 an over-quota append changes no file, returns false and uses the same host-log warning
 described above, without prompt text or paths. The caller must refuse the action on false.
 The date and record timestamp use one UTC clock read. Send retention cannot delete launch
-evidence; launch pruning and launch-handler wiring remain in later #1401 slices.
+evidence. After each anchored append the host deletes the oldest closed launch days past the same 30-day window
+(never today's file, never the newest, and never just to meet the quota), oldest first, and stops at the first day it must keep:
+- a day whose last gate sequence is above the agents stream's retained floor, so launch retention never moves the gate floor;
+- a day holding a started launch whose session the host still lists, or still has a launch owner record for
+  (CLI writers, and the host before its session list is wired, keep every day holding a started launch), and that
+  launch's intent day when the terminal row landed after midnight;
+- a day holding a launch intent with no resolved terminal row, rows of a gate run that is still active (unsealed with rows
+  in the agents stream; a run whose agents rows, seal included, have all been retired was sealed and does not hold launch days),
+  batch replay evidence, the latest `fleet.role.accounting` binding, a rotation genesis, or a row it cannot read or classify.
+The launches head commits the new root, its hash and the retained floor before the day is deleted, and a crash in between
+finishes the deletion on the next append. The 30-day window is also the launch idempotency window: before the head lets a day
+go, or the first-grant key rotation retires the launches stream, its launch request ids are added to `launches.retired` in
+the audit folder, and a replay of one is refused as expired and never launched again. The launches head records that a
+retirement happened, so a `launches.retired` that is unreadable, or
+missing after one, refuses every launch whose request is not in the retained rows and is never rebuilt as empty; a legacy Home
+Assistant launch still starts and is counted unaudited, as when its audit cannot be read, but never for a listed request.
+Each day file's first line records the hash of the previous day's last line, so the verified chain spans day boundaries
+(the rotation seal); a missing or edited interior day breaks verification. Launch-handler wiring remains in later #1401 slices.
 
 `agent.send` now writes one outbound `agent.send` attempt after caller and input validation,
 before invoking the sender (#1985, #1401 A1). Its principal and chain come from the credential,

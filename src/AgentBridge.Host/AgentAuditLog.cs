@@ -227,7 +227,7 @@ public sealed partial class AgentAuditLog
                 if (entry.Action == FleetEndBatch.Op) { batchDays.Add(Path.GetFileName(file)); }
                 if (failing) { failing = false; log("agent audit log is writing again"); }
                 // The line is already written: a retention fault is its own problem, not a lost event.
-                try { if (!launch) { Retain(folder, now); retentionFailing = false; } }
+                try { if (!launch) { Retain(folder, now); } if (anchored) { RetainLaunches(folder, now); } retentionFailing = false; }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                 {
                     if (!retentionFailing) { retentionFailing = true; log($"agent audit log could not trim old files: {e.GetType().Name}"); }
@@ -507,7 +507,7 @@ public sealed partial class AgentAuditLog
         [property: JsonRequired] string Tail, [property: JsonRequired] string TailSha256,
         [property: JsonRequired] long Length, [property: JsonRequired] long Sequence = 0,
         [property: JsonRequired] string Fault = "none", long RetainedThrough = 0, string? RetiringRoot = null, bool Adopted = false,
-        long? AdoptedGatedRows = null, AdoptionPrefix? AdoptedPrefix = null);
+        long? AdoptedGatedRows = null, AdoptionPrefix? AdoptedPrefix = null, bool RetiredLaunches = false);
     sealed record AdoptionPrefix(string Root, string RootSha256, string Tail, string TailSha256, long Length, long Sequence, bool Empty = false);
     static string HeadFile(string folder, bool launch) => Path.Combine(folder, launch ? "launches.head" : "agents.head");
     internal static bool HasHeads(string folder) => Exists(HeadFile(folder, false)) || Exists(HeadFile(folder, true));
@@ -517,7 +517,7 @@ public sealed partial class AgentAuditLog
                 { V: 1, Root: not null, RootSha256: not null, Tail: not null, TailSha256: not null,
                     Length: > 0, Sequence: >= 0, RetainedThrough: >= 0, Fault: "none" or "audit-incomplete" or "coverage-break" } head
                 && head.RetainedThrough <= head.Sequence && (head.RetiringRoot is null
-                    || !launch && TryDay(head.RetiringRoot, out _) && StringComparer.Ordinal.Compare(head.RetiringRoot, head.Root) < 0)
+                    || IsDay(head.RetiringRoot, launch) && StringComparer.Ordinal.Compare(head.RetiringRoot, head.Root) < 0)
                 ? head : throw new IOException("invalid audit head"); }
         catch (FileNotFoundException) { return null; }
     }
@@ -565,11 +565,11 @@ public sealed partial class AgentAuditLog
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or OverflowException)
         { return false; }
     }
-    static AdoptionPrefix? RetireAdoptedPrefix(string folder, Head head, string retiring, string next, string nextHash)
+    static AdoptionPrefix? RetireAdoptedPrefix(string folder, Head head, string retiring, string next, string nextHash, bool launch = false)
     {
         var prefix = head.AdoptedPrefix;
         if (!head.Adopted || prefix is null || prefix.Empty || prefix.Root != retiring) { return prefix; }
-        if (!TryCountAdoptedRows(folder, false, prefix, out var count) || count != head.AdoptedGatedRows) { return null; }
+        if (!TryCountAdoptedRows(folder, launch, prefix, out var count) || count != head.AdoptedGatedRows) { return null; }
         // A positive bootstrap count is never cleared, even after its evidence is retired.
         if (count != 0) { return prefix; }
         return prefix.Root == prefix.Tail ? new("", "", "", "", 0, 0, Empty: true)
@@ -635,7 +635,9 @@ public sealed partial class AgentAuditLog
         head = head with { Root = previous?.Root ?? head.Root, RootSha256 = previous?.RootSha256 ?? head.RootSha256,
             Sequence = sequence, Fault = fault, RetainedThrough = previous?.RetainedThrough ?? 0,
             RetiringRoot = previous?.RetiringRoot, Adopted = previous?.Adopted ?? adopted,
-            AdoptedGatedRows = previous?.AdoptedGatedRows, AdoptedPrefix = previous?.AdoptedPrefix };
+            AdoptedGatedRows = previous?.AdoptedGatedRows, AdoptedPrefix = previous?.AdoptedPrefix,
+            // A rotation or adoption starts a new head; a surviving retired list still binds it.
+            RetiredLaunches = previous?.RetiredLaunches == true || launch && File.Exists(Path.Combine(folder, RetiredLaunchesName)) };
         if (adopted && previous is null && fault == "none")
         {
             var prefix = new AdoptionPrefix(head.Root, head.RootSha256, head.Tail, head.TailSha256, head.Length, sequence);
@@ -817,6 +819,8 @@ public sealed partial class AgentAuditLog
     static string FileFor(DateTimeOffset day, bool launch) =>
         (launch ? "launches-" : "agents-") + day.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".jsonl";
 
+    static bool IsDay(string name, bool launch) => !launch ? TryDay(name, out _)
+        : name.StartsWith("launches-", StringComparison.Ordinal) && TryDay("agents-" + name[9..], out _);
     static bool TryDay(string name, out DateTime day)
     {
         day = default;
@@ -850,7 +854,9 @@ public sealed partial class AgentAuditLog
     // A run is ACTIVE when any row carries its run id and no gate.seal row for it exists; a run unsealed this long is counted as abandoned
     // (counted and shown only, never expired here). A row whose run or seal cannot be read, or a file that cannot be read, holds its day.
     static readonly TimeSpan AbandonedAfter = TimeSpan.FromDays(7);
-    sealed record ActiveRuns(int Active, int Abandoned, HashSet<string> Held);
+    // LaunchHeld: the days an active run holds in the launches stream. A run whose agents rows (its gate.start first) are all
+    // retired was sealed when they went, since agents retention never retires an active run's rows; its launch rows may go.
+    sealed record ActiveRuns(int Active, int Abandoned, HashSet<string> Held, HashSet<string> LaunchHeld);
     static bool Member(JsonElement element, string name, out JsonElement value)
     {
         foreach (var property in element.EnumerateObject()) { if (string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase)) { value = property.Value; return true; } }
@@ -870,6 +876,7 @@ public sealed partial class AgentAuditLog
         var days = new Dictionary<Guid, HashSet<string>>();
         var newest = new Dictionary<Guid, DateTimeOffset>();
         var sealedRuns = new HashSet<Guid>();
+        var agentsRuns = new HashSet<Guid>();
         var unreadable = new HashSet<string>(StringComparer.Ordinal);
         foreach (var launch in new[] { false, true })
         {
@@ -890,6 +897,7 @@ public sealed partial class AgentAuditLog
                             if (gate.ValueKind != JsonValueKind.Object || !Member(gate, "run", out var id) || !id.TryGetGuid(out var run)) { unreadable.Add(name); continue; }
                             if (run == Guid.Empty) { continue; }
                             (days.TryGetValue(run, out var set) ? set : days[run] = new(StringComparer.Ordinal)).Add(name);
+                            if (!launch) { agentsRuns.Add(run); }
                             var at = Member(doc.RootElement, "at", out var when) && when.TryGetDateTimeOffset(out var parsed) ? parsed : now;
                             if (!newest.TryGetValue(run, out var seen) || at > seen) { newest[run] = at; }
                             // Any gate.seal control row for the run ends it, whatever its outcome (sealed or invalidated: a new run is needed either way).
@@ -905,7 +913,9 @@ public sealed partial class AgentAuditLog
         var active = days.Keys.Where(r => !sealedRuns.Contains(r)).ToArray();
         var held = new HashSet<string>(unreadable, StringComparer.Ordinal);
         foreach (var run in active) { held.UnionWith(days[run]); }
-        return new(active.Length, active.Count(r => now - newest[r] > AbandonedAfter), held);
+        var launchHeld = new HashSet<string>(unreadable, StringComparer.Ordinal);
+        foreach (var run in active.Where(agentsRuns.Contains)) { launchHeld.UnionWith(days[run]); }
+        return new(active.Length, active.Count(r => now - newest[r] > AbandonedAfter), held, launchHeld);
     }
 
     int Retain(string folder, DateTimeOffset now, bool archive = false, long incoming = 0, bool ageOnly = false)
