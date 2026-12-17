@@ -887,9 +887,11 @@ named that session and whose session is still inbox-owned. The reply is `{ "resu
 question and epoch, a turn of 1 to 128 characters), `keeper-not-spawned` and `wrong-keeper`. The host keeps the latest report per session and
 question in memory only (at most 1024, the oldest evicted first; a report again replaces it) and never hears a question close. A failed
 report is tried again each second while the question is open, and a keeper that names its session again on a new connection (a host restart)
-reports every question still open there. This op only records: nothing on the host reads the reports yet, and no answer is routed to a
-headless session from them. The host's answer route for an inbox-owned session, which addresses a person's answer from the report (and whose
-late answers the keeper's fence settles stale), is the next step (Q3 2/2, [inbox-contract.md](inbox-contract.md)). Windows only.
+reports every question still open there. `session.answer` to an inbox-owned session reads the report: it appends one Answer fenced on the
+reported epoch and turn and wakes the keeper ([inbox-contract.md](inbox-contract.md), Copilot ACP adapter), and a form not reported is busy
+(`inbox:question-not-open`). An answer to a question the session no longer shows is stale before anything is appended; one that crosses the
+form closing on the runtime is still appended, since the entry outlives the form, and the keeper's fence settles it `stale:question`. Windows
+only.
 
 ### `inbox.register` (#6156)
 

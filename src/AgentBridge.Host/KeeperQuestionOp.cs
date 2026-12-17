@@ -44,9 +44,9 @@ public sealed class KeeperQuestionOp(Func<HeadlessLaunch?> launch, KeeperQuestio
 }
 
 // The forms headless sessions' keepers reported open, by session and bridge question id, in memory only: a host restart forgets them until each
-// keeper reconnects and reports again. An entry is kept past its form's close (the host never hears one close), so the answer route that reads
-// these (Q3 2/2, not yet composed) can still address a late answer for its keeper to settle stale; the oldest go past Capacity. A form reported
-// again (a reconnect, a new keeper's epoch) is replaced.
+// keeper reconnects and reports again. An entry is kept past its form's close (the host never hears one close), so an answer the host admits
+// as its form closes on the runtime (HostInboxDelivery.AnswerAsync) is still appended and its keeper settles it stale (stale:question); the
+// oldest go past Capacity. A form reported again (a reconnect, a new keeper's epoch) is replaced.
 public sealed class KeeperQuestions
 {
     public const int Capacity = 1024;
