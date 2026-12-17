@@ -196,7 +196,7 @@ public struct KeychainAccountKeyStore: AccountKeyStore {
     public func delete(_ name: String) throws { try BridgeKeychain.remove(scope + name) }
 }
 
-/// `waiting`: no holder has wrapped to this device yet.
+/// `waiting`: no holder has wrapped to this device yet, or the relay answered `needs-device-approval`.
 public enum AccountKeyringPull: Sendable, Equatable { case ready(epochKey: Data, epoch: String), waiting, unavailable(String) }
 
 /// Phase 1 grantless keying (account-key.md §6), from pwa/js/account-keyring.js; trust is the relay's same-account admission.
@@ -212,9 +212,35 @@ public actor AccountKeyring {
 
     private func keyContext(_ epoch: String) -> AccountKeyContext { AccountKeyContext(account: account, generation: AccountKeyP1.generation, epoch: epoch) }
 
-    /// One pass. A relay read that throws propagates, as the PWA's rejection does.
+    /// The relay holds this device for approval (session-list-sync.md): the pass stops before any further write.
+    private struct NeedsApproval: Error {}
+
+    private func get(_ kind: String, _ id: String) async throws -> AccountRecordResult {
+        try await approved(records.recordGet(kind: kind, id: id))
+    }
+
+    private func put(_ kind: String, _ id: String, version: Int64, body: Data) async throws -> AccountRecordResult {
+        try await approved(records.recordPut(kind: kind, id: id, expectedVersion: version, body: body))
+    }
+
+    private func approved(_ reply: AccountRecordResult) throws -> AccountRecordResult {
+        if reply.error == "needs-device-approval" { throw NeedsApproval() }
+        return reply
+    }
+
+    /// One pass. A relay read that throws propagates, as the PWA's rejection does. `needs-device-approval` on any
+    /// record get or put is `waiting` (session-list-sync.md, order-roam.js orderTransport); the PWA keyring reports
+    /// it as unavailable, which the spec supersedes.
     public func pull() async throws -> AccountKeyringPull {
-        let got = try await records.recordGet(kind: "manifest", id: AccountKeyP1.id)
+        do {
+            return try await pass()
+        } catch is NeedsApproval {
+            return .waiting
+        }
+    }
+
+    private func pass() async throws -> AccountKeyringPull {
+        let got = try await get("manifest", AccountKeyP1.id)
         if got.error == "not-found" { return try await create() }
         if let error = got.error { return .unavailable(error) }
         guard let manifest = AccountKeyP1.read(got.body ?? Data(), account: account) else { return .unavailable("manifest") }
@@ -243,7 +269,7 @@ public actor AccountKeyring {
     }
 
     private func unwrap(_ manifest: AccountKeyManifest, hash: String) async throws -> Data? {
-        let wrap = try await records.recordGet(kind: "keywrap", id: device.deviceID)
+        let wrap = try await get("keywrap", device.deviceID)
         guard wrap.error == nil, let body = wrap.body, body.count == AccountKey.wrapSize,
               let commitment = BridgeBase64URL.decode(manifest.commitment) else { return nil }
         let context = wrapContext(manifest, id: device.deviceID, point: device.publicKey, hash: hash)
@@ -256,10 +282,10 @@ public actor AccountKeyring {
         let rawEpoch = SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) }, epoch = RelayWire.hex(rawEpoch)
         let commitment = try BridgeBase64URL.encode(AccountKey.keyCommitment(epochKey: key, context: keyContext(epoch)))
         let manifest = AccountKeyManifest(account: account, epoch: epoch, commitment: commitment, holders: [device.deviceID], pending: [])
-        let put = try await records.recordPut(kind: "manifest", id: AccountKeyP1.id, expectedVersion: 0, body: AccountKeyP1.encode(manifest))
+        let made = try await put("manifest", AccountKeyP1.id, version: 0, body: AccountKeyP1.encode(manifest))
         // Another device created it first: its key is the account's, so this candidate goes unused.
-        if put.error == "conflict" { return try await pull() }
-        if let error = put.error { return .unavailable(error) }
+        if made.error == "conflict" { return try await pass() }
+        if let error = made.error { return .unavailable(error) }
         try await store.put(rawEpoch + key, name: AccountKeyP1.storeName(account))
         // Its own wrap (§4), so it can recover the key if this device's storage is cleared.
         _ = try? await wrapTo(manifest, hash: AccountKeyP1.manifestHash(manifest), key: key, id: device.deviceID, point: device.publicKey)
@@ -270,14 +296,14 @@ public actor AccountKeyring {
     private func ask(_ manifest: AccountKeyManifest, version: Int64) async throws {
         guard manifest.pending.count < AccountKeyP1.maximumPending, manifest.holders.count < AccountKeyP1.maximumHolders else { return }
         var next = manifest; next.pending.append(AccountKeyPending(id: device.deviceID, dh: BridgeBase64URL.encode(device.publicKey)))
-        _ = try await records.recordPut(kind: "manifest", id: AccountKeyP1.id, expectedVersion: version, body: AccountKeyP1.encode(next))
+        _ = try await put("manifest", AccountKeyP1.id, version: version, body: AccountKeyP1.encode(next))
     }
 
     private func wrapTo(_ manifest: AccountKeyManifest, hash: String, key: Data, id: String, point: Data) async throws -> Bool {
         let sealed = try AccountKey.wrap(epochKey: key, context: wrapContext(manifest, id: id, point: point, hash: hash), recipientPoint: point)
-        let current = try await records.recordGet(kind: "keywrap", id: id)
+        let current = try await get("keywrap", id)
         if let error = current.error, error != "not-found" { return false }
-        return try await records.recordPut(kind: "keywrap", id: id, expectedVersion: current.error == nil ? current.version : 0, body: sealed).error == nil
+        return try await put("keywrap", id, version: current.error == nil ? current.version : 0, body: sealed).error == nil
     }
 
     /// Wraps to every pending device, then moves those it wrapped to into holders (§6 Flow 3).
@@ -286,11 +312,19 @@ public actor AccountKeyring {
         for pending in manifest.pending where manifest.holders.count + moved.count < AccountKeyP1.maximumHolders {
             // Phase 2 hook: require pending.id's ACTIVE roster admission here before wrapping (account-key.md §6).
             guard let point = BridgeBase64URL.decode(pending.dh) else { continue }
-            if await (try? wrapTo(manifest, hash: hash, key: key, id: pending.id, point: point)) == true { moved.append(pending.id) }
+            let wrapped: Bool
+            do {
+                wrapped = try await wrapTo(manifest, hash: hash, key: key, id: pending.id, point: point)
+            } catch let held as NeedsApproval {
+                throw held
+            } catch {
+                wrapped = false
+            }
+            if wrapped { moved.append(pending.id) }
         }
         if moved.isEmpty, manifest.dropped == 0 { return }
         var next = manifest; next.holders += moved
         next.pending.removeAll { moved.contains($0.id) }
-        _ = try await records.recordPut(kind: "manifest", id: AccountKeyP1.id, expectedVersion: version, body: AccountKeyP1.encode(next))
+        _ = try await put("manifest", AccountKeyP1.id, version: version, body: AccountKeyP1.encode(next))
     }
 }

@@ -93,6 +93,31 @@ private func keyring(_ records: MemoryRecords, _ device: NoiseKeyPair, _ store: 
     #expect(try await keyring(records, NoiseKeyPair(), store).pull() == .waiting)
     let pending = await records.body("manifest/p1").flatMap { AccountKeyP1.read($0, account: P1.account) }?.pending
     #expect(await store.values[name] == nil && pending?.count == 2)
-    #expect(try await keyring(MemoryRecords(refusal: "needs-device-approval"), NoiseKeyPair(), store).pull() == .unavailable("needs-device-approval"))
+    #expect(try await keyring(MemoryRecords(refusal: "unavailable"), NoiseKeyPair(), store).pull() == .unavailable("unavailable"))
     #expect(await store.values.isEmpty)
+}
+
+/// session-list-sync.md: `needs-device-approval` on any record get or put waits, and nothing is written after it.
+@Test func needsDeviceApprovalOnAManifestOrKeywrapReplyWaitsAndKeepsNothing() async throws {
+    let store = MemoryAccountKeyStore()
+    #expect(try await keyring(MemoryRecords(refusal: "needs-device-approval"), NoiseKeyPair(), store).pull() == .waiting)
+    let held = P1.records(served: true)
+    #expect(try await keyring(ApprovalOnly(held, kind: "keywrap"), P1.device(2), store).pull() == .waiting)
+    #expect(try await keyring(ApprovalOnly(MemoryRecords(), kind: "manifest", puts: true), NoiseKeyPair(), store).pull() == .waiting)
+    #expect(await store.values.isEmpty)
+    #expect(try await keyring(held, P1.device(2), store).pull() == P1.ready, "the next pass reads the key")
+}
+
+/// Answers `needs-device-approval` to one kind's gets (or puts) and passes the rest through.
+private struct ApprovalOnly: AccountRecords {
+    let inner: MemoryRecords, kind: String, puts: Bool
+    init(_ inner: MemoryRecords, kind: String, puts: Bool = false) { (self.inner, self.kind, self.puts) = (inner, kind, puts) }
+
+    func recordGet(kind: String, id: String) async -> AccountRecordResult {
+        kind == self.kind && !puts ? AccountRecordResult(error: "needs-device-approval", version: 0, body: nil) : await inner.recordGet(kind: kind, id: id)
+    }
+
+    func recordPut(kind: String, id: String, expectedVersion: Int64, body: Data) async -> AccountRecordResult {
+        kind == self.kind && puts ? AccountRecordResult(error: "needs-device-approval", version: 0, body: nil) : await inner.recordPut(kind: kind, id: id, expectedVersion: expectedVersion, body: body)
+    }
 }
