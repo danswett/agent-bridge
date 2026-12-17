@@ -7,7 +7,7 @@ name: Full
 # green within 15 minutes of a merge, which R1 waiting for the whole CI run could not reach). A commit is validated when both are
 # green; Pages, release-full-run and the train read the FAST run's result as well as FULL's, never FULL's alone. By hand, it runs
 # for a commit a green FAST run proved (the release train dispatches it for one it wants to publish). Every job tests the pushed
-# or dispatched commit, never a later tip. FULL runs for different commits overlap and none cancels another.
+# or dispatched commit, never a later tip. Pushes' FULL runs go one at a time, and one main has moved past stands down (concurrency below).
 # The spikes, pwa-e2e and pwa-ui are here (pieces 4, 5b and 5c); the app's self-test, pack and installers follow (piece 6).
 #
 # The run's name carries the commit it tests: release-full-run, Pages, the train and full-red read it (display_title).
@@ -30,9 +30,15 @@ permissions:
   contents: read
 
 concurrency:
-  # One group per pushed commit, so no FULL run cancels another commit's. By hand: one per commit, a newer dispatch replacing an older.
-  group: ${{ github.event_name == 'push' && format('full-push-{0}', github.sha) || format('full-{0}', github.sha) }}
-  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+  # Pushes share one group: one FULL run at a time. Dec 13: a group per commit put about 12 hosted jobs on every push beside R0, and
+  # R0's Windows shards queued 4-7 min for runners (R0 19-27 min, from 11-16). queue: max keeps every waiting run, since GitHub admits
+  # them by when each started waiting, not by commit order, so replacing a pending run could drop the newest commit's. A push's first
+  # attempt that is no longer main's tip when admitted cancels itself (trigger), so the queue never backs up and the tip's own run,
+  # which is still waiting, validates it and its ancestors, as before #7154. A re-run waits its turn and tests its commit. By hand:
+  # one per commit. queue: max can't be combined with cancel-in-progress (workflow-lint.yml lets actionlint's queue error through, #951).
+  group: ${{ github.event_name == 'push' && 'full-push' || format('full-{0}', github.sha) }}
+  queue: max
+  cancel-in-progress: false
 
 jobs:
   trigger:
@@ -41,7 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      actions: read
+      actions: write # read FAST runs, and cancel this run when a newer push supersedes it; nothing else
       contents: read
       pull-requests: read
     outputs:
@@ -49,7 +55,45 @@ jobs:
       ci-run-id: ${{ steps.commit.outputs.ci-run-id }}
       ci-run-number: ${{ steps.commit.outputs.ci-run-number }}
       ok: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.commit.outputs.tested != '') }}
+      # The tip that validates this commit, set only just before the run cancels itself: full-gate stands aside for that cancel alone (#7477).
+      superseded: ${{ steps.superseded.outputs.tip }}
     steps:
+      # A push's first attempt admitted after main moved on stands down when main's head has its own pushed FULL run that is waiting
+      # (full-push, queue: max), running, or finished having tested: that run validates this commit as its ancestor. Cancelled, never
+      # passed, so release-full-run, Pages, the train and full-red read it as having tested nothing. Otherwise, or if the cancel doesn't
+      # take, the run tests its commit as usual. This step only decides, and names the tip in an output the next step's cancel can't
+      # cut off, so full-gate can tell this stand-down from a trigger that failed or was cancelled for any other reason (#7477).
+      - name: Whether main has moved past this push
+        id: superseded
+        if: github.event_name == 'push' && github.run_attempt == '1'
+        env:
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          main=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha) || { echo "::warning::couldn't read main's head; testing $SHA"; exit 0; }
+          if ! [[ "$main" =~ ^[0-9a-f]{40}$ ]] || [ "$main" = "$SHA" ]; then exit 0; fi
+          # Only for a tip whose own pushed FULL run is waiting, running or finished having tested (green or red); otherwise test this one.
+          state=$(gh api "repos/$REPO/actions/workflows/full.yml/runs?head_sha=$main&branch=main&event=push&per_page=1" \
+            --jq '.workflow_runs[0] | select(. != null) | "\(.status) \(.conclusion // "none")"') || { echo "::warning::couldn't read $main's FULL run; testing $SHA"; exit 0; }
+          case "$state" in
+            "queued none"|"waiting none"|"pending none"|"requested none"|"in_progress none"|"completed success"|"completed failure") ;;
+            *) echo "main is at $main, whose FULL run is '${state:-absent}'; testing $SHA" >> "$GITHUB_STEP_SUMMARY"; exit 0 ;;
+          esac
+          echo "main is at $main, past $SHA; its FULL run ($state) validates this commit" >> "$GITHUB_STEP_SUMMARY"
+          echo "tip=$main" >> "$GITHUB_OUTPUT"
+      - name: A push main has moved past cancels itself
+        id: stand-down
+        if: steps.superseded.outputs.tip != ''
+        env:
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/cancel" >/dev/null || { echo "::warning::couldn't cancel; testing this commit"; exit 0; }
+          sleep 120
+          echo "::warning::the cancel didn't take; testing this commit"
       # A proof's checks must not land on main's current head or an open PR's head.
       # The commit step below still requires a successful FAST push to main at this exact commit.
       - name: A run by hand is for main, or a fallback proof at an older FAST-proved main commit
@@ -187,7 +231,7 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: S2 builds and checks its vectors
@@ -271,7 +315,7 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: Build the dev stack
@@ -360,7 +404,7 @@ jobs:
         with:
           ref: ${{ needs.trigger.outputs.tested }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - run: npm ci
@@ -425,9 +469,11 @@ jobs:
   full-gate:
     # The one result for this workflow, as quality-gate is for ci.yml (the catalog check requires this shape): it needs every other
     # job, runs whatever they did, and fails when any ended other than success, a skipped one included, so a FULL run whose lane
-    # did not run is no pass. It passes only when the trigger said there was nothing to test, and then says so.
+    # did not run is no pass. It passes only when the trigger said there was nothing to test, and then says so. It is skipped, never
+    # passed, only when the trigger was cancelled after naming the newer tip whose run validates this commit (#7477): the run reads
+    # cancelled, which every reader passes over, and a trigger that failed, or was cancelled before naming a tip, still fails it.
     needs: [trigger, spikes, spikes-linux, pwa-e2e, pwa-ui]
-    if: always()
+    if: always() && !(needs.trigger.result == 'cancelled' && needs.trigger.outputs.superseded != '')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

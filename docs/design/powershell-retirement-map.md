@@ -108,8 +108,11 @@ and its test are deleted.
 Native `agent-bridge-quality ci-speed` and its script-captured goldens replace
 `ci-speed.ps1`, so it and `test-ci-speed.ps1` are deleted.
 
+Native `agent-bridge-quality merge-rule-sweep` replaces `merge-rule-sweep.ps1` in `merge-rule-sweep.yml` (Dec 15), and
+native `MergeRuleSweepTests` replace `test-merge-rule-sweep.ps1`, so both are deleted.
+
 Automation group:
-`merge-rule-sweep.ps1`, `pages-candidate.ps1`,
+`pages-candidate.ps1`,
 `post-receipt.ps1`, `red-minutes.ps1`,
 `revert-culprit.ps1`.
 
@@ -125,7 +128,6 @@ and `test-ci-diagnostics.ps1`.
 
 Regression group: `efficiency-active-session.Tests.ps1`,
 `test-halts-upload.ps1`,
-`test-merge-rule-sweep.ps1`,
 `test-pages-workflow.ps1`, `test-post-receipt.ps1`,
 `test-product-crash.ps1`, `test-public-results.ps1`,
 `test-red-minutes.ps1`,
@@ -239,10 +241,8 @@ The [inventory's task/payload rows][tasks] are the canonical detailed evidence.
 | Source / task family | Replacement boundary or disposition |
 |---|---|
 | `build/shadow-week.ps1`: `AgentBridgeShadowHost_<sid>`, `AgentBridgeShadowRun_<sid>` | Native isolated job lifecycle; preserve backup, failure rollback and prior task state. |
-| `build/shadow-soak-vm.ps1`: `AgentBridgeSoakTunnel`, `AgentBridgeSoakDriver` | Native owned tunnel/driver jobs, then retire generated PS payloads. |
 | `build/rehearsal-azure-vmw.ps1`: `Rehearsal job <id>`, `Rehearsal Hyperloop Server` | Native bounded rehearsal process/jobs, with expiry, outcomes and cleanup ownership. |
 | Same file: `Rehearsal WSL Docker` | Keep needed non-PS payload; replace PS registration orchestration, not blanket deletion. |
-| `tools/AgentBridge.Rehearsal/SoakDriver.cs` | Remove embedded pwsh task restart through a native scheduler boundary; a C# driver alone is not PS-free. |
 | `tools/lab/forms-soak/README.md`: `FormsSoak` | Historical recipe; existing tasks are not inspected or removed and need separate authorized cleanup. |
 | `host-transport-evidence-runbook.md`: `SG-relay-drop-revert` | Native fail-safe rollback before removing the elevated firewall dead-man recipe. |
 | `src/AgentBridge.Local/ScriptTaskPlan.cs`: user-named task in `\Slipgates\` | Open product-scope question: remove fleet dependence without silently deleting the person's optional script-credential feature. |

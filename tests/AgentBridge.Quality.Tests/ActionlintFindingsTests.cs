@@ -81,6 +81,7 @@ public sealed class ActionlintFindingsTests : IDisposable
     [InlineData("merge-rule.yml", "evaluate")]
     [InlineData("full-red.yml", "report")]
     [InlineData("relay.yml", "staging")]
+    [InlineData("infra-deploy.yml", "staging")]
     public void Only_the_named_job_in_each_additional_workflow_is_allowed(string file, string job)
     {
         var lines = Ci.Select(l => l == "  publish:" ? $"  {job}:" : l).ToArray();
@@ -94,6 +95,20 @@ public sealed class ActionlintFindingsTests : IDisposable
         Fail(Run(new[] { Finding(), finding }, additionalFile: file,
             additionalLines: lines.Select(l => l == "      queue: max" ? "      other: max" : l).ToArray()), "title=actionlint syntax-check::");
         Fail(Run(new[] { Finding() }, additionalFile: file, additionalLines: lines), "remove the exception (#951)");
+    }
+
+    [Fact]
+    public void Only_full_yml_s_workflow_level_queue_is_allowed_at_column_3()
+    {
+        string[] full = ["name: Full", "on:", "  push:", "concurrency:", "  group: full-push", "  queue: max", "  cancel-in-progress: false", "jobs:", "  trigger:", "    runs-on: ubuntu-latest"];
+        var finding = Finding(file: ".github/workflows/full.yml", line: 6, column: 3);
+        var result = Run(new[] { Finding(), finding }, additionalFile: "full.yml", additionalLines: full);
+        Pass(result);
+        Assert.Contains($"::notice file=.github/workflows/full.yml,line=6,col=3,title=actionlint exception (#951)::{QueueError}", result.Text);
+        Fail(Run(new[] { Finding(), Finding(file: ".github/workflows/full.yml", line: 6, column: 7) }), "title=actionlint syntax-check::");
+        Fail(Run(new[] { Finding(), finding }, additionalFile: "full.yml",
+            additionalLines: full.Select(l => l == "  queue: max" ? "    queue: max" : l).ToArray()), "title=actionlint syntax-check::");
+        Fail(Run(new[] { Finding() }, additionalFile: "full.yml", additionalLines: full), "full.yml's workflow sets queue: max");
     }
 
     [Fact]
