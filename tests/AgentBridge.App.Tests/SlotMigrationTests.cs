@@ -5,8 +5,12 @@ using Xunit;
 public sealed partial class SlotPreparationTests
 {
     const string EntryDescription = "fixture helper [slot-apply-v1] [slot-entry-v1] [coordinator-v1]";
-    SlotMigration Migration(string? description = EntryDescription) =>
-        new(Root, HostwBundleTests.Target, _ => description);
+    // Turned on as a person would first: SlotMigration.Activate publishes nothing while slots are off (#7820).
+    SlotMigration Migration(string? description = EntryDescription)
+    {
+        if (!SlotActivation.IsOn(Root)) { Assert.Null(SlotActivation.Set(Root, true, () => null)); }
+        return new(Root, HostwBundleTests.Target, _ => description);
+    }
 
     (string File, PackageDigest Digest) MigrationPackage(string name, bool compressed = false)
     {
