@@ -14,7 +14,10 @@ public sealed class ClaudeClientTests
     internal sealed class FakeClaude : IAcpLines
     {
         readonly Channel<string> toClient = Channel.CreateUnbounded<string>(), fromClient = Channel.CreateUnbounded<string>();
-        public async ValueTask<string?> ReadLineAsync(CancellationToken ct) => await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
+        int asked, said;
+        public async ValueTask<string?> ReadLineAsync(CancellationToken ct) { Interlocked.Increment(ref asked); return await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null; }
+        // Returns once every line said so far was handled: the client is back asking for the one after them.
+        public async Task Handled() { for (var i = 0; Volatile.Read(ref asked) <= Volatile.Read(ref said) && i < 1000; i++) { await Task.Delay(5); } }
         public bool FailWrites; // the stream stays open but writes fail
         public async ValueTask WriteLineAsync(string line, CancellationToken ct)
         {
@@ -24,7 +27,7 @@ public sealed class ClaudeClientTests
         }
         public async Task<string> Next() => await fromClient.Reader.ReadAsync().AsTask().WaitAsync(Within);
         public async Task<bool> Silent() { await Task.Delay(50); return !fromClient.Reader.TryPeek(out _); }
-        public void Say(string json) => toClient.Writer.TryWrite(json);
+        public void Say(string json) { Interlocked.Increment(ref said); toClient.Writer.TryWrite(json); }
         public void Answer(string request, string subtype = "success", string capabilities = """["msg_lifecycle_v1","interrupt_receipt_v1","interrupt_cancel_queued_v1","lifecycle_idle_v1"]""") =>
             Say("""{"type":"control_response","response":{"subtype":"SUBTYPE","request_id":"ID","response":{"capabilities":CAPS,"pid":4242}}}"""
                 .Replace("SUBTYPE", subtype).Replace("ID", JsonDocument.Parse(request).RootElement.GetProperty("request_id").GetString()).Replace("CAPS", capabilities));
