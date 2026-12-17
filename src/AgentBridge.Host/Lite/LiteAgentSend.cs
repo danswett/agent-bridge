@@ -6,8 +6,8 @@ using AgentBridge.Transport;
 namespace AgentBridge.Host.Lite;
 
 // Correlation is the S12a reply marker id when the send asked for a reply and the marker remains (#5658).
-// NothingSent is true only on an expects-reply refusal this host made before anything left it (#5910).
-public sealed record LiteSendReply(string Outcome, string? Code, string Request, Guid? Correlation = null, string? Attention = null, bool? NothingSent = null);
+// NothingSent is true only on a refusal this host made before anything left it: an expects-reply one (#5910) or sender custody (#6399).
+public sealed record LiteSendReply(string Outcome, string? Code, string Request, Guid? Correlation = null, string? Attention = null, bool? NothingSent = null, DateTimeOffset? At = null, Guid? ReplyTo = null, int? RetryAfter = null);
 
 // The agent.send pipe op: an agent that passed agent.hello asks its host to send text to a
 // session on another of the person's machines (AP5-lite L7, #1355). The sender is whoever the
@@ -69,6 +69,13 @@ public static partial class LiteAgentSend
             expects = flag.ValueKind == JsonValueKind.True;
         }
         var addressee = Field(data, "sessionId");
+        Guid? replyTo = null;
+        if (data.TryGetProperty("replyTo", out var reply) &&
+            (reply.ValueKind != JsonValueKind.String || !AgentLiteSender.ValidRequest(reply.GetString())))
+        { throw new ArgumentException("refused: badReplyTo: replyTo must be a nonempty lowercase UUID in D format; nothing was sent"); }
+        if (data.TryGetProperty("replyTo", out reply)) { replyTo = Guid.Parse(reply.GetString()!); }
+        if (replyTo is not null && (caller.Kind != "session" || !FleetSessionId.IsCanonical(caller.Session)))
+        { throw new InvalidOperationException("refused: replyUnbound: only a bound agent session can reply; nothing was sent"); }
         if (expects && (caller.Kind != "session" || !FleetSessionId.IsCanonical(caller.Session) || caller.RootPid <= 0 ||
             caller.RootStartUtc <= DateTimeOffset.UnixEpoch))
         {
@@ -79,6 +86,22 @@ public static partial class LiteAgentSend
             throw new ArgumentException("refused: badSessionId: expectsReply needs the addressee's full sessionId for this session; nothing was sent");
         }
         if (expects && replies is null) { throw new InvalidOperationException("refused: replyUnavailable: this host keeps no reply markers; nothing was sent"); }
+        // send --role (#6866, R2b): the seat the caller resolved the target through. Not authority: the relay admits the put only if
+        // that seat, at that epoch, is held by this session on this host, and a send not carried by the relay route ignores it.
+        RoleSeatPut? seat = null;
+        var hasRole = data.TryGetProperty("roleId", out var roleId);
+        var hasEpoch = data.TryGetProperty("epoch", out var epochValue);
+        if (hasRole || hasEpoch)
+        {
+            if (!hasRole || !hasEpoch || roleId.ValueKind != JsonValueKind.String || roleId.GetString() is not { } seatId || !Guid.TryParseExact(seatId, "D", out var parsed)
+                || parsed.ToString("D") != seatId || epochValue.ValueKind != JsonValueKind.Number || !epochValue.TryGetInt32(out var epoch) || epoch < 1)
+            { throw new ArgumentException("refused: badRoleSeat: roleId and epoch go together, a lowercase role seat id and an epoch from 1; nothing was sent"); }
+            // The relay admits by the holder's full session id: the caller names it (sessionId), and it must be the routed node's.
+            if (FleetSessionId.ForNode(addressee, session) is not { } holder || !FleetSessionId.IsCanonical(holder))
+            { throw new ArgumentException("refused: badRoleSeat: a role seat needs the holder's full sessionId for this session; nothing was sent"); }
+            seat = new RoleSeatPut(seatId, epoch, holder);
+        }
+        var files = Files(data);
         // This local audit attempt id remains distinct from the caller's optional relay request id.
         var attempt = new AgentAuditEntry("out", Guid.NewGuid().ToString("D"), credentials.PrincipalOf(caller),
             caller.Chain, Op, $"{machine}/{session}", "attempted");
@@ -96,8 +119,12 @@ public static partial class LiteAgentSend
                 throw;
             }
         }
+        // #7151: the caller's checked full id for this node is the envelope's target: a held agent's node id never resolves at the receiver
+        // (LiteDeliver.FromNodeId), a full id still does, under its own account, incarnation and effect fences. A seat-fenced send keeps the
+        // node, which the relay admits as the holder's routed node; the audit and any reply marker are bound as before.
+        var target = seat is null ? FleetSessionId.ForNode(addressee, session) ?? session : session;
         LiteOutcome outcome;
-        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, session, text, sentAt, priority.Priority, priority.Reason, request), ct); }
+        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, target, text, sentAt, priority.Priority, priority.Reason, request, priority.Topic, replyTo) { Seat = seat, Files = files }, ct); }
         catch (Exception)
         {
             AppendTerminal("unconfirmed");
@@ -107,7 +134,7 @@ public static partial class LiteAgentSend
         // Proven not sent (off, undeliverable, or a refusal this host made before anything left it): withdraw the fresh marker,
         // before the terminal audit so its failure cannot keep one. The reply carries the id exactly while the marker remains.
         // Any receiver refusal may follow typed keys (a delivery fault, a MayHaveBeenSent refusal reported as busy), so it keeps
-        // the marker and reads unconfirmed: never resend. Marker expiry is a follow-up; until then busy refusals leave markers.
+        // the marker and reads unconfirmed: never resend. Marker expiry is #6430's; busy refusals keep markers until then.
         if (correlation is { } marker)
         {
             if (outcome.Kind is LiteKind.Off or LiteKind.Undeliverable || outcome is { Kind: LiteKind.Refused, NothingSent: true })
@@ -119,9 +146,10 @@ public static partial class LiteAgentSend
         }
         AppendTerminal(name);
         // An older host ignores expectsReply and cannot tell its refusals apart, so the CLI reads any expects-reply refusal
-        // as unconfirmed unless this host vouches that nothing left it.
-        bool? nothingSent = expects && outcome is { Kind: LiteKind.Refused, NothingSent: true } ? true : null;
-        return new LiteSendReply(name, outcome.Code, outcome.Request, correlation, outcome.Attention, nothingSent);
+        // as unconfirmed unless this host vouches that nothing left it. A sender custody refusal (#6399) is vouched on every send.
+        bool? nothingSent = outcome is { Kind: LiteKind.Refused, NothingSent: true } && (expects || LiteSenderOutbox.IsRefusal(outcome.Code)) ? true : null;
+        return new LiteSendReply(name, outcome.Code, outcome.Request, correlation, outcome.Attention, nothingSent,
+            outcome.Kind == LiteKind.Delivered ? outcome.At?.ToUniversalTime() : null, outcome.ReplyTo, outcome.Kind == LiteKind.Pending ? outcome.RetryAfter : null);
 
         void AppendTerminal(string terminal)
         {
@@ -140,6 +168,16 @@ public static partial class LiteAgentSend
 
     [GeneratedRegex(@"^agent_bridge_[0-9a-f]{16}\z")]
     private static partial Regex SessionPattern();
+
+    // Agent attachments (S1, LiteAttachments): full paths of files on this machine, read by the host when it sends. Absent or null is none.
+    static IReadOnlyList<string> Files(JsonElement data)
+    {
+        if (!data.TryGetProperty("attachments", out var list) || list.ValueKind == JsonValueKind.Null) { return []; }
+        if (list.ValueKind != JsonValueKind.Array || list.GetArrayLength() > AttachmentLimits.PerReply
+            || list.EnumerateArray().Any(p => p.ValueKind != JsonValueKind.String || p.GetString() is not { Length: > 0 } path || !Path.IsPathFullyQualified(path)))
+        { throw new ArgumentException($"refused: badAttachments: attachments are at most {AttachmentLimits.PerReply} full paths to files; nothing was sent"); }
+        return [.. list.EnumerateArray().Select(p => p.GetString()!)];
+    }
 
     static string? Field(JsonElement o, string name) =>
         o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;

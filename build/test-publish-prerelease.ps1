@@ -1,6 +1,7 @@
 # Checks build/publish-prerelease.ps1, and the delta base and build identity build/pack-app.ps1
 # gives the package, against stand-ins for gh, vpk and dotnet: nothing is built, uploaded,
-# published or deleted, and the folders are under out/test-publish-prerelease.
+# published or deleted, and the folders are under out/test-publish-prerelease. The offline native
+# release-spacing command runs for real; first build tools/AgentBridge.Quality -c Release.
 #
 #   pwsh build/test-publish-prerelease.ps1
 #
@@ -21,6 +22,8 @@ $commit = '0123456789abcdef0123456789abcdef01234567'
 # unless a test puts it elsewhere.
 $ancestor = 'fedcba9876543210fedcba9876543210fedcba98'
 $descendant = '89abcdef0123456789abcdef0123456789abcdef'
+# The dotnet a bare `dotnet` runs: the first on PATH. A runner with two (its tool cache and Program Files) must not get both.
+$global:PpDotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
 $env:GH_TOKEN = 'stand-in-token'
 Remove-Item Env:GITHUB_STEP_SUMMARY, Env:GITHUB_RUN_ID, Env:GITHUB_ACTIONS, Env:GITHUB_OUTPUT -ErrorAction SilentlyContinue
 
@@ -57,7 +60,6 @@ $global:PpTags = [Collections.Generic.List[string]]::new()
 $global:PpCalls = [Collections.Generic.List[string]]::new()
 $global:PpNextId = 1000
 $global:PpDownload = $null
-$global:PpCompare = @()
 $global:PpPackSaw = $null
 $global:PpPackArgs = $null
 $global:PpPackHashes = @{}
@@ -186,8 +188,6 @@ function global:gh {
             if (-not (Test-Path -LiteralPath $file)) { $global:LASTEXITCODE = 1; return }
             Copy-Item -LiteralPath $file $dest -Force
         }
-    } elseif ($a[0] -eq 'release' -and $a[1] -eq 'list') {
-        $global:PpReleases | Where-Object { -not $_.draft } | Select-Object -Last 1 | ForEach-Object tag_name
     } elseif ($a[0] -eq 'api' -and $a[1] -like "repos/$repo/git/ref/tags/*") {
         # A published release's tag: the commit it is on, its tag's sha unless a test says.
         $name = $a[1].Substring("repos/$repo/git/ref/tags/".Length)
@@ -201,11 +201,6 @@ function global:gh {
         $base, $head = $a[1].Substring("repos/$repo/compare/".Length) -split '\.\.\.'
         $from = [array]::IndexOf($global:PpMain, $base); $to = [array]::IndexOf($global:PpMain, $head)
         if ($from -lt 0 -or $to -lt 0) { 'diverged' } elseif ($to -gt $from) { 'ahead' } elseif ($to -eq $from) { 'identical' } else { 'behind' }
-    } elseif ($a[0] -eq 'api' -and $a[1] -like "repos/$repo/compare/*") {
-        if ($global:PpCompare -eq 'fail') { $global:LASTEXITCODE = 1; return }
-        $global:PpCompare
-    } elseif ($a[0] -eq 'api' -and $a[1] -like "repos/$repo/commits/*") {
-        'The commit being built (#200)'
     } else { throw "stand-in gh: unexpected $($a -join ' ')" }
 }
 
@@ -293,6 +288,16 @@ function global:vpk {
 function global:dotnet {
     $a = @($args)
     $global:LASTEXITCODE = 0
+    if ($a.Count -gt 1 -and $a[1] -ceq 'release-spacing') {
+        $global:PpSpacingInput = $a[[array]::IndexOf($a, '--releases') + 1]
+        $global:PpCalls.Add('spacing release-spacing')
+        if ($global:PpSpacingFailure -eq 'exit') { $global:LASTEXITCODE = 3; return '{"scope":"spacing-only","spacingDecision":"clear","newestRelease":null}' }
+        if ($global:PpSpacingFailure -eq 'json') { return 'not-json' }
+        if ($global:PpSpacingFailure -eq 'decision') { return '{"scope":"spacing-only","spacingDecision":"hold","newestRelease":null}' }
+        & $global:PpDotnet @a
+        $global:LASTEXITCODE = $LASTEXITCODE
+        return
+    }
     if ($a -contains 'host-build-identity') { return & (Join-Path $PSScriptRoot 'host-identity.ps1') $a[-1] }
     if ($a[0] -like '*agent-bridge-quality.dll') {
         $global:PpCalls.Add("selector $($a[1..($a.Count - 1)] -join ' ')")
@@ -306,7 +311,7 @@ function global:dotnet {
     $machine = if ($global:PpBuildsFor) { $global:PpBuildsFor } else { @{ 'win-x64' = 'x64'; 'win-arm64' = 'arm64' }[$rid] }
     # And the bundled monospace and its licence, as the app's project copies them (Design/DesignKeys.cs).
     $fonts = [regex]::Matches((Get-Content (Join-Path $PSScriptRoot '..' 'src' 'AgentBridge.App' 'Design' 'DesignKeys.cs') -Raw), '"(Assets/Fonts/[^"]+)"') | ForEach-Object { $_.Groups[1].Value -replace '/', '\' }
-    foreach ($f in @('AgentBridge.exe', 'AgentBridge.pri', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', 'Assets\AgentBridge.ico', 'Assets\AgentBridge.png') + $fonts) {
+    foreach ($f in @('AgentBridge.exe', 'AgentBridge.pri', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', 'agent-bridge-mcp.exe', 'Assets\AgentBridge.ico', 'Assets\AgentBridge.png') + $fonts) {
         $path = Join-Path $out $f
         New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
         if ($f -like '*.exe') { New-PpExe $path $machine } else { Set-Content $path 'stand-in' }
@@ -327,13 +332,14 @@ function global:dotnet {
 # --- Fixtures.
 function Reset([int]$prereleases = 0) {
     $global:PpReleases.Clear(); $global:PpTags.Clear(); $global:PpCalls.Clear(); $global:PpPublishRids.Clear()
-    $global:PpDownload = $null; $global:PpPackSaw = $null; $global:PpPackArgs = $null; $global:PpPackHashes = @{}; $global:PpIgnoreRelease = $false; $global:PpCompare = @()
+    $global:PpDownload = $null; $global:PpPackSaw = $null; $global:PpPackArgs = $null; $global:PpPackHashes = @{}; $global:PpIgnoreRelease = $false
     $global:PpBuildsFor = $null; $global:PpFeedExtra = $null; $global:PpPackMakes = $false; $global:PpTamper = $null; $global:PpSign = @{}
     $global:PpGeneratedNotes = "## What's Changed`n* A change (#200)`n`n**Full Changelog**: https://github.com/$repo/compare/v0.1.503...v0.1.600"
     $global:PpPublishedBody = $null
     $global:PpListFailures = 0; $global:PpListings = 0; $global:PpFailListAfter = -1; $global:PpDeleteFailures = 0; $global:PpDeleteGoesThrough = $false; $global:PpSleeps.Clear()
     $global:PpMain = @($ancestor, $commit, $descendant); $global:PpTagSha = @{}; $global:PpTagType = 'commit'; $global:PpTagRef = $null; $global:PpAncestry = $null
     $global:PpSelect = $null; $global:PpNow = $null
+    $global:PpSpacingInput = $null; $global:PpSpacingFailure = $null
     for ($i = 1; $i -le $prereleases; $i++) { New-PpRelease "v0.1.$(500 + $i)" }
     if (Test-Path $scratch) { Remove-Item $scratch -Recurse -Force }
 }
@@ -347,7 +353,7 @@ function New-Package([string]$path, [string]$kind, [string]$machine) {
     $app = Join-Path $stage 'lib' 'app'
     New-Item -ItemType Directory -Force $app | Out-Null
     Copy-Item $global:PpHost[$kind] (Join-Path $app 'agent-bridge-host.dll')
-    foreach ($exe in 'AgentBridge.exe', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', 'Squirrel.exe', 'Slipgates_ExecutionStub.exe', 'Microsoft.Runtime.dll') {
+    foreach ($exe in 'AgentBridge.exe', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', 'agent-bridge-mcp.exe', 'Squirrel.exe', 'Slipgates_ExecutionStub.exe', 'Microsoft.Runtime.dll') {
         New-PpExe (Join-Path $app $exe) $machine
     }
     [IO.Compression.ZipFile]::CreateFromDirectory($stage, $path)
@@ -360,7 +366,7 @@ function New-PpPortable([string]$path, [string]$machine) {
     if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
     New-Item -ItemType Directory -Force (Join-Path $stage 'current') | Out-Null
     foreach ($exe in 'Update.exe', 'Slipgates.exe') { New-PpExe (Join-Path $stage $exe) $machine }
-    foreach ($exe in 'AgentBridge.exe', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe') {
+    foreach ($exe in 'AgentBridge.exe', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', 'agent-bridge-mcp.exe') {
         New-PpExe (Join-Path $stage 'current' $exe) $machine
     }
     [IO.Compression.ZipFile]::CreateFromDirectory($stage, $path)
@@ -734,6 +740,25 @@ Check 'At 15 minutes the run publishes; the newest release is the last published
     }
 }
 
+Check 'Native spacing clears and holds with the PowerShell 7.0-7.4 JSON parameter surface' {
+    function ConvertFrom-Json {
+        [CmdletBinding()]
+        param([Parameter(ValueFromPipeline)][string]$InputObject)
+        process { Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $InputObject }
+    }
+    foreach ($minutes in 15, 3) {
+        Reset 3
+        $global:PpNow = $spacingNow
+        New-PpRelease 'v0.1.504' $true $false $spacingNow.AddMinutes(-$minutes).ToString('o')
+        $run = Invoke-Spaced { Invoke-Publish '0.1.600' -Plan }
+        Assert ((@(Uploads).Count -eq 2) -eq ($minutes -eq 15)) "$minutes minutes: $($run.Plan)"
+        Assert (($run.Output -ceq 'deferred=true') -eq ($minutes -lt 15)) "$minutes minutes: output '$($run.Output)'"
+        Assert ($global:PpCalls -contains 'spacing release-spacing') 'native spacing was not called'
+        if ($minutes -lt 15) { Assert ($run.Plan -like ('*v0.1.504 was published {0:N1} minutes ago*' -f 3)) "hold reason: $($run.Plan)" }
+        Assert (-not (Test-Path -LiteralPath $global:PpSpacingInput)) 'the spacing snapshot was left behind'
+    }
+}
+
 Check "A deferred run's changes are never dropped: main's next run that passes publishes them with its own" {
     # S -> A -> B. A's run (0.1.600) is deferred; it leaves nothing to block a later run. B's run
     # (0.1.601), 40 minutes on, publishes B, which holds A, its notes running from the release
@@ -789,14 +814,27 @@ Check "A release whose publication time can't be read, or is in the future, defe
         $global:PpNow = $spacingNow
         New-PpRelease 'v0.1.504' $true $false $at
         $run = Invoke-Spaced { Invoke-Publish '0.1.600' -Plan }
-        Assert ($run.Output -ceq 'deferred=true' -and $run.Plan -like "*::warning::*v0.1.600 waits*v0.1.504's publication time*can't be checked*") "'$at': $($run.Output); $($run.Plan)"
+        Assert ($run.Output -ceq 'deferred=true' -and $run.Plan -like "*::warning::*v0.1.600 waits*native release-spacing failed (2)*spacing undetermined*can't be checked*") "'$at': $($run.Output); $($run.Plan)"
         Assert (@(Uploads).Count -eq 0 -and -not ($global:PpCalls | Where-Object { $_ -like 'gh api -X*' -or $_ -like 'gh release*' })) "'$at': calls: $($global:PpCalls -join '; ')"
+        Assert (-not (Test-Path -LiteralPath $global:PpSpacingInput)) 'the invalid snapshot was left behind'
     }
     Reset 3
     $global:PpNow = $spacingNow
     New-PpRelease 'v0.1.504' $true $false $spacingNow.AddMinutes(-2).ToString('o')
     $plan = Invoke-Publish '0.1.600' -DryRun -Plan
     Assert ($plan -like '*would publish v0.1.600*') "a pull request's dry run was held: $plan"
+    Assert ($null -eq $global:PpSpacingInput) 'a dry run invoked native spacing'
+}
+
+Check 'Native spacing failures defer without publishing and remove their temporary snapshot' {
+    foreach ($failure in 'exit', 'json', 'decision') {
+        Reset 3
+        $global:PpSpacingFailure = $failure
+        $run = Invoke-Spaced { Invoke-Publish '0.1.600' -Plan }
+        Assert ($run.Output -ceq 'deferred=true' -and $run.Plan -like "*release spacing can't be checked*") "$failure`: $($run.Plan)"
+        Assert (@(Uploads).Count -eq 0 -and -not (Get-Notes)) "$failure published or generated notes"
+        Assert (-not (Test-Path -LiteralPath $global:PpSpacingInput)) "$failure left its snapshot behind"
+    }
 }
 
 Check "Only a run that uploads the release tells CI's attest job so, never a re-run or a dry run" {
@@ -1363,23 +1401,6 @@ Check 'A package left in the output folder by an earlier pack is not a delta bas
     Assert ($null -ne $global:PpPackSaw -and @($global:PpPackSaw).Count -eq 0) "vpk pack saw: $($global:PpPackSaw)"
 }
 
-# --- The release notes a package carries, which an installed copy's toast shows after it updates.
-Check 'Release notes list the commits since the latest release, newest first' {
-    Reset 3
-    $global:PpCompare = @('Older change (#198)', 'Newer change (#199)')
-    $notes = Join-Path $scratch 'notes.md'
-    & (Join-Path $PSScriptRoot 'release-notes.ps1') -Repository $repo -Commit $commit -Out $notes 6>$null
-    Assert (((Get-Content $notes) -join "`n") -eq "- Newer change (#199)`n- Older change (#198)") "notes: $(Get-Content $notes -Raw)"
-}
-
-Check 'Release notes that cannot be compared with the latest release name the commit itself' {
-    Reset 3
-    $global:PpCompare = 'fail'
-    $notes = Join-Path $scratch 'notes.md'
-    & (Join-Path $PSScriptRoot 'release-notes.ps1') -Repository $repo -Commit $commit -Out $notes 6>$null
-    Assert (((Get-Content $notes) -join "`n") -eq '- The commit being built (#200)') "notes: $(Get-Content $notes -Raw)"
-}
-
 # --- The build identity pack-app.ps1 gives the host.
 Check 'A pack without -Release, as a pull request packs, holds a dev host' {
     Reset
@@ -1524,7 +1545,8 @@ Check 'The Windows SDK package pin has matching reviewed notice material' {
 
 Check 'Offline upstream notices preserve exact bytes and refuse unpinned packages, metadata or notice material' {
     foreach ($case in 'valid', 'archive', 'metadata', 'notice', 'version', 'unreviewed',
-        'url-valid', 'url-metadata', 'url-source', 'url-copyright', 'url-expression') {
+        'url-valid', 'url-metadata', 'url-source', 'url-copyright', 'url-expression',
+        'nocommit-valid', 'nocommit-source', 'extra-changed', 'extra-null') {
         Reset
         . (Join-Path $PSScriptRoot 'app-notices.ps1')
         $publish = Join-Path $scratch 'publish'
@@ -1541,13 +1563,17 @@ Check 'Offline upstream notices preserve exact bytes and refuse unpinned package
         $nuspec = Join-Path $folder 'notice.curated.nuspec'
         $archive = Join-Path $folder 'notice.curated.1.0.0.nupkg'
         $urlOnly = $case.StartsWith('url-')
+        # No commit in the package's repository declaration: the reviewed commit is pinned with evidence, and an Apache-style
+        # NOTICE rides along as a further pinned notice.
+        $noCommit = $case.StartsWith('nocommit-') -or $case.StartsWith('extra-')
+        $commitAttribute = if ($noCommit) { '' } else { " commit=`"$commit`"" }
         $noticeName = if ($urlOnly) { 'license.rtf' } else { 'license.txt' }
         $notice = Join-Path $upstream $noticeName
         $provenancePath = Join-Path $upstream 'provenance.json'
         $declaration = if ($urlOnly) {
             '<licenseUrl>https://example.test/SDK-LICENSE.rtf</licenseUrl><copyright>Copyright fixture</copyright>'
         } else {
-            "<license type=`"expression`">BSD-2-Clause</license><repository type=`"git`" url=`"https://github.com/example/notice`" commit=`"$commit`" />"
+            "<license type=`"expression`">BSD-2-Clause</license><repository type=`"git`" url=`"https://github.com/example/notice`"$commitAttribute />"
         }
         $metadata = "<package><metadata><id>Notice.Curated</id><version>1.0.0</version>$declaration</metadata></package>"
         Set-Content -LiteralPath $nuspec $metadata
@@ -1570,6 +1596,13 @@ Check 'Offline upstream notices preserve exact bytes and refuse unpinned package
             $provenance.repositoryCommit = $commit
             $provenance.noticeSourceUrl = "https://github.com/example/notice/blob/$commit/license.txt"
         }
+        if ($noCommit) {
+            $extraNotice = Join-Path $upstream 'NOTICE.TXT'
+            [IO.File]::WriteAllBytes($extraNotice, [Text.Encoding]::UTF8.GetBytes("Notice fixture for bundled third-party code.`n"))
+            $provenance.repositoryCommitEvidence = "https://github.com/example/notice/commit/$commit"
+            $provenance.additionalNotices = @(@{ file = 'NOTICE.TXT'; sourceUrl = "https://github.com/example/notice/blob/$commit/NOTICE.TXT"
+                    sha256 = (Get-FileHash $extraNotice -Algorithm SHA256).Hash.ToLowerInvariant() })
+        }
         $expectedNotice = [Convert]::ToBase64String([IO.File]::ReadAllBytes($notice))
         switch ($case) {
             'archive' { Add-Content -LiteralPath $archive 'changed' }
@@ -1580,19 +1613,22 @@ Check 'Offline upstream notices preserve exact bytes and refuse unpinned package
             'url-source' { $provenance.noticeSourceUrl = 'https://example.test/OTHER-LICENSE.rtf' }
             'url-copyright' { $provenance.copyright = 'Different copyright' }
             'url-expression' { Set-Content -LiteralPath $nuspec ($metadata.Replace('<licenseUrl>', '<license type="expression">MIT</license><licenseUrl>')) }
+            'nocommit-source' { $provenance.noticeSourceUrl = 'https://github.com/example/notice/blob/main/license.txt' }
+            'extra-changed' { Add-Content -LiteralPath $extraNotice 'changed' }
+            'extra-null' { $provenance.additionalNotices = @($null) }
         }
         $provenance | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $provenancePath
         if ($case -eq 'unreviewed') { Remove-Item -LiteralPath $provenancePath }
         $failure = $null
         try { New-AppNotices $repositoryRoot $publish '0.1.600' 'win-x64' $commit $packageRoot }
         catch { $failure = $_.Exception.Message }
-        if ($case -in 'valid', 'url-valid') {
+        if ($case -in 'valid', 'url-valid', 'nocommit-valid') {
             Assert ($null -eq $failure) "reviewed upstream notice refused: $failure"
             $manifest = Get-AppNotices $publish '0.1.600' 'win-x64'
             $bundled = Join-Path $publish 'ThirdPartyNotices' 'packages' 'Notice.Curated' '1.0.0'
             Assert ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $bundled $noticeName))) -ceq $expectedNotice) 'upstream notice bytes changed'
             Assert ((Get-FileHash (Join-Path $bundled 'provenance.json')).Hash -ceq (Get-FileHash $provenancePath).Hash) 'upstream provenance bytes changed'
-            Assert ($manifest.packages[0].files.Count -eq 2) 'upstream notice or provenance omitted from the hashed inventory'
+            Assert ($manifest.packages[0].files.Count -eq $(if ($noCommit) { 3 } else { 2 })) 'upstream notice, further notice or provenance omitted from the hashed inventory'
             if ($urlOnly) {
                 Assert ($manifest.packages[0].licenseUrl -ceq $provenance.licenseUrl) 'package-declared licence URL lost'
                 Assert (-not $manifest.packages[0].licenseType -and -not $manifest.packages[0].licenseValue) 'URL-only terms were relabelled as a declared expression or file'
@@ -1604,7 +1640,8 @@ Check 'Offline upstream notices preserve exact bytes and refuse unpinned package
                 'notice' { '*upstream notice hash mismatch*' }
                 'version' { '*upstream notice provenance does not identify*' }
                 'unreviewed' { '*has no restored notice files*' }
-                { $_ -in 'url-metadata', 'url-source', 'url-copyright', 'url-expression' } { '*upstream notice provenance does not identify*' }
+                { $_ -in 'url-metadata', 'url-source', 'url-copyright', 'url-expression', 'nocommit-source', 'extra-null' } { '*upstream notice provenance does not identify*' }
+                'extra-changed' { '*upstream notice hash mismatch*' }
             }
             Assert ($failure -like $expected) "wrong or missing upstream refusal for $case`: $failure"
         }

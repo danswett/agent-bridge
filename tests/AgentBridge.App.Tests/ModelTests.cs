@@ -770,6 +770,58 @@ public sealed class MarkdownTests
 }
 // #493: what a host sends is held to the protocol's limits on receipt, so a broken, remote or
 // demo host can't send the app text its layout fails on.
+public sealed class GrowingMarkdownTests
+{
+    // Shapes whose meaning a later line changes: setext, a table's delimiter row, a list made
+    // loose or carried on, a fence still open, a lazy quote line, a reference defined below its link.
+    static readonly string[] Replies =
+    [
+        "# Plan\n\nFirst **bold** part.\nStill it.\n===\n\n- one\n- two\n\n- three, loose now\n\nAfter.\n\n---\nA rule.\n\nEnd `code`.",
+        "| run | ok |\n|---|---|\n| 1 | yes |\n\n```powershell\ndotnet test\n\nstill code\n```\n\n    indented\n\n    more\n\n> quote\nlazy line\n\n3. three\n4. four\n   - inner",
+        "See [the docs][d] now.\r\n\r\nA CRLF paragraph.\rA bare CR.\r\n\r\n[d]: https://example.com\r\n\r\nLast.",
+        "`only code`\n\nText then www.example.com and *em\n\nsplit* across.\n\n1) a\n2) b\n\n   continued\n\nDone.",
+    ];
+
+    [Fact]
+    public void A_reply_read_as_it_grows_is_the_same_as_read_whole()
+    {
+        foreach (var text in Replies)
+        {
+            foreach (var step in new[] { 1, 3, 17, 64 })
+            {
+                var growing = new MarkdownModel.Growing();
+                for (var n = 0; n <= text.Length; n = n == text.Length ? n + 1 : Math.Min(text.Length, n + step))
+                {
+                    var (whole, grown) = (Shape(MarkdownModel.Parse(text[..n])), Shape(growing.Read(text[..n])));
+                    Assert.True(whole == grown, $"step {step}: {System.Text.Json.JsonSerializer.Serialize(text[..n])}\n{whole}\n{grown}");
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void Blocks_another_has_followed_are_kept_and_a_rewrite_is_read_whole()
+    {
+        var growing = new MarkdownModel.Growing();
+        var first = growing.Read("One **a**.\n\nTwo.\n\nThree")[0];
+        var grown = growing.Read("One **a**.\n\nTwo.\n\nThree, longer.\n\nFour.");
+        Assert.Same(first, grown[0]);
+        Assert.Equal(Shape(MarkdownModel.Parse("One **a**.\n\nTwo.\n\nThree, longer.\n\nFour.")), Shape(grown));
+        Assert.Equal(Shape(MarkdownModel.Parse("Other.\n\nTwo.")), Shape(growing.Read("Other.\n\nTwo.")));
+        Assert.Equal(Shape(MarkdownModel.Parse("Other.")), Shape(growing.Read("Other.")));
+        Assert.Empty(growing.Read(null));
+    }
+
+    static string Shape(object? value) => value switch
+    {
+        null => "null",
+        string s => $"\"{s}\"",
+        bool or int or long or Enum => value.ToString()!,
+        System.Collections.IEnumerable items => $"[{string.Join(",", items.Cast<object?>().Select(Shape))}]",
+        _ => $"{value.GetType().Name}{{{string.Join(",", value.GetType().GetProperties().Where(p => p.Name != "EqualityContract").Select(p => $"{p.Name}={Shape(p.GetValue(value))}"))}}}",
+    };
+}
+
 public sealed class ReceivedLimitsTests
 {
     static int Bytes(string? s) => System.Text.Encoding.UTF8.GetByteCount(s ?? "");

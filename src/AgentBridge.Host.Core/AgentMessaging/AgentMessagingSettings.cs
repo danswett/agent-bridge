@@ -44,7 +44,7 @@ public sealed record AgentMessagingSettings
     public const string Section = "agentMessaging";
 
     // Every key Read knows: a new one is added here too, or a file that has it turns messaging off.
-    static readonly string[] Keys = ["remote", "scope", "allowAllTargets", "allowAllTargetSessions", "allowAllLaunchedTargets", "laneDelivery", "claudeBusyQueue"];
+    static readonly string[] Keys = ["remote", "scope", "allowAllTargets", "allowAllTargetSessions", "allowAllLaunchedTargets", "laneDelivery", "claudeBusyQueue", "copilotBusyQueue"];
 
     public static readonly AgentMessagingSettings Default = new() { Remote = OwnAccount, LaneDelivery = true };
 
@@ -61,7 +61,11 @@ public sealed record AgentMessagingSettings
     public bool AllowAllLaunchedTargets { get; init; }
     public bool LaneDelivery { get; init; }
     public bool ClaudeBusyQueue { get; init; }
+    // #6154: a busy Copilot gets agent messages and doorbell rings queued with Ctrl+Q, and urgent ones steer at most once a minute.
+    public bool CopilotBusyQueue { get; init; }
     public IReadOnlyList<string> AllowAllTargetSessions { get; init; } = [];
+    // Phase 1 (#6382): agents.restrictions off, from the same config.json read (HostSettings.CurrentAgentMessaging); false keeps them on.
+    public bool RestrictionsOff { get; init; }
 
     public bool RemoteEnabled => Remote == OwnAccount;
 
@@ -69,11 +73,11 @@ public sealed record AgentMessagingSettings
     public string Scope => RemoteEnabled ? SamePerson : Off;
 
     // The section as config.json's top-level object holds it, off when another name there reads as it misspelt.
-    // messageDelivery (MessageDeliverySettings, #5865) is a section of its own, exactly as spelt.
+    // messageDelivery (MessageDeliverySettings, #5865) and relayMessages (#5671) are sections of their own, exactly as spelt.
     public static (AgentMessagingSettings Settings, IReadOnlyList<string> Problems) ReadRoot(JsonElement root)
     {
         var (settings, problems) = Read(root.TryGetProperty(Section, out var section) ? section : null);
-        var misspelt = root.EnumerateObject().Where(p => p.Name is not (Section or "messageDelivery") && ReadsAsSection(p.Name))
+        var misspelt = root.EnumerateObject().Where(p => p.Name is not (Section or "messageDelivery" or "relayMessages") && ReadsAsSection(p.Name))
             .Select(p => $"{Limits.KeepStart(p.Name, 40)} is not a section; if {Section} was meant, spell it so; remote agent messaging is off").ToList();
         return misspelt.Count == 0 ? (settings, problems) : (Closed, [.. problems, .. misspelt]);
     }
@@ -150,6 +154,11 @@ public sealed record AgentMessagingSettings
             if (busyQueue.ValueKind is JsonValueKind.True or JsonValueKind.False) { settings = settings with { ClaudeBusyQueue = busyQueue.ValueKind == JsonValueKind.True }; }
             else { problems.Add("agentMessaging.claudeBusyQueue is not true or false, so busy sends to Claude stay refused"); }
         }
+        if (s.TryGetProperty("copilotBusyQueue", out var copilotQueue))
+        {
+            if (copilotQueue.ValueKind is JsonValueKind.True or JsonValueKind.False) { settings = settings with { CopilotBusyQueue = copilotQueue.ValueKind == JsonValueKind.True }; }
+            else { problems.Add("agentMessaging.copilotBusyQueue is not true or false, so busy Copilot sends wait until idle"); }
+        }
         if (s.TryGetProperty("allowAllTargetSessions", out var targets) && targets.ValueKind != JsonValueKind.Null)
         {
             if (targets.ValueKind != JsonValueKind.Array) { problems.Add("agentMessaging.allowAllTargetSessions is not a list, so no session is admitted by the list (allowAllLaunchedTargets is separate)"); }
@@ -176,7 +185,7 @@ public sealed record AgentMessagingSettings
         // explicit own-account keeps its list problems as before. allow-all counts only with remote set to own-account.
         if (!settings.RemoteSet && problems.Count > 0) { settings = settings with { Remote = Off }; }
         if (!settings.RemoteEnabled || !settings.RemoteSet) { settings = settings with { AllowAllTargets = false }; }
-        if (!settings.RemoteEnabled || !settings.RemoteSet) { settings = settings with { AllowAllLaunchedTargets = false, ClaudeBusyQueue = false }; }
+        if (!settings.RemoteEnabled || !settings.RemoteSet) { settings = settings with { AllowAllLaunchedTargets = false, ClaudeBusyQueue = false, CopilotBusyQueue = false }; }
         // #6160: lane delivery changes how a message is delivered, not whom agents may message, so it needs messaging on but not an
         // explicit on: an upgraded host whose file never named it reads on, as a fresh install does.
         if (!settings.RemoteEnabled) { settings = settings with { LaneDelivery = false }; }

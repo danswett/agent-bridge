@@ -8,20 +8,79 @@ namespace AgentBridge.Host.Delivery.Launch;
 internal static class SessionConsoleImage
 {
     const string Host = "agent-bridge-host";
-    static readonly object Gate = new();
-    static Snapshot? current;
-    static Snapshot Current
+    static readonly Cached Current = new(() => Describe(AppContext.BaseDirectory,
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentBridge", "session-console")),
+        file =>
+        {
+            var info = new FileInfo(Path.Combine(AppContext.BaseDirectory, file));
+            return new(info.Length, info.LastWriteTimeUtc.Ticks);
+        });
+
+    internal readonly record struct FileStamp(long Length, long LastWriteTicks);
+
+    internal sealed class Cached(Func<Snapshot> describe, Func<string, FileStamp> stamp)
     {
-        get { lock (Gate) { return current ??= Describe(AppContext.BaseDirectory,
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentBridge", "session-console")); } }
+        readonly object gate = new();
+        Snapshot? current;
+        (FileStamp Manifest, FileStamp Assembly) stamps;
+
+        public Snapshot Get()
+        {
+            lock (gate)
+            {
+                var next = (stamp(Host + ".deps.json"), stamp(Host + ".dll"));
+                if (current is null || next != stamps)
+                {
+                    // A failed refresh must not leave the stale file list available for reuse.
+                    current = null;
+                    stamps = next;
+                    current = describe();
+                }
+                return current;
+            }
+        }
+
+        public string Executable => Get().Executable;
+        public Prepared Prepare()
+        {
+            var image = Get();
+            return new(image, SessionConsoleImage.Prepare(image));
+        }
     }
+
+    internal sealed class Prepared(Snapshot image, FileStream lease) : IDisposable
+    {
+        public string Executable => image.Executable;
+        public void Dispose() => lease.Dispose();
+    }
+
     internal sealed record Snapshot(string Source, string Folder, string[] Files)
     {
         public string Executable => Path.Combine(Folder, Host + ".exe");
     }
 
     public static string Executable => Current.Executable;
-    public static FileStream Prepare() => Prepare(Current);
+    public static Prepared Prepare() => Current.Prepare();
+
+    // Null, said once, when the copy cannot be prepared: the caller then starts from the installation,
+    // whose running process makes app updates refuse until it ends.
+    internal static Prepared? TryPrepare(string what, Action<string> log, Func<Prepared>? prepare = null)
+    {
+        try { return ConsoleStartup.Runtime(prepare ?? Prepare); }
+        catch (SessionConsoleUnavailableException e)
+        {
+            log($"{what} runtime copy unavailable ({e.InnerException?.Message ?? e.Message}); started from the installation, which blocks app updates while it runs");
+            return null;
+        }
+    }
+
+    // Starts from the copy, leased until start returns (a started process maps the executable, which
+    // keeps Prune off it), or from the installed executable when the copy is unavailable.
+    internal static T Start<T>(string what, string installed, Func<string, T> start, Action<string> log, Func<Prepared>? prepare = null)
+    {
+        using var image = TryPrepare(what, log, prepare);
+        return start(image?.Executable ?? installed);
+    }
 
     internal static Snapshot Describe(string source, string cache)
     {

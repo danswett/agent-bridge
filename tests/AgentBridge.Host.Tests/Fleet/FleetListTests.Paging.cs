@@ -192,6 +192,69 @@ public sealed partial class FleetListTests
     }
 
     [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
+    public async Task A_cursor_expiring_while_entering_its_completion_fence_is_refused()
+    {
+        roster.Machines = BigFleet();
+        var time = new StepTime();
+        var expire = false;
+        roster.Completion = build =>
+        {
+            if (expire) { time.Elapsed = TimeSpan.FromSeconds(15); }
+            return build();
+        };
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var next = (await List(op, chan, First)).GetProperty("page").GetProperty("next").GetString()!;
+        time.Elapsed = TimeSpan.FromSeconds(14.9);
+        expire = true;
+
+        await Refused(op, chan, Next(next));
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
+    public async Task A_fresh_cursor_refuses_a_changed_local_view_and_discards_the_held_snapshot()
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);
+        var frame = JsonSerializer.SerializeToElement(new
+        {
+            machine = "M",
+            online = true,
+            record = new
+            {
+                epoch = "0123456789abcdef",
+                seq = 1,
+                at = Started,
+                sessions = Enumerable.Range(0, 2).Select(i => new
+                {
+                    node = $"node-{i}",
+                    state = "idle",
+                    since = Started,
+                }),
+            },
+        });
+        var connection = new LocalFleetRegistryTests.Connection
+        {
+            RegistrySnapshot = new("0123456789abcdef", 1, [frame]),
+            Snapshot = new([new("M", "machine", "host", Started)], []),
+        };
+        var local = new RelayFleetRoster(time: time);
+        local.AttachRegistry(connection);
+        var op = new FleetList(store, local, time, new AgentAuditLog(root));
+        var chan = Hello(AgentProtocol.ScopeRead);
+        var first = await List(op, chan, """{"page":{"size":1}}""");
+        var next = first.GetProperty("page").GetProperty("next").GetString()!;
+        connection.RegistrySnapshot = new("0123456789abcdef", 2, [frame]);
+        connection.Registry();
+        await List(op, chan, Next(next));
+
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            op.HandleAsync(chan, Body(JsonSerializer.Serialize(new { fresh = true, page = new { cursor = next } }))));
+        Assert.Contains("still being published", refusal.Message);
+        await Refused(op, chan, Next(next));
+        Assert.Equal(1, (await List(op, chan, """{"fresh":true,"page":{"size":1}}"""))
+            .GetProperty("sessions").GetArrayLength());
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
     public void An_expired_snapshot_releases_roster_and_projected_rows_without_another_request()
     {
         var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);

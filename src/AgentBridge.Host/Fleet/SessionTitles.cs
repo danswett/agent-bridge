@@ -34,15 +34,15 @@ public sealed class SessionTitles
             || !data.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String
             || id.GetString() is not { Length: > 0 and <= 256 } key
             || !data.TryGetProperty("title", out var title) || title.ValueKind != JsonValueKind.String)
-        { throw new ArgumentException("session.title needs an id and title"); }
+        { throw new ArgumentException("Choose a session and enter a name, then try renaming it again."); }
         var raw = title.GetString()!;
         var text = raw.Trim();
         if (text.Length > 0 && (!DisplayTitles.Valid(raw) || !DisplayTitles.Valid(text)))
-        { throw new ArgumentException("session.title needs 1 to 120 plain-text characters without controls or invisible characters; blank clears"); }
+        { throw new ArgumentException("Use 1 to 120 plain-text characters without controls or invisible characters, or leave the name blank to clear it."); }
         await gate.WaitAsync();
         try
         {
-            var session = source.Get(key) ?? throw new ArgumentException("session.title: session is not listed");
+            var session = source.Get(key) ?? throw new ArgumentException("This session is no longer listed. Refresh the session list and choose a current session to rename.");
             var at = time.GetUtcNow();
             if (at <= session.UpdatedAt) { at = session.UpdatedAt.AddMilliseconds(1); }
             var saved = new SavedTitle(text.Length == 0 ? null : text, at);

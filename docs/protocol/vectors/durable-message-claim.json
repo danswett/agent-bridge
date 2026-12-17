@@ -1,5 +1,5 @@
 {
-  "description": "Claim-signing v2: a durable message claim's canonical signing frame (#5118). The vectors are encoding-only (synthetic host ids and Add); the authenticated section adds a .NET-signed v2 claim with its device proof under public test-only keys. DurableMessageClaimBytesTests.cs replays it in C#; the JavaScript and Swift parity slices will replay the same file. The vectors are hand-maintained from the spec, not from the C# records; the authenticated frame must equal what every producer encodes.",
+  "description": "Claim-signing v2: a durable message claim's canonical signing frame (#5118). The vectors are encoding-only (synthetic host ids and Add); the authenticated section adds a v2 claim with its device proof and .NET- and JavaScript-produced signatures under public test-only keys. C# (DurableMessageClaimBytesTests.cs, DurableMessageAdmissionTests.cs) and the PWA (durable-message-claim-bytes and -proof tests) replay it; the Swift parity slices will replay the same file. The vectors are hand-maintained from the spec, not from the C# records; the authenticated frame must equal what every producer encodes.",
   "spec": "docs/design/durable-message-claim-bytes.md",
   "signingVersion": 2,
   "admissionDomain": "agent-bridge durable message admission v2",
@@ -109,7 +109,8 @@
     "hkdfKey": "54f70cc93072c6010e0a2e0d12ca1d20c8886076bf7911ab0218a9f0f5f4f85a",
     "proof": "016d4633f2cde5e5b7d86a15142b907ee317ea025ebf1a146706d395248cd5af",
     "artifacts": [
-      {"producer": ".NET ECDsa (offline fixture generator; canonical low-S DER)", "signingVersion": 2, "signature": "304402200b84ebda76006191ecb1a694fee5de24df060b155d7dea7b5aa175f5c77c785002201cb4d9c6368341b37b3f2f8ece3552c5de5b322c91f71cd84cbaab669114cb36"}
+      {"producer": ".NET ECDsa (offline fixture generator; canonical low-S DER)", "signingVersion": 2, "signature": "304402200b84ebda76006191ecb1a694fee5de24df060b155d7dea7b5aa175f5c77c785002201cb4d9c6368341b37b3f2f8ece3552c5de5b322c91f71cd84cbaab669114cb36"},
+      {"producer": "JavaScript WebCrypto (pwa/js/durable-message-claim-proof.js signClaim; low-S DER)", "signingVersion": 2, "signature": "304402201af5d1657d90c46e580bc560eebd616d202a84544faee588e59b4cc5586272e002204fbe5b4892e82565416981ebe4511c26a765f1a50f2ef7119cff78fa9b7a0e09"}
     ]
   }
 }

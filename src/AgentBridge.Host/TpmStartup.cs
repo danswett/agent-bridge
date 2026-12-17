@@ -6,12 +6,12 @@ namespace AgentBridge.Host;
 
 internal static class TpmStartup
 {
-    public static Task<Identity> LoadAsync(string profile, string folder, Action<string> log, CancellationToken ct) =>
+    public static Task<Identity> LoadAsync(string profile, string folder, Action<string> log, CancellationToken ct, string? pathCheck = null) =>
         WaitAsync((report, cancel) => Identity.LoadWhenReadyAsync(profile, report, ct: cancel),
-            handler => LocalServer.Start(LocalEndpoint.For(folder), (_, _, _) => handler(), log), log, ct);
+            handler => LocalServer.Start(LocalEndpoint.For(folder), (_, _, _) => handler(), log), log, ct, pathCheck);
 
     internal static async Task<Identity> WaitAsync(Func<Action<string?>, CancellationToken, Task<Identity>> load,
-        Func<Func<Task<object?>>, IAsyncDisposable> listen, Action<string> log, CancellationToken ct)
+        Func<Func<Task<object?>>, IAsyncDisposable> listen, Action<string> log, CancellationToken ct, string? pathCheck = null)
     {
         IAsyncDisposable? listener = null;
         try
@@ -19,6 +19,7 @@ internal static class TpmStartup
             return await load(problem =>
             {
                 if (problem is null) { return; }
+                if (pathCheck is not null) { problem += "; " + pathCheck; }
                 log(problem);
                 ct.ThrowIfCancellationRequested();
                 // No synthetic identity or capabilities: the existing app connection displays

@@ -12,7 +12,7 @@ public enum LaunchRequestState { Queued, Launching, Launched, Refused, Failed }
 
 // Used: the id finished before and its outcome is past Retention, so there is no record to show;
 // it is never launched again.
-public enum EnqueueStatus { Added, Existing, Conflict, InvalidId, Full, Used }
+public enum EnqueueStatus { Added, Existing, Conflict, InvalidId, Used }
 
 // Never the prompt: only its binding hash and bounded launcher metadata.
 public sealed record LaunchRequestRecord(string Id, LaunchRequestState State, string TextHash, DateTimeOffset QueuedAt, DateTimeOffset ChangedAt)
@@ -63,15 +63,15 @@ public sealed class LaunchRequestStore
 
     // How long, and how many, used ids are remembered after their outcome expires. 30 days far
     // outlasts any caller's retry of one request, and 4096 ids (under 1 MB of file) is over
-    // 130 launches a day for all of it. At the cap a new id is refused as Full, never an
-    // unexpired used id forgotten to make room; only ids past the age bound are dropped.
+    // 130 launches a day for all of it. Owner (Dec 14, 2026): a launch is never refused for the
+    // host's own bookkeeping. At a cap the store makes room (MakeRoom) and the launch goes ahead.
     public const int MaxUsedIds = 4096;
     public static readonly TimeSpan UsedKept = TimeSpan.FromDays(30);
 
     readonly Lock _gate = new();
     readonly string _path;
     readonly TimeProvider _time;
-    readonly int _maxPending;
+    readonly Action<string>? _log;
     Dictionary<string, LaunchRequestRecord> _records;
     Dictionary<string, UsedId> _used;
     Dictionary<string, LaunchIntent> _intents;
@@ -80,13 +80,13 @@ public sealed class LaunchRequestStore
 
     readonly record struct UsedId(string TextHash, DateTimeOffset FinishedAt);
 
-    LaunchRequestStore(string path, TimeProvider time, int maxPending, Dictionary<string, LaunchRequestRecord> records, Dictionary<string, UsedId> used,
+    LaunchRequestStore(string path, TimeProvider time, Action<string>? log, Dictionary<string, LaunchRequestRecord> records, Dictionary<string, UsedId> used,
         Dictionary<string, LaunchIntent> intents) =>
-        (_path, _time, _maxPending, _records, _used, _intents) = (path, time, maxPending, records, used, intents);
+        (_path, _time, _log, _records, _used, _intents) = (path, time, log, records, used, intents);
 
     // Null with a reason when the file cannot be trusted. It is kept as found, never replaced:
     // an empty store over it would forget which requests already launched and launch them again.
-    public static (LaunchRequestStore? Store, string? Problem) Open(string profileFolder, TimeProvider time, int maxPending = 32)
+    public static (LaunchRequestStore? Store, string? Problem) Open(string profileFolder, TimeProvider time, Action<string>? log = null)
     {
         var path = Path.Combine(profileFolder, FileName);
         try
@@ -95,7 +95,7 @@ public sealed class LaunchRequestStore
             try { bytes = File.ReadAllBytes(path); }
             catch (Exception absent) when (absent is FileNotFoundException or DirectoryNotFoundException)
             {
-                return (new LaunchRequestStore(path, time, maxPending, new(StringComparer.Ordinal), new(StringComparer.Ordinal), new(StringComparer.Ordinal)), null);
+                return (new LaunchRequestStore(path, time, log, new(StringComparer.Ordinal), new(StringComparer.Ordinal), new(StringComparer.Ordinal)), null);
             }
             if (Parse(bytes) is not ({ } records, { } used, { } intents)) { return (null, $"{path} is damaged; it is kept as found and no launch request is accepted"); }
             var now = time.GetUtcNow();
@@ -105,7 +105,7 @@ public sealed class LaunchRequestStore
             {
                 records[r.Id] = r with { State = LaunchRequestState.Failed, Code = "restarted", ChangedAt = now > r.ChangedAt ? now : r.ChangedAt };
             }
-            var store = new LaunchRequestStore(path, time, maxPending, records, used, intents);
+            var store = new LaunchRequestStore(path, time, log, records, used, intents);
             store.Prune(now);
             store.Save();
             return (store, null);
@@ -138,21 +138,19 @@ public sealed class LaunchRequestStore
                 return new(existing.TextHash == hash ? EnqueueStatus.Existing : EnqueueStatus.Conflict, existing);
             }
             if (_used.TryGetValue(id, out var used)) { return new(used.TextHash == hash ? EnqueueStatus.Used : EnqueueStatus.Conflict, null); }
-            // Every record becomes a used id, so counting both keeps the used ids within their cap.
-            if (_records.Count >= MaxRecords || _records.Count + _used.Count >= MaxUsedIds || _records.Values.Count(r => !r.Finished) >= _maxPending)
-            {
-                return new(EnqueueStatus.Full, null);
-            }
             var record = new LaunchRequestRecord(id, LaunchRequestState.Queued, hash, now, now)
             {
                 Claim = metadata?.Claim, EndWhenIdle = metadata?.EndWhenIdle, DisplayRole = metadata?.DisplayRole,
                 QueueDeadline = metadata?.QueueDeadline, FollowingDeadline = metadata?.FollowingDeadline,
             };
+            List<string> dropped = [];
             Commit(() =>
             {
+                MakeRoom(dropped);
                 _records[id] = record;
                 if (kept is not null) { _intents[id] = kept; }
             });
+            foreach (var line in dropped) { _log?.Invoke(line); }
             return new(EnqueueStatus.Added, record);
         }
     }
@@ -261,6 +259,37 @@ public sealed class LaunchRequestStore
         }
         // A kept intent may be a live process, so its id stays used until the intent is released.
         foreach (var id in _used.Where(u => now - u.Value.FinishedAt >= UsedKept && !_intents.ContainsKey(u.Key)).Select(u => u.Key).ToList()) { _used.Remove(id); }
+    }
+
+    // Room for one more record (owner, Dec 14, 2026: a launch is never refused for the host's own bookkeeping). Every record
+    // becomes a used id, so both count toward the used-id cap. Oldest first: a finished outcome becomes a used id before its
+    // 24 hours, then the oldest finished id is forgotten, and a retry of a forgotten id would launch again. A queued or launching
+    // record, or an id holding a kept intent (perhaps a live process), is never dropped; with nothing else left, the store
+    // runs over its cap rather than refuse.
+    void MakeRoom(List<string> dropped)
+    {
+        var finished = _records.Values.Where(r => r.Finished).OrderBy(r => r.ChangedAt).ThenBy(r => r.Id, StringComparer.Ordinal).ToList();
+        for (var i = 0; _records.Count >= MaxRecords && i < finished.Count; i++)
+        {
+            var r = finished[i];
+            _records.Remove(r.Id);
+            _used[r.Id] = new(r.TextHash, r.ChangedAt);
+            dropped.Add($"launch request store full: the outcome of {r.Id} ({Name(r.State)}, {r.ChangedAt:o}) is no longer kept; its id stays used");
+        }
+        if (_records.Count + _used.Count < MaxUsedIds && _records.Count < MaxRecords) { return; }
+        var forgettable = _used.Where(u => !_intents.ContainsKey(u.Key)).Select(u => (Id: u.Key, At: u.Value.FinishedAt, Used: true))
+            .Concat(_records.Values.Where(r => r.Finished && !_intents.ContainsKey(r.Id)).Select(r => (Id: r.Id, At: r.ChangedAt, Used: false)))
+            .OrderBy(f => f.At).ThenBy(f => f.Id, StringComparer.Ordinal).ToList();
+        for (var i = 0; _records.Count + _used.Count >= MaxUsedIds && i < forgettable.Count; i++)
+        {
+            var (id, at, isUsed) = forgettable[i];
+            if (isUsed) { _used.Remove(id); } else { _records.Remove(id); }
+            dropped.Add($"launch request store full: {id} (finished {at:o}) is forgotten; a retry of it would launch again");
+        }
+        if (_records.Count >= MaxRecords || _records.Count + _used.Count >= MaxUsedIds)
+        {
+            dropped.Add($"launch request store over its cap ({_records.Count} requests, {_used.Count} used ids): the rest are queued, launching or held; launching anyway");
+        }
     }
 
     // The change stands only once it is on disk, so memory never claims what a restart forgets.
@@ -375,6 +404,7 @@ public sealed class LaunchRequestStore
             var session = Json.Str(item, "session");
             var code = Json.Str(item, "code");
             var stateText = Json.Str(item, "state");
+            // Older records allowed a claim without a display role; keep their dedupe evidence, not new launch admission.
             var metadata = new LaunchRequest { Request = id ?? "", Claim = Field<string?>(item, "claim"),
                 EndWhenIdle = Field<bool?>(item, "endWhenIdle"), DisplayRole = Field<string?>(item, "displayRole"),
                 QueueDeadline = Field<DateTimeOffset?>(item, "queueDeadline"), FollowingDeadline = Field<DateTimeOffset?>(item, "followingDeadline") };
@@ -384,7 +414,7 @@ public sealed class LaunchRequestStore
                 || (session is not null && !IsToken(session, 128)) || (code is not null && !IsToken(code, 128))
                 || (known == LaunchRequestState.Launched) != (session is not null)
                 || (known is LaunchRequestState.Refused or LaunchRequestState.Failed) != (code is not null)
-                || LaunchProtocol.Check(metadata) is not null
+                || LaunchProtocol.Check(metadata, requireClaimDisplayRole: false) is not null
                 || !records.TryAdd(id!, new(id!, known, hash, queued, changed) { Session = session, Code = code,
                     Claim = metadata.Claim, EndWhenIdle = metadata.EndWhenIdle, DisplayRole = metadata.DisplayRole,
                     QueueDeadline = metadata.QueueDeadline, FollowingDeadline = metadata.FollowingDeadline }))
@@ -439,7 +469,7 @@ public sealed class LaunchRequestStore
                 catch (Exception bad) when (bad is FormatException or InvalidOperationException or JsonException) { return null; }
                 // While its receipt is kept, the intent's copies must be the receipt's own launcher fields.
                 var owner = id is null ? null : records.GetValueOrDefault(id);
-                if (hash is null || !IntentValid(id!, intent, hash, owner?.State == LaunchRequestState.Queued)
+                if (hash is null || !IntentValid(id!, intent, hash, owner?.State == LaunchRequestState.Queued, requireClaimDisplayRole: false)
                     || owner is not null && (owner.Claim, owner.EndWhenIdle, owner.DisplayRole, owner.QueueDeadline, owner.FollowingDeadline)
                         != (intent.Claim, intent.EndWhenIdle, intent.DisplayRole, intent.QueueDeadline, intent.FollowingDeadline)
                     || !intents.TryAdd(id!, intent))
@@ -476,17 +506,17 @@ public sealed class LaunchRequestStore
         catch (ArgumentException) { return false; }
     }
 
-    static bool IntentValid(string id, LaunchIntent i, string hash, bool queued) =>
+    static bool IntentValid(string id, LaunchIntent i, string hash, bool queued, bool requireClaimDisplayRole = true) =>
         i.Principal is { Length: > 0 and <= MaxPrincipal } && !i.Principal.Any(char.IsControl) && WellFormed(i.Principal, MaxPrincipal * 4)
         && (i.Prompt is null) == (i.Binding is null) && (i.Binding is not null) == queued
         && (i.Binding is null || i.Binding.Length <= MaxBinding && WellFormed(i.Binding, MaxBinding * 4) && Hash(i.Binding) == hash)
         && WellFormed(i.Prompt, LaunchProtocol.MaxPrompt) && WellFormed(i.Claim, int.MaxValue)
         && (i.Grant is null) == (i.Generation is null) && i.Grant != Guid.Empty && i.Generation is null or > 0
         && LaunchProtocol.Check(new LaunchRequest { Request = id, Claim = i.Claim, EndWhenIdle = i.EndWhenIdle, DisplayRole = i.DisplayRole,
-            QueueDeadline = i.QueueDeadline, FollowingDeadline = i.FollowingDeadline }) is null;
+            QueueDeadline = i.QueueDeadline, FollowingDeadline = i.FollowingDeadline }, requireClaimDisplayRole) is null;
 
     // The UTF-16 units as they are: UTF-8 would read two different lone surrogates as one U+FFFD.
-    static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(MemoryMarshal.AsBytes(text.AsSpan())));
+    public static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(MemoryMarshal.AsBytes(text.AsSpan())));
 
     // Unlike tolerant transcript timestamps, persisted dedupe evidence must name a complete instant.
     static DateTimeOffset? Time(JsonElement item, string name)

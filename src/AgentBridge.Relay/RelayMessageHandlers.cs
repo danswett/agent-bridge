@@ -16,7 +16,7 @@ public interface IRelayMessagePeer
 
 // Inert per-socket core: no startup registration, backend, capability advertisement or wire caller.
 public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessagePeer peer,
-    ILogger<RelayMessageHandlers> log, TimeProvider? time = null)
+    ILogger<RelayMessageHandlers> log, TimeProvider? time = null, RelayMessageTargetResolver? targets = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly SemaphoreSlim reconcile = new(1, 1);
@@ -43,6 +43,8 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
             else
             {
                 var session = Text(message, "session");
+                // A resolver resolves only named-host puts for now: a host-less put stays bad-request until its
+                // one-first-host binding across retries lands, so it can never be queued on two hosts.
                 if (request == Guid.Empty || host is null || string.IsNullOrWhiteSpace(session))
                 { throw new RelayQueueException("bad-request"); }
                 if (type == "message-put")
@@ -51,15 +53,43 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
                     if (string.IsNullOrWhiteSpace(principal) || capsule is null ||
                         capsule.Length > 4 * ((RelayMessageQueue.MaxCapsuleBytes + 2) / 3))
                     { throw new RelayQueueException("bad-request"); }
+                    // The resolver's session rule runs before the queue read, so a malformed session never reads storage.
+                    if (targets is not null && (NotText(message, "account") || !RelayMessageTargetResolver.IsSession(session)))
+                    { throw new RelayQueueException("bad-request"); }
+                    // A key-bound resolver needs the sender's exact pinned target key version; a malformed or
+                    // omitted pin never reads storage, not even the retry-receipt lookup below.
+                    long? keyVersion = targets is not null && message.TryGetProperty("keyVersion", out var pin)
+                        ? pin.ValueKind == JsonValueKind.Number && pin.TryGetInt64(out var pinned) && pinned > 0
+                            ? pinned : throw new RelayQueueException("bad-request")
+                        : null;
+                    if (keyVersion is null && targets is { RequiresKeyVersion: true })
+                    { throw new RelayQueueException("bad-request"); }
                     var offer = new RelayMessageQueue.Offer(request, peer.Device, principal,
                         session, Convert.FromBase64String(capsule));
-                    receipt = await queue.AcceptAsync(peer.Account, host, offer, lifetime.Token);
+                    var requested = Text(message, "account");
+                    if (targets is null) { receipt = await queue.AcceptAsync(peer.Account, host, offer, lifetime.Token); }
+                    // An identical retry returns its committed receipt before the roster is read, so an ended or
+                    // unreadable session never refuses an accepted request.
+                    else if ((requested is null || requested == peer.Account) &&
+                        await queue.BoundAsync(peer.Account, host, offer, lifetime.Token) is { } bound) { receipt = bound; }
+                    // Queue only the trusted roster's match; failures never fall back to the named host.
+                    else if (await targets.ResolveAsync(peer.Account, requested, host, session, keyVersion, lifetime.Token) is { Code: { } code })
+                    { throw new RelayQueueException(code); }
+                    else { receipt = await queue.AcceptAsync(peer.Account, host, offer, lifetime.Token); }
                 }
                 else if (type == "message-ack")
                 {
                     if (!string.Equals(host, peer.Device, StringComparison.OrdinalIgnoreCase))
                     { throw new RelayQueueException("not-target"); }
                     receipt = await queue.AcknowledgeAsync(peer.Account, peer.Device, request, session, lifetime.Token);
+                }
+                // S9: the target host's session outcome for its own bound request (O3); a malformed outcome is bad-request.
+                else if (type == "message-outcome")
+                {
+                    if (!string.Equals(host, peer.Device, StringComparison.OrdinalIgnoreCase))
+                    { throw new RelayQueueException("not-target"); }
+                    if (Text(message, "outcome") is not { } outcome) { throw new RelayQueueException("bad-request"); }
+                    receipt = await queue.OutcomeAsync(peer.Account, peer.Device, request, session, outcome, Text(message, "reason"), lifetime.Token);
                 }
                 else { throw new RelayQueueException("bad-request"); }
             }
@@ -77,6 +107,7 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
             ["state"] = receipt?.State, ["error"] = error
         };
         if (receipt?.Reason is { } reason) { result["reason"] = reason; }
+        RelayMessageQueue.AddOutcome(result, receipt);
         await peer.SendAsync(result, lifetime.Token);
     }
 
@@ -122,7 +153,7 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
                     if (queue.IsExpired(delivery)) { continue; }
                     await peer.SendAsync(new { t = "message-deliver", request = offer.Request, host = peer.Device,
                         session = offer.Session, senderHost = offer.SenderHost, principal = offer.Principal,
-                        capsule = Convert.ToBase64String(offer.Capsule) }, send.Token).WaitAsync(send.Token);
+                        capsule = Convert.ToBase64String(offer.Capsule), acceptedAt = delivery.AcceptedAt.ToUnixTimeSeconds() }, send.Token).WaitAsync(send.Token);
                 }
                 catch (Exception e) when (e is WebSocketException or IOException or TimeoutException ||
                     e is OperationCanceledException && !lifetime.IsCancellationRequested)
@@ -148,4 +179,7 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
     static string? Text(JsonElement message, string name) =>
         message.ValueKind == JsonValueKind.Object && message.TryGetProperty(name, out var value) &&
         value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    static bool NotText(JsonElement message, string name) =>
+        message.TryGetProperty(name, out var value) && value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null);
 }

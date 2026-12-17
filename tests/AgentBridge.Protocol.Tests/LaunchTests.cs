@@ -29,12 +29,20 @@ public class LaunchTests
     [Fact]
     public void A_claim_is_opaque_but_bounded_and_watch_inputs_are_strict()
     {
-        Assert.Null(LaunchProtocol.Check(Launch() with { Claim = new string('x', 200), EndWhenIdle = true }));
-        Assert.Contains("claim", LaunchProtocol.Check(Launch() with { Claim = new string('x', 201) }));
+        Assert.Null(LaunchProtocol.Check(Launch() with { Claim = new string('x', 200), DisplayRole = "builder", EndWhenIdle = true }));
+        Assert.Equal("claim must be 1 to 200 characters without control characters",
+            LaunchProtocol.Check(Launch() with { Claim = new string('x', 201), DisplayRole = "builder" }));
         foreach (var json in new[] { "{}", """{"request":"REQ","deadline":"tomorrow"}""",
             """{"request":"REQ","deadline":"2026-12-04T07:00:00Z","other":true}""",
             """{"request":"REQ","request":"REQ"}""" })
         { Assert.Throws<ArgumentException>(() => LaunchWatch.Read(JsonSerializer.Deserialize<JsonElement>(json.Replace("REQ", Uuid)))); }
+    }
+
+    [Fact]
+    public void A_claim_requires_a_display_role_but_a_display_role_needs_no_claim()
+    {
+        Assert.Equal("claim requires displayRole", LaunchProtocol.Check(Launch() with { Claim = "assigned-slice" }));
+        Assert.Null(LaunchProtocol.Check(Launch() with { DisplayRole = "builder" }));
     }
 
     [Fact]

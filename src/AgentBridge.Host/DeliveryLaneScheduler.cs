@@ -7,7 +7,7 @@ namespace AgentBridge.Host;
 internal enum DeliveryClass { Owner, System, Agent }
 internal enum LaneResult { Waiting, HandedOff, Unconfirmed }
 // Why the lane is telling anyone: a closed set, so a consumer never reads the reason text to decide (S5).
-internal enum DeliveryNoticeCause { Unknown, Overflow, LaneFull, DemotedForOwner, Unconfirmed, RevokedAuthority, TargetEnded, TooLargeToVerify }
+internal enum DeliveryNoticeCause { Unknown, Overflow, LaneFull, DemotedForOwner, Unconfirmed, RevokedAuthority, TargetEnded, TooLargeToVerify, Expired, Superseded }
 
 internal sealed record LaneNotice(string Target, DeliveryHeader Item, string Reason, DeliveryNoticeCause Cause = DeliveryNoticeCause.Unknown) { public string From => "system"; }
 
@@ -19,7 +19,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
 {
     internal TargetTypingRate TypingRate { get; } = typingRate ?? new(time);
     readonly DeliveryJournal priorities = priorityJournal ?? journal;
-    sealed record Item(DeliveryHeader Header, string Body, DeliveryClass Sender, GrantAudience? Receiver = null, string Preview = "");
+    sealed record Item(DeliveryHeader Header, string Body, DeliveryClass Sender, GrantAudience? Receiver = null, string Preview = "", string? Topic = null);
     sealed class Lanes { public readonly List<Item> Urgent = []; public readonly List<Item> Queueable = []; }
     readonly object sync = new();
     readonly Dictionary<string, Lanes> sessions = new(StringComparer.Ordinal);
@@ -41,7 +41,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
         Enqueue(session, header, body, sender, null);
 
     // Only Offer passes a grant, after the journal decided it; a caller-supplied agent "urgent" stays normal.
-    bool Enqueue(string session, DeliveryHeader header, string body, DeliveryClass sender, GrantAudience? granted, string? preview = null)
+    bool Enqueue(string session, DeliveryHeader header, string body, DeliveryClass sender, GrantAudience? granted, string? preview = null, string? topic = null)
     {
         lock (sync)
         {
@@ -58,7 +58,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
             if (!sessions.TryGetValue(session, out var lanes)) { sessions[session] = lanes = new(); }
             if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { NoteReadiness(session, (null, null), ready: true); }
             Record(session, header, body, DeliveryState.Enqueued);
-            (urgent ? lanes.Urgent : lanes.Queueable).Add(new(header, body, sender, sender == DeliveryClass.Agent ? granted : null, preview));
+            (urgent ? lanes.Urgent : lanes.Queueable).Add(new(header, body, sender, sender == DeliveryClass.Agent ? granted : null, preview, topic));
             return true;
         }
     }

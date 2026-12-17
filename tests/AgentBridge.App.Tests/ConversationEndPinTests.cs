@@ -71,42 +71,46 @@ public sealed class ConversationEndPinTests
     }
 
     [Theory, InlineData("hover"), InlineData("touch"), InlineData("press"), InlineData("pan")]
-    public void Native_anchoring_follows_a_pin_under_hover_but_yields_to_each_real_hold_and_to_UIA_retreat(string hold)
+    public void The_pin_follows_under_hover_and_yields_to_real_holds_without_switching_native_anchoring(string hold)
     {
         var view = new SessionView();
         view.Moved(200);
         view.Follow();
-        Assert.Equal(Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepLastItemInView, view.NativeMode);
+        Assert.Equal(Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepItemsInView, view.NativeMode);
         if (hold == "hover") { view.FollowState.PointerOver(7); }
         else if (hold == "touch") { view.FollowState.TouchDown(7); }
         else if (hold == "press") { view.FollowState.Pressed(7); }
         else { view.FollowState.PanStarted(); }
+        view.Scroller.ScrollableHeight = 250;
         view.Follow();
-        Assert.Equal(hold == "hover" ? Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepLastItemInView
-            : Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepItemsInView, view.NativeMode);
+        Assert.Equal(Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepItemsInView, view.NativeMode);
+        if (hold == "hover") { Assert.Equal(250, Assert.Single(view.Scroller.Targets)); }
+        else { Assert.Empty(view.Scroller.Targets); }
         if (hold == "hover") { view.FollowState.PointerLeft(7); }
         else if (hold == "touch") { view.FollowState.TouchUp(7); }
         else if (hold == "press") { view.FollowState.Released(7); }
         else { view.FollowState.PanEnded(); }
-        Assert.Equal(Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepLastItemInView, view.NativeMode);
-        view.Moved(150);
+        Assert.Equal(250, Assert.Single(view.Scroller.Targets));
+        Assert.Equal(Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepItemsInView, view.NativeMode);
+        view.Moved(250);
+        view.Moved(200);
         Assert.False(view.Pinned);
         Assert.Equal(Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepItemsInView, view.NativeMode);
     }
 
     [Fact]
-    public void Intermediate_layout_scrolling_is_not_reader_ownership_of_native_anchoring()
+    public void Intermediate_layout_scrolling_keeps_the_pin_without_enabling_native_end_anchoring()
     {
         var view = new SessionView();
         view.Moved(200);
         view.Scrolling();
         view.Follow();
         Assert.True(view.Pinned);
-        Assert.Equal(Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepLastItemInView, view.NativeMode);
+        Assert.Equal(Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepItemsInView, view.NativeMode);
     }
 
     [Fact]
-    public void Near_end_return_acquires_native_anchoring_before_bound_history_notifications()
+    public void Near_end_return_acquires_the_pin_without_switching_native_anchoring_before_history_notifications()
     {
         var view = new SessionView();
         view.PrepareHistoryForProbe();
@@ -116,11 +120,51 @@ public sealed class ConversationEndPinTests
         view.Moved(extent - 4);
         var observed = new List<bool>();
         view.ObserveHistoryForProbe(() => observed.Add(view.Pinned &&
-            view.NativeMode == Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepLastItemInView));
+            view.NativeMode == Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepItemsInView));
         view.AppendHistoryForProbe();
         view.DrainForProbe();
         Assert.NotEmpty(observed);
         Assert.All(observed, pinned => Assert.True(pinned));
+    }
+
+    [Fact]
+    public void A_width_change_restores_the_reading_block_after_native_layout_already_moved_the_offset()
+    {
+        var view = new SessionView();
+        view.ReleasePin();
+        view.TakeAnchorForProbe(-10);
+        view.Scroller.VerticalOffset = 130;
+        view.BlockTopForProbe = 20;
+        view.LaidOutForProbe(widthChanged: true);
+        Assert.Equal(160, Assert.Single(view.Scroller.Targets));
+    }
+
+    [Fact]
+    public void A_width_anchor_waits_for_an_inflight_correction_before_consuming_the_reflow()
+    {
+        var view = new SessionView();
+        view.ReleasePin();
+        view.TakeAnchorForProbe(-10);
+        view.AnchorForProbe(120);
+        view.Scroller.Targets.Clear();
+        view.BlockTopForProbe = 20;
+        Assert.False(view.TryWidthAnchorForProbe());
+        Assert.Empty(view.Scroller.Targets);
+        view.Moved(120);
+        Assert.True(view.TryWidthAnchorForProbe());
+        Assert.Equal(150, Assert.Single(view.Scroller.Targets));
+    }
+
+    [Theory, InlineData("pan"), InlineData("scroll"), InlineData("key")]
+    public void A_deferred_width_anchor_does_not_override_active_reader_navigation(string gesture)
+    {
+        var view = new SessionView();
+        view.ReleasePin();
+        view.TakeAnchorForProbe(-10);
+        view.BlockTopForProbe = 20;
+        view.GestureForProbe(gesture);
+        view.LaidOutForProbe(widthChanged: true);
+        Assert.Empty(view.Scroller.Targets);
     }
 
     [Theory, InlineData(1), InlineData(2), InlineData(3), InlineData(4), InlineData(5), InlineData(6), InlineData(7), InlineData(8), InlineData(11), InlineData(299)]

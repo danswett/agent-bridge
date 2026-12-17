@@ -22,22 +22,21 @@ namespace AgentBridge.Host;
 // of it. serve reads it when it starts: restart it to apply a change.
 public static class ConfigCommands
 {
-    static readonly JsonSerializerOptions Pretty = new() { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    internal static readonly JsonSerializerOptions Pretty = new() { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     // Settable keys, by dotted path. Anything else is refused, so a typo is never written.
     static readonly string[] Keys =
     [
         "permissions.remoteApproval", "permissions.trustedPeers", "permissions.remoteManage", "permissions.escapedApproval", "permissions.escapedApprovalDevices", "permissions.phoneSignIn", "push.enabled", "delivery.readOnly",
         "sessions.restoreOnStart", "fleet.share", "load.enabled",
-        "agents.fleetRoleLaunch",
+        "agents.fleetRoleLaunch", "agents.headless.copilot",
         "launch.enabled", "launch.hiddenConsole", "launch.defaultWorkspace", "launch.defaultAgent", "launch.permissions",
         "launch.worktrees.root", "launch.worktrees.limit", "launch.worktrees.idleHours",
         "launch.profiles", "launch.defaultProfile", "launch.resumeCount", "launch.remoteFolderTrust", "launch.remoteFolderTrustDevices",
-        "homeAssistant.baseUrl", "homeAssistant.dashboardUrlPath", "homeAssistant.detailedActivity",
-        "homeAssistant.machineName", "homeAssistant.disposable", "homeAssistant.agentUserIds",
+        "launch.queue.maxQueued", "launch.queue.waitSeconds",
         "usage.publish", "usage.intervalSeconds", "usage.idleIntervalSeconds", "usage.copilotAccounts",
-        "devBox.keepAwake", "devBox.intervalMinutes",
-        "agentMessaging.remote", "agentMessaging.scope", "agentMessaging.allowAllTargets", "agentMessaging.allowAllTargetSessions", "agentMessaging.allowAllLaunchedTargets", "agentMessaging.laneDelivery", "agentMessaging.claudeBusyQueue",         "security.roster", "messageDelivery.mailbox", "messageDelivery.ttlMinutes",
+        "devBox.keepAwake", "devBox.intervalMinutes", "mcp.shim",
+        "agentMessaging.remote", "agentMessaging.scope", "agentMessaging.allowAllTargets", "agentMessaging.allowAllTargetSessions", "agentMessaging.allowAllLaunchedTargets", "agentMessaging.laneDelivery", "agentMessaging.claudeBusyQueue", "agentMessaging.copilotBusyQueue", "security.roster", "messageDelivery.mailbox", "messageDelivery.ttlMinutes",
     ];
 
     static readonly string[] AgentKeys = ["path", "model", "effort", "context", "models", "efforts", "contexts", "extraArgs"];
@@ -145,7 +144,7 @@ public static class ConfigCommands
         };
         if (refusal is not null) { error.WriteLine(refusal); return 1; }
         output.WriteLine($"Approved {added.Path} as '{added.Label}' for launching sessions from your devices{(isolate ? "; each new session starts in a git worktree of its own" : "")}.");
-        output.WriteLine("Restart agent-bridge-host serve to apply it.");
+        output.WriteLine("The running host applies it to the next launch.");
         return 0;
     }
 
@@ -172,28 +171,30 @@ public static class ConfigCommands
         }
         if (removed == 0) { error.WriteLine($"no approved workspace is labelled or found at '{which}'"); return 1; }
         if (!Save(path, root, error)) { return 1; }
-        output.WriteLine($"Removed {removed} workspace(s). Restart agent-bridge-host serve to apply it.");
+        output.WriteLine($"Removed {removed} workspace(s). The running host applies it to the next launch.");
         return 0;
     }
 
     static int Set(string path, string key, string? value, TextWriter output, TextWriter error, bool connectionControl = false)
     {
-        if (key == "homeAssistant.enabled" && !connectionControl)
-        {
-            error.WriteLine("Use agent-bridge-host ha off or agent-bridge-host ha on for the audited connection control.");
-            return 2;
-        }
         var parts = key.Split('.');
         var known = connectionControl && key == "homeAssistant.enabled" || Keys.Contains(key, StringComparer.Ordinal)
             || (parts.Length == 4 && parts[0] == "launch" && parts[1] == "agents" && Delivery.Launch.Launchers.Find(parts[2]) is not null && AgentKeys.Contains(parts[3]));
         if (!known)
         {
-            error.WriteLine($"'{key}' is not a setting. Settings: {string.Join(", ", Keys)}, launch.agents.<agency|copilot|claude|codex>.<{string.Join("|", AgentKeys)}>; workspaces are changed with agent-bridge-host workspace, and the Home Assistant token with agent-bridge-host ha token set");
+            error.WriteLine($"'{key}' is not a setting. Settings: {string.Join(", ", Keys)}, launch.agents.<agency|copilot|claude|codex>.<{string.Join("|", AgentKeys)}>; workspaces are changed with agent-bridge-host workspace");
             return 2;
         }
         using var held = HostConfigFile.Lock(Path.GetDirectoryName(path)!);
         var root = Read(path);
         var parent = root;
+        // agents: null is a person turning agents off; a set under it would quietly replace that with a
+        // section that reads as on (restrictions unstated), so it is refused like any malformed section.
+        if (parts[0] == "agents" && root.ContainsKey("agents") && root["agents"] is null)
+        {
+            error.WriteLine("agents is stated null (agents off); remove or fix it first");
+            return 1;
+        }
         foreach (var p in parts[..^1]) { parent = Object(parent, p); }
         if (value is null) { parent.Remove(parts[^1]); }
         else
@@ -204,7 +205,8 @@ public static class ConfigCommands
             parent[parts[^1]] = node;
         }
         if (!Save(path, root, error)) { return 1; }
-        output.WriteLine($"{(value is null ? "Unset" : "Set")} {key}." + (key.StartsWith("agentMessaging.", StringComparison.Ordinal) ? " It applies from the next message; no restart is needed." : " Restart agent-bridge-host serve to apply it."));
+        output.WriteLine($"{(value is null ? "Unset" : "Set")} {key}." + (key.StartsWith("agentMessaging.", StringComparison.Ordinal) ? " It applies from the next message; no restart is needed."
+            : key == "agents.headless.copilot" ? " It applies from the next launch; no restart is needed." : " Restart agent-bridge-host serve to apply it."));
         return 0;
     }
 
@@ -240,11 +242,7 @@ public static class ConfigCommands
             return false;
         }
         var temp = Path.Combine(folder, $".{HostSettings.FileName}.{Guid.NewGuid():N}.tmp");
-        try
-        {
-            File.WriteAllText(temp, text);
-            File.Move(temp, path, overwrite: true);
-        }
+        try { DurableText.Replace(temp, path, text); }
         finally { File.Delete(temp); }
         return true;
     }

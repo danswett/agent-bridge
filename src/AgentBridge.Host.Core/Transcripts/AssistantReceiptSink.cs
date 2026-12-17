@@ -12,7 +12,7 @@ internal sealed class AssistantReceiptSink(string session, AssistantMessageJourn
     bool _indexKnown;
     bool _failed;
 
-    public void Reset() { _observed.Clear(); (_turnIndex, _record, _complete, _indexKnown) = (-1, null, true, true); parser.Reset(); }
+    public void Reset() { journal.BeginReplay(session); _observed.Clear(); (_turnIndex, _record, _complete, _indexKnown) = (-1, null, true, true); parser.Reset(); }
 
     public void Record(TranscriptRecord record) { _record = record; parser.Record(record); }
     public void Parse(ReadOnlyMemory<byte> line) { Observe(line); parser.Parse(line); }
@@ -57,6 +57,8 @@ internal sealed class AssistantReceiptSink(string session, AssistantMessageJourn
 
     public void Finish(TailOutcome outcome)
     {
+        // Only a complete pass is verified; any other read ends the pass so its receipts can compact.
+        if (_failed || !_complete || outcome != TailOutcome.Restarted) { journal.EndReplay(session); }
         if (_failed || outcome is not (TailOutcome.Restarted or TailOutcome.Appended)) { return; }
         try
         {

@@ -29,6 +29,7 @@ sealed class Catalog
             suite.Platforms ??= [];
             suite.Triggers ??= [];
             suite.TierJobs ??= [];
+            suite.ScheduleAfterMerge ??= [];
             suite.Project = suite.Project is null ? null : RepoPath.Normalize(suite.Project);
             suite.Builds = suite.Builds is null ? null : RepoPath.Normalize(suite.Builds);
         }
@@ -113,6 +114,8 @@ sealed class Catalog
             }
             else if (suite.TierJobs.Count > 0)
                 Tier("names tier_jobs but isn't tier post-merge");
+            foreach (var job in suite.ScheduleAfterMerge.Where(j => !InWhere(suite, j)))
+                Add(suite, $"names schedule_after_merge job '{job}', which isn't a ci.yml job in its where");
             // The two lanes (S2, #4104): ci.yml's jobs are the FAST lane, full.yml's the FULL lane, which never gates a merge.
             void LaneProblem(string message) => problems.Add(new("lane", $"suite {suite.Id} {message}"));
             var wheres = string.IsNullOrWhiteSpace(suite.Where) ? [] : Completeness.ParseWhere(suite.Where).ToList();
@@ -131,7 +134,7 @@ sealed class Catalog
     static readonly string[] Tiers = ["blocking", PostMerge];
     static readonly string[] Lanes = ["fast", FullLane.Name];
 
-    static bool InWhere(Suite suite, string job) => !string.IsNullOrWhiteSpace(suite.Where)
+    static bool InWhere(Suite suite, string job) => !string.IsNullOrWhiteSpace(job) && !string.IsNullOrWhiteSpace(suite.Where)
         && Completeness.ParseWhere(suite.Where).Any(w => w.File == "ci.yml" && w.Jobs.Contains(job.Split(" (")[0], StringComparer.Ordinal));
 
     /// <summary>
@@ -140,6 +143,9 @@ sealed class Catalog
     /// </summary>
     public IReadOnlySet<string> PostMergeJobs() => Suites.Where(s => s.Tier == PostMerge)
         .SelectMany(s => s.TierJobs.Where(j => InWhere(s, j))).ToHashSet(StringComparer.Ordinal);
+
+    public IReadOnlySet<string> ScheduledPostMergeJobs() => PostMergeJobs()
+        .Concat(Suites.SelectMany(s => s.ScheduleAfterMerge.Where(j => InWhere(s, j)))).ToHashSet(StringComparer.Ordinal);
 }
 
 sealed class Suite
@@ -165,6 +171,7 @@ sealed class Suite
     /// <summary>blocking (when absent) or post-merge, for exactly the <see cref="TierJobs"/> named.</summary>
     public string? Tier { get; set; }
     public List<string> TierJobs { get; set; } = [];
+    public List<string> ScheduleAfterMerge { get; set; } = [];
     /// <summary>fast (when absent: ci.yml, the merge gate) or full (full.yml, which never gates a merge), S2, #4104.</summary>
     public string? Lane { get; set; }
 

@@ -4,10 +4,19 @@ namespace AgentBridge.Quality.Tests;
 
 public sealed class ReleaseNotesWorkflowTests
 {
+    [Fact]
+    public void Package_notes_no_longer_depend_on_a_legacy_script_or_its_regression_callers()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        Assert.False(File.Exists(Path.Combine(root, "build", "release-notes.ps1")));
+        Assert.DoesNotContain("release-notes.ps1",
+            File.ReadAllText(Path.Combine(root, "build", "test-publish-prerelease.ps1")));
+    }
+
     [Theory]
     [InlineData("app-full.yml", "app")]
     [InlineData("app-full.yml", "sign")]
-    [InlineData("ci.yml", "app")]
+    [InlineData("ci.yml", "app-pack")]
     [InlineData("ci.yml", "sign")]
     public void Packaging_gathers_and_renders_the_same_pinned_snapshot_before_using_notes(string workflow, string job)
     {
@@ -35,7 +44,7 @@ public sealed class ReleaseNotesWorkflowTests
     [Theory]
     [InlineData("app-full.yml", "app")]
     [InlineData("app-full.yml", "sign")]
-    [InlineData("ci.yml", "app")]
+    [InlineData("ci.yml", "app-pack")]
     [InlineData("ci.yml", "sign")]
     public void The_native_tool_is_built_before_notes_with_the_same_signing_admission(string workflow, string job)
     {

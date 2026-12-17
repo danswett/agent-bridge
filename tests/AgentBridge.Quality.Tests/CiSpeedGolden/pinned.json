@@ -1,0 +1,5 @@
+{
+  "summary": "ci-speed main push, last 2 runs (0 success, 1 red, 0 cancelled left out, 1 running left out, 1 re-run(s): their gate-from-created includes the earlier attempt): merge gate from created median 21 p90 21 min; from started median 19 p90 19 min; full run median 28 p90 28 min; gate queue median 3 p90 3 min; red 100%; red per PT day: 2026-11-23 100%; gate jobs: product, quality-gate",
+  "runsCsv": "\"run_id\",\"created_at\",\"day\",\"conclusion\",\"attempt\",\"gate_jobs\",\"gate_names\",\"gate_from_created_min\",\"gate_from_started_min\",\"full_min\",\"queue_min\"\n\"1\",\"2026-11-24T07:59:00Z\",\"2026-11-23\",\"failure\",\"2\",\"2\",\"product|quality-gate\",\"21\",\"19\",\"28\",\"3\"\n",
+  "daysCsv": "\"day\",\"success\",\"red\",\"red_pct\"\n\"2026-11-23\",\"0\",\"1\",\"100\"\n"
+}
