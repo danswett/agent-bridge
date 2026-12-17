@@ -317,6 +317,26 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.True(seen?.Headless);
     }
 
+    // Review of #8093 (P1): the request the grant path builds went on through AgentLaunchRequestCheck, whose list of fields had no
+    // "plan", so every Plan-mode fleet or MCP launch was refused as an unsupported field. Through the pipe, as a launch really goes.
+    [Fact]
+    public async Task An_ungranted_headless_codex_launch_in_plan_mode_reaches_the_launcher_as_plan()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        // Headless Codex is launched with allowAll, which the machine must have opted into for an ungranted launch.
+        var path = Path.Combine(folder, HostSettings.FileName);
+        File.WriteAllText(path, File.ReadAllText(path).Replace("\"permissions\":\"ask\"", "\"permissions\":\"ask\",\"allowAllLaunch\":true"));
+        launcher.RegisteredSession = Guid.NewGuid().ToString("D");
+        var pipe = Open(grantKey: key, grantOnly: true, source: source);
+        RegistrationEvidence(pipe, source);
+        LaunchRequest? seen = null;
+        launcher.BeforeTerminal = (r, _, _) => seen = r;
+        var input = Ungranted("allowAll").Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { Agent = "codex", Headless = true, Plan = true };
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
+        Assert.Equal((1, true, true, "codex", LaunchOutcome.Started), (launcher.Launches, seen?.Headless, seen?.Plan, seen?.Agent, receipt.Result.Outcome));
+    }
+
     // X4 (K4): a fleet worker may be a headless Codex session, and its Plan mode reaches the launch service only when asked for.
     // (Asked of the request the grant path builds: this fixture's host offers no Codex to launch end to end.)
     [Theory]
@@ -2814,7 +2834,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         public Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => Task.FromResult(new LaunchOptions
         { Agents = [new() { Id = "claude", Label = "Claude", Kind = AgentKind.Claude, Models = ["small"], Efforts = ["medium"], Contexts = ["default"] },
             new() { Id = "agency", Label = "Agency", Kind = AgentKind.Copilot, Profiles = ["allowed"] },
-            new() { Id = "copilot", Label = "Copilot", Kind = AgentKind.Copilot }],
+            new() { Id = "copilot", Label = "Copilot", Kind = AgentKind.Copilot }, new() { Id = "codex", Label = "Codex", Kind = AgentKind.Codex }],
             Workspaces = [new() { Label = "App", Path = "unused", Isolate = true }], Defaults = new() { Permissions = "ask" } });
         public Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
             Func<string?> dispatch, CancellationToken cancellationToken = default)
