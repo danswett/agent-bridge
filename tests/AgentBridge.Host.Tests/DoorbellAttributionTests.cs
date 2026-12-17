@@ -21,6 +21,22 @@ public sealed class DoorbellAttributionTests
             return keys;
         }
         public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter) { var fenced = enter(); return own == true ? fenced : own; } // a refusal after its fence passed
+        public (int Pid, long StartedAt)? Cleared;
+        public bool? ClearOwn(string session, string text, Func<bool> clear, (int Pid, long StartedAt)? incarnation = null) { Cleared = incarnation; return clear() ? own : false; }
+    }
+
+    // Chief S54 P0: the production wrapper hands a clear of the host's own stranded words to the composer, its fence and incarnation intact.
+    [Fact]
+    public void A_clear_of_its_own_words_reaches_the_composer_and_arms_nothing()
+    {
+        var drivers = new SessionDrivers(); var d = drivers.For(S);
+        d.Observe(At(1, SessionStatus.Idle, "the person's earlier words"), Fixture.T0, drivers.Arm);
+        var inner = new Inner(DoorbellKeys.Submitted);
+        var composer = new AttributedDoorbellComposer(inner, drivers, TimeProvider.System);
+        Assert.True(composer.ClearOwn(S, Ring, () => true, (42, 7)));
+        Assert.Equal((42, 7L), inner.Cleared);
+        Assert.False(composer.ClearOwn(S, Ring, () => false));
+        Assert.Equal(((DriverKind?, string?))(null, null), d.Shown);
     }
 
     static Session At(int turns, SessionStatus status, string message) => new()

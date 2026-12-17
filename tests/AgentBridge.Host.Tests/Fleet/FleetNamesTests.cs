@@ -257,11 +257,14 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
         public TaskCompletionSource Closing { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task Closed => Closing.Task;
         readonly System.Threading.Channels.Channel<Session> sessions = System.Threading.Channels.Channel.CreateUnbounded<Session>();
+        // Every session event is queued, and an upsert from before a change can still be ahead of it (#7736): skip to the
+        // expected title, failing if it does not arrive in 10 s.
         public async Task ReadSession(string? title)
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            var session = await sessions.Reader.ReadAsync(timeout.Token);
-            Assert.Equal(title, session.DisplayTitle);
+            var last = "(no event)";
+            try { while ((last = (await sessions.Reader.ReadAsync(timeout.Token)).DisplayTitle) != title) { } }
+            catch (OperationCanceledException) { Assert.Fail($"no session event titled {title ?? "(none)"} in 10 s; the last was {last ?? "(none)"}"); }
         }
         public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default)
         {

@@ -151,7 +151,7 @@ static class PublishPendingCommand
         return $"re-ran run {number}'s publish job for v{version}";
     }
 
-    // With AB_CI_RELEASE_TRAIN on, the release dispatch of main's head (release=train) once the newest release is TrainInterval
+    // With AB_CI_RELEASE_TRAIN on, the release dispatch of main's head (release=train, use_ab_ci: on the release pool) once the newest release is TrainInterval
     // old, when that head would pass the plan job's guard: its R0 (the workflow's push run) and R1 (Full <sha>) green, the latest
     // finished daily ring not red, the head not the latest release, and no release run going. The guard checks all of it again,
     // so this only spares a refused run. One train per head: one whose plan passed the guard and then failed waits for main's next
@@ -211,9 +211,18 @@ static class PublishPendingCommand
         var r1State = r1.ValueKind == JsonValueKind.Undefined ? "none" : Equal(Text(r1, "status"), "completed") ? Text(r1, "conclusion") : Text(r1, "status");
         if (!Equal(r1State, "success")) return $"main's head {head}: R1 (Full {head}) is {r1State}; the train waits for a head R0 and R1 passed";
         var daily = Read($"{root}/actions/workflows/{workflow}/runs?branch=main&event=schedule&status=completed&per_page=1",
-            ".workflow_runs[] | {conclusion}", "the daily ring");
+            ".workflow_runs[] | {id, conclusion}", "the daily ring");
         if (daily.Length > 0 && Text(daily[0], "conclusion") is var ring && (Equal(ring, "failure") || Equal(ring, "timed_out")))
-            return $"the latest daily whole ring is {ring}; the train waits for it to pass";
+        {
+            // The permanent win-arm64 waiver (#2454): a daily ring red only on those legs isn't red (Dec 15: one
+            // app-installer (win-arm64) failure held the train 20 hours). The plan guard reads it the same way.
+            var failed = Equal(ring, "failure")
+                ? Read($"{root}/actions/runs/{Number(daily[0], "id")}/jobs?filter=latest&per_page=100", ".jobs[] | {name, conclusion}", "the daily ring's jobs", true)
+                    .Where(j => Equal(Text(j, "conclusion"), "failure") || Equal(Text(j, "conclusion"), "timed_out")).Select(j => Text(j, "name")).ToList()
+                : [];
+            if (failed.Count == 0 || failed.Any(name => !Arm64Waiver.Waivable.Contains(name, StringComparer.Ordinal)))
+                return $"the latest daily whole ring is {ring}; the train waits for it to pass";
+        }
         var latest = releases.Select(r => Text(r, "tag_name")).Where(tag => Regex.IsMatch(tag, @"\Av\d+\.\d+\.\d+\z"))
             .OrderByDescending(tag => Version.Parse(tag[1..])).FirstOrDefault();
         if (latest is not null)
@@ -221,7 +230,7 @@ static class PublishPendingCommand
             var released = Call(["api", $"{root}/commits/{latest}", "--jq", ".sha"], $"couldn't read {latest}'s commit").Trim();
             if (released == head) return $"{head} is released already as {latest}";
         }
-        Call(["api", "-X", "POST", $"{root}/actions/workflows/{workflow}/dispatches", "-f", "ref=main", "-f", "inputs[release]=train"],
+        Call(["api", "-X", "POST", $"{root}/actions/workflows/{workflow}/dispatches", "-f", "ref=main", "-f", "inputs[release]=train", "-f", "inputs[use_ab_ci]=true"],
             "dispatching the release train failed");
         return $"dispatched the release train for main's head {head} (R0 and R1 green; newest release {newest?.Tag ?? "none"})";
     }

@@ -51,6 +51,70 @@ public sealed class MachineHealthTests
         Assert.Null(health.Fresh(Start.AddSeconds(61)));
     }
 
+    // The Fleet page (owner, Dec 15): view only as a fixed code, and a discovery hold as "held" with since, never its reasons.
+    [Theory]
+    [InlineData("""{"viewOnly":{"value":"config","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"viewOnly":{"value":"agent-ha-bridge","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"viewOnly":{"value":"launch-off","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"discoveryHeld":{"value":"held","since":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"discoveryHeld":{"value":"an unrecognised copilot process (pid 4)","since":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"discoveryHeld":{"value":"held","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    public void View_only_and_a_discovery_hold_ride_health_in_fixed_words(string json, bool accepted)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var health = MachineHealth.Read(doc.RootElement);
+        Assert.Equal(accepted, health is not null);
+        if (!accepted) { return; }
+        Assert.True(health!.ViewOnly is not null || health.DiscoveryHeld is { Value: "held" });
+        Assert.NotNull(health.Fresh(Start));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+    }
+
+    // The roster's own performance rides health as a band word only (owner, Dec 15): never a count, percentile or cause.
+    [Theory]
+    [InlineData("""{"value":"ok","observedAt":"2026-12-01T12:00:00Z"}""", true)]
+    [InlineData("""{"value":"degraded","observedAt":"2026-12-01T12:00:00Z"}""", true)]
+    [InlineData("""{"value":"poor","observedAt":"2026-12-01T12:00:00Z"}""", true)]
+    [InlineData("""{"value":"good","observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"value":3,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"value":"ok","reads":120,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"reads":120,"readMiss":3,"refused":1,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    public void Roster_stats_ride_health_as_a_band_word_only(string stats, bool accepted)
+    {
+        using var doc = JsonDocument.Parse($$"""{"rosterStats":{{stats}}}""");
+        var health = MachineHealth.Read(doc.RootElement);
+        Assert.Equal(accepted, health is not null);
+        if (!accepted) { return; }
+        Assert.NotNull(health!.RosterStats);
+        Assert.NotNull(health.Fresh(Start));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+        var again = MachineHealth.Read(JsonSerializer.SerializeToElement(health, ProtocolJson.Options));
+        Assert.Equal(health.RosterStats, again!.RosterStats);
+    }
+
+    // The health band (ui.md §6.6.1): a fixed word and the measurement state with its time, never a figure; stale or unavailable is
+    // always not-measured, and only an unavailable reading has no measuredAt.
+    [Theory]
+    [InlineData("""{"load":{"value":"tight","state":"fresh","measuredAt":"2026-12-01T11:59:58Z","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"load":{"value":"not-measured","state":"stale","measuredAt":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"load":{"value":"not-measured","state":"unavailable","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"load":{"value":"full","state":"stale","measuredAt":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"healthy","state":"fresh","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"not-measured","state":"unavailable","measuredAt":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"busy","state":"fresh","measuredAt":"2026-12-01T11:59:58Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"full","state":"fresh","measuredAt":"2026-12-01T11:59:58Z","observedAt":"2026-12-01T12:00:00Z","cpu":97}}""", false)]
+    public void The_health_band_rides_health_as_a_word_and_a_state_never_a_figure(string json, bool accepted)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var health = MachineHealth.Read(doc.RootElement);
+        Assert.Equal(accepted, health is not null);
+        if (!accepted) { return; }
+        Assert.Equal(health!.Load!.State == "unavailable", health.Load.MeasuredAt is null);
+        Assert.Equal(health, MachineHealth.Read(JsonSerializer.SerializeToElement(health, ProtocolJson.Options)));
+        Assert.NotNull(health.Fresh(Start));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+    }
+
     public MachineHealthTests()
     {
         world.Genesis("P");

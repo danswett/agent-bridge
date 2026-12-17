@@ -78,8 +78,10 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
                 _ = SendRaisedAsync(ct);
                 return null;
             }
-            // The host refusing the call itself is its answer, not a connection lost: waiting would wait on a connection still there.
-            catch (AgentBridge.Local.LocalRefusedException refused) { return refused.Message is { Length: > 0 } why ? why : "refused"; }
+            // The host refusing the call itself is its answer, not a connection lost: waiting would wait on a connection still there. The
+            // naming call (LocalClient.CallAsync) says so as HostErrorException; a pipe-level refusal as LocalRefusedException.
+            catch (Exception refused) when (refused is AgentBridge.Local.LocalRefusedException or HostErrorException)
+            { return refused.Message is { Length: > 0 } why ? why : "refused"; }
             catch (Exception e) when (e is IOException or ObjectDisposedException && !ct.IsCancellationRequested)
             {
                 log($"keeper: the host's connection went while naming the session ({e.GetType().Name}); waiting for the next one");
