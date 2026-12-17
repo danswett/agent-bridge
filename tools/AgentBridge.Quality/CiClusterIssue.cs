@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -7,7 +8,7 @@ namespace AgentBridge.Quality;
 
 /// <summary>
 /// The CI cluster detector's issues, slice C1b (quality/README.md §5, "CI clusters"). Each cluster gets one open issue
-/// "CI cluster: TEST", found again by exact title among the open <c>ci-cluster</c> issues so it's never duplicated, labelled
+/// "CI cluster: TEST", found again by exact title and marker among the bot's open <c>ci-cluster</c> issues so it's never duplicated, labelled
 /// <c>ci-cluster</c> and by class (<c>pr-local</c>, <c>needs-triage</c> or <c>fixes-main</c>), and each clustered pull
 /// request one comment pointing at it, marked so it's edited or left alone, never posted twice. A marked issue whose test
 /// no armed pull request failed in the last 3 h closes, but only after a complete read. Nothing is rerun and no one is
@@ -18,13 +19,16 @@ static partial class CiClusterIssue
     internal const string Prefix = "CI cluster: ", Bot = "github-actions[bot]";
     internal const int CloseHours = 3, MaxRows = 50;
     static readonly string[] ClassLabels = ["pr-local", "needs-triage", "fixes-main"];
-    const string IssueQuery = ".[] | select(.pull_request == null) | {number, title, body, labels: [.labels[].name]} | @json";
+    const string IssueQuery = ".[] | select(.pull_request == null and .user.login == \"" + Bot + "\") | {number, title, body, labels: [.labels[].name]} | @json";
     const string CommentQuery = ".[] | select(.user.login == \"" + Bot + "\" and ((.body // \"\") | startswith(\"<!-- ci-cluster:\"))) | {id, body} | @json";
     sealed record Issue(int Number, string Title, string? Body, string[] Labels);
     sealed record Comment(long Id, string Body);
 
-    internal static string Title(string test) => Prefix + CiClusterTrx.Plain(test);
-    internal static string Marker(string test) => $"<!-- ci-cluster:{UnsafePattern().Replace(test.Length > 200 ? test[..200] : test, "_")} -->";
+    internal static string Title(string test) => Prefix + CiClusterTrx.Plain(test) is var t && t.Length > 256 ? t[..255] + "…" : t;
+    // The raw name's hash keeps names that sanitise or truncate alike apart.
+    internal static string Marker(string test) => $"<!-- ci-cluster:{UnsafePattern().Replace(test.Length > 200 ? test[..200] : test, "_")}:"
+        + $"{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(test)))[..12]} -->";
+    static bool Marks(Issue i, string marker) => (i.Body ?? "").StartsWith(marker + "\n", StringComparison.Ordinal);
     static string Label(string cls) => cls switch { "PR-LOCAL" => "pr-local", "MAIN-RED" => "fixes-main", _ => "needs-triage" };
 
     static IEnumerable<T> Lines<T>(string jq) =>
@@ -55,7 +59,7 @@ static partial class CiClusterIssue
             var (title, body) = (Title(c.Test), Body(c, s, hours));
             string[] labels = ["ci-cluster", Label(c.Class)];
             int number;
-            if (open.FirstOrDefault(i => i.Title == title) is { } issue)
+            if (open.FirstOrDefault(i => i.Title == title && Marks(i, Marker(c.Test))) is { } issue)
             {
                 number = issue.Number;
                 string[] wanted = [.. issue.Labels.Except(ClassLabels, StringComparer.Ordinal).Union(labels, StringComparer.Ordinal)];
@@ -84,8 +88,8 @@ static partial class CiClusterIssue
         // A shorter window can't show 3 h without a failure, and an incomplete read could have missed one.
         if (hours >= CloseHours && complete)
         {
-            var failing = s.Failing.Select(Title).ToHashSet(StringComparer.Ordinal);
-            foreach (var issue in open.Where(i => i.Title.StartsWith(Prefix, StringComparison.Ordinal) && (i.Body ?? "").StartsWith("<!-- ci-cluster:", StringComparison.Ordinal) && !failing.Contains(i.Title)))
+            var failing = s.Failing.Select(Marker).ToList();
+            foreach (var issue in open.Where(i => i.Title.StartsWith(Prefix, StringComparison.Ordinal) && (i.Body ?? "").StartsWith("<!-- ci-cluster:", StringComparison.Ordinal) && !failing.Any(m => Marks(i, m))))
                 Write($"close issue #{issue.Number} {issue.Title}: no armed pull request failed it in {hours} h",
                     "api", "-X", "PATCH", $"repos/{s.Repository}/issues/{issue.Number}", "-f", "state=closed", "-f", "state_reason=completed");
         }

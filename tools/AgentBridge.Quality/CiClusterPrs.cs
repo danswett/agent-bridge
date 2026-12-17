@@ -159,7 +159,9 @@ static partial class CiClusterPrs
                 if (!lists.TryGetValue(f.Run, out var list)) lists[f.Run] = list = Artifacts(s.Gh("api", $"repos/{s.Repository}/actions/runs/{f.Run}/artifacts?per_page=100"));
                 var artifact = $"test-hang-{f.Os}-{f.Shard}";
                 var lines = new Dictionary<string, string>(StringComparer.Ordinal);
-                if (!list.TryGetValue(artifact, out var a) || s.Read(a, $"PR #{f.Pr} run {f.Run} {artifact}", main: false, firstLines: lines) is not { } results) continue;
+                // A failed shard with no artifact names no tests, so it's unread coverage: it blocks closing an issue.
+                if (!list.TryGetValue(artifact, out var a)) { s.Incomplete.Add($"PR #{f.Pr} run {f.Run} has no {artifact}"); continue; }
+                if (s.Read(a, $"PR #{f.Pr} run {f.Run} {artifact}", main: false, firstLines: lines) is not { } results) continue;
                 foreach (var test in results.Where(r => r.Value == "Failed").Select(r => r.Key))
                 {
                     named.Add((f, test));

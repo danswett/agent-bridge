@@ -10,6 +10,8 @@ public sealed class CiClusterIssueTests
     static string[] Fields(IReadOnlyList<string> write, string key) =>
         [.. write.Where(a => a.StartsWith(key + "=", StringComparison.Ordinal)).Select(a => a[(key.Length + 1)..])];
 
+    static string M(string test) => CiClusterIssue.Marker(test);
+
     static string Lines(params object[] items) => string.Join('\n', items.Select(i => JsonSerializer.Serialize(i)));
 
     /// <summary>Two armed PRs failing T.X, main green before them: PR-LOCAL, with PR 1's artifact giving a failure message.</summary>
@@ -34,11 +36,11 @@ public sealed class CiClusterIssueTests
         Assert.Equal(["CI cluster: T.X"], Fields(open, "title"));
         Assert.Equal(["ci-cluster", "pr-local"], Fields(open, "labels[]"));
         var body = Fields(open, "body").Single();
-        Assert.StartsWith("<!-- ci-cluster:T.X -->\n**T.X** failed on 2 auto-merge-armed pull requests' product shards in the last 3 h. Class: **PR-LOCAL**", body, StringComparison.Ordinal);
+        Assert.StartsWith(M("T.X") + "\n**T.X** failed on 2 auto-merge-armed pull requests' product shards in the last 3 h. Class: **PR-LOCAL**", body, StringComparison.Ordinal);
         Assert.Contains("| #2 | b2 | [run 200 (ubuntu-latest 1)](https://github.com/o/r/actions/runs/200/job/2000) | not recorded |", body, StringComparison.Ordinal);
         Assert.Contains("| #1 | b1 | [run 100 (ubuntu-latest 1)](https://github.com/o/r/actions/runs/100/job/1000) | src/A.cs:12 names a machine |", body, StringComparison.Ordinal);
         Assert.Equal([$"repos/{Repo}/issues/2/comments", $"repos/{Repo}/issues/1/comments"], f.Writes.Skip(1).Select(w => w[3]));
-        Assert.All(f.Writes.Skip(1), w => Assert.Equal("<!-- ci-cluster:T.X -->\nCI cluster: **T.X** is failing on this and other auto-merge-armed pull requests (PR-LOCAL); see #77.",
+        Assert.All(f.Writes.Skip(1), w => Assert.Equal(M("T.X") + "\nCI cluster: **T.X** is failing on this and other auto-merge-armed pull requests (PR-LOCAL); see #77.",
             Fields(w, "body").Single()));
         Assert.Contains("ci-cluster: open issue CI cluster: T.X (ci-cluster, pr-local).", output, StringComparison.Ordinal);
         Assert.Contains("- comment on PR #1", f.Summary, StringComparison.Ordinal);
@@ -57,8 +59,8 @@ public sealed class CiClusterIssueTests
         var f = new CiClusterFixture();
         f.Prs(f.Failed(1, ["T.X"]), f.Failed(2, ["T.X"]));
         f.Main((900, 3, [("T.X", "Failed")]));
-        f.Rest[Issues] = Lines(new { number = 5, title = "CI cluster: T.X", body = "old", labels = new[] { "ci-cluster", "pr-local", "keep-me" } });
-        f.Rest[$"repos/{Repo}/issues/1/comments?per_page=100"] = Lines(new { id = 41, body = "<!-- ci-cluster:T.X -->\nold" }, new { id = 42, body = "<!-- ci-cluster:T.XY -->\nother" });
+        f.Rest[Issues] = Lines(new { number = 5, title = "CI cluster: T.X", body = M("T.X") + "\nold", labels = new[] { "ci-cluster", "pr-local", "keep-me" } });
+        f.Rest[$"repos/{Repo}/issues/1/comments?per_page=100"] = Lines(new { id = 41, body = M("T.X") + "\nold" }, new { id = 42, body = M("T.XY") + "\nother" });
         f.Run();
         Assert.Equal(["api", "-X", "PATCH", $"repos/{Repo}/issues/5"], f.Writes[0].Take(4));
         Assert.Equal(["ci-cluster", "keep-me", "fixes-main"], Fields(f.Writes[0], "labels[]"));
@@ -74,8 +76,8 @@ public sealed class CiClusterIssueTests
         {
             var f = new CiClusterFixture();
             f.Prs(f.Failed(1, ["Still.Failing"]));
-            f.Rest[Issues] = Lines(new { number = 8, title = "CI cluster: Old.Test", body = "<!-- ci-cluster:Old.Test -->\nx", labels = new[] { "ci-cluster" } },
-                new { number = 9, title = "CI cluster: Still.Failing", body = "<!-- ci-cluster:Still.Failing -->\nx", labels = new[] { "ci-cluster" } },
+            f.Rest[Issues] = Lines(new { number = 8, title = "CI cluster: Old.Test", body = M("Old.Test") + "\nx", labels = new[] { "ci-cluster" } },
+                new { number = 9, title = "CI cluster: Still.Failing", body = M("Still.Failing") + "\nx", labels = new[] { "ci-cluster" } },
                 new { number = 10, title = "CI cluster: By.Hand", body = "filed by a person", labels = new[] { "ci-cluster" } });
             return f;
         }
@@ -87,6 +89,11 @@ public sealed class CiClusterIssueTests
         var shorter = Quiet();
         shorter.Run("--hours", "2");
         Assert.Empty(shorter.Writes);
+
+        var missing = Quiet();
+        missing.Rest[$"repos/{Repo}/actions/runs/100/artifacts?per_page=100"] = CiClusterFixture.Artifacts();
+        Assert.Contains("ci-cluster: coverage incomplete: PR #1 run 100 has no test-hang-ubuntu-latest-1.", missing.Run(), StringComparison.Ordinal);
+        Assert.Empty(missing.Writes);
 
         var unread = Quiet();
         unread.Zips.Clear();
@@ -122,7 +129,10 @@ public sealed class CiClusterIssueTests
     [Fact]
     public void Untrusted_test_names_stay_inside_the_marker_and_the_issue_text()
     {
-        Assert.Equal("<!-- ci-cluster:A_B_____x_ -->", CiClusterIssue.Marker("A B-->\n<x>"));
+        Assert.Matches("^<!-- ci-cluster:A_B_____x_:[0-9a-f]{12} -->$", M("A B-->\n<x>"));
+        Assert.NotEqual(M("T(a.b)"), M("T(a,b)"));
+        Assert.NotEqual(M(new string('x', 200) + "1"), M(new string('x', 200) + "2"));
         Assert.Equal("CI cluster: a : :error: :x", CiClusterIssue.Title("a\n::error::x"));
+        Assert.Equal(256, CiClusterIssue.Title(new string('x', 300)).Length);
     }
 }

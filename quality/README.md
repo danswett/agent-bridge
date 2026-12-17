@@ -2274,7 +2274,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   `actions: read`, and writes only issues and comments (`issues` and `pull-requests: write`). The native `ci-cluster` command reads the open pull requests and
   their head's checks in GraphQL pages (most recently updated first, at most 5 of 100 pull requests, and 5 of 100 checks each), keeps the non-draft,
   auto-merge-armed ones' failed `product (OS, K/N)` checks completed in the last 3 hours, and names each shard's failed
-  tests from its `test-hang-OS-K` artifact (a missing or expired artifact names none). A test failing on 2 or more of
+  tests from its `test-hang-OS-K` artifact (a missing or expired artifact names none and is unread coverage). A test failing on 2 or more of
   those pull requests is a cluster, classified against main's newest 10 completed ci.yml push runs, newest first. In each
   run a test's outcome is its worst across every shard: every `coverage-OS-K` TRX is read (`test-hang-OS-K` where a shard has
   no coverage), a failure kept beside a passing retry in a green run counts as non-green, and the run counts as
@@ -2290,10 +2290,10 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   incomplete". It writes a table to the job summary (test, class, pull requests, main's evidence run, first seen), one
   line per cluster, and with `--out FILE` a JSON file; test names and other read text are escaped for markdown and
   stripped of line breaks, `::`, `##[` and `##vso[`, so they can't start a workflow command. Each cluster then gets one open
-  issue "CI cluster: TEST", found again by exact title among the open `ci-cluster` issues so it's never duplicated,
+  issue "CI cluster: TEST", found again by exact title (cut to 256 characters) and marker among the bot's open `ci-cluster` issues so it's never duplicated,
   labelled `ci-cluster` plus `pr-local`, `needs-triage` (UNKNOWN) or `fixes-main` (MAIN-RED); a class change swaps only
   that label. Its body names the test, each failure's pull request, head branch and job run, and for PR-LOCAL the TRX
-  message's first line. Each clustered pull request gets one bot comment pointing at it, marked `<!-- ci-cluster:TEST -->`
+  message's first line. Each clustered pull request gets one bot comment pointing at it, marked `<!-- ci-cluster:TEST:HASH -->` (the sanitised name and 12 hex of its SHA-256)
   and edited or left alone, never reposted. A marked issue whose test no armed pull request failed in the window closes,
   only with `--hours` 3 or more and a read with no warning or unread coverage. Watchers route on the labels; it sends no
   messages and reruns nothing (the one rerun comes in a later slice). `--dry-run` writes nothing and lists what it would
