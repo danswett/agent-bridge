@@ -23,6 +23,7 @@ offered. The relay sees none of it.
 |---|---|
 | `sessions.launch` | `launch.options`, `session.launch`. Left out while the machine cannot start sessions: agent-ha-bridge running for the user (as for `sessions.answer`), launching turned off in its config, a host that is elevated or not on the person's desktop, or a platform without it yet. A client then offers no Launch |
 | `launch.trust` | `launch.trust.answer` ([Folder trust](#folder-trust)). Offered with `sessions.launch`, on a channel through the relay only. Whether a question can be answered is its own `answerable` |
+| `launch.options.notice` | The host announces each change to what `launch.options` answers ([Change notice](#change-notice)) |
 
 A host with `sessions.launch` and no approved workspace still offers it, so a client can say
 how to approve one.
@@ -76,6 +77,19 @@ Request `data`: `{}`. Result, what `session.launch` can name on this machine now
 
 The result fits 40 KiB: a host drops the oldest resumable sessions, then the longest model
 lists, until it does.
+
+### Change notice
+
+A host with `launch.options.notice` ([#7698](https://github.com/danswett/agent-bridge/issues/7698)) adds `version` (an integer) to the result:
+it increases with each change within one host run, and a host restart may start it again, so a client reads any other value as a change.
+On each change it sends the event `launch.options.changed` `{ "version": <int> }` on the channel that serves `launch.options`, only to one
+whose hello asked for changes (as `hello.changed`); nothing travels on another connection.
+
+A client keeps the last answer per host and draws from it at once ([#7697](https://github.com/danswett/agent-bridge/issues/7697)). It asks
+again only when that may be out of date: a notice naming another version (at once while it shows the choices, otherwise when it next
+does), its link to the host having dropped since, or a reason of its own to look again (a launch's outcome, a trust answer, a busy
+machine's wait). It never asks on a timer or because other machines came and went. A host without the capability is asked each time the
+Launch page opens, as before, with the last answer drawn meanwhile.
 
 ## `session.launch`
 
