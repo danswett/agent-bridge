@@ -1874,7 +1874,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(AgentProtocol.Principal(r.Subject.SourceHost, r.Subject.Session), Assert.Single(launcher.Peers));
     }
 
-    // VM6 (Dec 14): a remote launch refused as "policy" left no line on the target. The target now logs the request, the peer and the cause.
+    // One VM (Dec 14): a remote launch refused as "policy" left no line on the target. The target now logs the request, the peer and the cause.
     [Theory]
     [InlineData("App", true, "the stated subject is not a session on another host of this host's account")]
     public async Task A_remote_launch_refused_as_policy_is_logged_on_the_target_with_its_request_and_cause(string workspace, bool otherAccount, string cause)
