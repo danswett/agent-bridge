@@ -274,6 +274,12 @@ resend. The host notes each request once the relay holds its ack (`relay-message
 and, every 5 seconds, reports what its delivery journal has settled: delivered, uncertain
 (typing it could not confirm, or a record it no longer trusts) or failed (a drop or refusal,
 which the journal allows only before any handoff). It never re-types to obtain a report.
+With S13 (#5675, as Engineering ruled), a delivery for an exact target with no live process
+is reported `failed:target-ended` only on positive evidence. That means a durable record
+(`ended-sessions`, kept 7 days) that a stable discovery pass removed a session this host
+had seen with its exact process, and that no incarnation of it is live now. The lane must
+also hold no record of the request, so nothing was sent. Offline, unknown, held discovery,
+a session never seen here or a restart before a stable pass leave it queued.
 Other failures (`queue-bound`, `revoked`, `key-unavailable`)
 remain deferred; seeded records with those states return storage `unavailable`. The schema has no
 stored `Reason` or `ReceiptExpiresAt` fields; expiry uses `TerminalAt` and the

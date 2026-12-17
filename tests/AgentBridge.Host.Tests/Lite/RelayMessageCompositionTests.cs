@@ -414,6 +414,37 @@ public sealed class RelayMessageCompositionTests : IDisposable
         Assert.IsType<RelayMessageUnavailable>(await composed.LookupAsync(correlation, $"agent:{Self}/{SenderSession}", CancellationToken.None, TimeSpan.FromMilliseconds(200)));
     }
 
+    // S13: a delivery for an exact target with no live process and positive ended evidence is never acknowledged; it is reported
+    // failed target-ended, which takes the relay's custody of it in the same write.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task A_delivery_to_an_ended_target_is_reported_failed_not_acknowledged()
+    {
+        var live = false;
+        // As the production handoff does with no live process (no durable custody).
+        handoff.Answer = DeliveryOfferState.Refused;
+        Directory.CreateDirectory(folder);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts() with
+        {
+            ProcessOf = _ => live ? new SessionProcess(42, DateTimeOffset.UnixEpoch) : null, Ended = session => session == TargetSession,
+            Status = (_, _, _) => new(DeliveryOfferState.Refused, Code: "unknownRequest"),
+            Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow),
+        })!;
+        var socket = new Socket(Self);
+        await composed.AttachAsync(socket, CancellationToken.None);
+        var request = Guid.NewGuid();
+        socket.Raise(Frame(request));
+        await Until(() => handoff.Offers.Count == 1);
+        // Owed a failure, it is never handed to the lane again, even if its session is back meanwhile: nothing can race the report.
+        live = true;
+        socket.Raise(Frame(request));
+        await Task.Delay(250);
+        Assert.Single(handoff.Offers);
+        Assert.Equal(1, await composed.ReportOutcomesAsync(CancellationToken.None));
+        var report = socket.Sent.Single(f => f.GetProperty("t").GetString() == "message-outcome");
+        Assert.Equal((request, "failed", "target-ended"), (report.GetProperty("request").GetGuid(), report.GetProperty("outcome").GetString(), report.GetProperty("reason").GetString()));
+        Assert.DoesNotContain("message-ack", socket.Types());
+    }
+
     // One host's signed-in relay socket joined in process to the relay's real message handlers: what the host's connection sends goes to
     // the handlers, and what the handlers send to this peer comes back to the connection. Fake only: no network, no live session.
     sealed class Joined : IRelayMessageSocket, AgentBridge.Relay.IRelayMessagePeer
