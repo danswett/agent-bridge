@@ -38,6 +38,8 @@ public static class KeeperCommand
         try { launch = KeeperArguments.Parse(rest); }
         catch (ArgumentException e) { error.WriteLine($"keeper: {e.Message}"); return 2; }
         if (!OperatingSystem.IsWindows()) { error.WriteLine("keeper: Windows only"); return 2; }
+        HostLog.OpenFile(Path.Combine(root, profile, "logs", "host.log"));
+        error = new KeeperLog(error, launch.RequestId);
 
         // Held for the life of the process, never disposed here: closing the keeper's own kill-on-close job ends the keeper itself.
         Job = KeeperRuntimeJob.Create();
@@ -79,6 +81,8 @@ public static class KeeperCommand
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
                     _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token);
+                    // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent.
+                    _ = KeeperWatch.RunAsync(() => adapter.Running, () => DateTimeOffset.UtcNow, error.WriteLine, KeeperWatch.Every, KeeperWatch.After, linked.Token);
                     var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
                         // Each connection the session is named on (reconnects too) is told the forms still open.
                         (session, c) => link.NameAsync(async (over, c2) =>
