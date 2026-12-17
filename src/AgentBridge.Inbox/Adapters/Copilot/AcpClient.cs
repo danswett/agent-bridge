@@ -93,7 +93,13 @@ public sealed class AcpClient(IAcpLines lines)
 // Request shapes: https://agentclientprotocol.com/protocol/v1/initialization, /session-setup, /prompt-turn (ContentBlock, session/cancel).
 public sealed record AcpInitialize(int ProtocolVersion, AcpClientCapabilities ClientCapabilities, AcpImplementation ClientInfo);
 public sealed record AcpClientCapabilities(AcpFs Fs, bool Terminal,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] AcpElicitation? Elicitation = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] AcpElicitation? Elicitation = null,
+    [property: JsonPropertyName("_meta"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] AcpClientMeta? Meta = null);
+// Copilot's ACP extension (its "Foreground activity notifications", protocol version 1): the session events the client subscribes to, sent as
+// github.com/copilot/sessionEvent notifications, and whether a person is at the client. interactive:false is what Copilot assumes of any client it
+// does not know as a first-party integration; it is stated, not left to that default.
+public sealed record AcpClientMeta([property: JsonPropertyName("github.com/copilot")] AcpCopilotMeta Copilot);
+public sealed record AcpCopilotMeta(IReadOnlyList<string> Events, bool Interactive);
 // https://agentclientprotocol.com/rfds/elicitation: form support is a present, non-null `form` object (url mode is not offered).
 public sealed record AcpElicitation(AcpElicitationForm Form);
 public sealed record AcpElicitationForm;
