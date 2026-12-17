@@ -26,6 +26,7 @@ public class FeedbackBundleTests
         public IReadOnlyList<string>? WideJournal;
         public string? LastState;
         public IReadOnlyList<string>? Crashes;
+        public IReadOnlyList<string>? Wer;
         public IReadOnlyList<FeedbackSessionTurn>? Turns;
         public FeedbackEnvironment? Env;
         public IReadOnlyList<FeedbackAgent>? Agents;
@@ -51,6 +52,7 @@ public class FeedbackBundleTests
         public async Task<FeedbackLogWindow?> LogWindowAsync(DateTimeOffset at, bool wide, CancellationToken ct) => new(wide && WideJournal is not null ? WideJournal : await JournalTailAsync(FeedbackLimits.MaxJournalLines, ct), LastState);
         public Task<IReadOnlyList<string>> CrashRecordsAsync(int max, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>>(Crashes ?? (Junk ? Enumerable.Repeat(new string((char)1, 8000), 5).ToList() : [$"2026-11-08T01:59:00.0000000-08:00 System.InvalidOperationException 0x80131509\n   at AgentBridge.App.Core.Feedback.Probe.Run(String x) in C:\\Users\\alice\\a.cs:line 4\nboom token={Secret}"]));
         public Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string id, int max, CancellationToken ct) => FailTurns ? throw new IOException("x") : Task.FromResult(Turns);
+        public Task<IReadOnlyList<string>?> WerRecordsAsync(int max, CancellationToken ct) => Task.FromResult(Wer);
     }
 
     static Task<FeedbackGatherResult> Gather(Fake f, FeedbackRequest? r = null, TimeSpan? timeout = null, CancellationToken ct = default)
@@ -903,14 +905,15 @@ public class FeedbackBundleTests
         var off = Ready(await Gather(new Fake { WideJournal = wide }));
         var on = Ready(await Gather(new Fake { WideJournal = wide }, new FeedbackRequest { IncludeAdditional = true }));
 
-        Assert.Equal(["additionalLog"], on.Items.Select(i => i.Id).Except(off.Items.Select(i => i.Id)));
+        Assert.Equal(["additionalLog", "werRecords"], on.Items.Select(i => i.Id).Except(off.Items.Select(i => i.Id)));
         Assert.True(on.Items.Single(i => i.Id == "additionalLog").Optional);
         using var offDoc = JsonDocument.Parse(off.Text);
         using var onDoc = JsonDocument.Parse(on.Text);
         Assert.False(offDoc.RootElement.TryGetProperty("additionalLog", out _));
         Assert.False(offDoc.RootElement.GetProperty("additionalDiagnostics").GetBoolean());
         Assert.True(onDoc.RootElement.GetProperty("additionalDiagnostics").GetBoolean());
-        Assert.Equal(offDoc.RootElement.EnumerateObject().Select(p => p.Name).Append("additionalLog"), onDoc.RootElement.EnumerateObject().Select(p => p.Name));
+        Assert.Equal(offDoc.RootElement.EnumerateObject().Select(p => p.Name).Append("additionalLog").Append("werRecords"), onDoc.RootElement.EnumerateObject().Select(p => p.Name));
+        Assert.Equal("unavailable", onDoc.RootElement.GetProperty("werRecords").GetString());
         var lines = onDoc.RootElement.GetProperty("additionalLog").EnumerateArray().Select(l => l.GetString()!).ToList();
         Assert.InRange(lines.Count, 1, FeedbackLimits.MaxAdditionalLogLines - 1);
         Assert.EndsWith("step 2599 at <path> " + Busy, lines[^1]);
@@ -956,6 +959,54 @@ public class FeedbackBundleTests
         Assert.Equal(FeedbackBundleSource.LineMasked, lines[1]);
         Assert.Equal(FeedbackBundleSource.LineMasked, lines[2]);
         Assert.DoesNotContain("MapleBoat7", on.Text);
+    }
+
+    // A Report.wer as Windows writes it, with the paths, modules and UI text that must never leave the machine.
+    internal static string WerText(string program = "AgentBridge.exe", string type = "APPCRASH", long eventTime = 134101188000000000, string module = "KERNELBASE.dll") => string.Join("\r\n",
+        "Version=1", $"EventType={type}", $"EventTime={eventTime}", "ReportIdentifier=0f0e0d0c-0b0a-4908-0706-050403020100",
+        $"NsAppName={program}", "Sig[0].Name=Application Name", $"Sig[0].Value={program}", "Sig[1].Name=Application Version", "Sig[1].Value=0.1.13795.0",
+        "Sig[3].Name=Fault Module Name", $"Sig[3].Value={module}", "Sig[6].Name=Exception Code", "Sig[6].Value=e0434352",
+        "Sig[7].Name=Exception Offset", "Sig[7].Value=000000000003a839", "Sig[8].Name=Custom Field", "Sig[8].Value=zelda-secret-value",
+        "DynamicSig[1].Name=OS Version", "DynamicSig[1].Value=10.0.26100.2.0.0.256.48", @"LoadedModule[0]=C:\Users\zelda\AppData\Local\Slipgates\AgentBridge.exe",
+        @"AppPath=C:\Users\zelda\AppData\Local\Slipgates\AgentBridge.exe", "UI[2]=Slipgates stopped working for zelda", "");
+
+    [Fact]
+    public async Task Additional_diagnostic_data_keeps_only_closed_fields_of_windows_error_reports()
+    {
+        var on = Ready(await Gather(new Fake { Wer = [WerText(), WerText("notepad.exe", "Exotic", 0, @"C:\Users\zelda\x.dll")] }, new FeedbackRequest { IncludeAdditional = true }));
+        using var doc = JsonDocument.Parse(on.Text);
+        var records = doc.RootElement.GetProperty("werRecords").EnumerateArray().Select(r => r.GetString()!).ToList();
+        Assert.Equal(["2025-12-13T17:00:00Z APPCRASH AgentBridge.exe\n  Application Version: 0.1.13795.0\n  Fault Module Name: KERNELBASE.dll\n  Exception Code: e0434352\n  Exception Offset: 000000000003a839",
+            "time unknown <type masked> <program masked>\n  Application Version: 0.1.13795.0\n  Fault Module Name: <value masked>\n  Exception Code: e0434352\n  Exception Offset: 000000000003a839"], records);
+        Assert.DoesNotContain("zelda", on.Text, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("10.0.26100", on.Text);
+        Assert.Contains("2 recent Windows error reports", on.Items.Single(i => i.Id == "werRecords").Summary);
+        Assert.False(JsonDocument.Parse(Ready(await Gather(new Fake { Wer = [WerText()] })).Text).RootElement.TryGetProperty("werRecords", out _));
+    }
+
+    [Theory]
+    [InlineData("ContosoPayrollPlugin.dll", "<value masked>")]
+    [InlineData("zelda.dll", "<value masked>")]
+    [InlineData("Microsoft.ContosoPayroll.dll", "<value masked>")]
+    [InlineData("System.Contoso.dll", "<value masked>")]
+    [InlineData("StackHash_7a1f", "StackHash_7a1f")]
+    [InlineData("ntdll.dll", "ntdll.dll")]
+    [InlineData("AgentBridge.App.Core.dll", "AgentBridge.App.Core.dll")]
+    [InlineData("System.Private.CoreLib.dll", "System.Private.CoreLib.dll")]
+    public void Windows_error_reports_name_only_slipgates_windows_and_dotnet_modules(string module, string expected)
+    {
+        var clr = string.Join("\n", "EventType=CLR20r3", "NsAppName=AgentBridge.exe", "Sig[3].Name=Problem Signature 04", $"Sig[3].Value={module}",
+            "Sig[7].Name=Problem Signature 08", "Sig[7].Value=1f", "Sig[8].Name=Problem Signature 09", "Sig[8].Value=Contoso.Payroll.SalaryException");
+        Assert.Contains($"  Fault Module Name: {expected}", WerReport.Fields(WerText(module: module)));
+        Assert.Equal($"time unknown CLR20r3 AgentBridge.exe\n  Problem Signature 04: {expected}\n  Problem Signature 08: 1f\n  Problem Signature 09: <value masked>", WerReport.Fields(clr));
+        Assert.EndsWith("Problem Signature 09: System.IO.IOException", WerReport.Fields(clr.Replace("Contoso.Payroll.SalaryException", "System.IO.IOException")));
+    }
+
+    [Fact]
+    public async Task Additional_diagnostic_data_sends_at_most_ten_windows_error_reports()
+    {
+        var on = Ready(await Gather(new Fake { Wer = [.. Enumerable.Repeat(WerText(), 12)] }, new FeedbackRequest { IncludeAdditional = true }));
+        Assert.Equal(FeedbackLimits.MaxWerRecords, JsonDocument.Parse(on.Text).RootElement.GetProperty("werRecords").GetArrayLength());
     }
 
     [Fact]
