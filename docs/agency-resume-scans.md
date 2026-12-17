@@ -1,5 +1,8 @@
 # Agency resume scan failures
 
+Retired by #7526: the host no longer asks Agency for its session list, and this scan code is
+left unused until its removal.
+
 The [host launch contract](host-launch.md) retains the last good Agency session
 list when `agency hub list-local-sessions --json` fails. Exit code zero alone is
 not success: a missing or malformed JSON payload, or a missing/non-array

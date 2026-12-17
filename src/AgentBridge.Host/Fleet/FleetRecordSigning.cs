@@ -12,23 +12,25 @@ public static class FleetRecordSigning
     public static byte[] CanonicalBytes(JsonElement record)
     {
         if (record.ValueKind != JsonValueKind.Object) { throw new InvalidDataException("bad-record"); }
-        return JsonSerializer.SerializeToUtf8Bytes(Sort(record, true), ProtocolJson.Options);
+        return JsonSerializer.SerializeToUtf8Bytes(Sort(record, []), ProtocolJson.Options);
 
-        static JsonNode? Sort(JsonElement value, bool root = false)
+        static JsonNode? Sort(JsonElement value, string?[] path)
         {
             if (value.ValueKind == JsonValueKind.Object)
             {
                 var members = value.EnumerateObject().ToArray();
                 if (members.Select(p => p.Name).Distinct(StringComparer.Ordinal).Count() != members.Length)
                 { throw new InvalidDataException("bad-record"); }
-                return new JsonObject(members.Where(p => !root || p.Name != "sig").OrderBy(p => p.Name, StringComparer.Ordinal)
-                    .Select(p => KeyValuePair.Create(p.Name, Sort(p.Value))));
+                return new JsonObject(members.Where(p => path.Length != 0 || p.Name != "sig").OrderBy(p => p.Name, StringComparer.Ordinal)
+                    .Select(p => KeyValuePair.Create(p.Name, Sort(p.Value, [.. path, p.Name]))));
             }
             return value.ValueKind switch
             {
-                JsonValueKind.Array => new JsonArray(value.EnumerateArray().Select(v => Sort(v)).ToArray()),
+                JsonValueKind.Array => new JsonArray(value.EnumerateArray().Select(v => Sort(v, [.. path, null])).ToArray()),
                 JsonValueKind.String => JsonValue.Create(value.GetString()),
-                JsonValueKind.Number => value.TryGetInt64(out var n) ? JsonValue.Create(n) : throw new InvalidDataException("bad-record"),
+                JsonValueKind.Number when value.TryGetInt64(out var n) => JsonValue.Create(n),
+                JsonValueKind.Number when path is ["sessions", null, "contextUse", "percent"] && value.TryGetDouble(out var percent)
+                    && double.IsFinite(percent) && percent is >= 0 and <= 100 => JsonValue.Create(value.Clone()),
                 JsonValueKind.True or JsonValueKind.False => JsonValue.Create(value.GetBoolean()),
                 JsonValueKind.Null => null,
                 _ => throw new InvalidDataException("bad-record"),

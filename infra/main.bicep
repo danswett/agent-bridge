@@ -57,6 +57,9 @@ param deployApps bool = true
 @description('Production is only (re)defined from here at the cutover and later. While false, this deployment leaves the production app untouched.')
 param deployProduction bool = false
 
+@description('False: leave the staging app untouched (its identity, vault and stores are still defined). infra-deploy.yml\'s production apply sets it, so it never re-states a staging image a rollout has just replaced; staging\'s own run follows.')
+param deployStaging bool = true
+
 @description('Object id of the staging deploy principal (GitHub OIDC, environment staging).')
 param stagingDeployerPrincipalId string = ''
 
@@ -197,7 +200,7 @@ module stagingApp 'modules/relay-app.bicep' = {
     workloadProfileName: workloadProfileName
     registryName: registry.name
     app: staging
-    deployApp: deployApps
+    deployApp: deployApps && deployStaging
     githubClientId: githubClientId
     allowedOrigins: concat(allowedOrigins, stagingExtraAllowedOrigins)
     deployerPrincipalId: stagingDeployerPrincipalId

@@ -8,7 +8,7 @@ namespace AgentBridge.Host.Delivery;
 // everything in ~/.copilot/mcp-config.json and has no flag for "only these", so the host reads
 // the server names there at every launch (never cached: a server added since is still denied)
 // and passes --disable-mcp-server for each one the role's launch.workerMcp entry does not list.
-// A role with no entry keeps none. Only names are read and counted; no name or definition is
+// A role with no entry keeps none but the messaging server (Messaging below). Only names are read and counted; no name or definition is
 // ever logged. A server added between this read and the agent's own read of the file would
 // load: a window of milliseconds, accepted rather than guarded with a timer or a copy of the
 // whole Copilot home.
@@ -17,13 +17,16 @@ internal static partial class WorkerMcp
     public const string File = "mcp-config.json";
     // Copilot's own servers, switched off as a group when the role lists neither.
     static readonly string[] BuiltIn = ["github-mcp-server", "githubiq"];
+    // The product's own messaging server (and its pre-rename name): every launched worker keeps it, whatever its role
+    // lists, so a fleet worker can always send and reply. It is this host's own surface, not a person's extra server.
+    static readonly string[] Messaging = ["slipgates", "agent-bridge"];
 
     public sealed record Result(IReadOnlyList<string> Arguments, int Disabled, int Kept, string? Refusal);
 
     public const string AgencyProfile = "fleet-base";
     public static readonly IReadOnlyList<string> AgencyArguments = ["--no-default-mcps", "--disable-builtin-mcps", "--no-aec"];
 
-    public static async Task<string?> AgencyRefusalAsync(AgencyCatalog catalog, string executable, string directory, IReadOnlyList<string> extras, CancellationToken ct)
+    public static async Task<string?> AgencyRefusalAsync(AgencyCatalog catalog, string executable, string directory, IReadOnlyList<string> extras, IReadOnlyList<string> taskProfiles, CancellationToken ct)
     {
         const string refused = "Agency fleet-base isolation could not be verified; nothing was started";
         // Unknown passthrough options could override profile/configuration or change the launch cwd.
@@ -47,8 +50,12 @@ internal static partial class WorkerMcp
             if (rows.Any(r => r.ValueKind != JsonValueKind.Object || !r.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String
                 || r.EnumerateObject().Select(p => p.Name).Distinct(StringComparer.Ordinal).Count() != r.EnumerateObject().Count()))
             { throw new JsonException(); }
+            if (rows.Select(r => r.GetProperty("name").GetString()).Distinct(StringComparer.Ordinal).Count() != rows.Length)
+            { return refused + " (duplicate profile names)"; }
             var matching = rows.Where(r => r.GetProperty("name").GetString() == AgencyProfile).ToArray();
             if (matching.Length != 1) { return refused + " (expected exactly one empty fleet-base profile)"; }
+            if (taskProfiles.Any(p => rows.Count(r => r.GetProperty("name").GetString() == p) != 1))
+            { return "mcpProfiles names an absent or duplicated profile in the fresh Agency inventory; nothing was started"; }
             foreach (var key in new[] { "mcps", "plugins" })
             {
                 if (!matching[0].TryGetProperty(key, out var value) || value.ValueKind != JsonValueKind.Array || value.GetArrayLength() != 0)
@@ -104,7 +111,7 @@ internal static partial class WorkerMcp
         var kept = 0;
         foreach (var name in names.Distinct(StringComparer.Ordinal))
         {
-            if (keep.Contains(name, StringComparer.Ordinal)) { kept++; continue; }
+            if (keep.Contains(name, StringComparer.Ordinal) || Messaging.Contains(name, StringComparer.Ordinal)) { kept++; continue; }
             // Passed as a separate argument, so a name Copilot could read as a flag cannot be
             // denied safely; refuse rather than leave that server loading.
             if (!Safe().IsMatch(name)) { return new Result([], 0, 0, "an MCP server in the person's list has a name that cannot be disabled safely; nothing was started"); }

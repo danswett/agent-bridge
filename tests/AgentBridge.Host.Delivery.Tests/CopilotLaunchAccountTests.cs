@@ -66,17 +66,23 @@ public sealed class CopilotLaunchAccountTests
         Assert.Equal(Token, sameCase.Token);
     }
 
+    // Owner P0, Dec 13: a quota reading never refuses; none left, or a quota answer that cannot be read, is logged and allowed.
     [Fact]
-    public async Task Zero_premium_interactions_refuses_but_an_absent_figure_is_accepted_and_logged_as_not_reported()
+    public async Task Zero_or_unreadable_quota_is_logged_and_allowed_never_refused()
     {
         var log = new List<string>();
 
-        var zero = await Account(Answers("octo-pat", """{"quota_snapshots":{"premium_interactions":{"remaining":0}}}""")).CheckAsync(null, CancellationToken.None);
+        var zero = await Account(Answers("octo-pat", """{"quota_snapshots":{"premium_interactions":{"remaining":0}}}"""), log: log).CheckAsync(null, CancellationToken.None);
         var absent = await Account(Answers("octo-pat", """{"quota_snapshots":{}}"""), log: log).CheckAsync(null, CancellationToken.None);
+        var calls = 0;
+        var noQuota = await Account(new Http(_ => ++calls == 1 ? new UsageHttpResponse(200, """{"login":"octo-pat"}""") : new UsageHttpResponse(404, "")), log: log)
+            .CheckAsync(null, CancellationToken.None);
 
-        Assert.Contains("no premium interactions left", zero.Refusal);
-        Assert.Equal(Token, absent.Token);
+        Assert.Equal((Token, Token, Token), (zero.Token, absent.Token, noQuota.Token));
+        Assert.Null(zero.Refusal);
+        Assert.Contains(log, l => l.Contains("no premium interactions left this month (launching anyway)"));
         Assert.Contains(log, l => l.Contains("quota not reported"));
+        Assert.Contains(log, l => l.Contains("quota could not be read"));
     }
 
     [Theory]

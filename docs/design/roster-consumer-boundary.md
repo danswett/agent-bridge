@@ -1,9 +1,10 @@
 # One roster API: consumer boundary and cutover
 
-Status: design-only slice of [the consumer migration][slice], under [the roster
-epic][epic]. Checked against Bridge `bf9dd8581` on Dec 4, 2026 PT. This adds no
-endpoint, schema, producer, guard test, consumer migration or runtime permission.
-The issue remains open until its tests and decision-path migrations land.
+Status: consumer-migration design with an initial host architecture guard,
+under [the roster epic][epic]. The original design was checked against Bridge
+`bf9dd8581` on Dec 4, 2026 PT. The guard adds no endpoint, schema, producer,
+consumer migration or runtime permission. [The migration issue][slice] remains
+open until its entry-point tests and decision-path migrations land.
 
 The existing [field and consumer inventory][inventory] remains canonical for
 decision inputs, types, observations, disclosure gates and side-read gaps. Its
@@ -26,6 +27,9 @@ scoped aggregates over one versioned projection. This is a contract, not new
 operation names or a proposed replacement wire DTO. Reuse `fleet.list`,
 `fleet.find` and the existing [host-local publication boundary][local] where
 they meet it; missing fields or index coverage are explicit migration gaps.
+Lookup activity from authenticated messages is a routing hint outside decision
+facts: a `fleet.find` row carries it as `activity` beside `state: "unknown"`, and
+it never counts or qualifies a decision ([Decision 4](roster-enrichment-decisions.md)).
 
 | Layer | Allowed responsibility | Not allowed |
 |---|---|---|
@@ -125,8 +129,49 @@ merely because role metadata was admitted or discovery returned one candidate.
 
 ## Guard test and ordered consumer cutovers
 
-Implement the failing-read test before migrating a decision path. This
-document does not add it. The test must exercise the actual consumer entry
+### Initial host HA/launch-ledger guard
+
+`HostDecisionBoundaryTests` implements the bounded architecture-test slice of
+[5562](https://github.com/danswett/agent-bridge/issues/5562). Its checked-in
+entry-point census covers `FleetEndCommands`, `StopCommands`, `SendCommands`,
+`SessionReaperHost`, `SessionReaperService`, `SessionReaperPolicy`,
+`SessionWatchLoop`, `SessionWatch`, `StaleSessionPolicy` and `BusyQueueWatcher`.
+It follows statically resolved method references, method and static-field owner
+initializers, delegate targets and async/iterator bodies across the host,
+host-core, delivery and HA assemblies.
+A referenced HA
+client/reader or local launch/owner ledger dependency fails, including a read
+hidden behind a helper or generic type argument. The ledger census includes
+`LaunchStatusLedger` and `LaunchRequestStore`. Literal HA state endpoints and
+native launch/owner journal paths also fail, including relative `api/states`
+endpoints and `launch-status/results.json` with either path separator. Findings
+include the consumer call chain. The forbidden-read fixtures are inspected,
+never run; only the test harness's own initializer is excluded during fixture
+inspection, with a harmless fixture proving it does not contaminate findings.
+
+This is not complete roster-only acceptance. Injected delegates, interface or
+virtual implementations, dynamically constructed paths, reflection and
+out-of-process implementations still need
+throwing/counting fakes at their actual composition boundaries. New decision
+adapters must join the census. Command-side authorization, durable command
+replay and producer recovery remain separate; this test does not remove their
+journals or qualify them as consumer facts.
+
+The end CLI's authenticated pipe adapter now resolves each new target through
+`fleet.find`; recorded outcomes replay before that read, and unresolved batch
+targets refuse independently. The selected full identity comes only from the
+roster, with no HA or launch-ledger fallback.
+The remaining census gaps are explicit: end command-side safety still uses
+native evidence; Reaper still acquires native `ISessionSource` evidence and deny-only
+stop history; session-watch accepts snapshot/owner callbacks; busy-send watch
+still reads its delivery tracking store and transcript. These are existing
+[5319](https://github.com/danswett/agent-bridge/issues/5319) consumer-migration
+gaps, not new exemptions or claims of roster-only behavior. The guard catches
+new reachable HA/local-launch reads in the listed adapters while those
+entry-point migrations and runtime-fake proofs remain outstanding.
+
+Complete the runtime failing-read tests before migrating a decision path.
+Those tests must exercise the actual consumer entry
 point, not only a new pure policy helper while the old wrapper still reads HA.
 
 Give each decision adapter a typed roster reader and a command boundary.

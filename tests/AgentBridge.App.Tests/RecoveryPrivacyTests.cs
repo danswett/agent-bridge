@@ -73,6 +73,14 @@ public sealed class RecoveryPrivacyTests
         public Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string id, int n, CancellationToken ct) => throw Read();
     }
 
+    [Fact]
+    public async Task A_layout_cycle_crash_keeps_its_exception_type()
+    {
+        var run = new PreviousRun(true, "1.2.3", DateTimeOffset.UnixEpoch, "Microsoft.UI.Xaml.LayoutCycleException 0x802B0014\n   at AgentBridge.App.SessionView.Measure()");
+        using var doc = JsonDocument.Parse((await Gather(run)).Text);
+        Assert.Equal("Microsoft.UI.Xaml.LayoutCycleException", doc.RootElement.GetProperty("recovery").GetProperty("ExceptionType").GetString());
+    }
+
     static async Task<FeedbackBundle> Gather(PreviousRun run, string[]? lines = null)
     {
         var sources = new NoReads();
@@ -86,7 +94,7 @@ public sealed class RecoveryPrivacyTests
         Assert.Equal(0, sources.Reads);
         using var doc = JsonDocument.Parse(bundle.CanonicalBytes);
         Assert.Equal(["schema", "bundleId", "createdAt", "recovery"], doc.RootElement.EnumerateObject().Select(p => p.Name));
-        Assert.Equal(["Version", "Stage", "StartedAt", "HangAt", "SecondsStalled", "ExceptionType", "HResult"],
+        Assert.Equal(["Version", "Stage", "StartedAt", "HangAt", "SecondsStalled", "ExceptionType", "HResult", "UncleanExits"],
             doc.RootElement.GetProperty("recovery").EnumerateObject().Select(p => p.Name));
         var item = Assert.Single(bundle.Items);
         Assert.Contains("structured metadata only", item.Summary, StringComparison.OrdinalIgnoreCase);
@@ -95,6 +103,80 @@ public sealed class RecoveryPrivacyTests
             Assert.Contains(exclusion, item.Summary, StringComparison.OrdinalIgnoreCase);
         }
         return bundle;
+    }
+
+    [Fact]
+    public async Task The_automatic_recovery_upload_carries_no_token_message_text_or_user_path()
+    {
+        const string token = "ghp_0123456789abcdefABCDEF0123456789abcd";
+        const string message = "please summarise my private chat";
+        const string path = @"C:\Users\private-person\secret.txt";
+        var folder = Path.Combine(Path.GetTempPath(), "ab-recovery-auto-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using (var marker = RunMarker.Start(folder, "1.2.3"))
+            {
+                marker.RecordHang(7, TimeSpan.FromSeconds(12), [message, token, path]);
+                marker.RecordCrash(new InvalidOperationException($"{message} {token} {path}"));
+            }
+            using var restarted = RunMarker.Start(folder, "1.2.4");
+            using var key = Key.Create(KeyAgreementAlgorithm.X25519, new KeyCreationParameters { ExportPolicy = KeyExportPolicies.AllowPlaintextExport });
+            var uplink = new Uplink();
+            var send = new FeedbackSendViewModel(new FeedbackSender(uplink, new("test", key.PublicKey.Export(KeyBlobFormat.RawPublicKey))));
+            var review = new FeedbackReviewViewModel(new FeedbackBundleSource(new NoReads(), privateNames: []), send, "private-session", "private title", recovery: restarted.Previous);
+
+            review.Start();
+            for (var i = 0; i < 100 && send.State != FeedbackSendState.Sent; i++) { await Task.Delay(50); }
+
+            Assert.Equal(FeedbackSendState.Sent, send.State);
+            var opened = Encoding.UTF8.GetString(FeedbackEnvelopeV1.Open(Assert.Single(uplink.Uploaded), key.Export(KeyBlobFormat.RawPrivateKey)));
+            using var doc = JsonDocument.Parse(opened);
+            Assert.Equal("crash", doc.RootElement.GetProperty("recovery").GetProperty("Stage").GetString());
+            Assert.Equal("1.2.3", doc.RootElement.GetProperty("recovery").GetProperty("Version").GetString());
+            foreach (var excluded in new[] { token, "ghp_", message, "private chat", path, "private-person", "private-session", "private title" })
+            {
+                Assert.DoesNotContain(excluded, opened, StringComparison.OrdinalIgnoreCase);
+            }
+            restarted.Complete();
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, recursive: true); } }
+    }
+
+    [Theory]
+    [InlineData(int.MinValue)]
+    [InlineData(-2147467259)]
+    [InlineData(0)]
+    [InlineData(int.MaxValue)]
+    public async Task Recovery_upload_retains_the_typed_hresult_from_the_crashed_run(int hresult)
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-recovery-hresult-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using (var marker = RunMarker.Start(folder, "1.2.3"))
+            {
+                marker.RecordCrash(new System.Runtime.InteropServices.COMException("private crash message", hresult));
+            }
+            using var restarted = RunMarker.Start(folder, "1.2.4");
+            var bundle = await Gather(restarted.Previous);
+            using var key = Key.Create(KeyAgreementAlgorithm.X25519, new KeyCreationParameters { ExportPolicy = KeyExportPolicies.AllowPlaintextExport });
+            var uplink = new Uplink();
+
+            Assert.IsType<FeedbackSendResult.Sent>(await new FeedbackSender(uplink, new("test", key.PublicKey.Export(KeyBlobFormat.RawPublicKey))).SendAsync(bundle, default));
+            var opened = FeedbackEnvelopeV1.Open(Assert.Single(uplink.Uploaded), key.Export(KeyBlobFormat.RawPrivateKey));
+
+            Assert.Equal(bundle.CanonicalBytes.ToArray(), opened);
+            using var doc = JsonDocument.Parse(opened);
+            var recovery = doc.RootElement.GetProperty("recovery");
+            Assert.Equal("1.2.3", recovery.GetProperty("Version").GetString());
+            Assert.Equal("crash", recovery.GetProperty("Stage").GetString());
+            Assert.Equal("System.Runtime.InteropServices.COMException", recovery.GetProperty("ExceptionType").GetString());
+            Assert.Equal(JsonValueKind.Number, recovery.GetProperty("HResult").ValueKind);
+            Assert.Equal(hresult, recovery.GetProperty("HResult").GetInt32());
+            Assert.DoesNotContain("private crash message", bundle.Text, StringComparison.Ordinal);
+            Assert.Equal(1, uplink.Slots);
+            restarted.Complete();
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, recursive: true); } }
     }
 
     [Theory]
@@ -135,6 +217,14 @@ public sealed class RecoveryPrivacyTests
         Assert.Equal(1, uplink.Slots);
     }
 
+    [Fact]
+    public async Task The_recovery_report_carries_the_versions_unclean_exit_count()
+    {
+        var bundle = await Gather(new(true, "1.2.3") { UncleanExits = 4 });
+        using var doc = JsonDocument.Parse(bundle.CanonicalBytes);
+        Assert.Equal(4, doc.RootElement.GetProperty("recovery").GetProperty("UncleanExits").GetInt32());
+    }
+
     [Theory]
     [InlineData(double.NaN)]
     [InlineData(double.PositiveInfinity)]
@@ -172,6 +262,11 @@ public sealed class RecoveryPrivacyTests
     [InlineData("\"ExceptionType\":null", "\"ExceptionType\":\"System.Exception: details\"")]
     [InlineData("\"ExceptionType\":null", "\"ExceptionType\":\"System.InvalidOperationException 0x80131509\"")]
     [InlineData("\"ExceptionType\":null", "\"ExceptionType\":\"Unknown.Type\"")]
+    [InlineData("\"HResult\":null", "\"HResult\":null,\"UncleanExits\":0")]
+    [InlineData("\"HResult\":null", "\"HResult\":null,\"UncleanExits\":10000")]
+    [InlineData("\"HResult\":null", "\"HResult\":null,\"UncleanExits\":\"3\"")]
+    [InlineData("\"HResult\":null", "\"HResult\":null,\"UncleanExits\":1.5")]
+    [InlineData("\"HResult\":null", "\"HResult\":null,\"UncleanExits\":1,\"UncleanExits\":1")]
     [InlineData("\"bundleId\":\"" + Id + "\"", "\"bundleId\":0")]
     [InlineData("\"bundleId\":\"" + Id + "\"", "\"bundleId\":\"AQAAAAAAAAAAAAAAAAAAAA\"")]
     [InlineData("\"bundleId\":\"" + Id + "\"", "\"bundleId\":\"" + Id + "==\"")]
@@ -194,6 +289,8 @@ public sealed class RecoveryPrivacyTests
     [Theory]
     [InlineData("null")]
     [InlineData("-2147467259")]
+    [InlineData("null,\"UncleanExits\":9999")]
+    [InlineData("null,\"UncleanExits\":null")]
     public async Task Allowed_structured_values_continue_through_the_existing_sender(string hresult)
     {
         using var key = Key.Create(KeyAgreementAlgorithm.X25519);

@@ -62,7 +62,8 @@ level, integers only (no fraction or exponent). It carries the merge state of §
 (`pwa/js/order-merge.js`, `OrderMerge.cs`) in a compact form, because the merge form does not fit
 64 KiB at the design's 500 rows: the record of vector `limits` (500 rows, 125 group memberships, 32
 groups, 20 tombstones) is 43,616 bytes in the form below, 87 a row, and 97,610 bytes in the merge
-form (more with 32-hex host ids). The expansion is exact, so the merge ports are unchanged.
+form (more with 32-hex host ids). The expansion is exact; the JavaScript merge preserves a
+tombstone's original day through local persistence.
 
 ```jsonc
 { "v": 1,
@@ -81,6 +82,8 @@ form (more with 32-hex host ids). The expansion is exact, so the merge ports are
 - A key lives in its live map or in `x`, never both. `day` is the UTC day number (milliseconds / 86,400,000,
   rounded down, at most 100,000) on the writer's clock when it wrote the tombstone; it is read only to
   age the tombstone (§5), never to order anything. A `day` after the reader's today is aged as today.
+  Copies of the same tombstone with conflicting known days are refused; a legacy copy without
+  a day keeps its dated peer's day. Locally created group tombstones record the deletion day.
 - A row key is the host index (decimal), a line feed and the session id (1 to 128 characters, no
   control character). A fractional key is 1 to 32 characters of `[0-9a-z]`, compared as strings. A
   group id is a lowercase UUID, 36 characters. A group name is 1 to 40 characters, trimmed, with no
@@ -115,13 +118,18 @@ replayed by `pwa/test/unit/marker-record.test.mjs`.
 | Group name | 40 characters |
 | Tombstone age | 30 days: a writer leaves a tombstone out once `today - day > 30` |
 
+A writer refuses undated local tombstones until a one-time migration has persisted a stable
+deletion day; fitting never invents or changes that day.
+
 If a record would exceed 65,536 bytes: tombstones older than 30 days go first, then rows of ended
 sessions, oldest first (with their membership registers). If it still does not fit, the writer keeps
 the change on this device, shows "Not fully synced", and drops nothing else. Rows past 500 (the last in
 the order: fractional key, then device tag, then row key) live only on this device. A writer checks what
 it writes with the reader's rules (§6) and sends nothing a reader would refuse. A row left out of an object is not deleted: it is not a tombstone, and a device that
 holds it keeps it. A writer's ended rows and their day are its own input; which sessions are ended is
-a client's knowledge, never in the record. The code and vectors for this section are the next piece.
+a client's knowledge, never in the record. Writer vectors (`writer` and `marker.fit`) are in
+[vectors/order-records.json](vectors/order-records.json), replayed by `order-record.test.mjs`
+and `marker-record.test.mjs`.
 
 ## 6. A reader refuses
 

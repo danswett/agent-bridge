@@ -89,7 +89,7 @@ public sealed partial class LaunchViewModel
     // shows when its machine is picked again.
     readonly Dictionary<string, TrustAnswer> trustAnswers = new(StringComparer.Ordinal);
     // By machine key: the question an unconfirmed launch from here met, and the prompt it sent.
-    readonly Dictionary<string, (TrustQuestion Question, string? Prompt, string Request)> askedBy = new(StringComparer.Ordinal);
+    readonly Dictionary<string, (TrustQuestion Question, string? Prompt, string? FleetName, string Request)> askedBy = new(StringComparer.Ordinal);
     readonly Dictionary<string, TrustCard> trustCards = new(StringComparer.Ordinal);
     // This machine's questions as listed for this app, locally or through an older host's loopback.
     IReadOnlyList<TrustQuestion>? localTrust;
@@ -322,7 +322,7 @@ public sealed partial class LaunchViewModel
             if (askedBy.TryGetValue(answer.Machine, out var by) && SameQuestion(by.Question, answer.Question))
             {
                 askedBy.Remove(answer.Machine);
-                if ((string.IsNullOrWhiteSpace(prompt) ? null : prompt) == by.Prompt) { Prompt = ""; CoordinatorRole = ""; }
+                WentWith(by.Prompt, by.FleetName);
                 // That launch's own status says so too, rather than that it was not confirmed,
                 // whether or not its session could be followed (Codex's has no id until it starts;
                 // a Copilot's may be listed already).
@@ -333,7 +333,7 @@ public sealed partial class LaunchViewModel
                 // Its unchanged prompt goes too: once late is let go, StartedLate never clears it.
                 if (lost is null && last is { } launched && launched.Request == late!.Request)
                 {
-                    if (launched.Payload is LaunchRequest sent && (string.IsNullOrWhiteSpace(prompt) ? null : prompt) == sent.Prompt) { Prompt = ""; CoordinatorRole = ""; }
+                    if (launched.Payload is LaunchRequest sent) { WentWith(sent.Prompt, sent.FleetName); }
                     startedLate = late.Request;
                     Show();
                 }

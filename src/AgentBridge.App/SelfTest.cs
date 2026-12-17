@@ -19,16 +19,39 @@ namespace AgentBridge.App;
 // session, saves a picture of each page beside the result file, writes what it saw and exits.
 static partial class SelfTest
 {
-    public static async Task RunAsync(MainWindow window, MainViewModel main, LaunchViewModel launch, string outFile, DemoHost demo, DemoHost remote, Action<int> exit, SelfTestShard? shardOf = null)
+    public static async Task RunAsync(MainWindow window, MainViewModel main, LaunchViewModel launch, string outFile, DemoHost demo, DemoHost remote, DemoFleetLink demoFleet, Action<int> exit, SelfTestShard? shardOf = null)
     {
         var shard = shardOf ?? SelfTestShard.Whole;
         var result = new Dictionary<string, object?>();
         // A shard (#1755) runs the start below and then only its stages; the file says which, so a join can add them up.
         List<string> ran = [];
         result["shard"] = shard.ToString(); result["stages"] = ran; result["stagesAll"] = SelfTestStages.All;
-        bool Stage(string name) { if (!shard.Runs(name)) { return false; } ran.Add(name); return true; }
         var checks = new List<string>();
         var failures = new List<string>();
+        // Each stage's checks and time, so a join can hold every shard's stage to the whole run's (#6369): a stage that
+        // misses state an earlier stage leaves behind makes fewer checks there, not only a failed one.
+        Dictionary<string, int> stageChecks = [];
+        Dictionary<string, long> stageMs = [];
+        result["stageChecks"] = stageChecks; result["stageMs"] = stageMs;
+        string? current = null;
+        var mark = 0;
+        var stageClock = System.Diagnostics.Stopwatch.StartNew();
+        void EndStage()
+        {
+            if (current is null) { return; }
+            stageChecks[current] = checks.Count + failures.Count - mark;
+            stageMs[current] = stageClock.ElapsedMilliseconds;
+            current = null;
+        }
+        bool Stage(string name)
+        {
+            EndStage();
+            if (!shard.Runs(name)) { return false; }
+            ran.Add(name);
+            (current, mark) = (name, checks.Count + failures.Count);
+            stageClock.Restart();
+            return true;
+        }
         var latestTiming = new LatestTiming(AppLog.Write);
         result["latestTiming"] = latestTiming.Records;
         void Check(bool ok, string what)
@@ -103,6 +126,7 @@ static partial class SelfTest
         CheckFonts(window, Check);
             await CheckInlineMono(window, Check);
             await CheckCodeBlocks(window, Check, outFile);
+            await CheckMarkdownTables(window, Check, outFile);
             await CheckUnparsableMarkdown(window, Check);
             // Written down first: without its fix, the next check ends the process (0xC000027B).
             await Write(outFile, result, checks, failures, "a word too long for WinUI's text layout");
@@ -111,6 +135,7 @@ static partial class SelfTest
             await CheckFeedbackEntry(window, Check);
             await CheckShell(window, main, Check);
             await CheckStatusLines(window, main, Check);
+            CheckFlowLayout(Check);
             await CheckCurrentTools(window, main, Check);
             await CheckUpdateBanner(window, main, Check, outFile);
 
@@ -197,6 +222,20 @@ static partial class SelfTest
                 Check(main.Selected == openBefore && openBefore != moving, $"leaves the open session open while another row moves and takes focus ({main.Selected?.Id ?? "none"})");
             }
             else { Check(false, "finds a row that can move down"); }
+            // A row moved from its menu into a collapsed group folds away, and the group's header takes keyboard focus (#1618 G6).
+            if (Rows(window).Select(r => r.Card).FirstOrDefault(c => c is { Row: not null, Pinned: false } && c != main.Selected && c.Question is null) is { } folding)
+            {
+                var group = main.CreateGroup($"Self-test {Guid.NewGuid():N}"[..18]);
+                main.SetGroupCollapsed(group, true);
+                folding.WantsRowFocus = true;
+                folding.Row!.MoveToGroup(group);
+                bool OnHeader() => Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(window.RootElement.XamlRoot) is FrameworkElement f && AutomationProperties.GetAutomationId(f) == "GroupHeader-" + group;
+                var onHeader = await Until(OnHeader, TimeSpan.FromSeconds(5));
+                Check(onHeader && !main.Sessions.Contains(folding), $"gives keyboard focus to a collapsed group's header when a row moves into it ({FocusedName(window)})");
+                main.DeleteGroupAndFocus(group);
+                await Task.Delay(300);
+            }
+            else { Check(false, "finds a row to move into a collapsed group"); }
             // Keyboard focus put on a row by itself opens nothing (SingleSelectionFollowsFocus is
             // off); once an arrow key has moved it there, the row with focus is opened.
             var ordered = Rows(window).OrderBy(Top).ToList();
@@ -307,7 +346,7 @@ static partial class SelfTest
                 "latest: records Windows view check timings");
             await CheckHistoryBottomBounce(window, main, demo, Check, outFile);
             await CheckWheelNotches(window, main, demo, Check, outFile);
-            await CheckHistoryScrollPreserve(window, main, demo, Check);
+            await CheckHistoryScrollPreserve(window, main, demo, Check, demoFleet);
             await CheckHistoryYourMessages(window, main, Check);
             await CheckMessageTimes(window, main, Check);
             await CheckHistoryScrollBudget(window, main, demo, Check, result);
@@ -323,8 +362,7 @@ static partial class SelfTest
             await Task.Delay(700);
             Check(Fits(window, "LaunchPane"), "fits the Launch page's column in a wide window");
             var before = main.AllCards.Count();
-            const string launchedPrompt = "Summarize the open pull requests.";
-            launch.Prompt = launchedPrompt;
+            launch.Prompt = YoursPrompt;
             await Picture(window.RootElement, Path.ChangeExtension(outFile, ".launch.png"));
             if (ById<Button>(window.RootElement, "LaunchButton") is { } go)
             {
@@ -335,7 +373,7 @@ static partial class SelfTest
             }
             else { Check(false, "finds the Launch button"); }
             await Picture(window.RootElement, Path.ChangeExtension(outFile, ".launched.png"));
-            await CheckYourMessages(window, main, Check, outFile, launchedPrompt);
+            await CheckYourMessages(window, main, Check, outFile, YoursPrompt);
             await CheckPrompts(window, main, demo, Check, outFile);
             await CheckSentAttachments(window, main, demo, Check);
             Resize(window, 1000, 900);
@@ -422,6 +460,9 @@ static partial class SelfTest
             await CheckMoveStrip(window, main, demo, Check, outFile, result);
         contrast:
             if (!Stage("contrast")) { goto resize; }
+            // A shard without the launch stage has no launched session for high contrast's pictures of it: launch it as the
+            // whole run had, first.
+            if (yoursId is null && !shard.Runs("launch")) { await LaunchYours(window, main, launch); }
             // The gallery's sessions are gone, and the one open with them: high contrast's pass
             // draws the Sessions page as the theme passes did, a delegate in its strip and inspector.
             await ShowADelegate(window, main, Check);
@@ -434,7 +475,8 @@ static partial class SelfTest
             // Last, as it adds sessions every check above counts without (#765).
             await Write(outFile, result, checks, failures, "live resize");
             await MeasureResize(window, main, demo, Check, outFile, result);
-        done:;
+        done:
+            EndStage();
         }
         catch (Exception e)
         {
@@ -757,8 +799,7 @@ static partial class SelfTest
         else { check(false, "finds Needs you and a second session to scroll the list to"); }
     }
 
-    // Send feedback (#738), from Settings and from the tray's menu: both open the one dialog that
-    // says feedback isn't available yet, and nothing offers to send. The tray's menu is Win32's
+    // Send feedback (#738), from Settings and from the tray's menu. The tray's menu is Win32's
     // and can't be clicked here, so its choice goes through the same dispatch (TrayIcon.Run) and
     // the same action the app gives the tray, from a window hidden in the notification area.
     static async Task CheckFeedbackEntry(MainWindow window, Action<bool, string> check)
@@ -766,14 +807,18 @@ static partial class SelfTest
         ContentDialog? Dialog() => VisualTreeHelper.GetOpenPopupsForXamlRoot(window.RootElement.XamlRoot)
             .Select(p => p.Child).OfType<UIElement>()
             .SelectMany(c => c is ContentDialog d ? (IEnumerable<ContentDialog>)new[] { d } : Find<ContentDialog>(c))
-            .FirstOrDefault(d => AutomationProperties.GetAutomationId(d) == "FeedbackUnavailable");
+            .FirstOrDefault(d => AutomationProperties.GetAutomationId(d) == "FeedbackDialog");
         async Task Unavailable(string from)
         {
             var opened = await Until(() => Dialog() is not null, TimeSpan.FromSeconds(5));
             var dialog = Dialog();
-            check(opened && dialog is { Title: "Send feedback", Content: "Feedback isn't available in the Windows app yet.", CloseButtonText: "Close", PrimaryButtonText: "", SecondaryButtonText: "" },
+            check(opened && dialog is { Title: "Send feedback", CloseButtonText: "Close" }
+                && ById<TextBlock>(dialog, "FeedbackAvailability")?.Text == AgentBridge.App.Core.Feedback.FeedbackSenderFactory.UnavailableText
+                && ById<Button>(dialog, "FeedbackSend")?.Visibility == Visibility.Collapsed,
                 $"says feedback is unavailable without offering a send, from {from}");
-            dialog?.Hide();
+            if (dialog is not null && ById<Button>(dialog, "FeedbackClose") is { } close)
+            { ((IInvokeProvider)new ButtonAutomationPeer(close).GetPattern(PatternInterface.Invoke)).Invoke(); }
+            else { check(false, $"finds Close feedback from {from}"); dialog?.Hide(); }
             check(await Until(() => Dialog() is null && !window.FeedbackOpen, TimeSpan.FromSeconds(5)), $"closes the feedback dialog opened from {from}");
         }
 

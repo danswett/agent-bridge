@@ -19,8 +19,12 @@ public sealed record GitResult(bool Ran, int ExitCode, string Output, string Err
 // git, run windowless with its output read, never waiting on a prompt nobody can answer.
 public static class Git
 {
+    // How many times this thread has asked for git, so a test can show a path never starts it.
+    [ThreadStatic] internal static int RunsOnThisThread;
+
     public static GitResult Run(string directory, IReadOnlyList<string> arguments, TimeSpan? timeout = null, IReadOnlyDictionary<string, string>? environment = null)
     {
+        RunsOnThisThread++;
         var start = new ProcessStartInfo("git")
         {
             RedirectStandardOutput = true,
@@ -256,6 +260,12 @@ public static class Worktrees
             ct.ThrowIfCancellationRequested();
         var physical = Folders.Physical(folder);
         if (physical is null) { return null; }
+        // A worktree's top holds a .git file, so a folder with no .git at or above it cannot be
+        // in one, and git is not started to say so. Every pass of the resume list asks about
+        // each session's folder; with ~100 sessions in folders outside any repository, that
+        // started git about 20 times a second, and the process churn stalled every core for
+        // milliseconds at a time, enough to drop out USB audio.
+        if (!UnderGitMetadata(physical)) { return null; }
             ct.ThrowIfCancellationRequested();
         var top = Git.Run(physical, ["rev-parse", "--show-toplevel"]);
         if (!top.Ok || Folders.Physical(top.Output.Trim()) is not { } worktree || !(IsManaged(worktree) || IsAgentHaBridges(worktree))) { return null; }
@@ -276,6 +286,16 @@ public static class Worktrees
         return null;
     }
 
+    static bool UnderGitMetadata(string folder)
+    {
+        for (var d = new DirectoryInfo(folder); d is not null; d = d.Parent)
+        {
+            var git = Path.Combine(d.FullName, ".git");
+            if (File.Exists(git) || Directory.Exists(git)) { return true; }
+        }
+        return false;
+    }
+
     // Locks the worktree until its session registers, with a reason that names this launch,
     // or says why it could not. A worktree already locked by anyone is left as it is.
     public static (string? Token, string? Problem) Reserve(string worktree)
@@ -284,12 +304,36 @@ public static class Worktrees
         if (AdminFolder(worktree) is { } admin && File.Exists(Path.Combine(admin, "locked"))) { return (null, null); }
         var token = ReservationPrefix + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
         var locked = Git.Run(worktree, ["worktree", "lock", "--reason", token, worktree]);
+        if (locked.Ok) { reservations[token] = 0; }
         return locked.Ok ? (token, null) : (null, $"Cannot protect the worktree while its session starts: {locked.Said}");
+    }
+
+    // #7790: the launches this host process is still starting. A launch's lock is released by the follower that holds its
+    // token in memory, so a host restarted or updated mid-follow left the lock for good: the tree was then retained forever,
+    // still counted, and about ten of them refused every isolated launch in the repository until a person ran
+    // `git worktree unlock`. A launch lock that is none of these and is older than any follow can last was left by an
+    // earlier host, and the reclaimer lets it go; every other protection (a live session, uncommitted or ignored files, a
+    // branch, commits ahead, age) still decides whether the tree is removed.
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> reservations = new(StringComparer.Ordinal);
+    // Longer than the longest follow (a folder-trust question, 30 minutes), as LaunchProvenance.FleetReservationLifetime is, so
+    // another profile's host starting a launch in the same repository still holds its own lock.
+    internal static readonly TimeSpan ReservationOutlived = TimeSpan.FromMinutes(40);
+
+    static bool LeftByAnEarlierHost(string lockFile, Func<DateTimeOffset> now)
+    {
+        try
+        {
+            var reason = File.ReadAllText(lockFile).Trim();
+            return reason.StartsWith(ReservationPrefix, StringComparison.Ordinal) && !reservations.ContainsKey(reason)
+                && now().UtcDateTime - File.GetLastWriteTimeUtc(lockFile) >= ReservationOutlived;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
 
     // Unlocks it, only if the lock is still exactly this launch's.
     public static bool Release(string worktree, string token)
     {
+        reservations.TryRemove(token, out _);
         if (!token.StartsWith(ReservationPrefix, StringComparison.Ordinal) || AdminFolder(worktree) is not { } admin) { return false; }
         string reason;
         try { reason = File.ReadAllText(Path.Combine(admin, "locked")).Trim(); }
@@ -365,7 +409,9 @@ public static class Worktrees
         if (usage.InUse(worktree)) { return "a live session is working in it"; }
         if (CommonDir(worktree) is not { } own || !Folders.Same(own, common)) { return "which repository it belongs to is uncertain"; }
         if (AdminFolder(worktree) is not { } admin) { return "its git administration folder cannot be found"; }
-        if (File.Exists(Path.Combine(admin, "locked"))) { return "it is locked (a launch still starting, or someone's lock)"; }
+        var lockFile = Path.Combine(admin, "locked");
+        if (File.Exists(lockFile) && !(LeftByAnEarlierHost(lockFile, now) && Git.Run(worktree, ["worktree", "unlock", worktree]).Ok))
+        { return "it is locked (a launch still starting, or someone's lock)"; }
         return Unfinished(worktree, baseRef, idleHours, now);
     }
 

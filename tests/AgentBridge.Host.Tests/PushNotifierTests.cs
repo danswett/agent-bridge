@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Core.Watch;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
@@ -1085,6 +1086,103 @@ public sealed class PushNotifierTests : IDisposable
         await After(TimeSpan.FromSeconds(1));
 
         Assert.Equal("2 sessions need you", Assert.Single(Received()).Notification.GetProperty("title").GetString());
+    }
+
+    async Task QueuePromptWatch()
+    {
+        using var cts = new CancellationTokenSource();
+        await SessionWatchLoop.StartIfEnabled(true, true, source.Snapshot, () => source.Held is not null,
+            new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
+            notifier.NotifyWatch, logs.Add, cts.Token, () => T,
+            _ => { cts.Cancel(); return Task.CompletedTask; })!;
+    }
+
+    [Theory]
+    [InlineData("answered")]
+    [InlineData("ending")]
+    [InlineData("removed")]
+    [InlineData("new-question")]
+    [InlineData("new-episode")]
+    [InlineData("held")]
+    public async Task A_queued_prompt_watch_is_dropped_on_reconnect_when_its_episode_is_no_longer_known_current(string change)
+    {
+        var prompt = S("aaaaaaaa-1111", SessionStatus.Waiting, question: Q("q1")) with { StatusSince = T.AddMinutes(-6) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, prompt);
+        Subscribe(Phone);
+        sender.Connected = false;
+        await QueuePromptWatch();
+        Assert.Equal(1, notifier.Pending);
+
+        source.Sessions.Clear();
+        if (change != "removed")
+            source.Sessions.Add(change switch
+            {
+                "answered" => prompt with { Status = SessionStatus.Working, Question = null },
+                "ending" => prompt with { Status = SessionStatus.Ending },
+                "new-question" => prompt with { Question = Q("q2") },
+                "held" => prompt,
+                _ => prompt with { StatusSince = T },
+            });
+        if (change == "held") source.Held = new DiscoveryHeld("incomplete", [AgentKind.Copilot]);
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+
+        Assert.Empty(Received());
+        Assert.Equal(0, notifier.Pending);
+    }
+
+    [Fact]
+    public async Task A_queued_watch_digest_is_rebuilt_with_only_the_prompts_still_waiting()
+    {
+        var a = S("aaaaaaaa-1111", SessionStatus.Waiting, question: Q("q1"), title: "secret a") with { StatusSince = T.AddMinutes(-6) };
+        var b = S("bbbbbbbb-2222", SessionStatus.Waiting, question: Q("q2"), title: "secret b") with { StatusSince = T.AddMinutes(-6) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, a, b);
+        Subscribe(Phone);
+        sender.Connected = false;
+        await QueuePromptWatch();
+        source.Sessions.Remove(a);
+        sender.Connected = true;
+        await notifier.PumpAsync();
+
+        var notice = Assert.Single(Received()).Notification;
+        Assert.Equal("1 session needs you", notice.GetProperty("title").GetString());
+        Assert.Equal("1 waiting at a prompt: bbbbbbbb", notice.GetProperty("body").GetString());
+        Assert.DoesNotContain("secret", notice.GetRawText());
+    }
+
+    [Fact]
+    public async Task A_watch_retry_is_cancelled_when_the_prompt_resolves_after_a_transient_failure()
+    {
+        var prompt = S("aaaaaaaa-1111", SessionStatus.Waiting, question: Q("q1")) with { StatusSince = T.AddMinutes(-6) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, prompt);
+        Subscribe(Phone);
+        sender.Respond = _ => new PushResult(503, "unavailable");
+        await QueuePromptWatch();
+        await notifier.PumpAsync();
+        Assert.Equal(1, sender.Attempts);
+        Assert.Equal(1, notifier.Pending);
+        source.Sessions.Clear();
+        sender.Respond = null;
+        await After(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(1, sender.Attempts);
+        Assert.Empty(Received());
+        Assert.Equal(0, notifier.Pending);
+    }
+
+    [Fact]
+    public async Task The_stopped_watch_notice_is_delivered_without_a_live_prompt()
+    {
+        Start();
+        Subscribe(Phone);
+        using var cts = new CancellationTokenSource();
+        await SessionWatchLoop.StartIfEnabled(true, true, () => throw new IOException("discovery"), () => false,
+            new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
+            notifier.NotifyWatch, logs.Add, cts.Token, () => T, _ => Task.CompletedTask)!;
+        await notifier.PumpAsync();
+
+        Assert.Equal("Session watch stopped", Assert.Single(Received()).Notification.GetProperty("title").GetString());
     }
 
     // Quality, #4335 (mutation survivors): the digest's own slot, tag, topic and time to live, its right to be sent at all, and that it wakes the pump.
@@ -2580,6 +2678,7 @@ public sealed class PushNotifierTests : IDisposable
     sealed class FakeSource : ISessionSource
     {
         public List<Session> Sessions { get; } = [];
+        public DiscoveryHeld? Held { get; set; }
         public long Revision => 0;
         public event EventHandler<SessionChange>? Changed;
         public IReadOnlyList<Session> Snapshot() => Sessions;

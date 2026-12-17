@@ -215,7 +215,7 @@ function Get-ReleaseRuns([string]$Repository, [int]$Count = 20) {
         # number (0.1.<number>), so its artifacts carry the version the selector floors against. None yet: Full is $null.
         $fullPath = & dotnet $quality release-full-run --repository $Repository --sha $sha
         if ($LASTEXITCODE) { throw 'FULL run lookup path unavailable' }
-        $fullRows = @(Invoke-ReleaseGh api $fullPath --jq '.workflow_runs[] | [.id, .conclusion, .head_sha, .event, .head_branch] | @tsv')
+        $fullRows = @(Invoke-ReleaseGh api $fullPath --jq '.workflow_runs[] | [.id, .conclusion, .head_sha, .event, .head_branch, "", .display_title] | @tsv')
         $fullJson = & dotnet $quality release-full-run --sha $sha --rows (ConvertTo-Json -InputObject $fullRows -Compress)
         if ($LASTEXITCODE) { throw 'FULL run selection unavailable' }
         $fullRow = $fullJson | ConvertFrom-Json

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.Processes;
@@ -65,7 +66,7 @@ public sealed class FleetStartedAtTests
     }
 
     [Fact]
-    public async Task Signed_byte_fitting_keeps_recent_entries_reports_omissions_and_preserves_wire_caps()
+    public async Task Signer_is_called_once_per_publication()
     {
         var source = new FleetPublisherTests.Source
         {
@@ -75,9 +76,13 @@ public sealed class FleetStartedAtTests
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var q = key.ExportParameters(false).Q;
         byte[] point = [4, .. q.X!, .. q.Y!];
+        var signatures = 0;
         // Ordinary 64-row records fit; oversize the fixture header to exercise defensive byte fitting.
         var publisher = new FleetPublisher(source, new string('m', 2048), _ => new string('+', 64), sign: r =>
-            FleetRecordSigning.Sign(r, bytes => P256.FromRaw(key.SignData(bytes, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))));
+        {
+            signatures++;
+            return FleetRecordSigning.Sign(r, bytes => P256.FromRaw(key.SignData(bytes, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation)));
+        });
         Assert.True(await publisher.PublishAsync((record, _) =>
         {
             var entries = record.GetProperty("sessions");
@@ -92,6 +97,84 @@ public sealed class FleetStartedAtTests
             Assert.True(JsonSerializer.SerializeToUtf8Bytes(new { t = "registry-put", record }, ProtocolJson.Options).Length <= 24 * 1024);
             return Task.CompletedTask;
         }));
+        Assert.Equal(1, signatures);
+    }
+
+    [Theory]
+    [InlineData(RegistryStreamProtocol.LegacyMaxRecordBytes)]
+    [InlineData(RegistryStreamProtocol.MaxRecordBytes)]
+    public async Task Record_exactly_at_the_cap_is_published_unchanged(int cap)
+    {
+        var record = await PublishBoundaryAsync(cap - 105, cap);
+        Assert.Equal(cap, Encoding.UTF8.GetByteCount(record.GetRawText()));
+        Assert.Equal(2, record.GetProperty("sessions").GetArrayLength());
+        Assert.False(record.GetProperty("truncated").GetBoolean());
+        Assert.False(record.TryGetProperty("total", out _));
+    }
+
+    [Theory]
+    [InlineData(RegistryStreamProtocol.LegacyMaxRecordBytes)]
+    [InlineData(RegistryStreamProtocol.MaxRecordBytes)]
+    public async Task Record_one_byte_over_the_cap_drops_the_least_recent_session_before_signing(int cap)
+    {
+        var record = await PublishBoundaryAsync(cap - 105 + 1, cap);
+        Assert.Single(record.GetProperty("sessions").EnumerateArray());
+        Assert.Equal(FleetPublisherTests.NewSession(2).Id[..16], record.GetProperty("sessions")[0].GetProperty("id").GetString());
+        Assert.True(record.GetProperty("truncated").GetBoolean());
+        Assert.Equal(2, record.GetProperty("total").GetInt32());
+    }
+
+    [Fact]
+    public async Task Record_at_cap_plus_signature_signs_once_and_stays_under_the_cap()
+    {
+        var record = await PublishBoundaryAsync(RegistryStreamProtocol.LegacyMaxRecordBytes, RegistryStreamProtocol.LegacyMaxRecordBytes);
+        Assert.Single(record.GetProperty("sessions").EnumerateArray());
+        Assert.True(record.GetProperty("truncated").GetBoolean());
+        Assert.Equal(2, record.GetProperty("total").GetInt32());
+    }
+
+    [Fact]
+    public async Task A_signer_exceeding_the_reserved_field_is_refused_before_publication()
+    {
+        var published = false;
+        var cap = RegistryStreamProtocol.LegacyMaxRecordBytes;
+        await Assert.ThrowsAsync<InvalidDataException>(() => PublishBoundaryAsync(cap - 105, cap, 97, () => published = true));
+        Assert.False(published);
+    }
+
+    static async Task<JsonElement> PublishBoundaryAsync(int unsignedBytes, int cap, int signatureCharacters = 96, Action? put = null)
+    {
+        var source = new FleetPublisherTests.Source
+        {
+            Sessions = Enumerable.Range(1, 2).Select(i => FleetPublisherTests.NewSession(i) with { StatusSince = Fixture.T0.AddSeconds(i) }).ToList(),
+        };
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Fixture.T0);
+        var baseline = 0;
+        await new FleetPublisher(source, "m", time: time).PublishAsync((r, _) =>
+        {
+            baseline = Encoding.UTF8.GetByteCount(r.GetRawText());
+            return Task.CompletedTask;
+        });
+        var signatures = 0;
+        JsonElement signedInput = default;
+        var publisher = new FleetPublisher(source, new string('m', 1 + unsignedBytes - baseline), time: time, sign: r =>
+        {
+            signatures++;
+            Assert.True(Encoding.UTF8.GetByteCount(r.GetRawText()) + 105 <= cap);
+            signedInput = r.Clone();
+            var result = JsonNode.Parse(r.GetRawText())!.AsObject();
+            // Worst-case P-256 DER (72 bytes) takes 96 base64url characters plus 9 JSON bytes.
+            result["sig"] = new string('s', signatureCharacters);
+            return JsonSerializer.SerializeToElement(result, ProtocolJson.Options);
+        });
+        JsonElement record = default;
+        Assert.True(await publisher.PublishAsync((r, _) => { put?.Invoke(); record = r; return Task.CompletedTask; }, relayRecordMaxBytes: cap));
+        Assert.Equal(1, signatures);
+        Assert.Equal(FleetRecordSigning.CanonicalBytes(signedInput), FleetRecordSigning.CanonicalBytes(record));
+        Assert.InRange(Encoding.UTF8.GetByteCount(record.GetRawText()), 1, cap);
+        var frameCap = cap == RegistryStreamProtocol.LegacyMaxRecordBytes ? 24 * 1024 : RegistryStreamProtocol.MaxFrameBytes;
+        Assert.InRange(JsonSerializer.SerializeToUtf8Bytes(new { t = "registry-put", record }, ProtocolJson.Options).Length, 1, frameCap);
+        return record;
     }
 
     [Fact, Trait("Category", "Process")]

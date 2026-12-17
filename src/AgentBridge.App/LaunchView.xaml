@@ -156,12 +156,24 @@
                         AutomationProperties.AutomationId="LaunchMayStartAgents"
                         Visibility="{x:Bind local:Ui.Show(ViewModel.ShowMayStartAgents), Mode=OneWay}"
                         IsChecked="{x:Bind ViewModel.MayStartAgents, Mode=TwoWay}" />
+                    <CheckBox
+                        Content="Headless (no console: messages go to its inbox)"
+                        AutomationProperties.AutomationId="LaunchHeadless"
+                        Visibility="{x:Bind local:Ui.Show(ViewModel.ShowHeadless), Mode=OneWay}"
+                        IsChecked="{x:Bind ViewModel.Headless, Mode=TwoWay}" />
                     <TextBox
                         Header="Role (coordinators only)"
                         AutomationProperties.AutomationId="LaunchCoordinatorRole"
                         PlaceholderText="Leave blank for a worker. A lead, Quality or SRE session: its role name"
                         Visibility="{x:Bind local:Ui.Show(ViewModel.ShowCoordinatorRole), Mode=OneWay}"
                         Text="{x:Bind ViewModel.CoordinatorRole, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                    <TextBox
+                        Header="Fleet name"
+                        AutomationProperties.AutomationId="LaunchFleetName"
+                        MaxLength="64"
+                        PlaceholderText="Optional. The name agents find this session by"
+                        Visibility="{x:Bind local:Ui.Show(ViewModel.ShowFleetName), Mode=OneWay}"
+                        Text="{x:Bind ViewModel.FleetName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                     <TextBox
                         Header="First message"
                         AutomationProperties.AutomationId="LaunchPrompt"
