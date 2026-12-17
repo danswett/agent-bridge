@@ -3,5 +3,7 @@
   "      Offline join of explicit published-app self-test JSON results; N is 1..3.",
   "      Paths are literal (including commas). No app, catalog, or network is used.",
   "      --stage-out FILE instead validates ONE shard against the app's stage plan,",
-  "      then creates a join input containing only stage IDs and anonymous check counts."
+  "      then creates a join input containing only stage IDs, anonymous check counts and stage times.",
+  "      --whole FILE (a staged 1/1 join input) also holds each stage's check count across the",
+  "      shards to the whole run's and prints both stage times."
 ]}
