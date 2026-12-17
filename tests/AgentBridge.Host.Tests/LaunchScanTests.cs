@@ -294,4 +294,55 @@ public sealed class LaunchScanTests : LaunchFlowFixture
         time.Advance(TimeSpan.FromSeconds(61));
         Assert.Empty(await catalog.SessionsAsync("agency"));
     }
+
+    // #6230: resumable retention moves old sessions to session-state-archive; resuming one brings it back.
+    string Archive(string id)
+    {
+        var archived = Path.Combine(f.CopilotHome, "session-state-archive", id);
+        Directory.CreateDirectory(Path.GetDirectoryName(archived)!);
+        Directory.Move(Path.Combine(f.CopilotHome, "session-state", id), archived);
+        return archived;
+    }
+
+    [Fact]
+    public async Task Resuming_an_archived_session_restores_it_and_resumes_it()
+    {
+        Stored(First, "Old work", DateTime.UtcNow.AddDays(-30));
+        var archived = Archive(First);
+        var service = Service(new Scans(), agencyInstalled: false);
+
+        var result = await service.LaunchAsync(Resume(First), "phone").WaitAsync(Patience);
+
+        Assert.Equal((LaunchOutcome.Started, First), (result.Outcome, result.Session));
+        Assert.True(Directory.Exists(Path.Combine(f.CopilotHome, "session-state", First)));
+        Assert.False(Directory.Exists(archived));
+    }
+
+    [Fact]
+    public async Task Resuming_a_session_in_neither_store_moves_nothing_and_is_refused_as_before()
+    {
+        var service = Service(new Scans(), agencyInstalled: false);
+
+        var result = await service.LaunchAsync(Resume(Second), "phone").WaitAsync(Patience);
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.False(Directory.Exists(Path.Combine(f.CopilotHome, "session-state", Second)));
+        Assert.False(Directory.Exists(Path.Combine(f.CopilotHome, "session-state-archive")));
+    }
+
+    [Theory]
+    [InlineData("not-a-session", true)]
+    [InlineData(First, false)]
+    public async Task Only_a_Copilot_session_named_by_its_id_is_restored(string id, bool copilot)
+    {
+        var archived = Path.Combine(f.CopilotHome, "session-state-archive", id);
+        Directory.CreateDirectory(archived);
+        if (!copilot) { locator.Installed.Remove("copilot"); locator.Installed["claude"] = @"C:\fake\claude.exe"; }
+        var service = Service(new Scans(), agencyInstalled: false);
+
+        await service.LaunchAsync(Resume(id), "phone").WaitAsync(Patience);
+
+        Assert.True(Directory.Exists(archived));
+        Assert.False(Directory.Exists(Path.Combine(f.CopilotHome, "session-state", id)));
+    }
 }

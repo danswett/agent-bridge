@@ -32,7 +32,7 @@ public static class ConfigCommands
         "agents.fleetRoleLaunch", "agents.headless.copilot",
         "launch.enabled", "launch.hiddenConsole", "launch.defaultWorkspace", "launch.defaultAgent", "launch.permissions",
         "launch.worktrees.root", "launch.worktrees.limit", "launch.worktrees.idleHours",
-        "launch.profiles", "launch.defaultProfile", "launch.resumeCount", "launch.remoteFolderTrust", "launch.remoteFolderTrustDevices",
+        "launch.profiles", "launch.defaultProfile", "launch.resumeCount", "launch.resumableKeep", "launch.resumableMinAgeDays", "launch.remoteFolderTrust", "launch.remoteFolderTrustDevices",
         "launch.queue.maxQueued", "launch.queue.waitSeconds",
         "usage.publish", "usage.intervalSeconds", "usage.idleIntervalSeconds", "usage.copilotAccounts",
         "devBox.keepAwake", "devBox.intervalMinutes", "mcp.shim",

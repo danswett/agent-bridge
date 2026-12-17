@@ -801,9 +801,23 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         bool Same(ResumeEntry e) => string.Equals(e.Id, id, StringComparison.OrdinalIgnoreCase);
         if ((await CandidatesAsync(executables, ct)).FirstOrDefault(Same) is { } listed) { return listed; }
         var copilotLauncher = CopilotLauncher(executables);
+        if (copilotLauncher is not null) { await Task.Run(() => RestoreArchived(id), ct); }
         if (await Task.Run(() => resumable.Find(id, Kinds(executables, copilotLauncher)), ct) is not { } found) { return null; }
         if (found.Agent == AgentKind.Copilot) { found = found with { Launcher = copilotLauncher! }; }
         return source.Held is { } held && held.Agents.Contains(found.Agent) ? null : found;
+    }
+
+    // A Copilot session ResumableRetention archived is moved back before it is looked up, so it resumes as before.
+    void RestoreArchived(string id)
+    {
+        if (!Guid.TryParseExact(id, "D", out _) || Directory.Exists(Path.Combine(options.CopilotHome, "session-state", id))
+            || !Directory.Exists(Path.Combine(options.CopilotHome, "session-state-archive", id))) { return; }
+        if (new CopilotResumableFolders(options.CopilotHome).Restore(id))
+        {
+            log($"resumable retention: restored {id}");
+            resumable.Forget();
+        }
+        else { log($"resumable retention: could not restore {id}"); }
     }
 
     // "<summary> - <folder>", the agent named when the list holds more than one kind, cut to 120
