@@ -21,7 +21,8 @@ static class MergeRuleSweepCommand
         """;
     internal const string Workflow = ".github/workflows/merge-rule.yml";
     internal static readonly Regex Judge = new(@"^merge-rule-(scoped|sweep)-v\d+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-    const RegexOptions Ci = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+    internal const string MergeJob = "merge-step-v1";
+    const RegexOptions Ci =RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
     const int NewestWaitingMax = 120, NewestRunningMax = 45, MaxReads = 20, IgnoreOlderThanDays = 7, MinRate = 150;
     static readonly string[] Unfinished = ["queued", "in_progress", "waiting", "pending", "requested"];
     internal sealed record Result(int Acted, int Failed, List<string> Lines);
@@ -289,6 +290,24 @@ static class MergeRuleSweepCommand
             var judges = jobs?.Where(x => Judge.IsMatch(Text(Field(x, "name")))).ToList() ?? [];
             var state = judges.Count == 1 ? Text(Field(judges[0], "status")) : "";
             var started = state == "in_progress" ? Time(Field(judges[0], "started_at")) : null;
+            // The merge job (merge-rule.yml's merge-step-v1, after a finished judge) queued for a runner holds the one merge-step
+            // group, and its 5-minute timeout starts only on a runner: seen so on sweeps holderMax apart, its run is
+            // force-cancelled, as a judge's is. Safe: GitHub's merge is atomic and the next merge job reads everything again.
+            // One waiting in the group, or merging, is left alone.
+            if (locks && state == "completed" && jobs?.FirstOrDefault(x => Text(Field(x, "name")) == MergeJob) is { ValueKind: JsonValueKind.Object } merger)
+            {
+                if (status == "queued" && Text(Field(merger, "status")) == "queued" && Field(merger, "id") is { } mergerId)
+                {
+                    var job = Number(mergerId);
+                    seenJudges.Add(job);
+                    var first = holders.TryGetValue(job, out var seenAt) ? seenAt.Seen : now;
+                    stillHeld[job] = (first, entry.Id);
+                    var holdWhat = $"run {entry.Id} ({status}, merge job {job} holding the merge-step group queued for a runner since at least {first:yyyy-MM-dd'T'HH:mm'Z'})";
+                    if ((now - first).TotalMinutes >= holderMax && dryRun) lines.Add($"would force-cancel {holdWhat}");
+                    else if ((now - first).TotalMinutes >= holderMax) Post(entry.Id, "force-cancel", holdWhat);
+                }
+                continue;
+            }
             var unstarted = jobs is { Count: 0 } && status is "queued" or "waiting" or "pending";
             if (jobs is null || Field(parsed, "total_count") is not { ValueKind: JsonValueKind.Number } c || !c.TryGetInt32(out var jobCount) ||
                 jobCount != jobs.Count || !(unstarted || state is "queued" or "waiting" or "pending" || started is not null))
