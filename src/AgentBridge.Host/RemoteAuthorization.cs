@@ -18,7 +18,7 @@ public sealed class RemoteAuthorization : IDisposable
         .. Reads, Ops.SessionsFocus, Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, SessionWindows.Show, SessionInput.Clear, DisplayTitles.Op,
         // A session's earlier turns: a person's devices only, never the HA connector's service role,
         // whose connector-read profile is the latest exchange (docs/protocol/v1-history.md).
-        HistoryProtocol.Op,
+        HistoryProtocol.Op, ThumbnailProtocol.Op,
         Ops.AttachmentStart, Ops.AttachmentChunk, Ops.AttachmentDiscard,
         Ops.PushSubscribe, Ops.PushUnsubscribe, Ops.PushList,
         LaunchProtocol.Options, LaunchProtocol.Launch, TrustProtocol.Answer,

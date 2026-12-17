@@ -472,7 +472,7 @@ public static class LocalApi
         // A whole past conversation of every session, words the person pasted into other sessions
         // included, is more than an agent reading the latest exchange needs, until agents have a
         // principal of their own (design §5.5, #45; docs/protocol/v1-history.md).
-        if (op == HistoryProtocol.Op && callers.Classify(channel) is { Kind: CallerKind.Agent } reader)
+        if (op is HistoryProtocol.Op or ThumbnailProtocol.Op && callers.Classify(channel) is { Kind: CallerKind.Agent } reader)
         {
             throw Refuse(op, reader, "reading a session's history is for the person, from the app or a phone", log);
         }
