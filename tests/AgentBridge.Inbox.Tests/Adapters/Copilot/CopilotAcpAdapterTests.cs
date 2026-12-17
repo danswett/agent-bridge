@@ -205,7 +205,8 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await third.WaitAsync(HangGuard) is var r ? (r.Outcome, r.State) : default);
         Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn", "turn-start", "turn-end:max_tokens", "turn-start"], await Events(6));
     }
-    static Envelope Urgent(string text) => Env(text) is var e ? Envelope.Create(e.Fields with { Class = MessageClass.Urgent }, e.Origin) : null!;
+    static Envelope Urgent(string text, OriginKind from = OriginKind.Agent) => Env(text) is var e
+        ? Envelope.Create(e.Fields with { Class = MessageClass.Urgent }, new(from, "pc", from == OriginKind.Agent ? "peer" : null)) : null!;
     const string Steering = """{"steering":{"supported":true}}""";
     // Urgent mail during a turn goes into it with _session/steering when the agent advertises steering: provider-admitted on that turn, never
     // cancelling it and never claimed ingested. promptRequired (the turn just ended) or an error answer sends it the usual way, as the next prompt.
@@ -236,6 +237,13 @@ public sealed class CopilotAcpAdapterTests
             await adapter.SendAsync(Env("second"), default);
             var second = await Prompted("second");
             var again = adapter.SendAsync(Urgent("again"), default); // within a minute of the last steer: waits for the next prompt
+            Assert.True(await agent.Silent() && !again.IsCompleted);
+            var owner = adapter.SendAsync(Urgent("owner", OriginKind.Person), default); // the owner's mail is never limited
+            var steered = await agent.Next();
+            Assert.Equal(("_session/steering", "owner"), (steered.GetProperty("method").GetString(),
+                steered.GetProperty("params").GetProperty("prompt")[0].GetProperty("text").GetString()));
+            agent.Reply(steered, """{"outcome":"injected"}""");
+            Assert.Equal(Outcome.Admitted, (await owner.WaitAsync(HangGuard)).Outcome);
             Assert.True(await agent.Silent() && !again.IsCompleted);
             agent.Reply(second, """{"stopReason":"end_turn"}""");
             await Prompted("again");

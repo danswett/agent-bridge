@@ -173,10 +173,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
             ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, body);
+            // A person's (the owner's) mail is never limited (steering contract V2-5) and does not use up an agent's minute.
+            var person = envelope.Origin.Kind == OriginKind.Person;
             if (f.Class == MessageClass.Urgent && Steers && current is { } running && cancelling != running.Id
-                && (steeredAt is not { } at || clock.GetElapsedTime(at) >= SteerEvery))
+                && (person || steeredAt is not { } at || clock.GetElapsedTime(at) >= SteerEvery))
             {
-                steeredAt = clock.GetTimestamp();
+                if (!person) { steeredAt = clock.GetTimestamp(); }
                 _ = SteerUrgent(op, running);
                 return op.Admission.Task;
             }
