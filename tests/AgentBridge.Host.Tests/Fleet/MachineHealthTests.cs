@@ -70,6 +70,29 @@ public sealed class MachineHealthTests
         Assert.Null(health.Fresh(Start.AddSeconds(61)));
     }
 
+    // The health band (ui.md §6.6.1): a fixed word and the measurement state with its time, never a figure; stale or unavailable is
+    // always not-measured, and only an unavailable reading has no measuredAt.
+    [Theory]
+    [InlineData("""{"load":{"value":"tight","state":"fresh","measuredAt":"2026-12-01T11:59:58Z","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"load":{"value":"not-measured","state":"stale","measuredAt":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"load":{"value":"not-measured","state":"unavailable","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"load":{"value":"full","state":"stale","measuredAt":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"healthy","state":"fresh","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"not-measured","state":"unavailable","measuredAt":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"busy","state":"fresh","measuredAt":"2026-12-01T11:59:58Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"full","state":"fresh","measuredAt":"2026-12-01T11:59:58Z","observedAt":"2026-12-01T12:00:00Z","cpu":97}}""", false)]
+    public void The_health_band_rides_health_as_a_word_and_a_state_never_a_figure(string json, bool accepted)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var health = MachineHealth.Read(doc.RootElement);
+        Assert.Equal(accepted, health is not null);
+        if (!accepted) { return; }
+        Assert.Equal(health!.Load!.State == "unavailable", health.Load.MeasuredAt is null);
+        Assert.Equal(health, MachineHealth.Read(JsonSerializer.SerializeToElement(health, ProtocolJson.Options)));
+        Assert.NotNull(health.Fresh(Start));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+    }
+
     public MachineHealthTests()
     {
         world.Genesis("P");
