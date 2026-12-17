@@ -120,6 +120,11 @@ with the run token), `AB_CI_PR_RELEASE_MAX_PARALLEL` (1-13; unset, 3) replaces i
 queued behind a pull-request burst (Dec 16: release 49731133829's hosted Ubuntu shards waited 35+ minutes). A failed read
 changes nothing.
 
+**Main fixes (`fixes-main`).** A pull request that carries the `fixes-main` label when its run starts skips the queue: the
+`runner-pool` job's `shards` output is empty for it (release hold included), so every Windows shard runs hosted at once, and it has no
+`max-parallel` cap, like a push. On Dec 16 two main fixes waited over an hour behind other pull requests for `ab-ci-pr`. A re-run
+keeps the original event's labels, so add the label before the push it should cover.
+
 **Static main-push admission (`AB_CI_MAIN_PUSH_SHARDS`, Eng ruling Dec 14).** The check above runs hosted, because it
 holds the App key, so a main push's product waited for a hosted runner before any shard could start (Dec 14 burst: 17
 minutes queued for a 20-second job). With the repository variable `AB_CI_MAIN_PUSH_SHARDS` set to a comma-separated

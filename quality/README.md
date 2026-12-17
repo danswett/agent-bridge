@@ -1988,6 +1988,17 @@ post-receipt --pr <N> --head <40-lowercase-hex> --comment-url <PR-comment-URL>
 network access. It records approved evidence, not review or merge authorization.
 Effects are never retried automatically; a transport failure is unconfirmed.
 Failed token revocation fails the command even when posting succeeded.
+
+After a stack rebase (GitHub's "Rebase stack" or an auto-retarget), `post-receipt --pr <N>
+--head <new-head> --carry-from <old-head> --old-base <old-parent-head> --new-base <new-base>
+[--git-dir <clone>]` carries a layer's receipts when its own diff is byte-identical: the
+verbatim `git patch-id` of old-base..old-head must equal new-base..new-head, both bases
+must be ancestors of their heads, and the PR's base must be the new base now. It then
+re-posts the newest poster receipt in each context from the old head on the new head,
+with the same comment link and " (carried from <old8>)" appended. It refuses, and posts
+nothing, when any carried receipt is not success, links another PR, or the new head
+already has a poster's receipt. Any change to the layer's own diff needs fresh reads.
+Merge-rule and arm-check stay exact-head: they read the carried statuses like any other.
 The PowerShell publisher and its script tests are retired. CI's `post-receipt`
 suite runs `ReceiptCommandTests` and `ReceiptWorkflowTests` with fake HTTP and a
 throwaway key; it never publishes receipts or reads an authorized host's key.

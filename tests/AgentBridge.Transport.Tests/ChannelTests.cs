@@ -718,6 +718,89 @@ public class ChannelTests
         Assert.Equal(0, app.Hub.ChannelCount);
     }
 
+    // #7826: a host whose own socket failed reconnects at once, and its new connection replaces the old in the relay's slot, so
+    // it never leaves presence. The app's channel was with the old connection: ended, so a subscription is opened again, and a
+    // new channel reaches the new connection.
+    [Fact]
+    public async Task A_peer_that_reconnects_into_its_own_slot_ends_the_channels_open_with_its_old_connection()
+    {
+        var (relay, host, app) = await PairAsync();
+        await using var _ = relay;
+        var ch = await relay.OpenAsync(app, host.Id);
+        Assert.True((await ch.RequestAsync("ping")).GetProperty("ok").GetBoolean());
+        var before = app.Relay.Presence.Single(p => p.Id == host.Id).Since;
+
+        await using var again = await RelayClient.ConnectAsync(relay.Url, relay.TokenFor(1, "octo"), host.Key, "host-a", "host");
+        var hub = new ChannelHub(again, host.Key, "host-a", "host") { Handler = (_, op, data) => TestRelay.Demo(op, data) };
+
+        await ch.Closed.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal("peer reconnected", ch.CloseReason?.Message);
+        Assert.NotEqual(before, app.Relay.Presence.Single(p => p.Id == host.Id).Since);
+        var fresh = await app.Hub.OpenAsync(host.Id, TimeSpan.FromSeconds(10));
+        Assert.True((await fresh.RequestAsync("ping")).GetProperty("ok").GetBoolean());
+    }
+
+    // #7826: an opening the old connection took (its handshake frames come from it, if at all) ends at the replacement too, so the
+    // opener tries again now rather than at its timeout.
+    [Fact]
+    public async Task An_opening_in_its_handshake_with_the_old_connection_ends_when_the_peer_reconnects()
+    {
+        await using var relay = await ChannelTestRelay.StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        using var hostKey = P256KeyPair.Generate();
+        // Connected with no hub: it takes the first message and never answers it.
+        var old = await RelayClient.ConnectAsync(relay.Url, token, hostKey, "host-a", "host");
+        var app = await relay.ConnectAsync(token, "app-b", "app");
+        await app.Relay.WaitForPeerAsync(p => p.Id == old.DeviceId, TimeSpan.FromSeconds(10));
+        var opening = app.Hub.OpenAsync(old.DeviceId, TimeSpan.FromSeconds(60));
+        await Wait.UntilAsync(() => old.QueuedFrames > 0, "the first handshake message to reach the old connection");
+
+        await using var again = await RelayClient.ConnectAsync(relay.Url, token, hostKey, "host-a", "host");
+
+        var ended = await Assert.ThrowsAnyAsync<Exception>(() => opening.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Contains("peer reconnected", ended.ToString());
+        await old.DisposeAsync();
+    }
+
+    // #7826: an opening an old connection sent, answered once a hub that never made it holds the connection (an old opening
+    // that presence overtook, answered to the new connection): told Close, so the answering side ends the channel, not keeps it.
+    [Fact]
+    public async Task A_handshake_answer_for_a_channel_the_opener_never_made_is_closed_back_and_ends_there()
+    {
+        await using var relay = await ChannelTestRelay.StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        var host = await relay.ConnectAsync(token, "host-a", "host");
+        using var key = P256KeyPair.Generate();
+        await using var raw = await RelayClient.ConnectAsync(relay.Url, token, key, "app-b", "app");
+        await raw.WaitForPeerAsync(p => p.Id == host.Id, TimeSpan.FromSeconds(10));
+        var header = new byte[Wire.ChannelHeader];
+        header[0] = (byte)ChannelKind.Msg1;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64BigEndian(header.AsSpan(1), 77);
+        await raw.SendAsync(host.Id, [.. header, .. new XXHandshake(true, key, []).WriteMessage([])]);
+        await Wait.UntilAsync(() => raw.QueuedFrames > 0, "the host's answer to wait at the connection");
+        Assert.Equal(1, host.Hub.ChannelCount);
+
+        _ = new ChannelHub(raw, key, "app-b", "app");
+
+        await Wait.UntilAsync(() => host.Hub.ChannelCount == 0, "the host to end the channel it was told was never made");
+    }
+
+    // #7826: a frame on a channel the peer no longer holds is answered with Close, so a request on it fails now rather than at
+    // its timeout (here five minutes), with no change in presence to say so.
+    [Fact]
+    public async Task A_frame_on_a_channel_the_peer_no_longer_holds_is_answered_with_close_and_fails_at_once()
+    {
+        var (relay, host, app) = await PairAsync();
+        await using var _ = relay;
+        var ch = await relay.OpenAsync(app, host.Id);
+        var atHost = relay.PeerEnd(app, ch)!;
+        host.Hub.Forget(atHost, new IOException("dropped"));
+
+        await Assert.ThrowsAsync<IOException>(() => ch.RequestAsync("ping", timeout: TimeSpan.FromMinutes(5)).WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal("peer closed the channel", ch.CloseReason?.Message);
+        Assert.Equal(0, app.Hub.ChannelCount);
+    }
+
     [Fact]
     public async Task A_channel_opened_while_the_target_is_still_attaching_its_handler_is_not_lost()
     {

@@ -1118,6 +1118,7 @@ function begin(account) {
 
   $('signout').onclick = async () => {
     await sentImages.clear();
+    connection.stop();
     earlyLink = null;
     followLink = null;
     setLinked(null);
@@ -1128,7 +1129,6 @@ function begin(account) {
     $('feedback').hidden = true;
     if (feedbackDialog.open) { feedbackDialog.close(); }
     await accountStore.clear();
-    connection.stop();
     // Not for long: signing out must not wait on a service worker that isn't running.
     await Promise.race([Promise.all([notices.forget().catch(() => {}), dropKeptUsage()]), new Promise((r) => { setTimeout(r, 2000); })]);
     location.replace(location.pathname);

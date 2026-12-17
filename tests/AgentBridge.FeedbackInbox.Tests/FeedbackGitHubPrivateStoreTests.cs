@@ -426,6 +426,44 @@ public sealed class FeedbackGitHubPrivateStoreTests
         Assert.Empty(api.Comments);
     }
 
+    // slipgates-feedback#49: the screenshot goes to the run's artifact folder, named by the bundle's hash, and the issue links the run.
+    [Fact]
+    public async Task A_reports_screenshot_is_written_for_the_runs_artifact_and_linked_once()
+    {
+        var api = new FakeGitHub();
+        var folder = Path.Combine(Path.GetTempPath(), "fbshots-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var store = new FeedbackGitHubPrivateStore(new FakeTokens(), api, null, null,
+                new FeedbackScreenshotDrop(folder, "https://github.com/danswett/slipgates-feedback/actions/runs/42"));
+            byte[] png = [137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3];
+            var record = Record(JsonSerializer.Serialize(new { createdAt = "2026-12-15T05:09:12Z", screenshotPng = Convert.ToBase64String(png) }));
+            await store.StoreUnclassifiedAsync(record, CancellationToken.None);
+            await store.StoreUnclassifiedAsync(record, CancellationToken.None);
+            var file = BundleHash(record) + ".png";
+            Assert.Equal([file], Directory.GetFiles(folder).Select(Path.GetFileName));
+            Assert.Equal(png, File.ReadAllBytes(Path.Combine(folder, file)));
+            var link = Assert.Single(api.Comments, body => body.StartsWith("<!-- slipgates-bundle-screenshot:", StringComparison.Ordinal));
+            Assert.Contains($"`{file}` in the `feedback-screenshots` artifact of https://github.com/danswett/slipgates-feedback/actions/runs/42", link);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    [Theory]
+    [InlineData("""{"screenshotPng":"aGVsbG8="}""")]
+    [InlineData("""{"screenshotPng":"not base64!"}""")]
+    [InlineData("""{"inner":{"screenshotPng":"iVBORw0KGgoB"}}""")]
+    [InlineData("""["iVBORw0KGgoB"]""")]
+    [InlineData("not json")]
+    public void Only_a_top_level_png_within_the_limit_is_a_screenshot(string content)
+    {
+        Assert.Null(FeedbackScreenshotDrop.Png(content));
+        var big = new byte[FeedbackScreenshotDrop.MaxBytes + 1];
+        new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }.CopyTo(big, 0);
+        Assert.Null(FeedbackScreenshotDrop.Png(JsonSerializer.Serialize(new { screenshotPng = Convert.ToBase64String(big) })));
+        Assert.NotNull(FeedbackScreenshotDrop.Png("""{"screenshotPng":"iVBORw0KGgoB"}"""));
+    }
+
     static FeedbackPrivateRecord Record(string text) => new(
         "synthetic-bundle", DateTimeOffset.UnixEpoch, Fingerprint, "fixture", text, null, null);
 
