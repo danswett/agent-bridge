@@ -213,7 +213,7 @@ jobs:
         || (github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository) && github.event.workflow_run.head_sha)
         && format('merge-rule-head-{0}', (github.event.pull_request.head.sha || github.event.sha
         || github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha
-        || github.event.workflow_run.head_sha)) || 'merge-rule' }}
+        || github.event.workflow_run.head_sha)) || 'merge-rule-writer-v2' }}
       cancel-in-progress: false
       queue: max
     steps:

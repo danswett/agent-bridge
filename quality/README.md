@@ -1563,6 +1563,8 @@ only as many shards as the no-checkout `runner-pool` job saw idle; the rest run 
 ([ci-runners.md](../docs/design/ci-runners.md)). A main push with `AB_CI_MAIN_PUSH_SHARDS` (and `AB_CI_MAIN_PUSH_LINUX_SHARDS`)
 set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. With `AB_CI_MAIN_SPILL_AHEAD`,
 a main push that finds that many earlier main-push runs unfinished runs those shards and `product-complete` hosted instead. Fork PRs use hosted runners for all shards.
+With `AB_CI_MAIN_LINUX=true`, a push to main (and nothing else) runs its light jobs and its listed Ubuntu shards (never `coalesce`, whose token can write) on
+`ab-ci-linux` whatever `AB_CI_LINUX_PRODUCT` says ([ci-runners.md](../docs/design/ci-runners.md#mains-linux-jobs-on-ab-ci-linux-ab_ci_main_linux)).
 Only with `AB_CI_LINUX_PRODUCT=true` do Ubuntu product shards use idle `[self-hosted, linux, x64, ab-ci-linux]` capacity from that
 same isolated inventory, up to three shards (2-4), independently of the Windows pool switches.
 Shard 1 stays hosted so its named relay Docker container and port binding cannot leak across jobs.
@@ -2440,7 +2442,11 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   its run. `agent-bridge-quality arm64-waiver --needs FILE --jobs FILE --out FILE --summary FILE` reads the run's jobs fetched by `ci.yml`, because a matrix is
   one result in `needs`. Any API error, any other failed job (x64, `relay-image-sarif`, `pwa-e2e`,
   any `product (ubuntu-latest, N/4)` shard), and a cancelled, timed-out or skipped Arm64 leg waive nothing, in the
-  merge rule and in `main_green` alike. The Arm64 jobs still run and stay red. Since `full.yml` (R1) runs beside each main push rather than after its FAST run, a waived Arm64 flake never holds R1. This change does not touch
+  merge rule and in `main_green` alike. The Arm64 jobs still run and stay red. On a release dispatch only, `product (windows-11-arm)`
+  is also `continue-on-error`, so a release that shipped isn't a red run for the one leg both gates waive: the job stays red, a
+  `waived leg failed` warning and summary line name it, and `product-shard-gate` (told by `PRODUCT_ARM_NONFATAL`) accepts that
+  failed leg whether GitHub then calls `product` a failure or a success, and nothing else. The daily ring's leg and both Arm64
+  app legs still turn their run red. Since `full.yml` (R1) runs beside each main push rather than after its FAST run, a waived Arm64 flake never holds R1. This change does not touch
   release inputs: `publish-gate` requires the waiver-adjusted `app-gate` output, both gates'
   successes, both architectures' package artifacts and the Arm64 SBOM. A waived red Arm64 leg
   never substitutes for those artifacts. This is not proof of Arm64 runtime correctness or landing authorization.

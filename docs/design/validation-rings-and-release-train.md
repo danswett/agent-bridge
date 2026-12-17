@@ -378,6 +378,11 @@ timing for now, not its design. With the variable unset, nothing changes.
   ran the whole ring, and every job of the family is there once and succeeded; anything else, or a failed read, gives
   none, and the release runs that family. The summary lists each family's verdict with the R0 run. Slice E1 only
   reports; E2 skips the evidenced families (job conditions, `product-os`, quality-gate and the catalog check).
+- **A waived leg doesn't paint a shipped release red** (Dec 16: the train's run 49833308434 published v0.1.14443 and is
+  red on `product (windows-11-arm)` alone). On a dispatch only, that leg is `continue-on-error`: its job stays red and
+  writes a `waived leg failed` warning and a summary line, and the run's conclusion follows everything else. The gates
+  are unchanged; `product-complete`'s shard gate takes the leg's uploaded result either way GitHub reports the job.
+  The daily ring's leg, and `app (win-arm64)` and `app-installer (win-arm64)` everywhere, still fail their run.
 - **Flip order.** The variable stays unset until the release dispatch has shipped and Quality or the Chief has read
   one dispatched release end to end, and until ACP #7218's dev pre-release has shipped through today's per-push path.
 
