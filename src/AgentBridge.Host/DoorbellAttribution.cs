@@ -33,13 +33,17 @@ internal sealed class AttributedDoorbellComposer(IDoorbellComposer inner, Sessio
         return sent;
     }
 
-    public bool? ReenterOwn(string session, string text, Func<bool> enter)
+    public bool? ReenterOwn(string session, string text, Func<bool> enter, (int Pid, long StartedAt)? recovered = null)
     {
         var arm = new Arm(drivers.For(session), time, text);
-        var sent = inner.ReenterOwn(session, text, () => enter() && arm.Set());
+        var sent = inner.ReenterOwn(session, text, () => enter() && arm.Set(), recovered);
         if (sent == false) { arm.Undo(); }
         return sent;
     }
+
+    // A clear types no line of ours into the conversation, so nothing is armed.
+    public bool? ClearOwn(string session, string text, Func<bool> clear, (int Pid, long StartedAt)? incarnation = null) =>
+        inner.ClearOwn(session, text, clear, incarnation);
 
     // What the line reads as in the conversation ("From: Mailbox (3 messages)"): how many wait, or the host's ask for a first read.
     internal static string Label(string text) => Doorbell.Parse(text) is { N: var n }

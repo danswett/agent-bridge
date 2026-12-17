@@ -26,6 +26,8 @@ public sealed record CopilotInputBox(IReadOnlyList<ScreenRow> Rows, string Conte
 {
     public bool Empty => Content.Length == 0;
     public int ViewportHeight { get; init; }
+    // What an empty box drew under the idle footer: the CLI's own hint, which typed words must replace before an Enter.
+    public string Hint { get; init; } = "";
 }
 
 // What the screen shows of the one input box it holds, whatever is in it, for a caller that
@@ -109,7 +111,11 @@ public static partial class CopilotInputBoxReader
         {
             return (null, "Copilot's input box at the machine is in shell mode, where a reply would run as a shell command; leave shell mode there (Esc) first, or reply at the machine", true, state);
         }
-        if (!box.Empty)
+        // An idle footer lists the commands only while the box is empty (`rDo`; 1.0.128 draws "@ files" for words or a single space,
+        // seen live), so text drawn under it is the CLI's own hint, not words (an idle 1.0.127 box read 72 minutes as a draft, Dec 16).
+        // The keys still hold the box's rows as drawn, and an Enter after them needs the hint's words gone (HintGone).
+        var hint = !box.Empty && !working && Has(footer, "/ commands");
+        if (!box.Empty && !hint)
         {
             return (null, AgentBridge.Protocol.ReplyReasons.Draft(box.Content, Shown(box.Content)), true, state);
         }
@@ -127,7 +133,7 @@ public static partial class CopilotInputBoxReader
         {
             return (null, "Couldn't check Copilot's input box at the machine, so nothing was typed; reply at the machine", false, state);
         }
-        return (box with { ViewportHeight = rows.Count }, null, true, state);
+        return (box with { Content = hint ? "" : box.Content, Hint = hint ? box.Content : "", ViewportHeight = rows.Count }, null, true, state);
     }
 
     // What is in the box, as a person is shown it: hidden characters escaped (ShownText.Reveal),
@@ -188,13 +194,20 @@ public static partial class CopilotInputBoxReader
     // edge, which spans the frame.
     public static bool Narrow(CopilotInputBox box) => box.Rows[^1].Text.TrimEnd().Length < CompactWidth;
 
+    // Before an Enter into a box read empty under its hint: the rows that drew the hint no longer hold its words, so a box the
+    // footer misread with words in it sends nothing. A reply holding the hint's words is refused too, never sent with them.
+    public static ScreenRowCheck[] HintGone(CopilotInputBox box) => box.Hint.Length == 0 ? [] :
+        [.. box.Rows.Skip(1).SkipLast(1).Select(r => new ScreenRowCheck(r.Row, ScreenCheck.WithNone, [.. box.Hint.Split('\n').Select(l => l.Trim(' ')).Where(l => l.Length > 0)]))];
+
     // What a handoff may type and still read back (#6110): Copilot CLI 1.0.122 shows at most max(3, (height - 4) / 2) input
     // lines (`Ne`) and scrolls the rest out of a box still drawn whole, each line wrapped after its last space that fits, with
     // a cell kept for the cursor (`DUe`). Sized short: a narrower row, two cells for anything not ASCII, a word moved whole.
     // Null when the box's size cannot be read.
     public static Func<string, bool>? Fit(CopilotInputBox box)
     {
-        var (columns, height) = (box.Rows[^1].Text.TrimEnd().Length - 4, box.ViewportHeight);
+        // CLI 1.0.127's plain box (no '╻' top edge) cuts one cell short of the framed width, seen live.
+        var framed = box.Rows[0].Text.TrimStart(' ').StartsWith('\u257B');
+        var (columns, height) = (box.Rows[^1].Text.TrimEnd().Length - (framed ? 4 : 5), box.ViewportHeight);
         // Never more lines than the window can show between the box's two edges and its footer (#6110).
         var lines = Math.Min(Math.Max(3, (height - 4) / 2), height - 3);
         return columns <= 0 || lines <= 0 ? null : text => text.Split('\n').Sum(line => Wrapped(line + " ", columns)) <= lines;

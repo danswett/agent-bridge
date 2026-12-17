@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ReplyLimits, checkReply, replyRequest, typedForm } from '../../js/replies.js';
+import { LongReply, ReplyLimits, checkReply, longReply, longReplyNote, replyRequest, typedForm } from '../../js/replies.js';
 import { ReplyService } from '../../js/reply-service.js';
 import { HostClient, HostError } from '../../js/host-client.js';
 
@@ -152,6 +152,56 @@ test('a reply shows how far the machine has got with it, where the machine says'
   conn.client.last().progress({ stage: 'typed', working: true });
   assert.equal(service.get('h1', 's1').stage, 'queued');
 });
+
+test('a queued reply is asked about again with the same request and words, one ask at a time, until the host says more', async () => {
+  const { conn, service, submit } = setup();
+  submit();
+  conn.client.last().resolve({ outcome: 'queued', reason: null });
+  await flush();
+  const asked = service.recheck('h1', 's1');
+  service.recheck('h1', 's1');
+  assert.equal(conn.client.calls.length, 2);
+  assert.deepEqual(conn.client.last().data, { id: 's1', request: 'r1', text: 'carry on' });
+  conn.client.last().resolve({ outcome: 'queued', reason: null });
+  assert.equal(await asked, false);
+  for (const settle of [(c) => c.resolve({ outcome: 'busy' }), (c) => c.reject(new HostError('session.reply', 'timed out'))]) {
+    const again = service.recheck('h1', 's1');
+    settle(conn.client.last());
+    assert.equal(await again, false);
+    assert.equal(service.get('h1', 's1').outcome, 'queued');
+  }
+  const last = service.recheck('h1', 's1');
+  conn.client.last().resolve({ outcome: 'delivered', reason: null });
+  assert.equal(await last, true);
+  assert.equal(service.get('h1', 's1').outcome, 'delivered');
+  assert.equal(service.get('h1', 's1').request, 'r1');
+  const before = conn.client.calls.length;
+  await service.recheck('h1', 's1');
+  assert.equal(conn.client.calls.length, before, 'delivered is not asked about');
+});
+
+test('an inbox queued reply, one queued on a channel since gone, or one past an hour is never asked about again', async () => {
+  let now = 1_000;
+  const conn = { client: fakeClient(), hostId: 'h1' };
+  const service = new ReplyService({ current: () => ({ client: conn.client, hostId: 'h1' }), uuid: () => 'r1', now: () => now });
+  service.submit({ hostId: 'h1', sessionId: 's1', text: 'go' });
+  conn.client.last().resolve({ outcome: 'queued', reason: 'inbox:queued' });
+  await flush();
+  // Checked before awaiting: an ask that went out would never be answered here.
+  void service.recheck('h1', 's1');
+  assert.equal(conn.client.calls.length, 1);
+  service.submit({ hostId: 'h1', sessionId: 's2', text: 'go' });
+  conn.client.last().resolve({ outcome: 'queued', reason: null });
+  await flush();
+  const first = conn.client;
+  conn.client = fakeClient();
+  void service.recheck('h1', 's2');
+  assert.equal(conn.client.calls.length, 0);
+  conn.client = first;
+  now += 60 * 60 * 1000 + 1;
+  void service.recheck('h1', 's2');
+  assert.equal(first.calls.length, 2);
+});
 // ---- HostClient ----
 
 test('the client sends session.reply, waits longer for it than for anything else, and reads an unknown outcome as unconfirmed', async () => {
@@ -181,4 +231,25 @@ test('a queued host reply reaches the service without becoming unconfirmed or a 
   service.ready();
   await flush();
   assert.equal(sent.length, 1);
+});
+
+// ---- longReply (owner u69): text over the limit goes whole as reply.md ----
+
+test('text within the limit goes as it is; over it, whole as reply.md with a note', async () => {
+  assert.deepEqual(await longReply('x'.repeat(ReplyLimits.text)), { text: 'x'.repeat(ReplyLimits.text), file: null });
+  const text = '/start ' + 'é'.repeat(20_000);
+  const long = await longReply(text, { uuid: () => REQUEST });
+  assert.equal(long.text, longReplyNote(40_007));
+  assert.equal(long.text, 'My reply is 39 KiB, too long to send as text, so it is attached whole as reply.md. Read it in full.');
+  assert.equal(checkReply(reply(long.text, { attachments: [{ id: long.file.id }] })), null);
+  assert.deepEqual([long.file.id, long.file.name, long.file.type, long.file.size, long.file.large], [REQUEST, LongReply.name, 'text/markdown', 40_007, false]);
+  assert.equal(new TextDecoder().decode(long.file.bytes), text);
+  const big = await longReply('y'.repeat(300_000), { largeMax: 1024 * 1024 });
+  assert.equal(big.file.large, true);
+});
+
+test('a long reply is refused where it cannot go as a file', async () => {
+  const over = 'x'.repeat(ReplyLimits.text + 1);
+  await assert.rejects(longReply(over, { files: 10 }), { message: 'This reply is over 16 KiB, so it goes as a file, and a reply carries at most 10 attachments. Remove one first.' });
+  await assert.rejects(longReply('x'.repeat(300_000)), { message: 'This reply is 293 KiB, over the 256 KiB limit for an attachment.' });
 });
