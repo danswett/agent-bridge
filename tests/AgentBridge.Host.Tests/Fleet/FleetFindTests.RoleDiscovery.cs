@@ -104,6 +104,20 @@ public sealed partial class FleetFindTests
         Assert.Equal("form", candidates[0].GetProperty("wait").GetProperty("kind").GetString());
     }
 
+    // Roster cut 14 (#5728): an approval wait is a waiting candidate with its wait, and never the awaitingAnswer alias.
+    [WindowsTheory("Fleet reads use Windows credential attribution")]
+    [InlineData("awaitingAnswer", new[] { "form" })]
+    [InlineData("waiting", new[] { "approval", "form" })]
+    public async Task Display_role_discovery_keeps_an_approval_wait_out_of_the_awaiting_answer_filter(string state, string[] expected)
+    {
+        var form = new FleetSession("form", "Builder", "waiting", Started, DisplayRole: "builder") { Wait = new(RosterWait.Form, Started) };
+        var approval = form with { Node = "approval", Wait = new(RosterWait.Approval, Started.AddSeconds(1)) };
+        var result = await Find(Op(DiscoveryMachine("a", form, approval)), new { displayRole = "builder", state });
+        var candidates = result.GetProperty("candidates").EnumerateArray().ToArray();
+        Assert.Equal(expected, candidates.Select(c => c.GetProperty("node").GetString()));
+        Assert.All(candidates, c => Assert.Equal(c.GetProperty("node").GetString(), c.GetProperty("wait").GetProperty("kind").GetString()));
+    }
+
     [WindowsFact("Fleet reads use Windows credential attribution")]
     public async Task Display_role_discovery_without_a_state_filter_keeps_awaiting_answer_candidates()
     {
