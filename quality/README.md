@@ -1729,6 +1729,19 @@ that blocks `api.nuget.org`, restore through the internal feed: `dotnet restore 
 https://packagefeedproxy.microsoft.io/nuget/v3/index.json`, with `-p:NuGetAudit=false` on a local command only (CI keeps
 the audit and `nuget.config`).
 
+**One solution build per run and system (`AB_CI_BUILD_ONCE`, off unless the repository variable is `true`).** Every product
+shard compiled the same tree: 13 builds in a pull request's run, median 148 s each on Windows and 141 s on Linux (Dec 16-17,
+8,274 shard jobs), 42% of a run's step time. With the switch on, one hosted shard per system (Linux 1, Windows 2; not Windows
+1, the slowest leg) tars what its build wrote (771 MB in 3,598 files; about 310 MB as an artifact, kept one day, never
+overwritten) beside a manifest of the commit, the system and the tar's SHA-256. A hosted x64 shard of the same pull-request
+run that starts later downloads it, unpacks it only when all three agree with its own checkout, and runs `dotnet test
+--no-build` from it; pull-request shards are throttled, so most start later (in Dec 16-17's runs, a median 7 of 13 at three
+shards at once and 4 at seven). No artifact yet, a failed download or a refused manifest: the shard builds as before. There
+is no extra job and nothing waits. This is not the cache the paragraph above forbids: nothing outlives the run or crosses to
+another, and maker and taker are shards of one run with the same code, the same read-only token and no secrets. `CiPlan`
+keeps every other job away from the artifact; main pushes, dispatches, the daily ring, self-hosted and Arm64 legs never
+look for one.
+
 #### Cache-key preparation; T2 wiring pending
 
 For [caching slices 1-2](https://github.com/danswett/agent-bridge/issues/6330),
