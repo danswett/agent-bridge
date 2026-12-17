@@ -453,13 +453,18 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     void OnNotified(string method, JsonElement p)
     {
         if (method == "github.com/copilot/sessionEvent") { OnSessionEvent(p); return; }
+        Notified(method, p);
+        Transcript?.Flush(); // the running turn, as it goes
+    }
+    void Notified(string method, JsonElement p)
+    {
         lock (gate)
         {
             var update = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("update", out var up) ? up : default;
             // Kept for session.history; a load's replay (before sessionId is set) only rebuilds the transcript, never turn evidence.
             if (method == "session/update" && Transcript is { } kept && Text(p, "sessionId") is { } of)
             {
-                if (sessionId is null && of == resume) { kept.ApplyReplay(update); } else if (of == sessionId) { kept.Apply(update); }
+                if (sessionId is null && of == resume) { kept.ApplyReplay(update); } else if (of == sessionId) { kept.Apply(update, of); }
             }
             if (method == "session/update" && Text(p, "sessionId") == sessionId && Text(update, "sessionUpdate") is "tool_call" or "tool_call_update"
                 && Text(update, "toolCallId") is { } tool && Live is { } toolTurn)

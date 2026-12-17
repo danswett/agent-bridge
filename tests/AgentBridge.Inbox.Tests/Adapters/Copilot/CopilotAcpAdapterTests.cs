@@ -781,11 +781,11 @@ public sealed class CopilotAcpAdapterTests
     void Said(string update) => agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":""" + update + "}}");
     void Chunk(string kind, string text) => Said($$$"""{"sessionUpdate":"{{{kind}}}","content":{"type":"text","text":"{{{text}}}"}}""");
     static string Folder() => Path.Combine(AppContext.BaseDirectory, "transcripts-" + Guid.NewGuid().ToString("N"));
-    static async Task<IReadOnlyList<AgentBridge.Protocol.HistoryTurn>> Kept(string folder, int count)
+    static async Task<IReadOnlyList<AgentBridge.Protocol.HistoryTurn>> Kept(string folder, int count, bool running = false)
     {
         for (var waited = TimeSpan.Zero; waited < HangGuard; waited += TimeSpan.FromMilliseconds(20))
         {
-            if (KeeperTranscript.Read(folder, "sess_1", null, 50).Turns is { } turns && turns.Count == count) { return turns; }
+            if (KeeperTranscript.Read(folder, "sess_1", null, 50).Turns is { } turns && turns.Count == count && (turns[^1].Running == true) == running) { return turns; }
             await Task.Delay(20);
         }
         throw new TimeoutException();
@@ -804,10 +804,11 @@ public sealed class CopilotAcpAdapterTests
             Chunk("agent_message_chunk", "lo");
             Said("""{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Read file","kind":"read","status":"pending"}""");
             Said("""{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}""");
-            await Task.Delay(100);
-            Assert.True(KeeperTranscript.Read(folder, "sess_1", null, 50).Missing == true); // the running turn is held in memory
+            var live = Assert.Single(await Kept(folder, 1, running: true)); // served while it runs, marked so
+            Assert.Equal("mine", live.Prompt!.Text);
             agent.Reply(prompt, """{"stopReason":"end_turn"}""");
             var mine = Assert.Single(await Kept(folder, 1));
+            Assert.Equal(live.Id, mine.Id);
             Assert.Equal((AgentBridge.Protocol.TurnKind.User, "mine"), (mine.Kind!.Value, mine.Prompt!.Text));
             Assert.Equal<string>(["Reasoning:think", "Response:hello", "Tool:t1"], mine.Parts.Select(p => $"{p.Kind}:{p.Text ?? p.Id}"));
             Assert.Equal(("Read file", AgentBridge.Protocol.ToolStatus.Done), (mine.Parts[2].Tool!.Name, mine.Parts[2].Tool!.Status));
@@ -829,7 +830,7 @@ public sealed class CopilotAcpAdapterTests
         finally { Directory.Delete(folder, true); }
     }
 
-    // A load's replay rebuilds the transcript (never appended to what was kept); a failed load keeps what was.
+    // A load's replay rebuilds the transcript (never appended to what was kept), its ids stable; a failed load keeps what was.
     [Fact]
     public async Task A_resumed_sessions_replay_replaces_its_transcript_and_a_failed_load_keeps_it()
     {
@@ -837,6 +838,7 @@ public sealed class CopilotAcpAdapterTests
         try
         {
             string[] ids = [];
+            string? cursor = null;
             foreach (var how in new[] { "loaded", "loaded", "failed" })
             {
                 var fake = new FakeAgent();
@@ -852,8 +854,10 @@ public sealed class CopilotAcpAdapterTests
                 await negotiate;
                 var turns = await Kept(folder, 2);
                 Assert.Equal<string>(["ab:c", "d:e"], turns.Select(t => t.Prompt!.Text + ":" + t.Parts[0].Text));
-                Assert.Equal(how == "failed", ids.SequenceEqual(turns.Select(t => t.Id)));
+                Assert.Equal(ids.Length > 0, ids.SequenceEqual(turns.Select(t => t.Id))); // stable across a rebuild
                 ids = [.. turns.Select(t => t.Id)];
+                Assert.Equal("ab", KeeperTranscript.Read(folder, "sess_1", cursor ?? ids[1], 1).Turns![0].Prompt!.Text);
+                cursor = KeeperTranscript.Read(folder, "sess_1", null, 1).Before;
                 using var quiet = new CancellationTokenSource(200);
                 var events = new List<string>();
                 try { await foreach (var e in resumed.SubscribeAsync(0, quiet.Token)) { events.Add(e.Kind); } } catch (OperationCanceledException) { }
@@ -891,6 +895,38 @@ public sealed class CopilotAcpAdapterTests
             }
             Assert.Equal((AgentBridge.Protocol.HistoryLimits.Kept, "p1"), (all.Count, all[0].Prompt!.Text));
             Assert.True(KeeperTranscript.Read(folder, "other", null, 1).Missing == true);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // A replay covering less than was kept (after compaction) keeps the older turns and replaces only the overlap, as the same turns.
+    [Fact]
+    public void A_shorter_replay_never_shrinks_the_transcript()
+    {
+        var folder = Folder();
+        try
+        {
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            var kept = new KeeperTranscript(folder);
+            foreach (var (kind, prompt) in new[] { (AgentBridge.Protocol.TurnKind.User, "p0"), (AgentBridge.Protocol.TurnKind.Scheduled, "p1"), (AgentBridge.Protocol.TurnKind.User, "p2") })
+            {
+                kept.Begin(kind, prompt);
+                kept.Apply(Update("agent_message_chunk", "old"));
+                kept.End("sess_1");
+            }
+            kept.Flush();
+            var before = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            var resumed = new KeeperTranscript(folder);
+            resumed.BeginReplay();
+            foreach (var (kind, text) in new[] { ("user_message_chunk", "p1"), ("agent_message_chunk", "new"), ("user_message_chunk", "p2"), ("agent_message_chunk", "new") })
+            {
+                resumed.ApplyReplay(Update(kind, text));
+            }
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            var after = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.Equal<string>(["p0:old", "p1:new", "p2:new"], after.Select(t => t.Prompt!.Text + ":" + t.Parts[0].Text));
+            Assert.Equal(before.Select(t => (t.Id, t.Kind, t.At)), after.Select(t => (t.Id, t.Kind, t.At)));
         }
         finally { Directory.Delete(folder, true); }
     }
