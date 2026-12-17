@@ -691,6 +691,13 @@ async Task<int> ServeAsync(HostHandover handover)
     _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
         () => source.Held is not null, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
         (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token);
+    // FABLE-TURNS-REVIEW step 2: the phone hears once when urgent mail is held behind a headless turn past ten minutes.
+    if (push is not null)
+    {
+        _ = new HeldMailNotice(() => source.Snapshot().Select(s => (s.Id, Report: headless.Channels.TurnOf(s.Id, DateTimeOffset.UtcNow)))
+                .Where(x => x.Report is not null).Select(x => (x.Id, x.Report!.Value.Turn)), push.NotifyHeld, Log)
+            .RunAsync(() => DateTimeOffset.UtcNow, ct => Task.Delay(HeldMailNotice.Tick, ct), stop.Token);
+    }
     // What a reboot or a crash took (#780, docs/host-launch.md): the sessions live now, written down
     // as they change, and those an earlier run saw that died with it, restored idle through the
     // launcher's resume path (or offered to resume from Launch). Started once the launcher exists,
