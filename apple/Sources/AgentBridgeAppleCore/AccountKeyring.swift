@@ -183,12 +183,17 @@ public actor MemoryAccountKeyStore: AccountKeyStore {
     public func delete(_ name: String) { values[name] = nil }
 }
 
-/// Kept keys in this installation's Keychain. Wiring it, and scoping its names per relay, is A4b's.
+/// Kept keys in this installation's Keychain. scope prefixes every name, so each relay keeps its own.
 public struct KeychainAccountKeyStore: AccountKeyStore {
-    public init() {}
-    public func get(_ name: String) throws -> Data? { try BridgeKeychain.load(name) }
-    public func put(_ value: Data, name: String) throws { try BridgeKeychain.save(value, name: name) }
-    public func delete(_ name: String) throws { try BridgeKeychain.remove(name) }
+    private let scope: String
+
+    public init(scope: String = "") {
+        self.scope = scope
+    }
+
+    public func get(_ name: String) throws -> Data? { try BridgeKeychain.load(scope + name) }
+    public func put(_ value: Data, name: String) throws { try BridgeKeychain.save(value, name: scope + name) }
+    public func delete(_ name: String) throws { try BridgeKeychain.remove(scope + name) }
 }
 
 /// `waiting`: no holder has wrapped to this device yet.
