@@ -34,7 +34,7 @@ internal sealed record AuditLockTiming(Func<long> TickCount, Action Wait);
 // carried and never the text, so reading the log leaks nothing a prompt held. Agent files target
 // 30 days and 64 MiB, oldest files first, never deleting the day's file being written.
 // Retention skips coverage-break or unverified roots/chains with a host-log warning,
-// but not audit-incomplete alone; blocked pruning can exceed the target.
+// or a launches stream it cannot read, but not audit-incomplete alone; blocked pruning can exceed the target.
 //
 // An unwritable log refuses the action (the #1401 row in design/agent-launch-scope.md): Append
 // returns false and never throws, and the caller must then refuse the action it was auditing
@@ -648,8 +648,11 @@ public sealed partial class AgentAuditLog
         stream.ReadExactly(bytes);
         return Hash(bytes) == expected.TailSha256;
     }
-    internal static string Continuity(string profile, bool launch, Action<string> log)
+    internal static string Continuity(string profile, bool launch, Action<string> log) => Continuity(profile, launch, log, out _);
+    // unavailable: the stream could not be read, so a break in it cannot be ruled out.
+    static string Continuity(string profile, bool launch, Action<string> log, out bool unavailable)
     {
+        unavailable = false;
         try
         {
             var folder = Path.Combine(profile, FolderName);
@@ -661,7 +664,7 @@ public sealed partial class AgentAuditLog
                 : ReadHead(folder, launch) is null ? "audit-incomplete" : "coverage-break";
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
-        { log($"agent audit continuity unavailable: {e.GetType().Name}"); return "audit-incomplete"; }
+        { log($"agent audit continuity unavailable: {e.GetType().Name}"); unavailable = true; return "audit-incomplete"; }
     }
     static void WriteHead(string folder, bool launch, Head? previous, long sequence, string fault, bool adopted = false)
     {
@@ -947,10 +950,12 @@ public sealed partial class AgentAuditLog
     {
         var expected = ReadHead(folder, false);
         // The profile answer: a break in either stream holds retention, as when one head carried both (#7041 A2). The launches stream
-        // is asked live, as Compact does: its head stores a break only on its next append.
-        if (expected is not null && (HeadFault(folder, false) == "coverage-break" || Continuity(profile, true, log) == "coverage-break"
+        // is asked live, as Compact does: its head stores a break only on its next append. A launches stream that cannot be read
+        // holds retention too, since a break in it cannot be ruled out.
+        if (expected is not null && (HeadFault(folder, false) == "coverage-break"
+            || Continuity(profile, true, log, out var unreadable) == "coverage-break" || unreadable
             || !VerifyProfile(profile, false, log, chainOnly: true).Intact))
-        { log("agent audit retention skipped: coverage-break or unverifiable chain"); return 0; }
+        { log("agent audit retention skipped: coverage-break, unreadable launches or unverifiable chain"); return 0; }
         var today = now.UtcDateTime.Date;
         var files = new List<(DateTime Day, FileInfo Info)>();
         foreach (var f in new DirectoryInfo(folder).EnumerateFiles("agents-*.jsonl"))
