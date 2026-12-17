@@ -35,6 +35,9 @@ public sealed class LoadService
         return record;
     }
 
+    // The full record, as the end-to-end channel answers it: for load.read (MachineLoadReads), this user's agents' read of this machine.
+    public AgentBridge.Protocol.MachineLoad Record() => Current();
+
     // The local pipe's answer (#2982): the four figures launch admission reads, cut from the same record the relay gets, so it is as fresh and as stale.
     public AgentBridge.Protocol.MachineLoadFigures Figures()
     {

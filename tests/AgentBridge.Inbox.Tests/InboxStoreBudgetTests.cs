@@ -107,6 +107,41 @@ public sealed partial class InboxStoreTests
     }
 
     [Fact]
+    public void Settled_ordinary_mail_no_one_acks_never_wedges_its_session_but_live_mail_still_backpressures()
+    {
+        using var s = Open();
+        var seq = 1L;
+        for (; seq <= 100; seq++)
+        {
+            var e = E(seq);
+            Assert.Equal("ok", R(s, e));
+            Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+            Assert.Null(s.Transition(e.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted).Move(S.Processed)));
+        }
+        var (live, refused) = (0, "ok");
+        for (; (refused = R(s, E(seq))) == "ok"; seq++) { live++; }
+        Assert.Equal("backpressure: session", refused);
+        Assert.InRange(live, 2, 99);
+    }
+
+    [Fact]
+    public void Settled_mail_growing_host_metadata_raises_one_alarm_before_the_cap_backpressures()
+    {
+        using var s = Open(limits: StoreLimits.Default with { Metadata = 40 * InboxStore.MetaPerOp });
+        var alarms = new List<string>();
+        s.Alarm = alarms.Add;
+        var (seq, refused) = (1L, "ok");
+        for (var e = E(seq); (refused = R(s, e)) == "ok"; e = E(++seq))
+        {
+            Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+            Assert.Null(s.Transition(e.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted).Move(S.Processed)));
+        }
+        Assert.Equal("backpressure: metadata", refused);
+        Assert.Single(alarms);
+        Assert.Contains("of its cap", alarms[0]);
+    }
+
+    [Fact]
     public void Metadata_reservations_cover_worst_case_rows_and_revisions_are_bounded()
     {
         var (name, reason, n) = (new string('n', InboxStore.MaxNameBytes), new string('r', InboxStore.MaxReasonBytes), 24);
