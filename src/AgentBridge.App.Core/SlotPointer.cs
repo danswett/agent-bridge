@@ -168,6 +168,13 @@ public sealed class SlotPointer(string root)
         return held?.State.Generation;
     }
 
+    // The pointer's current release, from its strict metadata only (no payload is pinned); null without a pointer.
+    public string? CurrentRelease()
+    {
+        using var held = LoadState();
+        return held?.State.Current.Slot.Version;
+    }
+
     // The generation high-water mark a legacy restoration left; null when none. Damaged is refused, never read as none.
     public long? HighWater()
     {

@@ -110,5 +110,105 @@ public sealed class AdmissionGatesTests
         }
         finally { Directory.Delete(root, recursive: true); }
     }
+
+    // U8b (#6640): a switch is held while a live app, or the last-healthy one, is older than the oldest app the slot's
+    // host serves. Pid 1 runs; any other pid has ended.
+    static readonly SlotPreparation.Prepared Served = new($"slots/0.1.9-{new string('a', 64)}", "0.1.9",
+        new(PackageDigest.Sha256, new string('a', 64)), "identity");
+
+    static string? Serve(string? floor, string? lease = null, int pid = 1, string? healthy = null, string? legacyExe = null)
+    {
+        var root = Directory.CreateTempSubdirectory("admission-served-").FullName;
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(root, Served.RelativePath));
+            if (floor is not null) { File.WriteAllText(SlotFloor.PathOf(root, Served.RelativePath), floor); }
+            if (lease is not null)
+            {
+                Directory.CreateDirectory(Path.Combine(root, AppLease.Folder));
+                File.WriteAllText(Path.Combine(root, AppLease.Folder, $"{pid}-{pid}0.json"), lease);
+            }
+            if (healthy is not null)
+            {
+                var current = Served with { Version = healthy };
+                File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{System.Text.Json.JsonSerializer.Serialize(new SlotPointer.Target(current, "packages/p.nupkg"))}},"Previous":null,"Generation":3}""");
+            }
+            if (legacyExe is not null)
+            {
+                Directory.CreateDirectory(Path.Combine(root, "current"));
+                File.Copy(legacyExe, Path.Combine(root, "current", "AgentBridge.exe"));
+            }
+            return AdmissionGates.AppsServed(root, Served, (p, started) => p == 1 && started == 10);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("""{"oldestApp":"0.1.5"}""", """{"version":"0.1.4"}""", 1, "app-older-than-slot: 0.1.4 < 0.1.5")]
+    [InlineData("""{"oldestApp":"0.1.5"}""", """{"version":"0.1.4"}""", 2, null)]
+    [InlineData("""{"oldestApp":"0.1.5"}""", """{"version":"0.1.5"}""", 1, null)]
+    [InlineData("""{"oldestApp":"0.1.0"}""", """{"version":"0.1.4"}""", 1, null)]
+    [InlineData("""{"oldestApp":null}""", """{"version":"0.1.4"}""", 1, null)]
+    [InlineData("""{"oldestApp":"0.1.5"}""", """{"version":"dev"}""", 1, "app-older-than-slot: dev < 0.1.5")]
+    [InlineData("""{"oldestApp":"0.1.5"}""", "{damaged", 1, "app-lease-unreadable")]
+    [InlineData("""{"oldestApp":"0.1.5"}""", """{"version":"0.1.6","extra":1}""", 1, "app-lease-unreadable")]
+    [InlineData("""{"oldestApp":"0.1.5"}""", "{damaged", 2, null)]
+    [InlineData("{damaged", """{"version":"0.1.6"}""", 1, "slot-manifest-unreadable")]
+    [InlineData("""{"oldestApp":"0.1.5","extra":1}""", null, 1, "slot-manifest-unreadable")]
+    [InlineData("""{"oldestApp":"later"}""", null, 1, "slot-manifest-unreadable")]
+    [InlineData(null, """{"version":"0.1.4"}""", 1, null)]
+    public void A_switch_is_held_while_a_live_app_is_older_than_the_slot_serves(string? floor, string? lease, int pid, string? refused) =>
+        Assert.Equal(refused, Serve(floor, lease, pid));
+
+    [Fact]
+    public void The_last_healthy_app_is_held_to_the_floor_too()
+    {
+        Assert.Equal("app-older-than-slot: 0.1.4 < 0.1.5", Serve("""{"oldestApp":"0.1.5"}""", healthy: "0.1.4"));
+        Assert.Null(Serve("""{"oldestApp":"0.1.5"}""", healthy: "0.1.7"));
+        Assert.Equal("pointer-unreadable", Serve("""{"oldestApp":"0.1.5"}""", healthy: "bad version"));
+        // In the legacy layout, current's app; one whose version is not a release is never taken for new enough.
+        Assert.StartsWith("app-older-than-slot: ", Serve("""{"oldestApp":"0.1.5"}""", legacyExe: typeof(AdmissionGatesTests).Assembly.Location));
+    }
+
+    // The floor is stamped beside the slot at staging, read from the slot's own AgentBridge.Local.dll metadata (never
+    // loaded); a payload without one (a release before U8b) has none.
+    [Fact]
+    public void A_slots_floor_is_stamped_from_its_own_pipe_library()
+    {
+        var root = Directory.CreateTempSubdirectory("slot-floor-").FullName;
+        try
+        {
+            var slot = Path.Combine(root, Served.RelativePath);
+            Directory.CreateDirectory(slot);
+            Assert.Null(SlotFloor.Of(root, Served.RelativePath));
+            SlotFloor.Stamp(root, Served.RelativePath);
+            Assert.Equal("""{"oldestApp":null}""", File.ReadAllText(SlotFloor.PathOf(root, Served.RelativePath)));
+
+            File.Copy(typeof(AgentBridge.Local.PipeCompatibility).Assembly.Location, Path.Combine(slot, "AgentBridge.Local.dll"));
+            File.Delete(SlotFloor.PathOf(root, Served.RelativePath));
+            Assert.Equal(AgentBridge.Local.PipeCompatibility.OldestApp, SlotFloor.Of(root, Served.RelativePath));
+            SlotFloor.Stamp(root, Served.RelativePath);
+            Assert.Equal($$"""{"oldestApp":"{{AgentBridge.Local.PipeCompatibility.OldestApp}}"}""", File.ReadAllText(SlotFloor.PathOf(root, Served.RelativePath)));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    // A running app's lease names it by pid and exact start; it goes when the app closes.
+    [Fact]
+    public void An_apps_lease_is_there_while_it_runs()
+    {
+        var root = Directory.CreateTempSubdirectory("app-lease-").FullName;
+        try
+        {
+            using (var lease = AppLease.Write(root, 7, 70, "0.1.4"))
+            {
+                Assert.Equal("""{"version":"0.1.4"}""", File.ReadAllText(Path.Combine(root, AppLease.Folder, "7-70.json")));
+                Assert.Equal(["0.1.4"], AppLease.LiveVersions(root, (p, s) => p == 7 && s == 70));
+                Assert.Empty(AppLease.LiveVersions(root, (_, _) => false));
+            }
+            Assert.Empty(Directory.GetFiles(Path.Combine(root, AppLease.Folder)));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
 }
 

@@ -52,7 +52,15 @@ public static class SlotPreparation
         Prepared Winner()
         {
             Validate(destination, files, runtime, bundledHostw, requiredPaths);
-            return new(relative, version, digest, manifestIdentity);
+            return Stamped(new(relative, version, digest, manifestIdentity));
+        }
+        // U8b: the slot's floor beside it. Without a stamp admission reads the slot's library itself (and holds when it
+        // cannot), so a stamp that cannot be written never fails preparation.
+        Prepared Stamped(Prepared prepared)
+        {
+            try { SlotFloor.Stamp(root, relative); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { System.Diagnostics.Trace.TraceWarning("Slot floor not stamped: {0}", e.Message); }
+            return prepared;
         }
         if (Directory.Exists(destination)) { return Winner(); }
         if (File.Exists(destination)) { throw new InvalidDataException("A file already occupies the slot path."); }
@@ -89,7 +97,7 @@ public static class SlotPreparation
                 catch (IOException) when (Directory.Exists(destination)) { return Winner(); }
                 catch (IOException) when (attempt < MoveAttempts) { Thread.Sleep(MoveRetry); }
             }
-            return new(relative, version, digest, manifestIdentity);
+            return Stamped(new(relative, version, digest, manifestIdentity));
         }
         finally
         {
