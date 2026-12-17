@@ -120,12 +120,16 @@ public static partial class FleetListCommands
     internal static string Label(JsonElement row) => row.TryGetProperty("machineName", out var name) && name.ValueKind == JsonValueKind.String ? name.GetString()! : "";
     internal static string? Name(JsonElement row) => row.TryGetProperty("name", out var name) ? name.GetString() : null;
     internal static void WriteSession(JsonElement row, TextWriter output) =>
-        output.WriteLine($"{SessionsFindCommands.Text(row, "node")}\t{SessionsFindCommands.Text(row, "machine")}\t{Label(row)}\t{Name(row)}\t{SessionsFindCommands.Text(row, "state")}{Held(row)}");
+        output.WriteLine($"{SessionsFindCommands.Text(row, "node")}\t{SessionsFindCommands.Text(row, "machine")}\t{Label(row)}\t{Name(row)}\t{SessionsFindCommands.Text(row, "state")}{Held(row)}{TurnHeld(row)}");
 
     // A trailing column only on a lane held by a draft, so the five columns before it keep their meaning.
     static string Held(JsonElement row) => row.TryGetProperty(RosterLaneHold.Member, out var hold) && hold.ValueKind == JsonValueKind.Object
         && hold.TryGetProperty("kind", out var kind) && kind.ValueKind == JsonValueKind.String && kind.GetString() == RosterLaneHold.Draft
         ? "\theld: input box not empty" : "";
+
+    // Mail a headless keeper holds behind the open turn, with the turn's local start time.
+    internal static string TurnHeld(JsonElement row) => RosterTurnHold.Read(row) is { } hold
+        ? $"\theld: {hold.Held} behind a turn since {hold.Since.ToLocalTime():HH:mm}{(hold.Urgent > 0 ? $" ({hold.Urgent} urgent)" : "")}" : "";
 
     internal static async Task<Snapshot> ReadAsync(Func<string, object?, Task<JsonElement>> request)
     {

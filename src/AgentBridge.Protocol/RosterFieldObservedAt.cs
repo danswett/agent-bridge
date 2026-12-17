@@ -16,7 +16,7 @@ public sealed record RosterFieldObservedAt(DateTimeOffset State,
     static readonly HashSet<string> Legacy = new(["state", "name", "sessionRole", "displayRole"], StringComparer.Ordinal);
     // laneHold, lastTool and turn are never stamped: readers before them throw on a stamp name outside their catalog, failing their whole fleet read.
     static readonly HashSet<string> Widened = new(RosterFieldCatalog.Fields.Select(f => f.Name)
-        .Where(n => n is not ("id" or "node" or "fieldObservedAt" or RosterLaneHold.Member or RosterLastTool.Member or RosterTurn.Member)), StringComparer.Ordinal);
+        .Where(n => n is not ("id" or "node" or "fieldObservedAt" or RosterLaneHold.Member or RosterLastTool.Member or RosterTurn.Member or RosterTurnHold.Member)), StringComparer.Ordinal);
 
     // The widened stamps beyond the four fixed names; consumers synthesize observations from them in a later slice.
     [JsonIgnore] public IReadOnlyDictionary<string, DateTimeOffset>? Others { get; init; }
