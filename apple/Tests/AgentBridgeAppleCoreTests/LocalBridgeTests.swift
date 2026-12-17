@@ -170,7 +170,37 @@
             _ = try await bridge.request(.init(id: 1, op: "hello"), timeout: .milliseconds(100))
             Issue.record("Silent host unexpectedly responded")
         } catch LocalBridge.Failure.timeout {}
+        await bridge.disconnect()
         withExtendedLifetime(stream) {}
+        try await fixture.serving.value
+    }
+
+    @Test(.timeLimit(.minutes(1))) func localRequestTimeoutDiscardsOnlyOneLateResponse() async throws {
+        let fixture = try SocketFixture { fd in
+            _ = try SocketFixture.request(fd)
+            _ = try SocketFixture.request(fd)
+            let late = try SocketFixture.frame(#"{"re":1,"ok":true}"#)
+            let current = try SocketFixture.frame(#"{"re":2,"ok":true}"#)
+            try SocketFixture.write(fd, data: late + current + late)
+        }
+        let bridge = LocalBridge()
+        let stream = try await bridge.connect(path: fixture.path)
+        do {
+            _ = try await bridge.request(.init(id: 1, op: "usage.get"), timeout: .zero)
+            Issue.record("Silent request succeeded")
+        } catch LocalBridge.Failure.timeout {}
+        do {
+            _ = try await bridge.request(.init(id: 1, op: "hello"))
+            Issue.record("A timed-out ID was reused")
+        } catch LocalBridge.Failure.duplicateID {}
+        let response = try await bridge.request(.init(id: 2, op: "hello"))
+        #expect(response.re == 2)
+        var iterator = stream.makeAsyncIterator()
+        #expect(try await iterator.next()?.re == 2)
+        do {
+            _ = try await iterator.next()
+            Issue.record("Duplicate late response was accepted")
+        } catch LocalBridge.Failure.invalidMessage {}
         try await fixture.serving.value
     }
 

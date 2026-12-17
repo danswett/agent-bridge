@@ -91,6 +91,19 @@ public class CopilotInputBoxTests
     static Func<string, bool> Fit(int width, int height) => CopilotInputBoxReader.Fit(CopilotInputBoxReader.Read([.. Enumerable.Repeat("", height - 4),
         "\u257B" + new string('\u2584', width - 1), "\u2503", "\u2579" + new string('\u2580', width - 1), " Interactive \u00B7 / commands \u00B7 ? help"]).Box!)!;
 
+    // CLI 1.0.127's plain box wraps one cell short of the framed box (seen live): a line one cell over that is one row more.
+    [Theory]
+    [InlineData(100, 30, 13)]
+    [InlineData(80, 24, 10)]
+    public void A_plain_box_handoff_fits_one_cell_narrower_rows(int width, int height, int lines)
+    {
+        var fits = CopilotInputBoxReader.Fit(CopilotInputBoxReader.Read([.. Enumerable.Repeat("", height - 4),
+            new string('\u2500', width), "\u276F", new string('\u2500', width), " Interactive \u00B7 / commands \u00B7 ? help"]).Box!)!;
+        var full = string.Join(" ", Enumerable.Repeat(new string('x', width - 6), lines));
+        Assert.True(fits(full));
+        Assert.False(fits(full + "x"));
+    }
+
     // A space at the wrap edge is the break: it takes no cell on the next row, so rows of exactly the width stay one row each.
     [Theory]
     [InlineData(22, true)]
@@ -171,6 +184,20 @@ public class CopilotInputBoxTests
         var (_, _, _, state) = CopilotInputBoxReader.Read([Rail[0], "\u2503 Execute shell command", Rail[2], " \u2190 open sidebar \u00B7 Shell \u00B7 Allow All \u00B7 / commands"]);
 
         Assert.Equal(("Execute shell command", true, true), (state!.Content, state.Shell, state.Main));
+    }
+
+    [Theory] // Dec 16 (an idle box read 72 minutes as a draft): the commands are listed only under an empty box, so what it draws is the CLI's hint.
+    [InlineData(Idle, "")][InlineData(WithText, null)][InlineData(" \u25D0 Working esc interrupt \u00B7 / commands", null)]
+    public void Words_under_the_idle_commands_footer_are_the_clis_hint_and_the_box_reads_empty(string footer, string? content)
+    {
+        string[] rows = ["\u25CF Done.", Rail[0], "\u2503 Ask anything", Rail[2], footer];
+
+        var (box, problem, _, state) = CopilotInputBoxReader.Read(rows);
+
+        Assert.Equal(content, box?.Content);
+        Assert.Equal(content is null, problem?.StartsWith("something is already typed", StringComparison.Ordinal) == true);
+        Assert.Equal("Ask anything", state!.Content);
+        Assert.Equal(content is not null, new AgentBridge.Host.Delivery.SubmitScreen(box, problem, true, state).Empty);
     }
 }
 

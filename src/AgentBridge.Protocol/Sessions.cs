@@ -420,6 +420,9 @@ public sealed record Session
     // Host-only, never sent: when the model was last seen answering (the #800 rule), the durable-error recovery observation (#6398).
     [JsonIgnore]
     public DateTimeOffset? AnsweredAt { get; init; }
+    // Host-only, never sent here: when activity.turn's record was written, the fleet roster's turn.startedAt (#5728). Null with no turn id.
+    [JsonIgnore]
+    public DateTimeOffset? TurnStartedAt { get; init; }
     // Host-only, never sent here: the title a person gave the session (Copilot's workspace.yaml name with user_named: true,
     // Claude's custom title), never one made from the conversation. The fleet roster publishes it as the session's name when
     // no fleet name is set (owner P0, Dec 13 19:05).
@@ -942,6 +945,9 @@ public sealed record ReplyRequest
     // Host-only final-effect fence; never supplied by a protocol caller.
     [JsonIgnore]
     public Func<bool>? StillCurrent { get; init; }
+    // Host-only: renews the evidence StillCurrent reads, awaited once the typing turn has come and before StillCurrent is asked.
+    [JsonIgnore]
+    public Func<Task>? RefreshStillCurrent { get; init; }
     // Host-only: a current owner message may reclaim a proven-unsent bridge paste, never a person's draft.
     [JsonIgnore]
     public Func<bool>? OwnerWaiting { get; init; }
@@ -1020,11 +1026,18 @@ public sealed record ReplyResult(AnswerOutcome Outcome, string? Reason = null)
     // are delivered), ResumeWatching when it may unpark but the agent may yet record them (#6110), or the reason the lane stays parked.
     [JsonIgnore]
     public Func<Task<string?>>? ResumeHandoff { get; init; }
+    // #6858: an unconfirmed lane handoff whose keys went but that has no resume of its own (the session was busy, say) still says,
+    // read-only, whether the agent has since recorded its words: true, never (false), or not yet (null). A busy agent's own later
+    // submit then delivers the parked sends, as a recorded recovery Enter does.
+    [JsonIgnore]
+    public Func<bool?>? Recorded { get; init; }
     public const string ResumeDelivered = "delivered";
     public const string ResumeWatching = "watching";
     // Owner (A), Dec 12: the host took its own never-submitted text back out of the box and nothing was recorded since, so the
     // parked sends may be offered again under fresh request ids; the originals stay unconfirmed.
     public const string ResumeCleared = "cleared";
+    // The reason prefix of a queued reply appended to an inbox-owned (headless) session's inbox: never typed, read on its next turn.
+    public const string InboxQueued = "inbox:";
     // The mode actually used; absent from an older host means Steer.
     public ReplyMode? Mode { get; init; }
     public ReplyStage? Stage { get; init; }

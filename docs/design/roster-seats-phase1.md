@@ -115,15 +115,17 @@ answers the seat messages only when it has a seat store (`Relay:RoleSeats:Enable
 they stay dark. **Every message requires an admitted device** of the account, as the registry
 already does (`RelayHub.cs` admission). Pending and removed devices are refused before any read.
 Every message carries `t` (its name) and a positive integer `id`, echoed in the reply, plus only
-the fields listed below, each once. The custody messages are proposed and not built
-yet (the custody registry is #6996, dark); the seat messages are as built in `RoleSeatIngress.cs`.
+the fields listed below, each once. Both sets are as built in `RoleSeatIngress.cs`. The custody messages
+are answered where the relay also advertises `subjectCustodyV1` (same seat store); a relay with only
+`roleSeatsV1` refuses them as unknown. A `subject` is `{kind: pr|issue, provider, repository, number}`
+or `{kind: lane, namespace, key}`, exactly those members.
 
 | Message | Admitted device kind | Fields |
 |---|---|---|
 | `seat-read` | Any admitted device | at most one of `roleId` or `roleClass` |
-| `custody-read` (proposed) | Any admitted device | `roleClass` and `subject` |
+| `custody-read` | Any admitted device | `roleClass` and `subject` |
 | `seat-claim`, `seat-renew`, `seat-release`, `seat-end` | Host, for a session it publishes; renew, release and end only from the host that claimed | `roleId`, `epoch`, `holderSessionId`, `activationId` |
-| `custody-assign`, `custody-renew`, `custody-release` (proposed) | Host whose hosted session holds the seat | `roleClass`, `subject`, and the seat's `roleId`, `epoch`, `holderSessionId`, `activationId`, plus `revision` |
+| `custody-assign`, `custody-renew`, `custody-release` | Host, for a session it publishes that holds the seat now; only from the host that claimed it | `roleClass`, `subject`, and the seat's `roleId`, `epoch`, `holderSessionId`, `activationId`, plus `revision` |
 | `seat-kill` | Host | `killEpoch` |
 | `seat-open` | Person device (`PersonKinds`) or host (owner, Dec 12: hosts open catalog seats at launch) | `roleId`, `roleClass` |
 | `seat-close` | Person device | `roleId`, `final` (boolean) |
@@ -134,6 +136,9 @@ also match the device's signed kind. A `seat-result` carries `error`: null on su
 (`stale`, `held`, `closed`, `conflict`, `no-holder`, `killed`, `busy`, `too-many`, `bad-request`,
 `not-allowed`, `needs-device-approval`, `unknown`, `unavailable`), and the affected `seat` (or
 `seats` for a read) when the store returns one; kill, unkill and early refusals carry none.
+A `custody-result` carries `error` (`stale`, `held`, `seat`, `killed`, `too-many`, `bad-request`,
+`not-allowed`, `needs-device-approval`, `busy`, `unknown`, `unavailable`), a read's `outcome`
+(`assigned`, `noMatch` or `unknown`) and the `custody` record when there is one.
 Phase 1 adds no permission checks beyond account admission and device kind.
 
 ## Visibility (OPEN 6)

@@ -1737,6 +1737,64 @@
         }
       ]
     },
+    "HeldSince": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "held",
+          "json": {
+            "value": "held",
+            "since": "2026-10-28T04:17:43.182Z",
+            "observedAt": "2026-10-28T04:22:43.182Z"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-value",
+          "json": {
+            "value": 42,
+            "since": "2026-10-28T04:17:43.182Z",
+            "observedAt": "2026-10-28T04:22:43.182Z"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "HealthBand": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "tight",
+          "json": {
+            "value": "tight",
+            "state": "fresh",
+            "measuredAt": "2026-10-28T04:22:41.182Z",
+            "observedAt": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "unavailable",
+          "json": {
+            "value": "not-measured",
+            "state": "unavailable",
+            "observedAt": "2026-10-28T04:22:43.182Z"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-value",
+          "json": {
+            "value": 42,
+            "state": "fresh",
+            "measuredAt": "2026-10-28T04:22:41.182Z",
+            "observedAt": "2026-10-28T04:22:43.182Z"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
     "MachineHealth": {
       "direction": "host-to-host",
       "valid": [
@@ -1763,6 +1821,19 @@
             "laneDelivery": {
               "value": "pump-exception",
               "since": "2026-10-28T04:17:43.182Z",
+              "observedAt": "2026-10-28T04:22:43.182Z"
+            }
+          }
+        },
+        {
+          "name": "roster-stats",
+          "json": {
+            "hostVersion": {
+              "value": "0.1.200",
+              "observedAt": "2026-10-28T04:22:43.182Z"
+            },
+            "rosterStats": {
+              "value": "degraded",
               "observedAt": "2026-10-28T04:22:43.182Z"
             }
           }
@@ -10561,6 +10632,108 @@
           },
           "reads": {
             "outcome": "shown"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "not-an-object",
+          "json": [],
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "ClearInputRequest": {
+      "direction": "client",
+      "valid": [
+        {
+          "name": "a-session",
+          "json": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+          }
+        },
+        {
+          "name": "confirmed",
+          "json": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
+            "confirm": "3f2a9c41d07b5e18"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "not-an-object",
+          "json": [],
+          "refusedBy": "parse"
+        },
+        {
+          "name": "wrong-type-id",
+          "json": {
+            "id": 42
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "ClearInputResult": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "cleared",
+          "json": {
+            "outcome": "cleared",
+            "chars": 94
+          }
+        },
+        {
+          "name": "empty",
+          "json": {
+            "outcome": "empty"
+          }
+        },
+        {
+          "name": "confirm",
+          "json": {
+            "outcome": "confirm",
+            "confirm": "3f2a9c41d07b5e18",
+            "chars": 27
+          }
+        },
+        {
+          "name": "refused",
+          "json": {
+            "outcome": "refused",
+            "reason": "the session is busy or asking; nothing was typed"
+          }
+        },
+        {
+          "name": "failed",
+          "json": {
+            "outcome": "failed",
+            "reason": "the input box did not read empty afterward"
+          }
+        },
+        {
+          "name": "an-unknown-outcome-reads-as-failed",
+          "json": {
+            "outcome": "future",
+            "reason": "later"
+          },
+          "reads": {
+            "outcome": "failed",
+            "reason": "later"
+          }
+        },
+        {
+          "name": "wrong-type-reason",
+          "json": {
+            "outcome": "cleared",
+            "chars": 94,
+            "reason": 42
+          },
+          "reads": {
+            "outcome": "cleared",
+            "chars": 94
           }
         }
       ],
