@@ -1,0 +1,77 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
+using AgentBridge.Inbox.Adapters.Copilot;
+
+namespace AgentBridge.Inbox.Adapters.Codex;
+
+public sealed class CodexException(int code, string message) : Exception(message) { public int Code => code; }
+
+// `codex app-server` over stdio: one JSON-RPC 2.0 message per line with the "jsonrpc" member omitted on the wire
+// (codex-rs/app-server/README.md). The keeper owns the runtime's stdio and supplies the line seam. A request the server makes of
+// the client (a method with an id: item/tool/requestUserInput, the approvals) goes to Requested with its id as written; nothing
+// here answers one yet (X3).
+public sealed class CodexClient(IAcpLines lines)
+{
+    readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> pending = new();
+    readonly SemaphoreSlim writes = new(1, 1);
+    long nextId = -1;
+    volatile bool closed;
+    public event Action<string, JsonElement>? Notified;
+    public event Action<JsonElement, string, JsonElement>? Requested;
+    public event Action? Closed;
+    public Task RunAsync() => Task.Run(async () =>
+    {
+        try
+        {
+            while (await lines.ReadLineAsync(default) is { } line)
+            {
+                using var doc = JsonDocument.Parse(line);
+                var (m, hasId) = (doc.RootElement, doc.RootElement.TryGetProperty("id", out var id));
+                if (m.TryGetProperty("method", out var method))
+                {
+                    var p = m.TryGetProperty("params", out var given) ? given.Clone() : default;
+                    if (hasId) { Requested?.Invoke(id.Clone(), method.GetString()!, p); } else { Notified?.Invoke(method.GetString()!, p); }
+                }
+                else if (hasId && id.ValueKind == JsonValueKind.Number && pending.TryRemove(id.GetInt64(), out var call))
+                {
+                    try { _ = m.TryGetProperty("error", out var e) ? call.TrySetException(new CodexException(e.GetProperty("code").GetInt32(), e.GetProperty("message").GetString() ?? ""))
+                        : call.TrySetResult(m.GetProperty("result").Clone()); }
+                    catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException or FormatException) { call.TrySetException(new InvalidDataException("codex:malformed-response")); }
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or JsonException or ObjectDisposedException or InvalidOperationException or KeyNotFoundException or FormatException) { }
+        finally
+        {
+            closed = true;
+            foreach (var id in pending.Keys) { if (pending.TryRemove(id, out var call)) { call.TrySetException(new IOException("codex transport closed")); } }
+            Closed?.Invoke();
+        }
+    });
+    public async Task<JsonElement> RequestAsync<T>(string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct)
+    {
+        var id = Interlocked.Increment(ref nextId);
+        var call = pending[id] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        try { await WriteAsync($"{{\"id\":{id},\"method\":\"{method}\",\"params\":{JsonSerializer.Serialize(parameters, info)}}}", ct); return await call.Task.WaitAsync(ct); }
+        finally { pending.TryRemove(id, out _); }
+    }
+    public Task NotifyAsync(string method, CancellationToken ct) => WriteAsync($"{{\"method\":\"{method}\"}}", ct);
+    async Task WriteAsync(string line, CancellationToken ct)
+    {
+        // Method names are fixed ASCII literals and the source-generated params JSON is unindented, so the line has no embedded newline.
+        await writes.WaitAsync(ct);
+        try { await (closed ? throw new IOException("codex transport closed") : lines.WriteLineAsync(line, ct)); }
+        finally { writes.Release(); }
+    }
+}
+public sealed record CodexInitialize(CodexClientInfo ClientInfo);
+public sealed record CodexClientInfo(string Name, string Title, string Version);
+public sealed record CodexThreadStart(string Cwd);
+public sealed record CodexText(string Type, string Text);
+public sealed record CodexTurnStart(string ThreadId, IReadOnlyList<CodexText> Input);
+public sealed record CodexInterrupt(string ThreadId, string TurnId);
+[JsonSerializable(typeof(CodexInitialize)), JsonSerializable(typeof(CodexThreadStart)), JsonSerializable(typeof(CodexTurnStart)), JsonSerializable(typeof(CodexInterrupt))]
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+public sealed partial class CodexJson : JsonSerializerContext;

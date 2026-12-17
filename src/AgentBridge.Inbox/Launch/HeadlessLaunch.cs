@@ -36,6 +36,11 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
         return Status(requestId);
     }
 
+    // After an app update: a suspended row takes a fresh nonce and its keeper is spawned at it (InboxStore.Resume). False when the row is not
+    // suspended or the spawn failed.
+    public async Task<bool> ResumeAsync(Guid requestId, Guid nonce, CancellationToken ct = default) =>
+        store.Resume(requestId, nonce) && await Spawn(requestId, nonce, ct);
+
     // The caller acks the keeper only on null: the identity is committed first, and a same nonce and identity retry is acked again.
     public string? Register(Guid requestId, Guid nonce, string keeper) => store.Register(requestId, nonce, keeper);
 
@@ -43,6 +48,11 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
     // the session's input is inbox-owned from then on, persisted before anything is published or any prompt goes in. The caller acks only on
     // null; the same keeper naming the same session again (a retry after a lost ack, or a reattach after a host restart) is acked again.
     public string? CommitSession(Guid requestId, string keeper, string session) => store.NameSession(requestId, keeper, session);
+
+    // Headless ask_user Q3 (keeper.question): whether this keeper is the one registered for the request, with this session named and still
+    // inbox-owned, so only it says what its session asks.
+    public bool Keeps(Guid requestId, string keeper, string session) =>
+        store.Launch(requestId) is { Registered: true } row && row.Keeper == keeper && row.Session == session && store.OwnerOf(session) == InputOwner.Inbox;
 
     public LaunchReply Status(Guid requestId) => store.Launch(requestId) switch
     {

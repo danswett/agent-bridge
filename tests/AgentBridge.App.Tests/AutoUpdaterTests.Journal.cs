@@ -34,6 +34,21 @@ public sealed partial class AutoUpdaterTests
         Assert.DoesNotContain("private", text, StringComparison.OrdinalIgnoreCase);
     }
 
+    // #6731: only the feed's rate limit refused a check; discovery that could not reach or read GitHub failed it, though both hold checks.
+    [Theory]
+    [InlineData(true, JournalOutcome.Refused)]
+    [InlineData(false, JournalOutcome.Failed)]
+    [Trait("Category", "Network")]
+    public async Task A_held_check_is_journalled_refused_only_for_the_feeds_rate_limit(bool limited, JournalOutcome outcome)
+    {
+        journal = new DiagnosticsJournal(time);
+        updater.CheckFails = new AgentBridge.Host.Core.Updates.ReleaseDiscoveryException("held", time.GetUtcNow() + TimeSpan.FromMinutes(5), limited);
+        await StartAsync();
+        await auto.TickAsync();
+
+        Assert.Equal([(1, outcome, null, "AgentBridge.Host.Core.Updates.ReleaseDiscoveryException")], Steps());
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_check_download_and_install_are_journalled_and_a_refused_install_as_refused()

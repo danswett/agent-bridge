@@ -13,7 +13,7 @@ using Xunit;
 // the real ReplyService into a fake console that shows a screen, honours KeySend.Expect as the
 // injector does, and plays the agent by writing what it records. The screens are the rows
 // Claude Code 2.1.312 and Codex 0.165 showed live.
-public sealed class AgentReplyFlowTests : IAsyncLifetime
+public sealed partial class AgentReplyFlowTests : IAsyncLifetime
 {
     const string ClaudeId = "c1a0de00-0000-4000-8000-000000000011";
     const string CodexId = "c0de0000-0000-4000-8000-000000000012";
