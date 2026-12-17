@@ -14,6 +14,7 @@ public sealed class ClaudeException(string subtype) : Exception("claude:control-
 // live capture of Claude Code 2.1.341 (Dec 16) and nothing else. The keeper owns the runtime's stdio and supplies the line seam.
 // Only what the adapter core needs is surfaced: the answer to a control request of ours, command_lifecycle, result, system/init and the
 // runtime's own control requests (can_use_tool), which stay unanswered here. Every other line type, and every unknown member, is passed over.
+// The two capability lists differ: the initialize answer's does not name msg_lifecycle_v1; system/init's does.
 public sealed class ClaudeClient(IAcpLines lines)
 {
     readonly ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> pending = new();
@@ -22,8 +23,8 @@ public sealed class ClaudeClient(IAcpLines lines)
     volatile bool closed;
     public event Action<ClaudeLifecycle>? Lifecycle;
     public event Action<ClaudeResult>? Result;
-    // system/init, written at the start of every turn (not once): the session id it carries.
-    public event Action<string?>? TurnInit;
+    // system/init, written at the start of every turn (not once, and so only after the first message is written).
+    public event Action<ClaudeTurnInit>? TurnInit;
     public event Action<ClaudeControlRequest>? Requested;
     public event Action? Closed;
     public Task RunAsync() => Task.Run(async () =>
@@ -32,9 +33,14 @@ public sealed class ClaudeClient(IAcpLines lines)
         {
             while (await lines.ReadLineAsync(default) is { } line)
             {
-                // As CodexClient: a line that is not JSON ends the read (the stream is then closed to the adapter). A line that is JSON but of
-                // no known shape is not an error: the runtime writes many line types and adds members, so it is skipped.
-                using var doc = JsonDocument.Parse(line);
+                // Unlike CodexClient, and as AcpClient since #7800: a line that is not JSON (a stray log line, a blank) is passed over. Ending
+                // the read on one left every later message transport-closed while the runtime ran on with nobody reading it. Only a closed
+                // stream or an I/O failure ends the read. A line that is JSON but of no known shape is skipped too: the runtime writes many
+                // line types and adds members.
+                JsonDocument doc;
+                try { doc = JsonDocument.Parse(line); }
+                catch (JsonException) { continue; }
+                using var parsed = doc;
                 var m = doc.RootElement;
                 switch (Text(m, "type"))
                 {
@@ -51,7 +57,7 @@ public sealed class ClaudeClient(IAcpLines lines)
                         Result?.Invoke(new(Text(m, "subtype"), Prop(m, "is_error").ValueKind == JsonValueKind.True, Text(m, "terminal_reason"), named, Text(m, "session_id")));
                         break;
                     case "system" when Text(m, "subtype") is "init":
-                        TurnInit?.Invoke(Text(m, "session_id"));
+                        TurnInit?.Invoke(new(Text(m, "session_id"), Names(Prop(m, "capabilities"))));
                         break;
                     case "control_request" when Text(m, "request_id") is { } id:
                         Requested?.Invoke(new(id, Text(Prop(m, "request"), "subtype"), Kept(Prop(m, "request"))));
@@ -75,10 +81,9 @@ public sealed class ClaudeClient(IAcpLines lines)
         try { await WriteAsync($"{{\"type\":\"control_request\",\"request_id\":\"{id}\",\"request\":{JsonSerializer.Serialize(request, info)}}}", ct); return await call.Task.WaitAsync(ct); }
         finally { pending.TryRemove(id, out _); }
     }
-    // The handshake: the answer's capability names (msg_lifecycle_v1 is the one the receipts need). An answer without a string array has none.
+    // The handshake: the answer's own capability names.
     public async Task<IReadOnlyList<string>> InitializeAsync(CancellationToken ct) =>
-        Prop(await RequestAsync(new ClaudeInitialize("initialize", null), ClaudeJson.Default.ClaudeInitialize, ct), "capabilities") is { ValueKind: JsonValueKind.Array } caps
-            ? [.. caps.EnumerateArray().Where(c => c.ValueKind == JsonValueKind.String).Select(c => c.GetString()!)] : [];
+        Names(Prop(await RequestAsync(new ClaudeInitialize("initialize", null), ClaudeJson.Default.ClaudeInitialize, ct), "capabilities"));
     // One user message under a uuid we choose; the runtime names that uuid in command_lifecycle and in the turn's result. Priority is
     // "next" (read at the next tool boundary of an open turn), "later" (waits for the turn's end) or absent.
     public Task SendUserAsync(string uuid, string sessionId, string text, string? priority, CancellationToken ct) =>
@@ -92,10 +97,14 @@ public sealed class ClaudeClient(IAcpLines lines)
     }
     static JsonElement Prop(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) ? v : default;
     static string? Text(JsonElement e, string name) => Prop(e, name) is { ValueKind: JsonValueKind.String } v ? v.GetString() : null;
+    // A capability list is an array of strings; anything else names nothing.
+    static IReadOnlyList<string> Names(JsonElement e) => e.ValueKind == JsonValueKind.Array ? [.. e.EnumerateArray().Where(c => c.ValueKind == JsonValueKind.String).Select(c => c.GetString()!)] : [];
     static JsonElement Kept(JsonElement e) => e.ValueKind == JsonValueKind.Undefined ? default : e.Clone();
 }
 // command_lifecycle: the state ("queued", "started", "completed", "cancelled") of the message written under that uuid.
 public sealed record ClaudeLifecycle(string Uuid, string State, string? SessionId);
+// system/init: the session it is written for and the capabilities it declares (msg_lifecycle_v1, which the receipts need, is declared here).
+public sealed record ClaudeTurnInit(string? SessionId, IReadOnlyList<string> Capabilities);
 // A turn's result: the messages it answered, by the uuids they were written under.
 public sealed record ClaudeResult(string? Subtype, bool IsError, string? TerminalReason, IReadOnlyList<string> UserMessageUuids, string? SessionId);
 // A request from the runtime (can_use_tool: a permission or an AskUserQuestion). Request is the raw "request" member, kept for the questions slice.
