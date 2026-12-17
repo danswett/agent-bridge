@@ -134,6 +134,27 @@ public sealed partial class DeliveryJournal
         }
     }
 
+    // An inbox retry (r-l) is answered from the decision already made for this request, never a second one: the inbox knows a retry only
+    // by everything its sender set, so a different class would be an identity conflict, and a second decision would refuse it. Null: none
+    // made yet (or one DecidePriority may make again). The same request from another sender, target or body is refused as Decide refuses it.
+    internal PriorityDecision? PriorityDecided(Guid request, string target, DeliverySender sender, string body, GrantAudience? receiver)
+    {
+        lock (gate)
+        {
+            NoReentry();
+            var id = request.ToString("D");
+            if (priorityRecords.LastOrDefault(r => r.Reason == "requested" && r.Header.Id == id) is not { } asked) { return null; }
+            if (asked.Session != target || asked.PriorityBinding != Binding(target, sender, receiver, body))
+            { return new(false, "normal", "priority request already considered; no renewed authority"); }
+            return priorityRecords.Last(r => r.Header.Id == id) switch
+            {
+                { Reason: "granted" or "consumed" or "checked" } => new(true, "urgent"),
+                { Reason: "demoted" } last => new(true, "normal", last.PriorityReason),
+                _ => null,
+            };
+        }
+    }
+
     // A runtime demotion (revoked, expired, displaced) must outlive the latest delivery record so Query keeps its reason.
     internal void RecordDemotion(Guid request, string target, DeliverySender sender, string reason, DateTimeOffset now)
     {

@@ -206,7 +206,9 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     {
         if (!held.TryGetValue(launch, out var first)) { return null; }
         // An agent's launch keeps its authenticated agent origin on the first prompt (the #7218 verdict's follow-up), as its later mail does.
-        var request = new ReplyRequest { Id = session, Request = launch.ToString("D"), Text = first.Prompt,
+        // Urgent whoever launched it: owner mail is urgent (steering contract §4b), and the keeper sweeps urgent before normal, so a normal
+        // first prompt could follow a reply sent after it. No turn runs yet, so nothing is steered.
+        var request = new ReplyRequest { Id = session, Request = launch.ToString("D"), Text = first.Prompt, Urgent = true,
             Sender = first.Peer.StartsWith(AgentPeer, StringComparison.Ordinal) ? new DeliverySender(first.Peer[AgentPeer.Length..]) : null };
         var result = await AppendAsync(first.Account, request, first.Peer, ct, first: true);
         if (result.Outcome == AnswerOutcome.Busy) { return result; }

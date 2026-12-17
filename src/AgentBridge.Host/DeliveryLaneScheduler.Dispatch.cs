@@ -55,6 +55,20 @@ internal sealed partial class DeliveryLaneScheduler
     internal bool Files(DeliveryQueueItem? durable, DeliverySender sender, DeliveryPriorityRequest? priority) =>
         durable is { Owner: null } && (sender.Owner || priority?.Priority != "urgent") && Mailbox?.Route(durable) == MessageRoute.Mailbox;
 
+    // r-l: an agent's urgent mail to an inbox-owned session is decided exactly as Offer decides an agent's priority (reason, the receiver's
+    // capability and its hourly quota), before the inbox append, and a retry gets the first decision again. Not accepted is refused; a
+    // demotion is normal mail.
+    internal PriorityDecision DecideInboxPriority(Guid request, string target, DeliverySender sender, string body, DeliveryPriorityRequest priority, GrantAudience? receiver)
+    {
+        lock (sync)
+        {
+            LatchJournalUncertainty();
+            if (uncertain) { throw new InvalidOperationException($"Target {target}: delivery journal uncertain."); }
+            try { return priorities.PriorityDecided(request, target, sender, body, receiver) ?? priorities.DecidePriority(request, target, sender, body, priority, receiver, time.GetUtcNow(), _ => true); }
+            finally { LatchJournalUncertainty(); }
+        }
+    }
+
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
         DeliveryQueueItem? durable = null, Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null,
