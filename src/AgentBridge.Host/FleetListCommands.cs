@@ -84,7 +84,10 @@ public static partial class FleetListCommands
             {
                 var id = SessionsFindCommands.Text(machine, "machine");
                 var sessions = byMachine[id].ToList();
-                var build = FleetHostBuild.Read(machine.TryGetProperty("health", out var health) ? MachineHealth.Read(health) : null,
+                // FleetHostBuild.Read's online/order check: the host gates health on record and order freshness; a row that is not
+                // online (an older host, or a machine that went offline) shows no build, channel or architecture.
+                var health = Live(machine);
+                var build = FleetHostBuild.Read(health.ValueKind == JsonValueKind.Object ? MachineHealth.Read(health) : null,
                     minimum, DateTimeOffset.UtcNow);
                 if (args.Contains("--json"))
                 {
@@ -99,7 +102,7 @@ public static partial class FleetListCommands
                 }
                 else
                 {
-                    output.WriteLine($"{id}\t{Label(machine)}\t{SessionsFindCommands.Text(machine, "state")}\t{build.HostVersion ?? "unknown"}\t{build.Status}\tminimum={minimum}");
+                    output.WriteLine($"{id}\t{Label(machine)}\t{SessionsFindCommands.Text(machine, "state")}\t{build.HostVersion ?? "unknown"}\t{build.Status}\tminimum={minimum}{Build(health)}");
                     foreach (var row in sessions) { WriteSession(row, output); }
                 }
             }
@@ -108,6 +111,17 @@ public static partial class FleetListCommands
         catch (Exception e) when (SessionsFindCommands.Failure(e))
         { return SessionsFindCommands.Report(stage, e, args.Contains("--json"), output, error, "fleet list"); }
     }
+
+    // The host's channel and architecture from its roster health (MachineHealth.HostChannel, HostArch), as a trailing column; none when
+    // the roster has neither, so the columns before it keep their meaning.
+    static string Build(JsonElement health)
+    {
+        var h = health.ValueKind == JsonValueKind.Object ? MachineHealth.Read(health)?.Fresh(DateTimeOffset.UtcNow) : null;
+        return h?.HostChannel is null && h?.HostArch is null ? "" : $"\t{h?.HostChannel?.Value ?? "unknown"}/{h?.HostArch?.Value ?? "unknown"}";
+    }
+
+    static JsonElement Live(JsonElement machine) => SessionsFindCommands.Text(machine, "state") == "online"
+        && machine.TryGetProperty("health", out var health) ? health : default;
 
     internal static string Label(JsonElement row) => row.TryGetProperty("machineName", out var name) && name.ValueKind == JsonValueKind.String ? name.GetString()! : "";
     internal static string? Name(JsonElement row) => row.TryGetProperty("name", out var name) ? name.GetString() : null;

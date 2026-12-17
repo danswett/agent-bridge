@@ -42,6 +42,10 @@ public sealed partial class InboxStore : IDisposable
     // Test-only fault injection; internal, visible only to AgentBridge.Inbox.Tests.
     internal Action<string>? Fault { get; set; }
 
+    // Host alarm: settled tombstones stay charged to host metadata until GC, so say so once each time metadata crosses 3/4 of its cap.
+    public Action<string>? Alarm { get; set; }
+    int alarmed;
+
     public static InboxStore Open(string root, string account, Func<DateTimeOffset> clock, StoreLimits? limits = null) => OperatingSystem.IsWindows()
         ? Open(root, account, clock, Dpapi, limits) : throw new PlatformNotSupportedException("The inbox store requires DPAPI.");
 
@@ -252,6 +256,7 @@ public sealed partial class InboxStore : IDisposable
             if (Outcome(operationId) is not { } current) { return "unknown-operation"; }
             if (current.Revision != expectedRevision) { return "stale-revision"; }
             if (!Legal(provenNoEffect ? current.Receipt with { Reconciling = false } : current.Receipt, next)) { return "illegal-transition"; }
+            if (current.Receipt is { State: Queued, Reconciling: false } && next is { State: Queued, Reconciling: true } && ClaimHeld(operationId)) { return LaunchRow.SuspendedCode; }
             if (expectedRevision >= MaxRevisions || expectedRevision + 1 == MaxRevisions && !next.IsTerminal) { return "revision-limit"; }
             Record(operationId, next, expectedRevision + 1);
             if (next.IsTerminal) { Exec("DELETE FROM bodies WHERE op = $0; UPDATE operations SET payload_bytes = 0 WHERE id = $0", operationId); }

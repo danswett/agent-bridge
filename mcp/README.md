@@ -20,7 +20,7 @@ node src/server.mjs        # stdio; started by the agent as a child of its sessi
 - Replies and launches are refused by the host until agent scopes allow them (AP4/AP5); the
   server reports that as `outcome: "refused"`.
 - The legacy Node MCP launches with an omitted role send `default`: direct Copilot workers keep no MCP
-  servers unless `launch.workerMcp.default` lists them. Coordinators that relied on full MCP
+  servers unless `launch.workerMcp.default` lists them, except the `slipgates` messaging server, which every worker keeps. Coordinators that relied on full MCP
   must request an explicit role listed in `launch.workerMcp`. Explicit roles are unchanged;
   null, empty and whitespace-only roles are rejected before the pipe call. Person-started
   launches are unchanged. This is a cost/context control, not a security boundary; Claude

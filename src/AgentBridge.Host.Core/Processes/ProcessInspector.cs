@@ -58,6 +58,9 @@ public sealed record AgentProcessObservation(IReadOnlyList<AgentProcess> Process
     public IReadOnlySet<int> SearchHelpers { get; init; } = new HashSet<int>();
     // The exact shim generation behind a single real Copilot child, even though the shim is filtered out.
     public IReadOnlyDictionary<int, AgentProcess> CopilotLauncherOf { get; init; } = new Dictionary<int, AgentProcess>();
+    // The same for an npm loader left out for its single Copilot child, kept apart: convert to headless counts it as the console it
+    // launched (CopilotDiscovery.OtherHolder), but discovery's launch accounting knows only shims.
+    public IReadOnlyDictionary<int, AgentProcess> CopilotLoaderOf { get; init; } = new Dictionary<int, AgentProcess>();
     // #7432: of Copilot's Processes, a CLI that relaunched itself (a /yolo toggle): child pid -> the wrapper above it that waits on it, both
     // naming one --session-id. Both stay listed; discovery decides whether the wrapper is that session's (CopilotDiscovery.Find).
     public IReadOnlyDictionary<int, int> CopilotRelaunchOf { get; init; } = new Dictionary<int, int>();
@@ -298,6 +301,7 @@ public sealed partial class SystemProcessInspector : IProcessInspector
                 .ToList()
             : [];
         var copilotLaunchers = new Dictionary<int, AgentProcess>();
+        var copilotLoaders = new Dictionary<int, AgentProcess>();
         foreach (var process in all)
         {
             var (candidate, id, started, commandLine, _, _) = process;
@@ -324,6 +328,9 @@ public sealed partial class SystemProcessInspector : IProcessInspector
                 && loaders.Any(l => l.Id == id && l.Child is { } child && loaderStarted <= child)
                 && IsLoaderScript(agent, commandLine))
             {
+                if (agent == AgentKind.Copilot
+                    && all.Where(p => p.Candidate is not ("node" or "bun") && p.Parent == id).ToList() is [var native] && native.StartedAt is { } born && loaderStarted <= born)
+                { copilotLoaders[native.Id] = new(id, started, commandLine); }
                 continue;
             }
             // A launcher whose real CLI is listed: the CLI stands for it, under the same rule
@@ -387,7 +394,7 @@ public sealed partial class SystemProcessInspector : IProcessInspector
             if (found.Any(p => p.Id == child.Parent && !string.IsNullOrWhiteSpace(p.CommandLine) && !CommandLine.IsClaudeSearchHelper(p.CommandLine)
                 && p.StartedAt <= child.StartedAt)) { searches.Add(child.Id); }
         }
-        return (new(found, known) { Listed = listed, Unidentified = unidentified, Launchers = launchers, SearchHelpers = searches, CopilotLauncherOf = copilotLaunchers, CopilotRelaunchOf = relaunches }, kept);
+        return (new(found, known) { Listed = listed, Unidentified = unidentified, Launchers = launchers, SearchHelpers = searches, CopilotLauncherOf = copilotLaunchers, CopilotLoaderOf = copilotLoaders, CopilotRelaunchOf = relaunches }, kept);
     }
 
     // A command line's arguments without its program, which differs between a launcher and

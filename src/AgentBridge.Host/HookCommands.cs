@@ -34,7 +34,7 @@ public static class HookCommands
             if (refuseWrite()) { return 4; }
             if (!OperatingSystem.IsWindows()) { error.WriteLine("Fresh hook cleanup is Windows-only for now."); return 2; }
             var cleanupProfile = Path.Combine(profileRoot, rest.Count == 0 ? "default" : rest[1]);
-            return await CleanupAsync(cleanupProfile, homes => CreateSetup(cleanupProfile, homes), output, error, ct);
+            return await CleanupAsync(cleanupProfile, homes => CreateSetup(cleanupProfile, homes, error), output, error, ct);
         }
         var profile = "default";
         var at = rest.IndexOf("--profile");
@@ -74,17 +74,17 @@ public static class HookCommands
         {
             ClaudeConfigDirExplicit = claudeConfigDirExplicit,
         };
-        return await RunSetupAsync(CreateSetup(folder, agentHomes), rest.Distinct(), args[1] == "install", dryRun, output, error, ct);
+        return await RunSetupAsync(CreateSetup(folder, agentHomes, error), rest.Distinct(), args[1] == "install", dryRun, output, error, ct);
     }
 
-    static StandaloneHooks CreateSetup(string folder, IntakeState.AgentHomes homes)
+    static StandaloneHooks CreateSetup(string folder, IntakeState.AgentHomes homes, TextWriter error)
     {
         if (!OperatingSystem.IsWindows()) { throw new PlatformNotSupportedException("Fresh hook setup is Windows-only for now."); }
         var environment = new Dictionary<string, string> { ["CODEX_HOME"] = homes.Codex };
         return new StandaloneHooks(folder, homes, Path.Combine(AppContext.BaseDirectory, "agent-bridge-host-hook.exe"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".agent-ha-bridge"),
             new AgentBridge.Host.Delivery.Windows.AgentHaBridgeProbe().Active, new AgentLocator(),
-            new BatchFileRunner(new CommandRunner(environment), environment));
+            new BatchFileRunner(new CommandRunner(environment), environment)) { McpLog = error.WriteLine };
     }
 
     internal static async Task<int> CleanupAsync(string profile, Func<IntakeState.AgentHomes, StandaloneHooks> create,
