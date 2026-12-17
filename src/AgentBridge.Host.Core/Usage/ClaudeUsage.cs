@@ -391,7 +391,9 @@ public sealed class ClaudeUsageCollector(UsageOptions options, TimeProvider? tim
             }
             if (Environment() is not { } environment) { return false; }
             var before = FetchedAt(options.ClaudeAccountPath, options.MaxStateBytes);
-            var process = probes.Launcher.Start(new ProbeCommand(exe, ProbeArguments, WorkingDirectory(), environment));
+            var custody = probes.LeaseFile is { } file
+                ? new ProbeCustody(file(UsageProbes.LeaseKey(AgentKind.Claude, options.ClaudeHome)), lease, options.ClaudeProbeTimeout) : null;
+            var process = probes.Launcher.Start(new ProbeCommand(exe, ProbeArguments, WorkingDirectory(), environment, Custody: custody));
             if (process is null)
             {
                 say("usage: claude could not be started to read its allowance");

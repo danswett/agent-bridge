@@ -110,6 +110,11 @@ public sealed class AgentReadinessRow(AgentReadiness agent, bool canManage = fal
     public bool CanSetUp => canManage && ShowSetUp;
     public string SetUpName => $"{SetUpVerb ?? "Set up"} {Label}";
     public string SetUpId => $"SetUpAgent_{Id}";
+    public bool SupportsMcpSetup => mcpSetup;
+    public bool ShowSetUpMcp => mcpSetup && (!agent.HookMigrated || Id == "codex") && Installed && !Blocked && Setup == HookSetup.Completed && SetUpVerb is null;
+    public bool CanSetUpMcp => canManage && ShowSetUpMcp;
+    public string SetUpMcpName => $"Set up MCP for {Label}";
+    public string SetUpMcpId => $"SetUpMcpAgent_{Id}";
     // Remove undoes this profile's own setup, so it needs the owned record the host's removal starts
     // from: without one StandaloneHooks.Preflight refuses, and the refusal still asked for a restart
     // (#705 Engineering review). Not shown at all where the host would refuse it, or where it can't

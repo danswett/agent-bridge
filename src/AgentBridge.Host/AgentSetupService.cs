@@ -28,11 +28,25 @@ public sealed class AgentSetupService(StandaloneHooks hooks, Func<string?> readO
         finally { mutations.Release(); }
     }
 
+    public string? AutoRegisterMcp()
+    {
+        mutations.Wait(stopping);
+        try
+        {
+            if (readOnly() is not null) { return null; }
+            var line = hooks.AutoRegisterMcp();
+            McpRegistration = hooks.McpRegistration;
+            return line;
+        }
+        finally { mutations.Release(); }
+    }
+
     public async Task<AgentSetupResult> ApplyAsync(AgentSetupRequest request)
     {
         var agent = request.Agent == "agency" ? "copilot" : request.Agent;
         if (agent is not ("copilot" or "claude" or "codex")) { throw new ArgumentException("Choose copilot (also Agency), claude or codex."); }
         if (request.Action is not ("install" or "remove")) { throw new ArgumentException("Choose install (also repair) or remove."); }
+        if (request.RegisterMcp && request.Action != "install") { throw new ArgumentException("MCP registration is available only during setup or repair."); }
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(stopping);
         limit.CancelAfter(TimeSpan.FromMinutes(3));
         await mutations.WaitAsync(limit.Token);

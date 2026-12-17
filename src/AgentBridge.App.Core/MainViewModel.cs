@@ -262,6 +262,10 @@ public sealed partial class MainViewModel : Observable
 
     internal Fleet? Fleet => fleet;
 
+    // A manage.agents.set press for another machine (AgentSwitchesModel), signed for the key its channel proved; null without a fleet.
+    public AgentBridge.Protocol.SignedCommand? SignAgents(byte[]? machinePublic, string machine, System.Text.Json.JsonElement args, string request) =>
+        fleet?.SignAgents(machinePublic, machine, args, request);
+
     internal void AttachFleet(Fleet f)
     {
         fleet = f;
@@ -281,6 +285,19 @@ public sealed partial class MainViewModel : Observable
     // What holds each machine's discovery shows on its Machines row once the hold has lasted two
     // minutes (#1064); there is no banner. The row is drawn again when the hold starts or ends.
     public Machine? MachineOf(string? key) => machines.FirstOrDefault(m => m.Key == (key ?? Machine.LocalKey));
+
+    // The name shown for a machine by its relay device id, or by a start of it of at least 8 characters that only one
+    // machine's id has (an agent's message label cuts the id short); null for one this app does not list.
+    // Each machine's device id and name, as cards last drew agents' messages with them.
+    string? machineNames;
+
+    public string? MachineNameOf(string id)
+    {
+        if (id.Length < 8) { return null; }
+        var named = machines.Select(m => (Id: m.IsLocal ? LocalMachineId : m.Key, m.Name))
+            .Where(m => m.Id is { } i && i.StartsWith(id, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(m.Name)).Take(2).ToList();
+        return named.Count == 1 ? named[0].Name : null;
+    }
 
     // Adds a machine and its cards; on the UI thread.
     public void Add(Machine m)
@@ -358,6 +375,7 @@ public sealed partial class MainViewModel : Observable
             Deselect(card);
             byId.Remove(id);
             owner.Remove(card);
+            keys.Remove(card);
             card.Detach();
             Sessions.Remove(card);
         }
@@ -398,6 +416,12 @@ public sealed partial class MainViewModel : Observable
 
     void RefreshLabels()
     {
+        var names = string.Join('\n', machines.Select(m => $"{(m.IsLocal ? LocalMachineId : m.Key)}\t{m.Name}"));
+        if (names != machineNames)
+        {
+            machineNames = names;
+            foreach (var c in byId.Values) { c.MachineNamesChanged(); }
+        }
         foreach (var choice in Machines)
         {
             if (choice.Key is null) { choice.Label = "All machines"; choice.Short = "All"; continue; }
@@ -568,19 +592,25 @@ public sealed partial class MainViewModel : Observable
         try
         {
             var fresh = false;
+            var was = card?.Session;
             if (known) { card!.Update(s); }
             else
             {
                 card = new SessionCardViewModel(s, m.Cards);
                 byId[key] = card;
                 owner[card] = m;
+                keys[card] = key;
                 Hook(card);
                 RefreshLabels();
                 fresh = live;
             }
-            if (fresh) { arriving.Add(card); }
-            try { Rearrange(); }
-            finally { arriving.Remove(card); }
+            if (known) { if (!Unmoved(m, card!, was!)) { RearrangeSoon(); } }
+            else
+            {
+                if (fresh) { arriving.Add(card); }
+                try { Rearrange(); }
+                finally { arriving.Remove(card); }
+            }
             if (m.Toasts is { } toasts)
             {
                 // The first list after connecting is a baseline, not news.
@@ -600,6 +630,7 @@ public sealed partial class MainViewModel : Observable
         if (!byId.Remove(CardKey(m.Key, id), out var card)) { return; }
         Deselect(card);
         owner.Remove(card);
+        keys.Remove(card);
         card.Detach();
         Sessions.Remove(card);
         Order.Ended(m.Key, card.Session);
@@ -654,6 +685,8 @@ public sealed partial class MainViewModel : Observable
         foreach (var o in OfflineMachines) { o.Tick(); }
         SyncBanner();
         if (restarting.Count > 0) { SyncMachineRows(); }
+        // The Fleet page reads the roster while it is shown (F2, #7651).
+        if (fleetShown && ticks % RosterEvery == RosterEvery - 1) { _ = ReadRosterAsync(); }
         if (++ticks % 5 == 0)
         {
             foreach (var c in byId.Values) { c.RefreshTimes(); }

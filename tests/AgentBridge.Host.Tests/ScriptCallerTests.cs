@@ -304,8 +304,10 @@ public sealed class ScriptCallerTests : IDisposable
         store.Accept(channel, newer.Credential);
         var roster = new Roster { Machines = [], OnRead = () => { if (expire) { clock.Now = Started.AddHours(1); } } };
         var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => new FleetList(store, roster, audit: new AgentAuditLog(root))
+            { LookupRetryDelay = (_, _) => Task.CompletedTask }
             .FindAsync(channel, JsonSerializer.SerializeToElement(new { sessionId = "agent_bridge_1234567890abcdef" })));
-        Assert.Contains(expire ? "credential is no longer live" : "agent_bridge_1234567890abcdef", refusal.Message);
+        if (expire) { Assert.Contains("credential is no longer live", refusal.Message); }
+        else { Assert.Equal("refused: coverageUnknown", refusal.Message); }
         Assert.Equal(expire ? 2 : 1, Store().Count);
     }
 
