@@ -435,6 +435,10 @@ test.describe('on a phone', () => {
     await expect(tick).toBeVisible();
     await expect(tick).not.toBeChecked();
     await expect(plan).toBeHidden();
+    // More options names only what differs from Codex's defaults: unticked is its default.
+    const more = page.locator('.launch-more > summary');
+    const summary = panel(page).locator('.launch-more-summary');
+    await expect(panel(page).locator('#launch-more-description')).toHaveText('');
     await tick.check();
     await expect(plan).toBeVisible();
     await expect(plan).not.toBeChecked();
@@ -452,6 +456,9 @@ test.describe('on a phone', () => {
     await field(page, 'agent').selectOption('codex');
     await expect(tick).toBeChecked();
     await plan.check();
+    await more.tap();
+    await expect(summary).toHaveText('Headless · Plan mode');
+    await more.tap();
     await field(page, 'prompt').fill('Plan it.');
     await field(page, 'permissions').selectOption({ label: 'Ask permission' });
     await launchButton(page).tap();
