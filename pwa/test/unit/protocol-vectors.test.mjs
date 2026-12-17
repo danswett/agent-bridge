@@ -561,6 +561,8 @@ const NOT_REPLAYED = {
   RelayMessageUnavailable: 'local typed relay result; no PWA typed relay client yet (#5566)',
   RelayMessageRefused: 'local typed relay result; no PWA typed relay client yet (#5566)',
   FleetFlagsRead: 'each host\'s fleet flags read, shown in the Windows app only; the PWA view is a follow-up (#6873)',
+  PausedList: 'the session.paused reply; the PWA has no relieve view yet',
+  PausedSession: 'part of PausedList; the PWA has no relieve view yet',
 };
 
 // ---- the replay ----
