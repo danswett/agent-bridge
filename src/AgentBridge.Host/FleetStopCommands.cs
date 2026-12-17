@@ -19,6 +19,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     Func<int, GrantProcessObservation>? inspect = null, AgentAuditLog? stopAudit = null, Action<string>? log = null)
 {
     public const string Op = "fleet.end";
+    // Owner, Dec 13 (Phase 1 is grantless): an end by launch record whose --target is another host of this account is sent there (G10).
+    internal Func<string?, bool>? IsRemote { get; init; }
+    internal Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? RemoteEnd { get; init; }
     // N4 (#6860): a worker is standing unless its launch request record, while retained, says end-when-idle; a missing or unreadable record is standing.
     internal static bool EndsWhenIdle(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy = null) =>
         EndWhenIdleRequest(requests, session, launchedBy) is not null;
@@ -70,7 +73,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
         HandleCoreAsync(new(credentials.PrincipalOf(caller), caller.Chain, "local", caller, null), data, readTarget);
     // G10 (docs/design/fleet-grants.md, "Remote targets"): a stop from another host of this account, with the subject the grant names. Same
     // grant gate, counters, audit and stopper as a local stop; the credential-liveness check belongs to the source host, which attested it.
-    // A remote stop always names a grant: ending on the host's own launch record alone is local-only.
+    // Phase 1 (owner, Dec 15): a remote stop with no grant ends by this host's record under the same rule as a local agent's end.
     internal Task<FleetStopReceipt> HandleRemoteAsync(GrantSubject subject, JsonElement data) =>
         HandleCoreAsync(new(AgentProtocol.Principal(subject.SourceHost, subject.Session), [], "relay", null, subject), data);
     // A refusal after the envelope verified is the peer device's own refused use: one refused audit row through the same function and hourly
@@ -143,6 +146,13 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 || !(FleetSessionId.IsCanonical(input.Session) || input.Session is { Length: 16 }
                     && input.Session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
             { input = null; return Refused("bad-argument"); }
+            // Owner (Dec 15): another host of this account is sent the end, signed by this host for its caller; the target's own rule (the
+            // same as here: any session, only a working one needs force), switches and audit then decide.
+            if (caller.Credential is { } sender && RemoteEnd is { } remoteEnd && IsRemote?.Invoke(input.Target) == true)
+            {
+                if (input.Grant != Guid.Empty) { return Refused("scope"); }
+                return await remoteEnd(sender, input);
+            }
             if (!ownsLeases)
             {
                 requestLease = await FleetEndGates.RequestAsync(folder, input.Request);
@@ -161,7 +171,6 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 why = caller.Remote is not null ? "remote-caller" : caller.Credential is { } dead && !credentials.IsLive(dead) ? "caller-credential" : "caller-scope";
                 throw;
             }
-            if (caller.Remote is not null && byRecord) { return Refused("scope"); }
             string? Machine()
             {
                 var (settings, problem) = HostSettings.Load(folder);

@@ -70,6 +70,8 @@ param stagingDeployerPrincipalId = readEnvironmentVariable('RELAY_STAGING_DEPLOY
 param productionDeployerPrincipalId = readEnvironmentVariable('RELAY_PRODUCTION_DEPLOYER', '')
 param deployApps = bool(readEnvironmentVariable('RELAY_DEPLOY_APPS', 'true'))
 param deployProduction = bool(readEnvironmentVariable('RELAY_DEPLOY_PRODUCTION', 'false'))
+// infra/ci-apply.sh sets it false for production's apply, which leaves the staging app to staging's own run.
+param deployStaging = bool(readEnvironmentVariable('RELAY_DEPLOY_STAGING', 'true'))
 
 param operatorPrincipalId = readEnvironmentVariable('RELAY_OPERATOR', '')
 

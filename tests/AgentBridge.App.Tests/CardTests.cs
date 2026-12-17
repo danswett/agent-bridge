@@ -1832,6 +1832,61 @@ public sealed class CardTests : IAsyncLifetime
         finally { r.Detach(); }
     }
 
+    [Fact]
+    public async Task A_queued_reply_is_asked_after_with_the_same_request_when_the_session_moves_and_its_line_clears_once_typed()
+    {
+        var calls = 0;
+        host.On(Ops.SessionReply, _ => ++calls == 1 ? new ReplyResult(AnswerOutcome.Queued, null) : calls == 2 ? new ReplyResult(AnswerOutcome.Queued, null) : new ReplyResult(AnswerOutcome.Delivered, null));
+        var working = Make.Session() with { Status = SessionStatus.Working };
+        var r = new ReplyViewModel(working, attach: false, deliveries, connection);
+        try
+        {
+            r.Text = "carry on";
+            r.Send();
+            await Wait.UntilAsync(() => !r.Pending && r.StatusText.Length > 0, "queued acceptance");
+            Assert.Equal("queued, will type when the session is ready", r.StatusText);
+
+            // Unchanged status asks nothing; each change asks once, with the same request and words.
+            r.Update(working, takesFiles: false);
+            Assert.Single(host.Sent(Ops.SessionReply));
+            r.Update(working with { Status = SessionStatus.Idle }, takesFiles: false);
+            await Wait.UntilAsync(() => host.Sent(Ops.SessionReply).Count == 2, "the first recheck");
+            Assert.Equal("queued, will type when the session is ready", r.StatusText);
+            await Task.Delay(100);
+            r.Update(working, takesFiles: false);
+            await Wait.UntilAsync(() => r.StatusText != "queued, will type when the session is ready", "the typed reply");
+
+            var sent = host.Sent(Ops.SessionReply).Select(d => d.Deserialize<ReplyRequest>(ProtocolJson.Options)!).ToList();
+            Assert.Equal(3, sent.Count);
+            Assert.Single(sent.Select(s => s.Request).Distinct());
+            Assert.All(sent, s => Assert.Equal("carry on", s.Text));
+            Assert.Equal((ReceiptMark.Check, Tone.None), (r.StatusMark, r.StatusTone));
+            // Once typed, nothing more is asked.
+            r.Update(working with { Status = SessionStatus.Idle }, takesFiles: false);
+            await Task.Delay(50);
+            Assert.Equal(3, host.Sent(Ops.SessionReply).Count);
+        }
+        finally { r.Detach(); }
+    }
+
+    [Fact]
+    public async Task A_reply_queued_in_an_inbox_is_never_asked_after()
+    {
+        host.On(Ops.SessionReply, _ => new ReplyResult(AnswerOutcome.Queued, "inbox:queued"));
+        var working = Make.Session() with { Status = SessionStatus.Working };
+        var r = new ReplyViewModel(working, attach: false, deliveries, connection);
+        try
+        {
+            r.Text = "carry on";
+            r.Send();
+            await Wait.UntilAsync(() => !r.Pending && r.StatusText.Length > 0, "queued acceptance");
+            r.Update(working with { Status = SessionStatus.Idle }, takesFiles: false);
+            await Task.Delay(50);
+            Assert.Single(host.Sent(Ops.SessionReply));
+        }
+        finally { r.Detach(); }
+    }
+
     [Theory, InlineData("inbox:queued"), InlineData("inbox:provider-admitted")]
     public async Task A_reply_queued_in_a_headless_sessions_inbox_says_so_not_that_it_will_type(string reason)
     {
