@@ -14,6 +14,11 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     Func<DateTimeOffset, MachineHealth>? health = null, Func<string, SessionProcess?, RosterScreenProof?>? screen = null,
     FleetActivations? activations = null, DurableSessionErrors? errors = null, Func<string, SessionProcess?, string?>? cliVersion = null)
 {
+    Dictionary<string, (string Activation, DateTimeOffset StartedAt)> bound = new(StringComparer.Ordinal);
+    // The activation the latest publish bound to this session's process, and that process's start; null when none is known.
+    public (string Activation, DateTimeOffset StartedAt)? ActivationOf(string sessionId) =>
+        Volatile.Read(ref bound).TryGetValue(sessionId, out var b) ? b : null;
+
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
     readonly SemaphoreSlim publishing = new(1, 1);
@@ -84,6 +89,10 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var captured = CaptureFields(ordered.Select(e => (e.Session, e.State, e.Form is not null, e.Since)), relaySupportsSessionRole, relaySupportsDisplayRole);
             var durable = share && relaySupportsDurableErrors && activations is not null && errors is not null
                 ? DurableErrors(ordered.Select(e => (e.Session, captured[e.Session.Id].Process)), activations, errors) : null;
+            // The activations this pass bound, each with its process's exact start (the launch index binds only those). A pass that
+            // binds none (no durable-error support on this connection) clears them: an old binding is never kept as current.
+            Volatile.Write(ref bound, durable is null ? new(StringComparer.Ordinal) : durable.Where(d => captured[d.Key].Process is { StartedAt: not null })
+                .ToDictionary(d => d.Key, d => (d.Value.Activation, captured[d.Key].Process!.StartedAt!.Value), StringComparer.Ordinal));
             // Read once, so the compared content and the sent record carry the same proof; an older relay refuses the members.
             // Cut 7 (#6122): the host's own version on every row, from the one machine-health reading this record also sends, never guessed.
             var healthReading = relaySupportsExecutionIdentity || share && relaySupportsHealth ? health?.Invoke(clock.GetUtcNow()) : null;

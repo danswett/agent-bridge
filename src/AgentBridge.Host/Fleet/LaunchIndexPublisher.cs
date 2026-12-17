@@ -9,8 +9,10 @@ namespace AgentBridge.Host.Fleet;
 // Caller: before a remote fleet launch is sent, OpenAsync asks the relay to open its row (best effort: the launch never waits on
 // the index). Target: every Tick, each committed launch-status row of a remote launch (principal agent:<caller device>/<session>)
 // is put to the relay for this machine, naming that caller and session, at once when it changed and again every Reobserve; a put
-// never moves the durable outcome time by itself. This host's journal has no activation ID yet, so registration is published as
-// false or unknown, never true.
+// never moves the durable outcome time by itself. The journal does not keep registration (LaunchStatusLedger stores it false), so
+// registration is the fleet publisher's evidence: a started launch whose session is live with the activation it bound to that
+// session's process, a process started no later than the launch reported started (a later resume of the same session is another
+// execution). Then registered is true with that activation; a started launch without it is unknown; before started, false.
 public sealed class LaunchIndexPublisher : IDisposable
 {
     public const string Capability = "launchIndexV1";
@@ -30,6 +32,8 @@ public sealed class LaunchIndexPublisher : IDisposable
     readonly ConcurrentDictionary<string, Sent> sent = new(StringComparer.Ordinal);
     RelayClient? relay;
     int publishing;
+    // The fleet publisher's binding: the session's current activation and its process start (FleetPublisher.ActivationOf).
+    public Func<string, (string Activation, DateTimeOffset StartedAt)?>? ActivationOf { get; set; }
 
     public LaunchIndexPublisher(Func<IReadOnlyList<LaunchStatus>> read, Func<string?> self, TimeProvider? time = null, Action<string>? log = null)
         : this(read, self, time, log, null) { }
@@ -60,6 +64,49 @@ public sealed class LaunchIndexPublisher : IDisposable
     // At most this many puts in flight: the relay answers two launch-index requests per connection at a time.
     const int Concurrency = 2;
 
+    // L3: the caller's own row, by its exact primary or alias key, and how long the round trip took (freshness is judged on the
+    // relay's store time plus that, never on this host's clock); a null reply when the relay has no launch index or did not answer.
+    public async Task<(JsonElement? Reply, TimeSpan Took)> ReadAsync(string target, string? request, string? sourceRequest, string session, CancellationToken ct = default)
+    {
+        var started = time.GetTimestamp();
+        var reply = await RequestAsync(id => request is not null ? new { t = "launch-index-get", id, machine = target, requestId = request, principal = session }
+            : (object)new { t = "launch-index-get", id, machine = target, sourceRequestId = sourceRequest, principal = session }, ct);
+        return (reply, time.GetElapsedTime(started));
+    }
+
+    // The design's recovery table (roster-launch-request-index.md "Recovery decisions"): what a caller may conclude, never a relaunch.
+    // Only a fresh started row with a verified registration and both execution IDs reports a bound execution; anything partial,
+    // stale, expired, gated or missing is hold, with the exact gap as its reason.
+    // now: at the latest, the relay's store time of the answer plus the whole round trip.
+    public static LaunchIndexAnswer Decide(JsonElement? reply, TimeSpan took)
+    {
+        if (Error(reply) is { } error) { return new("hold", error == "unavailable" ? "indexUnavailable" : error); }
+        var r = reply!.Value;
+        if (!r.TryGetProperty("view", out var view) || !view.TryGetProperty("at", out var at) || !at.TryGetDateTimeOffset(out var storeTime))
+        { return new("hold", "unknown"); }
+        var now = storeTime + took;
+        var answer = r.TryGetProperty("answer", out var a) && a.ValueKind == JsonValueKind.String ? a.GetString() : null;
+        if (answer != "found" || !r.TryGetProperty("request", out var q) || q.ValueKind != JsonValueKind.Object)
+        { return new("hold", answer switch { "none" => "noRetainedRow", "expired" => "expired", "ambiguous" => "ambiguous", _ => "unknown" }); }
+        string? Text(string name) => q.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        var outcome = Text("outcome");
+        var seen = new LaunchIndexAnswer("hold", null, outcome, Text("sessionId"), Text("activationId"), Text("expiresAt"));
+        var stale = !q.TryGetProperty("observations", out var obs) || obs.ValueKind != JsonValueKind.Array
+            || obs.EnumerateArray().Any(o => !o.TryGetProperty("expiresAt", out var e) || !e.TryGetDateTimeOffset(out var at) || at <= now);
+        if (stale) { return seen with { Reason = "staleObservation" }; }
+        // The result horizon too: a row read just before it, delivered after it, is expired.
+        if (!q.TryGetProperty("expiresAt", out var horizon) || !horizon.TryGetDateTimeOffset(out var until) || until <= now) { return seen with { Reason = "expired" }; }
+        var registered = q.TryGetProperty("registered", out var reg) && reg.ValueKind == JsonValueKind.True;
+        return outcome switch
+        {
+            "starting" => seen with { Decision = "inProgress" },
+            "started" when registered && seen.SessionId is not null && seen.ActivationId is not null => seen with { Decision = "started" },
+            "started" => seen with { Reason = "unregistered" },
+            "failed" or "refused" => seen with { Decision = outcome },
+            _ => seen with { Reason = "uncertain" },
+        };
+    }
+
     internal async Task PublishAsync(CancellationToken ct = default)
     {
         if (Interlocked.Exchange(ref publishing, 1) == 1) { return; }
@@ -84,16 +131,19 @@ public sealed class LaunchIndexPublisher : IDisposable
     async Task PutAsync(string key, LaunchStatus row, string me, string caller, string session, CancellationToken ct)
     {
         var now = time.GetUtcNow();
-        var registered = row.Registered ? (bool?)null : false;
         var sessionId = row.Session is { } s && Guid.TryParse(s, out var g) ? g.ToString("D") : null;
-        var state = string.Join('|', row.Outcome, sessionId, row.Permissions, registered, row.SourceRequest);
+        var registered = row.Outcome == "started" ? (bool?)null : false;
+        string? activationId = null;
+        if (row.Outcome == "started" && row.Session is { } raw && ActivationOf?.Invoke(raw) is { } bound && bound.StartedAt <= row.Time)
+        { (activationId, registered) = (bound.Activation, true); }
+        var state = string.Join('|', row.Outcome, sessionId, activationId, row.Permissions, registered, row.SourceRequest);
         sent.TryGetValue(key, out var last);
         if (last is { Done: true } || last is not null && last.State == state && now - last.At < Reobserve) { return; }
         var revision = last?.Revision ?? 1;
         var reply = await RequestAsync(id => new
         {
             t = "launch-index-put", id, machine = me, callerDevice = caller, principal = session, requestId = row.Request, revision,
-            outcome = row.Outcome, sessionId, permissions = row.Permissions, registered, sourceRequestId = row.SourceRequest, changedAt = row.Time,
+            outcome = row.Outcome, sessionId, activationId, permissions = row.Permissions, registered, sourceRequestId = row.SourceRequest, changedAt = row.Time,
         }, ct);
         var first = last?.First ?? now;
         sent[key] = Error(reply) switch
@@ -131,3 +181,8 @@ public sealed class LaunchIndexPublisher : IDisposable
 
     public void Dispose() => timer?.Dispose();
 }
+
+// What the launch index lets a caller conclude about its own remote launch: inProgress, started (a bound execution to re-fence
+// before acting), failed or refused (reported, no retry granted), or hold with the reason. Never "launch again".
+public sealed record LaunchIndexAnswer(string Decision, string? Reason = null, string? Outcome = null, string? SessionId = null, string? ActivationId = null,
+    string? ExpiresAt = null);

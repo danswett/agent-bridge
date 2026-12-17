@@ -36,6 +36,7 @@ public sealed class FleetPublication
     }
 
     public FleetPublicationStatus Status => Volatile.Read(ref status);
+    public (string Activation, DateTimeOffset StartedAt)? ActivationOf(string sessionId) => publisher.ActivationOf(sessionId);
 
     // RosterStats: the delay from a change to the put that published it. removalSeen: when the first removal not yet looked at came.
     internal Action<TimeSpan>? Published { get; set; }

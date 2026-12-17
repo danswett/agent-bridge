@@ -31,7 +31,9 @@ internal sealed partial class TableRoleSeatStore
         bool? Registered = null, string? SourceRequestId = null, DateTimeOffset? ChangedAt = null);
 
     // Answer: found, none (complete for that key at Generation, never proof the request did not run), expired (unknown), ambiguous.
-    internal sealed record LaunchResult(string? Error, LaunchRow? Row = null, string? Answer = null, long Generation = 0, IReadOnlyList<string>? Associations = null);
+    // At: the store time the answer was decided at (a reader judges freshness by it, never by its own clock).
+    internal sealed record LaunchResult(string? Error, LaunchRow? Row = null, string? Answer = null, long Generation = 0, IReadOnlyList<string>? Associations = null,
+        DateTimeOffset? At = null);
 
     // Idempotent: the same open of a row still only opened answers it again; anything else that exists, expired included, is never
     // overwritten or downgraded. The opener device's unexpired rows are capped (and the account's), so no host floods the table.
@@ -77,7 +79,7 @@ internal sealed partial class TableRoleSeatStore
             var at = update.ChangedAt is { } c ? (c > s.Now ? s.Now : c < row.ChangedAt ? row.ChangedAt : c) : s.Now;
             var next = row with
             {
-                SourceRequestId = source, Outcome = update.Outcome, SessionId = Uuid(update.SessionId), ActivationId = Uuid(update.ActivationId),
+                SourceRequestId = source, Outcome = update.Outcome, SessionId = Uuid(update.SessionId), ActivationId = Activation(update.ActivationId),
                 Permissions = update.Permissions, Registered = update.Registered, Revision = row.Revision + 1,
                 ChangedAt = changed ? at : row.ChangedAt, ExpiresAt = changed ? at + LaunchHorizon : row.ExpiresAt, ObservedAt = s.Now, Source = "host",
             };
@@ -112,14 +114,14 @@ internal sealed partial class TableRoleSeatStore
         {
             var found = aliases.Where(a => a.Key.StartsWith(prefix, StringComparison.Ordinal)).OrderBy(a => a.Key, StringComparer.Ordinal).ToList();
             var requests = found.Select(a => a.Key[prefix.Length..]).ToList();
-            if (found.Count > 1) { return new(null, Answer: "ambiguous", Generation: s.Fence.Generation, Associations: requests); }
+            if (found.Count > 1) { return new(null, Answer: "ambiguous", Generation: s.Fence.Generation, Associations: requests, At: s.Now); }
             var answer = Answer(s, found.Count == 1 && rows.TryGetValue(found[0].Value, out var r) ? r.Row : null);
             return answer with { Associations = requests, Answer = found.Count == 1 && answer.Answer == "none" ? "unknown" : answer.Answer };
         }, ct, authorized);
     }
 
-    static LaunchResult Answer(Snapshot s, LaunchRow? row) => row is null ? new(null, Answer: "none", Generation: s.Fence.Generation)
-        : new(null, row, s.Now < row.ExpiresAt ? "found" : "expired", s.Fence.Generation);
+    static LaunchResult Answer(Snapshot s, LaunchRow? row) => row is null ? new(null, Answer: "none", Generation: s.Fence.Generation, At: s.Now)
+        : new(null, row, s.Now < row.ExpiresAt ? "found" : "expired", s.Fence.Generation, At: s.Now);
 
     delegate LaunchResult LaunchDecision(Snapshot s, IReadOnlyDictionary<string, (LaunchRow Row, ETag ETag)> rows, IReadOnlyDictionary<string, string> aliases,
         List<TableTransactionAction> writes);
@@ -168,10 +170,13 @@ internal sealed partial class TableRoleSeatStore
     }
 
     static bool Valid(LaunchUpdate u) => Outcomes.Contains(u.Outcome)
-        && (u.SessionId is null || Uuid(u.SessionId) is not null) && (u.ActivationId is null || Uuid(u.ActivationId) is not null)
+        && (u.SessionId is null || Uuid(u.SessionId) is not null) && (u.ActivationId is null || Activation(u.ActivationId) is not null)
         && (u.SourceRequestId is null || Uuid(u.SourceRequestId) is not null) && u.Permissions is null or "ask" or "allowAll"
         // Registered needs both execution IDs; started alone never proves it.
         && (u.Registered != true || u.SessionId is not null && u.ActivationId is not null);
+
+    // The host's activation ID (FleetActivations, as the registry publishes it): 32 lowercase hex.
+    static string? Activation(string? text) => text is { Length: 32 } && text.All(c => char.IsAsciiDigit(c) || c is >= 'a' and <= 'f') ? text : null;
 
     static bool Scope(string? key) => key is { Length: 64 } && key.All(c => char.IsAsciiDigit(c) || c is >= 'a' and <= 'f');
 
