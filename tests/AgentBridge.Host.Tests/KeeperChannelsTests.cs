@@ -10,7 +10,7 @@ public sealed class KeeperChannelsTests
     const string Session = "6c3f8d2e-1b4a-4f5e-9a7b-2d1c0e9f8a76";
     readonly Guid request = Guid.NewGuid();
 
-    sealed class Chan : IProtocolChannel
+    internal sealed class Chan : IProtocolChannel
     {
         public readonly List<string> Sent = [];
         // Continuations run inline on close, so the forgetting is done when SetResult returns (no sleeps).

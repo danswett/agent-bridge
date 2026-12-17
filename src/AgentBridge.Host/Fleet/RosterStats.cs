@@ -1,4 +1,5 @@
 using System.Globalization;
+using AgentBridge.Protocol;
 using System.Text;
 
 namespace AgentBridge.Host.Fleet;
@@ -84,6 +85,11 @@ internal sealed class RosterStats(TimeProvider time)
                 new Dictionary<string, long>(refusals), new(published, publishMs.Percentile(50), publishMs.Percentile(95)), records);
         }
     }
+
+    // The figures a pinned person reads in diagnostics.get, end to end only: sums, never the cause or outcome keys.
+    public static DiagnosticsRoster Diagnostics(View v) => new(v.Since, v.Reads.Total, v.Reads.Total - v.Reads.Ok, v.Reads.P95Ms,
+        v.FleetList.Total, v.FleetList.Total - v.FleetList.Ok, v.FleetList.Slow, v.FleetList.P95Ms, v.FleetFind.Total, v.FleetFind.P95Ms,
+        v.Refusals.Values.Sum(), v.Publication.Published, v.Publication.DelayP95Ms, v.Records?.Machines, v.Records?.Online, v.Records?.StaleMaxS);
 
     // One host.log line of fixed keys; counts are since the host started.
     public static string Line(View v)

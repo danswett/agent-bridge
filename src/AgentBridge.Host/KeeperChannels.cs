@@ -25,9 +25,17 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     // The session has new work in the inbox; a hint (the keeper also drains on its timer).
     public Task<bool> WakeAsync(string session, CancellationToken ct) => SendAsync(session, KeeperServe.Wake, ct);
 
-    async Task<bool> SendAsync(string session, string name, CancellationToken ct)
+    // The launches whose keepers are connected now (an app update suspends these), and ending one by its launch.
+    public IReadOnlyList<Guid> Connected() => [.. channels.Where(c => c.Value.IsOpen).Select(c => c.Key)];
+
+    public Task<bool> EndAsync(Guid request, CancellationToken ct) => SendAsync(request, KeeperServe.End, ct);
+
+    Task<bool> SendAsync(string session, string name, CancellationToken ct) =>
+        launchOf(session) is { } request ? SendAsync(request, name, ct) : Task.FromResult(false);
+
+    async Task<bool> SendAsync(Guid request, string name, CancellationToken ct)
     {
-        if (launchOf(session) is not { } request || !channels.TryGetValue(request, out var channel) || !channel.IsOpen) { return false; }
+        if (!channels.TryGetValue(request, out var channel) || !channel.IsOpen) { return false; }
         // The connection can break between the open check and the send; that is the same as no keeper (the stop then terminates it).
         try { await channel.SendEventAsync(name, null, ct); }
         catch (Exception e) when (e is IOException or ObjectDisposedException) { return false; }
