@@ -186,7 +186,7 @@ static partial class ReviewNeed
         return Head8Pattern().IsMatch(head8) ? head8 : null;
     }
 
-    sealed class FolderRecords(string directory) : IRecords
+    internal sealed class FolderRecords(string directory) : IRecords
     {
         public IReadOnlyList<VerdictFile> Verdicts(string repoName, int pr, string family) =>
             [.. new[] { directory, Path.Combine(directory, "processed") }.Where(Directory.Exists)

@@ -1,5 +1,6 @@
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Copilot;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -30,6 +31,9 @@ internal sealed class OwnerReplyQueue
     readonly Func<string, string?> launchHeld;
     readonly Action<string> log;
     internal Action? BeforeAdmission { get; init; }
+    // L5: a session whose input the inbox owns is never admitted here (its console is fenced, so a queued reply would never be typed); the
+    // owner's reply falls through to the replier, whose inbox route appends it. A same-ID lane replay still answers first.
+    internal IInputOwnership? InputOwnership { get; init; }
     internal OwnerReplyQueue(LaneComposition lane, ISessionSource source, ISessionReplier replier,
         IConsoleInjector injector, Func<string?> account, Func<OwnerReplyAuthority, bool> authorized,
         Func<string?> readOnly, Func<string, string?> launchHeld, Action<string>? log = null)
@@ -51,6 +55,7 @@ internal sealed class OwnerReplyQueue
         var unsupported = request.Clear is not null || request.Attachments is { Count: > 0 };
         if (lane.Replay(id, request.Id, sender, request.Text ?? "") is { } replay)
         { return unsupported ? Refuse("a queued text reply cannot become a clear or attachment reply") : Result(replay); }
+        if (InputOwnership?.InboxOwns(request.Id) == true) { return null; }
         var resolution = lane.Resolve();
         if (resolution.Status != LaneStatus.Ready)
         {
@@ -88,12 +93,14 @@ internal sealed class OwnerReplyQueue
             && screen?.Rows is { } rows && SubmitGuard.ReadCopilot(rows) is { Seen: true, Problem: not null })
         { return await replier.ReplyAsync(request, authority.Peer); }
         BeforeAdmission?.Invoke();
+        // #6215: sized against the composer this offer read, so a reply it cannot show is filed or refused now, never queued to fail.
+        var fit = screen?.Rows is { } read && SubmitGuard.ReadCopilot(read).Box is { } box ? CopilotInputBoxReader.Fit(box) : null;
         var saved = new DeliveryQueueItem(id, request.Id, request.Id, sender, DeliveryEnvelope.NormalizeBody(request.Text ?? ""),
             acceptedAccount, process, lane.Time.GetUtcNow()) { Owner = authority };
         var fence = Recovery(saved);
         var accepting = true;
         bool Current() => fence.Current() && (!accepting || ingress());
-        Task<ReplyResult> Admit() => Task.FromResult(Result(lane.Offer(id, request.Id, sender, saved.Body, Current, fence.Revoked, durable: saved)));
+        Task<ReplyResult> Admit() => Task.FromResult(Result(lane.Offer(id, request.Id, sender, saved.Body, Current, fence.Revoked, durable: saved, composerFit: fit)));
         try { return replier is ReplyService { History: { } history }
             ? await history.DeliverAsync(request, authority.Peer, Admit, queued: true) : await Admit(); }
         finally { accepting = false; }

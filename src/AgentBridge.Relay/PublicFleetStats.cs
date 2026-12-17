@@ -34,7 +34,8 @@ public static class PublicFleetStats
             {
                 var role = s.TryGetProperty("displayRole", out var r) ? r.GetString() : null;
                 var state = s.GetProperty("state").GetString()!;
-                if (state == "working" && role is null) { return Missing(); }
+                // A working session with no display role is unattributed: it counts in no role and never blanks the metric
+                // (Chief S53, Dec 14; it blanked the people tile whenever one role-less session worked).
                 if (!s.TryGetProperty("sessionId", out var id))
                 {
                     // A legacy short id cannot prove distinct activations.

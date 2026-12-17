@@ -183,7 +183,7 @@ receipt retention are explicit configuration and must be approved before
 activation. Capacity and expiry never evict a live entry silently. A new
 message beyond an admission bound fails visibly without disturbing accepted
 messages. Expired accepted entries become durable `failed:expired` receipts.
-The foundational queue has a hard account-document bound and permanent request bindings.
+The foundational queue has a hard account-document bound, and request bindings that last until `requestBindingLifetime` (below).
 Optional `messageTtl`, unset by default, commits `failed:expired` receipts on
 queue operations; it has no timer, garbage collection or runtime caller.
 Expiry records a missing committed host acknowledgement, not proof of no host
@@ -204,7 +204,7 @@ observed TTL transition, not acceptance; existing queue operations alone replace
 elapsed receipts with permanent binding/digest tombstones. Authorized lookup and
 same-id retries return distinct `expired-retention`, never unknown or proof of
 non-delivery. Never resend under a new id. No timer or GC thread is added.
-Tombstones still consume document/entry capacity: storage compaction, scalable
+Tombstones consume document/entry capacity until `requestBindingLifetime` deletes them (below); scalable
 account storage, production policy, durable admission and runtime wiring remain deferred.
 Its finite store cannot claim the complete never-full requirement.
 
@@ -241,6 +241,21 @@ signed roster must currently approve both authenticated sender and target as hos
 `Relay:Messages:AccountUrl`, `Container` (default `messages`) and optional
 `ManagedIdentityClientId` configure a dedicated Azure store; enabling without a
 store fails startup, never falls back to memory. Only tests inject shared storage.
+Enabling also needs the store-and-forward policy (#7847), or startup fails:
+`Relay:Messages:MessageTtl`, `ReceiptRetention` and `RequestBindingLifetime`
+(TimeSpans; the last at least the first two together), plus optional admission
+bounds `TargetCount`, `TargetBytes`, `SenderCount`, `SenderBytes`,
+`SenderSharePercent`, `AccountCount` and `AccountBytes` (RelayMessageBounds), all
+passed to the ingress and socket queues. Without them every acknowledged message's
+binding stayed in the one account document, and after a few hundred messages every
+put was refused `queue-bound` for good. `RequestBindingLifetime` ends that: an
+`expired-retention` tombstone whose request is older than it is deleted on the
+next queue operation, freeing its entry and bytes; lookup then answers unknown, and
+a retry under that id is a new message. So it must outlast every sender's retry
+horizon (above: the tombstone lifetime must cover the relay retry and
+receipt-retention horizons). No defaults are set; the production values the owner
+approved (Dec 16), 7 days TTL, 7 days receipt retention and a 30-day binding
+lifetime, are in [relay-deploy.md](../relay-deploy.md).
 Ingress checks capsule framing, commits before returning a receipt, and refuses
 subscribe/ack. It does not authenticate encrypted sender evidence or advertise
 `agentStoreForwardV1`. Production admission/evidence/key policy, forward-until-durable-host-ack,
@@ -248,11 +263,13 @@ sender status, successor routing and worker lifecycle wiring remain deferred.
 An inert receipt-query handler now reads sender-authorized mailbox receipts,
 including failed-expiry outcomes and permanent `expired-retention` tombstones.
 Responses include target host/request correlation; non-owners see only unknown.
-The current v2 reader accepts only `queued`, `delivered-to-host`, `failed:expired`
-and `expired-retention` records. Reads of `delivered-to-session` and non-expiry
-failures (`queue-bound`, `target-ended`, `revoked`, `key-unavailable`) are deferred
-with their terminal-outcome writers and schema support; seeded records with those
-states currently return storage `unavailable`, not a receipt. The schema has no
+The reader accepts `queued`, `delivered-to-host`, `failed:expired`, `expired-retention`
+and, with S9 (#5578, O3 as ruled in [slices](relay-store-and-forward-slices.md)), the
+target host's `message-outcome`: `delivered-to-session`, `failed:target-ended|refused`,
+sticky `Uncertain`, `Late` on expiry and `OutcomeAt`, in a version 4 document (from its
+first S9 admission, which reserves outcome room) fenced like version 3. Answers and lookups carry `uncertain` and `late`; the sender's reading
+of them, never as safe to resend, is S9a2. Other failures (`queue-bound`, `revoked`, `key-unavailable`)
+remain deferred; seeded records with those states return storage `unavailable`. The schema has no
 stored `Reason` or `ReceiptExpiresAt` fields; expiry uses `TerminalAt` and the
 configured retention duration. Admission refusals are not stored failure receipts.
 Production receipt-query dispatch remains deferred.
