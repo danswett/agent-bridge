@@ -927,11 +927,13 @@ body[data-conn="busy"] .sessions, body[data-conn="warn"] .sessions, body[data-co
 }
 .session.drop-before::before { top: -2px; }
 .session.drop-after::after { bottom: -2px; }
+.session-group-toggle.drop-into { outline: 2px solid var(--ab-bridge); outline-offset: -2px; }
 /* High contrast drops background images and colours: the grip and the drop line keep system
    colours so they can still be seen. */
 @media (forced-colors: active) {
   .drag-handle { forced-color-adjust: none; --ab-grip-ink: CanvasText; }
   .session.drop-before::before, .session.drop-after::after { forced-color-adjust: none; background: Highlight; }
+  .session-group-toggle.drop-into { outline-color: Highlight; }
 }
 .row-menu {
   position: absolute; right: var(--ab-space-2); top: calc(100% - var(--ab-space-1)); z-index: 5; min-width: 168px;
