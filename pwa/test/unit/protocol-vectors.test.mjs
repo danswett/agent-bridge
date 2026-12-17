@@ -260,7 +260,7 @@ const READS = {
     },
   },
   // The notice for a partial list is #95 S3's; until then the PWA does not read it.
-  LaunchOptions: { read: readLaunchOptions, unread: ['resumableIncomplete'] },
+  LaunchOptions: { read: readLaunchOptions, unread: ['resumableIncomplete', 'version'] },
   LaunchAgent: { read: (j) => readLaunchOptions({ agents: [j] }).agents[0] ?? null },
   LaunchTuning: { read: (j) => readLaunchOptions({ agents: [{ id: 'copilot', label: 'Copilot', kind: 'copilot', defaults: j }] }).agents[0].defaults },
   LaunchWorkspace: { read: (j) => readLaunchOptions({ workspaces: [j] }).workspaces[0] ?? null },
