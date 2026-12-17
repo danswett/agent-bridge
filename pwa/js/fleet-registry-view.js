@@ -1,8 +1,11 @@
 // The PWA as a registry reader (docs/design/fleet-session-registry.md, slice 6): the JS port of the host's
-// FleetRegistryReader (slice RC), case for case. Pure state, no sockets: relay frames in, a snapshot of the
-// account's machines out. `verify(machineId, record)` is the seam for hostSign (#1776): without it a record
-// is never `verified`; with it, a record it refuses is not kept. fleet-registry-reader.js stays the
+// FleetRegistryReader (slice RC). Pure state, no sockets: relay frames in, a snapshot of the account's
+// machines out. `verify(machineId, record)` is the seam for hostSign (#1776): without it a record is never
+// `verified`; with it, only a synchronous `true` keeps a record. fleet-registry-reader.js stays the
 // signature-only reader for when roster v2 is live; this one shows unsigned records, labelled unverified.
+// Where it is deliberately stricter than the C#: a held copy reads live again only once a record arrives
+// after a get, an offline change or offline(); a record needs a sessions list; a time is an ISO 8601
+// instant (no offset reads as UTC, as the C# does) compared in whole milliseconds; held records are frozen.
 export const LIVE_WINDOW_MS = 60_000;
 export const CACHE_AGE_MS = 24 * 3600_000;
 
@@ -10,7 +13,15 @@ const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 const text = (f, name) => (isObject(f) && typeof f[name] === 'string' ? f[name] : null);
 const flag = (f, name) => isObject(f) && f[name] === true;
 const idOf = (f) => { const id = text(f, 'machine'); return id && id.length <= 64 ? id : null; };
-const timeOf = (f, name) => { const s = text(f, name); const t = s && s.length <= 40 ? Date.parse(s) : NaN; return Number.isFinite(t) ? t : null; };
+const ISO = /^(\d{4}-\d{2}-\d{2})(?:T(\d{2}:\d{2}(?::\d{2})?)(\.\d+)?(Z|[+-]\d{2}:\d{2})?)?$/i;
+const timeOf = (f, name) => {
+  const s = text(f, name);
+  const m = s && s.length <= 40 ? ISO.exec(s) : null;
+  if (!m) { return null; }
+  const t = Date.parse(m[2] ? `${m[1]}T${m[2]}${(m[3] ?? '').slice(0, 4)}${m[4] ?? 'Z'}` : m[1]);
+  return Number.isFinite(t) ? t : null;
+};
+const frozen = (v) => { if (v && typeof v === 'object') { Object.values(v).forEach(frozen); Object.freeze(v); } return v; };
 const slot = () => ({ listed: false, online: false, name: null, lastSeen: null, held: null });
 
 export class FleetRegistryView {
@@ -92,6 +103,8 @@ export class FleetRegistryView {
       if (!e.held) { continue; }
       delay = Math.min(delay, CACHE_AGE_MS - (mono - e.held.seen));
       if (this.#live(e, wall)) { delay = Math.min(delay, e.held.at + LIVE_WINDOW_MS + 1 - wall); }
+      // A wall clock set back puts a copy's `at` ahead of it; it reads live again once back in the window.
+      else if (e.online && e.held.live && e.held.at - wall > LIVE_WINDOW_MS) { delay = Math.min(delay, e.held.at - LIVE_WINDOW_MS - wall); }
     }
     return delay;
   }
@@ -122,8 +135,8 @@ export class FleetRegistryView {
     // Equal is accepted: the relay serves the same snapshot until the host's next heartbeat.
     const old = e.held;
     if (old && (old.epoch === rec.epoch ? rec.seq < old.seq : at <= old.at)) { return false; }
-    if (this.verify && !this.verify(id, rec)) { return false; }
-    e.held = { epoch: rec.epoch, seq: rec.seq, at, record: structuredClone(rec), live: true, verified: this.verify !== null, seen: this.mono() };
+    if (this.verify && this.verify(id, rec) !== true) { return false; }
+    e.held = { epoch: rec.epoch, seq: rec.seq, at, record: frozen(structuredClone(rec)), live: true, verified: this.verify !== null, seen: this.mono() };
     return true;
   }
 }
