@@ -1,0 +1,122 @@
+name: Infra deploy
+
+# Applies infra/ (main.bicep with regions/westus2.bicepparam) to the relay stamp in rg-agent-bridge-relay. It replaces
+# a person running infra/deploy.ps1 for a stamp that already exists (owner ruling AUTOMATE, Dec 13 2026, 16:39 PT).
+# - staging: on every push to main that changes the templates, and on every run by hand. Only staging's app and its own
+#   resources may change, so a change to a shared resource (environment, workspace, registry) fails here and waits
+#   for production's approved run.
+# - production: by hand only (production: true). production-preview shows its what-if first; production applies it,
+#   shared resources included but not the staging app, once the owner approves the infra-production environment; then
+#   staging's run follows, as on a push.
+# infra/ci-apply.sh runs a what-if before every apply, and fails before applying if anything outside the target's
+# expected resources would change, or anything would be deleted. It never prints the what-if itself.
+# Each apply takes turns with relay.yml's rollouts on the app it defines (relay-staging, relay-production), so it never
+# re-states an image a rollout has just replaced: it reads the running image only once it has its turn.
+# Azure sign-in: GitHub OIDC as id-agent-bridge-infra-deploy (vars.INFRA_DEPLOY_CLIENT_ID), whose federated credentials
+# trust only the infra-staging and infra-production environments, both main-only. No secret, and no account key.
+# Its rights are Contributor on the resource group, and role assignment limited to the relay's own data and pull roles
+# (builder-status INFRA-DEPLOY-OWNER-GRANT.txt). Until that variable exists, every job is skipped.
+# Still done by hand with deploy.ps1 (docs/relay-deploy.md): a new stamp, Key Vault keys, a custom domain that isn't bound
+# yet, the alert address, and the deployer and operator role assignments.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'infra/main.bicep'
+      - 'infra/modules/**'
+      - 'infra/regions/**'
+      - 'infra/ci-apply.sh'
+      - '.github/workflows/infra-deploy.yml'
+  workflow_dispatch:
+    inputs:
+      production:
+        description: 'Apply to production first (after the infra-production approval), then staging'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  SUBSCRIPTION: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  RESOURCE_GROUP: rg-agent-bridge-relay
+
+jobs:
+  production-preview:
+    # What production's apply would change, for the approver to read before approving. It changes nothing.
+    if: github.ref == 'refs/heads/main' && vars.INFRA_DEPLOY_CLIENT_ID != '' && github.event_name == 'workflow_dispatch' && inputs.production
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: infra-staging
+    permissions:
+      contents: read
+      id-token: write # azure/login's OIDC sign-in
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.INFRA_DEPLOY_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - run: az bicep install
+      - name: What-if for production
+        run: bash infra/ci-apply.sh production what-if
+
+  production:
+    needs: production-preview
+    if: github.ref == 'refs/heads/main' && vars.INFRA_DEPLOY_CLIENT_ID != '' && github.event_name == 'workflow_dispatch' && inputs.production
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The owner approves (the environment's required reviewer), main only.
+    environment: infra-production
+    concurrency:
+      group: relay-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write # azure/login's OIDC sign-in
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.INFRA_DEPLOY_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - run: az bicep install
+      # The what-if again, as production is now: approval may have come long after the preview.
+      - name: What-if, then apply to production
+        run: bash infra/ci-apply.sh production apply
+
+  staging:
+    # After production's apply when the run asked for one (production skipped or failed: no staging), else at once.
+    needs: production
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && vars.INFRA_DEPLOY_CLIENT_ID != '' &&
+      (needs.production.result == 'success' || !(github.event_name == 'workflow_dispatch' && inputs.production))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: infra-staging
+    # queue: max, as relay.yml's staging rollouts in the same group: every waiting one keeps its turn.
+    concurrency:
+      group: relay-staging
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      id-token: write # azure/login's OIDC sign-in
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.INFRA_DEPLOY_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - run: az bicep install
+      - name: What-if, then apply to staging
+        run: bash infra/ci-apply.sh staging apply

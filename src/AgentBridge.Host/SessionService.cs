@@ -190,7 +190,8 @@ public sealed class SessionService
         string? Dispatch() => authorized() ?? (launcher.FleetConfig is not { } running ? "the launch settings are unavailable"
             : running.Agent(request.Agent ?? "").ExtraArgs.Count > 0 ? "extraArgs: this agent starts with extra arguments on this machine; agents may not launch it"
             // An ungranted fleet worker may also use an approved plain workspace (Phase 1, owner Dec 13 16:24).
-            : running.Workspaces.Any(w => (w.Isolate || grant == GateLaunchAudit.Ungranted) && w.Label == request.Workspace) ? null
+            // A resume (owner, Dec 15) names no workspace: the launch service holds its own folder to an approved one when it settles it.
+            : request.Resume is not null && grant == GateLaunchAudit.Ungranted || running.Workspaces.Any(w => (w.Isolate || grant == GateLaunchAudit.Ungranted) && w.Label == request.Workspace) ? null
             : "the workspace is not an isolated launch workspace on this machine");
         if (Dispatch() is { } problem) { return new(LaunchOutcome.Refused, problem); }
         // S3 row 3b: a remote launch's signed source revalidation, run once just before the process starts; on `live` the target's
@@ -281,6 +282,8 @@ public sealed class SessionService
 
     // diagnostics.get, through the relay only, to a device pinned as a person's (RemoteDiagnostics).
     public RemoteDiagnostics? Diagnostics { get; init; }
+    // session.attachment.thumbnail, served with history to the same readers; null where no codec runs.
+    public AttachmentThumbnails? Thumbnails { get; init; }
     // The client the host's verified roster says a relay channel's device is, for the audit rows; unset or null, a row carries none.
     internal Func<SecureChannel, ClientIdentity?>? ClientOf { get; init; }
     public Lite.LiteReceiver? LiteReceiver { get; init; }
@@ -300,6 +303,7 @@ public sealed class SessionService
     // G9: fleet.launch from another host of this account, through the relay only (never this machine's pipe).
     // Set once by FleetRemoteLaunch.Wire after the launch pipeline exists (the service is built before it).
     public FleetRemoteLaunch? FleetRemoteLaunch { get; internal set; }
+    public FleetRemoteEnd? FleetRemoteEnd { get; internal set; }
 
     public SessionService(ISessionSource source, MachineInfo machine, Action<string>? log = null, ISessionAnswerer? answers = null,
         ISessionReplier? replies = null, PushNotifier? push = null, AttachmentStore? attachments = null, ISessionStopper? stops = null,
@@ -415,6 +419,8 @@ public sealed class SessionService
                 return await LiteReceiver.ServeAsync(secure, data, CancellationToken.None);
             case FleetRemoteLaunch.Op when FleetRemoteLaunch is not null && channel is SecureChannel secure:
                 return await FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data, secure.Closed);
+            case FleetRemoteEnd.Op when FleetRemoteEnd is not null && channel is SecureChannel secure:
+                return await FleetRemoteEnd.ReceiveAsync(Lite.LiteChannel.Of(secure), data);
             case FleetAutoLaunch.Op when FleetAutoLaunch is not null && channel is SecureChannel secure:
                 return await FleetAutoLaunch.ProbeAsync(Lite.LiteChannel.Of(secure), data);
             case Lite.LiteKill.Op when LiteKill is not null && channel is SecureChannel secure:
@@ -472,6 +478,8 @@ public sealed class SessionService
                 return Focus(channel, data);
             case HistoryProtocol.Op when source.ServesHistory:
                 return await HistoryAsync(data);
+            case ThumbnailProtocol.Op when source.ServesHistory && Thumbnails is not null:
+                return await ThumbnailAsync(data);
             default:
                 return null;
         }
@@ -485,6 +493,14 @@ public sealed class SessionService
         var request = data.Deserialize<HistoryRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.history needs a session id");
         if (HistoryProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
         return await source.HistoryAsync(request.Id, request.Before, request.Limit ?? HistoryLimits.DefaultTurns);
+    }
+
+    async Task<ThumbnailResult> ThumbnailAsync(JsonElement data)
+    {
+        if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("session.attachment.thumbnail needs a session and a ref"); }
+        var request = data.Deserialize<ThumbnailRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.attachment.thumbnail needs a session and a ref");
+        if (ThumbnailProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
+        return await Thumbnails!.GetAsync(request, before => source.HistoryAsync(request.Session, before, HistoryLimits.MaxTurns));
     }
 
     // A channel has one subscription. A second subscribe (a client recovering from a gap)
@@ -870,6 +886,7 @@ public sealed class SessionService
         if (DevicesOffered(channel)) { offered.Add(AgentSignIn.DevicesCapability); }
         // Who may read history is narrowed by the channel's caller (LocalApi, RemoteAuthorization).
         if (source.ServesHistory) { offered.Add(HistoryProtocol.Capability); }
+        if (source.ServesHistory && Thumbnails is not null) { offered.Add(ThumbnailProtocol.Capability); }
         if (answers?.Available == true) { offered.Add(Capabilities.SessionsAnswer); }
         if (answers?.ApprovesPermissions == true) { offered.Add(Capabilities.SessionsApprove); }
         if (replies?.Available == true) { offered.Add(Capabilities.SessionsReply); }

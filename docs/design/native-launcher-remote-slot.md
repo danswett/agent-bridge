@@ -7,7 +7,8 @@ which answers `fleet.launch.revalidate`. Row 3a, the target's start-slot hook
 (`ISessionLauncher.RequireSlotProof`, run once just before the process starts), and row 3b, the target's challenger
 ([LaunchSlotChallenger](../../src/AgentBridge.Host/Lite/LaunchSlotChallenger.cs), registered by the remote route through
 `AgentPipeLaunch.RemoteSlotProof`) are implemented, and the host sets `RemoteSlotProof` (owner, Dec 12, once every host
-carried row 2): a remote launch from a source that cannot answer is refused `unavailable` (fail closed, section 5).
+carried row 2): a granted remote launch from a source that cannot answer is refused `unavailable` (fail closed, section 5); an
+ungranted (Phase 1) one starts without the proof (owner, Dec 14, section 5 amendment).
 Row 3b holds the admitted grant generation and exact subject in memory (`FleetLaunchContext`); protected intent (parent C1/S4)
 carries them across a restart in row 4. On `live` the target's own dispatch checks run inside the answer's window, and the
 launcher asks that window once more just before the process starts (`SlotProof.StillFresh`), and the starter asks again after its own pipe and creation waits, just before it creates the agent (`StartSpec.StillFresh`; a lapse terminates the bootstrap and settles as the first look would). A window that passed only
@@ -198,13 +199,26 @@ does not make a `starting`/`following` record eligible for relaunch.
 | Verified source reports original caller ended | `refused caller-ended` |
 | Verified source reports credential/policy no longer permits launch | `refused policy` |
 | Either host's kill gate is off | `refused kill-switch` when locally known or authenticated by the source |
-| Source offline, missing binding, timeout, malformed/unsigned/mismatched/replayed/unsupported proof, unknown process, clock failure or full replay cache | `refused unavailable` |
+| Source offline, missing binding, timeout, malformed/unsigned/mismatched/replayed/unsupported proof, unknown process, clock failure or full replay cache | Granted: `refused unavailable`. Ungranted (Phase 1): starts, after the target's own checks (amendment below) |
 | Target grant revoked/expired, scope or live cap fails | Existing target refusal, such as `grant-revoked`, `grant-expired`, `scope` or `live-limit` |
 | Target grant generation differs from admission, or grant/audit state is unreadable | Existing grant-store mapping: `refused audit-unavailable` |
 | Queue deadline wins before dispatch | `failed queue-timeout`, under the parent queue contract |
 
 Queue-deadline expiry takes precedence over proof timeout. Pre-dispatch exchange
 cancellation invalidates the attempt and gives `refused unavailable`.
+
+**Amendment (owner, Dec 14: a launch is never refused for the hosts' own bookkeeping).** For an ungranted (Phase 1, all-zero
+grant) launch, `unavailable` evidence (any row-4 cause, including a window that lapsed in the target's own start waits) no longer
+refuses: the target logs `fleet launch <id8>: slot proof unavailable (cause=<word>); ungranted launch admitted without it`,
+runs its own final checks, and starts. Only its kill gate still refuses at the later looks. The source's own verified answers
+(`caller-ended`, `policy`, `kill-switch`) and caller cancellation still refuse. A granted launch keeps the fail-closed table.
+Both hosts now name the cause in their own log only; the wire still carries the one fixed code. Target causes: `no-account`,
+`account-mismatch`, `same-host`, `no-signer`, `seal`, `no-answer:<exception type>`, `late`, `unreadable-answer`,
+`answer-<envelope code>`, `answer-invalid`, `source-unavailable`. Source causes (`slot revalidation from <peer8> refused
+unavailable`): `untrusted-peer`, `unreadable-challenge`, `not-forwarded`, `forward-expired`, `account-mismatch`,
+`challenge-<envelope code>` (`challenge-lifetime` is a window or clock-skew miss), `challenge-invalid`, `nonces-full`,
+`nonce-replayed`, `no-signer`, `result-changed`, `answer-outside-window`, `window-closed`; and a signed `unavailable` answer is
+logged with `credentials-unreadable`, `caller-unconfirmed` or `caller-process-unobserved`.
 A valid `live` answer permits only the final target checks, not a launch by itself.
 Persist the terminal refusal/result through the existing request/audit path before
 releasing the start turn; audit/store failure blocks effects under existing rules.
