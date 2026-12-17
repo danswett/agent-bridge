@@ -1,7 +1,9 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Threading.Channels;
+using AgentBridge.Inbox.Adapters.Codex;
 using AgentBridge.Inbox.Adapters.Copilot;
+using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Keeper;
 using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
@@ -60,7 +62,7 @@ public static class KeeperCommand
         try
         {
             return await KeeperMain.RunAsync(launch, Environment.ProcessId.ToString(CultureInfo.InvariantCulture), Job.EnterSelf,
-                a => AcpRuntime.Copilot(host!.Copilot, a.WorkingDirectory, a.Model),
+                a => Runtime(a, host!),
                 async (request, nonce, _, ct) =>
                 {
                     (host, var refused) = ReadAck(await link.Current.CallAsync(KeeperRegisterOp.Op, Registration(), ct: ct));
@@ -70,26 +72,40 @@ public static class KeeperCommand
                 {
                     runtime = AcpRuntime.Start(info);
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
-                    var acp = new AcpClient(runtime);
-                    // Headless ask_user Q3: forms are offered, and each one opened is reported to the host (keeper.question) to be answered through the inbox.
-                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
-                    var forms = new KeeperQuestionReports(launch.RequestId, () => adapter.SessionId, adapter.RuntimeEpoch, () => link.Current, error.WriteLine);
+                    IInboxAdapter adapter;
+                    Func<string?> sessionId, resumeFailure = () => null;
+                    KeeperQuestionReports? forms = null;
+                    if (launch.Agent == KeeperArguments.Codex)
+                    {
+                        // X4 (K2): the Codex runtime. Its model, mode and permissions are the thread's. Its open questions are not
+                        // reported to the host yet: keeper.question and the host's answer route know Copilot's forms only, and
+                        // Codex is wired into them once they have landed (Chief's ruling, Dec 16).
+                        var codex = CodexAdapter(launch, runtime);
+                        (adapter, sessionId) = (codex, () => codex.SessionId);
+                    }
+                    else
+                    {
+                        // Headless ask_user Q3: forms are offered, and each one opened is reported to the host (keeper.question) to be answered through the inbox.
+                        var copilot = new CopilotAcpAdapter(new AcpClient(runtime), launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
+                        (adapter, sessionId, resumeFailure) = (copilot, () => copilot.SessionId, () => copilot.ResumeFailure);
+                        forms = new KeeperQuestionReports(launch.RequestId, sessionId, copilot.RuntimeEpoch, () => link.Current, error.WriteLine);
+                    }
                     linking = link.RunAsync(linked.Token);
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
-                    _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token);
-                    var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
+                    if (forms is not null) { _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token); }
+                    var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, sessionId, runtime.Exited,
                         // Each connection the session is named on (reconnects too) is told the forms still open.
                         (session, c) => link.NameAsync(async (over, c2) =>
                         {
                             if (Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed") is { } refused) { return refused; }
-                            await forms.ReportAllAsync(over, c2);
+                            if (forms is not null) { await forms.ReportAllAsync(over, c2); }
                             return null;
                         }, c),
                         session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
-                    if (code != KeeperServe.NoSession || adapter.ResumeFailure is not { } why) { return code; }
+                    if (code != KeeperServe.NoSession || resumeFailure() is not { } why) { return code; }
                     error.WriteLine($"{KeeperServe.ResumeFailedCode} keeper: session {launch.Resume} was not loaded: {why}");
                     return KeeperServe.ResumeFailed;
                 });
@@ -112,14 +128,29 @@ public static class KeeperCommand
         }
     }
 
-    // The registration's answer: the host's details on registered, otherwise the refusal reason (null details).
+    // The Codex adapter for a launch: everything the launch chose reaches Codex here and nowhere else (its command line carries
+    // nothing): the model, Plan mode, and the permissions as the thread's approval policy.
+    internal static CodexAppServerAdapter CodexAdapter(KeeperArguments launch, AgentBridge.Inbox.Adapters.Copilot.IAcpLines lines) =>
+        new(new CodexClient(lines), launch.WorkingDirectory, model: launch.Model, plan: launch.Plan, approvalPolicy: CodexPermissions.Policy(launch.Permissions))
+        { NegotiateWithin = NegotiateWithin };
+
+    // The runtime this launch runs, from what the host's ack named. A Codex launch on a host that named no codex starts nothing.
+    internal const string NoCodex = "keeper:host-named-no-codex";
+    internal static System.Diagnostics.ProcessStartInfo Runtime(KeeperArguments launch, KeeperHostDetails host) =>
+        launch.Agent != KeeperArguments.Codex ? AcpRuntime.Copilot(host.Copilot, launch.WorkingDirectory, launch.Model)
+        : host.Codex is { } codex ? AcpRuntime.Codex(codex, launch.WorkingDirectory)
+        : throw new InvalidOperationException(NoCodex);
+
+    // The registration's answer: the host's details on registered, otherwise the refusal reason (null details). The codex path is
+    // there only on a host that serves Codex keepers; one that is there and is not a full path is a bad ack, never ignored.
     internal static (KeeperHostDetails? Host, string? Refused) ReadAck(JsonElement reply)
     {
         if (Refusal(reply, "registered") is { } refused) { return (null, refused); }
-        return Text(reply, "account") is { Length: > 0 } account
+        var codex = reply.TryGetProperty("codex", out var named) ? named.ValueKind == JsonValueKind.String && named.GetString() is { Length: > 0 } path && Path.IsPathFullyQualified(path) ? path : "" : null;
+        return codex != "" && Text(reply, "account") is { Length: > 0 } account
             && Text(reply, "store") is { Length: > 0 } store && Path.IsPathFullyQualified(store)
             && Text(reply, "copilot") is { Length: > 0 } copilot && Path.IsPathFullyQualified(copilot)
-            ? (new KeeperHostDetails(account, store, copilot), null) : (null, "bad-ack");
+            ? (new KeeperHostDetails(account, store, copilot, codex), null) : (null, "bad-ack");
     }
 
     // Null only when the host answered the op's own success; a refusal's reason; "bad-ack" for anything else, never read as success.
@@ -134,7 +165,7 @@ public static class KeeperCommand
     static string? Text(JsonElement reply, string name) =>
         reply.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
-    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, CopilotAcpAdapter adapter, TextWriter error)
+    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, IInboxAdapter adapter, TextWriter error)
     {
         var store = InboxStore.Open(host.Store, host.Account, () => DateTimeOffset.UtcNow);
         var drain = KeeperDrain.TryOpen(Path.Combine(host.Store, "drain-locks"), store, host.Account, session, adapter, () => DateTimeOffset.UtcNow);

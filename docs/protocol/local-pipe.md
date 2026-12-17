@@ -835,7 +835,7 @@ No credential is asked for: the keeper's identity is the pipe client's process i
 anything in the request. The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
 from the process the launch row already holds. `version` is the keeper protocol version; any other than the host's is refused
 `version` (Engineering's L5 condition 3: refused, never half-served). The reply is
-`{ "result": "registered", "account", "store", "copilot" }` (the account id, the store root and the Copilot executable the keeper runs; nothing
+`{ "result": "registered", "account", "store", "copilot", "codex"? }` (the account id, the store root and the Copilot executable the keeper runs; `codex`, the Codex executable, only on a host that serves Codex keepers (X4), and a keeper launched to run Codex on a host that named none starts nothing; nothing
 secret, the launch's account is put in the keeper's environment at spawn) or `{ "result": "refused", "reason", "message" }`.
 The switch `agents.headless.copilot` admits new launches only: an admitted keeper registers, and replays its ack, while it is off.
 Reasons: `version` (also for a keeper that sends no `version`), `headless-off` (the headless launch path is not composed on this host and `agents.headless.copilot` is off; the message

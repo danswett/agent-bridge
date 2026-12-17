@@ -152,6 +152,20 @@ public sealed class KeeperRegisterOpTests : IDisposable
             ack.GetProperty("account").GetString(), ack.GetProperty("store").GetString(), ack.GetProperty("copilot").GetString()));
     }
 
+    // X4 (K2): the ack names a codex only on a host that serves Codex keepers; otherwise it is exactly the ack it was.
+    [Fact]
+    public async Task The_ack_names_a_codex_only_when_the_host_has_one()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var plain = JsonSerializer.SerializeToElement(await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce)));
+        Assert.Equal(["result", "account", "store", "copilot"], plain.EnumerateObject().Select(p => p.Name));
+
+        var serving = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details with { Codex = @"C:\tools\codex.exe" });
+        var ack = JsonSerializer.SerializeToElement(await serving.HandleAsync(new Chan(), Body(request, nonce)));
+        Assert.Equal(["result", "account", "store", "copilot", "codex"], ack.EnumerateObject().Select(p => p.Name));
+        Assert.Equal(@"C:\tools\codex.exe", ack.GetProperty("codex").GetString());
+    }
     // #7424 (#7313 P3): a keeper from before the version field (a request and a nonce only) is another version, refused as one.
     [Fact]
     public async Task A_keeper_without_a_version_is_refused_as_another_version()
