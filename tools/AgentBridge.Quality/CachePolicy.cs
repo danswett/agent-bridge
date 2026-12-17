@@ -68,6 +68,12 @@ static partial class CachePolicy
         "E409D6CCAAD54502AB11D4B120C9366510D1DF239A67ED149F52F1B2E3F8A2E8", // Gate: draft notice
     ];
 
+    // Scripts that use no workspace (gh API calls on github.token only), for a job that may run self-hosted with no step but these.
+    // A change must re-review that it still checks out, restores, builds and caches nothing before updating a fingerprint.
+    static readonly HashSet<string> WorkspaceFree = [
+        "65BAF9B306E11B97907C394984730BA176C0B2AF1D16E411808C1BD780492957", // ci.yml coalesce: cancel the earlier main runs
+    ];
+
     public static IReadOnlyList<string> Violations(string yaml, Func<string, string?>? readAction = null)
     {
         readAction ??= _ => null;
@@ -99,6 +105,8 @@ static partial class CachePolicy
                 if (with is not null && Scalar(with, "path") is { } path && BuildOutput().IsMatch(path)) { problems.Add($"ci.yml job {name} caches build output ({path.Trim()}): obj and bin are never cached"); }
             }
             if (!RunnerRouting.MayRunSelfHosted(job, name, "ci.yml")) { continue; }
+            // No action at all and every script pinned here: no checkout, restore, build or cache, so none of the reuse rules apply.
+            if (top.Count > 0 && top.All(s => Scalar(s, "uses") is null && WorkspaceFree.Contains(Fingerprint(s)))) { continue; }
             var caches = steps.Where(s => Action(s.Step).Contains("cache", StringComparison.Ordinal)).Select(s => s.Step).ToList();
             var first = top.FindIndex(s => caches.Contains(s) || Run(s).Contains("dotnet", StringComparison.Ordinal) || (Scalar(s, "uses") ?? "").StartsWith("./", StringComparison.Ordinal));
             var perJob = top.FindIndex(s => PerJob.All(p => Run(s).Contains(p, StringComparison.Ordinal)));
@@ -124,9 +132,11 @@ static partial class CachePolicy
     static bool DisablesBuildServers(IEnumerable<YamlMappingNode> steps)
     {
         var scripts = steps.Where(s => Scalar(s, "run") is not null).ToList();
-        return scripts.Count > 0 && scripts.All(s => PlanningScripts.Contains(Convert.ToHexString(SHA256.HashData(
-            Encoding.UTF8.GetBytes((Scalar(s, "shell") ?? "") + "\n" + Scalar(s, "run")!.Replace("\r\n", "\n", StringComparison.Ordinal).Trim())))));
+        return scripts.Count > 0 && scripts.All(s => PlanningScripts.Contains(Fingerprint(s)));
     }
+
+    static string Fingerprint(YamlMappingNode step) => Convert.ToHexString(SHA256.HashData(
+        Encoding.UTF8.GetBytes((Scalar(step, "shell") ?? "") + "\n" + (Scalar(step, "run") ?? "").Replace("\r\n", "\n", StringComparison.Ordinal).Trim())));
 
     // A step, or a local composite action's steps in its place (they run in the job), each with the local action it came from.
     static void Expand(YamlMappingNode step, string? from, Func<string, string?> read, string job, List<(YamlMappingNode, string?)> into, List<string> problems, int depth)

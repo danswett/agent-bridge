@@ -305,6 +305,29 @@ public sealed class CiRunnerRoutingTests
         }));
     }
 
+    // A main push's coalesce takes the release pool while plan read no release of main in flight, spilled or not: under load the
+    // hosted queue held it past the runs it cancels. A release in flight, a failed read (empty), the master switch off or another
+    // branch keeps it hosted; never ab-ci-main, whose runners the runs it cancels hold.
+    [Theory]
+    [InlineData("refs/heads/main", "true", "", "false", "ab-ci-release")]
+    [InlineData("refs/heads/main", "true", "true", "false", "ab-ci-release")]
+    [InlineData("refs/heads/main", "true", "", "true", "ubuntu-latest")]
+    [InlineData("refs/heads/main", "true", "", "", "ubuntu-latest")]
+    [InlineData("refs/heads/main", "false", "", "false", "ubuntu-latest")]
+    [InlineData("refs/heads/other", "true", "", "false", "ubuntu-latest")]
+    public void A_main_push_runs_coalesce_on_the_release_pool_while_no_release_is_in_flight(string gitRef, string enabled, string spill, string release, string expected)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(RepositoryWorkflow()));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
+        Assert.Equal(expected, Route(jobs, "coalesce", new Dictionary<string, string?>
+        {
+            ["github.event_name"] = "push", ["github.ref"] = gitRef, ["github.repository"] = "owner/repo",
+            ["github.event.pull_request.head.repo.full_name"] = null,
+            ["vars.AB_CI_SELF_HOSTED"] = enabled, ["needs.plan.outputs.main-spill"] = spill, ["needs.plan.outputs.release"] = release,
+        }));
+    }
+
     // A release dispatched on main with use_ab_ci (the guard's one alternative, on by default) queues every Windows shard for the
     // release pool, admitted or not, whatever AB_CI_PR_SHARDS and AB_CI_RUNNER_POOLS say: never hosted, never ab-ci-main or
     // ab-ci-pr. AB_CI_SELF_HOSTED off (the master switch), unticked or another ref stays hosted; Ubuntu and Windows on Arm stay hosted.

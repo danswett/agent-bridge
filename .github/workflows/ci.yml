@@ -586,18 +586,20 @@ jobs:
     # Cancels the earlier main-push runs plan's main-coalesce step listed, each read again first: one that is no first-attempt
     # main push still going, or whose product shards have left the queue since, is left alone. Its own job, so plan's token stays
     # read-only. Never part of the verdict: outside quality-gate's needs, and every failure only warns.
-    # It stays hosted, whatever AB_CI_MAIN_LINUX says: its actions: write token can cancel, re-run and dispatch runs, and a write
-    # token never runs on a reused machine that has run pull-request code (ab-ci-linux has; turning AB_CI_LINUX_PRODUCT off
-    # cleans no history). Dec 17: it waited 10-25 minutes for a hosted runner; the cure is fewer jobs in that queue, not this.
+    # Its actions: write token never runs on a reused machine that has run pull-request code, so never ab-ci-linux, whatever
+    # AB_CI_MAIN_LINUX says (AB_CI_LINUX_PRODUCT off cleans no history). Under load a hosted runner queued it 10-25 min (Dec 17),
+    # so it collapsed nothing; it takes the release pool, which only main pushes and release dispatches use, while plan read no
+    # release of main in flight, as product-complete does (not ab-ci-main: the earlier runs it cancels hold that pool). Otherwise hosted.
     needs: plan
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.coalesce != ''
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && github.ref == 'refs/heads/main' && needs.plan.outputs.release == 'false' && fromJSON('["self-hosted","windows","x64","ab-ci-release"]') || 'ubuntu-latest' }}
     timeout-minutes: 3
     continue-on-error: true
     permissions:
       actions: write # read the listed runs and their jobs, and cancel them; nothing else
     steps:
       - name: Cancel the earlier main runs this run covers
+        shell: bash
         env:
           IDS: ${{ needs.plan.outputs.coalesce }}
           REPO: ${{ github.repository }}

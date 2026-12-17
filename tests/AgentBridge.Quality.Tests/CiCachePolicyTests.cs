@@ -324,6 +324,32 @@ public sealed class CiCachePolicyTests
     [Fact]
     public void A_hosted_job_needs_no_per_job_folders() => Assert.Empty(Check(Ci("product", Cache(Restore))));
 
+    // ci.yml coalesce may take the release pool with none of the reuse rules only while it is exactly its pinned script and no action:
+    // an action before it, an edit to the script or another script brings every rule back.
+    [Theory]
+    [InlineData("none")]
+    [InlineData("checkout")]
+    [InlineData("edit")]
+    [InlineData("extra")]
+    public void The_coalesce_job_is_exempt_only_as_its_pinned_script(string change)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
+        var root = (YamlMappingNode)stream.Documents[0].RootNode;
+        var coalesce = (YamlMappingNode)((YamlMappingNode)root["jobs"])["coalesce"];
+        root.Children[new YamlScalarNode("jobs")] = new YamlMappingNode { { "coalesce", coalesce } };
+        var steps = (YamlSequenceNode)coalesce["steps"];
+        var script = (YamlMappingNode)steps.Children[0];
+        if (change == "checkout") steps.Children.Insert(0, new YamlMappingNode { { "uses", "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" } });
+        if (change == "edit") script.Children[new YamlScalarNode("run")] = new YamlScalarNode(script["run"] + "dotnet build\n");
+        if (change == "extra") steps.Add(new YamlMappingNode { { "shell", "bash" }, { "run", "dotnet build" } });
+        using var writer = new StringWriter();
+        stream.Save(writer, false);
+        var problems = Check(writer.ToString());
+        if (change == "none") Assert.Empty(problems);
+        else Assert.Contains(problems, p => p.StartsWith("ci.yml job coalesce can run on a reused ab-ci machine", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void The_repositorys_ci_yml_passes()
     {

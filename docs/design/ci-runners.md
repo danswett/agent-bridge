@@ -203,9 +203,13 @@ queue, on a commit after this run's base (`git rev-list --parents base..HEAD`). 
 parent's run, so a run stays off the list while any run on its child commit, finished or not, relied on it, even one
 that is listed too (it may start, or its cancel fail, first). A `plan-base` record that is missing, malformed or not yet
 written counts as relying on it, as does a child commit with no run on the page. Any failed read lists
-nothing. The separate `coalesce` job (`needs: plan`, always hosted; `actions: write` only, so `plan`'s token stays read-only)
+nothing. The separate `coalesce` job (`needs: plan`, `actions: write` only, so `plan`'s token stays read-only; never on
+`ab-ci-linux`, which has run pull-request code)
 reads each listed run again and cancels it only if it is still a first-attempt main push with no product shard
-started. It is outside `quality-gate`'s needs and only warns on failure. A cancelled run is ignored by the merge rule,
+started. It is outside `quality-gate`'s needs and only warns on failure. It runs where `product-complete` goes on a
+main push (below): the release pool while `plan` read no release of main in flight, otherwise hosted, never `ab-ci-main`,
+whose runners the runs it cancels hold (Dec 17: hosted, it queued 15+ minutes under pull-request load and collapsed nothing).
+Its one script, `gh` calls on its own token, is pinned in `CachePolicy` so it needs no checkout or cleanup there. A cancelled run is ignored by the merge rule,
 and `main-red`, `full-red` and `revert-culprit` act only on failures. Unset is the kill switch. Pull requests,
 releases and re-runs are unchanged.
 
@@ -232,11 +236,11 @@ Release dispatches (`release=dev|train` or `critical-release`) queued for hosted
 Chief and owner approved a pool only they use. Windows runners `ab-ci-rel-vmN-*` carry `[self-hosted, windows, x64,
 ab-ci-release]` and Linux runners `ab-ci-rel-linux-vmN-*` carry `[self-hosted, linux, x64, ab-ci-release]`, with no
 `ab-ci`, `ab-ci-main`, `ab-ci-pr` or `ab-ci-linux` label: `ab-ci-smoke.yml` (bare `ab-ci`) and every pull request
-never select them, and `runner-pool` never admits them. The one push job that does is `product-complete` on a main push
+never select them, and `runner-pool` never admits them. The push jobs that do are `product-complete` and `coalesce` on a main push
 while `plan`'s `release-in-flight` read found no release of main in flight (Chief interim, Dec 16: it queued 8-33 minutes
 behind `ab-ci-main`'s shards while this pool sat idle), spilled or not. That read runs on a main push only with the repository
 variable `AB_CI_COMPLETE_ON_RELEASE` `true`. Nothing checks that this pool has a runner online, so while it has none, clear
-the variable, or main pushes' `product-complete` (and `main_green`) waits. A release in flight, a failed read or the variable
+the variable, or main pushes' `product-complete` (and `main_green`) and `coalesce` wait. A release in flight, a failed read or the variable
 unset keeps its `ab-ci-main` route (hosted once spilled). Plan's `Product-complete on the release pool` step records the
 choice, so `main-spill` doesn't count such a run as holding `ab-ci-main` for its `product-complete`. `plan` stays on `ab-ci-main`: it is the first job, so nothing it could route on
 knows about a release yet. A release dispatched after that read can find `product-complete` (about a minute and a half) on one
