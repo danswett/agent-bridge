@@ -206,8 +206,8 @@ once the new run is green.
   reported to the Chief. S-A's carry-forward uses conditions 2 to 5 only; exact base (0 behind) now
   exists only as the strict end of this rule, not as an S-A condition. The shadow slice is #8307. The
   shadow day reports pass rates at 3, 5, 10 and 20 commits and at 4, 8 and 24 hours, so the owner
-  chooses on measurements. It replaces the
-  Nov 15 clause, so it goes to the owner, with the trade stated: "tested on exactly the main it
+  chooses on measurements. SETTLED (10:03): Fable, Eng Lead, the Chief and CI-2 all hold this form.
+  It replaces the Nov 15 clause and goes to the owner as an FYI with the numbers, with the trade stated: "tested on exactly the main it
   lands on" needs either a serial lane (one pull request tested and merged at a time, about 37 min
   each, some 40 merges a day against about 115 now) or an organization-owned repository with a
   merge queue.
