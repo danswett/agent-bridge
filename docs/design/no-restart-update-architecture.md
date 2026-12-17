@@ -293,6 +293,12 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    sessions or questions. It checks, downloads, renews the verified halt policy, and asks the switch with
    `--trigger window` (admission holds it
    to the window and hold, and refuses a halted or locked-out release), never in place; refusals back off.
+   The in-place install (the app's helper, the coordinator adapter's Update.exe) and a switch never overlap (U7e,
+   `SwitchFence`): the in-place side takes `inplace-apply.lock` alone (inheritable, so Update.exe holds it until it
+   ends), then reads the switch's records (an intent, or a transaction in any phase, failed recovery included,
+   refuses it); the committer, its intent standing, refuses at its gates while that lock is held. Whichever comes
+   second sees the other. A root the person cannot write is refused: Update.exe would relaunch itself elevated,
+   outside the lock.
    Rollback health (U5, first slice): recovery's previous pair counts as started only once its host answers on the
    profile's pipe (`ObserverRecovery.PipeAnswers`; a refusal is an answer); until then the step stays undone and
    recovery ends in terminal failed recovery at its deadline. Strict rollback health (sessions, registrations) follows.
