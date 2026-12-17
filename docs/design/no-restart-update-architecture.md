@@ -284,6 +284,10 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    Its trigger says who started it (U7a): `--trigger explicit` (a person, the default) or `window` (held by the
    install window and hold at admission); with slot activation off it stages nothing and exits 3, so the host's
    or app's install keeps the legacy path.
+   The host's install (U7c, Home Assistant's Install) goes through the root launcher's switch trigger first, explicit,
+   with the downloaded package and its SHA-256: published, the host stays and the observer restarts it; with
+   activation off a host run from legacy current goes on to the in-place install, which C5 still refuses once slots are
+   in use; any other answer is a refusal. A host run from a slot finds its installation through D3b's slot locator.
    Rollback health (U5, first slice): recovery's previous pair counts as started only once its host answers on the
    profile's pipe (`ObserverRecovery.PipeAnswers`; a refusal is an answer); until then the step stays undone and
    recovery ends in terminal failed recovery at its deadline. Strict rollback health (sessions, registrations) follows.
