@@ -17,8 +17,6 @@ namespace AgentBridge.Inbox.Adapters.Claude;
 public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionId, int capacity = ClaudeStreamJsonAdapter.Capacity) : IInboxAdapter
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
-    // The handshake capability the receipts depend on: without it no command_lifecycle line is expected, so nothing could be admitted.
-    public const string Lifecycle = "msg_lifecycle_v1";
     static readonly Capability Steer = new(Support.Unsupported, "deferred:claude-steer"), Cancel = new(Support.Unsupported, "deferred:claude-cancel"),
         Questions = new(Support.Unsupported, "deferred:claude-questions");
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
@@ -51,6 +49,8 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public string SessionId => sessionId;
     // The handshake must be answered within this, or negotiation fails with a TimeoutException (as CopilotAcpAdapter). Null: no bound.
+    // The handshake is the initialize request answered with success and nothing more: the capability the receipts depend on
+    // (msg_lifecycle_v1) is not in that answer. The runtime declares it on system/init, written only once a turn starts.
     public TimeSpan? NegotiateWithin { get; init; }
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
     {
@@ -72,7 +72,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     {
         client.Lifecycle += OnLifecycle; client.Result += OnResult; client.Closed += OnClosed;
         _ = client.RunAsync();
-        if (!(await client.InitializeAsync(default)).Contains(Lifecycle)) { throw new NotSupportedException("claude:no-msg-lifecycle: the runtime did not declare " + Lifecycle); }
+        await client.InitializeAsync(default);
         lock (gate) { negotiated = true; Emit("negotiated", null, null); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
     }

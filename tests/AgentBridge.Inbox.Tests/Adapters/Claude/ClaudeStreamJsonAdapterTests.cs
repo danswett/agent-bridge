@@ -59,15 +59,15 @@ public sealed class ClaudeStreamJsonAdapterTests
         Assert.True(await claude.Silent());
     }
     [Theory]
-    [InlineData("""["interrupt_receipt_v1","msg_lifecycle_v2"]""", typeof(NotSupportedException), "claude:no-msg-lifecycle")]
+    [InlineData("error", typeof(ClaudeException), "claude:control-error")]
     [InlineData(null, typeof(TimeoutException), "claude:negotiation-timeout")]
-    public async Task Negotiation_fails_without_msg_lifecycle_v1_or_an_answer_in_time_and_nothing_is_sent_after(string? capabilities, Type error, string reason)
+    public async Task Negotiation_fails_on_an_initialize_refused_or_not_answered_in_time_and_nothing_is_sent_after(string? answer, Type error, string reason)
     {
-        adapter = new(new ClaudeClient(claude), Session) { NegotiateWithin = TimeSpan.FromMilliseconds(capabilities is null ? 100 : 30_000) };
+        adapter = new(new ClaudeClient(claude), Session) { NegotiateWithin = TimeSpan.FromMilliseconds(answer is null ? 100 : 30_000) };
         Assert.Equal((Outcome.Refused, true, "claude:not-negotiated"), await adapter.SendAsync(Env("early"), default).WaitAsync(Within) is var early ? (early.Outcome, early.ProvenNoEffect, early.Reason) : default);
         var negotiate = adapter.NegotiateAsync(default);
         var init = await claude.Next();
-        if (capabilities is not null) { claude.Answer(init, capabilities: capabilities); }
+        if (answer is not null) { claude.Answer(init, subtype: answer); }
         Assert.StartsWith(reason, (await Assert.ThrowsAsync(error, () => negotiate.WaitAsync(Within))).Message);
         Assert.Equal((Outcome.Refused, true, "claude:not-negotiated"), await adapter.SendAsync(Env("late"), default).WaitAsync(Within) is var late ? (late.Outcome, late.ProvenNoEffect, late.Reason) : default);
         Assert.True(await claude.Silent());
