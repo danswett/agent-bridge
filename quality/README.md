@@ -457,7 +457,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    Thus green CI that skipped publishing cannot erase unpaid app changes: the next main
    head builds, tests and publishes them through the existing serialized, ordered publish path.
    Missing, unreadable or non-ancestor release evidence runs the whole ring with packaging.
-   Pull requests keep cancelling a superseded run, and a run by hand its own group.
+   Pull requests keep cancelling a superseded run. A run by hand that is a release of main (`critical-release`, or
+   `release` `dev` or `train`) shares the one group `CI-release`, never cancelled in progress: a second release waits for
+   the first, and a third replaces the one waiting (docs/design/validation-rings-and-release-train.md §3.10, "One release
+   at a time"). Any other run by hand keeps its own group, and `plan` refuses it.
    Known docs/ordinary-test-only main changes also skip `product` through its plan output.
    The selector proves test-source ownership through the project graph: files linked into or
    referenced by shipped projects, embedded protocol examples, whole-ring inputs (including the
@@ -1999,9 +2002,14 @@ Failed token revocation fails the command even when posting succeeded.
 
 After a stack rebase (GitHub's "Rebase stack" or an auto-retarget), `post-receipt --pr <N>
 --head <new-head> --carry-from <old-head> --old-base <old-parent-head> --new-base <new-base>
-[--git-dir <clone>]` carries a layer's receipts when its own diff is byte-identical: the
-verbatim `git patch-id` of old-base..old-head must equal new-base..new-head, both bases
-must be ancestors of their heads, and the PR's base must be the new base now. It then
+[--git-dir <clone>]` carries a layer's receipts when its own diff is unchanged as `git patch-id
+--verbatim` sees it (which ignores hunk line numbers and blob ids, so this is not a byte-level
+comparison): the patch-id of old-base..old-head must equal new-base..new-head, both bases
+must be ancestors of their heads, and the PR's base must be the new base now. The old base
+must be what the old head was read against: a parent layer's head whose newest poster receipt
+is success in both contexts, or the fork point of the old head and the new base. Posters come
+from the clone's fetched `origin/main` merge rule, never the working tree; each git call is
+pinned (submodules, prefixes, relative paths) and killed after 60 seconds. It then
 re-posts the newest poster receipt in each context from the old head on the new head,
 with the same comment link and " (carried from <old8>)" appended. It refuses, and posts
 nothing, when any carried receipt is not success, links another PR, or the new head
