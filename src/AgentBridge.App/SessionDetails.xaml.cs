@@ -34,6 +34,9 @@ public sealed partial class SessionDetails : UserControl
 
     void Changed()
     {
+        // A confirmation open for one session never converts the next one shown here.
+        confirming = null;
+        ToHeadlessConfirm?.Hide();
         if (IsLoaded) { ReceiptMarkView.Hushed(Bindings.Update); }
     }
 
@@ -91,5 +94,15 @@ public sealed partial class SessionDetails : UserControl
     void OnEnd(object sender, RoutedEventArgs e) => Card?.End?.Press();
     async void OnSaveFleetName(object sender, RoutedEventArgs e) { if (Card?.FleetName is { } name) { await name.SaveAsync(); } }
     async void OnShowWindow(object sender, RoutedEventArgs e) { if (Card?.Window is { } window) { await window.PressAsync(); } }
+    // The session the confirmation was opened for: Convert presses only that one, and only while it is still the one shown.
+    SessionHeadlessViewModel? confirming;
+    void OnToHeadlessOpening(object sender, object e) => confirming = Card?.Headless;
+    async void OnToHeadless(object sender, RoutedEventArgs e)
+    {
+        var headless = confirming;
+        confirming = null;
+        ToHeadlessConfirm.Hide();
+        if (headless is not null && ReferenceEquals(headless, Card?.Headless)) { await headless.PressAsync(); }
+    }
     void OnResendEnd(object sender, RoutedEventArgs e) => Card?.End?.Resend();
 }
