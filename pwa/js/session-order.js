@@ -20,6 +20,9 @@ import { byActivity } from './sessions-store.js';
 import { groupOf, mergeOrder, nextCounter } from './order-merge.js';
 import { sessionStatus } from './status.js';
 import { validateGroupName } from './groups.js';
+import { arrangeRows, keyBetween, spread } from './order-rows.js';
+import { OrderRecordError, parseOrder, toMergeForm } from './order-record.js';
+import { fitOrder } from './order-writer.js';
 
 const KEY = 'agent-bridge.app.order';
 export const SORTS = Object.freeze(['yours', 'recent', 'machine']);
@@ -63,6 +66,8 @@ function read(raw) {
     groupListed: Object.assign(Object.create(null), v?.groupListed),
     groupDeviceTag: typeof v?.groupDeviceTag === 'string' && /^[0-9a-f]{32}$/.test(v.groupDeviceTag) ? v.groupDeviceTag : null,
     collapsedGroups: strings(v?.collapsedGroups).filter((id) => groupRecords.groups[id] && !groupRecords.groups[id].tombstone),
+    // A synced record written but not yet drawn (order-sync.js write, before releaseBatch).
+    staged: v?.staged && typeof v.staged === 'object' ? mergeOrder(v.staged) : null,
   };
 }
 
@@ -154,9 +159,46 @@ export class SessionOrder {
     s.groupDeviceTag ??= globalThis.crypto.randomUUID().replaceAll('-', '');
     s.groupRecords[map][key] = {
       ...(tombstone ? { tombstone: true, day: Math.floor(this.now() / 86400000) } : { value }),
-      counter: nextCounter(s.groupRecords),
+      counter: nextCounter(this.#all()),
       deviceTag: s.groupDeviceTag,
     };
+  }
+
+  // Every register this device holds, drawn or staged.
+  #all() {
+    const s = this.#state;
+    return s.staged ? mergeOrder(s.groupRecords, s.staged) : s.groupRecords;
+  }
+
+  // A person's move or pin is a row register, so it can roam (§5). The moved row, and any row in
+  // its list without one yet, get fractional keys between their neighbours in the drawn order; a
+  // list whose keys disagree with that order, or have no room left, is re-keyed whole.
+  #project(key) {
+    const s = this.#state;
+    const list = (s.pinned.includes(key) ? s.pinned : s.order).filter((k) => !k.startsWith('\n'));
+    if (!list.includes(key)) { return; }
+    const all = this.#all();
+    const pinned = s.pinned.includes(key);
+    const keys = list.map((k) => {
+      const r = all.rows[k];
+      return k !== key && r && !r.tombstone && (r.value?.pinned === true) === pinned ? String(r.value?.key) : null;
+    });
+    const write = (k, f) => this.#writeGroup('rows', k, { key: f, pinned });
+    const fresh = [];
+    let lo = '';
+    for (let i = 0; i < list.length; i += 1) {
+      if (keys[i] !== null) {
+        if (keys[i] <= lo) { fresh.length = 0; break; }
+        lo = keys[i];
+        continue;
+      }
+      const f = keyBetween(lo, keys.slice(i + 1).find((x) => x !== null) ?? null);
+      if (f === null) { fresh.length = 0; break; }
+      fresh.push([list[i], f]);
+      lo = f;
+    }
+    if (fresh.length) { for (const [k, f] of fresh) { write(k, f); } return; }
+    spread(list.length).forEach((f, i) => write(list[i], f));
   }
 
   createGroup(name) {
@@ -181,7 +223,7 @@ export class SessionOrder {
     this.#writeGroup('membership', key, id);
     if (id === null) { delete this.#state.groupListed[key]; }
     else { this.#state.groupListed[key] = this.now(); }
-    if (!this.isPinned(key)) { this.#drop(key); this.#state.order.unshift(key); }
+    if (!this.isPinned(key)) { this.#drop(key); this.#state.order.unshift(key); this.#project(key); }
     this.#save();
   }
 
@@ -372,6 +414,7 @@ export class SessionOrder {
     const list = s.pinned.includes(target) ? s.pinned : s.order;
     const at = list.indexOf(target);
     list.splice(at < 0 ? list.length : after ? at + 1 : at, 0, key);
+    this.#project(key);
     this.#save();
   }
 
@@ -387,6 +430,7 @@ export class SessionOrder {
     if (this.isPinned(key) === pinned) { return; }
     this.#drop(key);
     if (pinned) { this.#state.pinned.push(key); } else { this.#state.order.unshift(key); }
+    this.#project(key);
     this.#save();
   }
 
@@ -435,6 +479,42 @@ export class SessionOrder {
 
   // The account went: its ended sessions go with it.
   clearEnded() { this.#ended = []; }
+
+  // The order store order-sync.js reconciles (session-order-roaming.md §7). read() is this
+  // device's registers, drawn and staged, as a canonical S2 record; write() stages a merged
+  // record without changing the list; applyBatch() draws it. Registers only grow by merge, so
+  // a local edit made while a record is staged survives the batch.
+  syncStore({ nowDay = () => Math.floor(this.now() / 86400000) } = {}) {
+    const s = this.#state;
+    const kept = () => { if (!this.#usable) { throw new OrderRecordError('unavailable'); } };
+    return Object.freeze({
+      read: () => {
+        const all = this.#all();
+        const pick = (map) => Object.fromEntries(Object.entries(map).filter(([k]) => !k.startsWith('\n')));
+        const fit = fitOrder({ rows: pick(all.rows), membership: pick(all.membership), groups: all.groups }, { nowDay: nowDay() });
+        if (fit.text === null) { throw new OrderRecordError(fit.reason); }
+        return fit.text;
+      },
+      write: (text) => {
+        kept();
+        s.staged = mergeOrder(s.staged, toMergeForm(parseOrder(text)));
+        this.#save();
+        kept();
+      },
+      applyBatch: (text) => {
+        kept();
+        const remote = toMergeForm(parseOrder(text));
+        s.groupRecords = mergeOrder(mergeOrder(s.groupRecords, s.staged), remote);
+        s.staged = null;
+        const lists = arrangeRows(s.groupRecords, { pinned: s.pinned, order: s.order });
+        s.pinned = lists.pinned;
+        s.order = lists.order;
+        const live = (id) => s.groupRecords.groups[id] && !s.groupRecords.groups[id].tombstone;
+        s.collapsedGroups = s.collapsedGroups.filter(live);
+        this.#save();
+      },
+    });
+  }
 
   #tellPins() {
     const now = JSON.stringify(this.#state.pinned);
