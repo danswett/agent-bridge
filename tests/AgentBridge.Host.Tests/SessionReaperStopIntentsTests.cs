@@ -40,6 +40,20 @@ public sealed class SessionReaperStopIntentsTests
             AgentBridge.Protocol.ProtocolJson.Options)));
     }
 
+    // A stop refused before its target was bound records the caller's request UUID as the target: a caller that picks another
+    // session's id as its request must not publish that session as reserved over its real latest intent.
+    [Fact]
+    public void An_unbound_refusal_naming_another_session_as_its_request_publishes_nothing_for_it()
+    {
+        var operation = Guid.NewGuid();
+        var forged = StopOf(Guid.NewGuid(), 3, "terminal", "refused") with { Request = Target };
+        var history = new SessionReaperStopHistory([StopOf(operation, 1, "intent", "attempted"), StopOf(operation, 2, "terminal", "ended"), forged], true, 0, false);
+        var intent = SessionReaperStopIntents.Project(() => history, () => 0, Now)![Target];
+        Assert.Equal(("ended", operation.ToString("D"), 2L), (intent.State, intent.Id, intent.Revision));
+        Assert.Empty(SessionReaperStopIntents.Project(() => new([forged], true, 0, false), () => 0, Now)!);
+        Assert.Equal([Target], Read(new([forged], true, 0, false)));
+    }
+
     [Fact]
     public void The_projection_is_unknown_when_the_journal_is_and_empty_when_no_stop_was_recorded()
     {
