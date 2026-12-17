@@ -16,7 +16,7 @@ public sealed record HostReply(Receipt? Receipt, long Revision = 0, string? Refu
 //   StartAsync runs once and external dispatch waits for Running, so at start every persisted claim not in this incarnation's in-process live
 //   set belongs to a previous incarnation and becomes reason "reconciling:host-restart";
 // - only a declared DurableIngestionQuery is asked, for reconciling claims and retained admitted progress; Evidence(state) settles forward only,
-//   ProvenNoEffect clears a queued claim for one redispatch, anything else (or no declaration) leaves it reconciling with its body, never resent;
+//   ProvenNoEffect clears a queued or cancel-requested claim for one redispatch, anything else (or no declaration) leaves it reconciling with its body, never resent;
 // - a proven no-effect refusal is retried at most MaxNoEffectRetries times, then held visibly ("held: ...") in custody for withdrawal, since
 //   §1/§3 give no terminal for a refusal; dispatch stops early with an explicit revision-limit hold so the terminal revision always remains;
 // - "pending: host-updating" is reported, with retryAfter, outside Running (Starting, Quiescing) for the in-process phase clock only, and
@@ -228,7 +228,7 @@ public sealed class InboxHost : IDisposable
         try { q = await adapter.QueryOutcomeAsync(id, ct); }
         catch (Exception error) when (error is not OutOfMemoryException) { return false; }
         var next = q is { Outcome: Outcome.Evidence, State: { } state } ? Forward(r, state)
-            : q.ProvenNoEffect && r.State == Queued ? new Receipt(Queued) : null;
+            : q.ProvenNoEffect && r.State is Queued or CancelRequested ? new Receipt(r.State) : null;
         if (next is not null) { store.Transition(id, revision, next, q.ProvenNoEffect); }
         return true;
     }
