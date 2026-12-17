@@ -6,8 +6,6 @@ import Foundation
 /// offer seats (nil), keeps the holders as they were.
 @MainActor
 public final class RoleSeatReads {
-    public static let delay = Duration.seconds(1)
-
     private let delay: Duration
     private let read: @MainActor () async throws -> [String: String]?
     private let apply: @MainActor ([String: String]) -> Void
@@ -15,7 +13,7 @@ public final class RoleSeatReads {
     private var due = false
 
     /// read: the relay's seat read, session id to role id. apply: what takes the holders read.
-    public init(delay: Duration = RoleSeatReads.delay,
+    public init(delay: Duration = .seconds(1),
                 read: @escaping @MainActor () async throws -> [String: String]?,
                 apply: @escaping @MainActor ([String: String]) -> Void)
     {
