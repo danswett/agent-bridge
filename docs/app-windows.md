@@ -197,8 +197,8 @@ A cycle is either code (`0x802B0014`, or `0x88000FA8` from a queued callback's l
 that a cycle was seen even when a later error replaces its recorded crash, so a run that dies afterwards, in another
 exception or a CoreMessaging fail-fast, still resets the next start. The first cycle in a run also places the window
 at the first start's size on its display, once, from a low-priority callback (the owner's desktop P0, Dec 14).
-Every cycle also asks, from one low-priority callback, for the whole window to be measured and arranged again: a
-cycle abandons its layout pass, and a window resized in it could keep drawing only its earlier top-left part (#7529).
+The first three cycles of a run also ask, from one low-priority callback, for the whole window to be measured and arranged again: a
+cycle abandons its layout pass, and a window resized in it could keep drawing only its earlier top-left part (#7529); never more, so a cycle that recurs cannot keep handing the guard new passes to fail in.
 An exception leaving any other `DispatcherQueue` callback ends the process the same way, as `0xC000027B` in
 `CoreMessagingXP.dll` ([WinUI issue 8940](https://github.com/microsoft/microsoft-ui-xaml/issues/8940)), and a cycle
 anywhere in the window can throw from any explicit `UpdateLayout`. So await continuations and `async void` failures
@@ -226,9 +226,11 @@ Sent person-message bubbles recognise host-staged attachment references, includi
 turns. Images available on a local disk show thumbnails that open a named image viewer;
 missing, oversized and non-image attachments keep filename chips without exposing paths.
 No remote paths are probed and no bytes are fetched. Chips for what is not an image on a local
-disk now are drawn with the message's words; only image boxes, sized from their headers, are
-added after the bubble is loaded, never in `Loaded` itself, and a bubble unloaded and loaded again
-keeps its drawing. Rebuilding it in `Loaded` changed rows' heights inside the layout tick, the likely
+disk now are drawn with the message's words. Image boxes, sized from their headers, are added after
+the bubble is loaded, never in `Loaded` itself, and so is the chip for an image found oversized or
+unreadable only then (a known late change of height, removed by the fixed boxes of
+the sent-image thumbnails design, #8052). A bubble unloaded and loaded again keeps
+its drawing. Rebuilding it in `Loaded` changed rows' heights inside the layout tick, the likely
 reason a virtualised history never settled (`0x802B0014`, #7529). Preview reads are limited to 32 MiB
 and 16 million pixels.
 
@@ -561,7 +563,9 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
   process just after the run can still be cleared by it as older. The app runs one Start or
   Stop at a time: a Stop cancels a Start that is under way or waiting before
   it writes its marker, so the Start pressed at launch never starts a launcher after a Stop
-  pressed meanwhile, and a Start asked for after a Stop runs once that Stop is done (#478). A
+  pressed meanwhile, and a Start asked for after a Stop runs once that Stop is done (#478). The
+  Start at launch waits for the sign-in setup off the UI thread, but counts as asked for at
+  launch: a Stop that finished meanwhile cancels it too (#7703 P25). A
   launcher looks for the marker again
   before every start of the host, once its record is held, so a Stop that came just after it
   cleared the last one is honoured even when the app could not find it yet.   Every host the launcher
