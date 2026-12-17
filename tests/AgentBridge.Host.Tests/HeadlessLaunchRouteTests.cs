@@ -92,6 +92,66 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
 
     const string Session = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 
+    sealed class Converting : IHeadlessLauncher
+    {
+        public bool Composed => true;
+        public readonly List<HeadlessSuspended> Adopted = [];
+        public readonly List<(HeadlessStart Start, string Session)> Resumed = [];
+        public string? AdoptAnswer, ResumeAnswer;
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
+        public string? Adopt(HeadlessSuspended s) { Adopted.Add(s); return AdoptAnswer; }
+        public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) { Resumed.Add((start, session)); return Task.FromResult(ResumeAnswer); }
+    }
+
+    // Convert to headless: a typed session is resumed by a keeper in its own folder, with its model, Allow all only as asked, at the depth
+    // it keeps (unknown, so 1). Nothing reaches its console unless headless and launching are on and the account passes; the exit adopts it; a console that stays is not resumed.
+    [Theory]
+    [InlineData("resumed", null)]
+    [InlineData("account", "no premium interactions left")]
+    [InlineData("off", "headless-unavailable")]
+    [InlineData("disabled", "kill-switch")]
+    [InlineData("stays", "console-did-not-exit")]
+    [InlineData("not-adopted", "its console exited but it was not adopted (backpressure: launches); resume it at the machine")]
+    [InlineData("resume-fails", "its keeper ended without loading the session")]
+    [InlineData("held-at-load", "its console exited but another process may hold it (other-holder); resume it at the machine")]
+    public async Task A_typed_session_converts_to_headless_through_its_console_exit_and_a_resume(string how, string? expected)
+    {
+        const string Typed = "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e";
+        var events = f.CopilotSession(Typed, 7200, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+        Resumable(Typed, app, "typed");
+        Fixture.Append(events, Copilot.Event("session.start", new { sessionId = Typed, selectedModel = "gpt-6.1-sol" }, 0));
+        f.Processes.Run(AgentKind.Copilot, 7200, "copilot", DateTimeOffset.UtcNow);
+        await source.RefreshAsync();
+        Assert.Equal(app, source.Get(Typed)?.Cwd);
+        var converting = new Converting { AdoptAnswer = how == "not-adopted" ? "backpressure: launches" : null, ResumeAnswer = how == "resume-fails" ? expected : null };
+        var launcher = Launcher(how == "disabled" ? Config(c => c with { Enabled = false }) : Config(), headless: converting, headlessOn: () => how != "off",
+            account: new Account(how == "account" ? LaunchAccount.Refuse("no premium interactions left") : LaunchAccount.Allowed("fake-pat-headless")));
+        var exits = new List<Guid>();
+
+        var result = await launcher.ToHeadlessAsync(Typed, allowAll: false, (key, adopt) =>
+        {
+            exits.Add(key);
+            if (how == "stays") { return Task.FromResult(new HeadlessExit(false, "console-did-not-exit")); }
+            f.Processes.Exit(AgentKind.Copilot, 7200);
+            // A runtime that resumed it after the exit check is fenced off from the keeper's load.
+            if (how == "held-at-load") { f.Processes.Run(AgentKind.Copilot, 7300, $"copilot --session-id {Typed}", DateTimeOffset.UtcNow); }
+            return Task.FromResult(new HeadlessExit(true, adopt()));
+        }, CancellationToken.None);
+
+        Assert.Equal(expected, result);
+        Assert.Equal(how is "account" or "off" or "disabled" ? 0 : 1, exits.Count);
+        Assert.Equal(how is "account" or "off" or "disabled" or "stays" ? 0 : 1, converting.Adopted.Count);
+        if (converting.Adopted is [var adopted]) { Assert.Equal(new HeadlessSuspended(exits[0], Typed, app, "gpt-6.1-sol", false, 1), adopted); }
+        var resumes = how is "resumed" or "resume-fails" ? 1 : 0;
+        Assert.Equal(resumes, converting.Resumed.Count);
+        if (converting.Resumed is [var (start, session)])
+        {
+            Assert.Equal((exits[0], Typed, app, "gpt-6.1-sol", false, 1), (start.Key, session, start.Directory, start.Model, start.AllowAll, start.Depth));
+            Assert.Equal("fake-pat-headless", start.Environment["COPILOT_GITHUB_TOKEN"]);
+        }
+        Assert.Empty(starter.Specs);
+    }
+
     // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
     sealed class Playing(Fixture f) : IHeadlessLauncher
     {
@@ -159,6 +219,48 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.True(reread.Unfinished(console));
     }
 
+    // #7424 (#7333 P2): a restart while a keeper negotiates ACP (registered, its session not named yet) does not give its launch up: the keeper
+    // reconnects (#7353) and names it, and the record is followed until then and bound. A keeper that is gone is given up as before.
+    sealed class NamingLater(Playing inner) : IHeadlessLauncher
+    {
+        public volatile string? Name;
+        public volatile bool Alive = true;
+        public bool Composed => true;
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => inner.LaunchAsync(start, ct);
+        public string? Named(Guid key) => Name;
+        public bool KeeperAlive(Guid key) => Alive;
+        public bool Owns(Guid key, SessionProcess process) => inner.Owns(key, process);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task At_host_start_an_unnamed_launch_whose_keeper_still_runs_is_followed_until_it_names(bool alive)
+    {
+        var key = Guid.NewGuid();
+        new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).Preparing(key, "", "fleet", headless: true);
+        f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+        f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
+        var later = new NamingLater(new Playing(f)) { Alive = alive };
+        var launcher = Launcher(Config(), headless: later, follow: TimeSpan.FromSeconds(30));
+
+        launcher.RecoverHeadless();
+        await Task.Delay(200);
+        later.Name = Session;
+
+        if (alive)
+        {
+            Assert.True(SpinWait.SpinUntil(() => logged.Any(l => l.Contains("recovered after a restart")), TimeSpan.FromSeconds(10)), string.Join(" | ", logged));
+            Assert.True(launcher.LaunchedSession(Session, source.ProcessOf(Session)));
+        }
+        else
+        {
+            Assert.True(SpinWait.SpinUntil(() => logged.Any(l => l.Contains("named no session")), TimeSpan.FromSeconds(10)), string.Join(" | ", logged));
+            await Task.Delay(300);
+            Assert.DoesNotContain(logged, l => l.Contains("recovered after a restart"));
+        }
+    }
+
     // H2 (Eng ruling, Dec 14): the session's agent credential is issued before the keeper starts (one per launch under the launch's
     // provisional session), bound to the keeper at spawn, named on the keeper's commit, or given up with the launch. Activation (owner,
     // pilot Dec 14): it reaches the keeper by its environment, which Copilot and its agent-bridge MCP server inherit, so the session can send.
@@ -167,6 +269,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public readonly List<string> Calls = [];
         // Naming saves that fail (the credential store cannot be written for a moment) before one succeeds.
         public int FailNames;
+        // A naming that throws something no store failure does (a bug): logged and given up, never left unobserved.
+        public bool NameBug;
         public string? Prepare(string session, string launchId, int depth = 1) { Calls.Add("prepare (console)"); return "console-token"; }
         public string? PrepareHeadless(string provisional, string launchId, int depth) { Calls.Add($"prepare {provisional} {launchId} {depth}"); return "issued-token"; }
         public void Bind(string launchId, int processId, DateTimeOffset startedAt) => Calls.Add($"bind {launchId} {processId}");
@@ -174,10 +278,12 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public bool NameLaunched(string provisional, string session)
         {
             lock (Calls) { Calls.Add($"name {provisional} {session}"); }
+            if (NameBug) { throw new NullReferenceException("naming bug"); }
             if (Interlocked.Decrement(ref FailNames) >= 0) { throw new IOException("credential store busy"); }
             return true;
         }
         public void AbandonUnnamed(string provisional) => Calls.Add($"unnamed {provisional}");
+        public void RevokeLaunch(string launchId, string why) { lock (Calls) { Calls.Add($"revoke {launchId}"); } }
     }
 
     [Theory]
@@ -189,10 +295,10 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var issued = new Issued();
         var request = Request();
         var key = LaunchService.Provisional(Guid.Parse(request.Request));
-        var result = await Launcher(Config(), headless: playing, credentials: issued).LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
+        var result = await Launcher(Config(), headless: playing, credentials: issued, agentsOn: () => true).LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
         var start = Assert.Single(playing.Seen);
         Assert.Equal("issued-token", start.Environment[Launchers.TokenVariable]);
-        Assert.Equal(how == "started" ? [$"prepare {key} {key} 1", $"bind {key} 7000", $"name {key} {Session}"] : [$"prepare {key} {key} 1", $"unnamed {key}"], issued.Calls);
+        Assert.Equal(how == "started" ? [$"prepare {key} {key} 1", $"bind {key} 7000", $"name {key} {Session}"] : [$"prepare {key} {key} 1", $"revoke {key}"], issued.Calls);
         // Eng's #7509 (1): the token never reaches the request, its prompt (the ACP prompt, so the transcript), the launch's answer (its
         // receipt) or the host's log.
         Assert.DoesNotContain("issued-token", System.Text.Json.JsonSerializer.Serialize(start.Request));
@@ -208,7 +314,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     {
         var playing = new Playing(f);
         var issued = new Issued { FailNames = 1 }; // the fixture's frozen clock fires only the first (100 ms) back-off
-        var result = await Launcher(Config(), headless: playing, credentials: issued).LaunchWorkerAuditedAsync(Request(), "agent:worker", _ => _ => { }, () => null);
+        var result = await Launcher(Config(), headless: playing, credentials: issued, agentsOn: () => true).LaunchWorkerAuditedAsync(Request(), "agent:worker", _ => _ => { }, () => null);
         Assert.Equal(LaunchOutcome.Started, result.Outcome);
         for (var i = 0; i < 200 && Names() < 2; i++) { await Task.Delay(25); }
         Assert.Equal(2, Names());
@@ -218,16 +324,45 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // Eng's #7509 (4): with agents.enabled off on this host, a headless launch mints no agent credential (the session still starts, as a
-    // console launch's session would, with no token).
-    [Fact]
-    public async Task With_agents_off_a_headless_launch_mints_no_credential()
+    // console launch's session would, with no token). #7424 (#7509 P3): nor does a host with no agents switch wired (fails closed).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task With_agents_off_a_headless_launch_mints_no_credential(bool unwired)
     {
         var playing = new Playing(f);
         var issued = new Issued();
-        var result = await Launcher(Config(), headless: playing, credentials: issued, agentsOn: () => false).LaunchAsync(Request(), "phone");
+        var result = await Launcher(Config(), headless: playing, credentials: issued, agentsOn: unwired ? null : () => false).LaunchAsync(Request(), "phone");
         Assert.Equal(LaunchOutcome.Started, result.Outcome);
         Assert.DoesNotContain(issued.Calls, c => c.StartsWith("prepare", StringComparison.Ordinal));
         Assert.Null(Assert.Single(playing.Seen).Environment.GetValueOrDefault(Launchers.TokenVariable));
+    }
+
+    // #7424 (#7337 P2): a session the keeper named but that is never seen registering is given up, and its credential, named by then, is
+    // revoked with it rather than left valid for days (an unnamed-only give-up finds nothing to drop once it is named).
+    [Fact]
+    public async Task A_named_credential_whose_session_is_never_seen_registering_is_revoked()
+    {
+        var playing = new Playing(f) { OwnsIt = false };
+        var issued = new Issued();
+        var request = Request();
+        var key = LaunchService.Provisional(Guid.Parse(request.Request));
+        var result = await Launcher(Config(), headless: playing, credentials: issued, follow: TimeSpan.FromMilliseconds(300), agentsOn: () => true)
+            .LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
+
+        Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
+        lock (issued.Calls) { Assert.Contains($"revoke {key}", issued.Calls); }
+    }
+
+    // #7424 (#7509 P3): the naming retry runs unawaited; an exception it does not expect is logged and ends it, never left unobserved.
+    [Fact]
+    public async Task A_naming_that_throws_unexpectedly_is_logged_not_left_unobserved()
+    {
+        var issued = new Issued { NameBug = true };
+        var result = await Launcher(Config(), headless: new Playing(f), credentials: issued, agentsOn: () => true)
+            .LaunchWorkerAuditedAsync(Request(), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        Assert.True(SpinWait.SpinUntil(() => logged.Any(l => l.Contains("could not be named") && l.Contains(nameof(NullReferenceException))), TimeSpan.FromSeconds(10)));
     }
 
     sealed class Recovering(Playing inner, Guid named) : IHeadlessLauncher

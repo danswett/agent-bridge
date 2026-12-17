@@ -110,21 +110,23 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             || (data.TryGetProperty("text", out var t) ? t.ValueKind != JsonValueKind.String || (text = t.GetString()) is null || text.Length > MaxText : !data.TryGetProperty("blob", out blobValue))
             || !data.TryGetProperty("signPoint", out var p) || p.ValueKind != JsonValueKind.String
             || !Codec.TryBase64Url(e.GetString()!, out var bytes) || !Codec.TryBase64Url(p.GetString()!, out var signPoint)) { return Refuse(Malformed); }
+        // Agent attachments (S1): the files the message names, bound into what the envelope signs.
+        if (LiteAttachments.Read(data) is not { } files) { return Refuse(Malformed); }
         try { envelope = Envelope.Parse(bytes); }
         catch (EnvelopeException x) { return Refuse(x.Code, cause: LiteRefusalCause.Envelope); }
 
         var probe = envelope.Body.Action == LiteProfile.ReceiptAction;
-        if (probe && text is not "") { return Refuse(Malformed, envelope.Body.Request); }
+        if (probe && (text is not "" || files.Count != 0)) { return Refuse(Malformed, envelope.Body.Request); }
         // From here a long send's refusal names its request: a sender reads plain malformed with no request id as an older receiver
         // that refused a request without text.
         LongBlob? blob = null;
-        if (text is null && (blob = LongBlob.Read(blobValue)) is null) { return Refuse(BlobMalformed, envelope.Body.Request); }
+        if (text is null && ((blob = LongBlob.Read(blobValue)) is null || files.Count != 0)) { return Refuse(BlobMalformed, envelope.Body.Request); }
         VerifiedEnvelope verified; try
         {
             var now = time.GetUtcNow().ToUnixTimeSeconds();
             verified = probe ? LiteProfile.CheckReceipt(envelope, signPoint, channel.Account, now)
                 : blob is not null ? LiteProfile.CheckHashed(envelope, signPoint, channel.Account, blob.Sha256, now)
-                : LiteProfile.Check(envelope, signPoint, channel.Account, Encoding.UTF8.GetBytes(text!), now);
+                : LiteProfile.Check(envelope, signPoint, channel.Account, LiteAttachments.Bind(text!, files), now);
         }
         catch (EnvelopeException x) { return Refuse(x.Code, cause: LiteRefusalCause.Envelope); }
         // When the sender first asked to send (#4435): additive, optional and unsigned, so it only orders and prints, never authorizes, expires or
@@ -219,7 +221,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
                 LastBlobWork = RunJob(verified, fetch, key, generation, job!, saved!);
                 return Stopped(queued);
             }
-            result = replay ? await query!.QueryAsync(verified, text!, ct) : await deliver.DeliverAsync(verified, text!, ct);
+            result = replay ? await query!.QueryAsync(verified, text!, files, ct) : await deliver.DeliverAsync(verified, text!, files, ct);
         }
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } throw; }

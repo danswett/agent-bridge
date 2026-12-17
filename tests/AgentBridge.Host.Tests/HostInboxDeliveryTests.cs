@@ -13,13 +13,19 @@ using Xunit;
 public sealed class HostInboxDeliveryTests : IDisposable
 {
     readonly string root = Path.Combine(AppContext.BaseDirectory, "host-inbox-delivery-tests", Guid.NewGuid().ToString("N"));
+    // Under temp, as every other staging test's: PrivateFolder narrows it to this user, which failed in a hosted runner's checkout (main, Dec 15).
+    readonly string staging = Path.Combine(Path.GetTempPath(), "abhid-" + Guid.NewGuid().ToString("N"));
     readonly List<string> woken = [];
     readonly List<string> logged = [];
     DateTimeOffset now = new(2026, 12, 14, 3, 0, 0, TimeSpan.Zero);
     string? account = "acct";
     string? readOnly;
 
-    public void Dispose() { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
+    public void Dispose()
+    {
+        if (Directory.Exists(root)) { Directory.Delete(root, true); }
+        if (Directory.Exists(staging)) { Directory.Delete(staging, true); }
+    }
 
     HostInboxDelivery Open(HostInbox inbox, params string[] owned)
     {
@@ -156,7 +162,7 @@ public sealed class HostInboxDeliveryTests : IDisposable
     public async Task A_replys_attachments_are_staged_and_named_in_its_append_and_a_retry_is_the_same_operation()
     {
         using var inbox = new HostInbox(root, () => account, () => now);
-        using var files = new AttachmentStore(new AttachmentOptions { StagingRoot = Path.Combine(root, "staging") }, sweep: false);
+        using var files = new AttachmentStore(new AttachmentOptions { StagingRoot = staging }, sweep: false);
         var delivery = Open(inbox, "s1");
         var png = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3 };
         var id = Upload(files, png, "phone", "Screen Shot.png");
@@ -172,7 +178,7 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(used, "phone", default)).Outcome);
         Assert.Equal(new ReplyResult(AnswerOutcome.Refused, "identity-conflict"), await delivery.ReplyAsync(reply with { Request = used.Request }, "phone", default));
         Assert.Equal(1, files.Count);
-        Assert.Empty(Directory.GetFiles(Path.Combine(root, "staging")));
+        Assert.Empty(Directory.GetFiles(staging));
 
         Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(reply, "phone", default)).Outcome);
         Assert.Equal(0, files.Count);
@@ -187,6 +193,37 @@ public sealed class HostInboxDeliveryTests : IDisposable
         // A retry (the reply's result was lost) reuses the staged files; the attachment itself went with the first.
         Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(reply, "phone", default)).Outcome);
         Assert.Equal(2, inbox.OrCreate()!.Outbox(0).Select(o => o.Op).Distinct().Count());
+    }
+
+    // Agent attachments (S1): files an agent's send put in the store, under the peer LiteDeliver names that agent by, reach its mail as an
+    // owner's uploads reach a reply.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task An_agents_files_put_for_its_send_are_staged_in_the_mail_to_a_headless_session()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var files = new AttachmentStore(new AttachmentOptions { StagingRoot = staging }, sweep: false);
+        var delivery = Open(inbox, "s1");
+        delivery.Attachments = files;
+        var source = Path.Combine(root, "report.txt");
+        File.WriteAllText(source, "the numbers");
+        var peer = AgentBridge.Host.Lite.LiteAttachments.Peer("machine-a", "agent_bridge_0123456789abcdef");
+        var key = new byte[32];
+        var request = Guid.NewGuid().ToString("D");
+        var put = await AgentBridge.Host.Lite.LiteAttachments.PutAsync(files, peer, [source], default, request, key);
+        var mail = Reply() with { Request = request, Text = "see the report", Attachments = [.. put.Select(f => new AttachmentRef { Id = f.Id })] };
+
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(mail, peer, default)).Outcome);
+
+        var body = InboxPrompt.Decode(inbox.OrCreate()!.Load(Guid.Parse(mail.Request))!.Fields.Payload.Span)!;
+        var file = Assert.Single(body.Files);
+        Assert.Equal(("report.txt", "the numbers"), (file.Name, File.ReadAllText(file.Path)));
+        Assert.Equal(0, files.Count);
+
+        // A retry of the same send (its answer was lost) puts the same files under the same ids, and is the same mail, not a conflict.
+        var again = await AgentBridge.Host.Lite.LiteAttachments.PutAsync(files, peer, [source], default, request, key);
+        Assert.Equal(put, again);
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(mail, peer, default)).Outcome);
+        Assert.Single(inbox.OrCreate()!.Outbox(0).Select(o => o.Op).Distinct());
     }
 
     static string Upload(AttachmentStore files, byte[] bytes, string peer, string name)

@@ -113,6 +113,7 @@ public static partial class LiteAgentSend
             { throw new ArgumentException("refused: badRoleSeat: a role seat needs the holder's full sessionId for this session; nothing was sent"); }
             seat = new RoleSeatPut(seatId, epoch, holder);
         }
+        var files = Files(data);
         // This local audit attempt id remains distinct from the caller's optional relay request id.
         var attempt = new AgentAuditEntry("out", Guid.NewGuid().ToString("D"), credentials.PrincipalOf(caller),
             caller.Chain, Op, $"{machine}/{session}", "attempted");
@@ -135,7 +136,7 @@ public static partial class LiteAgentSend
         // node, which the relay admits as the holder's routed node; the audit and any reply marker are bound as before.
         var target = seat is null ? FleetSessionId.ForNode(addressee, session) ?? session : session;
         LiteOutcome outcome;
-        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, target, text, sentAt, priority.Priority, priority.Reason, request, priority.Topic, replyTo) { Seat = seat, LongText = longText }, ct); }
+        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, target, text, sentAt, priority.Priority, priority.Reason, request, priority.Topic, replyTo) { Seat = seat, Files = files, LongText = longText }, ct); }
         catch (Exception)
         {
             AppendTerminal("unconfirmed");
@@ -242,6 +243,16 @@ public static partial class LiteAgentSend
 
     [GeneratedRegex(@"^agent_bridge_[0-9a-f]{16}\z")]
     private static partial Regex SessionPattern();
+
+    // Agent attachments (S1, LiteAttachments): full paths of files on this machine, read by the host when it sends. Absent or null is none.
+    static IReadOnlyList<string> Files(JsonElement data)
+    {
+        if (!data.TryGetProperty("attachments", out var list) || list.ValueKind == JsonValueKind.Null) { return []; }
+        if (list.ValueKind != JsonValueKind.Array || list.GetArrayLength() > AttachmentLimits.PerReply
+            || list.EnumerateArray().Any(p => p.ValueKind != JsonValueKind.String || p.GetString() is not { Length: > 0 } path || !Path.IsPathFullyQualified(path)))
+        { throw new ArgumentException($"refused: badAttachments: attachments are at most {AttachmentLimits.PerReply} full paths to files; nothing was sent"); }
+        return [.. list.EnumerateArray().Select(p => p.GetString()!)];
+    }
 
     [GeneratedRegex(@"^[0-9a-f]{32}\z")]
     private static partial Regex LongNamePattern();
