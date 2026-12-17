@@ -83,7 +83,8 @@ using AgentBridge.Transport;
 // point elsewhere. Nothing under them is ever written. sign-in, serve and whoami take
 // --profile <name> (default "default"): the device key, account and push subscriptions
 // live in the product's own folder (Identity.DefaultRoot), never agent-ha-bridge's. --relay
-// defaults to AGENT_BRIDGE_RELAY, then to the relay the profile signed in to.
+// defaults to AGENT_BRIDGE_RELAY, then to the relay the profile signed in to; a serving host
+// with an account connects only to the relay that issued it (HostRelayChoice).
 
 // The dedicated console's bootstrap never opens a profile or starts a serving host.
 if (args is ["--session-console", var consolePipe] && OperatingSystem.IsWindows())
@@ -1037,6 +1038,7 @@ async Task<int> ServeAsync(HostHandover handover)
         SignInDevices = self => PersonDevices.View(personRoster, rosterAccount(), self),
         Manage = manage,
         Diagnostics = diagnostics,
+        Thumbnails = OperatingSystem.IsWindows() && attachments is { } staged ? new AttachmentThumbnails(staged.StagingRoot, new WicThumbnailCodec(), Log) : null,
         LiteReceiver = new AgentBridge.Host.Lite.LiteReceiver(liteMode, liteDeliver, log: Log)
         { ClaimReply = (reply, marker, replay) => replyMarkers.Claim(marker, reply, source.ProcessOf, replay),
             AuthenticatedActivity = recentFleetActivity.Observe },
@@ -1074,8 +1076,13 @@ async Task<int> ServeAsync(HostHandover handover)
     // The relay that issued the account in use: a sign-in during this run (the app's, or the
     // CLI's in another process) decides it, over --relay and AGENT_BRIDGE_RELAY, so a token
     // is never sent to a relay other than the one that gave it.
-    Uri? signedInRelay = null;
+    // At start too (#7608, one VM's 4001 after the 14021 update): the account read at start goes with the relay it was saved with,
+    // read together once, so --relay or AGENT_BRIDGE_RELAY never takes its token elsewhere (HostRelayChoice).
+    Uri? signedInRelay = HostRelayChoice.AccountRelay(identity.Account is not null, () => SavedRelay(identity));
     Uri? ServeRelay() => signedInRelay ?? RelayUri(identity);
+    if (signedInRelay is { } issuedBy && (Option("--relay") ?? Environment.GetEnvironmentVariable("AGENT_BRIDGE_RELAY")) is { Length: > 0 } configured
+        && Uri.TryCreate(configured, UriKind.Absolute, out var configuredRelay) && configuredRelay != issuedBy)
+    { Log($"this profile's account is from {issuedBy.Host}; {configuredRelay.Host} (--relay or AGENT_BRIDGE_RELAY) is not used with it"); }
     // The account with the relay that issued it, replaced whole after each sign-in, so the app
     // reading it (host.relay.account) never gets a new token with the old relay's address.
     RelayAccount? credential = null;
@@ -1258,6 +1265,8 @@ async Task<int> ServeAsync(HostHandover handover)
     fleetPublication.Changed += control.Refresh;
     // The roster changing changes who the app's Settings lists (#972).
     personRoster.Changed += control.Refresh;
+    // An inbox store fault raised or cleared (#7788) changes the Settings host line.
+    hostInbox.Changed += control.Refresh;
     LocalServer? local = null;
     var liteLink = new AgentBridge.Host.Lite.RelayLiteLink(service.LiteReceiver, identity.Key.Public, () => identity.Account?.AccountId ?? "");
     // Both readers count into one accumulator, so RosterStats sees every roster read once.
@@ -1384,7 +1393,8 @@ async Task<int> ServeAsync(HostHandover handover)
             keeperRegister: new KeeperRegisterOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Registration,
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
-                committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))), meter: hostMeter, loadReads: machineLoads)), Log); }
+                committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))),
+            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel))), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);
@@ -1427,6 +1437,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var hostVersion = HostVersion();
     diagnosticsJournal.Record(JournalEvents.HostStarted(hostVersion));
     var backoff = new ReconnectBackoff();
+    // Refused tokens in a row, for HostRelayChoice.RefusedRetry.
+    var refusals = 0;
     var reconnects = 0;
     var since = Stopwatch.StartNew();
     var attempt = new Stopwatch();
@@ -1523,6 +1535,7 @@ async Task<int> ServeAsync(HostHandover handover)
             Log($"connected as {relay.Login} on {relayUri.Host}{(reconnects > 0 ? $", reconnect {reconnects}" : "")}");
             control.SetRelay(RelayState.Connected, $"as {relay.Login}");
             backoff.Reset();
+            refusals = 0;
             // security.roster: off reads, verifies and logs once; observe keeps the pinned reader fed, read-only.
             _ = Task.Run(() => rosterObserve.ConnectedAsync(relay.GetRosterAsync, relay.AccountId, relay.Completion, current.Token));
             since.Restart();
@@ -1584,9 +1597,10 @@ async Task<int> ServeAsync(HostHandover handover)
         catch (RelayRefusedException e) when (e.Code is CloseCodes.AuthFailed or CloseCodes.ProofFailed)
         {
             diagnosticsJournal.Record(JournalEvents.RelayConnectFailed(e, e.Code, attempt.Elapsed, HostVersion()));
-            Log($"refused: {e.Message}; sign in again");
+            var retry = HostRelayChoice.RefusedRetry(refusals++);
+            Log($"refused: {e.Message}; sign in again (the relay is tried again in {retry.TotalMinutes:0} min)");
             control.SetRelay(RelayState.Refused, $"the relay refused this device's sign-in ({e.Message}); sign in again");
-            if (!await WaitForSignInAsync()) { break; }
+            if (!await WaitForSignInAsync(retry)) { break; }
             continue;
         }
         // Anything else the relay or network does to one connection is a reason to
@@ -1635,11 +1649,13 @@ async Task<int> ServeAsync(HostHandover handover)
 
     // Until someone signs in: the app, through the pipe, wakes this at once; the CLI's sign-in
     // in another process only writes the profile's files, so they are looked at every few
-    // seconds. False when the host is stopping.
-    async Task<bool> WaitForSignInAsync()
+    // seconds. With retryAfter, also true once that has passed, to try the relay again. False when the host is stopping.
+    async Task<bool> WaitForSignInAsync(TimeSpan? retryAfter = null)
     {
+        var waited = System.Diagnostics.Stopwatch.StartNew();
         while (true)
         {
+            if (retryAfter is { } after && waited.Elapsed >= after) { return true; }
             try { if (await wake.WaitAsync(TimeSpan.FromSeconds(5), stop.Token)) { return true; } }
             catch (OperationCanceledException) { return false; }
             lock (samePcPin.AccountGate)
@@ -1855,7 +1871,9 @@ static string OsName() =>
         attachments,
         new StopService(gate, source, processes, probe, injector, new WindowsProcessControl(), new StopOptions { CopilotHome = options.CopilotHome,
             // L4: an inbox-owned (headless) session is ended by its keeper, then waited for and terminated past the grace as after /exit.
-            InputOwnership = owners, InboxEnd = headless.Channels.EndAsync }, Log));
+            InputOwnership = owners, InboxEnd = headless.Channels.EndAsync,
+            // Chief (Dec 15): a draft an end leaves untyped is kept beside the staged attachments, in the profile's own folder.
+            DraftsFolder = Path.Combine(Path.GetDirectoryName(staging)!, "ended-drafts") }, Log));
 }
 
 // Why this host takes nothing from other devices whatever agent-ha-bridge does, or null: made

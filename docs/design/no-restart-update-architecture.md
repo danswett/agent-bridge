@@ -75,6 +75,9 @@ takes no session lock; the card says Ready only after validation (#2279).
 Keep three managed slots (active, rollback until next success, staging), plus older leased slots
 (app N with host N+2, for example). Delete only after the last lease ends. Count leased slots in
 pre-staging free space; refuse/defer with `low-disk` (epic item 7), never fill the disk.
+On main (U9b): `SlotPreparation.Prepare` and `SlotMigration.Prepare` check the root's volume before writing (payload
+expanded size, plus the package when uncached, plus max(10%, 256 MiB)); short or unreadable, the install is deferred
+as Refused with code `low-disk`, no backoff. Retention is #8100.
 
 ## 4. (b) Swap with no restart
 

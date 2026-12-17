@@ -486,6 +486,9 @@ export class DemoHost {
 
   scriptReplies(outcomes) { this.#replyScript.push(...outcomes); }
 
+  // What became of the replies it queued, as its journal then answers a repeat of one.
+  settleQueued(result) { for (const d of this.replies.values()) { const was = d.result; d.result = was.then((r) => r.outcome === 'queued' ? result : r); } }
+
   scriptStops(outcomes) { this.#stopScript.push(...outcomes); }
 
   scriptLaunches(outcomes) { this.#launchScript.push(...outcomes); }

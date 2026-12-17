@@ -321,11 +321,10 @@ static class MergeRule
         var receipt = LatestReceipt(config, pr, config.IndependentReview.Context);
 
         var sensitive = pr.FullyRead ? SensitiveFiles(config, pr.Files) : [];
-        var size = pr.FullyRead && config.SizeCap is { } cap
-            ? cap.Evaluate(pr, sensitive.Count > 0) : default;
+        var (size, outcome) = pr.FullyRead ? StaticRules(config, pr, sensitive) : default;
         if (size.Failure is not null)
             failures.Add(size.Failure);
-        if (pr.FullyRead && config.OutcomeGuard?.Evaluate(pr) is { } outcome)
+        if (outcome is not null)
             failures.Add(outcome);
         var marked = MarkedSecurity(config, pr);
         var needsReceipt = marked || (pr.FullyRead && (sensitive.Count > 0 || !pr.FilesComplete));
@@ -455,6 +454,10 @@ static class MergeRule
             .Distinct(StringComparer.Ordinal).ToList();
     }
 
+    /// <summary>The rules that need only the file list and WHOLE (and outcome_guard, the description), shared with merge-rule-static.</summary>
+    internal static ((string? Failure, string? Note) Size, string? Outcome) StaticRules(MergeRuleConfig config, PullRequestFacts pr, IReadOnlyList<string> sensitive) =>
+        (config.SizeCap?.Evaluate(pr, sensitive.Count > 0) ?? default, config.OutcomeGuard?.Evaluate(pr));
+
     internal static bool MarkedSecurity(MergeRuleConfig config, PullRequestFacts pr) =>
         (config.SecurityMarks.TitlePrefix.Length > 0 && pr.Title.TrimStart().StartsWith(config.SecurityMarks.TitlePrefix, StringComparison.OrdinalIgnoreCase))
         || pr.Labels.Any(l => config.SecurityMarks.Labels.Contains(l, StringComparer.OrdinalIgnoreCase));
@@ -524,7 +527,7 @@ static class MergeRule
 
     static string More(int count) => count > 1 ? $" (+{count - 1} more)" : "";
 
-    static string Capitalize(string s) => s.Length == 0 ? s : char.ToUpperInvariant(s[0]) + s[1..];
+    internal static string Capitalize(string s) => s.Length == 0 ? s : char.ToUpperInvariant(s[0]) + s[1..];
 
     static string Truncate(string s) => s.Length <= MaxDescription ? s : s[..(MaxDescription - 1)] + "…";
 
