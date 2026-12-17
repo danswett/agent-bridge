@@ -16,16 +16,14 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
 {
     internal const string FenceRow = "F";
 
-    // Refuse any decision that writes rows while this fence's own F says killed: set for the review-record table, whose kill state is
-    // the seat fence's, mirrored onto F (MirrorAuthorityAsync). The seat store leaves it off and decides kills itself.
+    // Review records only: refuse row writes while this F (the seat fence's kill, mirrored by MirrorAuthorityAsync) says killed.
     internal bool RefuseKilled { get; init; }
 
     // F at the time of the read: its generation, kill state, the highest kill epoch applied from each host device (kill epochs
     // are host-local, so they are compared only within one host), ETag (null before the first write) and SeenAt, the latest store
     // time any committed transaction decided at. Time never runs backwards past it, so a lease seen expired by a committed
     // decision stays expired even if a later store response carries an earlier time.
-    // AuthorityVersion counts every kill, unkill and host revocation (seat fence), so a mirror of it on another table (review records)
-    // takes only newer states, never goes back to an older one, and invalidates every write that read the older F.
+    // AuthorityVersion counts every kill, unkill and host revocation, so a mirror of it only moves forward and fails older writes' CAS.
     internal sealed record Fence(long Generation, bool Killed, ImmutableSortedDictionary<string, long> KillEpochs, ETag? ETag, DateTimeOffset SeenAt = default,
         long AuthorityVersion = 0);
 
@@ -55,8 +53,7 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
             catch (Exception e) when (Outage(e, ct)) { return (Status.Unavailable, default); }
             if (admitted is not null && !await admitted(ct)) { return (Status.NotAllowed, default); }
             var decision = decide(snapshot);
-            // This table's own kill state, read with F in this very attempt (RefuseKilled, review records): a kill mirrored here
-            // commits on F, so a write that read F before it loses its CAS, re-reads and is refused. Reads and F-only commits stand.
+            // F read in this attempt: a write that read F before a mirrored kill loses its CAS, re-reads and is refused here.
             if (RefuseKilled && snapshot.Fence.Killed && decision.Writes.Count > 0) { return (Status.NotAllowed, default); }
             if (decision.Writes.Count == 0 && decision.NextFence is null)
             {
@@ -102,8 +99,7 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
         catch (Exception e) when (Outage(e, ct)) { return null; }
     }
 
-    // Mirrors another fence's kill state and authority version onto this one, on F: only a newer version is taken, so mirrors that cross
-    // settle on the latest state. Committed or ReadOnly (already as new) is success.
+    // Mirrors another fence's kill state and authority version onto F, taking only a newer version; ReadOnly (already as new) succeeds.
     internal async Task<bool> MirrorAuthorityAsync(string account, bool killed, long version, CancellationToken ct)
     {
         var (status, _) = await RunAsync(account, [], s => version > s.Fence.AuthorityVersion
