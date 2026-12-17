@@ -12,10 +12,13 @@ namespace AgentBridge.Inbox.Adapters.Claude;
 // it, "started" ingests it, and a result listing it settles it (processed only for a success). Cancel (interrupt) and questions are
 // later slices.
 // Steering (§5a, C2): the keeper steers, through SteerAsync, with the turn it read; a send never steers on its own. A steer is the same
-// one user line written with priority "next", which the runtime reads at the open turn's next tool boundary without interrupting
+// one user line written with priority "next", which the runtime reads at the open turn's next TOOL BOUNDARY without interrupting
 // anything. THE FENCE IS THIS ADAPTER'S ONLY: the wire names no turn, so the runtime checks none. The steer is written only while the
-// named turn is the open one, but if that turn ends before the runtime reads the line, the runtime starts a turn with the message
-// instead. Delivered once either way; never lost, never twice. Priority "now" (which interrupts) and the interrupt request are never written.
+// named turn is the open one, but the turn that consumes it may be a LATER one: seen live, a "next" written while the model was only
+// writing (no tool running), or behind a permission request nobody answered, stayed queued, the turn's result named only its first
+// message, and the "next" message was then started in a turn of its own. So a steered message has the turn id of whichever turn its
+// "started" falls in. Delivered once either way; never lost, never twice. Priority "now" (which interrupts) and the interrupt
+// request are never written.
 // KNOWN GAP until the questions slice: a can_use_tool control request (a permission the owner's own rules do not already allow, or an
 // AskUserQuestion) is neither answered nor refused here, so the turn that asked waits on it for good and every message queued behind
 // that turn waits with it. Nothing is allowed or denied on a person's behalf; only ending the runtime clears it.
@@ -28,12 +31,12 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     {
         [Cap.Append] = Capability.Supported, [Cap.NextTurn] = Capability.Supported,
         [Cap.CancelTurn] = Cancel, [Cap.CancelScope] = Cancel,
-        // A steer joins the turn it names, or starts a turn if that turn ended first: the runtime does not check the turn, so there is
-        // no effect-time fence. "next": read at the next tool boundary of the open turn, or starts a turn. That boundary is the one place a steered message has
-        // been seen read (once, behind a running tool); a turn with no tool running is untried. No other door's input is observed, and no
-        // line tells a turn held open only by background agents from a working one, so the snapshot never says Background.
-        [Cap.Steer] = new(Support.Qualified, "claude:priority-next:joins-or-starts"), [Cap.EffectTimeFencing] = new(Support.Unsupported, "claude:no-turn-on-the-wire"),
-        [Cap.NextEligibleBoundary] = new(Support.Qualified, "claude:priority-next"), [Cap.SafePoints] = new(Support.Qualified, "claude:tool-boundary-only-seen"),
+        // "next" is read at a tool boundary of the open turn and nowhere else in it (seen: one and two messages behind a running tool
+        // joined the turn; one written with no tool running did not). Otherwise it is the next turn. The runtime does not check the
+        // turn, so there is no effect-time fence. No other door's input is observed, and no line tells a turn held open only by
+        // background agents from a working one, so the snapshot never says Background.
+        [Cap.Steer] = new(Support.Qualified, "claude:priority-next:tool-boundary-or-next-turn"), [Cap.EffectTimeFencing] = new(Support.Unsupported, "claude:no-turn-on-the-wire"),
+        [Cap.NextEligibleBoundary] = new(Support.Qualified, "claude:priority-next"), [Cap.SafePoints] = new(Support.Qualified, "claude:tool-boundary-only"),
         [Cap.ConcurrentOwnerInput] = new(Support.Unsupported, "claude:not-observed"), [Cap.BackgroundPhase] = new(Support.Unsupported, "claude:no-background-signal"),
         [Cap.KeyedIdempotence] = new(Support.Unsupported, "claude:uuid-dedup-unproven"), [Cap.DurableIngestionQuery] = new(Support.Unsupported, "adapter-lifetime-only"),
         [Cap.StateEvents] = new(Support.Qualified, "claude:lifecycle-started-result"),
