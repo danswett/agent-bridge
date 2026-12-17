@@ -419,7 +419,7 @@ public sealed class FeedbackGitHubPrivateStoreTests
         try
         {
             await Assert.ThrowsAsync<FeedbackRedactionException>(() =>
-                store.StoreUnclassifiedAsync(Record("""{"createdAt":"2026-12-15T05:09:12Z","note":"C:\\Users\\dswett"}"""), CancellationToken.None));
+                store.StoreUnclassifiedAsync(Record("""{"createdAt":"2026-12-15T05:09:12Z","note":"C:\\Users\\someone"}"""), CancellationToken.None));
         }
         finally { FeedbackIssueSummary.FailMasking.Value = false; }
         Assert.Empty(api.Issues);

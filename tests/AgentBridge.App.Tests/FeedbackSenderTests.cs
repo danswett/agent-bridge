@@ -328,7 +328,7 @@ public class FeedbackSenderTests
         "{\"journal\":\"{\\\"pass\\\\u0077ord\\\":\\\"hunter2\\\"}\"",
         // The public bundle constructor takes any bytes, so what S1 would have redacted as PII also refuses.
         "{\"note\":\"write me at someone@example.com\"}",
-        "{\"note\":\"saved in C:\\\\Users\\\\dswett\\\\Documents\\\\a.txt\"}",
+        "{\"note\":\"saved in C:\\\\Users\\\\someone\\\\Documents\\\\a.txt\"}",
     };
 
     [Fact]
