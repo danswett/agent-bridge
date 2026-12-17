@@ -41,25 +41,25 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
     public static readonly string[] ViewOnlyCodes = ["config", "config-problem", "agent-ha-bridge"];
     // RosterStats: this host's roster performance as a band word only (owner, Dec 15); the figures never ride the roster.
     public static readonly string[] RosterBands = ["ok", "degraded", "poor"];
-    // Older relays refuse unknown health members, and older readers drop the whole block on one: rosterHostStateV1, and dark until
-    // every host reads them (as PublishHostBuild).
+    // Older relays refuse unknown health members, and older readers drop the whole block on one: rosterHostStateV1; every host reads them
+    // from v0.1.14320 (as PublishHostBuild).
     public const string HostStateCapability = "rosterHostStateV1";
-    public const bool PublishHostState = false;
+    public const bool PublishHostState = true;
     // rosterStats (a RosterBands word): rosterStatsV1, and dark until every host reads it, as PublishHostBuild.
     public const string RosterStatsCapability = "rosterStatsV1";
     public const bool PublishRosterStats = false;
-    // Load: see HealthBand. rosterLoadBandV1, and dark for the same reason.
+    // Load: see HealthBand. rosterLoadBandV1; every host reads it from v0.1.14553.
     public const string LoadBandCapability = "rosterLoadBandV1";
-    public const bool PublishLoadBand = false;
+    public const bool PublishLoadBand = true;
     public const string RelayCapability = "rosterMachineHealthV1";
     // Older relays refuse an unknown health member, so the host sends laneDelivery only to relays that offer this.
     public const string LaneDeliveryCapability = "rosterLaneDeliveryV1";
     public const string DevBoxKeepAwakeCapability = "rosterDevBoxKeepAwakeV1";
     // Older relays refuse the unknown hostChannel and hostArch members, so the host sends them only to relays that offer this.
     public const string HostBuildCapability = "rosterHostBuildV1";
-    // Dark until every host reading the roster has this reader: an older reader drops the whole health block (version, update state,
-    // lane and Dev Box warnings) on an unknown member. Turned on in a later release, as the reader floor allows.
-    public const bool PublishHostBuild = false;
+    // Published once every host reading the roster has this reader (v0.1.14320): an older reader drops the whole health block (version, update state,
+    // lane and Dev Box warnings) on an unknown member.
+    public const bool PublishHostBuild = true;
     public static readonly TimeSpan LiveWindow = TimeSpan.FromSeconds(60);
 
     public static bool IsVersion(string value) => value.Length <= 64 && Regex.IsMatch(value,
