@@ -69,14 +69,14 @@ public sealed class SessionReaperService : IAsyncDisposable
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct, stop.Token, timeout.Token);
             var token = limit.Token;
             var receipt = new SessionReaperReceipt(1, Guid.NewGuid().ToString("N"), machine, clock.GetUtcNow(), "dry-run", [], []);
-            SessionReaperSettings? retentionSettings = null;
+            SessionReaperSettings? retentionSettings = null, loaded = null;
             Dictionary<SessionHealthIdentity, SessionHealthState>? nextStale = null;
             try
             {
                 if (pendingRead is { IsCompleted: false }) { throw new InvalidOperationException("previous read still pending"); }
                 pendingRead = Task.Run(async () =>
                 {
-                    var config = settings();
+                    var config = loaded = settings();
                     token.ThrowIfCancellationRequested();
                     var evidence = await read(config, token);
                     token.ThrowIfCancellationRequested();
@@ -117,9 +117,13 @@ public sealed class SessionReaperService : IAsyncDisposable
                 or InvalidOperationException or OperationCanceledException or TimeoutException
                 or System.ComponentModel.Win32Exception or System.Security.SecurityException or ArgumentException)
             {
-                receipt = receipt with { Problem = $"evidence unavailable ({e.GetType().Name}); all sessions kept" };
+                // Only the reaper's own fixed evidence faults are named; any other message could carry host detail.
+                var fault = e is InvalidDataException && Faults.Contains(e.Message) ? $"{e.GetType().Name}: {e.Message}" : e.GetType().Name;
+                receipt = receipt with { Problem = $"evidence unavailable ({fault}); all sessions kept" };
                 staleHealth.Clear();
                 log($"session reaper: {receipt.Problem}");
+                // Retention needs only the settings: a failed evidence read must not stop pruning, or failed cycles fill the budget.
+                retentionSettings ??= loaded;
             }
             ct.ThrowIfCancellationRequested();
             stop.Token.ThrowIfCancellationRequested();
@@ -287,6 +291,9 @@ public sealed class SessionReaperService : IAsyncDisposable
         }
         finally { stop.Dispose(); }
     }
+
+    static readonly HashSet<string> Faults = ["host config unavailable", "native stop-safety snapshot unavailable",
+        "native discovery held", "native discovery changed", "wrong machine", "discovery incomplete or stale"];
 
     static bool NonFatal(Exception error) =>
         error is not (OutOfMemoryException or StackOverflowException or AccessViolationException)

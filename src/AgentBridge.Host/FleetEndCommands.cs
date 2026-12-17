@@ -28,7 +28,9 @@ public static class FleetEndCommands
         // A remote end (G10) is refused by the sending host before anything is sent for these two (fleet-grants-cli.md, Refusal codes).
         "target-offline", "peer-not-trusted",
         // A record-backed agent end of a standing worker, which only a person ends (#6860).
-        "standing"];
+        "standing",
+        // A working (mid-turn) session, which an end by the record ends only with --force (owner, Dec 15).
+        "working"];
     internal static readonly JsonSerializerOptions BatchJson = new(ProtocolJson.Options)
     { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true, PropertyNameCaseInsensitive = false };
 
@@ -126,7 +128,7 @@ public static class FleetEndCommands
         {
             var flag = args[i];
             if (!seen.Add(flag) && flag != "--session-id") { Invalid(); }
-            if (flag is "--json" or "--chief-override") { continue; }
+            if (flag is "--json" or "--chief-override" or "--force") { continue; }
             if (i + 1 >= args.Count) { Invalid(); }
             var value = args[++i];
             if (flag == "--profile") { profile = value; }
@@ -157,6 +159,8 @@ public static class FleetEndCommands
             || !Guid.TryParseExact(grant, "D", out var grantId)
             // The Chief's standing override (#6860) is only for the end by the host's launch record; the host decides who is the Chief.
             || seen.Contains("--chief-override") && grantId != Guid.Empty
+            // --force (owner, Dec 15) ends a working session too, by the record only; one session at a time.
+            || seen.Contains("--force") && (grantId != Guid.Empty || batch)
             // The all-zero grant ends by the host's launch record, which names exact canonical ids only (host-launch.md, Stopping).
             || grantId == Guid.Empty && !(batch ? targets!.All(FleetSessionId.IsCanonical) : FleetSessionId.IsCanonical(session))
             || !batch && !(FleetSessionId.IsCanonical(session) || session is { Length: 16 } && session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
@@ -164,7 +168,8 @@ public static class FleetEndCommands
                 || target.Length == 29 && target.StartsWith("agent_bridge_", StringComparison.Ordinal)
                     && target[13..].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
         { throw new FleetLaunchDenied("bad-argument"); }
-        return (new FleetStopInput(1, requestId, grantId, targets?[0] ?? session!, target, seen.Contains("--chief-override") ? true : null), profile, targets);
+        return (new FleetStopInput(1, requestId, grantId, targets?[0] ?? session!, target, seen.Contains("--chief-override") ? true : null,
+            seen.Contains("--force") ? true : null), profile, targets);
     }
 
     internal static void BatchObject(JsonElement data, params string[] fields)
