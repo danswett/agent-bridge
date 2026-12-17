@@ -136,7 +136,7 @@ public sealed class SlotPointer(string root)
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }
         }
-        if (SlotPreparation.Prepare(root, slot.Version, package, slot.Digest, UpdateVersions.Identity) != slot)
+        if (SlotPreparation.Prepare(root, slot.Version, package, slot.Digest, UpdateVersions.Identity, reserve: false) != slot)
         { throw new InvalidDataException("Slot receipt differs from the verified package."); }
     }
 

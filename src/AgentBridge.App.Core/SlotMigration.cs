@@ -49,6 +49,8 @@ public sealed class SlotMigration
         SlotPreparation.NoLinks(cache);
         Directory.CreateDirectory(cache);
         var name = $"slot-{digest.Algorithm}-{digest.Hex.ToLowerInvariant()}.nupkg";
+        // Room for the cached package and its slot before either is written (#6842); SlotPreparation checks again.
+        if (!File.Exists(Path.Combine(cache, name))) { SlotDiskBudget.Check(root, source.Length + SlotDiskBudget.Expanded(source)); }
         Copy(source, Path.Combine(cache, name), digest);
         version = UpdateVersions.Identity(version) ?? throw new InvalidDataException("Missing migration release identity.");
         var target = new SlotPointer.Target(SlotPreparation.Prepare(root, version, Path.Combine(cache, name),

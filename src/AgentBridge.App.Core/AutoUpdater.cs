@@ -730,7 +730,7 @@ public sealed class AutoUpdater
         Keep();
         log($"update: asked {outcome.ToString().ToLowerInvariant()}{(reason is null ? "" : $": {reason}")}{(now && code is not null ? $" ({code})" : "")}"
             + (outcome == UpdateOutcome.Refused ? $" (reason={code ?? RefusalCode(reason ?? "")})" : ""));
-        Remember(outcome, reason, to, request, now ? code : null, step);
+        Remember(outcome, reason, to, request, now || code == SlotDiskBudget.LowDisk ? code : null, step);
     }
 
     void Remember(UpdateOutcome outcome, string? reason, string? to, string? request, string? code = null, string? step = null, string? from = null)
@@ -814,7 +814,7 @@ public sealed class AutoUpdater
         // snapshot still being read holds it, as SessionsUnread says, in the last look too.
         // Install between turns governs only what installs unasked.
         if (asked) { return host.Sessions.Complete && !host.Sessions.Unsure ? "another device asked for it" : null; }
-        if (!BetweenTurns || InstallFailedLately(now) || PolicyUnchecked || !InUpdateWindow(now)) { return null; }
+        if (!BetweenTurns || InstallFailedLately(now) || LowDiskLately(now) || PolicyUnchecked || !InUpdateWindow(now)) { return null; }
         if (admitted) { return "it installs between turns and its install was already admitted"; }
         if (IdleSince(now, SettleFor)) { return "it installs between turns and no session here has a turn running or a question waiting"; }
         if (!Idle && AutomaticSessionHold() is null) { return "it installs between turns without waiting for a running turn or question"; }
@@ -823,6 +823,22 @@ public sealed class AutoUpdater
     }
 
     bool InstallFailedLately(DateTimeOffset now) => FailedRetryAt(now) is not null;
+
+    // U9 (#6842): an automatic install deferred for low disk waits UpdateBackoff's doubling delay for that release before it
+    // stages again, so it never copies the package at every poll. In memory only: nothing restarts on a deferral, and a
+    // device's Install still tries at once.
+    string? lowDiskRelease;
+    int lowDiskDeferrals;
+    DateTimeOffset? lowDiskUntil;
+
+    bool LowDiskLately(DateTimeOffset now) => lowDiskRelease is not null && lowDiskRelease == Pending && lowDiskUntil > now;
+
+    void DeferredForLowDisk(string? release)
+    {
+        lowDiskDeferrals = lowDiskRelease == release ? lowDiskDeferrals + 1 : 1;
+        lowDiskRelease = release;
+        lowDiskUntil = time.GetUtcNow() + UpdateBackoff.After(lowDiskDeferrals);
+    }
 
     DateTimeOffset? DeliveryRetryAt(string release, DateTimeOffset now)
     {
@@ -2298,6 +2314,21 @@ public sealed class AutoUpdater
             return already;
         }
         catch (StatusReadDeferredException) { Changed(); return NotNow; }
+        // U9 (#6842): the volume lacks room for the slot, or its free space couldn't be read; nothing is left staged. Deferred,
+        // not failed: the package kept, no failure's backoff, but an automatic try waits for the low-disk one (LowDiskLately).
+        catch (LowDiskException e)
+        {
+            if (handedOff) { Journalled(UpdateStepCode.Install, started, to, JournalOutcome.Refused); }
+            installing = false;
+            DeferredForLowDisk(to);
+            var low = prefs();
+            save(low with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false,
+                UpdateInstallPress = request is not null && low.UpdateInstallPress?.Request == request ? null : low.UpdateInstallPress });
+            log($"auto-update: deferring {to} reason={e.Code}: {e.Message}");
+            if (request is null) { Remember(UpdateOutcome.Refused, e.Message, to, null, e.Code); }
+            else { End(UpdateOutcome.Refused, e.Message, e.Code); }
+            HoldOver(); Changed(); return e.Message;
+        }
         catch (InstallRefusedException e)
         {
             installing = false;
