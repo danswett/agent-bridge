@@ -10,6 +10,19 @@ the digest path and 72-hour cap stay, and no signing implementation starts. The 
 no-new-key decision in [halt-policy-without-github-api.md](halt-policy-without-github-api.md) remains authoritative.
 This document compares that choice with a pinned-key alternative; it does not supersede it or authorize a new key.
 
+## Earlier carry: accepted direction, not v2 admission
+
+The [retained findings for issue 3307](halt-policy-without-github-api.md#reconciliation-of-the-earlier-signed-policy-carry)
+are reconciled against the accepted existing-signer/catalog v1 mechanism.
+That docs-only carry supersedes the old [design](https://github.com/danswett/agent-bridge/pull/3327)
+and [verifier](https://github.com/danswett/agent-bridge/pull/3326) **in part**;
+it does not carry their ES256 implementation or authorize this alternative.
+Final-boundary expiry, sequence ordering, cohesive saved halt state and explicit
+unavailable outcomes apply without a new policy key. Per-key slot ranking,
+unknown-key predecessor barriers and key-specific recovery are **parked until
+owner lifts Later / authorizes a new key**, not requirements added to catalog v1.
+The saved-observation-only restart boundary stays unchanged.
+
 ## What exists, and the gap
 
 - The halt policy is a small list of halted release versions that stops an update to a known-bad release (`HaltPolicy.cs`,

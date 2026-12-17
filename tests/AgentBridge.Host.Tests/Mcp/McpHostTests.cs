@@ -1,7 +1,10 @@
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AgentBridge.Host.Mcp;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -13,6 +16,9 @@ public sealed class McpHostTests : IDisposable
     readonly string root = Path.Combine(Path.GetTempPath(), "mcp-host-" + Guid.NewGuid().ToString("N"));
     public McpHostTests() => Directory.CreateDirectory(root);
     public void Dispose() { try { Directory.Delete(root, true); } catch (IOException) { } }
+
+    static Task<McpHost> OpenAsync(LocalEndpoint endpoint, string? token, TimeSpan timeout) =>
+        McpHost.OpenAsync(endpoint, token, timeout, time: new FakeTimeProvider());
 
     static Func<string, string?> Env(params (string, string)[] values)
     {
@@ -82,7 +88,7 @@ public sealed class McpHostTests : IDisposable
     [Fact]
     public async Task With_no_host_listening_it_is_unavailable_and_says_so_without_naming_a_path()
     {
-        var e = await Assert.ThrowsAsync<McpToolException>(() => McpHost.OpenAsync(LocalEndpoint.For(root), null, TimeSpan.FromMilliseconds(200)));
+        var e = await Assert.ThrowsAsync<McpToolException>(() => OpenAsync(LocalEndpoint.For(root), null, TimeSpan.FromMilliseconds(200)));
         Assert.Equal(McpFailure.Unavailable, e.Kind);
         Assert.DoesNotContain(root, e.Message);
     }
@@ -92,7 +98,7 @@ public sealed class McpHostTests : IDisposable
     {
         var seen = new List<string>();
         await using var server = Serve(Normal, seen);
-        await using var host = await McpHost.OpenAsync(server.Endpoint, null, TimeSpan.FromSeconds(5));
+        await using var host = await OpenAsync(server.Endpoint, null, TimeSpan.FromSeconds(5));
         Assert.Null(host.Principal);
         Assert.True(host.Has("sessions.read"));
         Assert.False(host.Has("sessions.launch"));
@@ -109,17 +115,130 @@ public sealed class McpHostTests : IDisposable
             if (op == "agent.hello") { sent = data.GetProperty("token").GetString(); }
             return Normal(op, data);
         }, seen);
-        await using var host = await McpHost.OpenAsync(server.Endpoint, "secret-token", TimeSpan.FromSeconds(5));
+        await using var host = await OpenAsync(server.Endpoint, "secret-token", TimeSpan.FromSeconds(5));
         Assert.Equal("agent:m/s", host.Principal);
         Assert.Equal("secret-token", sent);
-        Assert.Equal(["hello", "agent.hello"], seen);
+        Assert.Equal(["hello", "agent.hello", "inbox.register"], seen);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_attributed_server_that_serves_read_inbox_registers_inbox_reader_v1_and_a_refusal_still_opens()
+    {
+        var seen = new List<string>();
+        string? registered = null;
+        await using var server = Serve((op, data) =>
+        {
+            if (op == "inbox.register") { registered = data.GetRawText(); }
+            return Normal(op, data);
+        }, seen);
+        await using var host = await OpenAsync(server.Endpoint, "test-credential", TimeSpan.FromSeconds(5));
+        Assert.Equal(["hello", "agent.hello", "inbox.register"], seen);
+        Assert.Equal("""{"session":"s","reader":"inbox-reader v1","verbs":["read"]}""", registered);
+        Assert.True(host.IsOpen);
+        Assert.Equal("agent:m/s", host.Principal);
+    }
+
+    [Theory]
+    [InlineData(AgentProtocol.ScopeRead, "agent:m/s", true, false)]
+    [InlineData(AgentProtocol.ScopeReadReply, "agent:m/s", true, false)]
+    [InlineData(AgentProtocol.ScopeReadReplyLaunch, "agent:m/s", true, true)]
+    [InlineData(AgentProtocol.ScopeNone, "agent:m/s", false, false)]
+    [InlineData("read+future", "agent:m/s", false, false)]
+    [InlineData(null, "agent:m/s", false, false)]
+    [InlineData(AgentProtocol.ScopeReadReplyLaunch, null, false, false)]
+    [InlineData(AgentProtocol.ScopeReadReplyLaunch, "script:m/s", false, false)]
+    [InlineData(AgentProtocol.ScopeReadReplyLaunch, "agent:m/", false, false)]
+    public async Task Authenticated_scope_lists_agent_tools_even_when_plain_hello_is_read_only(
+        string? scope, string? principal, bool inbox, bool launch)
+    {
+        var seen = new List<string>();
+        await using var server = Serve((op, _) => op == AgentProtocol.Hello
+            ? new { principal, scope }
+            : HelloAnswer("sessions.read", "usage"), seen);
+        await using var host = await OpenAsync(server.Endpoint, "test-credential", TimeSpan.FromSeconds(5));
+        using var input = new MemoryStream(Encoding.UTF8.GetBytes("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}""" + "\n"));
+        using var output = new MemoryStream();
+        await new McpServer(() => Task.FromResult<IMcpConnection?>(host)).RunAsync(input, output);
+        var names = JsonNode.Parse(Encoding.UTF8.GetString(output.ToArray()))!["result"]!["tools"]!
+            .AsArray().Select(tool => (string)tool!["name"]!).ToArray();
+
+        Assert.Equal(inbox, names.Contains("read_inbox"));
+        Assert.Equal(inbox, names.Contains("get_launch_options"));
+        Assert.Equal(inbox, names.Contains("list_fleet_sessions"));
+        Assert.Equal(inbox, names.Contains("find_fleet_session"));
+        foreach (var name in new[] { "launch_agent_session", "read_launch_result" })
+        { Assert.Equal(inbox, names.Contains(name)); }
+        foreach (var name in new[] { "end_agent_session", "resume_agent_session", "wait_for_launch" })
+        { Assert.Equal(launch, names.Contains(name)); }
+        Assert.DoesNotContain("reply_to_agent_session", names);
+        Assert.Equal(inbox ? ["hello", AgentProtocol.Hello, "inbox.register"] : ["hello", AgentProtocol.Hello], seen);
+        Assert.Equal(["sessions.read", "usage"], host.Hello.Capabilities);
+    }
+
+    // #7427: with no token, only a host that advertises attribution by ancestry is asked, with no token in the request. Pending is asked
+    // again on the same connection; a refusal leaves the connection unattributed rather than failing it.
+    [Theory]
+    [InlineData(true, "pending")]
+    [InlineData(true, "refused")]
+    [InlineData(false, "")]
+    public async Task Without_a_token_a_host_that_attributes_by_ancestry_is_asked_and_pending_is_asked_again(bool advertised, string first)
+    {
+        var seen = new List<string>();
+        var bodies = new List<string>();
+        var hellos = 0;
+        await using var server = Serve((op, data) =>
+        {
+            if (op != AgentProtocol.Hello) { return HelloAnswer(advertised ? ["sessions.read", AgentProtocol.AncestryHelloCapability] : ["sessions.read"]); }
+            bodies.Add(data.GetRawText());
+            if (hellos++ > 0) { return new { principal = "agent:m/s", scope = AgentProtocol.ScopeReadReplyLaunch }; }
+            return first == "pending" ? new AgentHelloPending(300) : throw new InvalidOperationException("refused: outside-session");
+        }, seen);
+        await using var host = await OpenAsync(server.Endpoint, null, TimeSpan.FromSeconds(5));
+        Assert.Null(host.Principal);
+        Assert.Equal(first == "pending" ? TimeSpan.FromMilliseconds(300) : null, host.RetryAttributionAfter);
+        Assert.Equal(first == "pending", await host.RetryAttributionAsync());
+        Assert.All(bodies, b => Assert.DoesNotContain("token", b, StringComparison.OrdinalIgnoreCase));
+        if (first != "pending")
+        {
+            Assert.Equal(advertised ? ["hello", AgentProtocol.Hello] : ["hello"], seen);
+            return;
+        }
+        Assert.Equal("agent:m/s", host.Principal);
+        Assert.True(host.Has("sessions.launch"));
+        Assert.Null(host.RetryAttributionAfter);
+        Assert.Equal(["hello", AgentProtocol.Hello, AgentProtocol.Hello, "inbox.register"], seen);
+    }
+
+    [Theory]
+    [InlineData(AgentProtocol.ScopeRead)]
+    [InlineData(AgentProtocol.ScopeReadReplyLaunch)]
+    public async Task Discovering_launch_from_the_credential_still_surfaces_the_hosts_refusal(string scope)
+    {
+        var seen = new List<string>();
+        await using var server = Serve((op, _) => op switch
+        {
+            "hello" => HelloAnswer("sessions.read"),
+            AgentProtocol.Hello => new { principal = "agent:m/s", scope },
+            _ => throw new InvalidOperationException("refused: launch disabled"),
+        }, seen);
+        await using var host = await OpenAsync(server.Endpoint, "test-credential", TimeSpan.FromSeconds(5));
+        using var input = new MemoryStream(Encoding.UTF8.GetBytes(
+            """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_launch_options","arguments":{}}}""" + "\n"));
+        using var output = new MemoryStream();
+        await new McpServer(() => Task.FromResult<IMcpConnection?>(host)).RunAsync(input, output);
+        var result = JsonNode.Parse(Encoding.UTF8.GetString(output.ToArray()))!["result"]!;
+
+        Assert.True((bool?)result["isError"]);
+        Assert.Contains("launch disabled", (string?)result["content"]![0]!["text"]);
+        Assert.Equal(["hello", AgentProtocol.Hello, "inbox.register", "launch.options"], seen);
     }
 
     [Fact]
     public async Task A_host_that_refuses_the_token_fails_the_open_with_its_reason_and_never_echoes_the_token()
     {
         await using var server = Serve((op, data) => op == "agent.hello" ? throw new InvalidOperationException("refused: not an agent of this host") : Normal(op, data));
-        var e = await Assert.ThrowsAsync<McpToolException>(() => McpHost.OpenAsync(server.Endpoint, "secret-token", TimeSpan.FromSeconds(5)));
+        var e = await Assert.ThrowsAsync<McpToolException>(() => OpenAsync(server.Endpoint, "secret-token", TimeSpan.FromSeconds(5)));
         Assert.Equal(McpFailure.Refused, e.Kind);
         Assert.Contains("not an agent of this host", e.Message);
         Assert.DoesNotContain("secret-token", e.Message);
@@ -129,7 +248,7 @@ public sealed class McpHostTests : IDisposable
     public async Task A_request_the_host_refuses_is_refused_with_its_reason_and_one_it_answers_returns_the_result()
     {
         await using var server = Serve(Normal);
-        await using var host = await McpHost.OpenAsync(server.Endpoint, "t", TimeSpan.FromSeconds(5));
+        await using var host = await OpenAsync(server.Endpoint, "t", TimeSpan.FromSeconds(5));
         Assert.Equal(0, (await host.CallAsync("sessions.list")).GetProperty("sessions").GetArrayLength());
         var e = await Assert.ThrowsAsync<McpToolException>(() => host.CallAsync("host.stop"));
         Assert.Equal(McpFailure.Refused, e.Kind);
@@ -147,7 +266,7 @@ public sealed class McpHostTests : IDisposable
         });
         try
         {
-            await using var host = await McpHost.OpenAsync(server.Endpoint, null, TimeSpan.FromSeconds(5));
+            await using var host = await OpenAsync(server.Endpoint, null, TimeSpan.FromSeconds(5));
             var slow = await Assert.ThrowsAsync<McpToolException>(() => host.CallAsync("slow", timeout: TimeSpan.FromMilliseconds(200)));
             Assert.Equal(McpFailure.Unavailable, slow.Kind);
             Assert.Contains("slow", slow.Message);
@@ -199,7 +318,7 @@ public sealed class McpHostTests : IDisposable
     {
         var sent = new List<(string Op, string Data)>();
         await using var server = Serve((op, data) => { sent.Add((op, data.ValueKind == JsonValueKind.Undefined ? "" : data.GetRawText())); return Normal(op, data); });
-        await using var host = await McpHost.OpenAsync(server.Endpoint, "secret-token", TimeSpan.FromSeconds(5));
+        await using var host = await OpenAsync(server.Endpoint, "secret-token", TimeSpan.FromSeconds(5));
         await host.CallAsync("sessions.list");
         Assert.DoesNotContain(sent.Where(s => s.Op != "agent.hello"), s => s.Data.Contains("secret-token") || s.Data.Contains("token"));
         Assert.Single(sent, s => s.Data.Contains("secret-token"));
@@ -216,7 +335,7 @@ public sealed class McpHostTests : IDisposable
             if (op == "slow") { Interlocked.Increment(ref slow); await hold.Task; }
             return Normal(op, data);
         });
-        await using var host = await McpHost.OpenAsync(server.Endpoint, null, TimeSpan.FromSeconds(5));
+        await using var host = await OpenAsync(server.Endpoint, null, TimeSpan.FromSeconds(5));
         await Assert.ThrowsAsync<McpToolException>(() => host.CallAsync("slow", timeout: TimeSpan.FromMilliseconds(150)));
         await Task.Delay(700);
         Assert.Equal(1, slow);
@@ -251,9 +370,9 @@ public sealed class McpHostTests : IDisposable
         var explicitSocket = new LocalEndpoint(string.Empty, server.Endpoint.Address);
         File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         File.SetUnixFileMode(explicitSocket.Address, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-        await using (var host = await McpHost.OpenAsync(explicitSocket, null, TimeSpan.FromSeconds(5))) { Assert.True(host.Has("sessions.read")); }
+        await using (var host = await OpenAsync(explicitSocket, null, TimeSpan.FromSeconds(5))) { Assert.True(host.Has("sessions.read")); }
         File.SetUnixFileMode(explicitSocket.Address, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherWrite);
-        var e = await Assert.ThrowsAsync<McpToolException>(() => McpHost.OpenAsync(explicitSocket, null, TimeSpan.FromSeconds(5)));
+        var e = await Assert.ThrowsAsync<McpToolException>(() => OpenAsync(explicitSocket, null, TimeSpan.FromSeconds(5)));
         Assert.Equal(McpFailure.Refused, e.Kind);
     }
 
@@ -272,7 +391,7 @@ public sealed class McpHostTests : IDisposable
             await Task.Delay(Timeout.Infinite);
         });
         var started = Environment.TickCount64;
-        var e = await Assert.ThrowsAnyAsync<McpToolException>(() => McpHost.OpenAsync(raw.Endpoint, null, TimeSpan.FromSeconds(10)));
+        var e = await Assert.ThrowsAnyAsync<McpToolException>(() => OpenAsync(raw.Endpoint, null, TimeSpan.FromSeconds(10)));
         Assert.True(Environment.TickCount64 - started < 4000, "the oversize header was waited on instead of refused");
         Assert.NotEqual(McpFailure.Refused, e.Kind);
     }
@@ -283,7 +402,7 @@ public sealed class McpHostTests : IDisposable
     public async Task A_long_host_refusal_is_bounded()
     {
         await using var server = Serve((op, data) => op == "host.stop" ? throw new InvalidOperationException("refused: " + new string('x', 5000)) : Normal(op, data));
-        await using var host = await McpHost.OpenAsync(server.Endpoint, "t", TimeSpan.FromSeconds(5));
+        await using var host = await OpenAsync(server.Endpoint, "t", TimeSpan.FromSeconds(5));
         var e = await Assert.ThrowsAsync<McpToolException>(() => host.CallAsync("host.stop"));
         Assert.True(e.Message.Length <= McpHost.MaxHostText + 1, $"{e.Message.Length} characters");
         Assert.StartsWith("refused: xxx", e.Message);
@@ -297,7 +416,7 @@ public sealed class McpHostTests : IDisposable
     public async Task A_token_shaped_string_in_a_host_refusal_is_redacted(string said, string secret)
     {
         await using var server = Serve((op, data) => op == "host.stop" ? throw new InvalidOperationException(said) : Normal(op, data));
-        await using var host = await McpHost.OpenAsync(server.Endpoint, "t", TimeSpan.FromSeconds(5));
+        await using var host = await OpenAsync(server.Endpoint, "t", TimeSpan.FromSeconds(5));
         var e = await Assert.ThrowsAsync<McpToolException>(() => host.CallAsync("host.stop"));
         Assert.DoesNotContain(secret, e.Message);
         Assert.Contains("[redacted]", e.Message);
@@ -308,7 +427,7 @@ public sealed class McpHostTests : IDisposable
     public async Task The_exact_token_this_server_sent_is_redacted_from_the_open_refusal_even_when_it_is_short()
     {
         await using var server = Serve((op, data) => op == "agent.hello" ? throw new InvalidOperationException("refused: no agent holds hunter2 here") : Normal(op, data));
-        var e = await Assert.ThrowsAsync<McpToolException>(() => McpHost.OpenAsync(server.Endpoint, "hunter2", TimeSpan.FromSeconds(5)));
+        var e = await Assert.ThrowsAsync<McpToolException>(() => OpenAsync(server.Endpoint, "hunter2", TimeSpan.FromSeconds(5)));
         Assert.DoesNotContain("hunter2", e.Message);
         Assert.Contains("no agent holds", e.Message);
     }
@@ -349,7 +468,7 @@ public sealed class McpHostTests : IDisposable
     public async Task A_short_token_this_server_sent_is_also_redacted_from_a_later_refusal()
     {
         await using var server = Serve((op, data) => op == "host.stop" ? throw new InvalidOperationException("refused: nobody holds hunter2 here") : Normal(op, data));
-        await using var host = await McpHost.OpenAsync(server.Endpoint, "hunter2", TimeSpan.FromSeconds(5));
+        await using var host = await OpenAsync(server.Endpoint, "hunter2", TimeSpan.FromSeconds(5));
         var e = await Assert.ThrowsAsync<McpToolException>(() => host.CallAsync("host.stop"));
         Assert.DoesNotContain("hunter2", e.Message);
         Assert.Contains("nobody holds", e.Message);
@@ -359,7 +478,7 @@ public sealed class McpHostTests : IDisposable
     public async Task A_hello_the_host_refuses_with_a_token_in_its_words_is_scrubbed_at_the_open()
     {
         await using var server = Serve((op, data) => op == "hello" ? throw new InvalidOperationException("refused: unknown credential abat1_AbCdEf0123456789xyz for hunter2") : Normal(op, data));
-        var e = await Assert.ThrowsAnyAsync<McpToolException>(() => McpHost.OpenAsync(server.Endpoint, "hunter2", TimeSpan.FromSeconds(5)));
+        var e = await Assert.ThrowsAnyAsync<McpToolException>(() => OpenAsync(server.Endpoint, "hunter2", TimeSpan.FromSeconds(5)));
         Assert.DoesNotContain("abat1_AbCdEf", e.Message);
         Assert.DoesNotContain("hunter2", e.Message);
     }

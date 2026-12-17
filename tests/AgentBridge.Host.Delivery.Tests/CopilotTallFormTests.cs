@@ -77,6 +77,7 @@ public sealed class CopilotTallFormTests
     [InlineData("wrong field")]
     [InlineData("permission")]
     [InlineData("MCP")]
+    [InlineData("MCP clipped border")]
     [InlineData("under")]
     public void A_clipped_form_never_overrides_a_conflicting_focus_or_prompt(string change)
     {
@@ -84,8 +85,63 @@ public sealed class CopilotTallFormTests
         if (change == "wrong field") { rows[23] = " Proceed now:"; }
         if (change == "permission") { rows = ["Run command", " \u276F 1. Yes", " 2. No (Esc)"]; }
         if (change == "MCP") { rows = [rows[^1], " github needs information.", .. rows]; }
+        if (change == "MCP clipped border") { rows = [" github needs information.", .. rows]; }
         if (change == "under") { rows.Add("Another input"); }
         Assert.NotNull(CopilotFormScreen.Showing(rows, Verified(Arguments()), 0));
+    }
+
+    [Theory]
+    [InlineData("github needs", "information.")]
+    [InlineData("github needs", " information.")]
+    [InlineData("github", "needs information.")]
+    [InlineData("github needs informa", "tion.")]
+    [InlineData("github-", "Copilot needs information.")]
+    public void A_wrapped_other_tool_heading_with_a_clipped_border_refuses_all_form_keys(string first, string second)
+    {
+        List<string> rows = [" " + first, " " + second, .. Screen()];
+        var form = Verified(Arguments());
+
+        Assert.Equal(FormCheck.Heading, CopilotFormScreen.Diagnose(rows, form, 0).Check);
+        Assert.False(CopilotFormScreen.Untouched(rows, form, 0));
+        Assert.Null(CopilotFormScreen.Input(rows, form, 0));
+        Assert.False(CopilotFormScreen.Cancels(rows, form, 0));
+    }
+
+    [Theory]
+    [InlineData("Copilot needs", "information.")]
+    [InlineData("Copilot needs", " information.")]
+    [InlineData("Copilot", "needs information.")]
+    public void A_wrapped_Copilot_heading_with_a_clipped_border_keeps_the_verified_form(string first, string second)
+    {
+        List<string> rows = [" " + first, " " + second, .. Screen()];
+        var form = Verified(Arguments());
+
+        Assert.Null(CopilotFormScreen.Showing(rows, form, 0));
+        Assert.True(CopilotFormScreen.Untouched(rows, form, 0));
+    }
+
+    [Fact]
+    public async Task A_wrapped_other_tool_heading_stops_the_answer_service_before_any_key_is_sent()
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.ToolStart("q1", "ask_user", Arguments(), 3));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var injector = new Replay(events, (_, rows) => [" " + new string('g', 105) + " needs", " information.", .. rows]);
+        var service = new AnswerService(source, f.Processes, injector, injector, injector, new AnswerOptions
+        {
+            CopilotHome = f.CopilotHome, PlatformSupported = true, ResumeWait = TimeSpan.Zero,
+            PollInterval = TimeSpan.FromMilliseconds(1), FormRecheck = TimeSpan.Zero,
+        });
+        var answer = CopilotPlannerTests.Answer(new { approach = "second-value", proceed = true, notes = "Go" }) with { Id = Id, Question = "q1" };
+
+        var result = await service.AnswerAsync(answer, sender: "phone");
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.Empty(injector.Sends);
+        Assert.Equal(0, injector.Entered);
     }
 
     [Fact]
@@ -98,6 +154,79 @@ public sealed class CopilotTallFormTests
     }
 
     const string MiddleHints = " enter accept \u00B7 tab next \u00B7 shift+tab prev \u00B7 ctrl+d decline \u00B7 esc cancel";
+
+    static JsonElement FourFields() => JsonSerializer.SerializeToElement(new
+    {
+        message = Arguments().GetProperty("message").GetString(),
+        requestedSchema = new { properties = new
+        {
+            approach = Arguments().GetProperty("requestedSchema").GetProperty("properties").GetProperty("approach"),
+            proceed = new { type = "boolean", title = "Proceed now" },
+            another = new { type = "boolean", title = "Another decision" },
+            notes = new { type = "string", title = "Notes" },
+        } },
+    });
+
+    static List<string> HeadinglessMiddle() =>
+        [" \u276F Yes", "   No", "", MiddleHints, new string('\u2500', 120)];
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void A_headingless_list_cannot_identify_either_of_two_middle_fields(int index)
+    {
+        var form = Verified(FourFields());
+        var rows = HeadinglessMiddle();
+
+        Assert.Equal(FormCheck.FieldHeading, CopilotFormScreen.Diagnose(rows, form, index).Check);
+        Assert.False(CopilotFormScreen.Untouched(rows, form, index));
+        Assert.Null(CopilotFormScreen.Input(rows, form, index));
+        Assert.False(CopilotFormScreen.Cancels(rows, form, index));
+    }
+
+    [Theory]
+    [InlineData(1, "Proceed now:")]
+    [InlineData(2, "Another decision:")]
+    public void A_visible_heading_identifies_the_middle_field_even_when_the_hints_are_shared(int index, string heading)
+    {
+        var form = Verified(FourFields());
+        List<string> rows = [" " + heading, .. HeadinglessMiddle()];
+
+        Assert.Null(CopilotFormScreen.Showing(rows, form, index));
+        Assert.NotNull(CopilotFormScreen.Showing(rows, form, index == 1 ? 2 : 1));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Conflicting_tool_and_ambiguous_middle_focus_stop_before_any_keys_for_that_field(bool middle)
+    {
+        using var f = new Fixture();
+        var args = middle ? FourFields() : Arguments();
+        var events = f.CopilotSession(Id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.ToolStart("q1", "ask_user", args, 3));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var injector = new Replay(events, (entered, rows) => middle
+            ? entered == 0 ? rows : HeadinglessMiddle()
+            : [" github needs information.", .. rows]);
+        var service = new AnswerService(source, f.Processes, injector, injector, injector, new AnswerOptions
+        {
+            CopilotHome = f.CopilotHome, PlatformSupported = true, ResumeWait = TimeSpan.Zero,
+            PollInterval = TimeSpan.FromMilliseconds(1), FormRecheck = TimeSpan.Zero,
+        });
+        var answer = CopilotPlannerTests.Answer(new { approach = "second-value", proceed = true, another = true, notes = "Go" });
+        if (!middle) { answer = CopilotPlannerTests.Answer(new { approach = "second-value", proceed = true, notes = "Go" }); }
+
+        var result = await service.AnswerAsync(answer with { Id = Id, Question = "q1" }, sender: "phone");
+
+        Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal(middle ? 1 : 0, injector.Entered);
+        Assert.Equal(middle ? 2 : 0, injector.Sends.Count);
+        Assert.DoesNotContain(injector.Sends, send => send.Text.Contains('\t') || send.Submit == SubmitKey.Tab);
+        if (!middle) { Assert.Equal(AnswerOutcome.Refused, result.Outcome); }
+    }
 
     [Theory]
     [InlineData(false, false)]
@@ -134,7 +263,7 @@ public sealed class CopilotTallFormTests
         Assert.True(CopilotFormScreen.Untouched(rows, form, 2));
         Assert.Equal(FormCheck.FieldHeading, CopilotFormScreen.Diagnose(rows, form, 1).Check);
         Assert.False(CopilotFormScreen.Untouched(rows, form, 1));
-        Assert.Null(CopilotFormScreen.Showing(rows.Skip(1).ToList(), form, 2));
+        Assert.Equal(FormCheck.FieldHeading, CopilotFormScreen.Diagnose(rows.Skip(1).ToList(), form, 2).Check);
         rows.Insert(0, " Expected:");
         Assert.NotNull(CopilotFormScreen.Showing(rows, form, 1));
         Assert.NotNull(CopilotFormScreen.Showing(rows, form, 2));
@@ -182,6 +311,40 @@ public sealed class CopilotTallFormTests
     static List<string> ClippedBox(string heading, bool framed) =>
         [heading, " " + new string(framed ? '\u2584' : '\u2500', 116), framed ? "  \u276F" : " \u276F",
             " " + new string(framed ? '\u2580' : '\u2500', 116), MiddleHints, new string('\u2500', 120)];
+
+    [Theory]
+    [InlineData("string", false, false)]
+    [InlineData("string", false, true)]
+    [InlineData("string", true, false)]
+    [InlineData("string", true, true)]
+    [InlineData("number", false, false)]
+    [InlineData("number", false, true)]
+    [InlineData("number", true, false)]
+    [InlineData("number", true, true)]
+    public void A_verified_typed_field_title_is_not_a_conflicting_elicitation_heading(string type, bool clipped, bool wrapped)
+    {
+        var title = wrapped ? new string('D', 105) + " needs information." : "Deployment needs information.";
+        var form = Verified(JsonSerializer.SerializeToElement(new { message = "Describe deployment.", requestedSchema = new
+        {
+            properties = new { deployment = new { type, title } },
+        } }));
+        var rows = ClippedBox(" " + title, framed: false);
+        rows[^2] = " enter accept \u00B7 ctrl+d decline \u00B7 esc cancel";
+        if (wrapped) { rows[0] = " " + new string('D', 105) + " needs"; rows.Insert(1, " information."); }
+        if (!clipped) { rows = [rows[^1], " Copilot needs information.", " Describe deployment.", "", .. rows]; }
+
+        Assert.Equal(FormCheck.Shown, CopilotFormScreen.Diagnose(rows, form, 0).Check);
+        Assert.True(CopilotFormScreen.Untouched(rows, form, 0));
+        Assert.NotNull(CopilotFormScreen.Input(rows, form, 0));
+        Assert.True(CopilotFormScreen.Cancels(rows, form, 0));
+        if (!clipped) { return; }
+
+        rows = [" " + title, "", .. rows];
+        Assert.Equal(FormCheck.Heading, CopilotFormScreen.Diagnose(rows, form, 0).Check);
+        Assert.False(CopilotFormScreen.Untouched(rows, form, 0));
+        Assert.Null(CopilotFormScreen.Input(rows, form, 0));
+        Assert.False(CopilotFormScreen.Cancels(rows, form, 0));
+    }
 
     [Theory]
     [InlineData(false)]
@@ -254,7 +417,7 @@ public sealed class CopilotTallFormTests
         Assert.Null(form.VerifiedFor(question with { Message = "different" + question.Message[9..] }));
     }
 
-    sealed class Replay(string events) : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard
+    sealed class Replay(string events, Func<int, List<string>, List<string>>? screen = null) : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard
     {
         public readonly List<KeySend> Sends = [];
         public int Entered;
@@ -275,6 +438,7 @@ public sealed class CopilotTallFormTests
             }
             if (Entered == 1) { rows = [.. rows.Take(21), " Proceed now:", " \u276F Yes", "   No", "", " enter accept \u00B7 tab next \u00B7 shift+tab prev \u00B7 ctrl+d decline \u00B7 esc cancel", rows[^1]]; }
             if (Entered == 2) { rows = [.. rows.Take(21), " Notes", new string('\u2500', 118), " \u276F" + (words.Length > 0 ? " " + words : ""), new string('\u2500', 118), " enter accept \u00B7 shift+tab prev \u00B7 ctrl+d decline \u00B7 esc cancel", rows[^1]]; }
+            if (screen is not null) { rows = screen(Entered, rows); }
             return Task.FromResult(new ConsoleScreen(Entered < 3 ? rows : ["(sent)"], null));
         }
 

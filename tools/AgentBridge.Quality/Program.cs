@@ -145,7 +145,7 @@ static class Program
     static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "explain", "dry-run", "check" };
     static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "ring", "base", "head", "files", "suite", "platform", "repo", "results", "issues", "run-url", "commit", "plan", "summary", "owner",
         "runners", "jobs", "max-queued", "max-wait", "min-online", "now", "project", "shard", "shards", "out", "whole-under", "pr", "max-seconds", "max-lines", "dll", "of",
-        "cache-dir", "fallback-dir", "trivy", "output" };
+        "cache-dir", "fallback-dir", "trivy", "output", "max-remainder-share", "fail-remainder-share" };
 
     /// <summary>
     /// The flake hunt's reporter (quality/README.md §5): classifies every test in the hunt's TRX

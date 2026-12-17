@@ -499,6 +499,23 @@ test('past the limit the end farthest from where turns came in is let go, and lo
   assert.equal(again.atLatest, false);
 });
 
+test('turns finished unseen while an earlier page is on its way are not fetched over the turns being read (#7178)', async (t) => {
+  const { client, store } = await setup(t, { count: 12, keep: 7, limit: 3 });
+  await store.open('h', ID);
+  store.live('h', session({ turn: `${ID}-turn-12`, responseTurn: `${ID}-turn-12`, turnCount: 11 }));
+  await store.loadEarlier('h', ID);
+  const held = holdHistory(t, client);
+  const loading = store.loadEarlier('h', ID);
+  await held.started;
+  store.live('h', session({ turn: `${ID}-turn-13`, responseTurn: `${ID}-turn-13`, userMessage: 'new', turnCount: 14 }));
+  held.release();
+  await loading;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const snap = store.get('h', ID);
+  assert.deepEqual(nums(snap), range(4, 10));
+  assert.equal(snap.atLatest, false);
+});
+
 test('the limit holds with no cursor to cut at: the oldest turns go and the history reads as ending there', async (t) => {
   const { store } = await setup(t, { count: 8, keep: 5 });
   const snap = await store.open('h', ID);

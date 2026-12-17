@@ -55,6 +55,17 @@ public class LiveRegionTests
     }
 
     [Fact]
+    public void Fleet_label_save_results_are_announced_through_the_live_region()
+    {
+        XNamespace ui = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+        XNamespace local = "using:AgentBridge.App";
+        var details = XDocument.Load(Path.Combine(Root, "src", "AgentBridge.App", "SessionDetails.xaml"));
+        var status = Assert.Single(details.Descendants(ui + "TextBlock"), e => (string?)e.Attribute("AutomationProperties.AutomationId") == "FleetNameStatus");
+        Assert.Equal("{x:Bind Card.FleetName.StatusText, Mode=OneWay}", (string?)status.Attribute("Text"));
+        Assert.Equal("{x:Bind Card.FleetName.StatusText, Mode=OneWay}", (string?)status.Attribute(local + "ReceiptMarkView.Announcement"));
+    }
+
+    [Fact]
     public void Rebinding_session_details_does_not_repeat_a_stored_window_announcement()
     {
         var source = File.ReadAllText(Path.Combine(Root, "src", "AgentBridge.App", "SessionDetails.xaml.cs"));

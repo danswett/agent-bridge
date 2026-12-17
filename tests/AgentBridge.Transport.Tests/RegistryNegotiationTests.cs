@@ -37,6 +37,7 @@ public sealed class RegistryNegotiationTests
     {
         await using var relay = await TestRelay.StartAsync();
         await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "publisher", "host");
+        Assert.Equal(98304, host.Relay.RegistryRecordMaxBytes);
         var result = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         host.Relay.Unhandled += f => result.TrySetResult(f);
         var json = $$$"""{"t":"{{{type}}}","id":1,"record":{"v":1,"machine":"{{{host.Id}}}","epoch":"0123456789abcdef","seq":1,"at":"2026-12-02T20:00:00Z","truncated":false,"sessions":[]}}""";

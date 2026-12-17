@@ -46,13 +46,13 @@ public sealed class RelayRefusedException(WebSocketCloseStatus? status, string? 
     : Exception($"relay closed the connection: {(int?)status} {reason}")
 {
     public int? Code => (int?)status;
-    // As the relay sent it: a 1012 before ready may carry a spread hint (ReconnectBackoff).
+    // As the relay sent it.
     public string? Reason => reason;
 }
 
 // One device's connection to the relay: sign in to it, prove the device key, then send
 // and receive opaque frames addressed by device id.
-public sealed class RelayClient : IAsyncDisposable
+public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
 {
     readonly ClientWebSocket ws;
     readonly SemaphoreSlim sendLock = new(1, 1);
@@ -77,6 +77,8 @@ public sealed class RelayClient : IAsyncDisposable
     public long BlobMaxBytes { get; private set; }
     // The largest feedback bundle (stored bytes) the relay takes, or 0 when it takes none.
     public long FeedbackMaxBytes { get; private set; }
+    // The signed-record budget this connection's relay negotiated in ready; 16 KiB from one that did not.
+    public int RegistryRecordMaxBytes { get; private set; } = RegistryStreamProtocol.LegacyMaxRecordBytes;
     // What the relay advertised in this connection's ready; empty from an older relay. A new
     // connection reads it afresh, so a reconnect to an older relay never keeps a capability.
     public IReadOnlySet<string> Capabilities { get; private set; } = new HashSet<string>();
@@ -123,6 +125,7 @@ public sealed class RelayClient : IAsyncDisposable
     // Match the publisher's record sizing; escaping valid '+' names can double the record.
     static readonly JsonSerializerOptions RegistryJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> rosterReads = new();
+    readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> seatRequests = new();
 
     // Frames held for a handler that is not attached yet.
     internal int QueuedFrames => inbound.Reader.Count;
@@ -218,7 +221,7 @@ public sealed class RelayClient : IAsyncDisposable
             var result = await done.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
             if (result.TryGetProperty("error", out var error) && error.GetString() is { } why)
             {
-                throw new InvalidOperationException("registry publication refused: " + why);
+                throw new RegistryPublicationRefusedException(why);
             }
         }
         finally { registryPuts.TryRemove(id, out _); }
@@ -278,6 +281,21 @@ public sealed class RelayClient : IAsyncDisposable
         finally { rosterReads.TryRemove(id, out _); }
     }
 
+    // One roleSeatsV1 request (docs/design/roster-seats-phase1.md "Wire"): message builds the frame from its id; the reply is
+    // the relay's seat-result. Callers check the roleSeatsV1 capability first; an older relay never answers.
+    public async Task<JsonElement> SeatRequestAsync(Func<long, object> message, CancellationToken ct = default)
+    {
+        var id = Interlocked.Increment(ref nextPush);
+        var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        seatRequests[id] = tcs;
+        try
+        {
+            await SendTextAsync(message(id), ct);
+            return await tcs.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+        }
+        finally { seatRequests.TryRemove(id, out _); }
+    }
+
     // Ends, never faults, when the connection does; the caller then reconnects.
     public Task Completion => loop;
     public WebSocketCloseStatus? CloseStatus => ws.CloseStatus;
@@ -287,7 +305,7 @@ public sealed class RelayClient : IAsyncDisposable
     {
         this.ws = ws; DeviceId = deviceId; Relay = relay;
         registryStream = new(ct => SendTextAsync(new { t = "registry-subscribe" }, ct),
-            ct => RegistryGetAsync(includeKnown: true, ct: ct), _ => ws.Abort());
+            ct => RegistryGetAsync(includeKnown: true, ct: ct), _ => RegistryChanged?.Invoke(), retryOnFailure: true);
         registryStream.Changed += () => RegistryChanged?.Invoke();
     }
 
@@ -298,7 +316,7 @@ public sealed class RelayClient : IAsyncDisposable
     }.Uri;
 
     // kind is one of the relay's device kinds: host, app, pwa, phone or test.
-    public static async Task<RelayClient> ConnectAsync(Uri relay, string token, P256KeyPair key, string name, string kind, CancellationToken ct = default, string? start = null, bool streamRegistry = false)
+    public static async Task<RelayClient> ConnectAsync(Uri relay, string token, P256KeyPair key, string name, string kind, CancellationToken ct = default, string? start = null, bool streamRegistry = false, bool registryShards = false)
     {
         var ws = new ClientWebSocket();
         // Keeps NATs, proxies and the hosting ingress from timing out an idle host. The timeout
@@ -315,7 +333,9 @@ public sealed class RelayClient : IAsyncDisposable
             await ws.ConnectAsync(new UriBuilder(SocketUri(relay)) { Query = "admit=1" }.Uri, ct);
             c = new RelayClient(ws, Wire.DeviceId(key.Public), relay);
             await c.SendTextAsync(new { t = "hello", token, pub = Wire.Hex(key.Public), name, kind, start = StartModes.Clean(start),
-                registry = new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes } }, ct);
+                // Shard-carrier pages (cut 4, #6128) only for a reader that says it assembles them: the host's serving connection (cut 6).
+                registry = registryShards ? (object)new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true, shards = true }
+                    : new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true } }, ct);
             var challenge = await c.ReceiveControlAsync("challenge", ct);
             var eph = Wire.Unhex(challenge.GetProperty("eph").GetString()!);
             var nonce = Wire.Unhex(challenge.GetProperty("nonce").GetString()!);
@@ -327,6 +347,7 @@ public sealed class RelayClient : IAsyncDisposable
             c.AccountId = early ? ready.GetProperty("account").GetString()! : challenge.GetProperty("account").GetString()!;
             c.Login = ready.GetProperty("login").GetString() ?? "";
             c.Capabilities = ReadCapabilities(ready);
+            c.RegistryRecordMaxBytes = RegistryStreamProtocol.RecordBudget(ready);
             if (ready.TryGetProperty("feedback", out var fb) && fb.ValueKind == JsonValueKind.Object && fb.TryGetProperty("max", out var fmax) && fmax.TryGetInt64(out var fm)) { c.FeedbackMaxBytes = Math.Max(0, fm); }
             // Absent from a relay without a blob store, and from one that predates it.
             if (ready.TryGetProperty("blobs", out var blobs) && blobs.ValueKind == JsonValueKind.Object && blobs.TryGetProperty("max", out var max) && max.TryGetInt64(out var m)) { c.BlobMaxBytes = Math.Max(0, m); }
@@ -424,6 +445,12 @@ public sealed class RelayClient : IAsyncDisposable
     // Test use: control frames this client has no case for, such as the session registry's.
     internal event Action<JsonElement>? Unhandled;
 
+    // Store-and-forward replies for RelayMessageConnection (X0), which sends only message-* controls.
+    event Action<JsonElement>? messageControl;
+    event Action<JsonElement>? IRelayMessageSocket.MessageControl { add => messageControl += value; remove => messageControl -= value; }
+    // Relaxed escaping keeps base64 '+' one byte, so a full capsule stays within Wire.MaxFrame.
+    Task IRelayMessageSocket.SendMessageControlAsync(object control, CancellationToken ct) => SendTextAsync(control, ct, RegistryJson);
+
     // Test use: send raw bytes the relay must refuse.
     internal async Task SendRawAsync(byte[] data, WebSocketMessageType type)
     {
@@ -496,6 +523,10 @@ public sealed class RelayClient : IAsyncDisposable
                         case "feedback-result":
                             if (blobRequests.TryRemove(j.GetProperty("id").GetInt64(), out var b)) { b.TrySetResult(j.Clone()); }
                             break;
+                        case "seat-result":
+                            if (j.TryGetProperty("id", out var sid) && sid.TryGetInt64(out var skey) && seatRequests.TryRemove(skey, out var seat)) { seat.TrySetResult(j.Clone()); }
+                            else { Unhandled?.Invoke(j.Clone()); }
+                            break;
                         case "roster" or "roster-enforce-result":
                             if (rosterReads.TryRemove(j.GetProperty("id").GetInt64(), out var rr)) { rr.TrySetResult(j.Clone()); }
                             break;
@@ -528,6 +559,7 @@ public sealed class RelayClient : IAsyncDisposable
                             registryStream.ApplyChanged(j);
                             Unhandled?.Invoke(j.Clone());
                             break;
+                        case "message-result" or "message-deliver": messageControl?.Invoke(j.Clone()); break;
                         default: Unhandled?.Invoke(j.Clone()); break;
                     }
                 }
@@ -557,6 +589,7 @@ public sealed class RelayClient : IAsyncDisposable
         foreach (var r in registries.Values) { r.Done.TrySetException(new IOException("relay connection ended")); }
         foreach (var p in registryPuts.Values) { p.TrySetException(new IOException("relay connection ended before registry publication completed")); }
         foreach (var r in rosterReads.Values) { r.TrySetException(new IOException("relay connection ended")); }
+        foreach (var s in seatRequests.Values) { s.TrySetException(new IOException("relay connection ended")); }
         if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
         {
             try { await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, default); }

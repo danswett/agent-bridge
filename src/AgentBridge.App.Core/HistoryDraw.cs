@@ -29,11 +29,12 @@ public sealed class HistoryDisclosure(PromptOrigin origin) : Observable
     public PromptOrigin Origin { get; } = origin;
     public bool IsDriven => !Origin.Schedule && !Origin.Unverified;
     public bool HasBy => Origin.By is not null;
+    public bool HasPreview => Origin.HasText && !open;
 
     public bool Open
     {
         get => open;
-        set { if (open != value) { open = value; Raise(); Raise(nameof(ToggleName)); Raise(nameof(ToggleText)); } }
+        set { if (open != value) { open = value; Raise(); Raise(nameof(ToggleName)); Raise(nameof(ToggleText)); Raise(nameof(HasPreview)); } }
     }
 
     public string ToggleName => Origin.DisclosureName(open);
@@ -54,14 +55,14 @@ public static class HistoryDraw
     // The live turn is drawn by the card, not twice. Prompt matching is only for older hosts
     // without turn ids: repeated or budget-shortened prompts cannot identify a turn (#2144).
     public static IReadOnlyList<HistoryRow> Rows(IReadOnlyList<HistoryTurn> turns, string? livePrompt, IDictionary<string, HistoryDisclosure>? kept = null, MessageClock? clock = null,
-        IDictionary<string, ClosedQuestion>? closed = null, string? activeQuestion = null, string? liveTurn = null)
+        IDictionary<string, ClosedQuestion>? closed = null, string? activeQuestion = null, string? liveTurn = null, Func<string, string?>? machineNameOf = null)
     {
         clock ??= MessageClock.Local;
         if (!string.IsNullOrEmpty(liveTurn)) { turns = [.. turns.Where(t => t.Id != liveTurn || closed is not null && t.Parts.Any(IsClosed))]; }
         var count = turns.Count;
         bool IsClosed(HistoryPart part) => part.Kind == HistoryPartKind.Question && part.Question is { } q && q.Id != activeQuestion;
         // The current view still draws Blocks. A mixed-items view opts in with its disclosure cache.
-        if (count > 0 && string.IsNullOrEmpty(liveTurn) && !string.IsNullOrWhiteSpace(livePrompt) && turns[^1].Prompt is { } last && last.Text.Trim() == livePrompt.Trim()
+        if (count > 0 && string.IsNullOrEmpty(liveTurn) && !string.IsNullOrWhiteSpace(livePrompt) && turns[^1].Prompt is { } last && DeliveryEnvelope.ForDisplay(last.Text).Trim() == livePrompt.Trim()
             && (closed is null || !turns[^1].Parts.Any(IsClosed))) { count--; }
         var from = Math.Max(0, count - HistoryLimits.Kept);
         var retained = closed is null ? new HashSet<string>() : turns.Skip(from).Take(count - from).Where(t => t.Unreadable != true)
@@ -72,12 +73,12 @@ public static class HistoryDraw
         }
         var rows = new List<HistoryRow>(count - from);
         var drawn = new HashSet<string>();
-        for (var i = from; i < count; i++) { rows.Add(Row(turns[i], kept, clock, closed, retained, drawn)); }
+        for (var i = from; i < count; i++) { rows.Add(Row(turns[i], kept, clock, closed, retained, drawn, machineNameOf)); }
         return rows;
     }
 
     static HistoryRow Row(HistoryTurn turn, IDictionary<string, HistoryDisclosure>? kept, MessageClock clock,
-        IDictionary<string, ClosedQuestion>? closed, HashSet<string> retained, HashSet<string> drawn)
+        IDictionary<string, ClosedQuestion>? closed, HashSet<string> retained, HashSet<string> drawn, Func<string, string?>? machineNameOf)
     {
         if (turn.Unreadable == true) { return new(turn.Id, null, null, [], Unreadable); }
         var blocks = new List<ConversationBlock>();
@@ -106,7 +107,7 @@ public static class HistoryDraw
         }
         // A prompt has no time of its own and takes its turn's; a reply takes its first part's.
         var times = new HistoryTimes(turn.Prompt is null || turn.At == default ? null : clock.Stamp(turn.At), replyAt is { } at ? clock.Stamp(at) : null);
-        if (PromptOrigin.OfHistory(turn.Prompt, turn.Kind is not (TurnKind.Notification or TurnKind.Scheduled)) is not { } origin) { return new(turn.Id, null, turn.Prompt?.Text, blocks, cut ? CutShort : null, times) { Items = items }; }
+        if (PromptOrigin.OfHistory(turn.Prompt, kind: turn.Kind, machineNameOf: machineNameOf) is not { } origin) { return new(turn.Id, null, turn.Prompt?.Text is { } said ? DeliveryEnvelope.ForDisplay(said) : null, blocks, cut ? CutShort : null, times) { Items = items }; }
         if (kept is null || !kept.TryGetValue(turn.Id, out var disclosure) || disclosure.Origin.Text != origin.Text || disclosure.Origin.Label != origin.Label)
         {
             disclosure = new HistoryDisclosure(origin);

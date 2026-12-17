@@ -138,7 +138,7 @@ public sealed partial class LaunchReplyActivityTests
         await r.EndFollowingAsync();
         var q = Assert.Single(r.Launcher.TrustQuestions());
         Assert.Equal(first.Id, q.Id);
-        var result = await r.Launcher.AnswerTrustAsync(Guid.NewGuid(), q.Id, trust: true, "phone", "a phone").WaitAsync(TimeSpan.FromSeconds(10));
+        var result = await r.Launcher.AnswerTrustAsync(Guid.NewGuid(), q.Id, trust: true, "phone", "a phone").WaitAsync(HangGuard);
         Assert.False(q.Answerable);
         Assert.Equal(TrustAnswerOutcome.Refused, result.Outcome);
         Assert.Empty(r.Typed);

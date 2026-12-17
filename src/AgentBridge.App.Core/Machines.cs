@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -16,6 +17,7 @@ public sealed class Machine : IAsyncDisposable
         Host = host;
         Cards = cards;
         Toasts = toasts;
+        cards.EnrollmentOrigin = IsLocal ? EnrollmentOrigin.Local : EnrollmentOrigin.Remote;
         cards.SnapshotCurrent = () => SnapshotCurrent;
         // Nor are rows a gap in its events may have left out of date (#427): the recovery's snapshot
         // begins only once it has read hello, status and usage again, and until then the list looked
@@ -169,6 +171,8 @@ public interface IFleetLink : IAsyncDisposable
     // shown, and what the confirmation showed (accept, null on a quiet machine). uncheckedPolicy:
     // the person confirmed PolicyLine (#3307). Null when it cannot be signed now. None in a stand-in.
     SignedCommand? SignUpdateNow(byte[]? machinePublic, string machine, string release, UpdateBusy? accept, string request, bool uncheckedPolicy = false) => null;
+    // A manage.agents.set press (Phase 1, #6382), signed as for SignTrust, for that machine alone with those args. None in a stand-in.
+    SignedCommand? SignAgents(byte[]? machinePublic, string machine, JsonElement args, string request) => null;
     // This app's own device id on the relay, which a machine approves to answer folder-trust
     // questions from; and the people's devices (the PWA, this app elsewhere) the relay lists now.
     string? DeviceId => null;
@@ -270,6 +274,7 @@ public sealed class Fleet : IAsyncDisposable
         if (signed is not null) { main.MachineOf(machine)?.NowPresses.Add(request); }
         return signed;
     }
+    public SignedCommand? SignAgents(byte[]? machinePublic, string machine, JsonElement args, string request) => link.SignAgents(machinePublic, machine, args, request);
     public string? DeviceId => link.DeviceId;
     public IReadOnlyList<FleetHost> People => link.People;
 
@@ -674,7 +679,7 @@ public sealed class RelayFleetLink : IFleetLink
                 catch (OperationCanceledException) { break; }
                 continue;
             }
-            await WaitAsync(backoff.Next(endedWith, endedWhy), ct);
+            await WaitAsync(backoff.Next(), ct);
         }
     }
 
@@ -781,6 +786,9 @@ public sealed class RelayFleetLink : IFleetLink
         machinePublic is { } k && Wire.DeviceId(k) == machine
             ? Transfers.SignUpdateNow(key, k, release, accept, DateTimeOffset.UtcNow, request, uncheckedPolicy)
             : null;
+
+    public SignedCommand? SignAgents(byte[]? machinePublic, string machine, JsonElement args, string request) =>
+        machinePublic is { } k && Wire.DeviceId(k) == machine ? Transfers.SignAgents(key, k, args, DateTimeOffset.UtcNow, request) : null;
 
     public async ValueTask DisposeAsync()
     {

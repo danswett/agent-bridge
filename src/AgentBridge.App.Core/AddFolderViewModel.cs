@@ -75,7 +75,15 @@ public sealed class AddFolderViewModel(HostConnection host, Func<Task<string?>> 
 
     public async Task ApproveAsync()
     {
-        if (State != AddFolderState.Confirming || PendingPath is not { } path || sending || !Available) { return; }
+        if (State != AddFolderState.Confirming || PendingPath is not { } path || sending) { return; }
+        if (!Available)
+        {
+            // End an open confirmation when the host stops offering approval.
+            PendingPath = null;
+            StatusText = AddFolderTexts.Generic;
+            State = AddFolderState.Refused;
+            return;
+        }
         sending = true;
         State = AddFolderState.Adding;
         var next = AddFolderState.Refused;

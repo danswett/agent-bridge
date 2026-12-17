@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import * as auth from '../../js/auth-state.js';
-import { readSession } from '../../js/protocol.js';
+import { readSession, displayName } from '../../js/protocol.js';
 
 const source = readFileSync(new URL('../../js/ui/sign-in-view.js', import.meta.url), 'utf8')
   .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
@@ -66,7 +66,7 @@ function setup(t) {
     route: () => ({ client: { request: async () => ({ outcome: 'started', flow: 'f' }) } }),
   };
   const View = vm.runInNewContext(`${source}\nSignInBanners`, {
-    ...auth, h, glyph: () => h('span'), document: doc, queueMicrotask,
+    ...auth, h, glyph: () => h('span'), document: doc, queueMicrotask, displayName,
     whileVisible: () => ({ stop() {} }), setTimeout: () => 1, clearTimeout() {},
   });
   const view = new View(container, hosts, { now: () => now });

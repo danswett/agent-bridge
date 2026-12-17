@@ -13,7 +13,16 @@ namespace AgentBridge.Host;
 public sealed record FleetLaunchInput(int Version, Guid Request, Guid Grant, string Name, string Workspace, string Agent,
     string? Target = null, string? Model = null, string? LaunchProfile = null, string? Effort = null, string? Context = null,
     string? Permissions = null, bool Isolated = false, string? Prompt = null, string? DisplayRole = null,
-    string? Claim = null, bool? EndWhenIdle = null, DateTimeOffset? QueueDeadline = null, DateTimeOffset? FollowingDeadline = null);
+    string? Claim = null, bool? EndWhenIdle = null, DateTimeOffset? QueueDeadline = null, DateTimeOffset? FollowingDeadline = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? WatchUntil = null,
+    // The catalog role whose seat the target opens for the session (RoleSeatLaunchHook); its kind travels as DisplayRole.
+    // Omitted when null, so a launch without one binds and serializes exactly as before.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SeatRole = null,
+    // A headless Copilot worker (docs/design/session-adoption.md section 4): ungranted, plain workspace only. Omitted when null.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Headless = null,
+    // A stored session to reopen in its own folder (owner, Dec 15, Phase 1): ungranted only; no workspace, fleet name, role or end-when-idle.
+    // Refused only while it is live. Omitted when null, so a launch without one binds and serializes exactly as before.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Resume = null);
 public sealed record FleetLaunchReceipt(Guid Request, Guid Grant, long Generation, LaunchResult Result, string? Permissions,
     bool Registered, GrantUsage? Usage, GrantCaps? Caps, string? Reason = null)
 {
@@ -25,17 +34,43 @@ internal sealed record FleetLaunchContext(FleetLaunchInput Input, GrantSubject S
     GrantCaps? Caps = null)
 {
     public bool Admitted, Starting;
+    // Phase 1 (#6382): no grant named; admitted only while agents.restrictions is off, with no grant counters.
+    public bool Ungranted => Input.Grant == Guid.Empty;
 }
 internal sealed class FleetLaunchDenied(string reason) : InvalidOperationException(reason);
 
 public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string?> account, string device,
-    AgentCredentials credentials, ISessionLauncher launcher, ProfileDisk? disk = null)
+    AgentCredentials credentials, ISessionLauncher launcher, ProfileDisk? disk = null, Func<int, GrantProcessObservation>? inspect = null)
 {
     readonly GrantStore store = new(folder, key, new(folder), new([], [], [], [], [], [], [], []));
     readonly GrantCounters counters = new(new(folder, key, new(folder), new([], [], [], [], [], [], [], [])));
+    readonly Func<int, GrantProcessObservation> observe = inspect ?? Observe;
+    // #6392: ungranted workers have no grant counters, so their live slots free here, on the same exit or pid-reuse proof Reconcile uses.
+    readonly Dictionary<string, ProcessInstance> workers = [];
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     { PropertyNameCaseInsensitive = false, NumberHandling = JsonNumberHandling.Strict,
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true };
+
+    internal static bool Ungranted(FleetLaunchInput input) => input.Grant == Guid.Empty;
+    internal string Device => device;
+    // Fixed-word lines only: request and session ids and the name of the audit check that failed.
+    public Action<string>? Log { get; init; }
+    // The wire keeps times to the millisecond, but the subject digest signs ticks, so a stated subject carries its start as ticks.
+    internal sealed record StatedSubject(string Account, string SourceHost, string Session, string Credential, int Pid, long StartedTicks)
+    {
+        internal static StatedSubject Of(GrantSubject s) =>
+            new(s.Account, s.SourceHost, s.Session, s.Credential, s.ProcessInstance.Pid, s.ProcessInstance.StartedAt.UtcTicks);
+    }
+    internal static GrantSubject? Stated(JsonElement data)
+    {
+        try
+        {
+            return data.ValueKind == JsonValueKind.Object && data.TryGetProperty("subject", out var j) && j.ValueKind == JsonValueKind.Object
+                && j.Deserialize<StatedSubject>(Json) is { StartedTicks: > 0 } s && s.StartedTicks <= DateTimeOffset.MaxValue.UtcTicks
+                ? new(s.Account, s.SourceHost, s.Session, s.Credential, new(s.Pid, new DateTimeOffset(s.StartedTicks, TimeSpan.Zero))) : null;
+        }
+        catch (JsonException) { return null; }
+    }
 
     // A request that does not parse is left to the local path, which refuses and audits it.
     internal static FleetLaunchInput? TryParse(JsonElement data)
@@ -49,29 +84,66 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         if (data.ValueKind != JsonValueKind.Object || ProtocolJson.ByteCount(data) > LaunchProtocol.MaxRequest
             || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)) { throw new FleetLaunchDenied("bad-argument"); }
         var input = data.Deserialize<FleetLaunchInput>(Json);
-        if (input is null || input.Version != 1 || input.Request == Guid.Empty || input.Grant == Guid.Empty
-            || string.IsNullOrWhiteSpace(input.Name) || string.IsNullOrWhiteSpace(input.Workspace)
+        if (input is null || input.Version != 1 || input.Request == Guid.Empty || input.WatchUntil is not null && input.Grant != Guid.Empty
+            || string.IsNullOrWhiteSpace(input.Name) || input.Resume is null && string.IsNullOrWhiteSpace(input.Workspace)
+            || input.Resume is not null && (input.Grant != Guid.Empty || input.Workspace.Length != 0 || input.Isolated || input.Headless is not null
+                || input.DisplayRole is not null || input.SeatRole is not null || input.EndWhenIdle is not null || input.Claim is not null
+                || input.Resume.Length is 0 or > 128 || input.Resume.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_')))
             || !LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal) || input.Permissions is not (null or "ask" or "allowAll")
             || new[] { input.Model, input.Effort, input.Context }.Any(v => v is not null && !LaunchProtocol.IsTuning(v))
             || input.LaunchProfile is not null && !Identity.IsValidProfile(input.LaunchProfile)
             || input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null
-            || LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"), Claim = input.Claim }) is not null)
+            || input.SeatRole is not null && (!LaunchProtocol.IsRole(input.SeatRole) || input.DisplayRole is null)
+            || input.Headless is not null && (input.Headless != true || input.Grant != Guid.Empty || input.Agent != "copilot" || input.Isolated
+                || input.Effort is not null || input.Context is not null)
+            || LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"),
+                Claim = input.Claim, DisplayRole = input.DisplayRole }) is not null)
         { throw new FleetLaunchDenied("bad-argument"); }
+        if (LaunchProtocol.CheckEndWhenIdle(new LaunchRequest { Request = input.Request.ToString("D"),
+            EndWhenIdle = input.EndWhenIdle, DisplayRole = input.DisplayRole }) is not null) { throw new FleetLaunchDenied("bad-argument"); }
         return input;
     }
     internal Task<FleetLaunchContext> PrepareAsync(AgentCredential caller, FleetLaunchInput input) =>
-        PrepareAsync(Subject(credentials, account() ?? "", device, caller), caller.Session, input);
+        PrepareAsync(Subject(credentials, account() ?? "", device, caller, input.Grant == Guid.Empty
+            && (input.WatchUntil is not null || HostSettings.RestrictionsOff(folder))), caller.Session, input);
 
     // G9: a subject another host of this account attested after the receiver verified the signed envelope and own-peer
     // trust. It never reaches a local credential path; a local source host, another account or a malformed tuple refuses.
     internal Task<FleetLaunchContext> PrepareRemoteAsync(GrantSubject subject, FleetLaunchInput input) =>
         PrepareAsync(RemoteSubject(subject), subject.Session, input);
 
+    // The launch payload a request id is bound to; a grantless watch carries the same payload plus its deadline.
+    internal static string Bind(FleetLaunchInput input) =>
+        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input with { WatchUntil = null }, ProtocolJson.Options)));
+
+    internal void CheckWatch(FleetLaunchContext context, AgentCredential? caller)
+    {
+        var mine = account();
+        if (string.IsNullOrEmpty(mine) || mine != context.Subject.Account || caller is not null && !credentials.IsLive(caller))
+        { throw new FleetLaunchDenied("policy"); }
+    }
+
     async Task<FleetLaunchContext> PrepareAsync(GrantSubject subject, string session, FleetLaunchInput input)
     {
-        var binding = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input, ProtocolJson.Options)));
-        var context = new FleetLaunchContext(input, subject, binding);
-        var old = counters.Lookup(input.Grant, input.Request, subject, binding);
+        var context = new FleetLaunchContext(input, subject, Bind(input));
+        if (input.WatchUntil is null) { ReleaseEndedWorkers(); }
+        if (context.Ungranted)
+        {
+            if (input.WatchUntil is not null) { CheckWatch(context, null); }
+            else
+            {
+                context = context with { Offered = await launcher.OptionsAsync() };
+                Admission(context, session);
+            }
+            return context with { Request = new LaunchRequest { Request = input.Request.ToString("D"), Agent = input.Agent,
+                Workspace = input.Resume is null ? input.Workspace : null, FleetName = input.Resume is null ? input.Name : null, Resume = input.Resume,
+                Model = input.Model, Effort = input.Effort, Context = input.Context,
+                Profile = input.Agent == "agency" ? input.LaunchProfile : null, Permissions = input.Permissions ?? "ask", Prompt = input.Prompt,
+                DisplayRole = input.DisplayRole, Claim = input.Claim, EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline,
+                FollowingDeadline = input.FollowingDeadline, SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole,
+                Headless = input.Headless } };
+        }
+        var old = counters.Lookup(input.Grant, input.Request, subject, context.Binding);
         if (old.Problem == GrantCounterProblem.Duplicate) { return context with { Replay = Recorded(context, old) }; }
         if (old.Problem == GrantCounterProblem.Binding) { throw new FleetLaunchDenied("duplicate-id"); }
         if (old.Problem != GrantCounterProblem.NotFound) { throw new FleetLaunchDenied(CounterReason(old)); }
@@ -93,24 +165,28 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             Workspace = input.Workspace, FleetName = input.Name, Model = effective.Model, Effort = effective.Effort,
             Context = effective.Context, Profile = input.Agent == "agency" ? effective.Profile : null,
             Permissions = effective.Permission, Prompt = input.Prompt, DisplayRole = input.DisplayRole, Claim = input.Claim,
-            EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline, FollowingDeadline = input.FollowingDeadline } };
+            EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline, FollowingDeadline = input.FollowingDeadline,
+            SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole } };
+    }
+    // Unknown or the same live process keeps the slot; an unconfirmed start was never tracked, so it never frees one.
+    void ReleaseEndedWorkers()
+    {
+        KeyValuePair<string, ProcessInstance>[] tracked;
+        lock (workers) { tracked = [.. workers]; }
+        foreach (var (session, process) in tracked)
+        {
+            var seen = observe(process.Pid);
+            if (seen.Status != GrantProcessStatus.Exited && (seen.Status != GrantProcessStatus.Live || seen.Instance == process)) { continue; }
+            credentials.LaunchGate.SessionEnded(session);
+            lock (workers) { workers.Remove(session); }
+        }
     }
     EffectiveLaunch Evaluate(FleetLaunchContext context, string session)
     {
         var input = context.Input;
-        var (settings, problem) = HostSettings.Load(folder);
-        if (problem is not null || settings.SectionProblems.Any()) { throw new FleetLaunchDenied("policy"); }
-        if (settings.ReadOnly || !settings.Launch.Enabled || !settings.Agents.Enabled || !settings.Agents.LaunchEnabled)
-        { throw new FleetLaunchDenied("kill-switch"); }
-        // Under 1 GiB free on the profile's disk (agent-launch-scope.md section 11); free space that cannot be read allows the launch.
-        if ((disk ?? credentials.FleetGrant.Disk).Refusal() is not null) { throw new FleetLaunchDenied("diskLow"); }
-        var inbound = settings.Agents.InboundLocal.Launch;
-        var agent = context.Offered!.Agents.SingleOrDefault(a => a.Id == input.Agent);
-        if (inbound is null || agent is null || !inbound.Agents.Contains(input.Agent)
-            || settings.Agents.Excludes(session)
-            || settings.Agents.ExcludedWorkspaces.Contains(input.Workspace)) { throw new FleetLaunchDenied("scope"); }
-        if (input.Target is not null && input.Target != device && input.Target != "agent_bridge_" + device[..16])
-        { throw new FleetLaunchDenied("target-offline"); }
+        var settings = Admission(context, session);
+        var inbound = settings.Agents.InboundLocal.Launch!;
+        var agent = context.Offered!.Agents.Single(a => a.Id == input.Agent);
         var workspaces = context.Offered.Workspaces.Where(w => w.Isolate == true
             && (inbound.Workspaces.Contains("approved") || inbound.Workspaces.Contains(w.Label))).Select(w => w.Label).ToImmutableArray();
         var scope = new GrantScope([device], workspaces, [input.Agent], [.. agent.Models],
@@ -123,6 +199,36 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             input.Agent, input.Model, input.LaunchProfile, input.Effort, input.Context, input.Permissions), DateTimeOffset.UtcNow);
         return decision.Launch is { } launch ? launch : throw new FleetLaunchDenied("scope");
     }
+    // The checks every fleet launch keeps; the inbound allow-list only while a grant is the authority.
+    HostSettings Admission(FleetLaunchContext context, string session)
+    {
+        var input = context.Input;
+        var (settings, problem) = HostSettings.Load(folder);
+        if (problem is not null || settings.SectionProblems.Any()) { throw new FleetLaunchDenied("policy"); }
+        if (settings.ReadOnly || !settings.Launch.Enabled || !settings.Agents.Enabled || !settings.Agents.LaunchEnabled)
+        { throw new FleetLaunchDenied("kill-switch"); }
+        if (context.Ungranted && settings.Agents.Restrictions) { throw new FleetLaunchDenied("grant-missing"); }
+        // With no grant the own-account boundary is the remaining fence: the host must still be signed in to the account it prepared under.
+        if (context.Ungranted && (account() is not { Length: > 0 } current || current != context.Subject.Account)) { throw new FleetLaunchDenied("policy"); }
+        // Under 1 GiB free on the profile's disk (agent-launch-scope.md section 11); free space that cannot be read allows the launch.
+        if ((disk ?? credentials.FleetGrant.Disk).Refusal() is not null) { throw new FleetLaunchDenied("diskLow"); }
+        var inbound = settings.Agents.InboundLocal.Launch;
+        if (context.Offered!.Agents.All(a => a.Id != input.Agent)
+            || !context.Ungranted && (inbound is null || !inbound.Agents.Contains(input.Agent))
+            // allowAll stays the owner's explicit opt-in even with restrictions off.
+            || context.Ungranted && input.Permissions == "allowAll" && inbound?.AllowAllLaunch != true
+            || context.Ungranted && input.Agent == "agency" && input.LaunchProfile is { } profile
+                && inbound?.Profiles.Contains(profile, StringComparer.Ordinal) != true
+            || settings.Agents.Excludes(session)
+            // The session to resume (owner, Dec 15) is held to the person's exclusions too.
+            || input.Resume is { } resumed && settings.Agents.Excludes(resumed)
+            || settings.Agents.ExcludedWorkspaces.Contains(input.Workspace)) { throw new FleetLaunchDenied("scope"); }
+        if (!Local(input.Target, device)) { throw new FleetLaunchDenied("target-offline"); }
+        return settings;
+    }
+    // No target, this device's id or its node id (fleet-grants-cli.md: "the local node id counts as local").
+    internal static bool Local(string? target, string device) =>
+        target is null || target == device || target == "agent_bridge_" + device[..16];
     internal string? Check(FleetLaunchContext context, AgentCredential caller) =>
         credentials.IsLive(caller) ? Check(context, caller.Session) : "policy";
     // The source host attested the live agent; there is no local credential to recheck for a remote subject.
@@ -130,6 +236,12 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
 
     string? Check(FleetLaunchContext context, string session)
     {
+        if (context.Ungranted)
+        {
+            try { Admission(context, session); }
+            catch (FleetLaunchDenied e) { return e.Message; }
+            return launcher.FleetConfig is { } config ? credentials.FleetGrant.CheckUngrantedDispatch(config, context.Request!) : "policy";
+        }
         var latest = store.TryGetUsable(context.Input.Grant, context.Grant!.Generation);
         if (!latest.Usable) { return StoreReason(latest.Problem); }
         try
@@ -148,6 +260,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     }
     internal void Admit(FleetLaunchContext context)
     {
+        if (context.Ungranted) { return; }
         var result = counters.Reserve(context.Input.Grant, context.Grant!.Generation, context.Input.Request,
             context.Subject, context.Binding, context.Caps ?? throw new FleetLaunchDenied("policy"));
         if (!result.Accepted) { throw new FleetLaunchDenied(CounterReason(result)); }
@@ -155,6 +268,33 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     }
     internal FleetLaunchReceipt Finish(FleetLaunchContext context, LaunchResult result)
     {
+        if (context.Ungranted)
+        {
+            // Registered only on the same process-bound terminal audit row the granted path requires; an unresolved process is not proven.
+            var principal = Principal(context.Subject);
+            var sourceRequest = AgentPipeLaunch.LaunchId(principal, context.Input.Request.ToString("D")).ToString("D");
+            StopTarget? target = null;
+            string? failed = null;
+            if (result is { Outcome: LaunchOutcome.Started, Session: { } id })
+            {
+                try { target = GateLaunchAudit.Started(folder, sourceRequest, principal, GateLaunchAudit.Ungranted, id, out failed); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException or TimeoutException)
+                { failed = e.GetType().Name; }
+            }
+            var started = target is not null;
+            if (target is not null) { lock (workers) { workers[target.Session] = target.ProcessInstance; } }
+            var permissions = result.Launched?.Permissions ?? context.Request?.Permissions;
+            // #7524 (owner: a started launch always says started): with no grant, a proof that fails after the session started is
+            // a note on a started receipt, never a refusal or an unconfirmed answer. The session is not relaunched or ended.
+            if (!started && result is { Outcome: LaunchOutcome.Started, Session: { } pending } && permissions is not null)
+            {
+                Log?.Invoke($"fleet launch: started without its audit proof (check={failed ?? "none"}); request={sourceRequest} session={pending}; reported started, audit pending");
+                return new(context.Input.Request, Guid.Empty, 0, result, permissions, true, null, null, AuditPending);
+            }
+            if (!started && result.Outcome == LaunchOutcome.Started) { return Receipt(context, new(LaunchOutcome.Unconfirmed), null, "audit-unavailable"); }
+            return new(context.Input.Request, Guid.Empty, 0, result, started ? permissions : null,
+                started, null, null, started ? null : Reason(result));
+        }
         if (context.Admitted)
         {
             GrantCounterResult moved;
@@ -184,28 +324,40 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         return new(context.Input.Request, row.Grant, row.Generation, new(outcome) { Session = row.Target?.Session },
             row.Permissions, row.Target is not null && row.Permissions is "ask" or "allowAll", record.Usage, row.Caps, row.Reason);
     }
+    // On a registered (started) receipt, this reason is a note: the start's audit proof could not be read; the launch is not refused.
+    internal const string AuditPending = "audit-unavailable";
     internal static FleetLaunchReceipt Receipt(FleetLaunchContext? context, LaunchResult result, FleetLaunchInput? input, string? reason) =>
         new((input ?? context?.Input)?.Request ?? Guid.Empty, (input ?? context?.Input)?.Grant ?? Guid.Empty, context?.Grant?.Generation ?? 0,
             result, null, false, null, context?.Caps, reason);
-    static string Reason(LaunchResult result) => result.Reason is "scope" or "policy" or "kill-switch" or "diskLow" ? result.Reason
+    // "policy" is only a refusal's code: the launch service's own fixed code is carried as it is, a busy result with no code is
+    // "busy", a failed one (nothing is running) "start-failed", and an unconfirmed result with no fixed code is "unconfirmed".
+    internal static string Reason(LaunchResult result) => result.Code is { } code && ServiceCodes.Contains(code, StringComparer.Ordinal) ? code
+        : result.Reason is "scope" or "policy" or "kill-switch" or "diskLow" or "queue-full" or "queue-timeout"
+        or "caller-ended" or "unavailable" or "workspace" or "name-gate" ? result.Reason
         : result.Reason is { } reason && reason.StartsWith("grant-", StringComparison.Ordinal) ? reason
+        // A failure's or busy result's text can name a folder or label, so it is never searched for "audit" or "fleetName".
+        : result.Outcome == LaunchOutcome.Failed ? LaunchService.StartFailedCode
+        : result.Outcome == LaunchOutcome.Busy ? LaunchService.BusyCode
         : result.Reason?.Contains("audit", StringComparison.OrdinalIgnoreCase) == true ? "audit-unavailable"
-        : result.Reason?.Contains("fleetName", StringComparison.Ordinal) == true ? "name-gate" : "policy";
+        : result.Reason?.Contains("fleetName", StringComparison.Ordinal) == true ? "name-gate"
+        : result.Outcome == LaunchOutcome.Unconfirmed ? "unconfirmed" : "policy";
+    static readonly string[] ServiceCodes = [LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, LaunchService.StartingCode,
+        LaunchService.StartFailedCode, LaunchService.CredentialCode, LaunchService.KillSwitchCode, LaunchService.WorkspaceCode, LaunchService.BadArgumentCode];
     static string CounterReason(GrantCounterResult result) => result.Problem switch
     { GrantCounterProblem.Full => "duplicate-store-full", GrantCounterProblem.Binding => "duplicate-id",
         GrantCounterProblem.Hourly or GrantCounterProblem.Daily or GrantCounterProblem.Live => "grant-exhausted",
         GrantCounterProblem.Clock => "grant-expired", _ => StoreReason(result.StoreProblem) };
-    GrantSubject RemoteSubject(GrantSubject s) => account() is { Length: > 0 } mine && s.Account == mine && s.SourceHost != device
+    internal GrantSubject RemoteSubject(GrantSubject s) => account() is { Length: > 0 } mine && s.Account == mine && s.SourceHost != device
         && s.SourceHost.Length == 32 && s.SourceHost.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')
         && !string.IsNullOrWhiteSpace(s.Session) && !string.IsNullOrWhiteSpace(s.Credential) && s.ProcessInstance.Pid > 0
         ? s : throw new FleetLaunchDenied("policy");
     // A local subject keeps the credential-store principal; a remote one is keyed by its own source host.
     string Principal(GrantSubject s) => s.SourceHost == device ? credentials.SessionPrincipal(s.Session)
         : AgentProtocol.Principal(s.SourceHost, s.Session);
-    internal static GrantSubject Subject(AgentCredentials credentials, string account, string device, AgentCredential caller)
+    internal static GrantSubject Subject(AgentCredentials credentials, string account, string device, AgentCredential caller, bool ungranted = false)
     {
-        if (!credentials.IsLive(caller) || caller.Kind != "session" || caller.Scope != AgentProtocol.ScopeReadReplyLaunch
-            || caller.Depth != 0 || caller.LaunchId == AgentCredentials.AdoptedLaunch) { throw new FleetLaunchDenied("policy"); }
+        if (!credentials.IsLive(caller) || caller.Kind != "session" || !ungranted && (caller.Scope != AgentProtocol.ScopeReadReplyLaunch
+            || caller.Depth != 0 || caller.LaunchId == AgentCredentials.AdoptedLaunch)) { throw new FleetLaunchDenied("policy"); }
         return new(account, device, caller.Session, caller.Id, new(caller.RootPid, caller.RootStartUtc));
     }
     internal static string StoreReason(GrantStoreProblem problem) => problem switch

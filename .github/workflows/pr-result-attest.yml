@@ -1,0 +1,47 @@
+name: Attest PR test results
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+permissions:
+  contents: read
+jobs:
+  attest-result:
+    continue-on-error: true # Optional evidence never blocks full CI; missing proof produces no artifact.
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.run_attempt == 1 && github.event.workflow_run.head_repository.full_name == github.repository && vars.AB_CI_RESULT_REUSE == 'shadow' && vars.AB_CI_RESULT_REUSE_KILL_SWITCH == 'clear'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      id-token: write
+      attestations: write
+    steps:
+      # Only default-branch code runs with signing authority, never the source PR.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - run: dotnet build tools/AgentBridge.Quality -c Release
+      - name: Collect current first-pass head evidence
+        id: candidate
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ github.event.workflow_run.id }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll pr-result-reuse --ci-produce "$SOURCE_RUN"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: steps.candidate.outcome == 'success'
+        with:
+          subject-path: result.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: success() && steps.candidate.outcome == 'success'
+        with:
+          name: pr-result-${{ github.event.workflow_run.id }}
+          path: result.json
+          if-no-files-found: error
+          retention-days: 1

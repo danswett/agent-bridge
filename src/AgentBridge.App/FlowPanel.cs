@@ -30,7 +30,7 @@ public sealed partial class FlowPanel : Panel
             if (!double.IsNaN(laidAt)) { NewWidths++; }
             laidAt = availableSize.Width;
         }
-        var size = Lay(availableSize.Width, (_, _) => { });
+        var size = Lay(availableSize.Width, measure: true, (_, _) => { });
         // A child that left (a footer's delegate line ending) is forgotten, not kept for the panel's life.
         if (offered.Count > Children.Count)
         {
@@ -41,18 +41,19 @@ public sealed partial class FlowPanel : Panel
 
     protected override Size ArrangeOverride(Size finalSize)
     {
-        Lay(finalSize.Width, (child, rect) => child.Arrange(rect));
+        // A wrapped child can desire less than it was offered. Measuring at that narrower
+        // arranged width invalidates measure again and can alternate forever (#3782).
+        Lay(finalSize.Width, measure: false, (child, rect) => child.Arrange(rect));
         return finalSize;
     }
 
-    // Measures every shown child against the line's width and places it, returning the size used.
-    Size Lay(double width, Action<UIElement, Rect> place)
+    Size Lay(double width, bool measure, Action<UIElement, Rect> place)
     {
         double x = 0, y = 0, line = 0, widest = 0;
         foreach (var child in Children)
         {
             if (child.Visibility == Visibility.Collapsed) { continue; }
-            var size = Fit(child, width);
+            var size = measure ? Fit(child, width) : child.DesiredSize;
             // An empty piece of text takes no room and no spacing.
             if (size.Width <= 0) { place(child, new Rect(x, y, 0, 0)); continue; }
             if (x > 0 && x + Spacing + size.Width > width)

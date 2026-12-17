@@ -30,13 +30,16 @@ in this slice.
   No collector, publisher or client is assigned to a named machine.
 * Session truth, outcomes, credentials and policy remain with their authoritative
   host/device under the existing protection and retention rules. The relay holds
-  protected account/roster state and the bounded, memory-only registry described
+  protected account/roster state and the bounded registry described
   in [fleet-session-registry.md](fleet-session-registry.md); it is not an approval
   authority or a store for decrypted session content.
 * If a host leaves, its sessions become unavailable/stale, not empty or completed.
   Another live node can read the remaining fleet; it cannot impersonate the lost
-  host or inherit its keys. Registry memory rebuilds from host snapshots after a
-  relay restart. Client caches are disposable and never grant authority.
+  host or inherit its keys. The [registry recovery design](../protocol/roster.md#session-registry-each-machines-sessions)
+  adds an Azure checkpoint, rehydrated as stale display-only rows until host
+  confirmation; memory/off backends still rebuild from host snapshots after a
+  relay restart.
+  Client caches are disposable and never grant authority.
   Removing HA changes only that client's view, not messaging, pairing or approval
   delivery for the other clients.
 
@@ -224,7 +227,7 @@ privileges for HA, agents or third parties.
 
 Wire limits come from the operation specs, not the renderer: e.g. launch prompts
 remain 16 KiB UTF-8 (20 KiB total request), agent messaging retains its 4,096
-UTF-16-unit limit, and registry snapshots retain 64 sessions with the negotiated record and frame caps
+UTF-16-unit limit, and production registry snapshots retain the legacy 64-session subset while bounded page publication stays dark pending reader assembly, with record and frame caps
 ([roster.md](../protocol/roster.md#negotiated-registry-caps)) and one get per two seconds. Attachment, reply, update and rate
 limits remain their existing contracts. Retries reuse documented request identity
 and outcome rules; an unconfirmed outcome is never "not sent" or permission to

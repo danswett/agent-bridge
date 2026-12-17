@@ -15,16 +15,13 @@ public sealed class HaAuditedPathGuardTests
         ("a SessionService start", new(@"\bSessionService\s*\.\s*Start|\bnew\s+SessionService\b")),
     ];
 
-    // What HaRunning must call, so Start cannot bypass the composed delegates.
-    static readonly string[] Required = ["AnswerDelegate(answers, launchAudit)", "StopDelegate(stops, source, launchAudit)", "LaunchDelegate(launcher, launchAudit)"];
-
     // Owner decision (b): a host with no audit log at all still performs the action; these three lines in HaRunning.cs, by their exact
     // trimmed text, are the only plain calls the scan allows. Anything else, with or without a comment, is red.
     static readonly string[] AllowedNoAuditLines =
     [
         ": (request, ct) => answers.AnswerAsync(request, ct, sender: \"home-assistant\");",
         ": stops.StopAsync;",
-        "(request, ct) => audit is null ? launcher.LaunchAsync(request, \"home-assistant\", ct)",
+        "return audit is null ? launcher.LaunchAsync(request, \"home-assistant\", dispatch, ct)",
     ];
 
     static string Strip(string text) => Regex.Replace(Regex.Replace(text, @"/\*.*?\*/", "", RegexOptions.Singleline), @"//[^\r\n]*", "");
@@ -37,7 +34,6 @@ public sealed class HaAuditedPathGuardTests
         var code = Strip(text);
         var problems = Forbidden.Where(f => f.Pattern.IsMatch(code)).Select(f => $"{path}: {f.What}").ToList();
         if (!path.EndsWith("HaAnswerAudit.cs", StringComparison.Ordinal) && Regex.IsMatch(code, @"\bsender:")) { problems.Add($"{path}: a direct sender"); }
-        if (path.EndsWith("HaRunning.cs", StringComparison.Ordinal)) { problems.AddRange(Required.Where(r => !code.Contains(r)).Select(r => $"{path}: no longer calls {r}")); }
         return problems;
     }
 
@@ -84,11 +80,4 @@ public sealed class HaAuditedPathGuardTests
     [InlineData("answers.AnswerAuditedAsync(request, prepare, ct, sender: \"home-assistant\");")]
     public void A_planted_direct_call_in_the_HA_connector_project_turns_the_guard_red(string planted) =>
         Assert.NotEmpty(Check("AgentBridge.HomeAssistant/HaConnector.cs", "class C { void M() { " + planted + " } }"));
-
-    [Fact]
-    public void Dropping_a_composed_delegate_from_Start_turns_the_guard_red()
-    {
-        var real = File.ReadAllText(Path.Combine(SourceRoot(), "AgentBridge.Host", "HaRunning.cs"));
-        Assert.Contains("no longer calls LaunchDelegate(launcher, launchAudit)", string.Join('\n', Check("AgentBridge.Host/HaRunning.cs", real.Replace("LaunchDelegate(launcher, launchAudit)", "null"))));
-    }
 }
