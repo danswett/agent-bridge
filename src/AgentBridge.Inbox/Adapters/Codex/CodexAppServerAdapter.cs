@@ -35,6 +35,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         public ReadOnlyMemory<byte>? Payload = payload;
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
+        public bool First { get; init; }
     }
     sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End);
     // An open item/tool/requestUserInput: the server's request id as written (to answer it by, next slice), its turn, and what it asks.
@@ -163,8 +164,35 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         lock (gate) { (threadId, planModel) = (id, plan ? model ?? Text(thread, "model") : null); Emit("negotiated", null, null); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
     }
-    // Admitted only once turn/start is answered with a turn id; until it is sent a caller cancel withdraws it without effect.
+    // §5a: an urgent append (class urgent: urgent and owner mail, as the inbox path writes them; or one scheduled for the next eligible
+    // boundary) is delivered into the turn this adapter has open,
+    // by turn/steer naming that turn, and not held for the turn's end. The adapter decides, not the keeper: it is the one that knows
+    // its open turn. With no turn open, or one whose turn/start is not answered yet, it goes as any send does, first in line. If the
+    // server refuses the steer (the turn ended meanwhile: its own check), nothing was delivered and it is queued first in line; if
+    // the outcome is unknown it is never sent again by either door. Ordinary mail (next turn) is untouched.
     public Task<AdapterResult> SendAsync(Envelope envelope, CancellationToken ct)
+    {
+        var f = envelope.Fields;
+        if (f.Verb != Verb.Append || f.Class != MessageClass.Urgent && f.Schedule != Schedule.NextEligibleBoundary) { return QueueAsync(envelope, ct, first: false); }
+        if (f.Payload.Length > MaxInputBytes) { return Done(Outcome.Unsupported, "unsupported:max-input-bytes"); }
+        string? open;
+        lock (gate)
+        {
+            // A retry of one already steered shares that attempt; one already queued is answered by the queue's own record.
+            if (steers.TryGetValue(f.OperationId, out var known)) { return known.Fingerprint == envelope.Fingerprint ? known.Attempt.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
+            open = ops.ContainsKey(f.OperationId) || writing is not null ? null : current?.Id;
+        }
+        return open is null ? QueueAsync(envelope, ct, first: true) : Boundary(open);
+
+        async Task<AdapterResult> Boundary(string turn)
+        {
+            var steered = await SteerInto(envelope, turn);
+            return steered is { Outcome: Outcome.Refused or Outcome.Stale, ProvenNoEffect: true } && steered.Reason != "identity-conflict" ? await QueueAsync(envelope, ct, first: true) : steered;
+        }
+    }
+    // Admitted only once turn/start is answered with a turn id; until it is sent a caller cancel withdraws it without effect.
+    // first: ahead of what already waits (urgent and owner mail), behind any other such message.
+    Task<AdapterResult> QueueAsync(Envelope envelope, CancellationToken ct, bool first)
     {
         var f = envelope.Fields;
         if (f.Payload.Length > MaxInputBytes) { return Done(Outcome.Unsupported, "unsupported:max-input-bytes"); }
@@ -175,7 +203,9 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             if (lost || threadId is null) { return Done(Outcome.Refused, lost ? "codex:transport-closed" : "codex:not-negotiated"); }
             if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
-            held.Add(ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, f.Payload));
+            ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, f.Payload) { First = first };
+            // Ahead of ordinary mail, in acceptance order among its own kind.
+            if (first) { held.Insert(held.TakeWhile(h => h.First).Count(), op); } else { held.Add(op); }
         }
         if (ct.CanBeCanceled) { ct.Register(() => Withdraw(op, "withdrawn-before-turn-start")); }
         _ = PumpAsync();
@@ -189,7 +219,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     // was taken into the turn (runtime-ingested), and the turn's completed end that it was processed.
     public Task<AdapterResult> SteerAsync(Envelope envelope, CancellationToken ct) => SteerInto(envelope, envelope.Fields.ExpectedTurnId);
 
-    // turn: the turn the message is meant for.
+    // turn: the turn the message is meant for: the sender's (the steer verb) or this adapter's own open turn (an urgent append).
     Task<AdapterResult> SteerInto(Envelope envelope, string? turn)
     {
         var f = envelope.Fields;

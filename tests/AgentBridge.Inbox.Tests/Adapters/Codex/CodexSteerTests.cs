@@ -284,6 +284,115 @@ public sealed class CodexSteerTests
         Assert.Equal((Outcome.Unknown, "outcome-unknown:another-turn"), (result.Outcome, result.Reason));
     }
 
+    // What the inbox path writes for urgent and owner mail: an append, class urgent (its schedule stays next-turn). No turn is named
+    // by anyone: the adapter delivers it into the turn it has open.
+    static Envelope Urgent(string text, Guid? op = null, Schedule schedule = Schedule.NextTurn, MessageClass cls = MessageClass.Urgent) => Encoding.UTF8.GetBytes(text) is var bytes ? Envelope.Create(new(1, op ?? Guid.NewGuid(), "acct",
+        new("ls", AddressMode.SuccessorAllowed, null), Guid.Empty, 1, 1, Verb.Append, cls, schedule, null, null, null, "text/plain", bytes.Length,
+        Convert.ToHexString(SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "corr", null, null), new(OriginKind.Person, "pc", null)) : null!;
+    Task<AdapterResult> Sent(Envelope envelope) => adapter.SendAsync(envelope, default).WaitAsync(TimeSpan.FromSeconds(5));
+
+    [Theory]
+    [InlineData(MessageClass.Urgent, Schedule.NextTurn)]
+    [InlineData(MessageClass.Normal, Schedule.NextEligibleBoundary)]
+    [InlineData(MessageClass.Urgent, Schedule.NextEligibleBoundary)]
+    public async Task An_urgent_append_during_a_turn_is_steered_into_the_adapters_own_open_turn(MessageClass cls, Schedule schedule)
+    {
+        await InTurn();
+        var envelope = Urgent("owner: stop and read this", schedule: schedule, cls: cls);
+
+        var sending = Sent(envelope);
+        var line = await server.NextLine();
+        server.Reply(line, """{"turnId":"turn_1"}""");
+        var result = await sending;
+
+        var call = JsonDocument.Parse(line).RootElement;
+        Assert.Equal(("turn/steer", "turn_1", "owner: stop and read this", envelope.Fields.OperationId.ToString("D")), (call.GetProperty("method").GetString(),
+            call.GetProperty("params").GetProperty("expectedTurnId").GetString(), call.GetProperty("params").GetProperty("input")[0].GetProperty("text").GetString(),
+            call.GetProperty("params").GetProperty("clientUserMessageId").GetString()));
+        Assert.Equal((Outcome.Admitted, "turn_1", S.ProviderAdmitted), (result.Outcome, result.NativeId, result.State));
+        // Once, by one door: nothing is queued behind it for the turn's end.
+        server.Completed("turn_1", "completed");
+        Assert.True(await server.Silent());
+        Assert.Equal(S.Processed, (await adapter.QueryOutcomeAsync(envelope.Fields.OperationId, default)).State);
+    }
+
+    [Fact]
+    public async Task An_urgent_append_with_no_turn_open_starts_a_turn_as_any_send_does()
+    {
+        await Negotiated();
+
+        var sending = Sent(Urgent("wake up"));
+        var line = await server.NextLine();
+        server.Reply(line, """{"turn":{"id":"turn_1"}}""");
+
+        Assert.Contains("\"turn/start\"", line);
+        Assert.Equal(Outcome.Admitted, (await sending).Outcome);
+    }
+
+    [Fact]
+    public async Task An_urgent_append_the_server_refuses_to_steer_is_queued_first_in_line_and_delivered_once_at_the_turns_end()
+    {
+        await InTurn();
+        var normal = adapter.SendAsync(Append("ordinary mail, sent first"), default);
+        var urgent = adapter.SendAsync(Urgent("urgent, sent second"), default);
+        // The turn ended between this adapter's look and the server's: its error is proof nothing was steered.
+        server.Fail(await server.NextLine(), -32600, "expected turn is not active");
+        Assert.True(await server.Silent());
+
+        server.Completed("turn_1", "completed");
+        var next = await server.NextLine();
+
+        // The urgent one starts the next turn, ahead of the ordinary one that was accepted before it; and it is a start, not a steer.
+        Assert.Contains("\"turn/start\"", next);
+        Assert.Contains("urgent, sent second", next);
+        server.Reply(next, """{"turn":{"id":"turn_2"}}""");
+        var delivered = await urgent.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal((Outcome.Admitted, "turn_2"), (delivered.Outcome, delivered.NativeId));
+        Assert.False(normal.IsCompleted);
+    }
+
+    [Fact]
+    public async Task An_urgent_append_whose_steer_is_unknown_is_never_sent_again_by_either_door()
+    {
+        await InTurn();
+        var envelope = Urgent("did it land");
+        server.FailWrites = true;
+        var result = await Sent(envelope);
+        server.FailWrites = false;
+
+        var again = await Sent(envelope);
+        server.Completed("turn_1", "completed");
+
+        Assert.Equal((Outcome.Unknown, Outcome.Unknown), (result.Outcome, again.Outcome));
+        Assert.True(await server.Silent());
+    }
+
+    [Fact]
+    public async Task Urgent_appends_queued_behind_an_unanswered_turn_start_keep_their_order_ahead_of_ordinary_mail()
+    {
+        await Negotiated();
+        var first = adapter.SendAsync(Append("the prompt that starts the turn"), default);
+        var start = await server.NextLine();
+        // turn/start is not answered yet: there is no turn to steer into, so these wait, urgent ones first, in the order accepted.
+        _ = adapter.SendAsync(Append("ordinary"), default);
+        _ = adapter.SendAsync(Urgent("urgent one"), default);
+        _ = adapter.SendAsync(Urgent("urgent two"), default);
+        Assert.True(await server.Silent());
+
+        server.Reply(start, """{"turn":{"id":"turn_1"}}""");
+        await first;
+        var order = new List<string>();
+        for (var turn = 2; turn <= 4; turn++)
+        {
+            server.Completed($"turn_{turn - 1}", "completed");
+            var line = await server.NextLine();
+            order.Add(JsonDocument.Parse(line).RootElement.GetProperty("params").GetProperty("input")[0].GetProperty("text").GetString()!);
+            server.Reply(line, """{"turn":{"id":"turn_N"}}""".Replace("N", turn.ToString()));
+            await Task.Delay(30);
+        }
+        Assert.Equal(["urgent one", "urgent two", "ordinary"], order);
+    }
+
     // turn/start during a turn steers into it (the adapter's own rule since X1), so a send must never become a steer by accident.
     [Fact]
     public async Task A_send_during_a_turn_still_waits_for_its_end_and_is_never_written_as_a_steer()
