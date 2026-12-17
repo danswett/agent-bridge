@@ -604,7 +604,8 @@ public sealed class ScriptCredentialCommandsTests : IDisposable
     public async Task The_launch_fleet_tick_and_untick_are_app_presses_bound_to_state()
     {
         credentials.MintScript("pump-wake");
-        // The host's own policy still decides: with agents off the tick is refused even with a valid confirmation.
+        // The host's own policy still decides: with agents stated off the tick is refused even with a valid confirmation.
+        File.WriteAllText(Path.Combine(fixture.Root, HostSettings.FileName), JsonSerializer.Serialize(new { agents = new { enabled = false } }));
         var early = await Confirm("scripts.grant-fleet");
         var off = await Assert.ThrowsAsync<InvalidOperationException>(() => Handler(CallerKind.App)(channel, "scripts.grant-fleet", Press(early)));
         Assert.Contains("agents.enabled", off.Message);

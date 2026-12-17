@@ -169,6 +169,78 @@ public sealed partial class DeliveryLaneSchedulerTests
         if (failure == "draft") { Assert.Equal("person's draft", console.Text); }
     }
 
+    // A discovery hold (an unrecognised process of any kind) is no fence: the reply binds its own process, which typing proves live.
+    [Theory]
+    [InlineData(AgentKind.Claude, "claude.exe")]
+    [InlineData(AgentKind.Copilot, "copilot")]
+    public async Task An_owner_reply_is_queued_and_typed_while_discovery_is_held(AgentKind heldKind, string exe)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
+        var events = fixture.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        fixture.Processes.Run(AgentKind.Copilot, 100);
+        fixture.Processes.RunUndated(heldKind, 701, exe);
+        if (heldKind == AgentKind.Claude) { fixture.ClaudeSessionFile(701, "99999999-9999-4999-8999-999999999999"); fixture.Processes.Unidentify(heldKind, 701); }
+        await using var source = fixture.Source(); await source.RefreshAsync();
+        Assert.Equal([heldKind], source.Held?.Agents);
+        var console = new BatchConsole(events, "", "");
+        var gate = new DeliveryGate();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console,
+            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false });
+        using var lane = new LaneComposition(() => new() { LaneDelivery = true }, () => true, gate, replier,
+            LaneScreens.Create(source, console, fixture.Time), fixture.Root, _ => { }, fixture.Time);
+        var owner = new OwnerReplyQueue(lane, source, replier, console, () => "account", _ => true, () => null, _ => null);
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "reply", IntentSource = () => ReplyIntent.Steer };
+        var reply = await owner.OfferAsync(request, new("person", Local: true), () => true);
+        Assert.True(reply?.Outcome == AnswerOutcome.Queued, reply?.Reason);
+        Assert.True(lane.HasPending(id));
+        await lane.Screens.RefreshAsync(id);
+        await lane.Resolve().Scheduler!.DeliverNextAsync(id);
+        Assert.NotNull(source.Held);
+        Assert.Equal(1, console.Submits);
+    }
+
+    // L5 (gpt G1 on #7317): a person's reply to an inbox-owned session, through the production ingress (SessionService offers it to the owner
+    // queue and gives the replier what the queue declines), is one inbox append: the fenced console can never type a queued reply.
+    [Fact]
+    public async Task An_owner_reply_to_an_inbox_owned_session_is_one_inbox_append_and_never_a_lane_entry()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
+        var events = fixture.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        fixture.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = fixture.Source(); await source.RefreshAsync();
+        var console = new BatchConsole(events, "", "");
+        var owned = new InboxOwnsOne(id);
+        var fenced = new InboxOwnedConsoleFence(console, pid => source.Snapshot().Where(s => s.ProcessId == pid).Select(s => s.Id), owned, _ => { });
+        var appends = new List<string>();
+        var gate = new DeliveryGate();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, fenced, new ReplyOptions
+        {
+            CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, InputOwnership = owned,
+            InboxReply = (r, _, _) => { appends.Add(r.Request); return Task.FromResult(new ReplyResult(AnswerOutcome.Queued)); },
+        });
+        using var lane = new LaneComposition(() => new() { LaneDelivery = true }, () => true, gate, replier,
+            LaneScreens.Create(source, fenced, fixture.Time), fixture.Root, _ => { }, fixture.Time);
+        var owner = new OwnerReplyQueue(lane, source, replier, fenced, () => "account", _ => true, () => null, _ => null) { InputOwnership = owned };
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "reply", IntentSource = () => ReplyIntent.Steer };
+
+        var queued = await owner.OfferAsync(request, new("person", Local: true), () => true);
+        var reply = queued ?? await replier.ReplyAsync(request, "person");
+        Assert.Null(queued);
+        Assert.Equal(AnswerOutcome.Queued, reply.Outcome);
+        Assert.Equal([request.Request], appends);
+        Assert.False(lane.HasPending(id));
+        Assert.Equal(0, console.Submits);
+    }
+
+    sealed class InboxOwnsOne(string session) : IInputOwnership
+    {
+        public bool InboxOwns(string sessionId) => sessionId == session;
+    }
+
     [Fact]
     public async Task A_direct_person_reply_retried_after_a_restart_into_a_ready_lane_is_not_typed_again()
     {
@@ -326,5 +398,52 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.False(proof.Current(trust, "account"));
         store.Put(person.Public, TrustedPeerStore.Person, fixture.Time.GetUtcNow().AddHours(1));
         Assert.False(proof.Current(trust, "account"));
+    }
+
+    // #6215: an owner reply the app queues is sized against the composer OfferAsync read, so one a short window cannot show is
+    // refused at offer by name (no mailbox covers this session), never queued to fail at its turn; a short one is queued.
+    [Fact]
+    public async Task A_queued_owner_reply_too_large_for_the_composer_read_at_offer_is_refused_by_name_and_a_short_one_is_queued()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
+        var events = fixture.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        fixture.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = fixture.Source(); await source.RefreshAsync();
+        var console = new BatchConsole(events, "", "") { Height = 12 };
+        var gate = new DeliveryGate();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console,
+            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false });
+        using var lane = new LaneComposition(() => new() { LaneDelivery = true }, () => true, gate, replier,
+            LaneScreens.Create(source, console, fixture.Time), fixture.Root, _ => { }, fixture.Time);
+        var owner = new OwnerReplyQueue(lane, source, replier, console, () => "account", _ => true, () => null, _ => null);
+        ReplyRequest Reply(string text) => new() { Id = id, Request = Guid.NewGuid().ToString(), Text = text, IntentSource = () => ReplyIntent.Steer };
+        var big = await owner.OfferAsync(Reply(new string('w', 1000)), new("person", Local: true), () => true);
+        Assert.NotEqual(AnswerOutcome.Queued, big?.Outcome);
+        Assert.Matches(@"about \d+ characters fit now", big?.Reason ?? "");
+        Assert.False(lane.HasPending(id));
+        Assert.Equal(0, console.Submits);
+        var small = await owner.OfferAsync(Reply("short reply"), new("person", Local: true), () => true);
+        Assert.True(small?.Outcome == AnswerOutcome.Queued, small?.Reason);
+    }
+
+    // #6215: a typed offer the composer cannot show is refused at offer by name, telling the sender about how much fits now
+    // (always less than the body, never the documented limit), and a body of emoji is sized between scalars, never thrown on.
+    [Fact]
+    public void A_typed_offer_too_large_for_the_composer_names_about_how_much_fits_now()
+    {
+        using var f = new Fake(dispatch: true);
+        foreach (var sender in new[] { new DeliverySender("agent"), new DeliverySender("me", Owner: true) })
+        {
+            var refused = f.Scheduler.Offer(Guid.NewGuid(), "target", sender, new string('x', 4096), () => true, composerFit: t => t.Length <= 512);
+            Assert.Equal((DeliveryOfferState.Refused, "tooLargeToVerify"), (refused.State, refused.Code));
+            var room = int.Parse(System.Text.RegularExpressions.Regex.Match(refused.Reason ?? "", @"about (\d+) characters fit now").Groups[1].Value);
+            Assert.InRange(room, 1, 511);
+            var emoji = f.Scheduler.Offer(Guid.NewGuid(), "target", sender, string.Concat(Enumerable.Repeat("\U0001F600", 500)), () => true,
+                composerFit: t => t.Length <= 512);
+            Assert.Equal("tooLargeToVerify", emoji.Code);
+            Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Offer(Guid.NewGuid(), "target", sender, "short", () => true, composerFit: t => t.Length <= 512).State);
+        }
     }
 }

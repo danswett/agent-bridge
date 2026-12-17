@@ -97,36 +97,40 @@ Azure or production authority. `relay-probe` exists, but its source/caller
 retirement is separate; preserve HTTP, CORS, TLS, DNS and failure evidence.
 Do not move repo deployment policy into the generic host.
 
-### `quality`: repo automation, execution and regressions (37 at baseline; 32 retained)
+### `quality`: repo automation, execution and regressions (37 at baseline; 24 retained)
 
 `agent-bridge-quality main-red --run-id N --repository OWNER/REPO [--dry-run]`
 applies incident plans, classification and guarded quarantine using UTF-8 body files.
 Dry run writes nothing. The workflow builds trusted main's native Quality tool;
-the legacy `main-red.ps1` and its test remain for separate removal.
+native `MainRedParityTests` pin the legacy behaviour, so the legacy `main-red.ps1`
+and its test are deleted.
 
-Automation group: `ci-speed.ps1`, `main-red.ps1`,
-`merge-rule-sweep.ps1`, `pages-candidate.ps1`,
-`post-receipt.ps1`, `red-minutes.ps1`, `rerun-known-flakes.ps1`,
+Native `agent-bridge-quality ci-speed` and its script-captured goldens replace
+`ci-speed.ps1`, so it and `test-ci-speed.ps1` are deleted.
+
+Native `agent-bridge-quality merge-rule-sweep` replaces `merge-rule-sweep.ps1` in `merge-rule-sweep.yml` (Dec 15), and
+native `MergeRuleSweepTests` replace `test-merge-rule-sweep.ps1`, so both are deleted.
+
+Automation group:
+`pages-candidate.ps1`,
+`post-receipt.ps1`, `red-minutes.ps1`,
 `revert-culprit.ps1`.
 
 Execution/evidence group: `efficiency-active-session.ps1`,
 `nuget-mirror.ps1`, `plan.ps1`,
-`product-test-retry.ps1`, `product-test-shards.ps1`, `run.ps1`,
-`stage-ci-diagnostics.ps1`, `stage-test-results.ps1`, `watchdog.ps1`.
+`run.ps1`,
+`stage-test-results.ps1`.
 
 Native `stage-ci-diagnostics` rebuilds coverage/TRX and self-test evidence for
-`ci.yml`, reusing `trx-sanitize`. The staging scripts and regression remain for
-`app-full.yml`; that caller cutover and deletion are tracked in
-[6299](https://github.com/danswett/agent-bridge/issues/6299).
+`ci.yml` and `app-full.yml`, reusing `trx-sanitize`; native
+`StageCiDiagnosticsCommandTests` replace the deleted `stage-ci-diagnostics.ps1`
+and `test-ci-diagnostics.ps1`.
 
 Regression group: `efficiency-active-session.Tests.ps1`,
-`test-ci-diagnostics.ps1`, `test-ci-speed.ps1`, `test-halts-upload.ps1`,
-`test-main-red.ps1`,
-`test-merge-rule-sweep.ps1`,
+`test-halts-upload.ps1`,
 `test-pages-workflow.ps1`, `test-post-receipt.ps1`,
-`test-product-crash.ps1`, `test-product-retry.ps1`,
-`test-product-shards.ps1`, `test-public-results.ps1`,
-`test-red-minutes.ps1`, `test-rerun-known-flakes.ps1`,
+`test-product-crash.ps1`, `test-public-results.ps1`,
+`test-red-minutes.ps1`,
 `test-revert-culprit.ps1`.
 
 Owner: native quality/CI parity, [4956][i4956]; approved receipt publisher
@@ -154,16 +158,16 @@ retain its configuration/signature assertions and Quality/bootstrap byte parity.
 The signed-tool delivery boundary is unchanged.
 The allow-listed environment input keeps the source in memory and avoids stdin
 encoding/newline changes; its value is never a command-line argument.
-[PR 5359][p5359] owns the known-flake workflow caller, not deletion of its
-retained script/tests. [PR 5264][p5264] owns preparatory public-result predicates,
+[PR 5359][p5359] owns the known-flake workflow caller; the retained script and
+its test are deleted in [5808](https://github.com/danswett/agent-bridge/issues/5808). [PR 5264][p5264] owns preparatory public-result predicates,
 not the whole stager. Proposed remaining work: native runners, adapters,
 allow-listed artifact reconstruction and fixtures; preserve crash/timeout
 classification and refusal of incomplete evidence. Receipt ownership and
 publication authority do not change with a command port.
 
-### `quality/fixtures` and `quality/lab`: isolated verification (15)
+### `quality/fixtures` and `quality/lab`: isolated verification (14)
 
-Fixtures (2): `product-retry-trx.ps1`, `watchdog-logs.ps1`.
+Fixtures (1): `product-retry-trx.ps1`.
 
 Lab (13): `agent-sim.ps1`, `beta-acceptance.ps1`, `nightly-verdict.ps1`,
 `provision.ps1`, `release-gate.ps1`, `release-verify.ps1`, `run.ps1`,
@@ -237,10 +241,8 @@ The [inventory's task/payload rows][tasks] are the canonical detailed evidence.
 | Source / task family | Replacement boundary or disposition |
 |---|---|
 | `build/shadow-week.ps1`: `AgentBridgeShadowHost_<sid>`, `AgentBridgeShadowRun_<sid>` | Native isolated job lifecycle; preserve backup, failure rollback and prior task state. |
-| `build/shadow-soak-vm.ps1`: `AgentBridgeSoakTunnel`, `AgentBridgeSoakDriver` | Native owned tunnel/driver jobs, then retire generated PS payloads. |
 | `build/rehearsal-azure-vmw.ps1`: `Rehearsal job <id>`, `Rehearsal Hyperloop Server` | Native bounded rehearsal process/jobs, with expiry, outcomes and cleanup ownership. |
 | Same file: `Rehearsal WSL Docker` | Keep needed non-PS payload; replace PS registration orchestration, not blanket deletion. |
-| `tools/AgentBridge.Rehearsal/SoakDriver.cs` | Remove embedded pwsh task restart through a native scheduler boundary; a C# driver alone is not PS-free. |
 | `tools/lab/forms-soak/README.md`: `FormsSoak` | Historical recipe; existing tasks are not inspected or removed and need separate authorized cleanup. |
 | `host-transport-evidence-runbook.md`: `SG-relay-drop-revert` | Native fail-safe rollback before removing the elevated firewall dead-man recipe. |
 | `src/AgentBridge.Local/ScriptTaskPlan.cs`: user-named task in `\Slipgates\` | Open product-scope question: remove fleet dependence without silently deleting the person's optional script-credential feature. |

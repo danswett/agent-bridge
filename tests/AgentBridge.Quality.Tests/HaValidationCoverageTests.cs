@@ -15,7 +15,6 @@ public class HaValidationCoverageTests
     [InlineData("ha-contract-fixtures", 1, "affected", "ha-contract-drift.yml", "exists")]
     [InlineData("ha-contract-drift", 3, "always", "ha-contract-drift.yml", "exists")]
     [InlineData("migrate-rollback", 4, "always", null, "partial")]
-    [InlineData("shadow-soak", 4, "always", null, "exists")]
     public void Retained_HA_checks_keep_their_ring_selection_and_execution_contract(
         string id, int ring, string select, string? where, string status)
     {
@@ -102,7 +101,7 @@ public class HaValidationCoverageTests
         var jobs = CiJobs();
 
         Assert.Equal(
-            new[] { "plan", "runner-pool", "product", "product-complete", "ha-integration", "light" },
+            new[] { "plan", "runner-pool", "product", "product-complete", "ha-integration", "light-node", "light-dotnet", "light-pwa" },
             Needs(jobs, "quality-gate"));
         Assert.Equal(new[] { "plan", "app-pack", "app", "app-installer" }, Needs(jobs, "app-gate"));
         Assert.Equal(new[] { "quality-gate", "app-gate" }, Needs(jobs, "publish-gate"));

@@ -131,7 +131,7 @@ public class MainRedTests
         Assert.DoesNotContain("\u200b", body, StringComparison.Ordinal);
         Assert.Equal(2, body.Split('\n').Count(l => l == "```"));
         body = Eval(E with { Jobs = [new(new string('x', 20000), "failure", Enumerable.Repeat(new string('x', 20000), 100).ToArray())] }).Body!;
-        Assert.True(body.Length <= 12000); Assert.EndsWith("```", body); Assert.Null(SingleTest(body));
+        Assert.True(body.Length <= 12000); Assert.EndsWith("```", body);
         Assert.Contains("log was unreadable", Eval(E with { Jobs = [J() with { LogReadable = false }] }).Body);
         Assert.Contains("no test name was found", Eval(E with { Jobs = [J() with { Tests = [] }] }).Body);
     }
@@ -152,69 +152,21 @@ public class MainRedTests
         };
         var plan = Eval(evidence);
         Assert.Contains(postOnly ? "post-merge tier only" : "CI failing", plan.Title);
-        Assert.Equal(postOnly ? Test : null, SingleTest(plan.Body!));
         Assert.Contains("CI failing", Eval(evidence with { Jobs = [J("app-gate")] }).Title);
         var unexplained = Eval(evidence with { Jobs = [.. evidence.Jobs!, J("quality-gate") with { Tests = [] }] });
         Assert.Contains("CI failing", unexplained.Title);
-        Assert.Null(SingleTest(unexplained.Body!));
     }
 
-    [Theory]
-    [InlineData("A.B.C.Method", true)] [InlineData("login.spec.mjs:43", true)] [InlineData("path/a.spec.mjs:1", true)]
-    [InlineData("A.B.C.M\u200beth", false)] [InlineData("login.spec.mjs:0", false)] [InlineData("log was unreadable", false)]
-    [InlineData("A.B", false)] [InlineData("A.B.C\n  A.B.Other", false)] [InlineData("A.B.C [sanitized]", false)]
-    public void Only_one_supported_ordinal_test_per_post_merge_job_can_request(string test, bool valid)
-    {
-        var entry = $"Job (post-merge-tier): light\n  {test}\nJob: quality-gate\n  ignored";
-        Assert.Equal(valid ? test : null, SingleTest(entry));
-        Assert.Null(SingleTest(entry + "\nJob: product\n  " + test));
-        Assert.Null(SingleTest(entry + "\nJob (post-merge-tier): other\n  Other.Test.Name"));
-    }
 
     [Fact]
-    public void A_pair_records_one_intent_retries_refusals_and_stops_after_completion_or_other_intent()
+    public void A_repeated_single_test_is_evidence_only_and_never_requests_a_quarantine()
     {
-        Assert.Null(Eval().QuarantineTest);
         var pair = Eval(Pair, R(n: 2));
-        Assert.Equal(Test, pair.QuarantineTest); Assert.Contains("quality/quarantine-pr.ps1 -RunId 100", pair.Body);
-        Assert.Equal($"quarantine-completed: test={Test} run=100 attempt=2", pair.Completion);
-        var pending = Pair with { Comments = [C(pair.Body!)] };
-        Assert.Equal(Test, Eval(pending, R(n: 3)).QuarantineTest);
-        Assert.DoesNotContain("quarantine-request:", Eval(pending, R(n: 3)).Body);
-        Assert.Null(Eval(pending with { Comments = [C(pair.Body!), C(pair.Completion!)] }, R(n: 3)).QuarantineTest);
-        Assert.Null(Eval(pending, R(n: 3), R(n: 2, conclusion: "success")).QuarantineTest);
-        Assert.Null(Eval(Pair with { Jobs = [J(test: "A.B.C.Other")] }, R(n: 2)).QuarantineTest);
-        Assert.Null(Eval(Pair with { Comments = [C(pair.Body!.Replace(Test, "A.B.C.Other"))] }, R(n: 3)).QuarantineTest);
-        Assert.Null(Eval(Pair with { Comments = [C(pair.Body!.Replace($"quarantine-request: test={Test}", "quarantine-request: test=A.B.C.Other"))] }, R(n: 3)).QuarantineTest);
-        Assert.Null(Eval(Pair with { Comments = [C(pair.Body! + $"\nquarantine-completed: test={Test}")] }, R(n: 3)).QuarantineTest);
-        Assert.Equal(Test, Eval(Pair with { Comments = [C(pair.Completion!, author: "stranger")] }, R(n: 3)).QuarantineTest);
-        foreach (var jobs in new Job[][] { [J(), J("probe, light")] })
-            Assert.Equal(Test, Eval(Pair with { Jobs = jobs }, R(n: 2)).QuarantineTest);
-        foreach (var jobs in new Job[][] { [J() with { LogReadable = false }], [J() with { Tests = [] }], [J(test: "A.B.C.M\u200beth")],
-            [J(), J("probe, light", "a.B.C.Method")], [J() with { Tests = [Test, Test] }], [J(), J("quality-gate")], [J("quality-gate")], [J("product")] })
-            Assert.Null(Eval(Pair with { Jobs = jobs }, R(n: 2)).QuarantineTest);
-        foreach (var enabled in new[] { null, "", "ON", "o\u200bn" }) Assert.False(CanRequest(enabled, true));
-        Assert.False(CanRequest("on", false)); Assert.True(CanRequest("on", true));
-    }
-
-    [Fact]
-    public void Recovery_streaks_and_legacy_completions_are_placed_or_refused_before_any_write()
-    {
-        var recovered = Pair with { Comments = [C(Mark(4), 4)] };
-        Assert.Equal(Test, Eval(recovered, R(n: 5), R(n: 3, conclusion: "success")).QuarantineTest);
-        var oldIntent = Mark(2) + $"\nquarantine-request: test={Test}\nquarantine-completed: test={Test}";
-        var newStreak = Eval(recovered with { Issues = [Entry(oldIntent)] }, R(n: 5), R(n: 3, conclusion: "success"));
-        Assert.Equal(Test, newStreak.QuarantineTest);
-        Assert.Contains("quarantine-request: test=" + Test, newStreak.Body);
-        foreach (var completion in new[] { $"quarantine-completed: test={Test} run=100 attempt=2", $"quarantine-completed: test={Test}" })
-        {
-            var old = recovered with { Comments = [C(Mark(2), 1), C(completion, 2), C(Mark(4), 4)] };
-            Assert.Equal(Test, Eval(old, R(n: 5), R(n: 3, conclusion: "success")).QuarantineTest);
-            Assert.Null(Eval(Pair with { Comments = [C(completion)] }, R(n: 2)).QuarantineTest);
-        }
-        foreach (var bad in new[] { new Comment(Bot, $"quarantine-completed: test={Test}"),
-            C($"quarantine-completed: test={Test} run=100"), C($"quarantine-completed: test={Test}", 4) })
-            Assert.Throws<InvalidOperationException>(() => Eval(recovered with { Comments = [C(Mark(2), 1), C(Mark(4), 4), bad] }, R(n: 5), R(n: 3, conclusion: "success")));
-        Assert.Throws<InvalidOperationException>(() => Eval(Pair with { Issues = [Entry("unplaceable")], Comments = [C(Eval().Body!), C($"quarantine-completed: test={Test}", 0)] }, R(n: 2)));
+        Assert.Equal(Step.Comment, pair.Step);
+        Assert.DoesNotContain("quarantine", pair.Body, StringComparison.OrdinalIgnoreCase);
+        var legacy = Pair with { Comments = [C(Mark(2) + $"\nquarantine-request: test={Test}"), new Comment(Bot, $"quarantine-completed: test={Test} run=100")] };
+        var next = Eval(legacy, R(n: 3));
+        Assert.Equal(Step.Comment, next.Step);
+        Assert.DoesNotContain("quarantine", next.Body, StringComparison.OrdinalIgnoreCase);
     }
 }

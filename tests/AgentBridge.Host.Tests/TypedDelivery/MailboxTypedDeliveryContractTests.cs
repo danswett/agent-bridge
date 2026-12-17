@@ -5,8 +5,32 @@ using AgentBridge.Protocol;
 using Xunit;
 
 // outcome_guard (#4791) for #6191: typing behind a doorbell holds on unknown evidence (no key, no 120 s timeout); a replacement retires the ring keyless.
+// And for mailbox-default PR2: an unproven reader's agent mail is held behind its probe, then typed once two minutes pass with no read; owner words never wait.
 public sealed partial class MailboxActivationTests
 {
+    [Fact]
+    public async Task An_unproven_readers_agent_mail_is_typed_two_minutes_after_its_probe_and_owner_words_are_typed_at_once()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (lane, pump) = Open(reader: false); using var owned = lane; await using var pumping = pump;
+        typed.Complete = true;
+        DeliveryQueueItem Item(DeliverySender from, string words) => new(Guid.NewGuid(), S, S, from, words, "account", source.Process!, time.GetUtcNow());
+        var agent = Item(new("peer"), "agent words");
+        lane.Offer(agent.Request, S, agent.Sender, agent.Body, () => true, durable: agent); await pump.WhenIdleAsync();
+        Assert.Equal<(string?, bool)>([(Doorbell.Probe(S), false), ("", true)], console.Sent.Select(s => ((string?)s.Text, s.Enter)));
+        Assert.Empty(typed.Sent);
+        var owner = Item(new("me", Owner: true), "owner words");
+        lane.Offer(owner.Request, S, owner.Sender, owner.Body, () => true, durable: owner); await pump.WhenIdleAsync();
+        DeliveryOfferState? State(DeliveryQueueItem item) => lane.Status(item.Request, S, item.Sender)?.State;
+        Assert.Equal((DeliveryOfferState.Delivered, true), (State(owner), State(agent) != DeliveryOfferState.Delivered)); // owner words go at once
+        time.Advance(TimeSpan.FromSeconds(119)); source.Change(); await pump.WhenIdleAsync();
+        Assert.NotEqual(DeliveryOfferState.Delivered, State(agent)); Assert.Single(typed.Sent);
+        time.Advance(TimeSpan.FromSeconds(1)); source.Change(); await pump.WhenIdleAsync();
+        Assert.Equal((DeliveryOfferState.Delivered, DeliveryOfferState.Delivered), (State(owner), State(agent)));
+        Assert.Equal(2, typed.Sent.Count); Assert.Equal(2, console.Sent.Count); // typed as before; the probe was the only keys of its own
+        Assert.Empty(journal!.Mailbox(S));
+    }
+
     [Theory, InlineData(false, false), InlineData(false, true), InlineData(true, false), InlineData(true, true)]
     public async Task Journal_doubt_takes_precedence_over_a_missing_mailbox_or_an_older_doorbell_blocker(bool damaged, bool mailbox)
     {
@@ -63,6 +87,35 @@ public sealed partial class MailboxActivationTests
         Assert.Empty(typed.Sent); Assert.Equal(2, console.Sent.Count);
     }
 
+    // Chief S54 (an idle lead 38 minutes behind "doorbell parked"): an unreadable box or a lost binding holds a ring no longer than the
+    // park bound. The pump wakes itself at the bound with no other event, and the ring retires keyless.
+    [Theory, InlineData("composer-unknown"), InlineData("binding-unknown")]
+    public async Task A_doorbell_parked_on_an_unknown_box_or_binding_retires_at_the_park_bound_on_the_pumps_own_wake(string blocker)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
+        var rungAt = time.GetUtcNow();
+        await Send(lane, pump, "private words");
+        mode = MessageDeliverySettings.Off;
+        source.Activity = new() { UserMessage = "a person's words", TurnCount = 1 };
+        laneBox = blocker == "composer-unknown" ? (true, null) : (true, true);
+        if (blocker == "binding-unknown") { source.Process = new(42, null); }
+        await Send(lane, pump, "typed words", new(42, Started));
+        time.Advance(TimeSpan.FromSeconds(11));
+        source.Change(); await pump.WhenIdleAsync();
+        Assert.Equal((blocker, true), (lane.ReadDeferral(S)?.Blocker, Assert.Single(journal!.Rings(S)).Pending));
+        time.Advance(rungAt + DoorbellRinger.ParkBound - TimeSpan.FromSeconds(1) - time.GetUtcNow()); // the pump arms no closer than 250 ms
+        await pump.WhenIdleAsync();
+        Assert.True(Assert.Single(journal.Rings(S)).Pending);
+        time.Advance(TimeSpan.FromSeconds(1));
+        await pump.WhenIdleAsync();
+        Assert.Equal(("ring-retired", "lane-clear"), (journal.Rings(S)[0].State, journal.Rings(S)[0].Reason));
+        Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(S)).State);
+        Assert.NotEqual("doorbell-parked", lane.ReadDeferral(S)?.Reason);
+        // Retiring pressed no key and no fresh ring typed into an unknown box or binding; the held typed work is released to its own lane's
+        // guards, which still refuse an unreadable box.
+        Assert.Equal((blocker == "binding-unknown" ? 1 : 0, 2), (typed.Sent.Count, console.Sent.Count));
+    }
     [Fact]
     public async Task A_doorbell_blocker_refreshes_without_restarting_its_park_or_replaying_keys()
     {

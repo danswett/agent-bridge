@@ -31,7 +31,10 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     readonly ISessionSource source;
     readonly Action<string> log;
     readonly Dictionary<string, Slot> slots = new(StringComparer.Ordinal);
-    bool stopping, started;
+    enum PumpState { Running, Quiescing, Stopped }
+    PumpState state;
+    bool stopping => state != PumpState.Running;
+    bool started;
 
     public DeliveryDispatchPump(LaneComposition lane, ISessionSource source, Action<string> log, bool startHeld = false)
     {
@@ -52,10 +55,17 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     {
         lock (run.Sync)
         {
-            if (started || stopping) { return; }
+            if (started || state == PumpState.Stopped) { return; }
             started = true;
+            if (stopping) { return; }
         }
-        foreach (var target in lane.RecoverTargets()) { Wake(target); }
+        WakePending();
+    }
+
+    void WakePending()
+    {
+        var targets = lane.Initialized ? lane.PendingTargets() : lane.RecoverTargets();
+        foreach (var target in targets) { Wake(target); }
     }
 
     bool Available()
@@ -73,7 +83,8 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         if (!lane.HasPending(session))
         {
             // A wake with nothing pending still keeps a due look (after a restart, say) without refreshing the console.
-            if (lane.WakeAt(session) is { } at)
+            // #6858: a session holding a lingering watch goes on to a flight instead, which reads that watch keyless.
+            if (lane.WakeAt(session) is { } at && !lane.Lingering(session))
             {
                 if (!Available() || !lane.Enabled()) { return; }
                 lock (run.Sync)
@@ -87,7 +98,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
                 return;
             }
             // The deadline can pass between the two reads: look at pending work once more before giving up.
-            if (!lane.HasPending(session)) { return; }
+            if (!lane.HasPending(session) && !lane.Lingering(session)) { return; }
         }
         if (!Available() || !lane.Enabled()) { return; }
         lock (run.Sync)
@@ -126,7 +137,13 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
             lock (run.Sync) { slot.Dirty = false; }
             while (Current(session, slot) && Available() && lane.Enabled())
             {
-                if (!lane.HasPending(session)) { drained = true; break; }
+                if (!lane.HasPending(session))
+                {
+                    // #6858: no console refresh and no key, only the lingering watches' transcript reads.
+                    if (lane.Lingering(session) && lane.Resolve() is { Status: LaneStatus.Ready, Scheduler: { } watcher })
+                    { await watcher.ObserveLingeringAsync(session); }
+                    drained = true; break;
+                }
                 lock (run.Sync) { slot.Dirty = false; }
                 if (lane.Resolve() is not { Status: LaneStatus.Ready, Scheduler: { } scheduler }) { return; }
                 await lane.Screens.RefreshAsync(session);
@@ -202,13 +219,33 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         {
             if (uncertain && !run.Uncertain) { (run.Reason, run.Since) = (reason ?? "worker", since); }
             run.Uncertain |= uncertain;
-            if (stopping) { return; }
-            stopping = true;
+            if (state == PumpState.Stopped) { return; }
+            state = PumpState.Stopped;
             foreach (var slot in slots.Values) { Cancel(slot); slot.Dirty = false; }
         }
         lane.Offered -= Wake; lane.Notices -= Notice; source.Changed -= Changed;
     }
-    public void BeginStop() => Stop(false);
+    public void BeginStop()
+    {
+        lock (run.Sync)
+        {
+            if (stopping) { return; }
+            state = PumpState.Quiescing;
+            foreach (var slot in slots.Values) { Cancel(slot); slot.Dirty = false; }
+        }
+    }
+
+    public void AbortStop()
+    {
+        lock (run.Sync)
+        {
+            if (state != PumpState.Quiescing || run.Uncertain) { return; }
+            state = PumpState.Running;
+        }
+        if (!Available()) { return; }
+        // A session change may have happened while quiescing; no future event is guaranteed.
+        WakePending();
+    }
 
     internal async Task WhenIdleAsync()
     {
@@ -222,7 +259,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     }
     public async ValueTask DisposeAsync()
     {
-        BeginStop(); await WhenIdleAsync();
+        Stop(false); await WhenIdleAsync();
         lock (run.Sync) { if (ReferenceEquals(run.Owner, this)) { run.Owner = null; } }
     }
 }

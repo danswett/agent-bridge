@@ -328,13 +328,20 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
             text = File.ReadAllText(path);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return values; }
-        foreach (var raw in text.Split('\n'))
+        var lines = text.Split('\n');
+        for (var i = 0; i < lines.Length; i++)
         {
-            var line = raw.TrimEnd('\r');
+            var line = lines[i].TrimEnd('\r');
             if (line.Length == 0 || char.IsWhiteSpace(line[0]) || line[0] is '#' or '-') { continue; }
             var colon = line.IndexOf(": ", StringComparison.Ordinal);
             if (colon <= 0) { continue; }
             var value = line[(colon + 2)..].Trim();
+            if (AgentBridge.Host.Core.Parsing.Workspace.Block(lines, i, value) is { } block)
+            {
+                // A block is a string as written, even "null".
+                if (block.Length > 0) { values[line[..colon]] = block; }
+                continue;
+            }
             if (value.Length >= 2 && value[0] == '\'' && value[^1] == '\'') { value = value[1..^1].Replace("''", "'"); }
             else if (value.Length >= 2 && value[0] == '"' && value[^1] == '"')
             {

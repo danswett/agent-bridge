@@ -218,7 +218,8 @@ All members are required unless noted.
   starts at 1 in each epoch and rises by one per snapshot. Neither needs to be stored across a
   restart (see "Freshness and replay").
 * **truncated and total.** `truncated: true` when the host has more usable live session IDs than it may
-  publish, or discovery is held for an agent kind. Held rows are omitted; `total` is absent during
+  publish, or discovery is held for an agent kind. Held kinds' rows stay published (their sessions are still read each pass),
+  so they remain findable, and the record says absence is unknown; `total` is absent during
   a hold because the usable count is unknown. Otherwise `total` is the usable count for count/byte
   truncation. Invalid IDs are skipped and counted in host status.
   See "Size and paging".
@@ -304,11 +305,18 @@ in-memory cache, the purge of unlisted machines, and pinned-roster membership (#
 The relay's `registry-subscribe` and `registry-changed` (slice 2b) exist. `FleetRegistryReader` (slice RC)
 applies the 60 s `at` rule, `registry-changed` frames and `removed` purges the same way; it is not yet
 wired to `fleet.list`. Signature checks are still to come (#1776).
+The PWA's port (slice 6) is `pwa/js/fleet-registry-view.js`, case for case except where its header says it is stricter, plus `offline()` for a dropped
+socket (a held copy reads live again only once a record arrives after it) and `nextExpiry()` so a visible
+fleet redraws when a copy goes stale. It shows unsigned records labelled unverified; the signature-only
+`fleet-registry-reader.js` stays for roster v2. `pwa/js/connection.js` feeds it: subscribe then get, only with
+`registryStreamV1`. A baseline must match its get and carry whole parts. Changes that arrive first are buffered
+(256 frames, 2 MiB), and only contiguous revisions apply. A gap or new generation asks again after 1, 2, 4, 8, 16 s,
+and a dropped socket marks every copy offline.
 
 * Connections subscribe before forcing a snapshot, subject to retained failed-put backoff. Source/removal,
   discovery-clear and committed name/role/launch-offer changes wake a serialized publisher through a bounded,
   fixed 75 ms window that never slides. Observers drain during put I/O; in-flight changes recheck the newest
-  view; agents held before or after the snapshot are omitted and the record is marked truncated. Unchanged content heartbeats every 20 s; backoff survives reconnects
+  view; agents held before or after the snapshot keep their rows and the record is marked truncated. Unchanged content heartbeats every 20 s; backoff survives reconnects
   and retries quiet sources. State is host-process memory; observers dispose on disconnect/cancel, with existing
   node-offline semantics. Timing starts at source observation, not filesystem discovery or live network latency.
 * The relay marks a machine's held session record offline when its host socket closes, and sets `online: false`
@@ -365,8 +373,9 @@ do not fetch, wait for a single flight or take the writer's parse/cache lock.
   checks and named-launch availability checks also request local freshness, not
   a separate relay read or an account-wide uniqueness transaction.
 * **Unchanged safety boundaries.** Record liveness is the 60 s `at` rule; accepted
-  history is bounded to 24 h on a monotonic clock. Reconnect clears local history,
-  and unavailable reads refuse instead of fetching on demand. Authorization,
+  history is bounded to 24 h on a monotonic clock. Same-account reconnect retains
+  display-only history as described below; unavailable action/fresh reads refuse
+  instead of fetching on demand. Authorization,
   own-account messaging restrictions and target expected-node/discovery fences
   remain separate. Names remain display text, not `fleet.find` selectors.
 
@@ -456,10 +465,13 @@ The current host's account/membership-fenced registry supplies the rows, without
 network reads or PowerShell. A same-folder flushed temporary file atomically
 replaces the profile's `roster-snapshot.json` only after the completion fence,
 cancellation and enable checks pass. `FLEET_BOARD=off` or the adjacent
-`roster-snapshot.off` prevents reads and publication. Empty, invalid or over-budget
-views preserve the old file: at most 1024 rows and 512 KiB, never silent truncation.
+`roster-snapshot.off` prevents reads and publication. Invalid, truncated or over-budget
+views preserve the old file: at most 4 MiB, never silent truncation, and no row ceiling (#6407), so a lossless paged
+roster of more than 1024 sessions still exports. An empty view publishes `rows: []` only when an online machine's
+complete registry record shows no sessions; with no such machine it preserves the old file.
 The legacy board allow-list is retained: short ID, sanitized role name, state,
-since, minutes/idle minutes, sanitized machine label, null model/compactions;
+since, minutes/idle minutes, sanitized machine label, and the model (a valid tuning
+id, else null) and compactions as `fleet.list` shows them (#6398);
 only `captured_at` and `rows` appear at the root. Offline rows say `unknown`,
 never live idle/working. Attempts, published/refused/unconfirmed writes, overlap
 and cleanup failures use the host log, without row contents or exception text.
@@ -473,12 +485,36 @@ publisher is disabled or replaced operationally by this preparatory change.
 
 ## Offline machines and the cache
 
-The host's fleet reader keeps this cache in memory only (#2643), cleared on each new relay connection.
+The host's reader retains a separately labelled, same-account last-accepted display
+projection through reconnect and resync (#6395). Transport still stages a bounded
+baseline plus at most 256 changes / sixteen negotiated maximum frames; only complete,
+validated replay replaces the accepted projection. Subscription failure reports registry
+unavailability without aborting the shared messaging socket; one delayed same-socket restart is attempted, then unavailability lasts until reconnect. No unbounded replay is added.
+
+The messaging reader checkpoints the typed display projection and per-machine accepted
+order/deadline beside the profile's other state, atomically flushed/replaced, capped at
+256 machines / 8 MiB, via one off-callback writer coalesced at 75 ms and drained on host shutdown. This intentionally replaces the memory-only reader design.
+The file is profile-local, account-bound, not relay authority or replicated state: when
+that node leaves, another reader needs its own accepted checkpoint or a full baseline.
+Restore never resumes a wire cursor or skips baseline validation. It preserves original
+24-hour deadlines, rejects future checkpoints, and uses monotonic aging after restore.
+Read/write failures log content-free diagnostics; no payloads, paths or names are logged.
+
+Only ordinary listing opts into this display fallback. Retained sessions keep their
+last process state and are `stale: true`, `machineOnline: false`; machines separately
+report `connectionUnavailable: true` and `complete: false`. They prove neither process
+termination nor absence. Fresh reads, lookup, launch and sends never consume the fallback.
+Current account and membership are checked again at reply completion; sign-out or a
+different account cannot read it. Completed baselines, including empty ones, replace it.
 
 An offline machine appears in the list (name, `online: false`, last seen) so a reader can say
 "machine is off". Its sessions are not served as live: the relay drops them from memory when the
 host goes offline. A reconnecting host can appear online before its full snapshot arrives;
-no sessions are invented in that interval.
+no sessions are invented in that interval, and `fleet.list` marks a machine in the relay's presence `connecting: true` until its current signed
+record is in (its `state` is as before: `online`, or `offline` while only cached history is shown). A machine not in presence that said how it
+starts carries `start` (`boot` or `logon`) from the relay's roster. Both are for the Fleet page,
+which reads the roster only (owner, Dec 15); a machine's launch offers stay on `fleet.list`
+`launchOptions`.
 
 A reader may keep its last copy of a machine's record as a **cache**, with a maximum age of 24 h
 measured on a monotonic clock (then deleted; a wall-clock correction does not change it, #3262). Cached records are always marked `stale: true` and `online: false` in `fleet.list`
@@ -578,7 +614,7 @@ Routing uses the resolved machine/node.
 -> { "result": "notFound",   "fleetScope": "<account id>", "basis": "coverage|terminal" }
 ```
 
-**ID-first supersedes the legacy name/replacement rules below** ([#3607](https://github.com/danswett/agent-bridge/issues/3607), owner Nov 19, 2026, 12:10/12:12 PT). The exclusive `sessionId` resolves from live roster rows or the authenticated recent activity below; full UUIDs require a matching node binding. `name`/`machineName` selectors refuse, and `machine` pins only an exact device ID. A fresh, complete trusted registry with no live match reports `notFound` (`basis` `coverage` or `terminal`), including an ended ID; unknown coverage refuses with `coverageUnknown`, a matching row that is stale, not ended or cached offline with `targetUnreachable`, a registry outage with `lookupUnavailable`, and exhausted publication lag with `registryIncomplete`. The legacy `offline` response above is historical. Trust, completeness, account, kill and final-effect fences stay unchanged. See [the current protocol](../protocol/agent-operations.md#fleetfind). Names are display only. Canonical successor-stable role-ID/presentation binding and role-addressed routing are unpaused by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026), but remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
+**ID-first supersedes the legacy name/replacement rules below** ([#3607](https://github.com/danswett/agent-bridge/issues/3607), owner Nov 19, 2026, 12:10/12:12 PT). The exclusive `sessionId` resolves from live roster rows or the authenticated recent activity below; full UUIDs require a matching node binding. `name`/`machineName` selectors refuse, and `machine` pins only an exact device ID. A fresh, complete trusted registry with no live match reports `notFound` (`basis` `coverage` or `terminal`), including an ended ID; a machine offline over 24 hours is lapsed and listed instead of blocking `coverage`; unknown coverage refuses with `coverageUnknown`, a matching row that is stale, not ended or cached offline with `targetUnreachable`, a registry outage with `lookupUnavailable`, and exhausted publication lag with `registryIncomplete`. The legacy `offline` response above is historical. Trust, completeness, account, kill and final-effect fences stay unchanged. See [the current protocol](../protocol/agent-operations.md#fleetfind). Names are display only. Canonical successor-stable role-ID/presentation binding and role-addressed routing are unpaused by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026), but remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
 
 ### Authenticated recent activity (6764, slice 1)
 
@@ -591,8 +627,10 @@ no transport, background worker, shared state or identity-bearing log lines.
 
 An exact-ID lookup with no live registry match may use this evidence while the
 sender's host remains present on the same account, even during a registry-stream
-gap. Such a `found` row says `state: "recentlyActive"` and `trust: "own-account"`;
-it does not assert an idle input box or roster verification. Exact machine pins,
+gap. Such a `found` row says `state: "unknown"`, `activity: { source: "authenticated-message", at }`
+and `trust: "own-account"` ([Decision 4](roster-enrichment-decisions.md); `recentlyActive` is no longer a
+state). The activity is a routing hint: it may route a send, which re-fences, but never counts in
+`sessionsByState` or qualifies a decision, and a plain `unknown` row stays unroutable. It does not assert an idle input box or roster verification. Exact machine pins,
 account and kill checks, fresh send rechecks and receiver delivery fences remain.
 A live registry match keeps its existing fields, including execution start time.
 On the same machine, a current trusted `ended`/`dead` row wins if its state

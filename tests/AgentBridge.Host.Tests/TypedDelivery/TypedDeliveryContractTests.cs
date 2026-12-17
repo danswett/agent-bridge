@@ -85,6 +85,79 @@ public sealed class TypedDeliveryContractTests
         Assert.Empty(console.Box);
     }
 
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task An_aborted_update_or_restart_delivers_pending_words_once_without_resetting_a_typed_uncertain_outcome(bool restart)
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = Session(fixture, AgentKind.Copilot);
+        var (uncertainId, uncertainTranscript) = Session(fixture, AgentKind.Claude);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        await using var clock = new PollClock();
+        var console = new ComposerConsole(AgentKind.Copilot, transcript, ComposerFault.None);
+        var uncertainConsole = new ComposerConsole(AgentKind.Claude, uncertainTranscript, ComposerFault.UnreadableScreen);
+        var gate = new DeliveryGate(fixture.Time);
+        ReplyService Replier(ComposerConsole target) => new(gate, source, fixture.Processes, target, target, target, new ReplyOptions
+        {
+            CopilotHome = fixture.CopilotHome,
+            PlatformSupported = true,
+            PreRead = true,
+            ConfirmTimeout = TimeSpan.FromSeconds(2),
+            PollInterval = TimeSpan.FromMilliseconds(25),
+            SubmitAfter = TimeSpan.FromMilliseconds(200),
+            Time = clock,
+        });
+        var replier = Replier(console);
+        var uncertainReplier = Replier(uncertainConsole);
+        var idle = true;
+        using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true }, () => true, gate, replier,
+            new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((idle, true)), fixture.Time)
+            { Adapter = target => target == id ? AgentKind.Copilot : AgentKind.Claude }, "unused", _ => { }, fixture.Time,
+            () => new(new byte[32], _ => { }, _ => { }, time: fixture.Time), () => new(new byte[32], _ => { }, _ => { }));
+        await using var pump = new DeliveryDispatchPump(lane, source, _ => { });
+        var sender = new DeliverySender("agent");
+        var uncertain = Guid.NewGuid();
+        Assert.Equal(DeliveryOfferState.Pending, lane.Offer(uncertain, uncertainId, sender, Body, () => true,
+            dispatch: (request, ct) => uncertainReplier.ReplyAsync(request, cancellationToken: ct)).State);
+        await pump.WhenIdleAsync();
+        var parked = lane.Status(uncertain, uncertainId, sender);
+        Assert.Equal(DeliveryOfferState.Unconfirmed, parked!.State);
+        Assert.NotEmpty(uncertainConsole.HostTyped);
+        idle = false;
+        var pending = Guid.NewGuid();
+        Assert.Equal(DeliveryOfferState.Pending, lane.Offer(pending, id, sender, Body, () => true).State);
+        await pump.WhenIdleAsync();
+        Assert.Empty(console.HostTyped);
+        var stops = new PlannedStops(gate, TimeSpan.FromSeconds(5), _ => { })
+        { StopHeld = pump.BeginStop, StopAborted = pump.AbortStop };
+        if (restart)
+        {
+            Assert.Throws<IOException>(() => stops.TryCommitRestart(stops.RestartToken(),
+                () => { idle = true; throw new IOException("fake restart handover"); }));
+        }
+        else
+        {
+            using var lease = await stops.PrepareStopAsync();
+            Assert.NotNull(lease);
+            idle = true;
+        }
+        await pump.WhenIdleAsync();
+        var delivered = lane.Status(pending, id, sender);
+        Assert.Equal(DeliveryOfferState.Delivered, delivered!.State);
+        Assert.Equal(parked, lane.Status(uncertain, uncertainId, sender));
+        pump.BeginStop(); pump.AbortStop(); pump.AbortStop(); pump.Wake(id);
+        fixture.Time.Advance(TimeSpan.FromMinutes(1));
+        await pump.WhenIdleAsync();
+        Assert.Equal(delivered, lane.Offer(pending, id, sender, Body, () => true));
+        Assert.Equal(parked, lane.Offer(uncertain, uncertainId, sender, Body, () => true));
+        await pump.WhenIdleAsync();
+        Assert.Contains(Body, Assert.Single(console.Recorded), StringComparison.Ordinal);
+        Assert.Equal([SubmitKey.Enter], console.Submits);
+        Assert.Empty(console.Box);
+        Assert.Empty(uncertainConsole.Recorded);
+        Assert.Empty(uncertainConsole.Submits);
+    }
+
     sealed class DisabledMailbox : IReplyMailboxSubmit
     {
         public ReplyResult? Find(ReplyRequest request, string peer) => null;
@@ -136,6 +209,17 @@ public sealed class TypedDeliveryContractTests
         Assert.True(end.MeetsContract && !end.Results.Contains(','), end.ToString());
     }
 
+    // Every lane handoff opens with its [ab:from=...|id=...] header, one word longer than a row. CLI 1.0.127's plain box cuts it one
+    // cell short of the rule's columns; main read that as not the reply's words, sent no Enter and parked the lane composer-unverified.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_header_longer_than_a_row_is_submitted_as_the_box_cuts_it(bool frame)
+    {
+        var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.None, frame: frame);
+        Assert.True(end.MeetsContract && end.Recorded && !end.Results.Contains(','), end.ToString());
+    }
+
     [Fact]
     public async Task A_relay_offer_during_a_question_waits_then_records_one_typed_delivery_without_launch_records()
     {
@@ -161,8 +245,8 @@ public sealed class TypedDeliveryContractTests
         var request = Guid.NewGuid();
         var sender = new DeliverySender("agent:sender");
         var item = new DeliveryQueueItem(request, id, id, sender, Body, "acct", source.ProcessOf(id)!, fixture.Time.GetUtcNow()) { Relay = true };
-        var drain = LiteComposition.RecoveryFence(source, _ => () => false, () => "acct", () => true)(item);
-        var admission = LiteComposition.RecoveryFence(source, _ => () => false, () => "acct", () => true, admission: true)(item);
+        var drain = LiteComposition.RecoveryFence(source, _ => () => false, () => "acct", _ => true)(item);
+        var admission = LiteComposition.RecoveryFence(source, _ => () => false, () => "acct", _ => true, admission: true)(item);
         Assert.Equal(DeliveryOfferState.Pending, scheduler.Offer(request, id, sender, Body, drain.Current,
             revoked: drain.Revoked, admissionCurrent: admission.Current).State);
         await screens.RefreshAsync(id);
@@ -488,7 +572,7 @@ public sealed class TypedDeliveryContractTests
     }
 
     static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault, DeliveryJournalRecord[]? history = null, DeliverySender? from = null,
-        string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2)
+        string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2, bool frame = true)
     {
         using var fixture = new Fixture();
         var (id, transcript) = Session(fixture, agent);
@@ -498,6 +582,7 @@ public sealed class TypedDeliveryContractTests
         // A session the host started has the environment LaunchService gives it; one it did not start has the person's own.
         var environment = fault == ComposerFault.AdoptedDimSuggestion ? null
             : AgentEnvironment.For(fixture.CopilotHome, fixture.ClaudeHome, fixture.CodexHome, claudeConfigDirExplicit: null);
+        if (!frame) { environment = new Dictionary<string, string?>(environment ?? new Dictionary<string, string?>()) { ["COPILOT_PROMPT_FRAME"] = "0" }; }
         var console = new ComposerConsole(agent, transcript, fault, environment);
         setup?.Invoke(console);
         var gate = new DeliveryGate();

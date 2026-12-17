@@ -181,16 +181,44 @@ public sealed class RecoveryRestartTests : IAsyncLifetime
         tasks.OnRun = () => throw refusal;
         host.StopsWhenAsked();
         host.Start();
+        // Real-time bounds for a slow shared runner (#7556, #7557); the update's own timeouts run on the fake clock.
+        var slow = FakeHost.Patience * 3;
 
         try
         {
             var error = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.StopAndApplyAsync(
-                () => { }, () => throw new IOException("package damaged"), waitForFiles: false).WaitAsync(TimeSpan.FromSeconds(10)));
+                () => { }, () => throw new IOException("package damaged"), waitForFiles: false).WaitAsync(slow));
 
             Assert.Equal("package damaged", Assert.IsType<IOException>(error.InnerException).Message);
             Assert.Contains("the host did not start again", error.Message);
             Assert.Equal(0, retries);
             Assert.Single(tasks.Ran);
+        }
+        finally { await manager.StopAsync().WaitAsync(slow); }
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [Trait("Category", "Network")]
+    public async Task A_failed_apply_stays_an_internal_cancellation_only_while_recovery_is_pending(bool pending, bool timeout)
+    {
+        // The reporting deadline passing with recovery pending keeps the interruption (#6532); a
+        // restart that failed, or an HTTP timeout, is a failure.
+        Exception interrupted = timeout ? new TaskCanceledException("fake HTTP timeout") : new OperationCanceledException("fake interruption");
+        var retrying = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Logged = message => { if (message.Contains("retry", StringComparison.Ordinal)) { retrying.TrySetResult(); } };
+        tasks.OnRun = () => throw (pending ? new InvalidOperationException("scheduler unavailable") : new UnauthorizedAccessException("denied"));
+        host.StopsWhenAsked();
+        host.Start();
+        try
+        {
+            var update = manager.StopAndApplyAsync(() => { }, () => throw interrupted, waitForFiles: false);
+            if (pending) { await retrying.Task.WaitAsync(TimeSpan.FromSeconds(10)); clock.Advance(manager.RecoveryReportTimeout); }
+            var error = await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Contains(pending ? "recovery is still waiting" : "the host did not start again", error!.Message);
+            Assert.Equal(pending && !timeout, ObservedUpdater.InternalCancellation(error));
         }
         finally { await manager.StopAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
     }

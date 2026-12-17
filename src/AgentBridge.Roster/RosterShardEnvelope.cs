@@ -6,7 +6,7 @@ namespace AgentBridge.Roster;
 
 public sealed record RosterShardFence(string Scope, string Generation, long Revision, bool Complete, string Snapshot, long Groups);
 
-// Cut-3 envelope admission only. Group assembly/coverage and the incremental store follow separately.
+// Cut-3 envelope admission, plus cut-4 assembled coverage of a whole set (Coverage). Minted cursors follow separately.
 public static class RosterShardEnvelope
 {
     public const int MaxRecordBytes = 16 * 1024;
@@ -67,6 +67,40 @@ public static class RosterShardEnvelope
         }
         catch (RosterFormatException) { return "bad-record"; }
         catch (InvalidOperationException) { return "bad-record"; }
+    }
+
+    // Cut 4 (#6128): the assembled set of one admitted revision, pages in index order, each already passing Check under one
+    // fence. Every group must carry each part 0..parts-1 exactly once with one parts count, its bytes joined in part order
+    // must be strict UTF-8 JSON, and a complete view must hold exactly its declared group count. Null when whole.
+    public static string? Coverage(IReadOnlyList<JsonElement> pages)
+    {
+        if (pages.Count == 0) { return "bad-record"; }
+        var groups = new Dictionary<string, (long Parts, SortedDictionary<long, byte[]> Data)>(StringComparer.Ordinal);
+        foreach (var record in pages)
+        {
+            var manifest = record.GetProperty("manifest");
+            var shards = record.GetProperty("shards");
+            for (var i = 0; i < manifest.GetArrayLength(); i++)
+            {
+                var group = manifest[i].GetProperty("group").GetString()!;
+                var parts = manifest[i].GetProperty("parts").GetInt64();
+                var part = manifest[i].GetProperty("part").GetInt64();
+                if (!groups.TryGetValue(group, out var entry)) { groups[group] = entry = (parts, new()); }
+                if (entry.Parts != parts || !entry.Data.TryAdd(part, Convert.FromBase64String(shards[i].GetProperty("data").GetString()!))) { return "bad-record"; }
+            }
+        }
+        var declared = pages[0].GetProperty("groups").GetInt64();
+        var complete = pages[0].GetProperty("view").GetProperty("complete").GetBoolean();
+        if (complete ? groups.Count != declared : groups.Count > declared) { return "bad-record"; }
+        foreach (var (_, (parts, data)) in groups)
+        {
+            if (data.Count != parts) { return "bad-record"; }
+            var joined = data.Values.SelectMany(b => b).ToArray();
+            try { using var _ = StrictJson.Parse(joined, "field group"); }
+            catch (RosterFormatException) { return "bad-record"; }
+            catch (InvalidOperationException) { return "bad-record"; }
+        }
+        return null;
     }
 
     static void View(JsonElement view)

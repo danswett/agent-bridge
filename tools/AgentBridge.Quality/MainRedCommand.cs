@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -15,21 +14,12 @@ static class MainRedCommand
     static int Dispatch(IReadOnlyList<string> args, TextWriter output)
     {
         if (args is ["--help"] or ["-h"]) { output.WriteLine(Usage); return 0; }
-        var script = Path.GetFullPath(Path.Combine("quality", "quarantine-pr.ps1"));
         var eventJson = Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME") == "workflow_run"
             ? File.ReadAllText(Environment.GetEnvironmentVariable("GITHUB_EVENT_PATH") ?? throw new ArgumentException("Missing event path.")) : null;
-        return Run(args, output, a => GhCli.RunProcess(a, null), (id, test, repo) =>
-        {
-            var start = new ProcessStartInfo("pwsh") { UseShellExecute = false };
-            foreach (var a in new[] { "-NoProfile", "-File", script, "-RunId", id.ToString(CultureInfo.InvariantCulture),
-                "-TestName", test, "-Repository", repo, "-Hours", "24" }) start.ArgumentList.Add(a);
-            using var process = Process.Start(start) ?? throw new InvalidOperationException("Quarantine generator did not start.");
-            process.WaitForExit(); return process.ExitCode == 0;
-        }, Environment.GetEnvironmentVariable("MAIN_RED_QUARANTINE"), File.Exists(script),
+        return Run(args, output, a => GhCli.RunProcess(a, null),
             summaryPath: Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY"), eventJson: eventJson);
     }
     internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh,
-        Func<long, string, string, bool> request, string? enabled = null, bool generatorExists = false,
         string catalogPath = "quality/catalog.yml", string? summaryPath = null, string? eventJson = null)
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -90,16 +80,6 @@ static class MainRedCommand
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { output.WriteLine("main-red: step summary could not be written; incident publication continues."); }
             if (plan.Rename) Write("issue", "edit", $"{plan.Issue!.Number}", "--repo", repo, "--title", plan.Title!);
             Publish(plan, run);
-            if (!dry && plan.QuarantineTest is { } test)
-            {
-                var completed = false;
-                if (!CanRequest(enabled, generatorExists)) output.WriteLine("main-red: quarantine recorded only; flag is not on or generator is absent.");
-                else try { completed = request(run.Id, test, repo); }
-                    catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
-                    { output.WriteLine("main-red: quarantine generator refused; intent remains pending."); }
-                if (completed) Write("issue", "comment", $"{plan.Issue!.Number}", "--repo", repo, "--body", plan.Completion!);
-                else output.WriteLine("main-red: quarantine was not completed; intent remains pending.");
-            }
             void Publish(Plan action, Run current)
             {
                 var parts = new List<string>(); var part = ""; var bytes = 0;
@@ -140,7 +120,7 @@ static class MainRedCommand
     }
     static bool Bot(string author) => new[] { "github-actions[bot]", "app/github-actions", "github-actions" }.Contains(author, StringComparer.OrdinalIgnoreCase);
     static Run EventRun(string json) { using var doc = JsonDocument.Parse(json); return MainRedEvidence.ParseRun(doc.RootElement.GetProperty("workflow_run")); }
-    static string Classify(Run run, Issue? issue, Comment[] comments, IReadOnlyList<Job> jobs, IReadOnlyList<Issue>? flakes,
+    internal static string Classify(Run run, Issue? issue, Comment[] comments, IReadOnlyList<Job> jobs, IReadOnlyList<Issue>? flakes,
         IReadOnlySet<string> previous, Run? recovery, Func<Run?> baseline, IGitHub github, string repo)
     {
         var earlier = MainRedEvidence.EntryBodies(issue, comments).Where(b => InStreak(b, recovery))
@@ -212,7 +192,8 @@ static class MainRedCommand
                     return "suspects: unavailable (pull request files incomplete)";
                 var paths = pr.ValueKind == JsonValueKind.Undefined ? [] : pr.GetProperty("files").GetProperty("nodes").EnumerateArray().Select(p => p.GetProperty("path").GetString()!).ToArray();
                 var score = 0; var why = "";
-                foreach (var f in tests.Select(MainRedEvidence.TestFamily).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase))
+                // Legacy Sort-Object -Unique: the alphabetically first touched family names the commit.
+                foreach (var f in tests.Select(MainRedEvidence.TestFamily).OfType<string>().Distinct(StringComparer.InvariantCultureIgnoreCase).Order(StringComparer.InvariantCultureIgnoreCase))
                 {
                     var stem = Regex.Replace(Regex.Replace(f, @"\.spec\.mjs$", ""), "Tests$", "");
                     if (score < 3 && paths.Any(p => p.Contains(f, StringComparison.OrdinalIgnoreCase))) { score = 3; why = $"touches {f}"; }

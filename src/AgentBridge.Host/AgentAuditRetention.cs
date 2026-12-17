@@ -19,10 +19,12 @@ public sealed partial class AgentAuditLog
 
     static bool Known(JsonObject row) => row.All(p => p.Key is "at" or "direction" or "request" or "principal" or "chain" or
         "action" or "target" or "outcome" or "reason" or "dataSha256" or "textLength" or "v" or "previousSha256" or
-        "previousTailIncomplete" or "gate" or "grant" or "roleAuthorization" or "coverage") &&
+        "previousTailIncomplete" or "gate" or "grant" or "roleAuthorization" or "coverage" or "files") &&
         (row["previousTailIncomplete"] is null || row["previousTailIncomplete"] is JsonValue marker &&
             marker.TryGetValue<bool>(out var incomplete) && !incomplete) &&
-        (row["coverage"] is not JsonObject proof || proof.All(p => p.Key is "root" or "sourceSha256" or "previousSha256" or "mac"));
+        (row["coverage"] is not JsonObject proof || proof.All(p => p.Key is "root" or "sourceSha256" or "previousSha256" or "mac")) &&
+        // Read before any host writes it (#8059 writes `files` on agent.send rows), so a rollback still retires those days.
+        (row["files"] is null || row["files"] is JsonArray sent && sent.All(f => f is JsonObject file && file.All(p => p.Key is "name" or "size" or "sha256")));
 
     static bool Has(JsonObject row, string name) => row.Any(p => p.Value is not null && p.Key.Equals(name, StringComparison.OrdinalIgnoreCase));
     static bool Gated(JsonObject row) => Has(row, "gate") || Has(row, "grant") || Has(row, "roleAuthorization");
@@ -153,7 +155,12 @@ public sealed partial class AgentAuditLog
         if (File.Exists(staged))
         {
             if (Hash(File.ReadAllBytes(staged)) != plan.Sha256) { throw new IOException("audit compaction image changed"); }
-            File.Move(staged, target, true);
+            // Not a replacing move: Windows refuses one onto a day a snapshot reader holds open, while a delete succeeds and,
+            // with POSIX delete semantics (NTFS, Windows 10 1809 on), frees the name at once. Without them the move fails and
+            // the plan stays pending until the reader closes. The staged image stays until it is moved, so a crash between
+            // the two still resumes here.
+            File.Delete(target);
+            File.Move(staged, target);
         }
         else if (!File.Exists(target) || Hash(File.ReadAllBytes(target)) != plan.Sha256)
         { throw new IOException("audit compaction image is missing"); }

@@ -15,6 +15,8 @@
   <ItemGroup>
     <PackageReference Include="Azure.Storage.Blobs" Version="12.30.1" />
     <ProjectReference Include="..\AgentBridge.FeedbackEnvelope\AgentBridge.FeedbackEnvelope.csproj" />
+    <!-- The masking patterns are the public feedback check's (#7456): one pattern list (Eng ruling m242). -->
+    <ProjectReference Include="..\AgentBridge.Host.Core\AgentBridge.Host.Core.csproj" />
   </ItemGroup>
 
 </Project>

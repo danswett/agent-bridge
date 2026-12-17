@@ -28,6 +28,23 @@ an unreadable journal fails closed).
 App/PWA queued wording and bounded redacted screen samples are the separate second slice.
 Older clients conservatively render the new outcome as unconfirmed.
 
+If a transient redraw stops Enter after an owner-urgent paste, a complete, exact
+single-row paste with native proof that no submit key went is submitted at the
+next verified safe point, even during a working turn. It does not wait for idle.
+Question/trust prompts, shell/vim modes, narrow or unreadable screens, edited
+drafts, changed process/authority and worker uncertainty still prevent submission.
+Normal/agent delivery and recovery after an uncertain or unrecorded Enter are
+unchanged; no text is resent. An owner-urgent recovery's proven zero-write
+NothingTyped refusal retains ownership for a fresh, fully fenced look; an unknown
+or partial write relinquishes it permanently. The recovery submit key is written
+at most once.
+Owner urgent always uses Enter, including when an agent's steer budget is spent;
+enqueue remains Ctrl+Q. A later owner message stays in the lane behind a parked
+handoff instead of mistaking its paste for a person's draft. When it is current,
+recovery may clear only native-proven unsent bridge text to free the busy composer;
+the interrupted normal message stays unconfirmed and is never resent. A person's
+edit or an uncertain submit still parks the lane with the draft/verification reason.
+
 ## Assistant receipt journal (first slice of [#5590](https://github.com/danswett/agent-bridge/issues/5590))
 
 `serve`'s single `assistant-receipts.jsonl` writer (an exclusive `.lock` lease refuses a second one) stores Copilot main-agent `assistant.message` receipts,
@@ -508,7 +525,11 @@ In order, for every reply:
    pins an active session. `session.resume` alone, old transcript activity, another session's
    activity or a turn count is not evidence. With no readable transcript or no such activity,
    an unready launch stays refused; there is no timeout release. A window seen ready, or
-   registration by an agent that registers only once ready, remains readiness evidence.
+   registration by an agent that registers only once ready, remains readiness evidence. A Copilot
+   window first seen ready only after `ReadyWait` was still drawing its start: replies stay held
+   as "still starting" for `LateReadySettle` (10 s) after it is seen ready, since a reply typed at
+   that moment was cut partway by the next redraw and left in the box, holding every later message
+   (Dec 12 incident). The lane waits and retries; nothing is typed.
    Visible trust/startup questions and open transcript `ask_user`, `permission.requested` or
    trust questions still refuse replies, even after activity; the checks below still apply. A
    session whose own transcript shows activity since the launch and has such a question open (a

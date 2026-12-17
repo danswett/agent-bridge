@@ -25,10 +25,15 @@ public sealed class FeedbackSenderFactory(Func<AppPreferences> preferences, Func
     // The only words the dialog shows when Availability is not Available.
     public const string UnavailableText = "Sending feedback isn't available right now";
 
-    // The production recipient. Empty until Trust and the Feedback Inbox owner hand over the key
-    // id and public key (base64url, 32 bytes); empty keeps feedback unavailable. Fill both together.
-    public const string ProductionKeyId = "";
-    public const string ProductionPublicKey = "";
+    // The production recipient (docs/feedback-custody.md, the owner's packet of Dec 13): its key id and its X25519 public key
+    // (unpadded base64url, 32 bytes). Change both together, never remapping the id to other key material.
+    public const string ProductionKeyId = "fb-prod-2026-12";
+    public const string ProductionPublicKey = "gxsI2BCS9jpFbI86RY-SUR8J5k1ZJXd0vqjmGajrWVc";
+
+    // The custody gate (docs/feedback-custody.md): on by the owner's ruling of Dec 14 for the beta ("way too overprotective, needs it
+    // in days"), which replaces the earlier proof gates. Send and crash-on-next-launch seal to the compiled production key; the matching-key
+    // proof is the first live Send the inbox worker opens. A staging override (both settings set) still wins.
+    public const bool ProductionCustodyVerified = true;
 
     public FeedbackAvailability Availability => Evaluate().Availability;
 
@@ -37,10 +42,11 @@ public sealed class FeedbackSenderFactory(Func<AppPreferences> preferences, Func
     // The sender for the relay as it is now, or null when Availability is not Available.
     public FeedbackSender? TryCreate() => Evaluate().Sender;
 
-    // The settings are a staging override: used only when both are set, otherwise the compiled-in key.
+    // The settings are a staging override: used only when both are set, otherwise the compiled-in key once its custody is verified.
     static bool Overridden(AppPreferences p) => !string.IsNullOrWhiteSpace(p.FeedbackKeyId) && !string.IsNullOrWhiteSpace(p.FeedbackPublicKey);
-    static string? KeyId(AppPreferences p) => Overridden(p) ? p.FeedbackKeyId : ProductionKeyId;
-    static string? PublicKey(AppPreferences p) => Overridden(p) ? p.FeedbackPublicKey : ProductionPublicKey;
+    static string? KeyId(AppPreferences p) => Overridden(p) ? p.FeedbackKeyId : Compiled(ProductionKeyId);
+    static string? PublicKey(AppPreferences p) => Overridden(p) ? p.FeedbackPublicKey : Compiled(ProductionPublicKey);
+    static string? Compiled(string value) => ProductionCustodyVerified ? value : null;
 
     (FeedbackAvailability Availability, FeedbackSender? Sender) Evaluate()
     {

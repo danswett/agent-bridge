@@ -4,8 +4,8 @@ using AgentBridge.Local;
 namespace AgentBridge.Host;
 
 // host.workspace.list and host.workspace.remove (docs/protocol/local-pipe.md, #2694): the person in the app sees the approved folders with a baseline,
-// and removes one exact folder against it. Closed codes, every remove outcome audited. Who may call is LocalApi's guard. Workspaces are read at start,
-// so a removal applies after a restart. Nothing is approved, trusted or launched here.
+// and removes one exact folder against it. Closed codes, every remove outcome audited. Who may call is LocalApi's guard. The launcher reads
+// launch.workspaces live (LiveWorkspaces), so a removal applies to the next launch without a restart. Nothing is approved, trusted or launched here.
 internal static class WorkspaceRemoveOp
 {
     const string InvalidRequest = "invalid-request";
@@ -34,7 +34,7 @@ internal static class WorkspaceRemoveOp
             var removed = WorkspaceApproval.Remove(folder, path, baseline);
             if (removed.Code != WorkspaceApproval.Removed) { return Refused(removed.Code, log); }
             log($"local pipe: {HostOps.WorkspaceRemove} removed {JsonSerializer.Serialize(removed.Label)} at {JsonSerializer.Serialize(removed.Path)} by the local app");
-            return new { result = "removed", label = removed.Label, path = removed.Path, baseline = WorkspaceApproval.List(folder).Baseline, restartRequired = true };
+            return new { result = "removed", label = removed.Label, path = removed.Path, baseline = WorkspaceApproval.List(folder).Baseline, restartRequired = false };
         }
         catch (JsonException) { return Refused(ConfigUnreadable, log); }
     }

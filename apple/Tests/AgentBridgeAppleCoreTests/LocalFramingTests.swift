@@ -9,7 +9,7 @@ import Testing
     #expect(try LocalFraming.decode(framed) == payload)
 }
 
-@Test func rejectsOversizedFrames() throws {
+@Test func rejectsOversizedFrames() {
     #expect(throws: LocalFraming.FrameError.oversized(65520)) {
         try LocalFraming.encode(Data(repeating: 0, count: 65520))
     }

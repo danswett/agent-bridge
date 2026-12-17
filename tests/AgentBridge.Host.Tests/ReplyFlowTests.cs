@@ -272,6 +272,38 @@ public sealed partial class ReplyFlowTests : IAsyncLifetime
         Assert.False(other.Events.TryRead(out _));
     }
 
+    // #6873 slice 2: hello says the host's own fleet flags read, through the relay, and a client that asked hears when it changes;
+    // an unreadable record is said as off.
+    [Fact]
+    public async Task Hello_says_the_hosts_own_fleet_flags_read_and_tells_a_change()
+    {
+        const string Origin = "0123456789abcdef0123456789abcdef";
+        var time = new FakeTimeProvider();
+        var folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "fleet-hello-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var flags = new AgentBridge.Host.Lite.FleetFlags(folder, Origin);
+            served = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), answers: Answerer(), replies: Replier())
+            { Drivers = drivers, Time = time, FleetFlags = flags };
+            host.Hub.Handler = served.HandleAsync;
+            var ch = await OpenAsync();
+            async Task<FleetFlagsRead?> Said() => System.Text.Json.JsonSerializer.Deserialize<FleetFlagsRead>(
+                (await ch.RequestAsync(Ops.Hello, new { changes = true })).GetProperty("result").GetProperty("machine").GetProperty("fleetFlags"), ProtocolJson.Options);
+            Assert.Equal(new FleetFlagsRead("unset", 0, "on", "on"), await Said());
+
+            flags.Set(false, true, DateTimeOffset.UtcNow, Origin);
+            time.Advance(served.HelloCheck);
+            Assert.Equal(Events.HelloChanged, (await ch.Events.ReadAsync().AsTask().WaitAsync(Patience)).Name);
+            Assert.Equal(new FleetFlagsRead("set", 1, "off", "on", Origin), await Said());
+
+            File.WriteAllText(Path.Combine(folder, AgentBridge.Host.Lite.FleetFlags.FileName), "{");
+            time.Advance(served.HelloCheck);
+            Assert.Equal(Events.HelloChanged, (await ch.Events.ReadAsync().AsTask().WaitAsync(Patience)).Name);
+            Assert.Equal(new FleetFlagsRead("unreadable", 0, "off", "off"), await Said());
+        }
+        finally { try { Directory.Delete(folder, true); } catch (IOException) { } }
+    }
+
     // #780: what a reboot or a crash took is said in hello, and a client that asked hears when it
     // changes, as a session whose agent's discovery was held is judged later.
     [Fact]
@@ -1047,6 +1079,33 @@ public sealed partial class ReplyFlowTests : IAsyncLifetime
 
         Assert.Equal(("delivered", null), (outcome, reason));
         Assert.Single(injector.Plans);
+    }
+
+    [Fact]
+    public async Task A_lane_retry_to_a_session_with_no_transcript_yet_is_typed_once_after_a_stale_run_logged_only_at_its_marks()
+    {
+        var (transcript, _) = await FreshAsync(pid => pid == 101 ? CopilotIdle : null);
+        injector.OnInject = plan => Fixture.Append(transcript, Prompt(plan.Sends[0].Text));
+        var logs = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var replier = new ReplyService(source, f.Processes, probe, new NoGuard(), injector, new ReplyOptions
+        {
+            CopilotHome = f.CopilotHome,
+            PlatformSupported = true,
+        }, logs.Enqueue);
+        ReplyRequest Attempt(bool current) => new() { Id = FreshSession, Request = Guid.NewGuid().ToString(), Text = "hello there", StillCurrent = () => current };
+
+        for (var i = 0; i < 35; i++) { Assert.Equal(AnswerOutcome.Stale, (await replier.ReplyAsync(Attempt(false))).Outcome); }
+        // The tester's loop: a current lane retry to a session launched with no prompt was judged stale at its last look, every time.
+        var delivered = await replier.ReplyAsync(Attempt(true));
+
+        Assert.Equal(AnswerOutcome.Delivered, delivered.Outcome);
+        Assert.Single(injector.Plans);
+        var stale = logs.Where(l => l.Contains(": stale (", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(4, stale.Length);
+        Assert.Contains("3 in a row", stale[2]);
+        Assert.Contains("30 stale attempts in a row", stale[3]);
+        Assert.Single(logs, l => l.Contains(": delivered; after 35 stale attempts in a row", StringComparison.Ordinal));
+        Assert.Equal(5, logs.Count(l => l.Contains(" timings (", StringComparison.Ordinal)));
     }
 
     [Fact]

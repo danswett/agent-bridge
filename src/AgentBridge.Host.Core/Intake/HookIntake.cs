@@ -115,6 +115,69 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
 
     public const string ClaimFile = "agent-bridge-host-intake.lock";
 
+    bool _replacement;
+    string HandoverPath => Path.Combine(_options.RuntimeRoot, "agent-bridge-host-intake-handover.json");
+    public void PrepareForReplacement() => _replacement = true;
+
+    // Transfer observation, never approval bytes: missing/changed markers and queued terminal
+    // events still win; a pending withdrawal or an undeleted handled event refuses it (in-memory state
+    // the replacement would lack). No renewal during absence: an expired transfer is a real gap.
+    bool SaveHandover()
+    {
+        var age = _time.GetUtcNow() - _beatAt;
+        if (!_replacement || !_reconciled || _gap || _handlers.WithdrawalsPending || !_undeleted.IsEmpty || !_heartbeatOwned || _claim is null || _settled is not { } settled || age < TimeSpan.Zero || age >= SpoolContract.HeartbeatMaxAge) { return false; }
+        try
+        {
+            using var stream = new FileStream(HandoverPath, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough);
+            using (var json = new System.Text.Json.Utf8JsonWriter(stream))
+            {
+                json.WriteStartObject();
+                json.WriteString("beat", _beatAt);
+                json.WriteString("settled", settled);
+                json.WriteString("stamp", File.GetLastWriteTimeUtc(_heartbeat));
+                json.WriteString("owner", File.ReadAllText(_heartbeat));
+                json.WriteEndObject();
+            }
+            stream.Flush(true);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            _log($"could not save hook handover; approvals will be withdrawn ({e.Message})");
+            return false;
+        }
+    }
+
+    void TakeHandover()
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(HandoverPath));
+            File.Delete(HandoverPath);
+            var root = doc.RootElement;
+            if (Json.Time(root, "beat") is { } beat)
+            {
+                _clock = beat;
+                var age = _time.GetUtcNow() - beat;
+                if (age >= TimeSpan.Zero && age < SpoolContract.HeartbeatMaxAge
+                    && Json.Time(root, "settled") is { } settled && settled <= beat
+                    && Json.Time(root, "stamp")?.UtcDateTime == File.GetLastWriteTimeUtc(_heartbeat)
+                    && Json.Str(root, "owner") == File.ReadAllText(_heartbeat))
+                {
+                    (_gap, _beatAt, _settled) = (false, beat, settled);
+                    _handlers.ApprovalsSettledBefore = settled;
+                    return;
+                }
+            }
+            _log("hook handover expired or changed; withdrawing approvals");
+        }
+        catch (FileNotFoundException) { }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            _log($"could not revalidate hook handover; withdrawing approvals ({e.Message})");
+        }
+    }
+
     static readonly TimeSpan IdleSweepCeiling = TimeSpan.FromSeconds(30);
 
     public HookIntake(HookIntakeOptions options, IProcessInspector processes, TimeProvider? time = null, Action<string>? log = null)
@@ -338,6 +401,7 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
         if (!ReconcileApprovals(beat)) { return 0; }
         EnsureWatcher();
         var handled = Consume();
+        ConsumeHookFailures();
         _passed = true;
         // Each deletion asks first: the markers are the daemon's once it has started.
         if (_handlers.WithdrawalsPending && Paused is null) { _handlers.RetryWithdrawals(); }
@@ -356,6 +420,39 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
             if (Paused is not null) { return handled; }
         }
         return handled;
+    }
+
+    // #742: the hook's own failures (SpoolContract.RecordFailure), journaled as HookFailed with the hook's release and
+    // exception type only, which the journal keeps only from its closed sets. Every note is removed, fit or not; a link,
+    // an oversized or a malformed one is never read as a note. Only the note slots are touched, never through a linked
+    // folder. Left alone with no journal to keep them in.
+    void ConsumeHookFailures()
+    {
+        if (_options.Journal is not { } journal) { return; }
+        var folder = SpoolContract.FailureDirectory(_options.RuntimeRoot);
+        try { if ((File.GetAttributes(folder) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != FileAttributes.Directory) { return; } }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return; }
+        for (var slot = 0; slot < SpoolContract.MaxFailures; slot++)
+        {
+            var note = SpoolContract.FailureSlot(folder, slot);
+            try
+            {
+                if (!File.Exists(note) && new FileInfo(note).LinkTarget is null) { continue; }
+                if ((File.GetAttributes(note) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) == 0)
+                {
+                    using var stream = new FileStream(note, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    var bytes = new byte[SpoolContract.MaxFailureBytes + 1];
+                    var read = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+                    if (SpoolContract.ParseFailure(bytes.AsSpan(0, read)) is { } failure)
+                    {
+                        journal.Record(JournalContract.Draft(JournalKind.HookFailed, JournalOutcome.Failed, version: failure.Version,
+                            exception: new JournalException(failure.Type, [])));
+                    }
+                }
+                File.Delete(note);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
     }
 
     void StandBack(string why, bool daemon = true)
@@ -389,6 +486,7 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
         {
             Directory.CreateDirectory(_options.RuntimeRoot);
             _claim = new FileStream(Path.Combine(_options.RuntimeRoot, ClaimFile), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+            TakeHandover();
             return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
@@ -840,7 +938,8 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
         }
         _watcher?.Dispose();
         // A heartbeat left behind would have hooks spool to nobody for up to a minute.
-        DropHeartbeat();
+        if (_replacement && _reconciled && !_gap && Ours()) { Beat(); }
+        if (!SaveHandover()) { DropHeartbeat(); }
         lock (_gate)
         {
             foreach (var s in _subscribers) { s.Writer.TryComplete(); }

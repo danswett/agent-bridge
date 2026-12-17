@@ -100,7 +100,7 @@ public sealed partial class FleetPublisherTests
     }
 
     [Fact]
-    public async Task Sharing_off_clears_the_roster_even_during_a_hold_but_sharing_on_never_claims_false_absence()
+    public async Task Sharing_off_clears_the_roster_even_during_a_hold_but_sharing_on_keeps_the_rows_and_never_claims_false_absence()
     {
         source.Held = new DiscoveryHeld("private reason", [AgentKind.Copilot]);
         var off = new FleetPublication(source, "machine", share: false, time: time);
@@ -110,7 +110,7 @@ public sealed partial class FleetPublisherTests
         var on = new FleetPublication(source, "machine", share: true, time: time);
         Assert.True(await on.PollAsync(Put));
         Assert.Equal("discovery-held", on.Status.Result);
-        Assert.Empty(sent[^1].GetProperty("sessions").EnumerateArray());
+        Assert.Equal(source.Sessions.Count, sent[^1].GetProperty("sessions").GetArrayLength());
         Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
         source.BeforeSnapshot = () => source.Held = null;
         Assert.True(await on.PollAsync(Put, force: true));
@@ -275,7 +275,7 @@ public sealed partial class FleetPublisherTests
 
     // Stuck-prompt evidence, owner decision A1 (fleet-session-registry.md, "Host-side evidence producer"): attention, openAsks and observedAt from
     // state the host already holds, sent only to a relay that advertises it, never guessed.
-    static Question Ask(QuestionKind kind, int? waiting = null) => new()
+    internal static Question Ask(QuestionKind kind, int? waiting = null) => new()
     { Id = "q1", Kind = kind, Message = "private question text", AskedAt = Fixture.T0, Waiting = waiting };
 
     static JsonElement[] Published(JsonElement record) => record.GetProperty("sessions").EnumerateArray().ToArray();
@@ -421,7 +421,7 @@ public sealed partial class FleetPublisherTests
     }
 
     [Fact]
-    public async Task A_hold_on_one_agent_keeps_the_heartbeat_health_and_healthy_rows_and_marks_the_record_partial()
+    public async Task A_hold_on_one_agent_keeps_the_heartbeat_health_and_every_row_findable_and_marks_the_record_partial()
     {
         var registry = new SessionRegistry(time);
         var claude = NewSession(4) with { Agent = AgentKind.Claude };
@@ -440,12 +440,13 @@ public sealed partial class FleetPublisherTests
         var machine = Assert.Single(await new Roster(registry).ReadAsync(default));
         Assert.True(machine.Online);
         Assert.True(machine.Truncated);
-        Assert.Equal(3, machine.Sessions.Count);
+        Assert.Equal(4, machine.Sessions.Count);
         var record = sent[^1];
         Assert.True(record.GetProperty("truncated").GetBoolean());
         Assert.False(record.TryGetProperty("total", out _));
         Assert.Equal("1.2.3", record.GetProperty("health").GetProperty("hostVersion").GetProperty("value").GetString());
-        Assert.DoesNotContain(Published(record), s => s.GetProperty("node").GetString() == HaContract.NodeId(claude.Id));
+        // The held kind's live session stays published, so an exact-ID find of it is found, not incomplete.
+        Assert.Contains(Published(record), s => s.GetProperty("node").GetString() == HaContract.NodeId(claude.Id));
         Assert.Equal("working", Published(record)[0].GetProperty("state").GetString());
     }
 
@@ -506,6 +507,10 @@ public sealed partial class FleetPublisherTests
         public List<Session> Sessions = Enumerable.Range(1, 3).Select(NewSession).ToList();
         public Func<string, SessionProcess?> Binding = _ => null;
         public SessionProcess? ProcessOf(string id) => Binding(id);
+        // Null, as the interface default, unless a test says which transcripts were read.
+        public Func<string, bool>? TranscriptRead;
+        public SessionStopSafetySnapshot? CaptureStopSafety() => TranscriptRead is null ? null
+            : new(0, Held, [.. Sessions.Select(s => new SessionStopSafety(s, Binding(s.Id), TranscriptRead(s.Id), TranscriptRead(s.Id)))]);
         public DiscoveryHeld? Held { get; set; }
         public readonly HashSet<SessionSubscription> Subscriptions = [];
         public int Snapshots;
@@ -515,6 +520,9 @@ public sealed partial class FleetPublisherTests
         public IReadOnlyList<Session> Snapshot() { BeforeSnapshot?.Invoke(); Snapshots++; return Sessions.ToArray(); }
         public SessionList List(string? cursor = null) => new(Snapshot(), 0);
         public Session? Get(string id) => Sessions.Find(s => s.Id == id);
+        // The form before the client budget, where a test needs it to differ from Get's.
+        public Func<string, Session?>? Unbudgeted { get; set; }
+        public Session? GetUnbudgeted(string id) => Unbudgeted is { } full ? full(id) : Get(id);
         public SessionSubscription Subscribe()
         {
             var subscription = new SessionSubscription(new SubscribeResult(0, Sessions.Count), s => Subscriptions.Remove(s));

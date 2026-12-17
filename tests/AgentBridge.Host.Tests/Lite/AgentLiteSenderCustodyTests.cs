@@ -16,14 +16,19 @@ public partial class AgentLiteSenderTests
     sealed class Custody : ILiteSenderCustody
     {
         public readonly Dictionary<Guid, LiteCustodyItem> Held = [];
+        public readonly HashSet<Guid> Idled = [];
         public string? Refuse;
-        public bool Hold(LiteCustodyItem item, Func<Guid, bool>? active = null)
+        public bool Hold(LiteCustodyItem item)
         {
             if (Refuse is { } code) { throw new LiteCustodyException(code); }
             // Like the outbox, a held request id never takes another message.
             return Held.TryGetValue(item.Request, out var held) ? held with { At = item.At } != item ? throw new LiteCustodyException(LiteSenderOutbox.Reused) : false : Held.TryAdd(item.Request, item);
         }
-        public void Release(Guid request) => Held.Remove(request);
+        public void Release(Guid request) { Held.Remove(request); Idled.Remove(request); }
+        public void Attempting(Guid request) => Idled.Remove(request);
+        public void Idle(Guid request) { if (Held.ContainsKey(request)) { Idled.Add(request); } }
+        public bool IsIdle(Guid request) => Held.ContainsKey(request) && Idled.Contains(request);
+        public bool Holds(Guid request) => Held.ContainsKey(request);
     }
 
     static AgentLiteSender Custodial(Rig rig, ILiteSenderCustody custody) =>
@@ -99,10 +104,13 @@ public partial class AgentLiteSenderTests
     [InlineData("refused-rate", false)]
     [InlineData("off", false)]
     [InlineData("queued", true)]
+    [InlineData("queued-durable", false)]
+    [InlineData("lost", true)]
     [InlineData("pending", true)]
     [InlineData("unconfirmed", true)]
     [InlineData("other-request", true)]
-    [InlineData("offline", false)]
+    // #6952: an agent's send that never left because its host is offline stays held for resend (answered pending).
+    [InlineData("offline", true)]
     public async Task Only_a_terminal_answer_or_a_send_that_never_left_releases_custody(string answer, bool held)
     {
         using var rig = new Rig();
@@ -113,6 +121,10 @@ public partial class AgentLiteSenderTests
             return answer switch
             {
                 "offline" => throw new LitePeerOfflineException("gone"),
+                // A transport failure after the offer left is a lost acknowledgement: the receiver may have typed or queued it.
+                "lost" => throw new IOException("channel lost"),
+                // Only the receiver's journaled queue (A2) takes custody over; Claude's own memory-only queue answers queued without it.
+                "queued-durable" => Task.FromResult(new LiteAck("queued", null, id, 0, Durable: true)),
                 "other-request" => Task.FromResult(new LiteAck("delivered", null, Guid.NewGuid().ToString("D"), 0)),
                 // A busy refusal may follow typed keys (MayHaveBeenSent); a rate refusal and an off receiver come before any delivery.
                 "refused" => Task.FromResult(new LiteAck("refused", "busy", id, 0)),
@@ -125,9 +137,33 @@ public partial class AgentLiteSenderTests
         var outcome = await Custodial(rig, custody).SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
 
         Assert.Equal(held, custody.Held.ContainsKey(Guid.Parse(outcome.Request)));
-        Assert.Equal(answer switch { "offline" => LiteKind.Undeliverable, "other-request" => LiteKind.Unconfirmed, "refused-rate" or "off" => LiteKind.Refused, _ => Enum.Parse<LiteKind>(answer, true) }, outcome.Kind);
+        Assert.Equal(answer switch { "offline" => LiteKind.Pending, "other-request" or "lost" => LiteKind.Unconfirmed, "queued-durable" => LiteKind.Queued, "refused-rate" or "off" => LiteKind.Refused, _ => Enum.Parse<LiteKind>(answer, true) }, outcome.Kind);
     }
 
+    // The receiver's hub writes the ack with ProtocolJson.Options; RelayChannelDelivery reads it with the defaults.
+    // "durable": true survives the wire and releases; it is omitted when null, and an older receiver's queued keeps custody.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_durable_queued_survives_the_wire_and_an_older_receivers_queued_keeps_custody(bool durable)
+    {
+        using var rig = new Rig();
+        var custody = new Custody();
+        rig.Link.Reply = (_, _) =>
+        {
+            var id = custody.Held.Keys.Single().ToString("D");
+            var wire = JsonSerializer.SerializeToNode(new LiteAck("queued", null, id, 0, Durable: durable ? true : null), ProtocolJson.Options)!.ToJsonString();
+            Assert.Equal(durable, wire.Contains("\"durable\":true", StringComparison.Ordinal));
+            Assert.Equal(durable, wire.Contains("durable", StringComparison.Ordinal));
+            var ack = JsonSerializer.Deserialize<LiteAck>(durable ? wire : $$"""{"status":"queued","code":null,"request":"{{id}}","killEpoch":0}""")!;
+            Assert.Equal(durable ? true : (bool?)null, ack.Durable);
+            return Task.FromResult(ack);
+        };
+
+        var outcome = await Custodial(rig, custody).SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
+
+        Assert.Equal((LiteKind.Queued, !durable), (outcome.Kind, custody.Held.ContainsKey(Guid.Parse(outcome.Request))));
+    }
     sealed class Faulting : ILiteDeliver
     {
         public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => throw new IOException("injector lost mid-typing");
@@ -239,7 +275,7 @@ public partial class AgentLiteSenderTests
 
             var first = Send(request, "hello");
             var firstOffer = await Offered();
-            clock.Advance(LiteSenderOutbox.Expiry + TimeSpan.FromHours(1));
+            clock.Advance(TimeSpan.FromHours(25));
             var unrelated = Guid.NewGuid().ToString("D");
             var next = Send(unrelated, "unrelated");
             (await Offered()).SetResult(new LiteAck("delivered", null, unrelated, 0));
@@ -268,7 +304,8 @@ public partial class AgentLiteSenderTests
 
         var retry = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
 
-        Assert.Equal(LiteKind.Undeliverable, retry.Kind);
+        // #6952: the earlier attempt may have arrived, so this one is unconfirmed, never undeliverable (which would invite a fallback).
+        Assert.Equal((LiteKind.Unconfirmed, AgentLiteSender.OfflineKept), (retry.Kind, retry.Code));
         Assert.True(custody.Held.ContainsKey(Guid.Parse(request)));
     }
 
@@ -292,7 +329,7 @@ public partial class AgentLiteSenderTests
     }
 
     [Theory]
-    [InlineData("offline", false)]
+    [InlineData("offline", true)] // every attempt offline: held for resend (#6952)
     [InlineData("refused-rate", false)]
     [InlineData("refused-busy", true)]
     public async Task Overlapping_attempts_that_never_left_release_the_custody_they_took(string second, bool held)
@@ -364,7 +401,7 @@ public partial class AgentLiteSenderTests
         finally { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
     }
     [WindowsFact("sender custody uses DPAPI")]
-    public void The_outbox_is_bounded_and_expired_custody_makes_room()
+    public void The_outbox_stays_full_after_a_day_until_custody_is_explicitly_released()
     {
         var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
         try
@@ -372,14 +409,18 @@ public partial class AgentLiteSenderTests
             var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch.AddDays(1));
             LiteCustodyItem Item() => new(Guid.NewGuid(), Other, Account, "agent-b2", "agent-a1", "words", "normal", null, null, clock.GetUtcNow());
             var outbox = new LiteSenderOutbox(profile, clock, maxItems: 2);
-            outbox.Hold(Item());
+            var first = Item();
+            outbox.Hold(first);
             clock.Advance(TimeSpan.FromHours(1));
             var newer = Item();
             outbox.Hold(newer);
             Assert.Equal(LiteSenderOutbox.Full, Assert.Throws<LiteCustodyException>(() => outbox.Hold(Item())).Code);
 
-            clock.Advance(LiteSenderOutbox.Expiry - TimeSpan.FromMinutes(30));
+            clock.Advance(TimeSpan.FromHours(24));
             var third = Item();
+            Assert.Equal(LiteSenderOutbox.Full, Assert.Throws<LiteCustodyException>(() => outbox.Hold(third)).Code);
+            Assert.Equal(new[] { first.Request, newer.Request }.Order(), new LiteSenderOutbox(profile, clock).ReadAll().Select(i => i.Request).Order());
+            outbox.Release(first.Request);
             outbox.Hold(third);
             Assert.Equal(new[] { newer.Request, third.Request }.Order(), new LiteSenderOutbox(profile, clock).ReadAll().Select(i => i.Request).Order());
         }

@@ -79,14 +79,19 @@ internal static class PagesCandidateCommand
             bool Passed(JsonElement job) => Comparer.Equals(Text(job, "head_sha"), sha) &&
                 Comparer.Equals(Text(job, "status"), "completed") && Comparer.Equals(Text(job, "conclusion"), "success");
             var jobs = Named(run);
+            JsonElement[] laneJobs = [];
             if (!Complete(jobs) && jobs.All(Passed))
             {
                 if (!full.TryGetValue(sha, out var lane))
                     return new("", [], "full-lookup-required", sha);
-                if (lane.ValueKind != JsonValueKind.Null) jobs = [.. jobs, .. Named(lane)];
+                if (lane.ValueKind != JsonValueKind.Null) laneJobs = Named(lane);
             }
-            if (Complete(jobs) && jobs.All(Passed))
-                return new(sha, jobs, "named-jobs-success");
+            // release-full-run found the FULL run by the commit its title names; its jobs carry its head_sha, main's tip when it started.
+            var laneSha = laneJobs.Select(j => Text(j, "head_sha")).FirstOrDefault() ?? "";
+            if (Complete([.. jobs, .. laneJobs]) && jobs.All(Passed) && (laneJobs.Length == 0 || Regex.IsMatch(laneSha, "^[0-9a-f]{40}$", RegexOptions.IgnoreCase)) &&
+                laneJobs.All(j => Comparer.Equals(Text(j, "head_sha"), laneSha) &&
+                    Comparer.Equals(Text(j, "status"), "completed") && Comparer.Equals(Text(j, "conclusion"), "success")))
+                return new(sha, [.. jobs, .. laneJobs], "named-jobs-success");
         }
         return new("", [], "named-jobs-not-success");
     }

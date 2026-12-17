@@ -100,11 +100,15 @@ public sealed partial class AutoUpdaterTests
         Assert.Single(host.Sent(HostOps.Stop));
     }
 
+    // linkLate: the fresh pipe's status answers while the closed link, its posts held, still says Connected (the order
+    // that flaked on CI); otherwise only once the link has seen its closure.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
     [Trait("Category", "Network")]
-    public async Task A_late_status_closure_keeps_the_accepted_install_until_its_main_link_reconnects(bool peerRefuses)
+    public async Task A_late_status_closure_keeps_the_accepted_install_until_its_main_link_reconnects(bool peerRefuses, bool linkLate)
     {
         var reconnect = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var connects = 0;
@@ -117,19 +121,25 @@ public sealed partial class AutoUpdaterTests
             }
             return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
         };
+        var posts = new HeldPosts();
+        linkUi = posts;
         await StartAsync();
         var reads = 0;
         host.OnAsync(HostOps.Status, async _ =>
         {
+            // The install's own read closes the main link; the read after it is the fresh pipe's.
             if (++reads == 3)
             {
+                if (linkLate) { posts.Hold(); }
                 foreach (var channel in host.Channels.OfType<LocalChannel>().Distinct()) { await channel.DisposeAsync(); }
-                await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the closed main link");
             }
+            else if (reads == 4 && !linkLate) { await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the closed main link"); }
             return host.Status;
         });
 
         await PressAsync();
+        posts.Release();
+        await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the closed main link");
         await TwoIdleTicksAsync();
 
         Assert.False(updater.Applied);
@@ -155,6 +165,37 @@ public sealed partial class AutoUpdaterTests
             Assert.True(updater.Applied);
             Assert.Equal(Press, prefs.UpdateRequest);
             Assert.Single(host.Sent(HostOps.Stop));
+        }
+    }
+
+    // A link's UI posts, held back in order while a test says, then let go in that order.
+    sealed class HeldPosts : IUiDispatcher
+    {
+        readonly LockedDispatcher ui = new();
+        readonly List<Action> held = [];
+        bool holding;
+
+        public void Post(Action action)
+        {
+            lock (held) { if (holding) { held.Add(action); return; } }
+            ui.Post(action);
+        }
+
+        public void Hold() { lock (held) { holding = true; } }
+
+        public void Release()
+        {
+            while (true)
+            {
+                Action[] run;
+                lock (held)
+                {
+                    if (held.Count == 0) { holding = false; return; }
+                    run = [.. held];
+                    held.Clear();
+                }
+                foreach (var action in run) { ui.Post(action); }
+            }
         }
     }
 }
