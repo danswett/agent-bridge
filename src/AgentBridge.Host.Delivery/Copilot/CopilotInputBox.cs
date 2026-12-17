@@ -194,7 +194,9 @@ public static partial class CopilotInputBoxReader
     // Null when the box's size cannot be read.
     public static Func<string, bool>? Fit(CopilotInputBox box)
     {
-        var (columns, height) = (box.Rows[^1].Text.TrimEnd().Length - 4, box.ViewportHeight);
+        // CLI 1.0.127's plain box (no '╻' top edge) cuts one cell short of the framed width, seen live.
+        var framed = box.Rows[0].Text.TrimStart(' ').StartsWith('\u257B');
+        var (columns, height) = (box.Rows[^1].Text.TrimEnd().Length - (framed ? 4 : 5), box.ViewportHeight);
         // Never more lines than the window can show between the box's two edges and its footer (#6110).
         var lines = Math.Min(Math.Max(3, (height - 4) / 2), height - 3);
         return columns <= 0 || lines <= 0 ? null : text => text.Split('\n').Sum(line => Wrapped(line + " ", columns)) <= lines;
