@@ -646,7 +646,7 @@ code in the message:
 | `session` | the receiver's roster node id: `agent_bridge_` and exactly 16 lowercase hex digits | `badSession` |
 | `text` | not empty, not blank, no control characters except tab, CR and LF | `badText` |
 | `text` | at most 4096 characters (UTF-16 code units, not bytes) | `textTooLong` |
-| `roleId`, `epoch` | optional, together (send `--role`, R2b): a lowercase role seat id and an epoch from 1, from `fleet.find`'s `seat`, with `sessionId` the holder's full session id for `session`; not authority, only what the relay route asks the relay to admit the put by | `badRoleSeat` |
+| `roleId`, `epoch` | optional, together (send `--role` or `--role-id`, R2b): a lowercase role seat id and an epoch from 1, from `fleet.find`'s `seat`, with `sessionId` the holder's full session id for `session`; not authority, only what the relay route asks the relay to admit the put by | `badRoleSeat` |
 
 A body that isn't an object is refused with `badRequest`. Unknown or offline device IDs return
 `refused` with `noSuchMachine`, naming the ID, before signing or opening a channel. Invalid

@@ -53,6 +53,28 @@ public sealed class SessionsFindCommandTests
             Assert.Equal(2, await SessionsFindCommands.ExecuteAsync(args, output, error, "fixture-token", (_, _) => throw new Xunit.Sdk.XunitException("must not connect")));
         }
     }
+    // #6866: --role-id names the seat itself; a non-canonical ID or a second selector never connects.
+    [Fact]
+    public async Task A_role_id_finds_that_seats_holder_and_a_bad_one_never_connects()
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var seat = RoleSeatId.For("chief");
+        var row = Session.Replace("\"state\"", $"\"sessionId\":\"{Uuid}\",\"state\"", StringComparison.Ordinal);
+        Assert.Equal(0, await SessionsFindCommands.ExecuteAsync(["sessions", "find", "--role-id", seat, "--json"], output, error, "fixture-token", (op, data) =>
+        {
+            if (op != "fleet.find") { return Task.FromResult(Json("{}")); }
+            var sent = JsonSerializer.SerializeToElement(data);
+            Assert.Equal(seat, sent.GetProperty("roleId").GetString());
+            Assert.False(sent.TryGetProperty("role", out _));
+            return Task.FromResult(Json("{\"result\":\"found\",\"fleetScope\":\"account\",\"session\":" + row + "}"));
+        }));
+        Assert.Contains(Node, output.ToString());
+        foreach (var args in new[] { new[] { "sessions", "find", "--role-id", seat.ToUpperInvariant() }, ["sessions", "find", "--role-id", seat, "--role", "chief"], ["sessions", "find", "--role-id", seat, "--session-id", Node] })
+        {
+            Assert.Equal(2, await SessionsFindCommands.ExecuteAsync(args, output, error, "fixture-token", (_, _) => throw new Xunit.Sdk.XunitException("must not connect")));
+        }
+    }
     static JsonElement Json(string json) => JsonSerializer.Deserialize<JsonElement>(json);
     const string Node = "agent_bridge_1234567890abcdef";
     const string Device = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

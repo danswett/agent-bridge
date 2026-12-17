@@ -16,6 +16,10 @@ public static class RoleSeatId
         bytes[8] = (byte)((bytes[8] & 0x3F) | 0x80);
         return new Guid(bytes, bigEndian: true).ToString("D");
     }
+
+    // A seat named directly (send --role-id): only the store's own form, a lowercase "D" version-4 UUID with the RFC variant.
+    public static bool IsCanonical(string? roleId) =>
+        AgentBridge.Protocol.FleetSessionId.IsCanonical(roleId) && roleId![14] == '4' && roleId[19] is '8' or '9' or 'a' or 'b';
 }
 
 public sealed record SeatClaim(string? Error, string RoleId, int Epoch);
@@ -33,6 +37,9 @@ public interface IRoleSeatClient
 {
     Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default);
     Task<SeatHolder> ReadAsync(string roleName, CancellationToken ct = default);
+
+    // The holder of a seat named by its canonical ID; a client that cannot read one by ID says so.
+    Task<SeatHolder> ReadIdAsync(string roleId, CancellationToken ct = default) => Task.FromResult(new SeatHolder("unavailable", roleId, null, 0));
     Task<string?> EndAsync(string roleName, string sessionId, CancellationToken ct = default);
 
     // The custody of `subject` (a relay subject object) in roleClass, and that seat's holder; a client that cannot read custody says so.

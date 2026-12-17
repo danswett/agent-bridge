@@ -433,6 +433,41 @@ public sealed class SendCommandsTests
         Assert.Contains(refusal["refused: ".Length..], error.ToString());
     }
 
+    // --role-id names the seat directly: every look asks fleet.find for that seat ID, and the send carries that seat only.
+    [Theory]
+    [InlineData("same", 0, null)]
+    [InlineData("reheld", 1, "targetChanged")]
+    [InlineData("vacated", 1, "targetChanged")]
+    [InlineData("otherSeat", 1, "noRoleHolder")]
+    [InlineData("noHolder", 1, "noRoleHolder")]
+    public async Task A_role_id_send_goes_to_that_seats_holder_only(string race, int exit, string? code)
+    {
+        var sends = 0;
+        var finds = 0;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(exit, await SendCommands.RunAsync(["send", "--role-id", RoleSeat, "--text", "hello"], "unused", output, error, "fixture-only", (op, data) =>
+        {
+            var json = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+            if (op == "fleet.find")
+            {
+                Assert.Equal(RoleSeat, json.GetProperty("roleId").GetString());
+                Assert.False(json.TryGetProperty("role", out _) || json.TryGetProperty("sessionId", out _));
+                if (race == "noHolder") { throw new HostErrorException($"refused: fleet.find roleId {RoleSeat} has no holder"); }
+                if (race == "otherSeat") { return Task.FromResult(Found(sessionId: FullId)); }
+                if (++finds == 1 || race == "same") { return Task.FromResult(Seated(Found(sessionId: FullId), 3)); }
+                return race == "reheld" ? Task.FromResult(Seated(Found(sessionId: FullId), 4))
+                    : throw new HostErrorException($"refused: fleet.find roleId {RoleSeat} has no holder");
+            }
+            if (op != LiteAgentSend.Op) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
+            sends++;
+            Assert.Equal((RoleSeat, 3, FullId), (json.GetProperty("roleId").GetString(), json.GetProperty("epoch").GetInt32(), json.GetProperty("sessionId").GetString()));
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }));
+        Assert.Equal(race == "same" ? 1 : 0, sends);
+        if (code is not null) { Assert.Equal(code, SingleReply(output).GetProperty("code").GetString()); }
+    }
+
     [Fact]
     public async Task A_display_label_rename_alone_is_not_a_target_change()
     {
@@ -691,6 +726,11 @@ public sealed class SendCommandsTests
     [InlineData("--role", "chief", "--session-id", "0123456789abcdef", "--text", "hello")]
     [InlineData("--role", "chief", "--machine", "33333333333333333333333333333333", "--session", "agent_bridge_0123456789abcdef", "--text", "hello")]
     [InlineData("--role", "not a role", "--text", "hello")]
+    [InlineData("--role-id", "0F3C2A1B-4D5E-4F60-8A7B-9C8D7E6F5A4B", "--text", "hello")]
+    [InlineData("--role-id", "0f3c2a1b-4d5e-1f60-8a7b-9c8d7e6f5a4b", "--text", "hello")]
+    [InlineData("--role-id", "chief", "--text", "hello")]
+    [InlineData("--role-id", "0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b", "--role", "chief", "--text", "hello")]
+    [InlineData("--role-id", "0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b", "--session-id", "0123456789abcdef", "--text", "hello")]
     public async Task Conflicting_or_invalid_selectors_and_sources_never_connect(params string[] options)
     {
         using var output = new StringWriter();
