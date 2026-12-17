@@ -91,6 +91,19 @@ public class CopilotInputBoxTests
     static Func<string, bool> Fit(int width, int height) => CopilotInputBoxReader.Fit(CopilotInputBoxReader.Read([.. Enumerable.Repeat("", height - 4),
         "\u257B" + new string('\u2584', width - 1), "\u2503", "\u2579" + new string('\u2580', width - 1), " Interactive \u00B7 / commands \u00B7 ? help"]).Box!)!;
 
+    // CLI 1.0.127's plain box wraps one cell short of the framed box (seen live): a line one cell over that is one row more.
+    [Theory]
+    [InlineData(100, 30, 13)]
+    [InlineData(80, 24, 10)]
+    public void A_plain_box_handoff_fits_one_cell_narrower_rows(int width, int height, int lines)
+    {
+        var fits = CopilotInputBoxReader.Fit(CopilotInputBoxReader.Read([.. Enumerable.Repeat("", height - 4),
+            new string('\u2500', width), "\u276F", new string('\u2500', width), " Interactive \u00B7 / commands \u00B7 ? help"]).Box!)!;
+        var full = string.Join(" ", Enumerable.Repeat(new string('x', width - 6), lines));
+        Assert.True(fits(full));
+        Assert.False(fits(full + "x"));
+    }
+
     // A space at the wrap edge is the break: it takes no cell on the next row, so rows of exactly the width stay one row each.
     [Theory]
     [InlineData(22, true)]

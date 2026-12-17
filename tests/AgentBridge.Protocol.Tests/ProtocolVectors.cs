@@ -382,6 +382,9 @@ public static class ProtocolVectors
             .Valid("journal", new("journal", T0.AddMinutes(-5), T0));
         f.Record<HeldSince>(HostToHost)
             .Valid("held", new("held", T0.AddMinutes(-5), T0));
+        f.Record<HealthBand>(HostToHost)
+            .Valid("tight", new(HealthBand.Tight, "fresh", T0.AddSeconds(-2), T0))
+            .Valid("unavailable", new(HealthBand.NotMeasured, "unavailable", null, T0));
         f.Record<MachineHealth>(HostToHost)
             .Valid("full", new(new("0.1.200", T0), new("pending", T0)))
             .Valid("lane-delivery-stopped", new(new("0.1.200", T0), null, new("pump-exception", T0.AddMinutes(-5), T0)));
