@@ -85,6 +85,38 @@ internal sealed partial class CopilotDoorbellComposer
         return Inject(p.Id, new KeySend("", SubmitKey.Enter, 0, 0, pinned.Rows, pinned.Checks), AgentHeld(session, p, enter, paste: false));
     }
 
+    // #8346 (P0): ClearOwn for a Claude or Codex box. A ring cut short in the paste owns no words, so no recovery Enter is ever pressed,
+    // and before this the clear refused every agent session: the ring stayed pending and parked the lane for good. The same rule as
+    // Copilot's: a fresh read of this idle incarnation's box, holding on one exact row a non-empty start of `text`, passing the handoff's
+    // dialog and turn checks. Ctrl+E then Ctrl+U (the reply path's Claude/Codex cleanup), never Enter or Esc, under the final-effect
+    // fence's fresh proof. True: cleared and read empty twice; false: no key; null: unknown.
+    bool? AgentClearOwn(string session, SessionProcess p, AgentKind agent, string text, Func<bool> fence, (int Pid, long StartedAt)? incarnation)
+    {
+        if (incarnation is { } ring && (ring.Pid != p.Id || ring.StartedAt != p.StartedAt!.Value.UtcTicks)) { return false; }
+        if (text.Length == 0 || !AgentIdle(session, p) || ReadScreen(p.Id) is not { Rows: { } rows } screen
+            || AgentFind(agent, rows, cursor: screen.Cursor) is not { Empty: false } box || AgentOneRowContent(agent, box) is not { Length: > 0 } content
+            || !text.StartsWith(content, StringComparison.Ordinal)) { return false; }
+        var pinned = box.ForHandoff(agent, rows, requireIdle: true);
+        if (pinned.Checks!.Any(c => !c.Passes(rows, screen.Cursor))) { return false; }
+        var typed = Inject(p.Id, new KeySend("\u0005\u0015", SubmitKey.None, 0, 0, pinned.Rows, pinned.Checks), AgentHeld(session, p, fence, paste: true));
+        if (typed?.Status == InjectionStatus.NothingTyped) { return false; }
+        owned.TryRemove(session, out _);
+        if (typed?.Status != InjectionStatus.Typed) { return null; }
+        var started = Stopwatch.GetTimestamp();
+        for (var empty = 0; Stopwatch.GetElapsedTime(started) < Redraw; Thread.Sleep(50))
+        {
+            empty = ReadScreen(p.Id) is { Rows: { } now } after && AgentFind(agent, now, cursor: after.Cursor) is { Empty: true } ? empty + 1 : 0;
+            if (empty == 2) { return true; }
+        }
+        return null;
+    }
+
+    // The box's words when it draws exactly one input row (Ctrl+U takes only the cursor's line), as ReplyService.AgentExact reads it.
+    static string? AgentOneRowContent(AgentKind agent, Composer box) =>
+        agent == AgentKind.Claude
+            ? box.Rows.Count == 3 && box.Rows[1].Text.Trim(' ') is { Length: > 2 } row && row[0] is '>' or '\u276F' && row[1] is ' ' or '\u00A0' ? row[2..] : null
+            : box.Rows.Count == 1 && box.Rows[0].Text.Trim(' ') is { Length: > 2 } line && line.StartsWith("\u203A ", StringComparison.Ordinal) ? line[2..] : null;
+
     IReadOnlyList<string>? ReadRows(int id) => ReadScreen(id)?.Rows;
 
     ConsoleScreen? ReadScreen(int id)

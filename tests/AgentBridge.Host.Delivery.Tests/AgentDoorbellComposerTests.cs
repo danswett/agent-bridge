@@ -29,7 +29,7 @@ public sealed class AgentDoorbellComposerTests
             var rows = Draw(Input);
             if (send.Expect?.Any(e => e.Row >= rows.Count || rows[e.Row].TrimEnd(' ') != e.Text.TrimEnd(' ')) == true || send.Checks?.Any(c => !c.Passes(rows)) == true)
             { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "fenced") { SubmitWritten = false }); }
-            Input += send.Text;
+            Input = send.Text == "\u0005\u0015" ? "" : Input + send.Text;
             if (send.Text.Length > 0) { AfterPaste?.Invoke(); }
             var enter = send.Submit == SubmitKey.Enter;
             if (enter) { Submitted.Add(Input); Input = ""; }
@@ -164,6 +164,42 @@ public sealed class AgentDoorbellComposerTests
         set(SessionStatus.Idle);
         Assert.Equal(true, composer.SubmitOwnPrefix(S, Ring, () => true));
         Assert.Equal([Ring], screen.Submitted);
+    }
+
+    // #8346 (P0): a ring cut short in the paste owns no words, so its Enter recovery refuses; the clear is what unparks the lane. Only a
+    // start of its own line on one row of this incarnation's idle box is cleared, with Ctrl+E then Ctrl+U and never Enter.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void A_doorbell_cut_short_in_the_paste_is_cleared_and_nothing_else_is(AgentKind agent)
+    {
+        Func<SessionProcess>? move = null;
+        var (composer, screen, set) = Open(agent, moved: m => move = m);
+        var start = Ring[..20]; var mine = (7, new DateTimeOffset(2026, 12, 13, 9, 0, 0, TimeSpan.Zero).UtcTicks);
+        Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); // an empty box
+        screen.Input = "a person's words"; Assert.False(composer.ClearOwn(S, Ring, () => true, mine));
+        screen.Input = Ring + " and more"; Assert.False(composer.ClearOwn(S, Ring, () => true, mine));
+        screen.Input = start;
+        Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true)); // the Enter recovery owns nothing here
+        Assert.False(composer.ClearOwn(S, Ring, () => true, (7, mine.Item2 + 1))); // another incarnation's ring
+        Assert.False(composer.ClearOwn(S, Ring, () => false, mine)); // the fence
+        set(SessionStatus.Working); Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); set(SessionStatus.Idle);
+        screen.Below = agent == AgentKind.Claude ? "  Enter to confirm \u00B7 Esc to cancel" : "  Press enter to confirm or esc to cancel";
+        Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); screen.Below = "";
+        Assert.Equal(start, screen.Input);
+        Assert.Equal(true, composer.ClearOwn(S, Ring, () => true, mine));
+        Assert.Equal(("", 0), (screen.Input, screen.Submitted.Count));
+        screen.Input = start; move!();
+        Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); // the process restarted since the ring
+        Assert.Equal(start, screen.Input);
+    }
+
+    // Without `agents` nothing is keyed into a Claude or Codex box, a clear included.
+    [Fact]
+    public void Without_agents_no_clear_is_keyed_into_a_Claude_box()
+    {
+        var (composer, screen, _) = Open(AgentKind.Claude, agents: false);
+        screen.Input = Ring[..20];
+        Assert.False(composer.ClearOwn(S, Ring, () => true));
+        Assert.Equal(Ring[..20], screen.Input);
     }
 
     // A turn or dialog drawn between the look and the keys fails the worker's fresh checks; a process change fails the bound process.
