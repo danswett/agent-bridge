@@ -218,6 +218,11 @@ at a time, each on its own stale refusal. The Dec 16 close/reopen sweeps made du
   lands on" needs either a serial lane (one pull request tested and merged at a time, about 37 min
   each, some 40 merges a day against about 115 now) or an organization-owned repository with a
   merge queue.
+  Measurement notes (Eng Lead, 11:28): the tested base is taken as main's head at the CI run's
+  createdAt. GitHub computes the merge ref at the push, which can be slightly before createdAt, so
+  the real base may be a little older than the estimate; seconds or minutes do not matter against
+  hours. Arm-check logs commits_behind=unreadable (it has no main history), so the commit pass rates
+  in the owner's report come from merge-rule's lines only.
 - D4: no freshness exemption for `fixes-main`. Eng Lead and Fable: agreed.
 - D5: refresh by close and reopen (C6 R1), by LANE-CI R4 only. Eng Lead: agreed with C6's
   conditions (a) and (b). Fable: agreed as the interim (10:04), with C6's load count and
