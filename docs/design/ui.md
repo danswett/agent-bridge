@@ -1824,6 +1824,11 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   on the next reply or history update, including after a screen-reader retreat.
   This end-entry tolerance is separate from the 1 px movement tolerance; it does not
   widen pin-release exemptions or override active navigation, scrolling or holds.
+  Only the reader's input away from the end lets go of it. The wheel turned toward the end
+  keeps the Windows end pin while the view is within a viewport of the end: a reply streaming
+  in leaves the view a line short between corrections, and that notch asks for the end, not to
+  leave it (#1756). A reader who had let go and wheels back down to the end as it was at their
+  last notch is followed again, wherever the reply has got to since; one who stops short is not.
   Windows tracks synchronous pane/list measure, arrange and forced measurement ownership
   separately from reader movement, so their offset coercion does not consume the end pin.
   Native last-item anchoring follows the pin and yields to reader custody and to a finger, pan
@@ -2366,6 +2371,13 @@ machine, online ones first, then the account's offline machines (#213):
     3. **Health.** One word with a shape-distinct icon, never colour alone: "Healthy", "Tight",
        "Full", or "Not measured yet" when the host reports none. The word is the host's; two clients
        showing one machine show one word.
+       - **Thresholds (Chief S54, Dec 15):** Full when available memory is under 10% of total or the
+         commit charge is over 95% of the commit limit; Tight when available memory is under 20% or
+         CPU is over 85%; otherwise Healthy. Not measured when the load is stale or unavailable; a
+         figure past a threshold still sets Tight or Full when another was not read, and Healthy needs
+         memory to have been read. The roster carries only the word, the measurement state and its time
+         (roster.md, `health.load`); the figures and heaviest sessions below come from the load
+         channel when a card is open.
        - Under it, one line of the host's figures: "CPU 38% · 9.1 GB free of 32 GB", and the age,
          "Updated 12 s ago" (the #1619 formatter). A figure the host did not send is left out of the
          line, never shown as 0 (unknown is not zero).
@@ -2386,8 +2398,8 @@ machine, online ones first, then the account's offline machines (#213):
        counts left out. Open: one session row per session (the §5.1 row: title, state; line 2 "model ·
        effort · context"), the first five, then "Show all N" in place. Not reported: the count from
        line 2 only. "Needs you" rows open the session as in the lane (§6.1).
-       PWA #2206 is a names-only presentation: it lists all titles currently held in the existing
-       per-machine store in a stable order, without the first-five/"Show all N" treatment above.
+       The PWA (#7658) draws these rows and counts from the sessions held in the existing
+       per-machine store, in a stable order; its rows do not open a session yet.
        Names are available only for already-held links (All machines or the chosen machine);
        other machines keep their reported count until selected. It opens no new link or request.
        Empty or missing data produces no list. Last-reported names stay through the reconnect grace
