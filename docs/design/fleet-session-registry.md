@@ -305,10 +305,13 @@ in-memory cache, the purge of unlisted machines, and pinned-roster membership (#
 The relay's `registry-subscribe` and `registry-changed` (slice 2b) exist. `FleetRegistryReader` (slice RC)
 applies the 60 s `at` rule, `registry-changed` frames and `removed` purges the same way; it is not yet
 wired to `fleet.list`. Signature checks are still to come (#1776).
-The PWA's port (slice 6) is `pwa/js/fleet-registry-view.js`, case for case, plus `offline()` for a dropped
+The PWA's port (slice 6) is `pwa/js/fleet-registry-view.js`, case for case except where its header says it is stricter, plus `offline()` for a dropped
 socket (a held copy reads live again only once a record arrives after it) and `nextExpiry()` so a visible
 fleet redraws when a copy goes stale. It shows unsigned records labelled unverified; the signature-only
-`fleet-registry-reader.js` stays for roster v2. It is not yet fed by the PWA's relay socket.
+`fleet-registry-reader.js` stays for roster v2. `pwa/js/connection.js` feeds it: subscribe then get, only with
+`registryStreamV1`. A baseline must match its get and carry whole parts. Changes that arrive first are buffered
+(256 frames, 2 MiB), and only contiguous revisions apply. A gap or new generation asks again after 1, 2, 4, 8, 16 s,
+and a dropped socket marks every copy offline.
 
 * Connections subscribe before forcing a snapshot, subject to retained failed-put backoff. Source/removal,
   discovery-clear and committed name/role/launch-offer changes wake a serialized publisher through a bounded,

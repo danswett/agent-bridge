@@ -8,7 +8,10 @@ namespace AgentBridge.Host;
 public sealed class RemoteAuthorization : IDisposable
 {
     static readonly HashSet<string> Reads = [Ops.Hello, Ops.SessionsList, Ops.SessionGet, Ops.SessionsSubscribe];
-    static readonly HashSet<string> HostOperations = [Ops.Hello, UsageProtocol.Get, TransferProtocol.Op, Lite.LiteReceiver.Op, Lite.LiteKill.Op, Lite.FleetFlags.PeerOp,
+    static readonly HashSet<string> HostOperations = [Ops.Hello, UsageProtocol.Get,
+        // read_machine_load (owner, m232): a host of this account reads this machine's load once for its own agents, as the person's
+        // devices do; never subscribes.
+        "load.get", TransferProtocol.Op, Lite.LiteReceiver.Op, Lite.LiteKill.Op, Lite.FleetFlags.PeerOp,
         // #5551 S3 row 2: a target host revalidating, at its start slot, a launch this host forwarded; the same channel rule as the kill.
         Lite.LaunchSlotResponder.Op,
         // G9: a host of this account launching under a grant; the receiver judges the same channel rule and its own grant.
@@ -31,7 +34,7 @@ public sealed class RemoteAuthorization : IDisposable
         "load.get", "load.subscribe", "load.unsubscribe",
     ];
     static readonly HashSet<string> HostCapabilities =
-        [UsageProtocol.Capability, UsageProtocol.SharedCapability, TransferProtocol.ServeCapability];
+        [UsageProtocol.Capability, UsageProtocol.SharedCapability, TransferProtocol.ServeCapability, Capabilities.Load];
 
     readonly ConditionalWeakTable<SecureChannel, TrustedPeerLease> leases = new();
     readonly ITimer? timer;

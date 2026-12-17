@@ -464,6 +464,12 @@ public sealed class FeedbackGitHubPrivateStoreTests
         Assert.NotNull(FeedbackScreenshotDrop.Png("""{"screenshotPng":"iVBORw0KGgoB"}"""));
     }
 
+    [Fact]
+    public void A_screenshot_folder_that_is_not_a_valid_path_skips_the_screenshot()
+    {
+        Assert.Null(new FeedbackScreenshotDrop("bad\0folder", "https://example.invalid/run").Write("ab12", """{"screenshotPng":"iVBORw0KGgoB"}"""));
+    }
+
     static FeedbackPrivateRecord Record(string text) => new(
         "synthetic-bundle", DateTimeOffset.UnixEpoch, Fingerprint, "fixture", text, null, null);
 
