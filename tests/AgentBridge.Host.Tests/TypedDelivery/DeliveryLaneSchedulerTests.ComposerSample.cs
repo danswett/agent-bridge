@@ -70,9 +70,12 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     // Dec 16: an idle Copilot box that drew its hint read 72 minutes as a draft, and its lane never typed. Under the idle
-    // footer the hint is no words: the lane reads the box empty and keeps a sample of it, and a reply's words replace it.
-    [Fact]
-    public async Task An_idle_Copilot_box_drawing_its_hint_reads_empty_keeps_a_sample_and_takes_the_reply()
+    // footer the hint is no words: the lane reads the box empty and keeps a sample of it, and a reply's words replace it,
+    // its Enter sent once the box reads back exactly them, so a reply holding the hint's own words goes too (#8079 review).
+    [Theory]
+    [InlineData("one whole message")]
+    [InlineData("Ask anything you like")]
+    public async Task An_idle_Copilot_box_drawing_its_hint_reads_empty_keeps_a_sample_and_takes_the_reply(string text)
     {
         using var fixture = new Fixture();
         const string id = "99999999-9999-4999-8999-999999999998";
@@ -94,10 +97,10 @@ public sealed partial class DeliveryLaneSchedulerTests
             ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), Time = clock,
         });
 
-        var result = await replier.ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString("D"), Text = "one whole message", IntentSource = () => ReplyIntent.Steer });
+        var result = await replier.ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString("D"), Text = text, IntentSource = () => ReplyIntent.Steer });
 
         Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
-        Assert.Equal("one whole message", Assert.Single(console.Recorded));
+        Assert.Equal(text, Assert.Single(console.Recorded));
         Assert.Equal([SubmitKey.Enter], console.Submits);
     }
 }

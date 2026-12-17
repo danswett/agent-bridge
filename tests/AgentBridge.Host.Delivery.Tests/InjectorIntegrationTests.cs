@@ -691,9 +691,10 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
     }
 
     [WindowsFact]
-    public async Task A_reply_into_a_box_read_as_its_hint_sends_no_Enter_while_the_hint_is_still_drawn()
+    public async Task A_reply_into_a_box_read_as_its_hint_is_typed_but_sends_no_Enter_while_the_box_never_reads_back_its_words()
     {
-        // Under the idle footer the words are the CLI's hint; were they someone's, typing would not replace them, and no Enter goes.
+        // Under the idle footer the words are the CLI's hint, so the reply is typed (a draft types nothing, above); were they someone's,
+        // typing would not replace them, the box never reads back just the reply, and no Enter goes.
         string[] hint = [.. CopilotIdle.Take(3), "\u2503 half a thought", .. CopilotIdle.Skip(4)];
         var echo = StartEcho(show: hint);
         using var f = new Fixture();
@@ -708,8 +709,9 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
 
         var result = await replies.ReplyAsync(new AgentBridge.Protocol.ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = "go on", IntentSource = () => AgentBridge.Protocol.ReplyIntent.Steer });
 
-        Assert.NotEqual(AgentBridge.Protocol.AnswerOutcome.Delivered, result.Outcome);
-        Assert.DoesNotContain(Keys(WaitFor(echo.Log, lines => Keys(lines) is { Count: > 0 } ? lines : null)), k => k.Split(' ')[^1] == "13");
+        Assert.Equal(AgentBridge.Protocol.AnswerOutcome.Unconfirmed, result.Outcome);
+        var keys = Keys(WaitFor(echo.Log, lines => Keys(lines).Any(k => k.Split(' ')[^1] == "103") ? lines : null));
+        Assert.DoesNotContain(keys, k => k.Split(' ')[^1] == "13");
     }
 
     static ReplyService AttachmentReplies(Fixture f, AgentBridge.Host.Core.SessionSource source, IConsoleInjector injector,

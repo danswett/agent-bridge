@@ -212,7 +212,10 @@ command", or as the footer's "Shell" label or "esc exit shell mode" hint. The re
   drawn as plain text, so the agent can print rows that look like the box and its footer;
   printed above the real box, or above a dialog in its place, they are not anchored there.
   An empty box must also show "/ commands" in the footer, which the CLI draws only while
-  the box is empty. While a turn runs, the footer's place holds the turn's own row (spinner,
+  the box is empty. Under that idle footer the CLI may draw a hint inside the empty box. One
+  line of text under a footer with "/ commands" and no "@ files" or "# issues" is read as
+  that hint, not a draft; the reply is typed over it and its Enter goes only once the box
+  reads back exactly the reply, and a stop types no `/exit` into such a box. While a turn runs, the footer's place holds the turn's own row (spinner,
   "esc interrupt" or another Esc hint, "ctrl+q enqueue"; `LMe`'s activity layout) instead,
   never with "/ commands". CLI 1.0.106 uses "ctrl+c interrupt" or "ctrl+c stop agents"
   when the box is empty (captured live and checked against its rendering code); the Esc

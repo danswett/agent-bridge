@@ -26,7 +26,8 @@ public static class SubmitGuard
             var other = agent == AgentKind.Claude ? ClaudeComposer.Find(rows) : agent == AgentKind.Codex ? CodexComposer.Find(rows) : null;
             return other is not null && ComposerReady(agent, other, strictClaude: true) ? other.ForHandoff(agent, rows, requireIdle: false) : null;
         }
-        if (ReadCopilot(rows).Box is not { } box) { return null; }
+        // A box read empty under its hint may be a torn redraw holding a draft, and '/exit' typed after it would go with it: no '/exit' there.
+        if (ReadCopilot(rows).Box is not { Hint.Length: 0 } box) { return null; }
         var footer = box.Rows[^1].Row + 1;
         return new(box.Rows, "", true) { Checks = [
             new(footer, ScreenCheck.WithAny, CopilotInputBoxReader.FooterSigns),
