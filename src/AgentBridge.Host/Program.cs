@@ -129,6 +129,8 @@ if (command == "fleet" && args.Length > 1 && args[1] == "end") { return await Fl
 if (command == "fleet" && args.ElementAtOrDefault(1) == "list") { return await FleetListCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "resume") { return await AgentDoorCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "roles") { return await FleetRoleCatalog.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
+if (command == "fleet" && args.ElementAtOrDefault(1) == "headless")
+{ return await HeadlessCommands.RunAsync(arguments, Identity.DefaultRoot, () => Refused("convert a session to headless"), Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "flags") { return await FleetFlagsCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet") { return await FleetLaunchCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "meter") { return await HostMeterCommands.RunAsync(arguments, Identity.DefaultRoot, Console.Out, Console.Error); }
@@ -478,6 +480,7 @@ switch (command)
         Console.Error.WriteLine("       " + SessionsFindCommands.Usage);
         Console.Error.WriteLine("       " + FleetListCommands.Usage);
         Console.Error.WriteLine("       " + StopCommands.Usage);
+        Console.Error.WriteLine("       " + HeadlessCommands.Usage);
         Console.Error.WriteLine("       " + InboxCommands.Usage);
         Console.Error.WriteLine("       " + AgentBridge.Host.Shadow.ShadowCommand.Usage);
         Console.Error.WriteLine("       agent-bridge-host hooks status | hooks install|remove <copilot|claude|codex> [...] [--dry-run]");
@@ -1017,6 +1020,11 @@ async Task<int> ServeAsync(HostHandover handover)
         Load = loadService,
         ShowSessionWindow = OperatingSystem.IsWindows() ? new SessionWindowControl(Log).ShowAsync : null,
         ClearInput = OperatingSystem.IsWindows() ? InputClearer() : null,
+        // Allow all only as this host launched the session with it; a session started by hand asks.
+        ToHeadless = OperatingSystem.IsWindows() && stops is StopService exits
+            ? id => launcher.ToHeadlessAsync(id, restore.RecordedLaunch(id)?.Permissions == LaunchProtocol.AllowAll,
+                (key, adopt) => exits.ExitToHeadlessAsync(id, key, adopt, StopService.HeadlessExitWait), CancellationToken.None)
+            : null,
         PendingQueue = laneComposition is null ? null : laneComposition.ReadQueue,
         OwnerReplies = ownerReplies,
         OwnerAuthority = (channel, intent) => OwnerReplyAuthority.Capture(channel, intent, trustedPeers),

@@ -534,6 +534,8 @@ const NOT_REPLAYED = {
   ShowWindowResult: 'the PWA does not read session.window.show results yet (#5058)',
   ClearInputRequest: 'sent as a plain { id, confirm? } object by sessions-page clearInput; no typed writer yet (owner P0, Dec 14)',
   ClearInputResult: 'read by ClearInput by outcome only, an unknown one shown as not cleared (clear-input.test.mjs)',
+  ToHeadlessRequest: 'the PWA does not send session.to-headless yet (its row menu is C3)',
+  ToHeadlessResult: 'the PWA does not read session.to-headless results yet (its row menu is C3)',
 
   JournalEntry: 'read by readEntry into what Review shows, not as sent; test/unit/diagnostics.test.mjs replays it',
   JournalStage: 'part of JournalEntry, read by readEntry',

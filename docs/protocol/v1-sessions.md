@@ -341,6 +341,7 @@ once whenever `machine.readOnly`, `machine.restore`, `machine.fleetFlags` or `ca
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
 | `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
 | `sessions.input.clear` | `session.input.clear`: clear a Copilot session's input box ([Clear input](#sessioninputclear)). Offered on Windows hosts on the same terms as `sessions.window.show` |
+| `sessions.to-headless` | `session.to-headless`: move a typed Copilot session off its console into a keeper ([Convert to headless](#sessionto-headless)). Offered on Windows hosts on the same terms as `sessions.window.show` |
 | `inbox.person` | `inbox.person`: a session's mailbox verbs `show`, `spill`, `purge` and `ring` ([design §6](../design/doorbell-mailbox-delivery.md#6-person-only-inbox-commands)). Through the relay, offered and served only to a currently pinned person device, once the mailbox is active (#5865); each call the host's handler receives writes a host-log row |
 | `sessions.approve` | Copilot permission prompts are approved or denied with `session.answer` ([Copilot permission prompts](#copilot-permission-prompts)). Offered only with `sessions.answer`, by a host whose `permissions.remoteApproval` is on (the default). Without it, every Copilot permission prompt is `answerAtMachine`, and a client says approving from the phone is turned off on that machine |
 | `sessions.approveEscaped` | Approve on an approval with `escaped` may go from this device, as a two-step confirmation ([Escaped approvals](#escaped-approvals)). Offered with `sessions.answer` on a channel through the relay from a person's device (the PWA or the Windows app) that this machine approved, while its `permissions.escapedApproval` is `confirm`. Advisory: every answer is checked again. Without it, a client offers Deny only for such an approval and says why |
@@ -1640,6 +1641,26 @@ Result is `{ "outcome", "reason"?, "confirm"?, "chars"? }` (`ClearInputResult`):
 or `failed` (keys may have gone; look at the session). Unknown outcomes read as
 `failed`. The host log records the session's short id, the outcome and the count, never
 the words. A parked doorbell retires once the box stays empty and the lane rings again.
+
+### `session.to-headless`
+
+Moves a typed Copilot session off its console into a keeper this host runs, so it keeps
+working with no console window ([inbox-contract §7.6](inbox-contract.md)). Request `data`
+is `{ "id": "<session id>" }` (`ToHeadlessRequest`); callers are those of
+`session.window.show`, and on the pipe also the person's own terminal
+(`agent-bridge-host fleet headless <session> [--profile <name>]`; JSON result, exit 0
+converted, 4 refused, 1 result unavailable, 2 invalid arguments). The host refuses unless headless launches are on, launching is on
+(`kill-switch`), Home Assistant's reply path is ready when it is on (`reply-path-not-ready`), the session's
+folder is known, the account check passes, and the session is idle and ready with nothing
+asking. It then types `/exit`, waits up to 30 s for the console to exit, adopts the session
+as a launch and resumes it headless in the same folder with the same model. Allow all
+carries over only if this host launched the session with it; a session started by hand asks.
+
+Result is `{ "outcome", "reason"? }` (`ToHeadlessResult`): `converted` once the keeper
+loaded the session, or `refused` with a reason. A reason from before `/exit` (such as
+`in-turn`, `asking` or `headless-unavailable`) means the session is untouched; one saying
+its console exited means it has ended and is resumed at the machine. Unknown outcomes read
+as `refused`.
 
 ### `push.subscribe`
 

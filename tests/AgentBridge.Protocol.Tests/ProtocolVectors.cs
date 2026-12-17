@@ -778,6 +778,14 @@ public static class ProtocolVectors
             .Valid("failed", new ClearInputResult(ClearInputOutcome.Failed, "the input box did not read empty afterward"))
             .Reads("an-unknown-outcome-reads-as-failed", """{"outcome":"future","reason":"later"}""")
             .Refused("not-an-object", "[]");
+        f.Record<ToHeadlessRequest>(Client)
+            .Valid("a-session", new ToHeadlessRequest(SessionId))
+            .Refused("not-an-object", "[]");
+        f.Record<ToHeadlessResult>(Host)
+            .Valid("converted", new ToHeadlessResult(ToHeadlessOutcome.Converted))
+            .Valid("refused", new ToHeadlessResult(ToHeadlessOutcome.Refused, "in-turn"))
+            .Reads("an-unknown-outcome-reads-as-refused", """{"outcome":"future","reason":"later"}""")
+            .Refused("not-an-object", "[]");
     }
 
     // ---- attachments ----

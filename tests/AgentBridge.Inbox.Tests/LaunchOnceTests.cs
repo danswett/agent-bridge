@@ -99,10 +99,10 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.False(store.Resume(request, Guid.NewGuid()));
     }
 
-    // Convert to headless: a typed session is adopted as a launch born suspended and inbox-owned, resumed like an update's; a console that does
-    // not stop gives the row up and hands the input back. A session any launch holds, or the inbox owns, is never adopted.
+    // Convert to headless: a typed session whose console has exited is adopted as a launch born suspended and inbox-owned, resumed like an
+    // update's. A session any launch holds, or the inbox owns, is never adopted.
     [Fact]
-    public async Task A_typed_session_is_adopted_suspended_once_and_undone_only_before_its_resume()
+    public async Task A_typed_session_is_adopted_suspended_once_and_resumed_like_an_updates()
     {
         Restart();
         var session = Guid.NewGuid().ToString("D");
@@ -117,21 +117,12 @@ public sealed class LaunchOnceTests : IDisposable
         await host.LaunchAsync(request); // a known request: never spawned by a launch, only by its resume
         Assert.Empty(spawner.Spawned);
 
-        Assert.False(store.Unadopt(request, Guid.NewGuid()));
-        Assert.True(store.Unadopt(request, adopt));
-        Assert.Equal((true, InputOwner.Legacy), (store.Launch(request)!.GivenUp, store.OwnerOf(session)));
-        Assert.False(store.Unadopt(request, adopt));
-        Assert.Null(store.LaunchOf(session));
-
-        var again = Guid.NewGuid();
-        var second = Guid.NewGuid();
-        Assert.Null(store.Adopt(again, second, session));
         var resumed = Guid.NewGuid();
-        Assert.True(store.Resume(again, resumed));
-        Assert.False(store.Unadopt(again, second)); // resumed: the nonce turned over
-        Assert.Null(store.Register(again, resumed, "keeper-1"));
-        Assert.Null(store.NameSession(again, "keeper-1", session));
-        Assert.Equal(again, store.LaunchOf(session));
+        Assert.True(store.Resume(request, resumed));
+        Assert.NotNull(store.Register(request, adopt, "keeper-0")); // resumed: the adopt nonce turned over
+        Assert.Null(store.Register(request, resumed, "keeper-1"));
+        Assert.Null(store.NameSession(request, "keeper-1", session));
+        Assert.Equal(request, store.LaunchOf(session));
 
         var owned = Guid.NewGuid().ToString("D");
         Assert.Null(store.SetOwner(owned, InputOwner.Legacy, InputOwner.Inbox));
