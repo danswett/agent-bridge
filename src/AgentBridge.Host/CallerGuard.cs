@@ -62,6 +62,9 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
     // build/pack-app.ps1 packs beside the host. Not the project's name.
     public const string AppExecutable = "AgentBridge.exe";
 
+    // The stable stdio shim an agent's MCP entry runs (src/AgentBridge.McpShim's AssemblyName).
+    public const string McpShimExecutable = "agent-bridge-mcp.exe";
+
     // How long a connection's classification stands for the session ops. Each one lists every
     // agent process (nine scans), and a 100 MiB attachment is some nine thousand chunks.
     public static readonly TimeSpan MaxAge = TimeSpan.FromSeconds(5);
@@ -112,6 +115,9 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
         }
         if (hostImage is not null && self.Image is { } program && string.Equals(Path.GetFullPath(program), Path.GetFullPath(hostImage), StringComparison.OrdinalIgnoreCase))
         {
+            // The MCP shim (#7455) starts the host's server only for an agent above it; with none, it is nobody's command line.
+            if (chain.Count >= 2 && string.Equals(AgentAncestry.FileName(chain[1].Image), McpShimExecutable, StringComparison.OrdinalIgnoreCase))
+            { return new Caller(CallerKind.Other, $"the MCP shim (pid {chain[1].Id}) outside an agent session"); }
             // Shell image/console inheritance cannot distinguish a person from a script, so where it
             // matters the parent must be this desktop's own shell instance (id and start time).
             if (desktopShell is not null && (chain.Count < 2 || desktopShell() is not { StartedAt: not null } shell

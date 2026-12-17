@@ -9,8 +9,9 @@ public enum HostPhase { Starting, Running, Quiescing, Stopped }
 // Pending is host status beside the receipt, never a receipt state: a reply carrying it with no receipt took no custody.
 public sealed record HostReply(Receipt? Receipt, long Revision = 0, string? Refused = null, string? Pending = null, TimeSpan? RetryAfter = null);
 
-// e custody/restart core (§3, §7.3, §7.5) over the a2 store and one adapter. INERT: nothing constructs it yet. Messages only: Append is the one
-// dispatched verb (steer/answer need the owner-revision fence of cut g, cancel its adapters); launch-once is cut f. Narrowest readings, open:
+// e custody/restart core (§3, §7.3, §7.5) over the a2 store and one adapter. INERT: nothing constructs it yet. Append and answer are the
+// dispatched verbs (headless ask_user Q2: an answer goes to the adapter's AnswerAsync; steer needs the owner-revision fence of cut g, cancel its
+// adapters); launch-once is cut f. Narrowest readings, open:
 // - the §3 dispatch intent is the a1 claim, Queued + reconciling + reason "dispatching", committed with its outbox row before the adapter call;
 //   StartAsync runs once and external dispatch waits for Running, so at start every persisted claim not in this incarnation's in-process live
 //   set belongs to a previous incarnation and becomes reason "reconciling:host-restart";
@@ -28,27 +29,35 @@ public sealed class InboxHost : IDisposable
     public const string Dispatching = "dispatching", PossibleEffect = "reconciling:host-restart";
     public const string Updating = "pending: host-updating", Overdue = "pending: host-updating-overdue", Held = "held: ";
     public const int MaxNoEffectRetries = 3;
+    public static readonly TimeSpan CancelWait = TimeSpan.FromSeconds(60);
 
     readonly InboxStore store;
     readonly string account;
     readonly IInboxAdapter adapter;
     readonly Func<DateTimeOffset> clock;
+    readonly string? session;
     readonly Lock gate = new();
     readonly HashSet<Guid> live = [];
     bool started;
     HostPhase phase = HostPhase.Starting;
     DateTimeOffset phaseAt;
 
-    // The host owns the store and disposes it; the adapter (the keeper's runtime) outlives any host incarnation.
-    public InboxHost(InboxStore store, string account, IInboxAdapter adapter, Func<DateTimeOffset> clock) =>
-        (this.store, this.account, this.adapter, this.clock, phaseAt) = (store, account, adapter, clock, clock());
+    // The host owns the store and disposes it; the adapter (the keeper's runtime) outlives any host incarnation. With a session (L5: the keeper's own,
+    // over that session's adapter), it reconciles and dispatches only operations addressed to that logical session: another session's claims belong
+    // to its own keeper, live or not, and are never marked, reconciled or sent here.
+    public InboxHost(InboxStore store, string account, IInboxAdapter adapter, Func<DateTimeOffset> clock, string? session = null) =>
+        (this.store, this.account, this.adapter, this.clock, this.session, phaseAt) = (store, account, adapter, clock, session, clock());
+
+    bool Mine(Guid id) => session is null || store.Load(id) is { } env && Mine(env);
+    bool Mine(Envelope env) => session is null || env.Fields.Destination.LogicalSessionId == session;
 
     // Test-only crash points; internal, visible only to AgentBridge.Inbox.Tests.
     internal Action<string>? Fault { get; set; }
     internal InboxStore Store => store;
     public HostPhase Phase { get { lock (gate) { return phase; } } }
 
-    // §7.5 reattach: mark the previous incarnation's claims, reconcile them where the adapter can answer, then dispatch never-handed-off work.
+    // §7.5 reattach: mark the previous incarnation's claims, reconcile them where the adapter can answer, then dispatch never-handed-off work
+    // (an unscoped host only; a session-scoped one leaves that to its keeper's ordered pass).
     // Runs once; external dispatch is refused until it finishes, and a claim in this incarnation's live set is never treated as foreign.
     public async Task StartAsync(CancellationToken ct = default)
     {
@@ -57,20 +66,43 @@ public sealed class InboxHost : IDisposable
             if (phase != HostPhase.Starting || started) { return; }
             started = true;
         }
-        var ops = store.Outbox(0).Select(o => o.Op).Distinct().ToList();
+        var ops = store.Outbox(0).Select(o => o.Op).Distinct().Where(Mine).ToList();
         foreach (var id in ops)
         {
             if (!Live(id) && store.Outcome(id) is { Receipt: { Reconciling: true, Reason: Dispatching } r } o) { store.Transition(id, o.Revision, r with { Reason = PossibleEffect }); }
         }
         if (await Negotiate(ct) is { } n)
         {
-            if (n.Capabilities.Allows(Cap.DurableIngestionQuery)) { foreach (var id in ops) { await ReconcileAsync(id, ct); } }
-            foreach (var id in ops) { await Dispatch(id, ct); }
+            await ReconcileAll(ops, n, ct);
+            // A session-scoped host leaves the first dispatch to its keeper's ordered pass (KeeperDrain), whose retry barrier keeps later mail
+            // from overtaking an operation that is still queued for a retry.
+            if (session is null) { foreach (var id in ops) { await Dispatch(id, ct); } }
         }
         lock (gate) { if (phase == HostPhase.Starting) { (phase, phaseAt) = (HostPhase.Running, clock()); } }
     }
 
     bool Live(Guid id) { lock (gate) { return live.Contains(id); } }
+
+    // §7.5 reattach retried, and retained progress kept moving (#7218 F1): on every keeper pass, the retained claims and admitted operations are
+    // queried again, so a claim the start could not reconcile, and work the runtime has since ingested or finished, reach the durable receipt.
+    // False when the runtime could not be negotiated, so the caller hands nothing off this pass either. Live claims stay excluded and the
+    // evidence still moves receipts forward only; nothing is resent.
+    public async Task<bool> ReconcileAsync(CancellationToken ct = default)
+    {
+        lock (gate) { if (phase != HostPhase.Running) { return true; } }
+        if (await Negotiate(ct) is not { } n) { return false; }
+        await ReconcileAll(store.Outbox(0).Select(o => o.Op).Distinct().Where(Mine).ToList(), n, ct);
+        return true;
+    }
+
+    // Without a declared query nothing more can be learned, so that counts as complete; a query that threw is retried on a later attempt.
+    async Task<bool> ReconcileAll(List<Guid> ops, Negotiation n, CancellationToken ct)
+    {
+        if (!n.Capabilities.Allows(Cap.DurableIngestionQuery)) { return true; }
+        var complete = true;
+        foreach (var id in ops) { complete &= await ReconcileAsync(id, ct); }
+        return complete;
+    }
 
     // §7.3: no new custody outside Running; an existing ID still gets its retained evidence (§2.4), with the truthful pending status.
     // The phase check and the custody commit share the gate, so no new operation is taken in after Quiesce returns.
@@ -109,35 +141,57 @@ public sealed class InboxHost : IDisposable
 
     async Task<HostReply> DispatchOwned(Guid operationId, CancellationToken ct)
     {
-        if (store.Outcome(operationId) is not { Receipt: { State: Queued, Reconciling: false } r, Revision: var revision }
-            || store.Load(operationId) is not { Fields.Verb: Verb.Append } env) { return Reply(operationId); }
+        if (store.Outcome(operationId) is not { Receipt: { State: Queued or CancelRequested, Reconciling: false } r, Revision: var revision }
+            || store.Load(operationId) is not { Fields.Verb: Verb.Append or Verb.Answer or Verb.CancelTurn } env || !Mine(env)
+            || (env.Fields.Verb == Verb.CancelTurn) != (r.State == CancelRequested)) { return Reply(operationId); }
         var f = env.Fields;
-        if (f.ExpiresAt <= clock()) { return Settle(operationId, revision, r.Move(Expired)); }
+        var (answer, cancel) = (f.Verb == Verb.Answer, f.Verb == Verb.CancelTurn);
+        // Only notices carry an expiry (Envelope.Validate); a cancel that somehow does is stale, since cancel-requested cannot expire.
+        if (f.ExpiresAt <= clock()) { return Settle(operationId, revision, cancel ? r.Move(RejectedStale, "stale:expired") : r.Move(Expired)); }
         if (r.Reason?.StartsWith(Held, StringComparison.Ordinal) == true) { return Reply(operationId); }
         // Keep claim, completion, a restart mark and a forward reconcile below the cap, so the terminal revision always remains.
         if (revision > InboxStore.MaxRevisions - 5) { return Settle(operationId, revision, r with { Reason = Held + "revision-limit" }) with { Refused = "revision-limit" }; }
         if (f.SenderSequence - 1 > store.Watermark(f.StreamId, f.StreamEpoch) || await Negotiate(ct) is not { } n) { return Reply(operationId); }
-        if (Fence.Check(env, new(n.RuntimeEpoch, n.Snapshot.TurnId, 0, n.Snapshot.OpenQuestions), null) is { } stale) { return Settle(operationId, revision, r.Move(RejectedStale, stale)); }
+        // Headless ask_user Q2: an answer is fenced by epoch, turn and open question here and again by the adapter under its own lock. The durable
+        // owner revision is cut g's, so until then an answer's expected revision is taken as current; Envelope.Validate keeps it person-only.
+        var state = new FenceState(n.RuntimeEpoch, n.Snapshot.TurnId, answer || cancel ? f.ExpectedOwnerRevision ?? 0 : 0, n.Snapshot.OpenQuestions);
+        if (Fence.Check(env, state, null) is { } stale) { return Settle(operationId, revision, r.Move(RejectedStale, stale)); }
         if (n.Capabilities.Missing(env) is { } unsupported) { return unsupported == r.Reason ? Reply(operationId) : Settle(operationId, revision, r with { Reason = unsupported }); }
         Fault?.Invoke("before-claim");
         // The claim commits under the gate, so Quiesce either follows it (an in-flight handoff to finish) or precedes it (no new handoff).
         lock (gate)
         {
-            if (phase is not (HostPhase.Starting or HostPhase.Running) || store.Transition(operationId, revision, r.Uncertain(Dispatching)) is not null) { return Reply(operationId); } // quiesced, or another claim or settle won
+            // A cancel's claim keeps cancel-requested: Uncertain would read as cancel-unknown before session/cancel was even sent.
+            var claim = cancel ? r with { Reconciling = true, Reason = Dispatching } : r.Uncertain(Dispatching);
+            if (phase is not (HostPhase.Starting or HostPhase.Running) || store.Transition(operationId, revision, claim) is not null) { return Reply(operationId); } // quiesced, or another claim or settle won
         }
         Fault?.Invoke("after-claim");
         AdapterResult result;
-        try { result = await adapter.SendAsync(env, ct); }
+        try { result = answer ? await adapter.AnswerAsync(f.QuestionId!.Value, env, ct) : cancel ? await Cancel(f, n, ct) : await adapter.SendAsync(env, ct); }
         catch (Exception error) when (error is not OutOfMemoryException) { result = new(Outcome.Unknown, Reason: "outcome-unknown:" + error.GetType().Name); }
         Fault?.Invoke("after-call");
         var next = result switch
         {
             { Outcome: Outcome.Admitted } => r.Move(ProviderAdmitted, result.NativeId),
+            // Writing an answer is provider admission; answer-resolved needs the runtime's correlated evidence, reached by reconciliation.
+            { Outcome: Outcome.Answered } when answer => r.Move(result.State is AnswerResolved ? AnswerResolved : ProviderAdmitted, result.NativeId),
+            { Outcome: Outcome.Cancelled } when cancel => r.Move(Cancelled, result.Reason),
+            { Outcome: Outcome.AlreadyCompleted } when cancel => r.Move(AlreadyCompleted, result.Reason),
             { Outcome: Outcome.Stale, ProvenNoEffect: true } => r.Move(RejectedStale, result.Reason),
             { Outcome: Outcome.Refused or Outcome.Unsupported, ProvenNoEffect: true } => NoEffect(r, result.Reason ?? "refused"),
             _ => r.Uncertain(result.Reason ?? "outcome-unknown:" + result.Outcome),
         };
         return Settle(operationId, revision + 1, next, result.ProvenNoEffect);
+    }
+
+    // FABLE step 7: the scope is the adapter's declared one (ACP's session/cancel is session-scoped). The wait for the turn's end is bounded, so
+    // a runtime that never ends the turn leaves the cancel unknown rather than stalling the answers sweep it shares.
+    async Task<AdapterResult> Cancel(EnvelopeFields f, Negotiation n, CancellationToken ct)
+    {
+        var scope = n.Capabilities.Declared.GetValueOrDefault(Cap.CancelScope)?.Reason == "session" ? CancelScope.Session : CancelScope.Turn;
+        using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        bound.CancelAfter(CancelWait);
+        return await adapter.CancelAsync(f.OperationId, n.RuntimeEpoch, f.ExpectedTurnId!, f.ExpectedOwnerRevision ?? 0, scope, bound.Token);
     }
 
     // A proven no-effect refusal clears intent and counts in the durable reason; the last allowed one holds the operation visibly, still in
@@ -149,16 +203,34 @@ public sealed class InboxHost : IDisposable
     }
 
     // §7.5: queried evidence moves reconciling claims and retained admitted progress forward only; a live claim of this incarnation is skipped.
-    async Task ReconcileAsync(Guid id, CancellationToken ct)
+    // False only when the query threw, so a retrying caller asks again. #7218 F1: a keeper may reconcile while a pass dispatches, so the
+    // reconciliation owns the operation as a dispatch does (the same set, under the gate) from its read through its settlement.
+    async Task<bool> ReconcileAsync(Guid id, CancellationToken ct)
     {
-        if (Live(id) || store.Outcome(id) is not { Receipt: { IsTerminal: false } r, Revision: var revision }
-            || !r.Reconciling && r.State is not (ProviderAdmitted or RuntimeIngested or Applied)) { return; }
+        if (!Reconcilable(id)) { return true; }
+        lock (gate) { if (!live.Add(id)) { return true; } }
+        try
+        {
+            Fault?.Invoke("reconcile-owned");
+            return await ReconcileOwned(id, ct);
+        }
+        finally { lock (gate) { live.Remove(id); } }
+    }
+
+    bool Reconcilable(Guid id) => !Live(id) && store.Outcome(id) is { Receipt: { IsTerminal: false } r }
+        && (r.Reconciling || r.State is ProviderAdmitted or RuntimeIngested or Applied);
+
+    async Task<bool> ReconcileOwned(Guid id, CancellationToken ct)
+    {
+        if (store.Outcome(id) is not { Receipt: { IsTerminal: false } r, Revision: var revision }
+            || !r.Reconciling && r.State is not (ProviderAdmitted or RuntimeIngested or Applied)) { return true; }
         AdapterResult q;
         try { q = await adapter.QueryOutcomeAsync(id, ct); }
-        catch (Exception error) when (error is not OutOfMemoryException) { return; }
+        catch (Exception error) when (error is not OutOfMemoryException) { return false; }
         var next = q is { Outcome: Outcome.Evidence, State: { } state } ? Forward(r, state)
             : q.ProvenNoEffect && r.State == Queued ? new Receipt(Queued) : null;
         if (next is not null) { store.Transition(id, revision, next, q.ProvenNoEffect); }
+        return true;
     }
 
     static Receipt? Forward(Receipt r, ReceiptState state)

@@ -1446,6 +1446,9 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     reads "From: <session>" in that same agent-colour line, live and in history (#2928).
     `PromptOrigin.Fact` cleans the untrusted name and caps it at 64 UTF-8 bytes; an empty cleaned
     name keeps "Sent by an agent". The sender is not inferred from `driverPrincipal`.
+    The host's label names the sending machine by its 32-hex id ("<session> on <id>"); where the
+    host's envelope on the prompt names a machine the PWA knows (connected or in presence), the
+    PWA draws its name instead ("<session> on DESK"). Any other label stays as the host gave it.
     The host captures `Limits.KeepStart(agentPrincipal, Limits.UserMessageLabel)` at arm time,
     then binds that agent-principal snapshot to the prompt and keeps it in the turn's history
     metadata, so a later driver never renames an earlier sender. The snapshot is display-only,
@@ -2285,11 +2288,12 @@ machine, online ones first, then the account's offline machines (#213):
 - **When an update is ready** (owner decision on #689, 6674007815; Product, 6674016765; Creative,
   6674096426): a per-machine setting, a two-choice picker, never a toggle. Each choice carries its
   note.
-  - **Restart to update**, *For a machine you use*: the default, for a new install and any machine
-    not set. A release downloads in the background and waits for the person's Restart to update
-    (#516); after six hours it says "Needs you", at most daily.
-  - **Install between turns**, *For a machine agents use*: the owner sets it on dev boxes and VMs
-    until #384's machine role exists. Running turns and pending questions never hold automatic
+  - **Restart to update**, *For a machine you use*: only when a person chooses it. A release
+    downloads in the background and waits for the person's Restart to update (#516); after six
+    hours it says "Needs you", at most daily.
+  - **Install between turns**, *For a machine agents use*: the default, for a new install and any
+    machine not set (owner, Dec 14 15:09: machines take updates as often as they are offered); a
+    person's explicit Restart to update is kept. Running turns and pending questions never hold automatic
     installation (#6500, #6530); with a complete readable snapshot, it installs promptly, not at a
     six-hour backstop. Idle snapshots still settle for five seconds, with no two-minute wait.
     Unread snapshots retain their separate hold. The six-hour threshold governs reminders only:
@@ -2361,6 +2365,13 @@ machine, online ones first, then the account's offline machines (#213):
     3. **Health.** One word with a shape-distinct icon, never colour alone: "Healthy", "Tight",
        "Full", or "Not measured yet" when the host reports none. The word is the host's; two clients
        showing one machine show one word.
+       - **Thresholds (Chief S54, Dec 15):** Full when available memory is under 10% of total or the
+         commit charge is over 95% of the commit limit; Tight when available memory is under 20% or
+         CPU is over 85%; otherwise Healthy. Not measured when the load is stale or unavailable; a
+         figure past a threshold still sets Tight or Full when another was not read, and Healthy needs
+         memory to have been read. The roster carries only the word, the measurement state and its time
+         (roster.md, `health.load`); the figures and heaviest sessions below come from the load
+         channel when a card is open.
        - Under it, one line of the host's figures: "CPU 38% · 9.1 GB free of 32 GB", and the age,
          "Updated 12 s ago" (the #1619 formatter). A figure the host did not send is left out of the
          line, never shown as 0 (unknown is not zero).
@@ -2381,8 +2392,8 @@ machine, online ones first, then the account's offline machines (#213):
        counts left out. Open: one session row per session (the §5.1 row: title, state; line 2 "model ·
        effort · context"), the first five, then "Show all N" in place. Not reported: the count from
        line 2 only. "Needs you" rows open the session as in the lane (§6.1).
-       PWA #2206 is a names-only presentation: it lists all titles currently held in the existing
-       per-machine store in a stable order, without the first-five/"Show all N" treatment above.
+       The PWA (#7658) draws these rows and counts from the sessions held in the existing
+       per-machine store, in a stable order; its rows do not open a session yet.
        Names are available only for already-held links (All machines or the chosen machine);
        other machines keep their reported count until selected. It opens no new link or request.
        Empty or missing data produces no list. Last-reported names stay through the reconnect grace

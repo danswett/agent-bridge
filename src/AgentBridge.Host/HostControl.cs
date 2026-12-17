@@ -25,6 +25,10 @@ public sealed class HostControlOptions
     public Func<RelayAccount?> Credential { get; init; } = () => null;
     // The device id the app beside this host gives when it reads the relay account (#801).
     public Action<string?>? LocalAppDevice { get; init; }
+    // host.crashes (#742): the host's newest crash records, closed fields only (HostCrashes). Null where there is no journal.
+    public Func<IReadOnlyList<JsonElement>>? Crashes { get; init; }
+    // host.roster.stats: RosterStats as read now; null where this host keeps none.
+    public Func<object?>? RosterStats { get; init; }
     // Who can sign an agent in here from their device (#972), given the app's device id: read-only,
     // for the app's Settings. Null where nothing says.
     public Func<string?, SignInDevices>? SignInDevices { get; init; }
@@ -76,6 +80,7 @@ public sealed class HostControlOptions
     public Func<string?> Disk { get; init; } = () => null;
     public Func<string?> PathWarning { get; init; } = () => null;
     public Func<string?> SenderCustody { get; init; } = () => null;
+    public Func<string?> InboxStore { get; init; } = () => null;
     public AgentReadinessService? Agents { get; init; }
     public AgentSetupService? AgentSetup { get; init; }
     public AgentInstallService? AgentInstall { get; init; }
@@ -245,6 +250,7 @@ public sealed class HostControl
             Disk = options.Disk(),
             PathWarning = options.PathWarning(),
             SenderCustody = options.SenderCustody(),
+            InboxStore = options.InboxStore(),
             DevBox = options.DevBox(),
             Agents = options.Agents?.Snapshot,
             AgentInstallation = options.AgentInstall?.Snapshot,
@@ -396,6 +402,10 @@ public sealed class HostControl
                     : throw new ArgumentException($"{HostOps.UpdateDepart} needs the press's request");
             case HostOps.ProbeHold:
                 return options.HoldProbes() is { } why ? new ProbeHoldResult(true, why) : new ProbeHoldResult(false);
+            case HostOps.RosterStats:
+                return options.RosterStats?.Invoke() ?? throw new InvalidOperationException("this host keeps no roster stats yet");
+            case HostOps.Crashes:
+                return new HostCrashesResult(options.Crashes?.Invoke() ?? []);
             case HostOps.EnrollDescribe when options.EnrollDescribe is not null:
                 var (descriptor, refusal) = options.EnrollDescribe();
                 return new { device = descriptor is null ? (JsonElement?)null : JsonSerializer.Deserialize<JsonElement>(descriptor), refusal };

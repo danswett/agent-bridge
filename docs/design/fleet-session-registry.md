@@ -305,6 +305,10 @@ in-memory cache, the purge of unlisted machines, and pinned-roster membership (#
 The relay's `registry-subscribe` and `registry-changed` (slice 2b) exist. `FleetRegistryReader` (slice RC)
 applies the 60 s `at` rule, `registry-changed` frames and `removed` purges the same way; it is not yet
 wired to `fleet.list`. Signature checks are still to come (#1776).
+The PWA's port (slice 6) is `pwa/js/fleet-registry-view.js`, case for case except where its header says it is stricter, plus `offline()` for a dropped
+socket (a held copy reads live again only once a record arrives after it) and `nextExpiry()` so a visible
+fleet redraws when a copy goes stale. It shows unsigned records labelled unverified; the signature-only
+`fleet-registry-reader.js` stays for roster v2. It is not yet fed by the PWA's relay socket.
 
 * Connections subscribe before forcing a snapshot, subject to retained failed-put backoff. Source/removal,
   discovery-clear and committed name/role/launch-offer changes wake a serialized publisher through a bounded,
@@ -503,7 +507,11 @@ different account cannot read it. Completed baselines, including empty ones, rep
 An offline machine appears in the list (name, `online: false`, last seen) so a reader can say
 "machine is off". Its sessions are not served as live: the relay drops them from memory when the
 host goes offline. A reconnecting host can appear online before its full snapshot arrives;
-no sessions are invented in that interval.
+no sessions are invented in that interval, and `fleet.list` marks a machine in the relay's presence `connecting: true` until its current signed
+record is in (its `state` is as before: `online`, or `offline` while only cached history is shown). A machine not in presence that said how it
+starts carries `start` (`boot` or `logon`) from the relay's roster. Both are for the Fleet page,
+which reads the roster only (owner, Dec 15); a machine's launch offers stay on `fleet.list`
+`launchOptions`.
 
 A reader may keep its last copy of a machine's record as a **cache**, with a maximum age of 24 h
 measured on a monotonic clock (then deleted; a wall-clock correction does not change it, #3262). Cached records are always marked `stale: true` and `online: false` in `fleet.list`
