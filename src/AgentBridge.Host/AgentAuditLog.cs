@@ -180,8 +180,9 @@ public sealed partial class AgentAuditLog
                 { Compact(folder, now, required); }
                 var anchored = evidence || HasHeads(folder);
                 var expected = ReadHead(folder, launch);
-                string[] faults = anchored ? new[] { Continuity(profile, false, log), Continuity(profile, true, log) } : [];
-                var fault = faults.Contains("coverage-break") ? "coverage-break" : faults.FirstOrDefault(f => f != "none") ?? "none";
+                // #7041 A2: each head keeps its own stream's fault; a fault in the other stream must not stick to this one.
+                // Readers that answer for the profile still ask both streams.
+                var fault = anchored ? Continuity(profile, launch, log) : "none";
                 var file = Path.Combine(folder, FileFor(now, launch));
                 // #7814: a clock once ahead across UTC midnight left tomorrow's file, and every audited action was refused until real
                 // time reached it. A newest day file no later than the day AheadTolerance from now takes the line instead, so the chain
@@ -945,7 +946,8 @@ public sealed partial class AgentAuditLog
     int Retain(string folder, DateTimeOffset now, bool archive = false, long incoming = 0, bool ageOnly = false)
     {
         var expected = ReadHead(folder, false);
-        if (expected is not null && (HeadFault(folder, false) == "coverage-break"
+        // The profile answer: a break in either stream holds retention, as when one head carried both (#7041 A2).
+        if (expected is not null && (HeadFault(folder, false) == "coverage-break" || HeadFault(folder, true) == "coverage-break"
             || !VerifyProfile(profile, false, log, chainOnly: true).Intact))
         { log("agent audit retention skipped: coverage-break or unverifiable chain"); return 0; }
         var today = now.UtcDateTime.Date;
