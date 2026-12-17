@@ -212,7 +212,7 @@ at a time, each on its own stale refusal. The Dec 16 close/reopen sweeps made du
   reported to the Chief. S-A's carry-forward uses conditions 2 to 5 only; exact base (0 behind) now
   exists only as the strict end of this rule, not as an S-A condition. The shadow slice is #8307. The
   shadow day reports pass rates at 3, 5, 10 and 20 commits and at 4, 8 and 24 hours, so the owner
-  chooses on measurements. OWNER DECISION (via the Chief, 10:05): adopted as written; it replaces
+  chooses on measurements. OWNER DECISION (09:40, relayed by the Chief): adopted as written; it replaces
   the Nov 15 3-commit rule. SETTLED (10:03): Fable, Eng Lead, the Chief and CI-2 all hold this form.
   It replaces the Nov 15 clause and goes to the owner as an FYI with the numbers, with the trade stated: "tested on exactly the main it
   lands on" needs either a serial lane (one pull request tested and merged at a time, about 37 min
@@ -230,7 +230,7 @@ at a time, each on its own stale refusal. The Dec 16 close/reopen sweeps made du
   logged in the job summary, behind its own switch. It starts a run from a workflow, so it needs
   the Chief's exception to the standing rule; Fable asks for it when S-B lands, not now. Until
   then D5 as written. Eng Lead: yes in principle, on the same terms (10:04).
-  OWNER DECISION (via the Chief, 10:05): merge-rule does the stale refresh itself, automatically.
+  OWNER DECISION (09:40, relayed by the Chief): merge-rule does the stale refresh itself, automatically.
   This is the owner's exception to the standing "no script starts runs" rule, for this one
   action only. Fable owns its design (where it runs, the once-per-head-per-window limit, its
   switch); CI-2 builds it after the shadow slice. Until it ships, D5 by hand.
