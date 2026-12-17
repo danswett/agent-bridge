@@ -359,9 +359,9 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   optimization and load measurement remain follow-ups; this does not activate the cut-3 shard carrier.
   The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
   24 KiB frame budgets; it accepts signed `page:0,pages:1`, but not multi-page sets or larger frames.
-  The PWA does not read the registry today (`FleetRegistryReader` is not wired to any read), so #6394 dropped its
-  `registry.pages` slice. A future PWA registry reader must be page-aware first: send `registry.pages`, assemble sets and
-  verify each page's signature. Until then it is served companions, never pages.
+  The PWA's connection now subscribes to the registry (`pwa/js/connection.js`, #7658) without `registry.pages`, so it is
+  served companions, never pages; #6394 dropped its `registry.pages` slice. To read pages, it must first become
+  page-aware: send `registry.pages`, assemble sets and verify each page's signature.
   **Shard companion (`registryShardsV1`).** The same rule covers the shard carrier ([roster-views.md](roster-views.md)):
   a host puts each shard revision's signed legacy companion (as above: same `epoch,seq,at`, `truncated: true`, at most
   16 KiB and 64 rows) just before its shard set. Where no shard view is held the companion commits as an ordinary
@@ -523,6 +523,10 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   `discoveryHeld` (`{value: "held", since, observedAt}`) says its session discovery has been held since `since`, never why
   (the host's reasons name processes). Both are for the Fleet page; they require `rosterHostStateV1` and are published dark
   (`MachineHealth.PublishHostState`) until every host reads them, like `hostChannel`.
+  Optional `rosterStats` (`{value, observedAt}`) is the host's own roster performance as a band word only: `ok`,
+  `degraded` or `poor` (owner, Dec 15). The figures behind it (read misses, latency percentiles, staleness) never ride the
+  roster; they go over E2E only. A band change wakes a publication; its observation time does not. It requires
+  `rosterStatsV1` and is published dark (`MachineHealth.PublishRosterStats`) until every host reads it, like `hostChannel`.
   Optional `load` (`{value, state, measuredAt?, observedAt}`) is the host's health band ([ui.md](../design/ui.md) §6.6.1):
   `value` is `healthy`, `tight`, `full` or `not-measured`; `state` is the load reading's `fresh`, `partial`, `stale` or
   `unavailable`, always `not-measured` when stale or unavailable; `measuredAt` is when it was sampled, absent only when
