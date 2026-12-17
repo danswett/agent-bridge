@@ -516,6 +516,12 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   `degraded` or `poor` (owner, Dec 15). The figures behind it (read misses, latency percentiles, staleness) never ride the
   roster; they go over E2E only. A band change wakes a publication; its observation time does not. It requires
   `rosterStatsV1` and is published dark (`MachineHealth.PublishRosterStats`) until every host reads it, like `hostChannel`.
+  Optional `load` (`{value, state, measuredAt?, observedAt}`) is the host's health band ([ui.md](../design/ui.md) §6.6.1):
+  `value` is `healthy`, `tight`, `full` or `not-measured`; `state` is the load reading's `fresh`, `partial`, `stale` or
+  `unavailable`, always `not-measured` when stale or unavailable; `measuredAt` is when it was sampled, absent only when
+  unavailable. Never a figure: CPU, memory and the heaviest sessions stay on the end-to-end load channel
+  ([v1-machine-load.md](v1-machine-load.md); owner, Dec 15). Absent while the host's load sharing (`load.enabled`) is off.
+  It requires `rosterLoadBandV1` and is published dark (`MachineHealth.PublishLoadBand`), like `viewOnly`.
   The publisher reserves signature room before signing once, retaining health inside
   its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,

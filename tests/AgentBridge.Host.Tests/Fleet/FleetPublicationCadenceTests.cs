@@ -21,12 +21,12 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
     public FleetPublicationCadenceTests() => publication = new(source, "machine", share: true, time: clock, launchOffers: () => new(1, true, [], []));
     public Task InitializeAsync() => Task.CompletedTask;
     void Start(Func<JsonElement, CancellationToken, Task>? put = null, bool roles = false, bool observations = false, bool screenProof = false, bool modelContext = false,
-        bool health = false, bool devBoxKeepAwake = false, bool hostBuild = false, bool hostState = false, bool rosterStats = false)
+        bool health = false, bool devBoxKeepAwake = false, bool hostBuild = false, bool hostState = false, bool loadBand = false, bool rosterStats = false)
     {
         disconnected = new(TaskCreationOptions.RunContinuationsAsynchronously);
         running = publication.RunAsync(put ?? Put, disconnected.Task, stop.Token, relaySupportsSessionRole: roles, relaySupportsLaunchOffers: true,
             relaySupportsFieldObservedAt: observations, relaySupportsModelContext: modelContext, relaySupportsScreenProof: screenProof,
-            relaySupportsHealth: health, relaySupportsDevBoxKeepAwake: devBoxKeepAwake, relaySupportsHostBuild: hostBuild, relaySupportsHostState: hostState,
+            relaySupportsHealth: health, relaySupportsDevBoxKeepAwake: devBoxKeepAwake, relaySupportsHostBuild: hostBuild, relaySupportsHostState: hostState, relaySupportsLoadBand: loadBand,
             relaySupportsRosterStats: rosterStats);
     }
     Task Put(JsonElement record, CancellationToken token)
@@ -174,6 +174,21 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         if (rosterStats) { Assert.Equal("poor", MachineHealth.Read((await Read()).GetProperty("health"))!.RosterStats!.Value); return; }
         await Task.Delay(50);
         Assert.False(sent.Reader.TryPeek(out _));
+    }
+
+    // The health band goes only to a relay offering rosterLoadBandV1, and the record round-trips through the strict reader.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_health_band_goes_only_to_a_relay_that_offers_it(bool loadBand)
+    {
+        var measured = clock.GetUtcNow().AddSeconds(-2);
+        publication = new(source, "machine", share: true, time: clock,
+            health: now => new(new("0.1.123", now), null, Load: new(HealthBand.Tight, "fresh", measured, now)));
+        Start(health: true, loadBand: loadBand);
+        var health = MachineHealth.Read((await Read()).GetProperty("health"))!;
+        Assert.Equal("0.1.123", health.HostVersion!.Value);
+        Assert.Equal(loadBand ? (HealthBand.Tight, "fresh", measured) : null, health.Load is { } b ? (b.Value, b.State, b.MeasuredAt!.Value) : ((string, string, DateTimeOffset)?)null);
     }
 
     // An older relay refuses unknown health members: channel and architecture go only to one offering rosterHostBuildV1.
