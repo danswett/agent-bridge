@@ -308,6 +308,49 @@ export class SessionOrder {
     return true;
   }
 
+  // The unpinned sections on screen, top to bottom: each expanded group, then Sessions. A collapsed
+  // group is passed over; an empty expanded one can be entered (ui.md §6.1, #1861).
+  #sections() {
+    const shown = this.#shown.sessions;
+    return [
+      ...this.groups.filter((g) => !this.isGroupCollapsed(g.id)).map((g) => ({ id: g.id, keys: shown.filter((k) => this.groupFor(k) === g.id) })),
+      { id: null, keys: shown.filter((k) => this.groupFor(k) === null) },
+    ];
+  }
+
+  // One keyboard step for an unpinned row: past its displayed neighbour in its section, or over
+  // the section's edge to the foot of the one above or the top of the one below. Never into
+  // Pinned: nothing sits above the first group, and nothing below Sessions.
+  #across(key, delta) {
+    if (this.sort !== 'yours' || this.isPending(key) || !this.#shown.sessions.includes(key)) { return null; }
+    const sections = this.#sections();
+    const at = sections.findIndex((s) => s.keys.includes(key));
+    if (at < 0) { return null; }
+    const { keys } = sections[at];
+    const i = keys.indexOf(key) + delta;
+    const into = i >= 0 && i < keys.length ? null : sections[at + delta];
+    if (into === undefined) { return null; }
+    const target = into ? (delta > 0 ? into.keys[0] : into.keys.at(-1)) ?? null : keys[i];
+    if (target !== null && this.isPending(target)) { return null; }
+    return { group: into ? into.id : sections[at].id, target, after: into ? delta < 0 : delta > 0 };
+  }
+
+  canMoveAcross(key, delta) { return this.isPinned(key) ? this.canMove(key, delta) : this.#across(key, delta) !== null; }
+
+  // Alt+Up/Down and the row menu's Move up/down: a pinned row moves within Pinned; an unpinned
+  // one crosses group edges, its membership changing with its place.
+  moveAcrossGroups(key, delta) {
+    if (this.isPinned(key)) { return this.move(key, delta); }
+    const step = this.#across(key, delta);
+    if (!step) { return false; }
+    if (step.group !== this.groupFor(key)) {
+      this.#writeGroup('membership', key, step.group);
+      if (step.group === null) { delete this.#state.groupListed[key]; } else { this.#state.groupListed[key] = this.now(); }
+    }
+    if (step.target === null) { this.#save(); } else { this.#insert(key, step.target, step.after); }
+    return true;
+  }
+
   // A drag: the row goes before (or after) the target row, and into the target's group, so a
   // row dragged among the pinned ones is pinned.
   place(key, target, after = false) {
