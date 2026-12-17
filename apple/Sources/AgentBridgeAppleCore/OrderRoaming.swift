@@ -82,9 +82,9 @@ public final class OrderRoaming {
         }
     }
 
-    /// Turning it on starts at once when connected. Turning it off forgets this device's key and floors
-    /// for the account; the record stays for the other devices.
-    public func setEnabled(_ on: Bool) async {
+    /// Turning it on starts at once when connected. Turning it off forgets this device's key for the account;
+    /// the record stays for the other devices. Throws when the key could not be removed; the switch stays off.
+    public func setEnabled(_ on: Bool) async throws {
         guard on != enabled, let account, let prefKey else { return }
         enabled = on
         prefs.set(on ? "on" : "off", forKey: prefKey)
@@ -94,7 +94,7 @@ public final class OrderRoaming {
         }
         end()
         report(.off)
-        await forget(account)
+        try await forget(account)
     }
 
     /// relayAccount: the account the relay serves. A relay of another account, or of none, never roams this
@@ -114,11 +114,11 @@ public final class OrderRoaming {
         records = nil
     }
 
-    /// Signing out takes the account's key and floors off this device, as turning it off does.
-    public func signedOut() async {
+    /// Signing out takes the account's key off this device, as turning it off does, and throws as it does.
+    public func signedOut() async throws {
         end()
         records = nil
-        if let account { await forget(account) }
+        if let account { try await forget(account) }
     }
 
     /// On connect and every `pullEvery` while in the foreground: another device's change arrives without a
@@ -174,21 +174,29 @@ public final class OrderRoaming {
         }
         // Phase 2 hook: roster admission of this device and the writers it trusts goes here, before any
         // record is opened or sealed. Phase 1 trusts the relay's same-account admission (account-key.md §6).
-        let saved = try? await run.get(Self.storeName("floors", account))
+        let kept: OrderFloors?
+        do {
+            kept = try await Self.keptFloors(run, account: account, epoch: epoch)
+        } catch {
+            kept = nil
+        }
         guard self.run === run else { return }
         starting = false
-        // Floors kept for another epoch are not this epoch's: it starts fresh, as orderSealer's state() does.
-        let kept = saved.flatMap { OrderFloors(kept: $0) }.flatMap { $0.epoch == epoch ? $0 : nil }
+        // Unreadable or unparsable floors fence this writer (account-key.md §3.1): never a restart at zero.
+        guard let kept else {
+            report(.unavailable)
+            return
+        }
         let context = AccountKeyContext(account: account, generation: AccountKeyP1.generation, epoch: epoch)
         guard let sealer = try? OrderSealer(epochKey: epochKey, context: context, kind: OrderSync.kind, id: OrderRecord.id,
-                                            deviceID: device.deviceID, floors: kept ?? OrderFloors(epoch: epoch))
+                                            deviceID: device.deviceID, floors: kept)
         else {
             report(.unavailable)
             return
         }
         let sync = OrderSync(records: run, sealer: sealer, order: store)
         sync.keepFloors = { floors in
-            try await run.put(floors.kept, name: Self.storeName("floors", account))
+            try await run.put(floors.kept, name: Self.floorsName(account, epoch: epoch))
         }
         (self.sync, self.keyring) = (sync, keyring)
         await settle(sync)
@@ -215,9 +223,29 @@ public final class OrderRoaming {
         (sync, keyring, starting) = (nil, nil, false)
     }
 
-    private func forget(_ account: String) async {
-        try? await keys.delete(Self.storeName("keyring", account))
-        try? await keys.delete(Self.storeName("floors", account))
+    /// The floors stay: they never decrease (account-key.md §3.1), so a key wrapped back later continues them.
+    private func forget(_ account: String) async throws {
+        try await keys.delete(Self.storeName("keyring", account))
+    }
+
+    private struct FloorsUnreadable: Error {}
+
+    /// An epoch's floors, kept under their own name so another epoch's are retained, never overwritten.
+    public nonisolated static func floorsName(_ account: String, epoch: String) -> String {
+        storeName("floors", account) + "." + epoch
+    }
+
+    /// This epoch's kept floors, or fresh ones when none were ever kept. A store that fails or holds what does
+    /// not parse as this epoch's floors throws. Floors kept under the account alone, before they were named per
+    /// epoch, still count for their own epoch.
+    private nonisolated static func keptFloors(_ run: RoamRun, account: String, epoch: String) async throws -> OrderFloors {
+        if let saved = try await run.get(floorsName(account, epoch: epoch)) {
+            guard let floors = OrderFloors(kept: saved), floors.epoch == epoch else { throw FloorsUnreadable() }
+            return floors
+        }
+        guard let legacy = try await run.get(storeName("floors", account)) else { return OrderFloors(epoch: epoch) }
+        guard let floors = OrderFloors(kept: legacy) else { throw FloorsUnreadable() }
+        return floors.epoch == epoch ? floors : OrderFloors(epoch: epoch)
     }
 
     private func report(_ next: State) {
