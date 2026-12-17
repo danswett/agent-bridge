@@ -274,6 +274,24 @@ public sealed class KeeperScheduleTests : IDisposable
     }
 
     [Fact]
+    public async Task A_users_schedule_of_another_shape_does_not_take_a_rearmed_rows_place()
+    {
+        using (var s = Open()) { Assert.Null(s.RecordSchedule("sess", epoch, 1, "report", 3_600_000, true, now.AddMinutes(-30))); }
+        var next = Guid.NewGuid();
+        using var rig = new Rig(Open);
+        await rig.Rearm(next, now);
+        rig.Schedules.Post(new("sess", next, 7, false, "report", 1_800_000, true, now)); // the user's /every 30m report, first
+        rig.Schedules.Post(new("sess", next, 8, false, "report", 1_800_000, false, now)); // and an /after 30m report
+        rig.Schedules.Post(new("sess", next, 9, false, "report", 3_600_000, true, now));
+        await rig.Settle();
+        using var after = Open();
+        // The re-made one (9) moved the row, keeping its created time; the user's two are rows of their own.
+        Assert.Equal<string>(["9 3600000 True", "7 1800000 False", "8 1800000 False"],
+            after.Schedules("sess").Select(r => $"{r.RuntimeId} {r.IntervalMs} {r.CreatedAt == now.AddMinutes(-30)}"));
+        Assert.All(after.Schedules("sess"), r => Assert.Equal(next, r.Epoch));
+    }
+
+    [Fact]
     public async Task A_refused_arm_is_said_and_stops_the_rest()
     {
         using (var s = Open())
@@ -282,8 +300,14 @@ public sealed class KeeperScheduleTests : IDisposable
             Assert.Null(s.RecordSchedule("sess", epoch, 2, "b", 3_600_000, true, now));
         }
         using var rig = new Rig(Open) { Refuse = "acp:transport-closed" };
-        await rig.Rearm(Guid.NewGuid(), now);
+        var next = Guid.NewGuid();
+        await rig.Rearm(next, now);
         Assert.Equal<string>(["keeper: schedules were not re-armed (acp:transport-closed)"], rig.Log);
+        // Nothing unarmed is expected: the user's own schedule of the same shape is a row of its own.
+        rig.Schedules.Post(new("sess", next, 5, false, "a", 3_600_000, true, now.AddMinutes(1)));
+        await rig.Settle();
+        using var after = Open();
+        Assert.Equal<string>([$"1 {epoch}", $"2 {epoch}", $"5 {next}"], after.Schedules("sess").Select(r => $"{r.RuntimeId} {r.Epoch}"));
     }
 
     [Theory]

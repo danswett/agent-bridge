@@ -12,13 +12,14 @@ public sealed record ScheduleNotice(string Session, Guid Epoch, long RuntimeId, 
 // the ACP reader that raises them) and written in order by RunAsync, on a store it opens on first use. A refused or failed write is said in
 // the keeper's log, never silent; it does not stop the next one.
 // N1c (§11.3): after a session/load, RearmAsync makes the ledger's schedules again in the new runtime, on the same loop and store. Each re-made
-// one is expected by its prompt, so the runtime's created notice moves its row to the new incarnation instead of adding a second row.
+// one is expected, once armed, by its prompt and shape (its interval, self-paced, or one-off), so the runtime's created notice for it moves
+// its row to the new incarnation instead of adding a second row, and one the user makes meanwhile with another shape is a row of its own.
 public sealed class KeeperSchedules
 {
     sealed record Rearm(string Session, Guid Epoch, DateTimeOffset Now, Func<string, string?> Arm, TaskCompletionSource Done);
     sealed record Pending(string Session, TaskCompletionSource<bool> Done);
     readonly Channel<object> pending = Channel.CreateUnbounded<object>(new() { SingleReader = true });
-    readonly Dictionary<(string Session, string Prompt), Queue<Guid>> expected = []; // the loop's own
+    readonly Dictionary<(string Session, string Prompt, long Shape), Queue<Guid>> expected = []; // the loop's own
     int reloading;
 
     public void Post(ScheduleNotice notice) => pending.Writer.TryWrite(notice);
@@ -56,10 +57,10 @@ public sealed class KeeperSchedules
 
     string? Correlated(InboxStore store, ScheduleNotice n)
     {
-        if (!n.Fired && n.Prompt is { } prompt && expected.TryGetValue((n.Session, prompt), out var rows))
+        if (!n.Fired && n.Prompt is { } prompt && expected.TryGetValue((n.Session, prompt, Shape(n.IntervalMs, n.Recurring)), out var rows))
         {
             var row = rows.Dequeue();
-            if (rows.Count == 0) { expected.Remove((n.Session, prompt)); }
+            if (rows.Count == 0) { expected.Remove((n.Session, prompt, Shape(n.IntervalMs, n.Recurring))); }
             if (store.Rearmed(row, n.Epoch, n.RuntimeId)) { return null; }
         }
         return Apply(store, n);
@@ -83,13 +84,21 @@ public sealed class KeeperSchedules
             if (overdue && !s.Recurring) { continue; }
             var text = s.SelfPaced ? $"/every {s.Prompt}" : s.Recurring ? $"/every {Span(s.IntervalMs!.Value)} {s.Prompt}"
                 : $"/after {Span((long)(due!.Value - r.Now).TotalMilliseconds)} {s.Prompt}";
-            var key = (r.Session, s.Prompt);
+            if (!Arm(r, text, log)) { return; }
+            // Expected only once armed, so a refused one leaves nothing behind; its created notice still cannot come first, as notices are
+            // handled on this same loop after Plan returns.
+            var key = (r.Session, s.Prompt, Shape(s.SelfPaced ? null : Minutes(s.IntervalMs!.Value) * 60_000, s.Recurring));
             if (!expected.TryGetValue(key, out var rows)) { expected[key] = rows = new(); }
             rows.Enqueue(s.Id);
-            if (!Arm(r, text, log)) { return; }
         }
         if (mark is not null) { store.Reloaded(r.Session, mark); }
     }
+
+    // A made schedule's shape: its interval when recurring (as re-armed, in whole minutes), 0 when self-paced, -1 for a one-off (whose
+    // interval is the time it had left).
+    static long Shape(long? intervalMs, bool recurring) => intervalMs is not { } every ? 0 : recurring ? every : -1;
+
+    static long Minutes(long ms) => Math.Max(1, (ms + 59_999) / 60_000);
 
     static bool Arm(Rearm r, string text, Action<string> log)
     {
@@ -101,7 +110,7 @@ public sealed class KeeperSchedules
     // The runtime's duration form: whole minutes, rounded up (at least one), or hours when they divide evenly.
     public static string Span(long ms)
     {
-        var minutes = Math.Max(1, (ms + 59_999) / 60_000);
+        var minutes = Minutes(ms);
         return minutes % 60 == 0 ? (minutes / 60).ToString(CultureInfo.InvariantCulture) + "h" : minutes.ToString(CultureInfo.InvariantCulture) + "m";
     }
 

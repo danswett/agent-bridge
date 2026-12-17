@@ -518,12 +518,14 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         && v.TryGetInt64(out var n) && n > 0 ? n : null;
     static bool True(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
     // session.schedule_created {id, intervalMs?, prompt, recurring, selfPaced?} is a schedule made (/every, /after; a self-paced one has no
-    // interval). A fire is the user.message the runtime sends for it, its source "schedule-<id>". Anything else, or a malformed one, is not a schedule.
+    // interval, and is recurring even when the runtime omits the flag). A fire is the user.message the runtime sends for it, its source
+    // "schedule-<id>". Anything else, or a malformed one, is not a schedule.
     ScheduleNotice? ScheduleOf(string session, string? type, JsonElement data) => type switch
     {
         "session.schedule_created" when Long(data, "id") is { } id && Text(data, "prompt") is { Length: > 0 } prompt
             && (Long(data, "intervalMs") is not null || True(data, "selfPaced")) =>
-            new(session, reloaded ?? RuntimeEpoch, id, false, prompt, True(data, "selfPaced") ? null : Long(data, "intervalMs"), True(data, "recurring"), Clock()),
+            new(session, reloaded ?? RuntimeEpoch, id, false, prompt, True(data, "selfPaced") ? null : Long(data, "intervalMs"),
+                True(data, "recurring") || True(data, "selfPaced"), Clock()),
         "user.message" when Text(data, "source") is { } source && source.StartsWith("schedule-", StringComparison.Ordinal)
             && long.TryParse(source.AsSpan("schedule-".Length), NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id > 0 =>
             new(session, reloaded ?? RuntimeEpoch, id, true, null, null, false, Clock()),
