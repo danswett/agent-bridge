@@ -295,6 +295,11 @@ public sealed class SlotPointer(string root)
             var held = DownloadMark.Hold(package, slot.Digest)
                 ?? throw new PackageMismatchException("Slot package no longer matches its release digest.");
             snapshot.Held.Add(held);
+            // Preparation would create a missing canonical slot, so any other receipt is refused first: pinning only reads.
+            var sha256 = slot.Digest.Algorithm == PackageDigest.Sha256 ? slot.Digest.Hex : Convert.ToHexString(SHA256.HashData(held));
+            held.Position = 0;
+            if (slot.RelativePath != Path.Combine("slots", $"{slot.Version.ToLowerInvariant()}-{sha256.ToLowerInvariant()}"))
+            { throw new InvalidDataException("Slot receipt differs from the verified package."); }
             SlotPreparation.BoundArchive(held);
             using var zip = new ZipArchive(held, ZipArchiveMode.Read, leaveOpen: true);
             var (files, identity, _, _, required) = SlotPreparation.Payload(zip, slot.Version, UpdateVersions.Identity);

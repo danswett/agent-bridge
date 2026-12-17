@@ -93,7 +93,7 @@ public sealed class SlotMigration
     // #7990: an installation activated by an older release keeps the root aliases of its first bootstrap (the ledger),
     // which lack the stable entry's repair and fallback (#7822, slot-repair-v1). Older: slots are in use, the running
     // slot's hostw carries slot-repair-v1, and an alias is missing, lacks it, or differs from the ledger's image (an
-    // interrupted re-bootstrap) or the ledger cannot be read. It says so in the update banner; it never trusts an image.
+    // interrupted re-bootstrap) or the ledger is missing or cannot be read. It says so in the update banner; it never trusts an image.
     public bool Older(string installedHostw)
     {
         try
@@ -102,7 +102,8 @@ public sealed class SlotMigration
             if (!CoordinatorImage.HasSlotRepairV1(installed, metadata)) { return false; }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { return false; }
-        if (!File.Exists(Path.Combine(root, "stable-entry.json")) || !File.Exists(Path.Combine(root, "active-slot.json"))) { return false; }
+        if (!File.Exists(Path.Combine(root, "active-slot.json"))) { return false; }
+        if (!File.Exists(Path.Combine(root, "stable-entry.json"))) { return true; }
         try
         {
             var origin = Ledger(Path.Combine(root, "stable-entry.json"));
@@ -121,15 +122,36 @@ public sealed class SlotMigration
     }
 
     static readonly string[] Aliases = ["agent-bridge-hostw.exe", "AgentBridge.exe"];
+    const string StartupLock = ".startup.lock";
+
+    // #7990: a slot launcher holds it shared until it ends; Rebootstrap alone from its holder check through the swap, so no host
+    // starts unseen. A launcher waits out a press, then starts anyway (logged), never a host left down. Null outside a slot.
+    public static FileStream? HoldForStart(string payload, TimeSpan wait, Action<string>? log = null)
+    {
+        var until = DateTime.UtcNow + wait;
+        try
+        {
+            if (SlotEntry.RootForPayload(payload) is not { } root) { return null; }
+            var file = Path.Combine(root, StartupLock);
+            SlotPreparation.NoLinks(file);
+            while (true)
+            {
+                try { return new FileStream(file, FileMode.OpenOrCreate, FileAccess.Read, FileShare.ReadWrite); }
+                catch (IOException) when (DateTime.UtcNow < until) { Thread.Sleep(100); }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
+        { log?.Invoke($"started without the startup lock: {e.Message}"); return null; }
+    }
     static string Refused(string why, string action) => $"{why}. {action}.";
     static string Reinstall => $"Reinstall {AgentBridge.Protocol.Product.Name} from its installer";
 
     // #7990: the one supported re-bootstrap, only for a person's press. The root aliases and the ledger come from the
     // active slot through the checks a normal update's preparation makes (Pin: the digest-checked cached package and every
     // payload file; Image: the closed bundle and its markers), never weaker. Refused, naming the one action, while an
-    // install holds the lock, an update transaction is recorded or unreadable, a host that holds state (or its launcher)
-    // runs from this installation (stateHolder), or the pointer, the ledger or an alias cannot be proven: an alias must be
-    // the ledger's verified image or already the new one. A running alias is never overwritten: each is renamed aside once
+    // install holds the lock, an update transaction is recorded or unreadable, a launcher holds the startup lock or a host
+    // that holds state (or its launcher) runs from this installation (stateHolder), or the pointer, the ledger or an alias
+    // cannot be proven: each alias must be the ledger's verified image or already the new one, whatever lies beside it. A running alias is never overwritten: each is renamed aside once
     // its verified replacement is staged and put back if the replacement does not verify. The ledger is rewritten last, so
     // an interrupted run is still Older and pressing again finishes it. Profile, store and session state are never touched.
     // Null once done, or when there was nothing to do; otherwise why not.
@@ -155,12 +177,17 @@ public sealed class SlotMigration
                 try { if (new UpdateTransaction(root).Read() is not null) { return Refused("an update is under way", "Try again once it is done"); } }
                 catch (Exception e) when (e is InvalidDataException or JsonException)
                 { return Refused("the update record can't be read, so an update may be under way", "Try again once it is done"); }
+                var startupLock = Path.Combine(root, StartupLock); SlotPreparation.NoLinks(startupLock); FileStream starts;
+                try { starts = new FileStream(startupLock, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+                catch (IOException) { return Refused("a bridge host runs or is starting from this installation", "Stop the host in Settings, then try again"); }
+                using var _ = starts;
                 if (stateHolder() is { } running) { return Refused(running, "Stop the host in Settings, then try again"); }
                 var ledger = Path.Combine(root, "stable-entry.json");
                 SlotPreparation.NoLinks(ledger);
                 var pointers = new SlotPointer(root);
                 using var active = pointers.Read();
-                if (active is null || !File.Exists(ledger)) { return Refused("this installation doesn't run from slots", "Install the next update, then try again"); }
+                if (active is null) { return Refused("this installation doesn't run from slots", "Install the next update, then try again"); }
+                if (!File.Exists(ledger)) { return Refused("the record of this installation's startup files is missing", "Install the next update, then try again"); }
                 SlotPointer.Target origin;
                 try { origin = Ledger(ledger); }
                 catch (Exception e) when (e is InvalidDataException or JsonException)
@@ -184,10 +211,8 @@ public sealed class SlotMigration
                     {
                         using var existing = new FileStream(alias, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
                         if (digest.Matches(existing)) { continue; }
-                        existing.Position = 0;
-                        // A swap whose rollback failed left its old image beside the alias; that proves what the alias was.
-                        if (!previous.Matches(existing) && !(File.Exists(alias + ".rebootstrap-old") && previous.Matches(alias + ".rebootstrap-old")))
-                        { return Refused("this installation's startup files differ from their record", Reinstall); }
+                        // A backup beside it proves only what the backup holds, never what the alias is.
+                        if (!previous.Matches(existing)) { return Refused("this installation's startup files differ from their record", Reinstall); }
                     }
                     Swap(image, alias, digest);
                     checkpoint?.Invoke(name);
