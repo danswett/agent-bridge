@@ -1600,6 +1600,16 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal((keep, days, problem, true), (config.ResumableKeep, config.ResumableMinAgeDays, problems.Count > 0, config.Enabled));
     }
 
+    [Theory]
+    [InlineData("""{}""", false, false)]
+    [InlineData("""{"resumableArchive":true}""", true, false)]
+    [InlineData("""{"resumableArchive":"yes"}""", false, true)]
+    public void Resumable_retention_only_counts_until_resumableArchive_is_true(string json, bool archive, bool problem)
+    {
+        var (config, problems) = Config(json);
+        Assert.Equal((archive, problem, true), (config.ResumableArchive, problems.Count > 0, config.Enabled));
+    }
+
     [Fact]
     public void Worker_MCP_is_read_by_role_and_a_role_that_could_never_be_named_or_a_list_that_is_not_names_is_not_taken()
     {

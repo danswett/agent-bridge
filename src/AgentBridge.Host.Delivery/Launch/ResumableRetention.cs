@@ -9,8 +9,9 @@ namespace AgentBridge.Host.Delivery.Launch;
 // or asking), or one active within the last hour, whatever the limits say.
 public sealed record ResumableFolder(string Id, DateTimeOffset LastActivity, bool InUse);
 
-public sealed record RetentionLimits(int Keep, TimeSpan MinAge);
+public sealed record RetentionLimits(int Keep, TimeSpan MinAge, bool DryRun = false);
 
+// In a dry run Archived counts the folders a real pass would move; none is moved.
 public sealed record RetentionResult(int Total, int Archived, int Kept, int Failed);
 
 public interface IResumableFolders
@@ -37,7 +38,8 @@ public sealed class ResumableRetention(IResumableFolders folders, TimeProvider t
         {
             var f = listed[i];
             if (f.InUse || isProtected(f.Id) || now - f.LastActivity < age) { continue; }
-            if (folders.Archive(f))
+            if (limits.DryRun) { archived++; }
+            else if (folders.Archive(f))
             {
                 archived++;
                 log($"resumable retention: archived {f.Id} (last active {f.LastActivity:O})");
@@ -49,7 +51,8 @@ public sealed class ResumableRetention(IResumableFolders folders, TimeProvider t
             }
         }
         var result = new RetentionResult(listed.Count, archived, listed.Count - archived, failed);
-        log($"resumable retention: {archived} archived, {result.Kept} kept of {listed.Count}, {failed} failed");
+        log(limits.DryRun ? $"resumable retention: dry run, would archive {archived}, keep {result.Kept} of {listed.Count}"
+            : $"resumable retention: {archived} archived, {result.Kept} kept of {listed.Count}, {failed} failed");
         return result;
     }
 }
