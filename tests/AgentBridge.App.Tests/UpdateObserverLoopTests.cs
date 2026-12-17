@@ -556,5 +556,59 @@ public sealed class UpdateObserverLoopTests : IDisposable
         // Its own marker gone, no later look can start it again.
         Assert.Equal(!ours, File.Exists(marker));
     }
+
+    // U5: a committed switch leaves no custody behind (its handoff, record and, once its helper has ended, its intent), so
+    // the next look is idle and the next update may come; a helper still running keeps its intent until it has ended.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_committed_switch_leaves_no_custody_behind(bool helperStillRuns)
+    {
+        Pending();
+        Healthy();
+        if (helperStillRuns) { running.Add((10, 20)); }
+
+        Assert.Equal("committed", await Step());
+        Assert.Null(TransactionNow);
+        Assert.Null(new BaselineHandoff(root, time).Read());
+        Assert.Equal(helperStillRuns, new WriterIntent(root, time).Read() is not null);
+
+        if (helperStillRuns)
+        {
+            Assert.Equal("helper-admitted", await Step());
+            running.Remove((10, 20));
+            Assert.Equal("intent-cleared", await Step());
+        }
+        Assert.Equal("idle", await Step());
+    }
+
+    // A handoff held open a moment at the commit is kept with its record (the takeover) and tried again under the lock
+    // until it goes, so the commit never leaves a handoff behind.
+    [Fact]
+    public async Task A_handoff_held_open_at_the_commit_is_retried_until_it_goes()
+    {
+        // Holding a file open blocks its delete only on Windows; Unix unlinks it anyway.
+        if (!OperatingSystem.IsWindows()) { return; }
+
+        Pending();
+        Healthy();
+        var handoff = Path.Combine(root, "baseline-handoff.json");
+        var open = new FileStream(handoff, FileMode.Open, FileAccess.Read, FileShare.Read);
+        // Released only after several polls of the commit's retry, all inside the health cutoff.
+        var timers = Volatile.Read(ref time.Timers);
+        var release = Task.Run(async () =>
+        {
+            while (Volatile.Read(ref time.Timers) < timers + 3) { await Task.Delay(1); }
+            Assert.True(File.Exists(handoff));
+            Assert.NotNull(TransactionNow);
+            open.Dispose();
+        });
+        Assert.Equal("committed", await Step());
+        await release;
+
+        Assert.False(File.Exists(handoff));
+        Assert.Null(TransactionNow);
+        Assert.Equal("idle", await Step());
+    }
 }
 
