@@ -13,7 +13,7 @@ namespace AgentBridge.Inbox.Adapters.Codex;
 // request_user_input reaches a client however the model called it (seen live Dec 16: a TUI session wrote the call to its rollout
 // only as code-mode JavaScript), is an open question bound to its turn, with its questions and options as data. It is
 // answered by AnswerAsync with the request's own response.
-public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string version = "1", int capacity = CodexAppServerAdapter.Capacity) : IInboxAdapter
+public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string version = "1", int capacity = CodexAppServerAdapter.Capacity, string? model = null, bool plan = false) : IInboxAdapter
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
@@ -62,6 +62,15 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     bool quiesced, lost;
     long cursor;
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
+    // The thread's id once negotiated: what the keeper names its session by (it is the id of the session's rollout).
+    public string? SessionId { get { lock (gate) { return threadId; } } }
+    // A `codex app-server` that never answers initialize or thread/start fails the negotiation rather than holding the keeper for ever.
+    public TimeSpan NegotiateWithin { get; init; } = Timeout.InfiniteTimeSpan;
+    // Plan mode (owner-approved Dec 16 as an explicit launch choice, default off): every turn is started in Codex's Plan
+    // collaboration mode, the only mode in which it has its blocking question tool (in Default it answers "request_user_input
+    // is unavailable in Default mode": seen live). It changes how Codex works, planning before acting, so it is never on
+    // unasked. The mode needs a model by name: the launch's, else the one thread/start said the thread runs.
+    string? planModel;
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
     {
         lock (gate) { negotiation ??= NegotiateOnceAsync(); }
@@ -130,10 +139,14 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     {
         rpc.Notified += OnNotified; rpc.Requested += OnRequested; rpc.Closed += OnClosed;
         _ = rpc.RunAsync();
-        await rpc.RequestAsync("initialize", new CodexInitialize(new("agent_bridge", "Agent Bridge", version)), CodexJson.Default.CodexInitialize, default);
-        await rpc.NotifyAsync("initialized", default);
-        var thread = await rpc.RequestAsync("thread/start", new CodexThreadStart(cwd), CodexJson.Default.CodexThreadStart, default);
-        lock (gate) { threadId = thread.GetProperty("thread").GetProperty("id").GetString(); Emit("negotiated", null, null); }
+        using var bound = new CancellationTokenSource(NegotiateWithin);
+        await rpc.RequestAsync("initialize", new CodexInitialize(new("agent_bridge", "Agent Bridge", version), plan ? new(true) : null), CodexJson.Default.CodexInitialize, bound.Token);
+        await rpc.NotifyAsync("initialized", bound.Token);
+        var thread = await rpc.RequestAsync("thread/start", new CodexThreadStart(cwd, model), CodexJson.Default.CodexThreadStart, bound.Token);
+        var id = thread.GetProperty("thread").GetProperty("id").GetString();
+        // Without a model to name, Plan mode cannot be asked for, and a session launched to plan must not quietly run without it.
+        if (plan && (model ?? Text(thread, "model")) is not { Length: > 0 }) { throw new InvalidDataException("codex:plan-mode-needs-a-model"); }
+        lock (gate) { (threadId, planModel) = (id, plan ? model ?? Text(thread, "model") : null); Emit("negotiated", null, null); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
     }
     // Admitted only once turn/start is answered with a turn id; until it is sent a caller cancel withdraws it without effect.
@@ -245,7 +258,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             if (writing is not null || current is not null || quiesced || lost || held.Count == 0) { return; }
             (writing, op) = (held[0], held[0]);
             held.RemoveAt(0); earlyContent.Clear(); earlyEnd.Clear();
-            (start, op.Payload) = (new(threadId!, [new("text", Encoding.UTF8.GetString(op.Payload!.Value.Span))]), null);
+            (start, op.Payload) = (new(threadId!, [new("text", Encoding.UTF8.GetString(op.Payload!.Value.Span))], planModel is { } planned ? new("plan", new(planned)) : null), null);
         }
         string id;
         try { id = (await rpc.RequestAsync("turn/start", start, CodexJson.Default.CodexTurnStart, default)).GetProperty("turn").GetProperty("id").GetString() ?? throw new KeyNotFoundException(); }
