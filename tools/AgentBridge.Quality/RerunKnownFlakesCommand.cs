@@ -13,8 +13,12 @@ static class RerunKnownFlakesCommand
         """;
     internal sealed record Match(string Job, string Test, int Issue);
     internal sealed record Decision(bool Rerun, string? Reason, IReadOnlyList<Match> Matched);
+    const int IssueLimit = 1000;
     static bool Same(string? left, string right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
     static bool Red(string conclusion) => Same(conclusion, "failure") || Same(conclusion, "timed_out");
+    // The typed-delivery contract stays red even with a flake issue (#4791); ProductTestRetry.cs holds the same list.
+    static readonly Regex NeverRerun = new(@"(?:^|[.+])TypedDeliveryContract(?:Guard)?Tests\.[^.]+$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     internal static string Pacific(DateTime utc, string zone = "America/Los_Angeles")
     {
@@ -38,14 +42,27 @@ static class RerunKnownFlakesCommand
             .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
     }
 
-    internal static OpenIssue? FindIssue(string test, IReadOnlyList<OpenIssue> issues)
+    // Why a failed or timed-out job's log keeps the run red, or null. A never-retried contract failure must be
+    // ruled out, so an unreadable log, or a contract line the parser cannot read, refuses (#4791).
+    internal static string? ContractHold(string log, string job)
     {
-        var trust = new FlakeContext("", "", DateTimeOffset.UtcNow, "danswett");
-        var pattern = @"(?<![\w.:/])(?<!\w-)" + Regex.Escape(test) + @"(?!\w|[-/]\w|\.\w)";
-        return issues.FirstOrDefault(issue => (trust.Trusts(issue.Author.ToLowerInvariant()) ||
-            string.Equals(issue.Author, "github-actions", StringComparison.OrdinalIgnoreCase)) &&
-            Regex.IsMatch(issue.Title + "\n" + issue.Body, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
+        var plain = Regex.Replace(log, @"\x1b\[[0-9;]*[A-Za-z]", "");
+        if (plain.Contains('\x1b')) return $"job '{job}' ended with an unreadable log; a never-retried contract failure cannot be ruled out";
+        if (FailedTests(plain).FirstOrDefault(NeverRerun.IsMatch) is { } held) return $"'{held}' (job '{job}') is a never-retried contract test";
+        return Regex.IsMatch(plain, @"(?im)^(?=.*TypedDeliveryContract)(?=.*\bfail).*$")
+            ? $"job '{job}' has an unparsed typed-delivery contract failure line" : null;
     }
+
+    internal static OpenIssue? FindIssue(string test, IReadOnlyList<OpenIssue> issues) =>
+        issues.FirstOrDefault(issue => Trusted(issue.Author) && Names(test, issue.Title + "\n" + issue.Body));
+
+    internal static bool Trusted(string author) =>
+        new FlakeContext("", "", DateTimeOffset.UtcNow, "danswett").Trusts(author.ToLowerInvariant()) ||
+        string.Equals(author, "github-actions", StringComparison.OrdinalIgnoreCase);
+
+    // Whether the text names the test on its own, not as part of a longer name, file or path.
+    internal static bool Names(string test, string text) =>
+        Regex.IsMatch(text, @"(?<![\w.:/])(?<!\w-)" + Regex.Escape(test) + @"(?!\w|[-/]\w|\.\w)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     internal static Decision Decide(IReadOnlyDictionary<string, string[]> failed, IReadOnlyList<OpenIssue> issues)
     {
@@ -55,7 +72,8 @@ static class RerunKnownFlakesCommand
         {
             if (tests.Length == 0) why = $"job '{job}' failed with no failed test in its log";
             foreach (var test in tests)
-                if (FindIssue(test, issues) is { } issue) matched.Add(new(job, test, issue.Number));
+                if (NeverRerun.IsMatch(test)) why = $"'{test}' (job '{job}') is a never-retried contract test";
+                else if (FindIssue(test, issues) is { } issue) matched.Add(new(job, test, issue.Number));
                 else why = $"'{test}' (job '{job}') has no open flake issue";
         }
         return new(why is null, why, matched);
@@ -105,15 +123,27 @@ static class RerunKnownFlakesCommand
                 var timeouts = jobs.Where(j => Same(Text(j, "conclusion"), "timed_out")).ToArray();
                 if (timeouts.Any(j => !j.GetProperty("labels").EnumerateArray().Any(l => Same(l.GetString(), "windows-latest") || Same(l.GetString(), "windows-11-arm"))))
                     return Leave("a non-Windows job timed out");
-                var gates = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "quality-gate" };
+                var gates = CiGateJobs.Echoes(jobs.Where(j => Red(Text(j, "conclusion"))).Select(j => Text(j, "name")),
+                    StringComparer.OrdinalIgnoreCase);
                 if (jobs.Any(j => Regex.IsMatch(Text(j, "name"), @"^product(?: \(|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant) &&
                     Red(Text(j, "conclusion")))) gates.Add("product-complete");
                 var failed = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
                 foreach (var job in jobs.Where(j => Same(Text(j, "conclusion"), "failure") && !gates.Contains(Text(j, "name"))))
-                    failed[Text(job, "name")] = FailedTests(gh(["api", $"{prefix}/actions/jobs/{job.GetProperty("id")}/logs", "--allow-escape-sequences"]));
+                {
+                    var log = gh(["api", $"{prefix}/actions/jobs/{job.GetProperty("id")}/logs", "--allow-escape-sequences"]);
+                    if (ContractHold(log, Text(job, "name")) is { } held) return Leave(held);
+                    failed[Text(job, "name")] = FailedTests(log);
+                }
+                foreach (var job in timeouts)
+                    if (ContractHold(gh(["api", $"{prefix}/actions/jobs/{job.GetProperty("id")}/logs", "--allow-escape-sequences"]),
+                        Text(job, "name")) is { } held) return Leave(held);
                 var issues = OpenIssue.Parse(gh(["issue", "list", "--repo", repository, "--label", FlakeReport.FlakyLabel,
-                    "--state", "open", "--limit", "200", "--json", "number,title,body,author"]));
-                var decision = timeouts.Length > 0 && failed.Count == 0 ? new(true, null, Array.Empty<Match>()) : Decide(failed, issues);
+                    "--state", "open", "--limit", IssueLimit.ToString(CultureInfo.InvariantCulture), "--json", "number,title,body,author"]));
+                var timeoutsOnly = timeouts.Length > 0 && failed.Count == 0;
+                // gh pages the list up to the limit; a list that reaches it may be cut short, so its failures stay red.
+                if (!timeoutsOnly && issues.Count >= IssueLimit)
+                    return Leave($"{issues.Count} open flaky issues reach the list's limit of {IssueLimit}, so the list may be cut short");
+                var decision = timeoutsOnly ? new(true, null, Array.Empty<Match>()) : Decide(failed, issues);
                 if (!decision.Rerun || dryRun) return decision;
                 gh(["run", "rerun", runId.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--failed"]);
                 var evidence = new List<string> { $"Re-ran failed jobs of run {runId} once from attempt=1; GitHub records the next attempt. A repeated failure stays red." };
@@ -151,7 +181,7 @@ static class RerunKnownFlakesCommand
         { output.WriteLine($"rerun-known-flakes: {e.Message}"); return 2; }
     }
 
-    static string ExecuteGh(IReadOnlyList<string> args)
+    internal static string ExecuteGh(IReadOnlyList<string> args)
     {
         var result = GhCli.RunProcess(args, null);
         if (result.Exit != 0) throw new InvalidOperationException($"gh {args[0]} failed ({result.Exit}); no retry was attempted.");

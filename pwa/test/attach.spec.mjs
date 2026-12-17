@@ -50,6 +50,72 @@ function pasteImage(page, { width = 24, height = 16, noise = false, name = 'imag
 const pick = (page, ...files) => box(page).locator('input.file-picker').setInputFiles(files);
 const textFile = (name, size = 40, mimeType = 'text/markdown') => ({ name, mimeType, buffer: Buffer.alloc(size, 'a') });
 
+for (const large of [false, true]) test(`with HA off, a picked image reaches a stub host ${large ? 'through the blob store' : 'in chunks'} and renders in the conversation`, async ({ page, baseURL }) => {
+  const external = [];
+  await page.route('**/*', (route) => {
+    if (new URL(route.request().url()).origin === new URL(baseURL).origin) { return route.continue(); }
+    external.push(route.request().url());
+    return route.abort();
+  });
+  await page.route('**/blob-ha-off-fixture', (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Attachment fixture</title><main aria-label="Conversation"></main>' }));
+  await page.goto('/blob-ha-off-fixture');
+  const result = await page.evaluate(async (large) => {
+    const { prepareAttachment, AttachmentLimits } = await import('/js/attachments.js');
+    const { DemoBlobStore } = await import('/js/demo.js');
+    const { openBlob, fromBase64url, blobIdOf } = await import('/js/blobs.js');
+    const { ReplyService } = await import('/js/reply-service.js');
+    const { HostClient } = await import('/js/host-client.js');
+    const { accountStore } = await import('/js/signin.js');
+    const { sentMessage } = await import('/js/ui/sent-message.js');
+    await accountStore.save({ accountId: 'attachment-fixture', token: 'test-only' });
+    const edge = large ? 320 : 96, store = new DemoBlobStore();
+    const canvas = Object.assign(document.createElement('canvas'), { width: edge, height: edge });
+    const context = canvas.getContext('2d'), pixels = context.createImageData(edge, edge);
+    let seed = 1;
+    for (let i = 0; i < pixels.data.length; i++) {
+      seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+      pixels.data[i] = i % 4 === 3 ? 255 : seed & 255;
+    }
+    context.putImageData(pixels, 0, 0);
+    const image = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+    const file = await prepareAttachment(new File([image], 'picked.png', { type: 'image/png' }), { largeMax: 1024 * 1024 });
+    const received = new Uint8Array(file.size), messages = [];
+    const ref = '@/fixture/attachments/0123456789abcdef0123456789abcdef-picked.png';
+    const transport = { async send(message) {
+      messages.push(message);
+      let result = { received: 0, complete: false };
+      if (message.op === 'attachment.start' && message.data.blob) {
+        const { blob, size } = message.data;
+        received.set(await openBlob(store.read(blob.id), size, fromBase64url(blob.key), blobIdOf(blob.id)));
+        result = { received: size, complete: true };
+      } else if (message.op === 'attachment.chunk') {
+        const bytes = Uint8Array.from(atob(message.data.data), (c) => c.charCodeAt(0));
+        received.set(bytes, message.data.offset);
+        const end = message.data.offset + bytes.length;
+        result = { received: end, complete: end === file.size };
+      } else if (message.op === 'session.reply') { result = { outcome: 'delivered', attachments: [{ id: file.id, ref }] }; }
+      queueMicrotask(() => this.onmessage({ re: message.id, ok: true, result }));
+    } };
+    const client = new HostClient(transport), service = new ReplyService({ current: () => ({ client, hostId: 'h1' }), blobs: () => store });
+    try {
+      service.submit({ hostId: 'h1', sessionId: 's1', text: 'Look', attachments: [file] });
+      for (let i = 0; i < 100 && service.get('h1', 's1').state !== 'done'; i++) { await new Promise((resolve) => setTimeout(resolve, 10)); }
+      document.querySelector('main').append(sentMessage(`${ref} Look`, 'received-image'));
+      return { outcome: service.get('h1', 's1').outcome, matches: received.every((b, i) => b === file.bytes[i]), ops: messages.map((m) => m.op), chunks: Math.ceil(file.size / AttachmentLimits.chunk), large: file.large, uploads: store.log.map((m) => m.op) };
+    } finally { service.clear(); }
+  }, large);
+  expect(result.outcome).toBe('delivered');
+  expect(result.matches).toBe(true);
+  expect(result.large).toBe(large);
+  expect(result.chunks).toBeGreaterThan(1);
+  expect(result.ops).toEqual(['attachment.start', ...(large ? [] : Array(result.chunks).fill('attachment.chunk')), 'session.reply']);
+  expect(result.uploads).toEqual(large ? ['put', 'upload'] : []);
+  const rendered = page.getByRole('main', { name: 'Conversation' }).getByRole('img', { name: 'picked.png' });
+  await expect(rendered).toBeVisible();
+  expect(await rendered.evaluate(async (image) => { await image.decode(); return [image.naturalWidth, image.naturalHeight]; })).toEqual(large ? [320, 320] : [96, 96]);
+  expect(external).toEqual([]);
+});
+
 test.describe('on a phone', () => {
   test.use({ viewport: { width: 390, height: 664 }, hasTouch: true });
 
@@ -131,6 +197,21 @@ test.describe('on a phone', () => {
     expect((await typed(page))[0].files.map((f) => f.name)).toEqual(['keep.md']);
   });
 
+  test('a reply over 16 KiB goes whole as reply.md with a note, and leaves the box empty', async ({ page }) => {
+    await openDemo(page);
+    const reply = box(page);
+    const input = reply.getByRole('textbox', { name: 'Reply' });
+    await input.fill('/plan ' + 'x'.repeat(20_000));
+    await expect(reply.locator('.bytes')).toHaveText('19.5 KiB: goes whole as an attached reply.md');
+    await expect(input).not.toHaveAttribute('aria-invalid', 'true');
+    await reply.getByRole('button', { name: 'Send' }).tap();
+    await expect(reply).toHaveAttribute('data-reply', 'delivered');
+    await expect(input).toHaveValue('');
+    const [sent] = await typed(page);
+    expect(sent.files).toEqual([{ name: 'reply.md', type: 'text/markdown', size: 20_006 }]);
+    expect(sent.said).toContain('My reply is 20 KiB, too long to send as text, so it is attached whole as reply.md. Read it in full.');
+  });
+
   test('on a machine without the blob store, a file over 256 KiB is refused with the reason, and a large image is made smaller to fit', async ({ page }) => {
     await openDemo(page, '&blobs=0');
     const reply = box(page);
@@ -202,6 +283,24 @@ test.describe('on a phone', () => {
     await expect(reply).toHaveAttribute('data-reply', 'delivered');
     expect(await ops(page)).toEqual(['attachment.start', 'attachment.chunk', 'attachment.start']);
     expect(await typed(page)).toHaveLength(1);
+  });
+
+  test('a refused long reply lets its reply.md go when a shorter reply replaces it', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => window.agentBridgeDemo.scriptReplies('refused'));
+    const reply = box(page);
+    const input = reply.getByRole('textbox', { name: 'Reply' });
+    await input.fill('x'.repeat(17_000));
+    await reply.getByRole('button', { name: 'Send' }).tap();
+    await expect(reply).toHaveAttribute('data-reply', 'refused');
+    await expect(reply.locator('.attachment')).toHaveCount(0);
+    await input.fill('short now');
+    await reply.getByRole('button', { name: 'Send' }).tap();
+    await expect(reply).toHaveAttribute('data-reply', 'delivered');
+    const log = await page.evaluate(() => window.agentBridgeDemo.host.attachmentLog.map(({ op, attachment }) => ({ op, attachment })));
+    expect(log.map((l) => l.op)).toEqual(['attachment.start', 'attachment.chunk', 'attachment.chunk', 'attachment.discard']);
+    expect(log[3].attachment).toBe(log[0].attachment);
+    expect((await typed(page))[0]).toMatchObject({ said: 'short now', files: [] });
   });
 });
 

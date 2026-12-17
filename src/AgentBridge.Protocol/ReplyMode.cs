@@ -7,7 +7,7 @@ namespace AgentBridge.Protocol;
 public enum ReplyMode { Steer, Queue }
 
 [UnknownAs(Typed)]
-public enum ReplyStage { Typed, Recorded, Queued }
+public enum ReplyStage { Typed, Recorded, Queued, Mailboxed }
 
 // Requests must not use the client-side enum fallback: an unknown mode must never steer.
 public sealed class ReplyRequestModeConverter : JsonConverter<ReplyMode?>

@@ -1,7 +1,7 @@
 # Feedback bundle (Windows)
 
 What the Windows app gathers for "Send feedback" (#738), before it is sealed ([feedback.md](protocol/feedback.md))
-and uploaded. Code: `src/AgentBridge.App.Core/Feedback`. It has no UI; the review screen shows
+and uploaded. Code: `src/AgentBridge.App.Core/Feedback`; `FeedbackDialog` is the Windows UI. The review screen shows
 `FeedbackBundle.Text` and the sender seals `FeedbackBundle.CanonicalBytes`, which are the same bytes.
 
 ## Contents
@@ -13,14 +13,23 @@ Schema `slipgates-feedback.v1`, the PWA's, with `platform: "Windows"`. In order:
 | versions | app, channel, OS, architecture, protocol, host versions | short strings, 20 hosts |
 | agents | agents detected, with versions | 20 |
 | config | allow-listed settings only (`FeedbackBundleSource.ConfigAllowList`), values redacted; the rest are counted, never named | 100 chars a value |
-| journal | the last lines of the activity log, redacted | 200 lines of 400 chars |
-| crashes | recent crash records, redacted | 5 of 8000 chars |
+| journal | the activity log from 60 s before the report to 10 s after (Eng ruling m266), each line masked with the public rules (m242: typed placeholders such as `<path>`, `<user>`, `<email>`, `<url>`, `<ip>`, `<id>`; a secret becomes `[redacted]`). A log entry (a timed line and the untimed lines AppLog continued it on) that names a credential anywhere is masked in place, its continuation lines with it, as one `<line masked: sensitive>` line, and so is the entry after it (a bare value can be logged as its own entry); other entries are kept and masked line by line. This is decided over the whole log before the window and the line cap are cut, and a masked entry's last state is masked too. The report time (`createdAt`) is when the person asked to report, and the window is read around it; the gather does not wait for the 10 s after, and `logWindow` records the window's `from` and its actual `to` (the gathering time if that came first). If masking fails, nothing is sent (`RedactionFailed`) | the newest 200 lines of 400 chars |
+| lastState | the newest "UI hang: the last UI state" line in the log, masked the same way, or `none recorded` | 400 chars |
+| crashes | recent crash records as closed fields only (Eng ruling m266): the time in UTC, each exception's type and HRESULT (a type outside `System.`, `Microsoft.`, `Windows.` and `AgentBridge.` becomes `<type masked>`) and up to 20 frames in the app's own code as type and method (a name that mentions a credential becomes `<frame masked>`); messages, paths, other frames and any other text are never sent | 5 records, 10 types and 20 frames of 256 chars each |
+| logWindow | the log window's `from` (60 s before the report time) and actual `to`, in UTC | 2 timestamps |
+| additionalDiagnostics | whether the person chose "Include additional diagnostic data" for this report (the consent record; never remembered) | true or false |
+| diagnostics | the app's [diagnostics journal](protocol/v1-diagnostics.md) (#737), newest first: each record exactly as `JournalCodec` writes it (kind, outcome, code, duration, version, our own exception types and frames; no text). A record with a name or string the sender's checks would refuse, or one naming this machine or user, is left out and counted in `omitted`, with any the journal kept beyond what was read. Written compact, so the whole item is within its bound | 200 records, 64 KiB |
 | note | the tester's text, with secrets replaced by `[redacted]` | 1000 chars |
 | screenshot | optional PNG, base64 | 1 MiB |
 | sessionTurns | optional, off by default, one session the person names | 20 turns of 2000 chars |
+| additionalLog | optional, off by default: "Include additional diagnostic data" (Eng ruling m266). The activity log before the report (no 60 s floor; up to 10 s after), masked and left out entry by entry exactly as `journal`; if masking fails, nothing is sent | the newest 2000 lines of 400 chars, and at most 256 KB as written in the bundle |
 
 The whole bundle is capped at 2 MiB and gathering at 10 s. A source that cannot be read
 becomes `"unavailable"`; the error is never recorded, since it could carry content.
+Normal feedback's random 16-byte bundle ID is regenerated if its base64url text
+happens to match the shared credential scan, so whole-bundle validation does not
+depend on chance. Eight rejected candidates fail gathering explicitly. The sender
+still validates the ID structurally and excludes it from its text scans.
 
 ## Redaction
 
@@ -45,13 +54,15 @@ promise to catch every secret, which is why the person sees the exact bytes firs
 | No recipient key | `Failed(KeyUnavailable, Never)` |
 | Caller cancels | `Failed(Cancelled, Now)` |
 
-There is no offline queue and nothing is written to disk. The window keeps the note and the reviewed preview in memory for a manual Try again (the bundle is sealed again with a fresh key) and clears them on close. Failure results carry no report content.
+Ordinary feedback has no offline queue and writes nothing to disk. The window keeps the note and the reviewed preview in memory for a manual Try again (the bundle is sealed again with a fresh key) and clears them on close. Failure results carry no report content. Automatic recovery alone uses the bounded [crash custody store](design/crash-reports.md#opt-in-and-automatic-send), preserving exact structured bytes and bundle identity until proven acceptance; uncertain uploads are retained without automatic replay.
 
 ## Review step (Windows)
-`FeedbackReviewViewModel` drives the review before sending. It gathers through `IFeedbackBundleSource` and hands each bundle to `FeedbackSendViewModel.Ready`; `Rows` has one entry per bundle item (label, summary, optional), and `RowsExpanded` starts collapsed. Session turns are a separate option, off by default, named after the session. Changing the note, the screenshot or that option gathers again with a new `FeedbackRequest`, cancels the earlier gather, and drops any gather that finishes after a newer request or after Close. A refusal (`FeedbackRefusalReason`) or a failed gather shows through the send view model (`TooLarge` for `BundleTooLarge`, `Refused` for the rest, `Failed` for an error). Nothing is sent until `SendAsync` is called.
+Settings and the tray open the same review/send dialog. It says "encrypted on this device, processed automatically", offers a note and an optional PNG screenshot (1 MiB), and keeps "What's included" collapsed until expanded. The expanded view shows the bundle rows and the exact redacted text. The separate session-turns checkbox names the selected session and starts off; without a selected session it is disabled. Send is disabled while gathering. Sending holds edits; Failed shows its message and manual Try again when permitted (with the retry time when delayed), Sent shows confirmation, and TooLarge or Refused shows why nothing was sent. Close cancels outstanding work and clears the in-memory note, preview and screenshot. Every interactive control has an automation id and accessible name.
+
+`FeedbackReviewViewModel` drives the review before sending. It gathers through `IFeedbackBundleSource` and hands each bundle to `FeedbackSendViewModel.Ready`; `Rows` has one entry per bundle item (label, summary, optional), and `RowsExpanded` starts collapsed. Session turns are a separate option, off by default, named after the session. Changing the note, the screenshot or that option gathers again with a new `FeedbackRequest`, cancels the earlier gather, and drops any gather that finishes after a newer request or after Close. A refusal (`FeedbackRefusalReason`) or a failed gather shows through the send view model (`TooLarge` for `BundleTooLarge`, `Refused` for the rest, `Failed` for an error). Ordinary feedback is not sent until `SendAsync` is called; a recovery review calls it once itself when its structured bundle is ready, and its Close leaves that upload running.
 
 ## Sources and availability (Windows)
 
-`AppFeedbackSources` reads what the bundle holds: the last 200 lines of `app.log` (with `app.log.1` before it), the last five records of `crash.log` (newest first, stack lines kept), the app's settings scalars, the host's agent report, and a session's `session.history`. Reads are read-only and share the files with the running app; a missing, locked or malformed file leaves that part empty. An unknown session reads as not found; a host that cannot answer reads as unavailable.
+`AppFeedbackSources` reads what the bundle holds: the window of `app.log` (with `app.log.1` before it) around the report by each entry's timestamp, a line still being written left out, and the newest last-state line, the last five records of `crash.log` (newest first, stack lines kept, for the gatherer to reduce to closed fields), the app's settings scalars, the app's diagnostics journal (`diagnostics-journal.jsonl` for the default profile, `diagnostics-journal.<profile>.jsonl` for another, through `IDiagnosticsJournalReader`), the host's agent report, and a session's `session.history`. Reads are read-only and share the files with the running app; a missing, locked or malformed file leaves that part empty. An unknown session reads as not found; a host that cannot answer reads as unavailable.
 
-`FeedbackSenderFactory.Availability` says whether sending is possible: `Available`, `UploadOff`, `NoRecipientKey`, `NoRelay` or `RelayNotAccepting`. The feedback key id and public key are compiled in (`FeedbackSenderFactory.ProductionKeyId` and `ProductionPublicKey`, empty until the production values are issued, which keeps feedback unavailable). The app settings `feedbackKeyId` and `feedbackPublicKey` override them for staging, only when both are set; `feedbackUpload` turns feedback off. When unavailable the dialog is read-only with Send disabled and shows "Sending feedback isn't available right now". There is no plaintext or email fallback.
+`FeedbackSenderFactory.Availability` says whether sending is possible: `Available`, `UploadOff`, `NoRecipientKey`, `NoRelay` or `RelayNotAccepting`. The feedback key id and public key are compiled in (`FeedbackSenderFactory.ProductionKeyId` and `ProductionPublicKey`), and `ProductionCustodyVerified` is `true` by the owner's Dec 14 ruling for the beta ([custody](feedback-custody.md)), so a default install sends with them. The app settings `feedbackKeyId` and `feedbackPublicKey` override them for staging, only when both are set; `feedbackUpload` turns feedback off. When unavailable the dialog hides the review controls and Send button and shows "Sending feedback isn't available right now", with Close only; the recovery dialog instead names the reason (`RecoveryOffer.Notice`). There is no plaintext or email fallback.

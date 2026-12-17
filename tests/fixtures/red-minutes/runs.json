@@ -1,0 +1,10 @@
+[
+  {"conclusion":"success","updated_at":"2026-11-09T01:20:00Z","head_sha":"closed","html_url":"https://example.test/closed"},
+  {"conclusion":"failure","updated_at":"2026-11-08T07:00:00Z","head_sha":"before-window","html_url":"https://example.test/before-window"},
+  {"conclusion":"success","updated_at":"2026-11-08T08:30:00Z","head_sha":"recovered","html_url":"https://example.test/recovered"},
+  {"conclusion":"timed_out","updated_at":"2026-11-09T01:00:00Z","head_sha":"timed-out","html_url":"https://example.test/timed-out"},
+  {"conclusion":"cancelled","updated_at":"2026-11-09T01:10:00Z"},
+  {"conclusion":"startup_failure","updated_at":"2026-11-09T06:00:00Z","head_sha":"open","html_url":"https://example.test/open"},
+  {"conclusion":null,"status":"in_progress"},
+  {"conclusion":"success","updated_at":"2026-11-09T09:00:00Z"}
+]

@@ -157,14 +157,14 @@ public sealed class WorkspaceAddOpTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task The_app_approves_a_folder_and_is_told_it_takes_effect_after_a_restart()
+    public async Task The_app_approves_a_folder_and_is_told_it_applies_without_a_restart()
     {
         var app = Dir("My Tools");
         await using var ch = await Connect();
 
         var result = await ch.CallAsync(Op, new { path = app, label = "Tools" });
 
-        Assert.Equal(("added", "Tools", app, true), (result.GetProperty("result").GetString(), result.GetProperty("label").GetString(),
+        Assert.Equal(("added", "Tools", app, false), (result.GetProperty("result").GetString(), result.GetProperty("label").GetString(),
             result.GetProperty("path").GetString(), result.GetProperty("restartRequired").GetBoolean()));
         var saved = JsonNode.Parse(File.ReadAllText(ConfigPath))!;
         Assert.Equal(7, saved["retained"]!.GetValue<int>());
@@ -310,7 +310,7 @@ public sealed class WorkspaceAddOpTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task The_app_removes_a_folder_against_the_baseline_it_saw_and_is_told_the_new_baseline_and_a_restart()
+    public async Task The_app_removes_a_folder_against_the_baseline_it_saw_and_is_told_the_new_baseline_and_no_restart()
     {
         string a = Dir("a"), b = Dir("b");
         Seed(a, b);
@@ -319,7 +319,7 @@ public sealed class WorkspaceAddOpTests : IAsyncLifetime
 
         var result = await ch.CallAsync(RemoveOp, new { path = a, baseline = seen });
 
-        Assert.Equal(("removed", "a", true), (Text(result, "result"), Text(result, "label"), result.GetProperty("restartRequired").GetBoolean()));
+        Assert.Equal(("removed", "a", false), (Text(result, "result"), Text(result, "label"), result.GetProperty("restartRequired").GetBoolean()));
         Assert.Equal(Text(await ch.CallAsync(ListOp, new { }), "baseline"), Text(result, "baseline"));
         var saved = JsonNode.Parse(File.ReadAllText(ConfigPath))!;
         Assert.Equal(7, saved["retained"]!.GetValue<int>());

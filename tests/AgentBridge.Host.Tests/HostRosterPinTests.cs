@@ -501,10 +501,14 @@ public sealed class HostRosterPinTests : IDisposable
         Assert.Equal("pin-unreadable", new HostRosterReader(PathName, () => w.Now).Update(Relay("G"), RosterFixture.Account).Outcome);
     }
 
-    [Fact]
-    public void A_valid_but_public_pin_is_not_trusted()
+    [Theory]
+    [InlineData("roster-pin.json")]
+    [InlineData("roster-frontier.json")]
+    public void A_valid_but_public_pin_or_frontier_is_not_trusted(string file)
     {
         Pin();
+        Assert.Equal("verified", new HostRosterReader(PathName, () => w.Now).Update(Relay("G", "B"), RosterFixture.Account).Outcome);
+        var path = Path.Combine(folder, file);
         if (OperatingSystem.IsWindows())
         {
             var acl = new System.Security.AccessControl.FileSecurity();
@@ -512,9 +516,9 @@ public sealed class HostRosterPinTests : IDisposable
             acl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
                 new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.WorldSid, null),
                 System.Security.AccessControl.FileSystemRights.Read, System.Security.AccessControl.AccessControlType.Allow));
-            new FileInfo(PathName).SetAccessControl(acl);
+            new FileInfo(path).SetAccessControl(acl);
         }
-        else { File.SetUnixFileMode(PathName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherRead); }
+        else { File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherRead); }
         Assert.Equal("pin-unreadable", new HostRosterReader(PathName, () => w.Now).Update(Relay("G", "B"), RosterFixture.Account).Outcome);
     }
 
@@ -881,6 +885,8 @@ public sealed class HostRosterPinTests : IDisposable
     static readonly JsonSerializerOptions CamelCase = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
     public void Dispose()
     {
+        File.Delete(Path.Combine(folder, "roster-frontier.json"));
+        File.Delete(Path.Combine(folder, "roster-frontier.json.lock"));
         File.Delete(TransitionPath);
         File.Delete(TransitionPath + ".lock");
         File.Delete(PathName);

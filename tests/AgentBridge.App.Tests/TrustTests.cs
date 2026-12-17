@@ -183,14 +183,14 @@ public sealed class TrustTests : IAsyncLifetime
         await Wait.UntilAsync(() => page.Machines.Count == 2, "both machines");
         ui.Post(() => page.SelectedMachine = page.Machines.Single(m => m.Value == "remote-id"));
         await Wait.UntilAsync(() => page.CanLaunch, "the form");
-        ui.Post(() => page.Prompt = "fix the build");
+        ui.Post(() => { page.Prompt = "fix the build"; page.FleetName = "SG Trusted"; });
         ui.Post(page.Launch);
         await Wait.UntilAsync(() => page.TrustQuestions.Count == 1 && page.TrustQuestions[0].CanAnswer, "the question");
 
         remoteTrust = [];
         ui.Post(page.TrustQuestions[0].Trust);
         await Wait.UntilAsync(() => page.TrustQuestions.Count == 0 || page.TrustQuestions[0].State == "started", "started");
-        await Wait.UntilAsync(() => page.Prompt == "", "the prompt cleared");
+        await Wait.UntilAsync(() => page.Prompt == "" && page.FleetName == "", "the prompt and the name it went with cleared");
         // The launch's own status too, though Codex's session had no id to follow (#122).
         Assert.Equal(("started", "Session started."), (page.State, page.StatusText));
 

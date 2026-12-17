@@ -12,6 +12,9 @@ public interface IUpdater
     // Null when this copy was not installed by Velopack (a build folder): no updates then.
     string? InstalledVersion { get; }
     Task<string?> CheckAsync();
+    Task<string?> CheckAsync(bool pressed) => CheckAsync();
+    // Between checks, whether the feed's list has moved since the last check read it (#6366): null when it can't say.
+    Task<ReleaseProbe?> ProbeAsync() => Task.FromResult<ReleaseProbe?>(null);
     // When the feed itself was last asked, where a check may be answered from the machine's
     // shared copy of it (#530): null when every check asks the feed.
     DateTimeOffset? DiscoveredAt => null;
@@ -22,8 +25,12 @@ public interface IUpdater
     HaltPolicySnapshot? HaltPolicy => null;
     // The release notes of the release the last check found, when it has any.
     string? PendingNotes => null;
+    PackageDigest? PendingDigest => null;
     Task DownloadAsync(Action<int> progress);
     bool ReportsDownloadFacts => false;
+    // D3c (update-coordinator.md C3): the install goes through the slots and leaves the hosts running. False unless the
+    // activation setting is on (C2); every legacy gate then applies as before.
+    bool KeepsHostRunning => false;
     Task DownloadAsync(Action<int> progress, Action<long, long?> bytes) => DownloadAsync(progress);
     // The release downloaded and ready to apply: the one the last check found, once downloaded.
     // Null when a later check (or a change of feed) has found another since, or none.
@@ -34,6 +41,13 @@ public interface IUpdater
     // handedOver: called once the installer has started, just before the app exits, so the next
     // start knows an install was attempted (#1167); never when anything threw first.
     void ApplyAndRestart(string version, Action? handedOver = null);
+    // The install mode the gates were passed in (D3c): refused when it has changed since, so a slot install never falls back to
+    // the legacy hand-over with its host left running, nor a legacy one, its host stopped, goes through the slots.
+    void ApplyAndRestart(string version, Action? handedOver, bool keepsHostRunning)
+    {
+        if (keepsHostRunning != KeepsHostRunning) { throw new InvalidOperationException("the install's mode changed while it was prepared; nothing was installed"); }
+        ApplyAndRestart(version, handedOver);
+    }
     // Where releases come from now (the feed, and Include pre-releases): what a check found, or a
     // download fetched, belongs to it.
     string Source => "";
@@ -61,7 +75,7 @@ public sealed partial class SettingsViewModel : Observable
     string relayUrl;
     readonly string defaultRelay;
     string machineName = "";
-    bool nameEdited;
+    bool nameEdited, relayEdited;
     string? error;
     bool busy;
     int busyActions;
@@ -95,6 +109,11 @@ public sealed partial class SettingsViewModel : Observable
         clock = time ?? TimeProvider.System;
         this.host = host;
         ScriptCredentials = new ScriptCredentialsModel(host);
+        FleetFlags = new FleetFlagsModel(host);
+        SendHistory = new SendHistoryModel(new AgentBridge.Host.Core.Usage.CommandRunner(new Dictionary<string, string>
+        {
+            ["AGENT_BRIDGE_PROFILE_ROOT"] = manager.Layout.DataRoot,
+        }), manager.Layout);
         this.manager = manager;
         this.updater = updater;
         this.appAtSignIn = appAtSignIn;
@@ -103,13 +122,9 @@ public sealed partial class SettingsViewModel : Observable
         AppVersion = appVersion;
         this.defaultRelay = defaultRelay;
         RelayEditable = relayEditable;
-        // A release build signs in to its own build's relay. A saved production name (bad-duck, before the move to slipgates)
-        // gives way to it; any other saved relay (staging, self-hosted) is kept and shown, never swapped for production.
-        // The host's relay.txt is the relay this profile last signed in to, so it counts as saved too (the app's own preference wins).
-        var saved = prefs().Relay;
-        var kept = relayEditable ? null : KeptRelay(saved) ?? KeptRelay(HostRelay(manager.Layout.ProfileFolder));
-        relayUrl = relayEditable ? saved ?? defaultRelay : kept ?? defaultRelay;
-        RelayKept = kept is not null;
+        // There is one relay (owner, Dec 15): an installed release build signs in to its own build's relay, whatever was saved before
+        // (a staging or self-hosted relay, the host's relay.txt). Only a development copy, whose relay can be typed, keeps its own.
+        relayUrl = relayEditable ? prefs().Relay ?? defaultRelay : defaultRelay;
         trust = TrustEditor.For(host);
         trust.Changed += Refresh;
         host.Changed += Refresh;
@@ -137,10 +152,20 @@ public sealed partial class SettingsViewModel : Observable
 
     // Settings > Script credentials (see ScriptCredentialsModel); the page reads it, the host decides.
     public ScriptCredentialsModel ScriptCredentials { get; private set; } = null!;
+    // Settings > Fleet flags (see FleetFlagsModel): set through this machine's host, each host's row from its own hello.
+    public FleetFlagsModel FleetFlags { get; }
+    // Settings > Agents on every host (see AgentSwitchesModel): this machine through its host, the others with signed presses.
+    public AgentSwitchesModel AgentSwitches { get; } = new();
+    // Settings > Agent send history (see SendHistoryModel); read from the host beside the app, so it works with the host stopped too.
+    public SendHistoryModel SendHistory { get; }
+    public RoleCatalogModel RoleCatalog => field ??= new(host);
 
     public string HostState => host.State switch
     {
-        LinkState.Connected => $"Running (pid {Status?.ProcessId}, since {Status?.StartedAt.ToLocalTime():g})",
+        LinkState.Connected => $"Running (pid {Status?.ProcessId}, since {Status?.StartedAt.ToLocalTime():g})"
+            + (Status?.PathWarning is { } warning ? $" - {warning}" : "")
+            + (Status?.SenderCustody is { } custody ? $" - {custody}" : "")
+            + (Status?.InboxStore is { } inbox ? $" - {inbox}" : ""),
         LinkState.Refused => $"The host refused this app: {host.StateDetail}",
         LinkState.NotRunning => manager.HostInstalled ? "Not running" : "Not installed beside the app",
         _ => host.StateDetail is { } d ? $"Connecting… ({d})" : "Connecting…",
@@ -151,16 +176,6 @@ public sealed partial class SettingsViewModel : Observable
     public string Profile => manager.Layout.Profile;
     public string? AgentHaBridge => Status?.AgentHaBridge;
     public bool HasAgentHaBridge => !string.IsNullOrEmpty(Status?.AgentHaBridge);
-    public string? HomeAssistantRefused
-    {
-        get
-        {
-            const string command = """& "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe" ha token set""";
-            return Status?.HomeAssistant?.Replace("`agent-bridge-host ha token set`",
-                $"`{command}` (or pipe it: `Get-Clipboard | {command}`)", StringComparison.Ordinal);
-        }
-    }
-    public bool HasHomeAssistantRefused => !string.IsNullOrEmpty(Status?.HomeAssistant);
     public bool RestartRequired => Status?.RestartRequired == true;
     public bool ElevatedWarning => Status?.Elevated == true;
 
@@ -170,7 +185,8 @@ public sealed partial class SettingsViewModel : Observable
         {
             if (!HostRunning || !host.Can(HostOps.AgentReadinessCapability) || Status?.Agents is not { } report) { return []; }
             AgentReadinessRow[] rows = [.. report.Agents.Select(a => new AgentReadinessRow(a, CanManageAgents, CanInstallAgents, agentNotes.GetValueOrDefault(a.Id),
-                shared: hookResults.GetValueOrDefault(AgentReadinessRow.HooksOf(a.Id)), install: InstallOf(a.Id), installOffered: InstallOffered, canSignIn: CanSignInAgents))];
+                shared: hookResults.GetValueOrDefault(AgentReadinessRow.HooksOf(a.Id)), install: InstallOf(a.Id), installOffered: InstallOffered, canSignIn: CanSignInAgents,
+                mcpSetup: CanSetUpMcp(a.Id) && (AgentReadinessRow.HooksOf(a.Id) != "copilot" || AgentMessagingSamePerson)))];
             // Never on a host that is read-only or beside agent-ha-bridge: the row's own words say why
             // there (Review migration, Read-only), and the card would offer what can't be done.
             var mayOffer = Status?.ReadOnly is null && Status?.AgentHaBridge is null;
@@ -302,34 +318,10 @@ public sealed partial class SettingsViewModel : Observable
     // False in an installed release build, where the relay is the build's and shown as text; a development copy can still type one.
     public bool RelayEditable { get; }
     public bool RelayFixed => !RelayEditable;
-    public bool RelayKept { get; }
-    public string RelayNote => RelayKept ? $"This install uses {RelayName(relayUrl)}" : "";
 
-    // Host and port, so a relay on another port is not shown as the production one; text that is not an address is shown as typed.
-    static string RelayName(string url) => Uri.TryCreate(url.Trim(), UriKind.Absolute, out var u) ? u.Authority : url.Trim();
-
-    static string? HostRelay(string profileFolder)
-    {
-        try { var file = Path.Combine(profileFolder, "relay.txt"); return File.Exists(file) ? File.ReadAllText(file) : null; }
-        catch (IOException) { return null; }
-        catch (UnauthorizedAccessException) { return null; }
-    }
-
-    static readonly string[] ProductionRelayHosts = ["relay.bad-duck.com", "relay.slipgates.com"];
-
-    // The saved relay unless it is one of the two production names (compared by parsed host, never by prefix). Text that
-    // is not an address is kept too: sign-in then fails visibly instead of quietly going to production.
-    static string? KeptRelay(string? saved)
-    {
-        var text = saved?.Trim();
-        if (string.IsNullOrEmpty(text)) { return null; }
-        if (Uri.TryCreate(text, UriKind.Absolute, out var u) && u.Scheme is "https" or "http")
-        {
-            return ProductionRelayHosts.Contains(u.Host, StringComparer.OrdinalIgnoreCase) ? null : text;
-        }
-        return text;
-    }
-    public string RelayUrl { get => relayUrl; set { if (RelayEditable && Set(ref relayUrl, value)) { Raise(nameof(SignInLabel)); } } }
+    public string RelayUrl { get => relayUrl; set { if (RelayEditable && Set(ref relayUrl, value)) { relayEdited = true; Raise(nameof(SignInLabel)); } } }
+    // Whether a quit would lose an edit here not yet saved (#7004): the machine's name, the relay or the role catalog.
+    public bool HasDraft => nameEdited || relayEdited || RoleCatalog.HasDraft;
     public string SignInLabel => Uri.TryCreate(relayUrl.Trim(), UriKind.Absolute, out var u) ? $"Sign in with GitHub to {u.Authority}" : "Sign in with GitHub";
 
     public string MachineName
@@ -345,6 +337,7 @@ public sealed partial class SettingsViewModel : Observable
     }
 
     public bool CanChangeFleetLaunchRule => HostRunning && host.Can(HostOps.Capability) && !Busy && Status?.Settings.FleetLaunchRule is "on" or "off";
+    internal Task FleetLaunchNamesSave { get; private set; } = Task.CompletedTask;
     public bool FleetLaunchNamesEnabled
     {
         get => (Status?.Settings.FleetLaunchRule ?? "on") == "on";
@@ -352,7 +345,7 @@ public sealed partial class SettingsViewModel : Observable
         {
             if (!CanChangeFleetLaunchRule || FleetLaunchNamesEnabled == value) { return; }
             var rule = value ? "on" : "off";
-            _ = RunAsync(async () =>
+            FleetLaunchNamesSave = RunAsync(async () =>
             {
                 var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(FleetLaunchRule: rule));
                 if (saved.Settings.FleetLaunchRule != rule) { throw new InvalidOperationException("The host did not save the fleet launch name rule."); }
@@ -374,6 +367,8 @@ public sealed partial class SettingsViewModel : Observable
 
     // Asked before turning messaging off, which cuts every agent's messages at once; null where nothing can ask (tests).
     public Func<Task<bool>>? ConfirmAgentMessagingOff { get; set; }
+    public Func<Task<bool>>? ConfirmAgentMessagingOn { get; set; }
+    public string AgentMessagingMcpNotice => AgentWords.McpNotice(Status?.McpRegistration);
     public bool AgentMessagingSamePerson
     {
         get => Status?.Settings.AgentMessagingScope == "same-person";
@@ -383,12 +378,14 @@ public sealed partial class SettingsViewModel : Observable
             var scope = value ? "same-person" : "off";
             _ = RunAsync(async () =>
             {
+                var registerMcp = value && host.Can(HostOps.AgentMcpSetupCapability) && ConfirmAgentMessagingOn is not null;
+                if (registerMcp && !await ConfirmAgentMessagingOn!()) { Raise(nameof(AgentMessagingSamePerson)); return; }
                 if (!value && ConfirmAgentMessagingOff is { } confirm && !await confirm())
                 {
                     Raise(nameof(AgentMessagingSamePerson));
                     return;
                 }
-                var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(AgentMessagingScope: scope));
+                var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(AgentMessagingScope: scope, RegisterMcp: registerMcp));
                 if (saved.Settings.AgentMessagingScope != scope) { throw new InvalidOperationException("The host did not save the agent messaging scope."); }
                 await host.RefreshStatusAsync();
             });
@@ -474,11 +471,7 @@ public sealed partial class SettingsViewModel : Observable
     // (the PWA on a phone or browser, this app on another machine), and any approved that are not
     // connected now. Each with whether it is approved, which a person changes here.
     public IReadOnlyList<TrustDevice> TrustDevices { get; private set; } = [];
-    public bool ShowTrustDevices => RemoteFolderTrust && trust.Settings?.DefaultPersonTrust != true && TrustDevices.Count > 0;
-    public string FolderTrustText => (trust.Settings?.DefaultPersonTrust == true
-        ? "On by default: independently pinned person devices (verified account-roster people past probation, or current trusted-peer people) may answer Trust or Quit."
-        : "On: only the devices approved below may answer Trust or Quit.")
-        + " Trusting a folder lets the agent run what is in it. Off: answer only at this machine. Applies at once. Agents can never answer.";
+    public bool ShowTrustDevices => RemoteFolderTrust && TrustDevices.Count > 0;
 
     // Who may approve an approval with hidden characters from a device (#803), and why, shown either
     // way: devices listed in config.json are otherwise invisible here, and ones inherited from
@@ -490,8 +483,6 @@ public sealed partial class SettingsViewModel : Observable
             ? listed.Count == 0
                 ? "Approvals with hidden characters: no device may approve them (permissions.escapedApprovalDevices is empty in config.json), so Approve only at this machine. Deny goes from anywhere."
                 : $"Approvals with hidden characters: approved after a second confirmation from {listed.Count} device(s) listed in config.json (permissions.escapedApprovalDevices): {string.Join(", ", listed.Select(id => id[..Math.Min(8, id.Length)]))}. Remove one there."
-        : trust.Settings?.DefaultPersonTrust == true
-            ? "Approvals with hidden characters: Approve only at this machine; the verified-person folder-trust default does not authorize these approvals. Deny goes from anywhere."
         : RemoteFolderTrust
             ? "Approvals with hidden characters: approved after a second confirmation from the devices approved above for folder-trust questions."
             : "Approvals with hidden characters: Approve only at this machine while folder-trust questions are answered only here. Deny goes from anywhere.";
@@ -536,7 +527,6 @@ public sealed partial class SettingsViewModel : Observable
             Raise(nameof(TrustDevices));
         }
         Raise(nameof(ShowTrustDevices));
-        Raise(nameof(FolderTrustText));
         Raise(nameof(EscapedApprovalText));
     }
 
@@ -712,6 +702,20 @@ public sealed partial class SettingsViewModel : Observable
         }
     }
     public bool AutoUpdate { get => prefs().AutoUpdate; set { if (value != AutoUpdate) { Save(prefs() with { AutoUpdate = value }); } } }
+    // Install updates beside running sessions (C6, #7820): only a person turns it on or off. On restarts nothing; off
+    // restarts the hosts onto current. A refusal (an agent, an install under way) is shown as any other.
+    public bool SlotInstalls
+    {
+        get { try { return manager.SlotsOn; } catch (Exception) { return false; } }
+        set { if (value != SlotInstalls) { _ = RunAsync(value ? () => manager.ActivateSlotsAsync() : TurnSlotsOffAsync); } }
+    }
+    async Task TurnSlotsOffAsync()
+    {
+        var (_, notRestarted) = await manager.DeactivateSlotsAsync();
+        if (notRestarted.Count > 0)
+        { throw new InvalidOperationException($"Updates now replace the installed app, but a host was not restarted; it moves at its next restart: {string.Join("; ", notRestarted)}"); }
+    }
+    public bool AutoSendCrashReports { get => prefs().AutoSendCrashReports; set { if (value != AutoSendCrashReports) { Save(prefs() with { AutoSendCrashReports = value }); } } }
     // When an update is ready (#689, 6674007815; Product's names, 6674016765): the options in the
     // order Settings lists them, Restart to update first. Kept for this machine and profile; the
     // AutoUpdater reads it at its next look (the app asks for one at once).
@@ -729,7 +733,7 @@ public sealed partial class SettingsViewModel : Observable
         ? WhenReadyBetweenTurns
         : WhenReadyRestart;
     public const string WhenReadyRestart = "Nothing restarts until you choose Restart to update, here or on the banner at the top of the app.";
-    public const string WhenReadyBetweenTurns = "Installs when no session here has a turn running or a question waiting; after 6 hours, even mid-turn, but never while a question waits.";
+    public const string WhenReadyBetweenTurns = "Installs without waiting for running turns; still waits for questions to be answered and sessions to be read in full.";
 
     public string? Error { get => error; private set { if (Set(ref error, value)) { Raise(nameof(HasError)); } } }
     public bool HasError => error is not null;
@@ -946,7 +950,7 @@ public sealed partial class SettingsViewModel : Observable
     public Task SignInAsync() => RunAsync(async () =>
     {
         var url = RelayUrl.Trim();
-        if (RelayEditable) { savePrefs(prefs() with { Relay = url }); }
+        if (RelayEditable) { savePrefs(prefs() with { Relay = url }); relayEdited = false; }
         await host.CallAsync<SignInStatus>(HostOps.SignIn, new SignInRequest(url.Length > 0 ? url : null), TimeSpan.FromSeconds(40));
     });
 
@@ -981,7 +985,10 @@ public sealed partial class SettingsViewModel : Observable
         await host.RefreshStatusAsync();
     });
 
-    public Task SetUpAgentAsync(string agent, bool remove = false) => RunAsync(async () =>
+    bool CanSetUpMcp(string agent) => host.Can(AgentReadinessRow.HooksOf(agent) == "copilot"
+        ? HostOps.AgentMcpSetupCapability : HostOps.AgentMcpMultiAgentSetupCapability);
+
+    public Task SetUpAgentAsync(string agent, bool remove = false, bool mcpConsent = false) => RunAsync(async () =>
     {
         var verb = Agents.FirstOrDefault(a => a.Id == agent)?.SetUpVerb;
         // A press refused before the host is asked still ends on its own row, not only in the page's
@@ -998,6 +1005,9 @@ public sealed partial class SettingsViewModel : Observable
         }
         // Agency's removal takes Copilot CLI's hooks, whose card it is that must not come back.
         var offered = AgentReadinessRow.HooksOf(agent);
+        var registerMcp = mcpConsent && !remove && (offered != "copilot" || AgentMessagingSamePerson);
+        if (registerMcp && !CanSetUpMcp(agent))
+            throw new InvalidOperationException("Update the app and restart the host before setting up the messaging MCP server.");
         var version = Agents.FirstOrDefault(a => a.Id == offered)?.Version;
         var gone = hostsGone;
         Note(agent, new(remove ? "Removing…" : verb == "Repair" ? "Repairing…" : "Setting up…", Tone.Progress));
@@ -1005,7 +1015,7 @@ public sealed partial class SettingsViewModel : Observable
         try
         {
             result = await host.CallAsync<AgentSetupResult>(HostOps.AgentsSetup,
-                new AgentSetupRequest(agent, remove ? "remove" : "install"), SetupTimeout);
+                new AgentSetupRequest(agent, remove ? "remove" : "install", RegisterMcp: registerMcp), SetupTimeout);
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
@@ -1038,7 +1048,7 @@ public sealed partial class SettingsViewModel : Observable
         // A press the host called done that left the row offering the same verb changed nothing the
         // bridge can see; say so instead of a success the row contradicts (#1473). A setup that
         // needs a restart keeps reporting the old state until then, so that is not "nothing".
-        if (!remove && !result.RestartRequired && verb is not null && gone == hostsGone && Agents.FirstOrDefault(a => a.Id == agent)?.SetUpVerb == verb)
+        if (!remove && result.McpRegistration is null && !result.RestartRequired && verb is not (null or "Set up MCP") && gone == hostsGone && Agents.FirstOrDefault(a => a.Id == agent)?.SetUpVerb == verb)
         {
             Note(agent, new(AgentWords.SetupChangedNothing(verb), Tone.Warn));
         }
@@ -1137,7 +1147,7 @@ public sealed partial class SettingsViewModel : Observable
         var at = sourceAt;
         // GitHub limiting or unreachable is a wait, said as the status with when the next check
         // is (#530), not an error to act on; after a release ready, it follows that offer.
-        try { updateVersion = await updater.CheckAsync(); }
+        try { updateVersion = await updater.CheckAsync(pressed: true); }
         catch (ReleaseDiscoveryException e) { UpdateStatus = e.Message; discoveryNote = e.Message; return; }
         UpdateStatus = updateVersion is not { } v ? UpToDate
             : updater.Ready == v ? Ready(v)

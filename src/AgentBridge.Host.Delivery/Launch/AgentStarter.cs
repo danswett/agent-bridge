@@ -9,7 +9,21 @@ namespace AgentBridge.Host.Delivery.Launch;
 
 // What to start: the program, its arguments, and where; Environment is added to (or replaces
 // what) the host's own environment the agent inherits. A null value removes a variable.
-public sealed record StartSpec(string Executable, IReadOnlyList<string> Arguments, string WorkingDirectory, IReadOnlyDictionary<string, string?>? Environment = null);
+public sealed record StartSpec(string Executable, IReadOnlyList<string> Arguments, string WorkingDirectory, IReadOnlyDictionary<string, string?>? Environment = null)
+{
+    // S3 row 3: asked after the starter's own waits, before the agent runs; a reason refuses the start (StartLapsedException).
+    public Func<string?>? StillFresh { get; init; }
+    // #7492: asked only when StillFresh lapses: the launcher may prove the slot again once, with a fresh challenge; its reason, or null.
+    public Func<CancellationToken, Task<string?>>? Reprove { get; init; }
+
+    // The starter's last look: null when the agent may run, else why not.
+    public async Task<string?> LapsedAsync(CancellationToken cancellationToken) =>
+        StillFresh?.Invoke() is not { } lapsed ? null : Reprove is { } again ? await again(cancellationToken) : lapsed;
+}
+
+public sealed class StartLapsedException(string reason) : Exception(reason);
+
+internal sealed class SessionConsoleUnavailableException(Exception inner) : IOException($"session console runtime is unavailable ({inner.GetType().Name})", inner);
 
 internal static class ConsoleStartup
 {
@@ -28,17 +42,29 @@ internal static class ConsoleStartup
         return new(Math.Max(columns, width), Math.Max(rows, height), 0, 0, (short)(width - 1), (short)(height - 1));
     }
 
-    internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden);
+    internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden, SessionJobCaps? Caps);
 
-    public static Plan? Command(StartSpec spec, string pipe, bool hidden, out string? problem)
+    internal static T Runtime<T>(Func<T> prepare)
+    {
+        try { return prepare(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException or ArgumentException)
+        { throw new SessionConsoleUnavailableException(e); }
+    }
+
+    public static Plan? Command(StartSpec spec, string pipe, bool hidden, out string? problem, SessionJobCaps? caps = null, Func<string>? runtime = null)
     {
         var client = WindowsCommandLine.For(spec.Executable, spec.Arguments, out problem);
         if (client is null) { return null; }
         var conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
-        var helper = Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe");
+        // Without caps and a prepared copy (the length check, or a copy that could not be made) it is the installation.
+        var helper = caps is null && runtime is null ? Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe") : Runtime(runtime ?? (() => SessionConsoleImage.Executable));
         var console = WindowsCommandLine.For(conhost, ["-ForceNoHandoff", "--", helper, "--session-console", pipe], out problem);
-        return console is { } line ? new(line, client.Value.Application, client.Value.CommandLine, hidden) : null;
+        return console is { } line ? new(line, client.Value.Application, client.Value.CommandLine, hidden, caps) : null;
     }
+
+    internal static Plan? PreparedCommand(StartSpec spec, string pipe, bool hidden, out string? problem,
+        SessionJobCaps? caps, SessionConsoleImage.Prepared? image) =>
+        Command(spec, pipe, hidden, out problem, caps, image is null ? null : () => image.Executable);
 }
 
 // A started process, by id and start time (which tells it from a later one given the same id),
@@ -58,14 +84,15 @@ public interface IAgentStarter
     Started Start(StartSpec spec);
 
     // Discovery waits only from client creation through register, never for asynchronous setup.
-    Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
+    async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
     {
         creation?.Wait();
         try
         {
+            if (await spec.LapsedAsync(CancellationToken.None) is { } lapsed) { throw new StartLapsedException(lapsed); }
             var started = Start(spec);
             register(started);
-            return Task.FromResult(started);
+            return started;
         }
         finally { creation?.Release(); }
     }
@@ -85,7 +112,7 @@ public interface IAgentStarter
 // starts nothing (Unavailable) rather than putting an administrator's agent, or one nobody
 // can see, on the machine.
 [SupportedOSPlatform("windows")]
-public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
+public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? caps = null) : IAgentStarter
 {
     public string? Unavailable()
     {
@@ -100,14 +127,18 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
         return null;
     }
 
-    public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "AgentBridge.SessionConsole.00000000000000000000000000000000", hidden, out problem)?.Console.CommandLine;
+    public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "AgentBridge.SessionConsole.00000000000000000000000000000000", hidden, out problem, caps)?.Console.CommandLine;
 
     public Started Start(StartSpec spec) => StartAsync(spec, _ => { }).GetAwaiter().GetResult();
 
     public async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
     {
+        // Capped sessions refuse without the copy; others fall back to the installation, which then blocks app updates.
+        using var image = caps is null ? SessionConsoleImage.TryPrepare("session console", Console.Error.WriteLine)
+            : ConsoleStartup.Runtime(SessionConsoleImage.Prepare);
         using var pipe = SessionConsole.Server(out var name);
-        var plan = ConsoleStartup.Command(spec, name, hidden, out var problem) ?? throw new InvalidOperationException(problem);
+        var plan = ConsoleStartup.PreparedCommand(spec, name, hidden, out var problem, caps, image)
+            ?? throw new InvalidOperationException(problem);
         var line = plan.Console;
         var shape = ConsoleStartup.For(hidden);
         var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
@@ -122,7 +153,8 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
             using var exited = new CancellationTokenSource();
             using var process = new ProcessWait(started.Process);
             var wait = ThreadPool.RegisterWaitForSingleObject(process, (_, _) => exited.Cancel(), null, Timeout.Infinite, true);
-            try { return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation); }
+            try { return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation, spec.StillFresh is null ? null : spec.LapsedAsync); }
+            catch (StartLapsedException) { throw; } // the console ends its unresumed agent itself; killing it first would orphan it
             catch { TerminateProcess(started.Process, 1); throw; }
             finally { using var completed = new ManualResetEvent(false); if (wait.Unregister(completed)) { completed.WaitOne(); } CloseHandle(started.Thread); CloseHandle(started.Process); }
         }
@@ -132,26 +164,36 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
     public static int RunConsoleClient(string pipe)
     {
         Console.CancelKeyPress += SessionConsole.KeepAlive;
+        SessionJob? job = null;
         ProcessInformation child = default;
         var resumed = false;
         try
         {
-            return SessionConsole.Run(pipe, client =>
+            var result = SessionConsole.Run(pipe, client =>
             {
                 var shape = ConsoleStartup.For(client.Hidden);
                 var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
                 ShowWindow(GetConsoleWindow(), shape.Show);
                 SizeConsole();
                 if (!SetConsoleTitleW(client.Application)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-                if (!CreateProcessW(client.Application, new StringBuilder(client.CommandLine), 0, 0, false, CreateUnicodeEnvironment | 4, 0, null, ref info, out child))
-                { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                if (client.Caps is not null) { job = new SessionJob(client.Caps); }
+                var extended = new StartupInfoEx { Startup = info, Attributes = job?.Attributes ?? 0 };
+                extended.Startup.Size = Marshal.SizeOf<StartupInfoEx>();
+                var command = new StringBuilder(client.CommandLine);
+                var created = job is null
+                    ? CreateProcessW(client.Application, command, 0, 0, false, CreateUnicodeEnvironment | 4, 0, null, ref info, out child)
+                    : CreateProcessW(client.Application, command, 0, 0, false, CreateUnicodeEnvironment | 4 | 0x80000, 0, null, ref extended, out child);
+                if (!created) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
                 return Finish(child);
             }, () =>
             {
                 if (ResumeThread(child.Thread) == uint.MaxValue) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
                 resumed = true;
             });
+            if (result == 0 && job is not null) { SessionConsole.WaitForSession(job.ActiveProcesses, () => Thread.Sleep(250)); }
+            return result;
         }
+        catch (Win32Exception) { Console.Error.WriteLine("session console could not wait for its job"); return 1; }
         finally
         {
             if (child.Process != 0)
@@ -159,6 +201,8 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
                 if (!resumed) { TerminateProcess(child.Process, 1); }
                 CloseHandle(child.Thread); CloseHandle(child.Process);
             }
+            job?.Dispose();
+            Console.CancelKeyPress -= SessionConsole.KeepAlive;
         }
     }
 
@@ -331,6 +375,13 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
         public nint Process, Thread;
         public int ProcessId, ThreadId;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct StartupInfoEx { public StartupInfo Startup; public nint Attributes; }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateProcessW(string? application, StringBuilder commandLine, nint processAttributes, nint threadAttributes, bool inheritHandles,
+        uint flags, nint environment, string? currentDirectory, ref StartupInfoEx startupInfo, out ProcessInformation processInformation);
 
     [StructLayout(LayoutKind.Sequential)]
     struct Coord { public short X, Y; }

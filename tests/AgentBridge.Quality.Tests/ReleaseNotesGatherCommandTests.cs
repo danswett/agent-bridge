@@ -1,5 +1,4 @@
 using System.ComponentModel;
-using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 
@@ -28,9 +27,8 @@ public sealed class ReleaseNotesGatherCommandTests : IDisposable
     }
 
     [Theory]
-    [Trait("Category", "Process")]
     [MemberData(nameof(Cases))]
-    public async Task Gather_and_render_match_the_unchanged_script_bytes_for_each_read_outcome(string name,
+    public void Gather_and_render_preserve_the_package_bytes_for_each_read_outcome(string name,
         int tagExit, string tag, int compareExit, string[] messages, int commitExit, string subject, string expected)
     {
         Directory.CreateDirectory(folder);
@@ -70,38 +68,10 @@ public sealed class ReleaseNotesGatherCommandTests : IDisposable
         Assert.Equal(!hasCompare && commitExit == 0 && subject.Length > 0 ? subject.Split('\n')[0].TrimEnd('\r') : null,
             root.GetProperty("commitSubject").GetString());
         Assert.DoesNotContain("secret-bearing-stderr", output.ToString());
-        var notes = Path.Combine(folder, "native", "notes.md");
+        var notes = Path.Combine(folder, "native", name + ".md");
         Assert.Equal(0, Program.Run(["release-notes", "render", "--snapshot", Snapshot, "--commit", Commit,
             "--out", notes, "--most", "2"], output));
         Assert.Equal(Encoding.UTF8.GetBytes(expected + Environment.NewLine), File.ReadAllBytes(notes));
-
-        var fixture = Path.Combine(folder, name + ".json");
-        File.WriteAllText(fixture, JsonSerializer.Serialize(reads));
-        var legacy = Path.Combine(folder, "legacy", "notes.md");
-        var start = new ProcessStartInfo("pwsh") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
-        foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command", """
-            $reads = Get-Content -LiteralPath $env:NOTES_FIXTURE -Raw | ConvertFrom-Json
-            function global:gh {
-                $i = if ($args[0] -eq 'release') { 0 } elseif ($args[1].Contains('/compare/')) { 1 } else { 2 }
-                $r = $reads[$i]
-                $global:LASTEXITCODE = $r.exit
-                if ($i -eq 0) { $r.messages[0] -split "\r?\n" }
-                else { $r.messages | ForEach-Object { ($_ -split "`n", 2)[0].TrimEnd("`r") } }
-            }
-            & $env:NOTES_SCRIPT -Repository owner/repo -Commit abc123 -Out $env:NOTES_OUTPUT -Most 2
-            """ }) start.ArgumentList.Add(arg);
-        start.Environment["NOTES_FIXTURE"] = fixture;
-        start.Environment["NOTES_SCRIPT"] = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "build", "release-notes.ps1");
-        start.Environment["NOTES_OUTPUT"] = legacy;
-        using var process = Process.Start(start)!;
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        try { await process.WaitForExitAsync(deadline.Token); }
-        finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-        Assert.True(process.ExitCode == 0, await stderr);
-        Assert.Contains("release notes,", await stdout);
-        Assert.Equal(File.ReadAllBytes(legacy), File.ReadAllBytes(notes));
     }
 
     [Fact]

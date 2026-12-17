@@ -43,7 +43,8 @@ jobs:
       ACTIONLINT_VERSION: 1.7.12
       # From the release's actionlint_1.7.12_checksums.txt, so a replaced asset fails here.
       ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
-      # The actionlint finding let through only at ci.yml/publish, merge-rule.yml/evaluate and full-red.yml/report's `queue: max`
+      # The actionlint finding let through only at ci.yml/publish, merge-rule.yml/evaluate, full-red.yml/report, relay.yml/staging and infra-deploy.yml/staging's `queue: max`
+      # and full.yml's workflow-level one
       # (native actionlint-findings command): GitHub supports concurrency's queue key
       # (https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
       # and actionlint 1.7.12 doesn't. The same error anywhere else, any other finding, and this
@@ -62,7 +63,14 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
+      - name: Restore main's product NuGet packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/nuget-packages
+          key: nuget-product-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/Directory.*', '**/nuget.config', '.config/dotnet-tools.json', '**/global.json') }}
       - name: Build native Quality tool
+        env:
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
         run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Install actionlint and shellcheck
         run: |
