@@ -91,6 +91,50 @@ public sealed class PlanCommandTests : GitRepoTestBase
     public Task A_failed_native_planner_fails_the_workflow_step_without_outputs() =>
         Check("push", "quality/merge-rule.yml", true, "", "", false, "failed-native", workflow: true);
 
+    [Theory]
+    [InlineData("src/AgentBridge.App/View.cs", true, true, "true")]
+    [InlineData(".github/workflows/ci.yml", true, true, "true")]
+    [InlineData("quality/merge-rule.yml", true, true, "false")]
+    [InlineData("docs/guide.md", true, true, "false")]
+    [InlineData("src/AgentBridge.App/View.cs", false, true, "true")]
+    [InlineData(".github/workflows/ci.yml", false, true, "true")]
+    [InlineData("quality/merge-rule.yml", false, true, "false")]
+    [InlineData("docs/protocol/contract.md", false, true, "true")]
+    [InlineData("docs/guide.md", false, false, "false")]
+    public void Package_production_is_selected_with_its_consumers_but_not_for_unrelated_whole_ring_changes(string changed, bool mainPush, bool narrow, string selected)
+    {
+        var catalog = CatalogYaml.Replace("where: ci.yml app, tier:", "where: 'ci.yml app-pack, app', tier:", StringComparison.Ordinal);
+        Commit("base", ("quality/catalog.yml", catalog), ("src/AgentBridge.App/App.csproj", "<Project />"),
+            ("tests/Example.Tests/Tests.csproj", "<Project />"));
+        Commit("change", (changed, "changed"));
+        var output = Path.Combine(Repo, "output");
+        Assert.Equal(0, Program.Run(["plan", "--repo", Repo, "--base", "HEAD^1", "--head", "HEAD",
+            "--ring", "2", .. (mainPush ? new[] { "--main-push" } : ["--pull-request", "--exclude-platform", "win-arm64"]), "--jobs", "app-pack,app,app-installer",
+            .. (narrow ? new[] { "--narrow", "app-pack,app,app-installer" } : []), "--github-output", output, "--summary", output + "-summary"], TextWriter.Null));
+        var lines = File.ReadAllLines(output);
+        foreach (var job in new[] { "app-pack", "app", "app-installer" })
+            Assert.Contains($"{job}={selected}", lines);
+    }
+
+    // The packaging diff detects exact renames only (by object id), so it never reads an old file's contents, which a push's
+    // blobless plan checkout (blob:none, no credentials after checkout) cannot fetch. A file moved and edited out of
+    // install-trivy therefore still names its old path, and packaging runs.
+    [Fact]
+    public void A_file_moved_and_edited_out_of_install_trivy_still_selects_packaging()
+    {
+        var catalog = CatalogYaml.Replace("where: ci.yml app, tier:", "where: 'ci.yml app-pack, app', tier:", StringComparison.Ordinal);
+        Commit("base", ("quality/catalog.yml", catalog), ("src/AgentBridge.App/App.csproj", "<Project />"),
+            ("tests/Example.Tests/Tests.csproj", "<Project />"), (".github/actions/install-trivy/action.yml", "runs:\n  using: composite\n  steps: []\n"));
+        Git("mv", ".github/actions/install-trivy/action.yml", "moved.yml");
+        File.AppendAllText(Path.Combine(Repo, "moved.yml"), "# edited\n");
+        Git("add", "-A");
+        Git("commit", "-q", "-m", "move and edit");
+        var output = Path.Combine(Repo, "output");
+        Assert.Equal(0, Program.Run(["plan", "--repo", Repo, "--base", "HEAD^1", "--head", "HEAD", "--ring", "2", "--main-push",
+            "--jobs", "app-pack,app,app-installer", "--narrow", "app-pack,app,app-installer", "--github-output", output, "--summary", output + "-summary"], TextWriter.Null));
+        Assert.Contains("app-pack=true", File.ReadAllLines(output));
+    }
+
     async Task Check(string eventName, string changed, bool whole, string another, string ringOverride, bool earlier, string variant = "", bool workflow = false)
     {
         var source = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
@@ -119,9 +163,7 @@ public sealed class PlanCommandTests : GitRepoTestBase
         if (eventName == "push") native.Add("--main-push");
         if (ring is "2" or "3" or "4") native.Add("--compare-ring1");
         if (eventName is "pull_request" or "push" && ringOverride != "fast")
-            native.AddRange(["--narrow", "app,app-installer"]);
-        if (eventName == "pull_request" && ringOverride != "fast")
-            native.AddRange(["--exclude-platform", "win-arm64"]);
+            native.AddRange(["--narrow", "app,app-installer", "--exclude-platform", "win-arm64"]);
         var actual = Path.Combine(Repo, "native-output");
         var actualSummary = Path.Combine(Repo, "native-summary");
         if (variant == "append")
@@ -142,7 +184,8 @@ public sealed class PlanCommandTests : GitRepoTestBase
             foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command", command })
                 child.ArgumentList.Add(arg);
             child.Environment["CI_PLAN_TEST_RUN"] = run;
-            child.Environment["JOBS"] = ((YamlMappingNode)select["env"])["JOBS"].ToString();
+            // Freeze the legacy output set for its byte fingerprints; new producer selection is tested above.
+            child.Environment["JOBS"] = jobs.Replace(',', ' ');
             child.Environment["EVENT"] = eventName == "unknown-base" ? "push" : eventName;
             child.Environment["DRAFT"] = ringOverride == "fast" ? "true" : "false";
             child.Environment["WHOLE_RING"] = whole ? "true" : "false";

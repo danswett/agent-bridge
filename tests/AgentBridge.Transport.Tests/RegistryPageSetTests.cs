@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Reflection;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Protocol;
@@ -111,7 +112,7 @@ public sealed class RegistryPageSetTests
         string?[] Retained()
         {
             var entry = Assert.Single(staged.Values.Cast<object>());
-            return (string?[])entry.GetType().GetProperty("Pages")!.GetValue(entry)!;
+            return [.. ((IDictionary)entry.GetType().GetProperty("Pages")!.GetValue(entry)!).Values.Cast<string?>()];
         }
         if (hasCommitted) { Assert.Null(store.Put("a", "m", Page(4, 0, 1))); }
         Assert.Null(store.Put("a", "m", Page(6, 0, 2)));
@@ -185,39 +186,126 @@ public sealed class RegistryPageSetTests
         List<Dictionary<string, object?>> parts = [
             new() { ["machine"] = "m", ["record"] = (Action)(() => throw new InvalidOperationException("must not serialize")) },
             new() { ["machine"] = "m" }];
-        Assert.Null(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes]));
+        Assert.Null(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes, false, false]));
+        parts[0]["record"] = "page";
+        // #6394: a reader that assembles sets gets one frame per page.
+        Assert.Equal(2, Assert.IsType<List<byte[]>>(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes, true, false])).Count);
         parts.RemoveAt(1);
         parts[0]["record"] = "kept";
-        var bytes = Assert.Single(Assert.IsType<List<byte[]>>(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes])));
+        var bytes = Assert.Single(Assert.IsType<List<byte[]>>(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes, false, false])));
         using var record = JsonDocument.Parse(bytes);
         Assert.Equal("kept", record.RootElement.GetProperty("record").GetString());
         Assert.Equal(1, record.RootElement.GetProperty("part").GetInt32());
         Assert.Equal(1, record.RootElement.GetProperty("of").GetInt32());
         Assert.Equal("generation", record.RootElement.GetProperty("generation").GetString());
         Assert.Equal(1, record.RootElement.GetProperty("revision").GetInt64());
-        Assert.Null(frames.Invoke(null, [parts, ("generation", 1L), bytes.Length - 1]));
+        Assert.Null(frames.Invoke(null, [parts, ("generation", 1L), bytes.Length - 1, false, false]));
+    }
+
+    static JsonElement Companion(int seq, int rows = 1, bool truncated = true, string at = At)
+    {
+        var record = JsonNode.Parse(Page(seq, 0, 0, rows: rows, at: at, paged: false).GetRawText())!.AsObject();
+        record["truncated"] = truncated;
+        if (truncated) { record["total"] = rows + 100; }
+        return JsonSerializer.SerializeToElement(record);
+    }
+
+    // #6394 dual view: one truncated whole record of an arriving set's revision is its legacy companion, committed with it.
+    [Fact]
+    public void A_sets_legacy_companion_is_kept_beside_it_and_anything_else_at_its_revision_conflicts()
+    {
+        Assert.Null(registry.Put("a", "m", Page(5, 0, 2)));
+        Assert.Equal("conflict", registry.Put("a", "m", Companion(5, truncated: false)));
+        Assert.Equal("conflict", registry.Put("a", "m", Companion(5, at: "2026-12-09T09:00:01Z")));
+        var oversized = Companion(5, rows: 200);
+        Assert.InRange(Encoding.UTF8.GetByteCount(oversized.GetRawText()), RegistryStreamProtocol.LegacyMaxRecordBytes + 1, RosterFields.MaxRecordBytes);
+        Assert.Equal("conflict", registry.Put("a", "m", oversized));
+        Assert.Null(registry.Put("a", "m", Companion(5), out var committed));
+        Assert.Equal(0, committed);
+        Assert.Null(registry.Put("a", "m", Companion(5)));
+        Assert.Equal("conflict", registry.Put("a", "m", Companion(5, rows: 2)));
+        Assert.Empty(Seqs());
+        Assert.Null(registry.Legacy("a", "m"));
+        Assert.Null(registry.Put("a", "m", Page(5, 1, 2), out committed));
+        Assert.Equal(2, committed);
+        Assert.Equal([5, 5], Seqs());
+        Assert.Equal(Companion(5).GetRawText(), registry.Legacy("a", "m"));
+        Assert.Equal("stale", registry.Put("a", "m", Companion(5)));
+        Assert.Null(registry.Put("a", "m", Page(6, 0, 1)));
+        Assert.Null(registry.Legacy("a", "m"));
+    }
+
+    [Fact]
+    public void Expiry_erases_a_companion_payload_like_its_pages()
+    {
+        var clock = new Clock();
+        var store = new SessionRegistry(clock);
+        object? Kept(string field) => Assert.Single(((IDictionary)typeof(SessionRegistry).GetField(field, BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(store)!).Values.Cast<object>()) is var entry ? entry.GetType().GetProperty("Legacy")!.GetValue(entry) : null;
+        Assert.Null(store.Put("a", "m", Page(5, 0, 2)));
+        Assert.Null(store.Put("a", "m", Companion(5)));
+        Assert.Null(store.Put("a", "m", Page(5, 1, 2)));
+        Assert.Null(store.Put("a", "m", Page(6, 0, 2, at: "2026-12-09T09:00:01Z")));
+        Assert.Null(store.Put("a", "m", Companion(6, at: "2026-12-09T09:00:01Z")));
+        Assert.NotNull(Kept("held"));
+        Assert.NotNull(Kept("staged"));
+        clock.Now += TimeSpan.FromSeconds(61);
+        store.Read("a");
+        Assert.Null(Kept("held"));
+        Assert.Null(Kept("staged"));
+    }
+
+    // #6394: a page-aware read past the reader's budget reads paged machines as their companion, in id order, never failing.
+    [Fact]
+    public void A_page_aware_read_past_the_reader_budget_degrades_paged_machines_to_their_companion_in_id_order()
+    {
+        var fit = typeof(RelayHub).GetMethod("FitRead", BindingFlags.Static | BindingFlags.NonPublic)!;
+        List<byte[]> Read(List<Dictionary<string, object?>> parts, Dictionary<string, string> legacy) =>
+            Assert.IsType<List<byte[]>>(fit.Invoke(null, [parts, legacy, ("generation", 1L), RosterFields.MaxFrameBytes, 64, false]));
+        static string Of(byte[] frame) => JsonDocument.Parse(frame).RootElement.GetProperty("machine").GetString()!;
+        var companion = Companion(1).GetRawText();
+        List<Dictionary<string, object?>> Set(string machine, int pages, int bytes) => [.. Enumerable.Range(0, pages).Select(p =>
+            new Dictionary<string, object?> { ["machine"] = machine, ["record"] = new string('r', bytes) })];
+
+        // Frame count: 2 x 150 pages pass 256 frames; the first machine by id degrades, the other keeps its set.
+        var frames = Read([.. Set("m2", 150, 10), .. Set("m1", 150, 10)], new() { ["m1"] = companion, ["m2"] = companion });
+        Assert.Equal(151, frames.Count);
+        Assert.Single(frames, f => Of(f) == "m1");
+        Assert.Equal(companion, JsonDocument.Parse(frames.Single(f => Of(f) == "m1")).RootElement.GetProperty("record").GetRawText());
+
+        // Bytes: 3 x 30 pages of 95,000 bytes pass 8 MiB; degrading one machine fits, and a machine without a companion keeps its set.
+        frames = Read([.. Set("c", 30, 95_000), .. Set("b", 30, 95_000), .. Set("a", 30, 95_000)], new() { ["b"] = companion, ["c"] = companion });
+        Assert.Equal(61, frames.Count);
+        Assert.Equal(30, frames.Count(f => Of(f) == "a"));
+        Assert.Single(frames, f => Of(f) == "b");
+        Assert.InRange(frames.Sum(f => (long)f.Length) + 64, 1, RegistryStreamProtocol.MaxReadBytes);
+        Assert.All(frames.Select((f, i) => JsonDocument.Parse(f).RootElement.GetProperty("part").GetInt32() - i), d => Assert.Equal(1, d));
+
+        // Within budget nothing changes.
+        Assert.Equal(4, Read([.. Set("m", 4, 10)], new() { ["m"] = companion }).Count);
     }
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task The_relay_advertises_page_sets_and_refuses_reads_and_streams_rather_than_show_one_page()
+    public async Task The_relay_advertises_page_sets_and_streams_and_reads_them_whole_to_assembling_readers()
     {
         await using var relay = await TestRelay.StartAsync();
         var token = relay.TokenFor(1, "octo");
         await using var host = await relay.ConnectAsync(token, "publisher", "host");
         Assert.Contains(RegistryStreamProtocol.PagesCapability, host.Relay.Capabilities);
+        Assert.Contains(RegistryStreamProtocol.DualViewCapability, host.Relay.Capabilities);
         await using var watcher = await relay.ConnectAsync(token, "watcher", "app");
         watcher.Relay.StartRegistryStream();
         await Wait.UntilAsync(() => watcher.Relay.RegistrySnapshot is not null, "baseline before the set");
 
         await host.Relay.RegistryPutAsync(Page(1, 0, 2, machine: host.Id));
         await host.Relay.RegistryPutAsync(Page(1, 1, 2, machine: host.Id, first: 1));
-        await watcher.Relay.Completion.WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.Equal(RegistryStreamProtocol.UpdateNeeded, watcher.Relay.CloseReason);
+        // #6394: the reader advertises registry.pages, so it assembles the set rather than being refused.
+        await Wait.UntilAsync(() => watcher.Relay.RegistrySnapshot?.Frames.FirstOrDefault(f => f.GetProperty("machine").GetString() == host.Id)
+            is { ValueKind: JsonValueKind.Object } f && f.TryGetProperty("record", out var r) && r.ValueKind == JsonValueKind.Object && r.GetProperty("sessions").GetArrayLength() == 2, "assembled set");
+        Assert.Null(watcher.Relay.RegistryStreamError);
 
         await using var reader = await relay.ConnectAsync(token, "reader", "app");
-        Assert.DoesNotContain(RegistryStreamProtocol.RelayCapability, reader.Relay.Capabilities);
-        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.Relay.RegistryGetAsync());
-        Assert.Equal("refused: " + RegistryStreamProtocol.UpdateNeeded, refused.Message);
+        Assert.Equal([0, 1], (await reader.Relay.RegistryGetAsync()).Select(f => f.GetProperty("record").GetProperty("page").GetInt32()));
     }
 }

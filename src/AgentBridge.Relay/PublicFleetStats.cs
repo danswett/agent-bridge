@@ -27,13 +27,15 @@ public static class PublicFleetStats
             var record = doc.RootElement;
             if (record.GetProperty("truncated").GetBoolean()) { return Missing(); }
             if (!fresh || now - lastSeen > RosterFields.HeartbeatWindow) { continue; }
+            if (record.TryGetProperty("view", out _)) { return Missing(); }
             if (lastSeen > now) { return Missing(); }
             if (watermark is null || lastSeen < watermark) { watermark = lastSeen; }
             foreach (var s in record.GetProperty("sessions").EnumerateArray())
             {
                 var role = s.TryGetProperty("displayRole", out var r) ? r.GetString() : null;
                 var state = s.GetProperty("state").GetString()!;
-                if (state == "working" && role is null) { return Missing(); }
+                // A working session with no display role is unattributed: it counts in no role and never blanks the metric
+                // (Chief S53, Dec 14; it blanked the people tile whenever one role-less session worked).
                 if (!s.TryGetProperty("sessionId", out var id))
                 {
                     // A legacy short id cannot prove distinct activations.

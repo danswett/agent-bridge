@@ -60,7 +60,7 @@ only ever report what the retired HA route left behind.
 ## Why there is no drain verb
 
 1. **The lane drains itself.** The host hands off at each safe point: a positively idle session
-   (or Copilot's guarded background-only wait) with a positively empty input box, in one fenced,
+   (never Copilot's background-only wait, #6307) with a positively empty input box, in one fenced,
    journaled batch. There is no backlog that waits for an operator.
 2. **A parked lane is never pushed through.** A lane parked `composer-unverified` or
    `foreign-draft` may hold text that is not the host's in the input box. The host recovers on its

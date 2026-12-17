@@ -21,8 +21,8 @@ public sealed partial class DeliveryJournal
 
     // One committed batch: a crash before its commit record applies none of it, so every item stays typed.
     // Each entry keeps its typed priority and its journaled enqueue time (milliseconds, kept across demotions), from
-    // which the TTL counts; an agent or system item already past `cutoff` expires in the same batch, so no page ever serves it.
-    internal void Migrate(string session, IReadOnlyList<(DeliveryQueueItem Item, string Class, long Size)> items, DateTimeOffset cutoff)
+    // which the TTL counts; an item `overdue` finds already due (#6415: an agent's fyi notice) expires in the same batch, so no page ever serves it.
+    internal void Migrate(string session, IReadOnlyList<(DeliveryQueueItem Item, string Class, long Size)> items, Func<string, string, DateTimeOffset, bool> overdue)
     {
         lock (gate)
         {
@@ -39,7 +39,7 @@ public sealed partial class DeliveryJournal
                     typed.Header.Id, "m" + ++m, item.At, typed.Header.Priority, 0), item.Body);
                 members.Add(Sealed(session, header, "mailboxed", body, new("mailbox", m, cls, item.Sender.Id, item.Account,
                     item.Process.Id, item.Process.StartedAt?.UtcTicks, size, Batch: batch), at: at));
-                if (cls != "owner" && at <= cutoff) { expired.Add(Sealed(session, header, "dropped", "", new("mailbox", Batch: batch), "ttl")); }
+                if (overdue(cls, typed.Header.Priority, at)) { expired.Add(Sealed(session, header, "dropped", "", new("mailbox", Batch: batch), "ttl")); }
             }
             members.AddRange(expired);
             if (Uncertain || members.Count == 0 || !Valid(members)) { throw new InvalidOperationException("Migration lacks durable evidence."); }

@@ -151,6 +151,23 @@ a different ID to bypass uncertainty is not a recovery operation.
 Any separately authorized retry must still satisfy the existing command,
 deduplication and uncertainty rules; this note adds no retry permission.
 
+## Implementation (Eng grant, Dec 13 2026)
+
+Cuts, all dark behind `launchIndexV1`, in order: **L1a** the store, **L1b** the relay messages, **L2** the host
+publisher, **L3** the reader (no relaunch path). Phase 1 indexes only host-originated remote launches; person-device
+and local pipe launches are out, and a miss is HOLD. A remote launch travels host to host inside an end-to-end
+channel, so the relay never sees it: the caller's host opens the row (`launch-index-open`) and the relay derives
+`Q.callerScopeKey` from that socket's authenticated device plus the host's agent principal (trusted only inside
+that device). The target updates it only for its own machine, naming the caller device and signed principal the
+relay re-derives the key from; any mismatch answers exactly as no row, so a target never creates or chooses a scope.
+
+L1a (`TableRoleSeatStore.LaunchIndex.cs`) keeps rows on the seat table under the account fence `F`: primary `L~` and
+source-alias `A~` namespaces. Opens are idempotent, never overwrite or downgrade (an expired row included), and are
+capped per opener device and per account. An update needs the row's current revision; a terminal outcome never
+changes and a row never changes its source alias. `Q.expiresAt` is `changedAt` + 15 minutes; only a new outcome moves
+`changedAt`, an expiry once seen is committed, and kill and admission fence every write. Each write carries one
+observation (`observedAt`, `source`); a field it leaves null is unknown.
+
 ## Acceptance cases for the later implementation
 
 Use bounded fakes, not live hosts or load tests:
