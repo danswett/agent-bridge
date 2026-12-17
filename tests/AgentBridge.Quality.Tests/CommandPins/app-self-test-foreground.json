@@ -1,0 +1,11 @@
+{
+  "Order": 100,
+  "Args": ["--help"],
+  "Code": 0,
+  "Text": "app-self-test-foreground",
+  "Usage": [
+    "  app-self-test-foreground",
+    "      On hosted Windows Arm64 only, minimize a foreground Windows Terminal and",
+    "      wait for minimization or exit and foreground release before the self-test."
+  ]
+}
