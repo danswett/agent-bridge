@@ -197,8 +197,8 @@ A cycle is either code (`0x802B0014`, or `0x88000FA8` from a queued callback's l
 that a cycle was seen even when a later error replaces its recorded crash, so a run that dies afterwards, in another
 exception or a CoreMessaging fail-fast, still resets the next start. The first cycle in a run also places the window
 at the first start's size on its display, once, from a low-priority callback (the owner's desktop P0, Dec 14).
-Every cycle also asks, from one low-priority callback, for the whole window to be measured and arranged again: a
-cycle abandons its layout pass, and a window resized in it could keep drawing only its earlier top-left part (#7529).
+The first three cycles of a run also ask, from one low-priority callback, for the whole window to be measured and arranged again: a
+cycle abandons its layout pass, and a window resized in it could keep drawing only its earlier top-left part (#7529); never more, so a cycle that recurs cannot keep handing the guard new passes to fail in.
 An exception leaving any other `DispatcherQueue` callback ends the process the same way, as `0xC000027B` in
 `CoreMessagingXP.dll` ([WinUI issue 8940](https://github.com/microsoft/microsoft-ui-xaml/issues/8940)), and a cycle
 anywhere in the window can throw from any explicit `UpdateLayout`. So await continuations and `async void` failures
@@ -565,7 +565,9 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
   process just after the run can still be cleared by it as older. The app runs one Start or
   Stop at a time: a Stop cancels a Start that is under way or waiting before
   it writes its marker, so the Start pressed at launch never starts a launcher after a Stop
-  pressed meanwhile, and a Start asked for after a Stop runs once that Stop is done (#478). A
+  pressed meanwhile, and a Start asked for after a Stop runs once that Stop is done (#478). The
+  Start at launch waits for the sign-in setup off the UI thread, but counts as asked for at
+  launch: a Stop that finished meanwhile cancels it too (#7703 P25). A
   launcher looks for the marker again
   before every start of the host, once its record is held, so a Stop that came just after it
   cleared the last one is honoured even when the app could not find it yet.   Every host the launcher
@@ -647,7 +649,9 @@ controls consume that same contract; this extraction does not disable or remove 
   repair older installs. Uninstall removes only that installation's entries.
   Other PATH entries and expandable values are preserved. Windows is notified
   after a change; already-open terminals may retain their inherited PATH.
-  Portable copies never register PATH.
+  Portable copies never register PATH. Once the install root holds every command
+  `current` served (`agent-bridge-host.exe` and slot migration's `agent-bridge-hostw.exe`),
+  the entry moves in place from `current` to the root (#6842); until then it stays.
   Agent-session lifecycle refusals apply, and registration failures are logged.
 * `OnBeforeUpdateFastCallback` (the old version, before files are replaced) stops the host
   over the pipe and waits for its process to exit, so nothing in `current\` is locked. Every
@@ -1029,6 +1033,13 @@ controls consume that same contract; this extraction does not disable or remove 
     is missing, 0.0.0, a prerelease or not a release number is unknown, never skew); it is said once to a
     screen reader, and goes when the two agree. `AutoUpdater.Versions` is what it reads: the updater's
     installed release and the connected host's.
+  * **Older startup files** (#7990): an installation activated on slots by an older release keeps that release's
+    root `AgentBridge.exe` and `agent-bridge-hostw.exe`, which can't repair a damaged slot. Ahead of anything else (a
+    ready release's offer, or an update that did not install, follows once they are up to date) the banner says "This installation's startup files predate the current updater. Update startup files to bring them
+    up to date; your profile and sessions stay as they are." and its button, **Update startup files**, installs the
+    current ones from the installed release's verified package (docs/design/update-coordinator.md, D3a). It waits
+    for no host to run (Stop the host in Settings) and refuses anything it can't prove, saying "The startup files
+    weren't updated because ..." with the one action to take, and Try again.
   * **Every package is checked against its release** (`DownloadMark`, Engineering's
     second-family review of #719, 6676612221): Velopack (1.2.161) takes a package already in its
     folder under the release's file name for the release without checking its bytes, so one

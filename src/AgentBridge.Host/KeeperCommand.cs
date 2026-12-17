@@ -46,6 +46,8 @@ public static class KeeperCommand
         var endpoint = LocalEndpoint.For(Path.Combine(root, profile));
         object Registration() => new { request = launch.RequestId.ToString("D"), nonce = launch.Nonce.ToString("D"), version = KeeperRegisterOp.Version };
         object Naming(string session) => new { request = launch.RequestId.ToString("D"), session };
+        object Turn(KeeperTurn? t) => new { request = launch.RequestId.ToString("D"), turn = t?.Turn,
+            since = t?.Since.ToString("O", CultureInfo.InvariantCulture), held = t?.Held ?? 0, urgent = t?.Urgent ?? 0 };
         // One link to the host, reconnected after a host restart (KeeperLink): registered again, its session named again.
         var link = new KeeperLink(async c =>
             {
@@ -74,14 +76,27 @@ public static class KeeperCommand
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
                     var acp = new AcpClient(runtime);
                     var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume) { NegotiateWithin = NegotiateWithin };
+                    // Headless ask_user Q3: each form opened is reported to the host (keeper.question); forms are offered once the host answers them.
+                    var forms = new KeeperQuestionReports(launch.RequestId, () => adapter.SessionId, adapter.RuntimeEpoch, () => link.Current, error.WriteLine);
                     linking = link.RunAsync(linked.Token);
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
+                    _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token);
                     // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent.
                     _ = KeeperWatch.RunAsync(() => adapter.Running, () => DateTimeOffset.UtcNow, error.WriteLine, KeeperWatch.Every, KeeperWatch.After, linked.Token);
+                    // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1).
+                    _ = KeeperTurnReport.RunAsync(() => adapter.TurnReport, () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
+                        async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, Turn(t), ct: c), "reported"),
+                        () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
                     var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
-                        (session, c) => link.NameAsync(async (over, c2) => Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed"), c),
+                        // Each connection the session is named on (reconnects too) is told the forms still open.
+                        (session, c) => link.NameAsync(async (over, c2) =>
+                        {
+                            if (Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed") is { } refused) { return refused; }
+                            await forms.ReportAllAsync(over, c2);
+                            return null;
+                        }, c),
                         session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
                     if (code != KeeperServe.NoSession || adapter.ResumeFailure is not { } why) { return code; }
