@@ -615,8 +615,12 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
   After it, any stop presses nothing more and the answer is unconfirmed, the prompt left with
   Other open for the person at the machine: a box not proved empty (a draft, a space, no
   cursor read), a box drawn any other way (the 1.0.105 rail box of `PinnedOther`, a wrapped
-  or cut box, anything under it), words that do not show exactly as typed. Words must be one
-  row of known width in cells. A part-answered form's recovery (resume, or Esc and ask again)
+  or cut box, anything under it), words that do not show exactly as typed. Words must fit one
+  row, every character proved one display cell wide by its block (printable ASCII; the letters,
+  digits, punctuation and symbols of Latin-1, Latin Extended-A and -B, Greek, Cyrillic, General
+  Punctuation up to U+2027 and the currency signs); anything else (CJK, emoji, arrows, other
+  scripts, combining marks) is refused before the words are typed, whatever its width. A
+  partial width table once let a two-cell character through to the box. A part-answered form's recovery (resume, or Esc and ask again)
   is never run for an Other answer: it knows the form's fields, not this box. Not captured:
   the rail layout with a cursor, a narrow window, a draft in the box before the question opens.
 
