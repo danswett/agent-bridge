@@ -1030,18 +1030,13 @@ public sealed class AutoUpdater
                 (healSentFor, healSentAt, healLast) = (null, null, now);
                 healFailures++;
                 log($"auto-update: the host did not restart onto {app} ({e.Message}); not trying again for a while");
-                // Owed only when the switch's stop was the one stop since: another's (a person's) is left as it is.
-                if (slots && manager.Stops == stopsBefore + 1 && !await HostRunningAsync()) { (healStartOwed, healOwedStops) = (app, stopsBefore + 1); }
+                // Owed only when the switch's stop was the one stop since: another's (a person's) is left as it is. Not decided by
+                // a look now: a host still going after the stop can answer it, and the start then never came (#8229). One running
+                // after all clears it once connected, and a start finds it running.
+                if (slots && manager.Stops == stopsBefore + 1) { (healStartOwed, healOwedStops) = (app, stopsBefore + 1); }
             }
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { log($"auto-update: the host restart check failed: {e.Message}"); }
-    }
-
-    // Unreadable is taken as down: a start owed to a host that runs after all is cleared once it is connected.
-    async Task<bool> HostRunningAsync()
-    {
-        try { return await manager.IsRunningAsync(); }
-        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return false; }
     }
 
     async Task StartOwedAsync(string app, DateTimeOffset now)

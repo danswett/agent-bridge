@@ -116,7 +116,8 @@ sealed class FakeHost : IAsyncDisposable
                 {
                     if (server == run) { server = null; }
                     // On the pool, never on the caller's context: Start may block on it from the test's UI thread.
-                    gone = Task.Run(() => run.DisposeAsync().AsTask());
+                    var until = HoldStop?.Task ?? Task.CompletedTask;
+                    gone = Task.Run(async () => { await until; await run.DisposeAsync(); });
                     leaving = leaving is { IsCompleted: false } earlier ? Task.WhenAll(earlier, gone) : gone;
                 }
             }
@@ -128,6 +129,12 @@ sealed class FakeHost : IAsyncDisposable
     // Runs asked to stop, until their pipes have gone; under handoff, with server.
     readonly object handoff = new();
     Task? leaving;
+
+    // While set, a run asked to stop still answers until it completes, as a host slow to go on a starved runner.
+    public TaskCompletionSource? HoldStop { get; set; }
+
+    // Once every run asked to stop has gone.
+    public Task GoneAsync() { lock (handoff) { return leaving ?? Task.CompletedTask; } }
 
     // A request the host takes its time over, held by awaiting. Held by blocking (.Wait, .Result,
     // SpinWait) each one kept a pool thread for up to Patience, and the tests side by side then
