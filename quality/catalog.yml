@@ -651,7 +651,7 @@ suites:
     platforms: [win-x64, linux-x64]
     runner: local
     project: tests/AgentBridge.Quality.Tests
-    triggers: [tools/AgentBridge.Quality/ReceiptCommand.cs, tests/AgentBridge.Quality.Tests/ReceiptCommandTests.cs, tests/AgentBridge.Quality.Tests/ReceiptWorkflowTests.cs]
+    triggers: [tools/AgentBridge.Quality/ReceiptCommand.cs, tools/AgentBridge.Quality/ReceiptCarry.cs, tests/AgentBridge.Quality.Tests/ReceiptCommandTests.cs, tests/AgentBridge.Quality.Tests/ReceiptWorkflowTests.cs]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~ReceiptCommandTests|FullyQualifiedName~ReceiptWorkflowTests"
     where: ci.yml light-dotnet
     status: exists
@@ -1172,7 +1172,7 @@ suites:
     platforms: [linux-x64]
     runner: hosted
     triggers: [infra/**, ops/alerts.md, ops/queries/**, tools/AgentBridge.Quality/LogcapAlerts.cs]
-    command: az bicep build -f infra/main.bicep; bash infra/test-rollback-target.sh; bash infra/test-appinsights-wiring.sh; dotnet run --project tools/AgentBridge.Quality -c Release -- logcap-alerts
+    command: az bicep build -f infra/main.bicep; bash infra/test-rollback-target.sh; bash infra/test-ci-apply.sh; bash infra/test-appinsights-wiring.sh; dotnet run --project tools/AgentBridge.Quality -c Release -- logcap-alerts
     where: relay.yml infra
     status: exists
 
@@ -1269,6 +1269,20 @@ suites:
     runner: staging
     command: see release-feed-deploy.yml deploy and purge-check
     where: release-feed-deploy.yml deploy, purge-check
+    status: exists
+
+  - id: infra-deploy
+    validation_plan: native
+    kind: e2e
+    ring: 4
+    select: always
+    # Applies infra/ to the relay stamp (owner ruling Dec 13): staging on merge, production by hand after the owner's
+    # approval, each behind infra/ci-apply.sh's what-if gate (the target's own resources only, no deletes). Its logic is
+    # tested by infra-bicep (infra/test-ci-apply.sh).
+    platforms: [linux-x64]
+    runner: staging
+    command: see infra-deploy.yml staging, production-preview and production
+    where: infra-deploy.yml staging, production-preview, production
     status: exists
 
   - id: epic-dashboard-unit
@@ -1368,8 +1382,7 @@ suites:
     # The same scenarios with the real Copilot CLI, Claude Code and Codex, on test accounts.
     platforms: [win-x64, linux-x64, macos-arm64]
     runner: lab
-    command: agent-bridge-rehearsal soak run (tools/AgentBridge.Rehearsal), generalized from shadow-soak-vm.ps1
-    status: partial
+    status: planned
 
   - id: winui-ui
     validation_plan: native
@@ -1393,16 +1406,6 @@ suites:
     runner: lab
     command: docs/parity-checklist.md
     status: partial
-
-  - id: shadow-soak
-    validation_plan: ha-compatibility
-    kind: live
-    ring: 4
-    select: always
-    platforms: [win-x64]
-    runner: lab
-    command: build/shadow-soak-vm.ps1 -Status (gate PASS)
-    status: exists
 
   - id: lab-release-verify
     validation_plan: native

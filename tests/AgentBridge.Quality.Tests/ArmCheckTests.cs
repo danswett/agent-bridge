@@ -226,9 +226,10 @@ public sealed class ArmCheckTests : IDisposable
     [InlineData("AGENTS.md", null, 400, 0, false)]
     [InlineData("AGENTS.md", null, 401, 0, true)]
     [InlineData("AGENTS.md", null, 461, 1, false)]
-    [InlineData("AGENTS.md", "danswett", 600, 0, true)]
-    [InlineData("AGENTS.md", "danswett", 601, 1, false)]
-    public void Guard4_size_new_460_fix_round_after_an_earlier_heads_receipt_600_sensitive_warns_over_400(string path, string? earlier, int whole, int exit, bool warns)
+    [InlineData("AGENTS.md", "danswett", 520, 0, true)]
+    [InlineData("AGENTS.md", "danswett", 521, 1, false)]
+    [InlineData("AGENTS.md", "danswett", 600, 1, false)]
+    public void Guard4_size_new_460_fix_round_after_an_earlier_heads_receipt_600_capped_by_merge_rule_hard_sensitive_warns_over_400(string path, string? earlier, int whole, int exit, bool warns)
     {
         var result = Run(pr =>
         {

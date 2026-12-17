@@ -27,6 +27,8 @@ internal sealed partial class DeliveryLaneScheduler
     }
     internal bool CanResume(string session) { lock (sync) { return parked.ContainsKey(session); } }
     const string TypedUnconfirmed = "typed-unconfirmed";
+    // #7798: the journal reason of a reserved send whose handoff typed nothing and that the lane offered again under a fresh id.
+    const string NothingTyped = "nothing-typed-offered-again";
     // Audit item 3: a typed send with no resume of its own waits for a positive empty composer read that began after the
     // park. Get answers only snapshots at most MaxAge old, so once more than MaxAge has passed since the park any answer was
     // read after it (Program wires the scheduler and LaneScreens to the same clock). It never types.
@@ -103,27 +105,68 @@ internal sealed partial class DeliveryLaneScheduler
                 }
                 parked.Remove(session);
             }
-            // Outside the lock: Offer takes it, and refuses (and records) a send whose authority has lapsed meanwhile. Its durable
-            // payload is rebound to the fresh id, so the replacement survives a restart and takes the normal mailbox route. An FYI
-            // stays FYI; a topic is not carried, so a late replacement never supersedes (drops) a newer update, and a granted urgent
-            // goes normal (a fresh id would spend another grant).
-            foreach (var (authority, header, body, durable) in redeliver)
-            {
-                var fresh = Guid.NewGuid();
-                try
-                {
-                    var saved = durable ? QueueStore?.TryLoad(Guid.Parse(header.Id)) : null;
-                    // A durable send whose payload cannot be read now is never downgraded to a memory-only offer: it stays unconfirmed.
-                    if (durable && saved is null) { continue; }
-                    var priority = header.Priority == "fyi" ? new DeliveryPriorityRequest("fyi") : null;
-                    Offer(fresh, session, authority.Sender, body, authority.Current, authority.Revoked, priority,
-                        durable: saved is null ? null : saved with { Request = fresh }, dispatch: authority.Dispatch, verifiedPrincipal: authority.Principal);
-                }
-                catch (InvalidOperationException) { break; } // an uncertain journal saves no offer; the originals stay unconfirmed
-            }
+            Reoffer(session, redeliver);
             return LaneResult.HandedOff;
         }
         finally { lock (sync) { dispatching.Remove(session); } }
+    }
+
+    // #7798: how many times in a row each fresh id's send was offered again after a handoff that typed nothing; bounded, so an
+    // injector that never starts ends the send unconfirmed rather than looping. Memory only: a restart starts the count again.
+    // An id that leaves the lane another way (mailboxed, dropped, delivered) leaves its count behind; only those are pruned, and a
+    // full map of live counts offers nothing again (the send stays unconfirmed) rather than lose a count and loop.
+    readonly Dictionary<Guid, int> reoffers = [];
+    readonly HashSet<Guid> offering = []; // counted fresh ids whose Offer has not returned yet
+    const int MaxReoffers = 3;
+    internal int MaxCounted = 1024;
+
+    // Under sync: true when the fresh id's count is recorded.
+    bool CountReoffer(Guid fresh, int generation)
+    {
+        if (reoffers.Count >= MaxCounted)
+        {
+            HashSet<Guid> live = [.. offering];
+            foreach (var (_, id) in inFlight) { if (Guid.TryParse(id, out var g)) { live.Add(g); } }
+            foreach (var lanes in sessions.Values)
+            {
+                foreach (var item in lanes.Urgent.Concat(lanes.Queueable)) { if (Guid.TryParse(item.Header.Id, out var g)) { live.Add(g); } }
+            }
+            foreach (var dead in reoffers.Keys.Where(k => !live.Contains(k)).ToArray()) { reoffers.Remove(dead); }
+            if (reoffers.Count >= MaxCounted) { return false; }
+        }
+        reoffers[fresh] = generation; offering.Add(fresh);
+        return true;
+    }
+
+    // Outside the lock: Offer takes it, and refuses (and records) a send whose authority has lapsed meanwhile. Its durable
+    // payload is rebound to the fresh id, so the replacement survives a restart and takes the normal mailbox route. An FYI
+    // stays FYI; a topic is not carried, so a late replacement never supersedes (drops) a newer update, and a granted urgent
+    // goes normal (a fresh id would spend another grant). Returns the original ids offered again.
+    HashSet<string> Reoffer(string session, List<(Authority Authority, DeliveryHeader Header, string Body, bool Durable)> redeliver, int generation = 0)
+    {
+        HashSet<string> offered = new(StringComparer.Ordinal);
+        foreach (var (authority, header, body, durable) in redeliver)
+        {
+            var fresh = Guid.NewGuid();
+            try
+            {
+                var saved = durable ? QueueStore?.TryLoad(Guid.Parse(header.Id)) : null;
+                // A durable send whose payload cannot be read now is never downgraded to a memory-only offer: it stays unconfirmed.
+                if (durable && saved is null) { continue; }
+                var priority = header.Priority == "fyi" ? new DeliveryPriorityRequest("fyi") : null;
+                if (generation > 0) { lock (sync) { if (!CountReoffer(fresh, generation)) { continue; } } }
+                try
+                {
+                    var status = Offer(fresh, session, authority.Sender, body, authority.Current, authority.Revoked, priority,
+                        durable: saved is null ? null : saved with { Request = fresh }, dispatch: authority.Dispatch, verifiedPrincipal: authority.Principal);
+                    if (status.State != DeliveryOfferState.Refused) { offered.Add(header.Id); }
+                    else if (generation > 0) { lock (sync) { reoffers.Remove(fresh); } }
+                }
+                finally { if (generation > 0) { lock (sync) { offering.Remove(fresh); } } }
+            }
+            catch (InvalidOperationException) { break; } // an uncertain journal saves no offer; the originals stay unconfirmed
+        }
+        return offered;
     }
 
     void Deliver(string session, (DeliveryHeader Header, string Body)[] sent)
