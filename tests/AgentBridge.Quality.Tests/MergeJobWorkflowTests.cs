@@ -108,7 +108,8 @@ public sealed class MergeJobWorkflowTests
         Assert.Equal(["contents: read"], Pairs(carry["permissions"]));
         // The global writer's group, exactly: what evaluate's expression gives a sweep, never a head's, queued and never cancelled.
         Assert.Equal(["cancel-in-progress: false", "group: " + MergeRuleTests.IfExpression.Value(Scalar(evaluate["concurrency"], "group").Trim()[3..^2], github), "queue: max"], Pairs(carry["concurrency"]));
-        Assert.Equal("group: merge-rule", Pairs(carry["concurrency"]).ElementAt(1));
+        // Read from both jobs and never written here: main renamed the group on Dec 17 (#8341) and a merge left this job in the old one.
+        Assert.StartsWith("group: merge-rule-writer", Pairs(carry["concurrency"]).ElementAt(1), StringComparison.Ordinal);
         // Main's quality/ only, the evaluator evaluate caches (restored, never saved; a miss builds main), and no pull request ref.
         Assert.DoesNotMatch(@"github\.event|github\.head_ref|github\.ref|inputs\.|head_sha|head_branch|refs/pull|pull_request", Text(carry));
         Assert.Equal(["persist-credentials: false", "ref: main", "sparse-checkout: quality"], Pairs(Assert.Single(steps, s => Uses(s).StartsWith("actions/checkout@", StringComparison.Ordinal))["with"]));

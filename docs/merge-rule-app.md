@@ -40,7 +40,8 @@ request's workflow can reach the key.
   changed evidence restarts it without narrowing an already widened scope. Only a complete,
   error-free full drain records success, without reposting an identical success. The fingerprint includes
   gating facts, not diagnostic logs or non-gating progress; probe costs appear in `API` output.
-  Checkpoint events are ignored by the workflow.
+  Checkpoint events are never judged by the workflow; a carried one (its target_url says `carried-from=`) starts the
+  merge job alone, which reads everything afresh and trusts nothing in the event.
 
 Fast writers use `--coalesce` within the non-cancelling single writer: only a matching successful
 App checkpoint suppresses duplicate sweeps. Changed or unfinished evidence promotes the next writer

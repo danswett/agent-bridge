@@ -295,7 +295,7 @@ static class MergeRuleSweepCommand
             // group, and its 5-minute timeout starts only on a runner: seen so on sweeps holderMax apart, its run is
             // force-cancelled, as a judge's is. Safe: GitHub's merge is atomic and the next merge job reads everything again.
             // One waiting in the group, or merging, is left alone.
-            if (locks && state is "completed" or "" && jobs?.FirstOrDefault(x => Text(Field(x, "name")) is MergeJob or CarryJob && Text(Field(x, "status")) != "completed") is { ValueKind: JsonValueKind.Object } merger)
+            if (locks && state is ("completed" or "") && jobs?.FirstOrDefault(x => Text(Field(x, "name")) is MergeJob or CarryJob && Text(Field(x, "status")) != "completed") is { ValueKind: JsonValueKind.Object } merger)
             {
                 if (status == "queued" && Text(Field(merger, "status")) == "queued" && Field(merger, "id") is { } mergerId)
                 {

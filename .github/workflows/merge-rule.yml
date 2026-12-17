@@ -445,7 +445,8 @@ jobs:
     permissions:
       contents: read # check out main's quality/
     concurrency:
-      group: merge-rule
+      # The global writer's group, the name evaluate's expression ends in; MergeJobWorkflowTests requires the two equal.
+      group: merge-rule-writer-v2
       cancel-in-progress: false
       queue: max
     steps:
