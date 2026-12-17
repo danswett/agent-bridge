@@ -81,7 +81,30 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
         ancestryOf?.Invoke(channel) ?? (channel as LocalChannel)?.Peer?.Ancestry ?? ProcessAncestry.Unknown;
 
     bool IsAppImage(string? image) => appImage is not null && image is not null
-        && string.Equals(Path.GetFullPath(image), Path.GetFullPath(appImage), StringComparison.OrdinalIgnoreCase);
+        && (string.Equals(Path.GetFullPath(image), Path.GetFullPath(appImage), StringComparison.OrdinalIgnoreCase) || InSameInstall(image));
+
+    // U8 (no-restart-update-architecture.md section 4): a host switched onto another slot serves every running app
+    // generation, so the app's own executable in this installation's other payloads (root\current or root\slots\<slot>)
+    // is the app too: the app keeps its slot when only the host switches, and is pinned to the last-healthy one while
+    // health is pending. Only for an installation root (Update.exe beside the payloads); the name elsewhere still is not.
+    readonly string? installRoot = InstallRootOf(appImage);
+
+    static string? InstallRootOf(string? appImage)
+    {
+        if (appImage is null || Path.GetDirectoryName(Path.GetFullPath(appImage)) is not { } payload) { return null; }
+        var parent = Path.GetDirectoryName(payload);
+        var root = string.Equals(Path.GetFileName(payload), "current", StringComparison.OrdinalIgnoreCase) ? parent
+            : parent is not null && string.Equals(Path.GetFileName(parent), "slots", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(parent) : null;
+        return root is not null && File.Exists(Path.Combine(root, "Update.exe")) ? root : null;
+    }
+
+    bool InSameInstall(string image)
+    {
+        if (installRoot is null || !string.Equals(Path.GetFileName(image), AppExecutable, StringComparison.OrdinalIgnoreCase)
+            || Path.GetDirectoryName(Path.GetFullPath(image)) is not { } payload || Path.GetDirectoryName(payload) is not { } parent) { return false; }
+        return string.Equals(payload, Path.Combine(installRoot, "current"), StringComparison.OrdinalIgnoreCase)
+            || string.Equals(parent, Path.Combine(installRoot, "slots"), StringComparison.OrdinalIgnoreCase);
+    }
 
     public Caller Classify(IProtocolChannel channel, bool fresh = false)
     {

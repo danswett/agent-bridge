@@ -175,6 +175,63 @@ public sealed class CallerGuardTests
         Assert.False(guard.IsUpdateReporter(new Channel()));
     }
 
+    // U8: an app on N works against a host on N+1, and the other way round. A host switched onto another slot, or one
+    // whose app is pinned to legacy current during a first switch, still knows this installation's app.
+    [Theory]
+    [InlineData("slots/0.1.9-bbbb", "slots/0.1.8-aaaa")]
+    [InlineData("slots/0.1.8-aaaa", "slots/0.1.9-bbbb")]
+    [InlineData("slots/0.1.9-bbbb", "current")]
+    [InlineData("current", "slots/0.1.9-bbbb")]
+    public void The_app_in_another_payload_of_the_same_installation_is_the_app(string hostPayload, string appPayload)
+    {
+        var root = Installation();
+        try
+        {
+            var guard = new CallerGuard(() => [], Path.Combine(root, Local(hostPayload), CallerGuard.AppExecutable));
+
+            Assert.Equal(new Caller(CallerKind.App, $"the {Product.App}"),
+                guard.Classify([P(10, Path.Combine(root, Local(appPayload), CallerGuard.AppExecutable), 5), P(4, @"C:\Windows\explorer.exe")]));
+            Assert.Equal(CallerKind.Agent, guard.Classify([P(10, Path.Combine(root, Local(appPayload), CallerGuard.AppExecutable), 5), P(4, @"C:\bin\copilot.exe")]).Kind);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public void The_apps_name_outside_this_installations_payloads_is_not_the_app()
+    {
+        var root = Installation();
+        var other = Installation();
+        try
+        {
+            var guard = new CallerGuard(() => [], Path.Combine(root, "slots", "0.1.9-bbbb", CallerGuard.AppExecutable));
+            string[] strangers =
+            [
+                Path.Combine(root, "slots", "0.1.8-aaaa", "nested", CallerGuard.AppExecutable),
+                Path.Combine(root, "slots", "0.1.8-aaaa", "agent-bridge-host.exe"),
+                Path.Combine(root, CallerGuard.AppExecutable),
+                Path.Combine(root, "elsewhere", CallerGuard.AppExecutable),
+                Path.Combine(other, "slots", "0.1.8-aaaa", CallerGuard.AppExecutable),
+            ];
+            foreach (var image in strangers) { Assert.Equal(CallerKind.Other, guard.Classify([P(10, image, 5), P(4, @"C:\Windows\explorer.exe")]).Kind); }
+
+            // Without Update.exe the folder is not an installation: only the app beside the host is.
+            File.Delete(Path.Combine(root, "Update.exe"));
+            var bare = new CallerGuard(() => [], Path.Combine(root, "slots", "0.1.9-bbbb", CallerGuard.AppExecutable));
+            Assert.Equal(CallerKind.Other, bare.Classify([P(10, Path.Combine(root, "slots", "0.1.8-aaaa", CallerGuard.AppExecutable), 5)]).Kind);
+        }
+        finally { Directory.Delete(root, recursive: true); Directory.Delete(other, recursive: true); }
+    }
+
+    static string Local(string payload) => payload.Replace('/', Path.DirectorySeparatorChar);
+
+    static string Installation()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "abcg-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(root);
+        File.WriteAllBytes(Path.Combine(root, "Update.exe"), []);
+        return root;
+    }
+
     [Fact]
     public void The_app_the_guard_lets_manage_the_host_is_the_executable_the_app_ships_as()
     {
