@@ -407,26 +407,12 @@ jobs:
           private-key: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
-      # The merge-rule App's token, for one write: main's generation checkpoint carried to a merge commit this job made (S-A;
-      # Engineering, Dec 17: "S-A carries under conditions 2 to 5, i.e. exactly when a sweep would record the same generation,
-      # and the status says carried."). Statuses write and nothing else; every read here uses the automation App's token.
-      - name: Mint the merge-rule App's token, for the carried checkpoint
-        id: poster
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.MERGE_RULE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.MERGE_RULE_APP_KEY }}
-          permission-statuses: write
-      # After each merge of its own that touched no rule input, merge-rule --carry records the generation on the merge commit,
-      # so the next candidate can merge in this run (at most 5). The two variables are evaluate's: main's CI is read as a sweep reads it.
+      # Its merged output (pr, head, main, generation, commit per merge) is what carrying the generation checkpoint to the
+      # merge commit will read, in a step after this one with the merge-rule App's statuses token (not in this slice).
       - name: Merge what the rule passes
         id: merge
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          MERGE_RULE_POST_TOKEN: ${{ steps.poster.outputs.token }}
-          TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          CODEX_WAIVER: ${{ vars.CODEX_WAIVER }}
-          AB_CI_RELEASE_TRAIN: ${{ vars.AB_CI_RELEASE_TRAIN }}
         run: >-
           "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" merge-step --repository "$GITHUB_REPOSITORY" --repo .
-          --summary "$GITHUB_STEP_SUMMARY" --output "$GITHUB_OUTPUT" --target-url "$TARGET_URL"
+          --summary "$GITHUB_STEP_SUMMARY" --output "$GITHUB_OUTPUT"

@@ -2127,12 +2127,6 @@ before this lands (GitHub creates a missing environment unprotected); the job's 
 commit, building main on a miss, and mints the automation App's token after that; this workflow's job names the same
 environment and reads the same key, and no other job does. Its timeout is 5 minutes, and `merge-rule-sweep` force-cancels a run whose merge job it has
 seen queued for a runner on sweeps 10 minutes apart (a merge is atomic; the next run reads everything again).
-After each merge of its own it carries main's generation checkpoint to the merge commit (`merge-rule --carry`, pending,
-its target_url naming the main it came from and the pull request), only where a sweep would record the same: the
-commit's one parent is that main, no rule input was touched (`sensitive_paths` and `global_triggers`), and main's CI
-re-read hashes to the same generation; then it judges the next candidate, up to 5 merges a run, stopping at the first
-merge it could not carry. For that one write it also mints the merge-rule App's token with statuses write and nothing else
-(docs/design/merge-rule-publication-barrier.md, "Carrying the checkpoint").
 `MergeStepTests` and `MergeJobWorkflowTests` pin this.
 
 A sweep lists every open pull request into main (oldest first, 50 a page, every page) and judges

@@ -22,5 +22,5 @@
   "      --plan FILE (with --all, never --post) writes each open head's verdict for the main generation it",
   "      read, and the publication manifest when that generation's checkpoint is identifiable; posts nothing.",
   "      --carry MAIN,PR,GENERATION (with --sha COMMIT and --post) judges nothing: it records GENERATION as a pending",
-  "      checkpoint on COMMIT, the squash of PR onto MAIN, only where a sweep would record the same (exit 1 if not)."
+  "      checkpoint on COMMIT, the squash of PR onto MAIN, only where a sweep would record the same and COMMIT has none."
 ]}

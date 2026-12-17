@@ -106,10 +106,6 @@ Give only `main` the key:
 17. Tell the coordinator the **App ID** and the App's **slug** (the name from step 2, in
     lowercase). Neither is a secret.
 
-The `merge` job of the same workflow (same environment, main only) mints a second token from this key with **Commit
-statuses: write** and nothing else, for one write: the carried `merge-rule-generation` checkpoint on a merge commit it
-made itself. It reads nothing with it and never posts `merge-rule`.
-
 Why an environment rather than a repository secret: any same-repo pull request's workflow can
 read repository secrets. An environment limited to `main` gives its secrets only to jobs whose
 ref is `main`: `pull_request_target`, `workflow_run`, `status`, `check_suite`, `schedule` and

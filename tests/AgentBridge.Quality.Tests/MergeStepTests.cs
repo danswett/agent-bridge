@@ -12,14 +12,13 @@ public sealed class MergeStepTests : IDisposable
     const string Named = "- #7 is green by the merge rule but was not merged at " + Head + ": ";
     static readonly string Root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
     readonly string summary = Path.GetTempFileName(), outputs = Path.GetTempFileName();
-    readonly List<string> made = [], carries = [];
+    readonly List<string> made = [];
 
     public void Dispose() { File.Delete(summary); File.Delete(outputs); }
 
     // Calls names what gh was asked after the budget, the list and the snapshot; a kind in failing is refused with error.
     (int Exit, string Calls, string Log, string Summary) Run(Action<JsonNode>? change = null, string mainNow = Judged, string failing = "",
-        string error = "GraphQL: refused", string? snapshotMain = Main, int points = 5000, string list = "7\n", Func<IReadOnlyList<string>, int>? carry = null,
-        string previous = "src/AgentBridge.Fleet/Old.cs")
+        string error = "GraphQL: refused", string? snapshotMain = Main, int points = 5000, string list = "7\n")
     {
         var pr = JsonNode.Parse(File.ReadAllText(Path.Combine(Root, "tests", "AgentBridge.Quality.Tests", "Fixtures", "arm-check-clear.json")))!;
         pr["id"] = "PR_x"; pr["mergeStateStatus"] = "CLEAN"; pr["autoMergeRequest"] = null;
@@ -36,57 +35,31 @@ public sealed class MergeStepTests : IDisposable
             made.Add(kind + " " + all);
             if (failing.Split(' ').Contains(kind)) return (1, "", error);
             return (0, kind switch { "budget" => $"{points}\n", "list" => list, "snapshot" => snapshot, "main" => mainNow + "\n", "merge" => Commit + "\n",
-                "files" => $$"""{"src/AgentBridge.Fleet/Launch.cs":"{{previous}}"}""" + "\n", _ => "" }, "");
+                "files" => """{"src/AgentBridge.Fleet/Launch.cs":"src/AgentBridge.Fleet/Old.cs"}""" + "\n", _ => "" }, "");
         }
         made.Clear();
-        carries.Clear();
         File.WriteAllText(summary, "");
         File.WriteAllText(outputs, "");
         using var log = new StringWriter();
-        var exit = MergeStepCommand.Run(["--repository", "o/r", "--repo", Root, "--summary", summary, "--output", outputs, "--target-url", "https://run/9"], log, Gh,
-            carry is null ? null : (args, _) => { carries.Add(string.Join(' ', args)); return carry(args); });
+        var exit = MergeStepCommand.Run(["--repository", "o/r", "--repo", Root, "--summary", summary, "--output", outputs], log, Gh);
         Assert.DoesNotContain(made, m => m.StartsWith("other", StringComparison.Ordinal) || m.Contains("enablePullRequestAutoMerge", StringComparison.Ordinal));
         return (exit, string.Join(' ', made.Select(m => m.Split(' ')[0]).Where(k => k is not ("budget" or "list" or "snapshot"))), log.ToString().ReplaceLineEndings("\n"), File.ReadAllText(summary));
     }
 
-    // S-A (Engineering, Dec 17: "S-A carries under conditions 2 to 5 ..."). After its own merge the run asks merge-rule to carry main's
-    // generation to the merge commit, naming M, the pull request and the generation, and only then goes on, for at most 5 merges.
+    // One merge a run: the merge makes main a commit no checkpoint names yet. Even if a later candidate's snapshot were to pass
+    // arm-check (here every snapshot does), nothing more is merged; it is still read, and disarmed if armed.
     [Theory]
-    [InlineData("7\n8\n9\n", 0, 3, 3)]
-    [InlineData("7\n8\n9\n", 1, 1, 1)]
-    [InlineData("1\n2\n3\n4\n5\n6\n7\n", 0, MergeStepCommand.MaxMerges, MergeStepCommand.MaxMerges)]
-    public void After_its_own_merge_it_carries_the_generation_and_goes_on_and_stops_at_a_refused_carry_or_five_merges(string list, int carry, int merges, int snapshots)
+    [InlineData(false, "main merge")]
+    [InlineData(true, "disable main merge disable disable")]
+    public void After_its_own_merge_it_merges_no_other_pull_request_in_the_run(bool armed, string calls)
     {
-        var run = Run(list: list, carry: _ => carry);
+        var run = Run(pr => pr["autoMergeRequest"] = armed ? new JsonObject() : null, list: "7\n8\n9\n");
 
-        Assert.Equal((0, string.Join(' ', Enumerable.Repeat("main merge", merges)), snapshots), (run.Exit, run.Calls, made.Count(m => m.StartsWith("snapshot ", StringComparison.Ordinal))));
-        Assert.Equal(merges, carries.Count);
-        Assert.Equal($"--sha {Commit} --carry {Main},{list[..1]},{Generation} --post --slug o/r --target-url https://run/9", carries[0]);
-        Assert.Equal(merges, Regex.Matches(File.ReadAllText(outputs), carry == 0 ? @"""carried"":true" : @"""carried"":false").Count);
-        Assert.Equal(snapshots < list.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length, run.Log.Contains($"merge-step: stopping after {merges} merge(s)", StringComparison.Ordinal));
-    }
-
-    // Condition 2: "The PR touched no rule input: quality/**, tools/AgentBridge.Quality/**, .github/**, and also any file merge-rule.yml or
-    // the required-jobs plan reads." Such a merge is never carried, nor one this run did not make or merge-rule could not answer for.
-    [Theory]
-    [InlineData("quality/merge-rule.yml", "", "", "main merge", "it touched a rule input (quality/merge-rule.yml)")]
-    [InlineData("tools/AgentBridge.Quality/MergeRule.cs", "", "", "main merge", "it touched a rule input (tools/AgentBridge.Quality/MergeRule.cs)")]
-    [InlineData(".github/workflows/ci.yml", "", "", "main merge", "it touched a rule input (.github/workflows/ci.yml)")]
-    [InlineData(".gitattributes", "", "", "main merge", "it touched a rule input (.gitattributes)")]
-    [InlineData("src/AgentBridge.Fleet/Launch.cs", "global.json", "", "files main merge", "it touched a rule input (global.json)")]
-    [InlineData("src/AgentBridge.Fleet/Launch.cs", "", "merge", "main merge main merge", "")]
-    [InlineData("src/AgentBridge.Fleet/Launch.cs", "", "throws", "main merge", "::warning::#7 not carried: gh: HTTP 502")]
-    public void A_merge_that_touched_a_rule_input_or_was_not_this_runs_is_never_carried_and_the_run_merges_no_more(string path, string renamedFrom, string failing, string calls, string logged)
-    {
-        var run = Run(pr =>
-        {
-            pr["files"]!["nodes"]![0]!["path"] = path;
-            if (renamedFrom.Length > 0) pr["files"]!["nodes"]![0]!["changeType"] = "RENAMED";
-        }, failing: failing, list: "7\n8\n", previous: renamedFrom, carry: _ => failing == "throws" ? throw new InvalidOperationException("gh: HTTP 502") : 0);
-
-        Assert.Equal((0, calls, failing == "throws" ? 1 : 0), (run.Exit, run.Calls, carries.Count));
-        Assert.Contains(logged, run.Log, StringComparison.Ordinal);
-        Assert.DoesNotContain(@"""carried"":true", File.ReadAllText(outputs), StringComparison.Ordinal);
+        Assert.Equal((0, calls, 3), (run.Exit, run.Calls, made.Count(m => m.StartsWith("snapshot ", StringComparison.Ordinal))));
+        Assert.Contains($"#8 not merged at {Head} in this run: it already merged #7, and the new main is not recorded yet\n", run.Log, StringComparison.Ordinal);
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(run.Log, "#[0-9]+ merged at "));
+        Assert.StartsWith("merged=[{\"pr\":7,", File.ReadAllText(outputs), StringComparison.Ordinal);
+        Assert.Contains("]\npr=7\n", File.ReadAllText(outputs), StringComparison.Ordinal);
     }
 
     static void Hold(JsonNode pr) => pr["labels"] = JsonNode.Parse("""{"totalCount":1,"nodes":[{"name":"hold"}]}""");
@@ -129,7 +102,7 @@ public sealed class MergeStepTests : IDisposable
 
         var merge = Assert.Single(made, m => m.StartsWith("merge ", StringComparison.Ordinal));
         Assert.Contains($"-f id=PR_x -f head={Head} -f query=mutation($id: ID!, $head: GitObjectID!) {{ mergePullRequest(input: {{pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}})", merge, StringComparison.Ordinal);
-        Assert.Equal($$"""merged=[{"pr":7,"head":"{{Head}}","main":"{{Main}}","generation":"{{Generation}}","commit":"{{Commit}}","carried":false}]""" + "\n", File.ReadAllText(outputs));
+        Assert.Equal($$"""merged=[{"pr":7,"head":"{{Head}}","main":"{{Main}}","generation":"{{Generation}}","commit":"{{Commit}}"}]""" + $"\npr=7\nhead={Head}\nmain={Main}\ngeneration={Generation}\ncommit={Commit}\n", File.ReadAllText(outputs));
         Assert.Contains(" --paginate ", made[1], StringComparison.Ordinal);
         Assert.Contains("""pullRequests(states: OPEN, baseRefName: "main", first: 50, after: $endCursor,""", made[1], StringComparison.Ordinal);
         Assert.Contains("select(.isCrossRepository | not)", made[1], StringComparison.Ordinal);
