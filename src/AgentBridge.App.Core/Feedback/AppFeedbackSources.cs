@@ -58,43 +58,53 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
     // Empty leaves the item unavailable.
     public IReadOnlyList<string> WerFolders { get; init; } = [];
 
-    // A report folder holds one Report.wer; folders and files past these bounds are not read.
+    // A report folder holds one Report.wer. Only folders named for our programs count toward the folder bound; files past
+    // the byte bound are not read.
     const int MaxWerFolders = 4096;
     const long MaxWerFileBytes = 512 * 1024;
 
-    public Task<IReadOnlyList<string>?> WerRecordsAsync(int max, CancellationToken cancellationToken)
+    public Task<FeedbackWerRecords?> WerRecordsAsync(int max, CancellationToken cancellationToken)
     {
-        if (WerFolders.Count == 0) { return Task.FromResult<IReadOnlyList<string>?>(null); }
+        if (WerFolders.Count == 0) { return Task.FromResult<FeedbackWerRecords?>(null); }
+        // Only the newest max are kept, so a folder full of reports never holds more than max texts at once.
         var found = new List<(DateTime At, string Text)>();
         var readable = false;
         var unreadable = false;
         foreach (var root in WerFolders)
         {
-            List<string> folders;
-            try { folders = [.. Directory.EnumerateDirectories(root).Take(MaxWerFolders)]; }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
-            readable = true;
-            foreach (var folder in folders)
+            var taken = 0;
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                // WER names a folder after the program (cut short), so most are skipped unread.
-                var name = Path.GetFileName(folder);
-                if (!name.Contains("agentbridge", StringComparison.OrdinalIgnoreCase) && !name.Contains("agent-bridge", StringComparison.OrdinalIgnoreCase)) { continue; }
-                if (ReadWer(Path.Combine(folder, "Report.wer"), ref unreadable) is not { } text) { continue; }
-                var pairs = WerReport.Parse(text);
-                if (WerReport.Program(pairs) is { } program && WerReport.OwnPrograms.Contains(program))
+                foreach (var folder in Directory.EnumerateDirectories(root))
                 {
-                    found.Add((WerReport.Time(pairs) ?? DateTime.MinValue, text));
+                    // The gather's bound cancels a slow enumeration here, not only between reports.
+                    cancellationToken.ThrowIfCancellationRequested();
+                    // WER names a folder after the program (cut short), so most are skipped unread.
+                    var name = Path.GetFileName(folder);
+                    if (!name.Contains("agentbridge", StringComparison.OrdinalIgnoreCase) && !name.Contains("agent-bridge", StringComparison.OrdinalIgnoreCase)) { continue; }
+                    if (++taken > MaxWerFolders) { unreadable = true; break; }
+                    if (ReadWer(Path.Combine(folder, "Report.wer"), ref unreadable) is not { } text) { continue; }
+                    var pairs = WerReport.Parse(text);
+                    if (WerReport.Program(pairs) is { } program && WerReport.OwnPrograms.Contains(program))
+                    {
+                        found.Add((WerReport.Time(pairs) ?? DateTime.MinValue, text));
+                        if (found.Count > Math.Max(0, max)) { found.Remove(found.MinBy(r => r.At)); }
+                    }
                 }
+                readable = true;
             }
+            catch (DirectoryNotFoundException) { }
+            // A root that exists but cannot be listed may hold reports of ours: it is unread, not empty.
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { unreadable = true; }
         }
-        // A report of ours that could not be read is not "no reports": with nothing read, the item is unavailable.
-        if (!readable || (found.Count == 0 && unreadable)) { return Task.FromResult<IReadOnlyList<string>?>(null); }
-        return Task.FromResult<IReadOnlyList<string>?>([.. found.OrderByDescending(r => r.At).Take(Math.Max(0, max)).Select(r => r.Text)]);
+        // A report of ours that could not be read is not "no reports": with nothing read, the item is unavailable; with
+        // some read, it is marked partial.
+        if (found.Count == 0 && (unreadable || !readable)) { return Task.FromResult<FeedbackWerRecords?>(null); }
+        return Task.FromResult<FeedbackWerRecords?>(new([.. found.OrderByDescending(r => r.At).Select(r => r.Text)], unreadable));
     }
 
     // Report.wer is UTF-16 with a byte order mark. Read at most one byte past the bound, so a file still growing cannot pass it.
-    // A folder with no Report.wer is skipped; any other read failure sets unreadable.
+    // A folder with no Report.wer is skipped; a file past the bound or any other read failure sets unreadable.
     static string? ReadWer(string path, ref bool unreadable)
     {
         try
@@ -103,7 +113,7 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
             var buffer = new byte[MaxWerFileBytes + 1];
             var read = 0;
             for (int n; read < buffer.Length && (n = stream.Read(buffer, read, buffer.Length - read)) > 0;) { read += n; }
-            if (read > MaxWerFileBytes) { return null; }
+            if (read > MaxWerFileBytes) { unreadable = true; return null; }
             using var reader = new StreamReader(new MemoryStream(buffer, 0, read), Encoding.Unicode, true);
             return reader.ReadToEnd();
         }

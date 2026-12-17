@@ -27,6 +27,7 @@ public class FeedbackBundleTests
         public string? LastState;
         public IReadOnlyList<string>? Crashes;
         public IReadOnlyList<string>? Wer;
+        public bool WerPartial;
         public IReadOnlyList<FeedbackSessionTurn>? Turns;
         public FeedbackEnvironment? Env;
         public IReadOnlyList<FeedbackAgent>? Agents;
@@ -52,7 +53,7 @@ public class FeedbackBundleTests
         public async Task<FeedbackLogWindow?> LogWindowAsync(DateTimeOffset at, bool wide, CancellationToken ct) => new(wide && WideJournal is not null ? WideJournal : await JournalTailAsync(FeedbackLimits.MaxJournalLines, ct), LastState);
         public Task<IReadOnlyList<string>> CrashRecordsAsync(int max, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>>(Crashes ?? (Junk ? Enumerable.Repeat(new string((char)1, 8000), 5).ToList() : [$"2026-11-08T01:59:00.0000000-08:00 System.InvalidOperationException 0x80131509\n   at AgentBridge.App.Core.Feedback.Probe.Run(String x) in C:\\Users\\alice\\a.cs:line 4\nboom token={Secret}"]));
         public Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string id, int max, CancellationToken ct) => FailTurns ? throw new IOException("x") : Task.FromResult(Turns);
-        public Task<IReadOnlyList<string>?> WerRecordsAsync(int max, CancellationToken ct) => Task.FromResult(Wer);
+        public Task<FeedbackWerRecords?> WerRecordsAsync(int max, CancellationToken ct) => Task.FromResult(Wer is null ? null : new FeedbackWerRecords(Wer, WerPartial));
     }
 
     static Task<FeedbackGatherResult> Gather(Fake f, FeedbackRequest? r = null, TimeSpan? timeout = null, CancellationToken ct = default)
@@ -981,6 +982,9 @@ public class FeedbackBundleTests
         Assert.DoesNotContain("zelda", on.Text, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("10.0.26100", on.Text);
         Assert.Contains("2 recent Windows error reports", on.Items.Single(i => i.Id == "werRecords").Summary);
+        Assert.DoesNotContain("could not be read", on.Items.Single(i => i.Id == "werRecords").Summary);
+        var partial = Ready(await Gather(new Fake { Wer = [WerText()], WerPartial = true }, new FeedbackRequest { IncludeAdditional = true }));
+        Assert.Contains("Some reports could not be read", partial.Items.Single(i => i.Id == "werRecords").Summary);
         Assert.False(JsonDocument.Parse(Ready(await Gather(new Fake { Wer = [WerText()] })).Text).RootElement.TryGetProperty("werRecords", out _));
     }
 

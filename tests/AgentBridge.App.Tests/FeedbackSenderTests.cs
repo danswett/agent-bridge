@@ -138,7 +138,7 @@ public class FeedbackSenderTests
         public IReadOnlyList<FeedbackSessionTurn>? Turns;
         public IReadOnlyList<string>? Wer;
         public FeedbackEnvironment Environment() => Env;
-        public Task<IReadOnlyList<string>?> WerRecordsAsync(int n, CancellationToken ct) => Task.FromResult(Wer);
+        public Task<FeedbackWerRecords?> WerRecordsAsync(int n, CancellationToken ct) => Task.FromResult(Wer is null ? null : new FeedbackWerRecords(Wer, false));
         public Task<IReadOnlyList<FeedbackAgent>> DetectAgentsAsync(CancellationToken ct) => Task.FromResult(Agents);
         public Task<IReadOnlyDictionary<string, string>> ConfigAsync(CancellationToken ct) =>
             Task.FromResult(Config);

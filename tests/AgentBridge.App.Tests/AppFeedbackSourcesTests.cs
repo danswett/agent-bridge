@@ -45,7 +45,9 @@ public sealed class AppFeedbackSourcesTests : IDisposable
             _ => Task.FromResult<AgentBridge.Local.AgentReadinessReport?>(null), (_, _, _) => Task.FromResult<HistoryResult?>(null))
             { WerFolders = [archive, Path.Combine(dir, "missing")] }.WerRecordsAsync(10, default);
 
-        Assert.Equal(["agent-bridge-host.exe", "AgentBridge.exe"], read!.Select(r => WerReport.Program(WerReport.Parse(r))));
+        Assert.Equal(["agent-bridge-host.exe", "AgentBridge.exe"], read!.Texts.Select(r => WerReport.Program(WerReport.Parse(r))));
+        // The oversize report is ours but unread, so the two shown may not be all of them.
+        Assert.True(read.Partial);
         Assert.Null(await Sources().WerRecordsAsync(10, default));
         Assert.Null(await new AppFeedbackSources(() => AppFeedbackSources.Describe("1.2.3", "prerelease", []), dir, Settings,
             _ => Task.FromResult<AgentBridge.Local.AgentReadinessReport?>(null), (_, _, _) => Task.FromResult<HistoryResult?>(null))
@@ -66,8 +68,29 @@ public sealed class AppFeedbackSourcesTests : IDisposable
         using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
             Assert.Null(await sources.WerRecordsAsync(10, default));
+            // One locked report next to a readable one: the readable one is shown, marked partial.
+            File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(archive, "AppCrash_AgentBridge.exe_open")).FullName, "Report.wer"),
+                FeedbackBundleTests.WerText(), System.Text.Encoding.Unicode);
+            var some = (await sources.WerRecordsAsync(10, default))!;
+            Assert.Single(some.Texts);
+            Assert.True(some.Partial);
         }
-        Assert.Single((await sources.WerRecordsAsync(10, default))!);
+        var all = (await sources.WerRecordsAsync(10, default))!;
+        Assert.Equal(2, all.Texts.Count);
+        Assert.False(all.Partial);
+    }
+
+    [Fact]
+    public async Task A_root_that_cannot_be_listed_next_to_an_empty_one_is_unavailable_not_zero()
+    {
+        var empty = Directory.CreateDirectory(Path.Combine(dir, "ReportQueue")).FullName;
+        // A file where a folder should be fails to list with an IOException, as an access-denied root does.
+        var unlistable = Path.Combine(dir, "ReportArchive");
+        File.WriteAllText(unlistable, "");
+
+        Assert.Null(await new AppFeedbackSources(() => AppFeedbackSources.Describe("1.2.3", "prerelease", []), dir, Settings,
+            _ => Task.FromResult<AgentBridge.Local.AgentReadinessReport?>(null), (_, _, _) => Task.FromResult<HistoryResult?>(null))
+            { WerFolders = [unlistable, empty] }.WerRecordsAsync(10, default));
     }
 
     [Fact]

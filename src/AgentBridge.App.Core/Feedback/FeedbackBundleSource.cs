@@ -316,7 +316,7 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
                     w, buffer, ref mark, true));
 
                 w.WritePropertyName("werRecords");
-                var werRecords = wer?.Take(FeedbackLimits.MaxWerRecords).Select(r => CleanLog(WerReport.Fields(r), MaxCrashChars)).ToList();
+                var werRecords = wer?.Texts.Take(FeedbackLimits.MaxWerRecords).Select(r => CleanLog(WerReport.Fields(r), MaxCrashChars)).ToList();
                 if (werRecords is null) { w.WriteStringValue("unavailable"); }
                 else
                 {
@@ -325,7 +325,8 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
                     w.WriteEndArray();
                 }
                 items.Add(Item("werRecords", "Windows error reports", werRecords is null ? "Unavailable"
-                    : $"{werRecords.Count} recent Windows error reports of the {Product.Name} programs: when, the event, versions, module and code; nothing else from the report",
+                    : $"{werRecords.Count} recent Windows error reports of the {Product.Name} programs: when, the event, versions, module and code; nothing else from the report"
+                        + (wer!.Partial ? ". Some reports could not be read, so this may not be all of them" : ""),
                     w, buffer, ref mark, true));
             }
 

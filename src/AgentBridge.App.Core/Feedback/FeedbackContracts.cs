@@ -174,11 +174,14 @@ public interface IFeedbackSources
     // The diagnostics journal (#737), newest first: closed records only, no text. Null when there is none to read.
     Task<FeedbackDiagnostics?> DiagnosticsAsync(int max, CancellationToken cancellationToken) => Task.FromResult<FeedbackDiagnostics?>(null);
     // Report.wer texts of Slipgates' own programs (WerReport.OwnPrograms), newest first. Raw; the gatherer keeps closed fields
-    // (WerReport.Fields). Null when there is nowhere to read them.
-    Task<IReadOnlyList<string>?> WerRecordsAsync(int max, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<string>?>(null);
+    // (WerReport.Fields). Null when there is nowhere to read them, or when none could be read.
+    Task<FeedbackWerRecords?> WerRecordsAsync(int max, CancellationToken cancellationToken) => Task.FromResult<FeedbackWerRecords?>(null);
 }
 
 // Records read, newest first, and how many more the journal kept beyond what was read.
 public sealed record FeedbackDiagnostics(IReadOnlyList<JournalEntry> Entries, int Omitted);
+
+// Partial: some report of ours (or a folder that may hold one) could not be read, so Texts is a subset.
+public sealed record FeedbackWerRecords(IReadOnlyList<string> Texts, bool Partial);
 
 public sealed record FeedbackLogWindow(IReadOnlyList<string> Lines, string? LastState);
