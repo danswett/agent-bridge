@@ -114,10 +114,10 @@ public sealed class McpServerTests
         var unattributed = await RunAsync(With(new Conn(null, "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
         Assert.Equal(["list_agent_sessions", "read_agent_session"], Names(unattributed[0]));
         var agent = await RunAsync(With(new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "end_agent_session", "resume_agent_session", "wait_for_launch"], Names(agent[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "read_machine_load", "end_agent_session", "resume_agent_session", "wait_for_launch"], Names(agent[0]));
         // agent.send needs no capability, only the accepted principal: a real agent's hello offers sessions.read and usage alone.
         var readOnly = await RunAsync(With(new Conn("agent:m/s", "sessions.read")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session"], Names(readOnly[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "read_machine_load"], Names(readOnly[0]));
     }
 
     // #6401 (F05): agents message through one path, send_to_agent_session (agent.send). The legacy reply tool typed straight into a
@@ -566,7 +566,7 @@ public sealed class McpServerTests
             return Names(JsonNode.Parse((await receive.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!);
         }
         Assert.Empty(await Listed());
-        await using (Serve()) { Assert.Equal(["send_to_agent_session"], await Listed()); }
+        await using (Serve()) { Assert.Equal(["send_to_agent_session", "read_machine_load"], await Listed()); }
         await using (Serve())
         {
             for (var i = 0; i < 100 && tokens.Count < 2; i++) { await Task.Delay(50); await Listed(); }
