@@ -902,7 +902,8 @@ What agents did on this machine is written one JSON line per event to
 and files are readable by this user alone, like `agent-credentials.json`. Each line has `at`,
 `direction` (`out`, `in` or `local`), `request`, `principal` (for agent rows: `agent:<machine>/<session>`, never
 the owner), `chain`, `action`, `target`, `outcome`, `reason`, and, when the event carried text,
-`dataSha256` and `textLength`. The text itself is never written; a reason is cut at 200
+`dataSha256` and `textLength`. An `agent.send` that carries files also has `files`, their names
+(never their paths). The text itself is never written; a reason is cut at 200
 characters, every other field at 256, and the chain at 16 entries.
 Person host-CLI management actions use `person:local` with direction `local` in this same stream.
 

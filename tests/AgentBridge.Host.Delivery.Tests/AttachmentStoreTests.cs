@@ -234,6 +234,32 @@ public sealed class AttachmentStoreTests : IDisposable
         Assert.Equal(1, again!.Count);
     }
 
+    // A signed message names each file's name, size and sha256; the held file under that id must be exactly it, or the claim takes nothing.
+    [Theory]
+    [InlineData("name")]
+    [InlineData("size")]
+    [InlineData("sha256")]
+    public void A_held_file_that_is_not_the_one_a_signed_message_names_is_never_claimed_for_it(string change)
+    {
+        var start = Upload(Png(10));
+        var other = Upload(Png(12));
+        var signed = new AttachmentFacts(start.Name, start.Size, start.Sha256);
+        var wrong = change switch
+        {
+            "name" => signed with { Name = "SCREENSHOT.png" },
+            "size" => signed with { Size = 11 },
+            _ => signed with { Sha256 = Attachments.Base64Url(new byte[32]) },
+        };
+
+        var (none, problem) = store.Claim(Phone, [new AttachmentRef { Id = other.Attachment }, new AttachmentRef { Id = start.Attachment, Signed = wrong }]);
+
+        Assert.Null(none);
+        Assert.Equal($"attachment {start.Attachment[..8]} is not the file the message names; send it again", problem);
+        var (claim, ok) = store.Claim(Phone, [new AttachmentRef { Id = other.Attachment }, new AttachmentRef { Id = start.Attachment, Signed = signed }]);
+        Assert.Null(ok);
+        Assert.Equal(2, claim!.Count);
+    }
+
     [Fact]
     public void A_typed_reply_takes_its_attachments_out_of_memory_and_leaves_the_staged_copy_for_the_sweep()
     {

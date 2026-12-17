@@ -104,7 +104,7 @@ public static partial class LiteAgentSend
         var files = Files(data);
         // This local audit attempt id remains distinct from the caller's optional relay request id.
         var attempt = new AgentAuditEntry("out", Guid.NewGuid().ToString("D"), credentials.PrincipalOf(caller),
-            caller.Chain, Op, $"{machine}/{session}", "attempted");
+            caller.Chain, Op, $"{machine}/{session}", "attempted") { Files = files.Count == 0 ? null : [.. files.Select(Path.GetFileName).OfType<string>()] };
         bool written;
         try { written = appendAttempt?.Invoke(attempt, text) == true; }
         catch (Exception) { throw AuditUnavailable(); }
@@ -174,8 +174,8 @@ public static partial class LiteAgentSend
     {
         if (!data.TryGetProperty("attachments", out var list) || list.ValueKind == JsonValueKind.Null) { return []; }
         if (list.ValueKind != JsonValueKind.Array || list.GetArrayLength() > AttachmentLimits.PerReply
-            || list.EnumerateArray().Any(p => p.ValueKind != JsonValueKind.String || p.GetString() is not { Length: > 0 } path || !Path.IsPathFullyQualified(path)))
-        { throw new ArgumentException($"refused: badAttachments: attachments are at most {AttachmentLimits.PerReply} full paths to files; nothing was sent"); }
+            || list.EnumerateArray().Any(p => p.ValueKind != JsonValueKind.String || !LiteAttachments.LocalPath(p.GetString())))
+        { throw new ArgumentException($"refused: badAttachments: attachments are at most {AttachmentLimits.PerReply} full paths to files on this machine's own disks; nothing was sent"); }
         return [.. list.EnumerateArray().Select(p => p.GetString()!)];
     }
 

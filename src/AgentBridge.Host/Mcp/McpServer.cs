@@ -331,8 +331,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 if (a.ContainsKey("expects_reply") && !(a["expects_reply"] is JsonValue flag && flag.TryGetValue<bool>(out _)))
                 { throw new McpToolException("expects_reply must be a boolean."); }
                 if (a.ContainsKey("attachments") && !(a["attachments"] is JsonArray list && list.Count is > 0 and <= AttachmentLimits.PerReply
-                    && list.All(f => f is JsonValue fv && fv.TryGetValue<string>(out var path) && Path.IsPathFullyQualified(path))))
-                { throw new McpToolException($"attachments must be 1 to {AttachmentLimits.PerReply} full paths to files."); }
+                    && list.All(f => f is JsonValue fv && fv.TryGetValue<string>(out var path) && Lite.LiteAttachments.LocalPath(path))))
+                { throw new McpToolException($"attachments must be 1 to {AttachmentLimits.PerReply} full paths to files on this machine's own disks."); }
                 // Refused at send time with the host verb's own words and code (#5875), so an oversize message is never sent to wait.
                 if (a["text"] is JsonValue tv && tv.TryGetValue<string>(out var text) && text.Length > Lite.LiteAgentSend.MaxText)
                 { throw new McpToolException($"refused: textTooLong: text is over {Lite.LiteAgentSend.MaxText} characters", McpFailure.Refused); }

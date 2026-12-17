@@ -273,7 +273,7 @@ public sealed class LiteDeliver(
         var keysWent = false;
         var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = emptyBox, RequireSoftWrap = handoff,
             HandoffText = handoff ? () => safe : null,
-            Attachments = direct ? [.. files.Select(f => new AttachmentRef { Id = f.Id })] : null,
+            Attachments = direct ? [.. files.Select(f => new AttachmentRef { Id = f.Id, Signed = new(f.Name, f.Size, f.Sha256) })] : null,
             StillCurrent = handoff || byNode || stillAllowed is not null || account is not null || InputOwnership is not null && InboxReply is not null
                 ? () => Signed() && (!byNode || FromNodeId(target) == id) && (stillAllowed?.Invoke() ?? true) && !InboxNow() : null,
             KeysGoing = () =>
@@ -422,7 +422,7 @@ public sealed class LiteDeliver(
         { return Refused(LiteCodes.NotReplyTarget); }
         // Files go by reference: the inbox claims them from the store under the sender's principal, as it claims an owner's uploads.
         var mail = new ReplyRequest { Id = id, Request = body.Request, Text = Frame(body.Principal, body.Request, text), Sender = sender,
-            Attachments = files.Count == 0 ? null : [.. files.Select(f => new AttachmentRef { Id = f.Id })] };
+            Attachments = files.Count == 0 ? null : [.. files.Select(f => new AttachmentRef { Id = f.Id, Signed = new(f.Name, f.Size, f.Sha256) })] };
         // When the keeper delivers it, the prompt is this agent's (no keys go, so no arm can watch for it). Expected before custody: the inbox
         // wakes the keeper before it answers, so the prompt can show before the inbox call returns. Withdrawn if the inbox takes no custody
         // (unconfirmed is the keeper already taking it), and only by the call that added it: a retry's refusal leaves the first's custody.

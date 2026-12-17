@@ -37,6 +37,8 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.Equal(LiteKind.Queued, result.Outcome);
         var (mail, peer) = Assert.Single(routed);
         Assert.Equal(TwoFiles.Select(x => x.Id), mail.Attachments!.Select(a => a.Id));
+        // What the message signed goes with each reference, so the claim takes only the very file it names.
+        Assert.Equal(TwoFiles.Select(x => new AttachmentFacts(x.Name, x.Size, x.Sha256)), mail.Attachments!.Select(a => a.Signed));
         // The peer the sender put them under is the one the inbox claims them as.
         Assert.Equal(LiteAttachments.Peer(envelope.Body.Principal.Machine, envelope.Body.Principal.Session), peer);
         Assert.Empty(f.Typed);
@@ -71,6 +73,7 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.True(result.Typed);
         var typed = Assert.Single(f.Typed);
         Assert.Equal(TwoFiles.Select(x => x.Id), typed.Attachments!.Select(a => a.Id));
+        Assert.Equal(TwoFiles.Select(x => new AttachmentFacts(x.Name, x.Size, x.Sha256)), typed.Attachments!.Select(a => a.Signed));
         // Idle only: nothing queued behind a working agent. Claude's goes through the fenced handoff, @path mentions and all, into a
         // positively empty box (#7670 review).
         Assert.Equal(agent == AgentKind.Claude, typed.HandoffText is not null);

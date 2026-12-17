@@ -308,6 +308,22 @@ public sealed class LiteAgentSendTests : IDisposable
             entry.GetProperty("dataSha256").GetString());
         Assert.DoesNotContain(text, entry.GetRawText());
         Assert.DoesNotContain(text, entries[1].GetRawText());
+        Assert.False(entry.TryGetProperty("files", out _));
+    }
+
+    [Fact]
+    public async Task A_send_with_files_audits_their_names_and_never_their_paths()
+    {
+        var folder = Path.Combine(root, "private-folder");
+        var reply = Assert.IsType<LiteSendReply>(await Send(hello, JsonSerializer.Serialize(new
+        {
+            machine = Device, session = Sess, text = "see these", attachments = new[] { Path.Combine(folder, "notes.txt"), Path.Combine(folder, "shot.png") },
+        })));
+
+        Assert.Equal("delivered", reply.Outcome);
+        var entry = AuditLines()[0];
+        Assert.Equal(["notes.txt", "shot.png"], entry.GetProperty("files").EnumerateArray().Select(f => f.GetString()));
+        Assert.DoesNotContain("private-folder", entry.GetRawText());
     }
 
     [Theory]

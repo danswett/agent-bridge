@@ -178,6 +178,30 @@ public partial class AgentLiteSenderTests
     public void A_malformed_file_list_is_unreadable(string list) =>
         Assert.Null(LiteAttachments.Read(JsonDocument.Parse($$"""{"attachments":{{list}}}""").RootElement));
 
+    // A share or a device is never opened for a file an agent names: the host would reach out as the person, or read a device.
+    [Theory]
+    [InlineData(@"\\server\share\a.txt")]
+    [InlineData(@"\\?\C:\a.txt")]
+    [InlineData(@"\\.\PhysicalDrive0")]
+    [InlineData("//server/share/a.txt")]
+    [InlineData(@"\/server\share\a.txt")]
+    public async Task A_share_or_device_path_is_refused_before_anything_is_opened_or_sent(string path)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var r = new Rig();
+        using var files = new Files();
+        var deliver = new FileDeliver(new LiteDelivery(true, null));
+        ReceivingSelf(r, deliver);
+
+        var result = await WithFiles(r, files).SendAsync(Caller, new LiteSendInput(Self, "agent-b2", "hi") { Files = [path] }, default);
+
+        Assert.Equal(LiteKind.Refused, result.Kind);
+        Assert.Contains("this machine's own disks", result.Code);
+        Assert.Equal(0, r.Link.Opened);
+        Assert.Equal(0, files.Store.Count);
+        Assert.True(LiteAttachments.LocalPath(@"C:\a.txt"));
+    }
+
     [Fact]
     public void Files_bind_unambiguously_and_none_bind_the_text_alone()
     {

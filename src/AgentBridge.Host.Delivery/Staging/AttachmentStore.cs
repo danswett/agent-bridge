@@ -398,6 +398,9 @@ public sealed partial class AttachmentStore : IDisposable
                 if (h.Failed is { } failed) { return (null, $"attachment {Short(r.Id)} could not be fetched: {failed}"); }
                 if (!h.Complete) { return (null, $"attachment {Short(r.Id)} has not finished arriving; send it again"); }
                 if (h.Claimed) { return (null, $"attachment {Short(r.Id)} is being sent with another reply"); }
+                if (r.Signed is { } s && (s.Size != h.Start.Size || !string.Equals(s.Name, h.Start.Name, StringComparison.Ordinal)
+                    || !string.Equals(s.Sha256, h.Start.Sha256, StringComparison.Ordinal)))
+                { return (null, $"attachment {Short(r.Id)} is not the file the message names; send it again"); }
                 taken.Add(h);
             }
             foreach (var h in taken) { h.Claimed = true; }

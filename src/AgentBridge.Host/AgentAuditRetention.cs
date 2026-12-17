@@ -19,7 +19,7 @@ public sealed partial class AgentAuditLog
 
     static bool Known(JsonObject row) => row.All(p => p.Key is "at" or "direction" or "request" or "principal" or "chain" or
         "action" or "target" or "outcome" or "reason" or "dataSha256" or "textLength" or "v" or "previousSha256" or
-        "previousTailIncomplete" or "gate" or "grant" or "roleAuthorization" or "coverage") &&
+        "previousTailIncomplete" or "gate" or "grant" or "roleAuthorization" or "coverage" or "files") &&
         (row["previousTailIncomplete"] is null || row["previousTailIncomplete"] is JsonValue marker &&
             marker.TryGetValue<bool>(out var incomplete) && !incomplete) &&
         (row["coverage"] is not JsonObject proof || proof.All(p => p.Key is "root" or "sourceSha256" or "previousSha256" or "mac"));
