@@ -41,6 +41,14 @@ test('a turn whose prompt is not a record is refused, never read as one with no 
   assert.equal(readTurn({ id: 't', at: AT, unreadable: true }).prompt, null);
 });
 
+// #8288 row 16: a headless session's running turn says so; only true counts, and a finished turn carries nothing.
+test('a running turn is read as running, and any other value as finished', () => {
+  assert.equal(readTurn({ id: 't', at: AT, running: true, parts: [] }).running, true);
+  for (const running of [undefined, null, false, 'true', 1]) {
+    assert.equal('running' in readTurn({ id: 't', at: AT, running, parts: [] }), false, JSON.stringify(running));
+  }
+});
+
 test('a turn the host refused is left out of its page and the turns around it are kept', () => {
   const page = readHistoryResult({ turns: [{ id: 'a', at: AT }, { id: 'b', at: AT, prompt: { text: 'x', from: 7 } }, { id: 'c', at: AT }], start: { at: AT } });
   assert.deepEqual(page.turns.map((t) => t.id), ['a', 'c']);

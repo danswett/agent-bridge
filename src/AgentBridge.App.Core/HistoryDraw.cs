@@ -51,6 +51,8 @@ public static class HistoryDraw
     public const string NoHistory = "Earlier messages aren't available from this machine";
     public const string Unreadable = "A turn here couldn't be read";
     public const string CutShort = "Cut short · see the machine";
+    // A headless session's turn its keeper still runs (#8288 row 16), as the PWA says it.
+    public const string Running = "Still running · more may follow";
 
     // The live turn is drawn by the card, not twice. Prompt matching is only for older hosts
     // without turn ids: repeated or budget-shortened prompts cannot identify a turn (#2144).
@@ -107,14 +109,16 @@ public static class HistoryDraw
         }
         // A prompt has no time of its own and takes its turn's; a reply takes its first part's.
         var times = new HistoryTimes(turn.Prompt is null || turn.At == default ? null : clock.Stamp(turn.At), replyAt is { } at ? clock.Stamp(at) : null);
-        if (PromptOrigin.OfHistory(turn.Prompt, kind: turn.Kind, machineNameOf: machineNameOf) is not { } origin) { return new(turn.Id, null, turn.Prompt?.Text is { } said ? DeliveryEnvelope.ForDisplay(said) : null, blocks, cut ? CutShort : null, times) { Items = items }; }
+        if (PromptOrigin.OfHistory(turn.Prompt, kind: turn.Kind, machineNameOf: machineNameOf) is not { } origin) { return new(turn.Id, null, turn.Prompt?.Text is { } said ? DeliveryEnvelope.ForDisplay(said) : null, blocks, Note(turn, cut), times) { Items = items }; }
         if (kept is null || !kept.TryGetValue(turn.Id, out var disclosure) || disclosure.Origin.Text != origin.Text || disclosure.Origin.Label != origin.Label)
         {
             disclosure = new HistoryDisclosure(origin);
             if (kept is not null) { kept[turn.Id] = disclosure; }
         }
-        return new(turn.Id, disclosure, null, blocks, cut ? CutShort : null, times) { Items = items };
+        return new(turn.Id, disclosure, null, blocks, Note(turn, cut), times) { Items = items };
     }
+
+    static string? Note(HistoryTurn turn, bool cut) => cut ? CutShort : turn.Running == true ? Running : null;
 
     // The one meta line above the stored turns: what the history holds, or why it holds nothing.
     // Turns held are always drawn, so a machine that has gone offline still shows what the store has.
