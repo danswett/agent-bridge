@@ -8,7 +8,7 @@ namespace AgentBridge.Quality.Tests;
 public sealed class MergeStepTests : IDisposable
 {
     const string Head = "1111111111111111111111111111111111111111", Main = "abcdefabcdefabcdefabcdefabcdefabcdefabcd", Commit = "cccccccccccccccccccccccccccccccccccccccc";
-    const string Generation = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", Judged = Main + " SUCCESS " + Generation;
+    const string Generation = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", Poster = "agent-bridge-merge-rule", Judged = Main + " SUCCESS " + Generation;
     const string Named = "- #7 is green by the merge rule but was not merged at " + Head + ": ";
     static readonly string Root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
     readonly string summary = Path.GetTempFileName(), outputs = Path.GetTempFileName();
@@ -16,15 +16,25 @@ public sealed class MergeStepTests : IDisposable
 
     public void Dispose() { File.Delete(summary); File.Delete(outputs); }
 
+    // GitHub's whole answer to the final read, as gh hands it over unfiltered: main's commit, and its checkpoint's state,
+    // generation and creator. now is "commit state generation"; a null poster is a checkpoint with no creator.
+    static string MainNow(string now, string? poster)
+    {
+        var parts = now.Split(' ');
+        var checkpoint = parts.Length < 3 ? null : new JsonObject { ["state"] = parts[1], ["description"] = parts[2], ["creator"] = poster is null ? null : new JsonObject { ["login"] = poster } };
+        return new JsonObject { ["data"] = new JsonObject { ["repository"] = new JsonObject { ["main"] = new JsonObject { ["target"] =
+            new JsonObject { ["oid"] = parts[0], ["status"] = parts.Length < 2 ? null : new JsonObject { ["context"] = checkpoint } } } } } }.ToJsonString();
+    }
+
     // Calls names what gh was asked after the budget, the list and the snapshot; a kind in failing is refused with error.
     (int Exit, string Calls, string Log, string Summary) Run(Action<JsonNode>? change = null, string mainNow = Judged, string failing = "",
-        string error = "GraphQL: refused", string? snapshotMain = Main, int points = 5000)
+        string error = "GraphQL: refused", string? snapshotMain = Main, int points = 5000, string? poster = Poster, string? mainRaw = null)
     {
         var pr = JsonNode.Parse(File.ReadAllText(Path.Combine(Root, "tests", "AgentBridge.Quality.Tests", "Fixtures", "arm-check-clear.json")))!;
         pr["id"] = "PR_x"; pr["mergeStateStatus"] = "CLEAN"; pr["autoMergeRequest"] = null;
         pr["commits"]!["nodes"]![0]!["commit"]!["status"]!["contexts"]!.AsArray().First(s => (string?)s!["context"] == "merge-rule")!["targetUrl"] = "https://run/1?generation=" + Generation[..16];
         change?.Invoke(pr);
-        var checkpoint = new JsonObject { ["state"] = "SUCCESS", ["description"] = Generation, ["creator"] = new JsonObject { ["login"] = "agent-bridge-merge-rule" } };
+        var checkpoint = new JsonObject { ["state"] = "SUCCESS", ["description"] = Generation, ["creator"] = new JsonObject { ["login"] = Poster } };
         var snapshot = new JsonObject { ["data"] = new JsonObject { ["repository"] = new JsonObject { ["pullRequest"] = pr,
             ["main"] = new JsonObject { ["target"] = new JsonObject { ["oid"] = snapshotMain, ["status"] = new JsonObject { ["context"] = checkpoint } } } } } }.ToJsonString();
         (int, string, string) Gh(IReadOnlyList<string> args)
@@ -34,7 +44,7 @@ public sealed class MergeStepTests : IDisposable
                 : all.Contains("mergePullRequest(") ? "merge" : all.Contains("disablePullRequestAutoMerge") ? "disable" : all.Contains("refs/heads/main") ? "main" : "other";
             made.Add(kind + " " + all);
             if (failing.Split(' ').Contains(kind)) return (1, "", error);
-            return (0, kind switch { "budget" => $"{points}\n", "list" => "7\n", "snapshot" => snapshot, "main" => mainNow + "\n", "merge" => Commit + "\n",
+            return (0, kind switch { "budget" => $"{points}\n", "list" => "7\n", "snapshot" => snapshot, "main" => (mainRaw ?? MainNow(mainNow, poster)) + "\n", "merge" => Commit + "\n",
                 "files" => """{"src/AgentBridge.Fleet/Launch.cs":"src/AgentBridge.Fleet/Old.cs"}""" + "\n", _ => "" }, "");
         }
         made.Clear();
@@ -76,6 +86,43 @@ public sealed class MergeStepTests : IDisposable
         Assert.Equal((exit, calls), (run.Exit, run.Calls));
         Assert.Contains(logged, run.Log, StringComparison.Ordinal);
         Assert.Equal(calls.EndsWith("merge", StringComparison.Ordinal), run.Log.Contains("#7 merged", StringComparison.Ordinal));
+    }
+
+    // Review, Dec 17 (P1). Arm-check said yes on the status poster's generation (the snapshot's checkpoint is its own). The
+    // evaluator then recorded a newer generation on main, and another status writer posted the old one back under the same
+    // context: the final read sees the judged commit, state and generation, from someone else. No merge, and it is named.
+    [Theory]
+    [InlineData("PENDING", "some-other-app")]
+    [InlineData("SUCCESS", "github-actions")]
+    [InlineData("SUCCESS", "agent-bridge-merge-rule[bot]")]
+    [InlineData("SUCCESS", "")]
+    [InlineData("PENDING", null)]
+    public void A_checkpoint_the_status_poster_did_not_post_never_merges_whatever_it_names(string state, string? poster)
+    {
+        Assert.Equal(Poster, MergeRuleConfig.Load(Path.Combine(Root, "quality", "merge-rule.yml")).StatusPoster);
+        var run = Run(mainNow: $"{Main} {state} {Generation}", poster: poster);
+
+        Assert.Equal((0, "main"), (run.Exit, run.Calls));
+        Assert.Contains($"::warning::#7 not merged at {Head}: main's checkpoint was not posted by the merge rule's status poster\n", run.Log, StringComparison.Ordinal);
+        Assert.Equal(Named + "main's merge-rule-generation checkpoint was not posted by the merge rule's status poster\n", run.Summary);
+        Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
+    }
+
+    // The final read is GitHub's whole answer, creator asked for, judged here and never by a filter: an answer that is not
+    // JSON, or lacks main, fails the run as an unreadable main does.
+    [Theory]
+    [InlineData("abcdefabcdefabcdefabcdefabcdefabcdefabcd SUCCESS 0123")]
+    [InlineData("""{"data":{"repository":{"main":null}}}""")]
+    [InlineData("""{"data":{"repository":{}}}""")]
+    public void The_final_read_asks_for_the_creator_unfiltered_and_an_answer_it_cannot_parse_fails_the_run(string raw)
+    {
+        var run = Run(mainRaw: raw);
+
+        Assert.Equal((1, "main"), (run.Exit, run.Calls));
+        Assert.Contains("main unreadable", run.Log, StringComparison.Ordinal);
+        var read = Assert.Single(made, m => m.StartsWith("main ", StringComparison.Ordinal));
+        Assert.DoesNotContain("--jq", read, StringComparison.Ordinal);
+        Assert.Contains("""main: ref(qualifiedName: "refs/heads/main") { target { oid ... on Commit { status { context(name: "merge-rule-generation") { state description creator { login } } } } } }""", read, StringComparison.Ordinal);
     }
 
     // The merge is one call, pinned to the head arm-check judged; what a later step needs to carry the checkpoint is handed on.
