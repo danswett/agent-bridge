@@ -20,7 +20,7 @@ function setup(options = {}) {
   const changed = (rec, machine = M) => ({ t: 'registry-changed', machine, online: true, record: rec });
   const known = (...ids) => ({ t: 'registry', known: ids.map((machine) => ({ machine, name: 'k', online: false })) });
   const only = () => { const s = view.snapshot(); assert.equal(s.length, 1); return s[0]; };
-  return { view, advance, record, part, changed, known, only };
+  return { view, clock, advance, record, part, changed, known, only };
 }
 
 test('within an epoch a lower seq is refused and an equal one accepted; a new epoch needs a later at', () => {
@@ -28,7 +28,8 @@ test('within an epoch a lower seq is refused and an equal one accepted; a new ep
   view.applyGet([part(record({ seq: 5 })), known()]);
   view.applyChanged(changed(record({ seq: 4 })));
   assert.equal(only().record.seq, 5);
-  view.applyChanged(changed(record({ seq: 5 })));
+  view.applyChanged(changed({ ...record({ seq: 5 }), truncated: true }));
+  assert.equal(only().record.truncated, true);
   view.applyChanged(changed(record({ seq: 6 })));
   assert.equal(only().record.seq, 6);
 
@@ -121,9 +122,31 @@ test('a record is verified only when the verifier says so and one it refuses is 
   const yes = setup({ verify: () => true });
   yes.view.applyChanged(yes.changed(yes.record()));
   assert.equal(yes.only().verified, true);
-  const no = setup({ verify: () => false });
-  no.view.applyChanged(no.changed(no.record()));
-  assert.deepEqual(no.view.snapshot(), []);
+  for (const verify of [() => false, async () => true, () => 1]) {
+    const no = setup({ verify });
+    no.view.applyChanged(no.changed(no.record()));
+    assert.deepEqual(no.view.snapshot(), []);
+  }
+});
+
+test('a held record is frozen, so a reader of a snapshot cannot change the cached copy', () => {
+  const { view, record, changed, only } = setup();
+  view.applyChanged(changed({ ...record(), sessions: [{ id: 's1', state: 'idle' }] }));
+  const held = only().record;
+  assert.throws(() => { held.sessions[0].state = 'working'; }, TypeError);
+  assert.throws(() => { held.sessions.push({}); }, TypeError);
+  assert.equal(only().record.sessions[0].state, 'idle');
+});
+
+test('a time without an offset is UTC as in the C#, extra fraction digits are cut, and other formats are refused', () => {
+  const { view, record, changed, only } = setup();
+  const iso = new Date(T0).toISOString();
+  view.applyChanged(changed({ ...record({ seq: 1 }), at: iso.slice(0, 19) }));
+  assert.equal(only().live, true);
+  view.applyChanged(changed({ ...record({ seq: 2 }), at: `${iso.slice(0, 19)}.1234567+00:00` }));
+  assert.equal(only().record.seq, 2);
+  view.applyChanged(changed({ ...record({ seq: 3 }), at: new Date(T0).toUTCString() }));
+  assert.equal(only().record.seq, 2);
 });
 
 test('a record whose sessions are missing or not a list is refused, so no row reads a count from it', () => {
@@ -139,6 +162,16 @@ test('the next expiry is when a live copy goes stale, then when a cached one is 
   advance(50_001);
   assert.equal(view.snapshot()[0].live, false);
   assert.equal(view.nextExpiry(), 24 * 3600_000 - 50_001);
+});
+
+test('a wall clock set back wakes the view when a copy dated ahead of it is back in the window', () => {
+  const { view, clock, record, changed, only } = setup();
+  view.applyChanged(changed(record()));
+  clock.wall -= 90_000;
+  assert.equal(only().live, false);
+  assert.equal(view.nextExpiry(), 30_000);
+  clock.wall += 30_000;
+  assert.equal(only().live, true);
 });
 
 test('offline keeps every copy but none live, and clear forgets them all', () => {
