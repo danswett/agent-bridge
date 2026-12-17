@@ -81,17 +81,43 @@ public sealed class RecordFramesTests
         Assert.Equal(2, (await Ask(person, Put([9], 1))).GetProperty("version").GetInt64());
     }
 
-    [Theory]
-    [InlineData("off")]
-    [InlineData("observe")]
-    public async Task Records_stay_dark_without_enforce_even_for_a_rostered_person(string mode)
+    [Fact]
+    public async Task Records_stay_dark_when_the_relay_keeps_no_device_roster()
     {
-        await using var relay = await TestRelay.StartAsync(o => o.Roster.Backend = mode == "off" ? "off" : "memory");
-        var w = new World { AccountId = "1" };
-        w.Genesis();
-        await relay.App.Services.GetRequiredService<DeviceRoster>().AppendAsync("1", [w.Entry("G").Canonical()]);
+        await using var relay = await TestRelay.StartAsync(o => o.Roster.Backend = "off");
         var person = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "phone", "phone", Key("G"));
         foreach (var m in new[] { Get(), Put() }) { Assert.Equal("needs-device-approval", (await Ask(person, m)).GetProperty("error").GetString()); }
+    }
+
+    // Phase 1 (#759) is grantless: before the roster is enforced, any of the account's own person
+    // sockets uses its sealed records, rostered or not, and no other account's; host and test
+    // sockets never do. Enforcing the roster then shuts out the unapproved person device.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Before_enforce_the_accounts_own_people_share_records_and_enforce_closes_them_to_unapproved_devices(bool rostered)
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var w = new World { AccountId = "1" };
+        w.Genesis();
+        var roster = relay.App.Services.GetRequiredService<DeviceRoster>();
+        if (rostered) { await roster.AppendAsync("1", [w.Entry("G").Canonical()]); }
+        var phone = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "phone", "phone", Key("G"));
+        var pwa = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "pwa", "pwa", Key("X"));
+        Assert.Equal(1, (await Ask(phone, Put())).GetProperty("version").GetInt64());
+        Assert.Equal(new byte[] { 0, 255, 128 }, (await Ask(pwa, Get())).GetProperty("body").GetBytesFromBase64());
+        Assert.Equal(2, (await Ask(pwa, Put([7], 1))).GetProperty("version").GetInt64());
+        var other = await relay.ConnectAsync(relay.TokenFor(2, "other"), "phone", "phone", Key("G"));
+        Assert.Equal("not-found", (await Ask(other, Get())).GetProperty("error").GetString());
+        foreach (var kind in new[] { "host", "test" })
+        {
+            var device = await relay.ConnectAsync(relay.TokenFor(1, "octo"), kind, kind, Key("H"));
+            Assert.Equal("needs-device-approval", (await Ask(device, Get())).GetProperty("error").GetString());
+        }
+        if (!rostered) { return; }
+        Assert.True(await roster.EnforceAsync("1", w.Id("G")));
+        Assert.Equal(new byte[] { 7 }, (await Ask(phone, Get())).GetProperty("body").GetBytesFromBase64());
+        foreach (var m in new[] { Get(), Put([8], 2) }) { Assert.Equal("needs-device-approval", (await Ask(pwa, m)).GetProperty("error").GetString()); }
     }
 
     [Fact]

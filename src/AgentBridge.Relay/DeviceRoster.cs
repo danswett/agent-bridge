@@ -326,6 +326,28 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
         return verifier;
     }
 
+    // Phase 1 of order roaming (#759) is grantless: until the account's device roster is enforced,
+    // the account's own person sockets (the caller checks the kind) use its sealed records. Once it
+    // is enforced, only an approved person device does. A malformed roster admits nobody.
+    internal async Task<bool> AdmitOwnerRecordsAsync(string accountId, string deviceId, CancellationToken ct)
+    {
+        if (store is null) { return false; }
+        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            timeout.CancelAfter(o.Roster.StoreTimeout);
+            try
+            {
+                if (Decode(await store.ReadAsync(NameOf(accountId), timeout.Token)) is not { Mode: Enforce }) { return true; }
+            }
+            catch (Exception e) when (e is JsonException or InvalidOperationException)
+            {
+                log.LogWarning("Account record admission refused: invalid-roster");
+                return false;
+            }
+        }
+        return await ((IRecordAdmission)this).AdmitAsync(accountId, deviceId, ct);
+    }
+
     async Task<bool> IRecordAdmission.AdmitAsync(string accountId, string deviceId, CancellationToken ct)
     {
         if (store is null) { return false; }

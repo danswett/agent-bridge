@@ -11,6 +11,12 @@ code and no key code.** The worked examples are [vectors/order-records.json](vec
 
 The relay sees ciphertext, a size, a version and a time, nothing else. Hosts never hold the key.
 
+**Phase 1 admission (grantless, Dec 16, 2026).** Until the account's device roster is in Enforce
+mode, the relay lets any person socket (app, PWA, phone) signed in to the account read and write that
+account's records; hosts and other kinds are still refused, and one account never reaches another's.
+The records stay sealed end to end. Once the roster is enforced the strict check (an approved person
+device) applies with no other change; a roster the relay cannot read refuses.
+
 ## 1. Records
 
 | Kind | Id | Holds | Written |
