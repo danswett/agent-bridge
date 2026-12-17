@@ -208,6 +208,20 @@ this slice and slices 2-3 on main, a sweep re-tags every success, the Chief turn
 the CI lane records that main's CI stayed green on the step's first merges, then `FLEET_MERGERULE` and
 `MERGE_RULE_HEAD_LOCK` unset.
 
+Carrying the checkpoint (S-A; Engineering, Dec 17: "S-A carries under conditions 2 to 5, i.e. exactly when a sweep would
+record the same generation, and the status says carried."). A squash onto main M makes commit C with no checkpoint, so
+until a sweep recorded one nothing else merged, and with head locks no writer would. The generation hashes main's CI
+evidence, not its head, so a merge alone does not change it. The merge job therefore records it on C at once
+(`merge-rule --sha C --carry M,PR,GENERATION --post`), with the merge-rule App's token (statuses write only), when: C's
+only parent is M and C is still main's head; the pull request touched no rule input (`sensitive_paths` and the
+catalog's `global_triggers`, one definition, `RuleInputs`); main's evidence, read again after the merge as a sweep reads
+it, hashes to the same generation; and M's checkpoint, by the status poster, names it. The status is `pending`, its
+description the bare generation (what arm-check and every writer match), and its target_url says
+`carried-from=M&pr=N&generation=`. It is never a verdict on main's CI: when main's CI says something new the
+generation changes, nothing more is carried, and the sweep that follows records the new one and replaces the carried
+status. The same run then judges the next candidate against C, at most 5 merges, stopping at the first merge it could
+not carry. Residual 2 does not add up over a run: each merge follows the carry's re-read of main's evidence by seconds.
+
 ## Code slice and activation boundary
 
 The safe implementation is not a concurrency-expression-only edit. Moving the
