@@ -85,10 +85,15 @@ public static partial class AgentWords
         : "the machine couldn't install it";
 
     // What a setup, repair or removal left, said on its row.
+    public const string McpConsent = "Register the packaged slipgates MCP server in Copilot CLI and Agency's shared user-wide MCP config. Its tools can read sessions across your workspaces. Any prior config is backed up; an exact owned agent-bridge entry is migrated. Start a new agent session to load the tools. No trust prompt is accepted automatically.";
+    public static string McpNotice(AgentMcpRegistrationNotice? notice) => notice is null ? ""
+        : $" {(notice.Migrated ? "Migrated agent-bridge to slipgates" : "Registered slipgates")} MCP in {notice.ConfigPath}."
+            + (notice.BackupPath is { } backup ? $" Prior config backup: {backup}." : " New config.");
+
     public static string SetupResult(bool remove, string? verb, AgentSetupResult result) => result.Completed
         ? remove ? "Removed · sessions already running keep their hooks until they end"
-            : $"{(verb == "Repair" ? "Repaired" : "Set up")} · {(result.RestartRequired ? "restart the bridge, then start a new session to check it" : "start a new session to check it")}" + RetiredNote(result.Detail)
-        : SetupFailed(remove, verb, result.Detail);
+            : $"{(verb == "Repair" ? "Repaired" : "Set up")} · {(result.RestartRequired ? "restart the bridge, then start a new session to check it" : "start a new session to check it")}" + RetiredNote(result.Detail) + McpNotice(result.McpRegistration)
+        : SetupFailed(remove, verb, result.Detail) + McpNotice(result.McpRegistration);
 
     // A press the app refused because this bridge predates agent setup.
     public static string SetupUnsupported(bool remove, string? verb) =>

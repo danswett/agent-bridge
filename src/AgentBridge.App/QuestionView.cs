@@ -209,15 +209,15 @@ public sealed class QuestionView : StackPanel
             timer = DispatcherQueue.CreateTimer();
             timer.Interval = EscapedApprovalView.ConfirmDelay;
             timer.IsRepeating = false;
-            timer.Tick += (_, _) =>
+            timer.Tick += UiCallbacks.Ticks((_, _) =>
             {
                 confirm.IsEnabled = true;
                 announce.Text = EscapedApprovalView.Available;
                 announce.Visibility = Visibility.Visible;
                 // A live region's new text is read only when the change is raised (#836 review), as
                 // LaunchView's Announce does, once the text is laid out.
-                DispatcherQueue.TryEnqueue(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(announce)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
-            };
+                DispatcherQueue.TryEnqueueGuarded(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(announce)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
+            });
             timer.Start();
         }
         void Look() { if (scroll.ScrollableHeight <= 0 || scroll.VerticalOffset >= scroll.ScrollableHeight - 1) { Seen(); } }

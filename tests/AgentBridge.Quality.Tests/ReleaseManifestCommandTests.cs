@@ -7,14 +7,14 @@ namespace AgentBridge.Quality.Tests;
 public sealed class ReleaseManifestCommandTests : IDisposable
 {
     const string Repository = "danswett/agent-bridge";
-    const string Fixture = """
+    internal const string Fixture = """
         {"tag_name":"v0.1.600","draft":false,"prerelease":true,"published_at":"2026-11-06T12:30:00Z",
         "html_url":"https://github.com/danswett/agent-bridge/releases/tag/v0.1.600","assets":[
         {"name":"Slipgates-win-Setup.exe","state":"uploaded","size":123,"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","browser_download_url":"https://github.com/danswett/agent-bridge/releases/download/v0.1.600/Slipgates-win-Setup.exe"},
         {"name":"Slipgates-win-arm64-Setup.exe","state":"uploaded","size":456,"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","browser_download_url":"https://github.com/danswett/agent-bridge/releases/download/v0.1.600/Slipgates-win-arm64-Setup.exe"},
         {"name":"RELEASES"},null,42]}
         """;
-    const string Golden = """
+    internal const string Golden = """
         {
           "schemaVersion": 1,
           "channel": "beta",

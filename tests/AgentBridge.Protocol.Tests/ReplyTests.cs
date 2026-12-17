@@ -77,7 +77,8 @@ public class ReplyTests
         var withFiles = JsonSerializer.Deserialize<ReplyRequest>($$"""{"id":"s1","request":"r","attachments":[{"id":"{{A}}","via":"blob"}]}""", ProtocolJson.Options)!;
         Assert.Equal(A, Assert.Single(withFiles.Attachments!).Id);
         Assert.Equal("""{"outcome":"busy","reason":"x"}""", JsonSerializer.Serialize(new ReplyResult(AnswerOutcome.Busy, "x"), ProtocolJson.Options));
-        Assert.Equal(AnswerOutcome.Unconfirmed, JsonSerializer.Deserialize<ReplyResult>("""{"outcome":"queued"}""", ProtocolJson.Options)!.Outcome);
+        Assert.Equal(AnswerOutcome.Queued, JsonSerializer.Deserialize<ReplyResult>("""{"outcome":"queued"}""", ProtocolJson.Options)!.Outcome);
+        Assert.Equal(AnswerOutcome.Unconfirmed, JsonSerializer.Deserialize<ReplyResult>("""{"outcome":"future"}""", ProtocolJson.Options)!.Outcome);
     }
 
     [Fact]
@@ -87,13 +88,14 @@ public class ReplyTests
         Assert.Equal(JsonSerializer.Serialize(request, ProtocolJson.Options),
             JsonSerializer.Serialize(request with
             {
-                RequireIdle = true, StillCurrent = () => false,
+                RequireIdle = true, StillCurrent = () => false, OwnerWaiting = () => true,
                 ClearAuthorization = new(new object(), () => false), ClearDraftFromScreen = true,
             }, ProtocolJson.Options));
         var read = JsonSerializer.Deserialize<ReplyRequest>(
-            """{"id":"s1","request":"r","text":"go on","requireIdle":true,"stillCurrent":{"forged":true},"clearAuthorization":{"owner":"forged","current":true},"clearDraftFromScreen":true}""", ProtocolJson.Options)!;
+            """{"id":"s1","request":"r","text":"go on","requireIdle":true,"stillCurrent":{"forged":true},"ownerWaiting":{"forged":true},"clearAuthorization":{"owner":"forged","current":true},"clearDraftFromScreen":true}""", ProtocolJson.Options)!;
         Assert.False(read.RequireIdle);
         Assert.Null(read.StillCurrent);
+        Assert.Null(read.OwnerWaiting);
         Assert.Null(read.ClearAuthorization);
         Assert.False(read.ClearDraftFromScreen);
     }

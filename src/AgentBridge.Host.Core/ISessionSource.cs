@@ -100,6 +100,7 @@ public interface ISessionSource : IAsyncDisposable
     // ending it failed. A session that has gone is removed as usual; a source that cannot
     // show it does nothing.
     Task SetEndingAsync(string id, bool ending) => Task.CompletedTask;
+    Task DisplayTitleChangedAsync(string id) => throw new NotSupportedException("display titles are not available");
 
     // Host-owned recovery state, conditional on the same auth failure. A new generation
     // takes ownership; callbacks from an older flow cannot overwrite it or clear attention.
@@ -115,6 +116,11 @@ public interface ISessionSource : IAsyncDisposable
     // tells it from a later process given the same id before the next discovery pass
     // notices. Null when the session has gone or the source cannot say.
     SessionProcess? ProcessOf(string id) => null;
+
+    // Convert to headless: why a Copilot runtime other than console (grown with its relaunch wrapper or child) may hold session id, read
+    // afresh from every lock and command line rather than from the one process discovery shows; null when none does. A source that cannot
+    // say fails closed.
+    string? OtherHolder(string id, ISet<SessionProcess> console) => "holders-unknown";
 }
 
 public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt);

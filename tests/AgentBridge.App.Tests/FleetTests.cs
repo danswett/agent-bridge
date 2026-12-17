@@ -126,6 +126,25 @@ public sealed class FleetTests : IAsyncLifetime
         return TestUi.Read(() => main.MachineUpdates.Single());
     }
 
+    // R9 (role-ids.md): once the link is up the app reads the account's role seats, and a session holding one is listed
+    // in the role's place: here a pin the role kept from a predecessor.
+    [Fact]
+    public async Task A_session_holding_a_roles_seat_takes_the_roles_place()
+    {
+        const string role = "0f9c2b0e-7d1a-4c55-9a3e-1b2c3d4e5f60";
+        var successor = Guid.NewGuid().ToString();
+        remoteHost.Sessions.Add(Make.Session(successor, updated: Make.T0));
+        TestUi.Read(() => { main.Order.SetPinned(SessionOrder.KeyOf(RoleSeats.RoleHost, role), true); return 0; });
+        link.Seats = JsonDocument.Parse($$"""[{ "roleId": "{{role}}", "binding": { "state": "active", "holderSessionId": "{{successor}}" } }]""").RootElement;
+        await BothMachinesAsync();
+        await Wait.UntilAsync(() =>
+        {
+            clock.Advance(Fleet.SeatsDelay);
+            return TestUi.Read(() => main.Order.IsPinned(SessionOrder.KeyOf("remote-id", successor)));
+        }, "the successor in its role's pin");
+        Assert.False(TestUi.Read(() => main.Order.IsPinned(SessionOrder.KeyOf("remote-id", "there"))));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -413,6 +432,68 @@ public sealed class FleetTests : IAsyncLifetime
             Assert.Equal(["there", "here"], main.Sessions.Select(c => c.Id));
             return true;
         });
+    }
+
+    [Theory]
+    [InlineData(false, "ungrouped")]
+    [InlineData(false, "grouped")]
+    [InlineData(false, "pinned")]
+    [InlineData(true, "ungrouped")]
+    [InlineData(true, "grouped")]
+    [InlineData(true, "pinned")]
+    public async Task The_Needs_you_filter_excludes_offline_questions_unless_the_row_was_already_shown(bool alreadyShown, string placement)
+    {
+        await BothMachinesAsync();
+        ui.Post(() =>
+        {
+            if (placement != "ungrouped")
+            {
+                var group = main.CreateGroup("Work");
+                main.MoveToGroup(Card("there")!, group);
+                main.SetGroupCollapsed(group, true);
+            }
+            if (placement == "pinned") { main.SetPinned(Card("there")!, true); }
+            main.NeedsYouFilter = alreadyShown;
+        });
+        await GoneAsync();
+
+        TestUi.Read(() =>
+        {
+            Assert.NotNull(Card("there")!.Session.Question);
+            Assert.False(Remote().Current);
+            Assert.Equal(0, main.Waiting);
+            main.NeedsYouFilter = true;
+            Assert.Equal(alreadyShown ? new[] { "there" } : [], main.Sessions.Select(c => c.Id));
+            main.NeedsYouFilter = false;
+            main.NeedsYouFilter = true;
+            Assert.Empty(main.Sessions);
+            Assert.Empty(main.TrailingGroupHeaders);
+            return true;
+        });
+        Return();
+        await Wait.UntilAsync(() => Remote().Current && TestUi.Read(() => main.Sessions.Any(c => c.Id == "there")), "the returned machine's confirmed question passing the filter");
+        Assert.Equal(["there"], TestUi.Read(() => main.Sessions.Select(c => c.Id).ToArray()));
+    }
+
+    [Fact]
+    public async Task The_filter_admits_a_returned_machines_question_when_its_snapshot_finished_while_presence_was_offline()
+    {
+        await BothMachinesAsync();
+        await GoneAsync();
+        TestUi.Read(() =>
+        {
+            main.NeedsYouFilter = true;
+            var remote = Remote();
+            remote.Host.Sessions.BeginSnapshot();
+            remote.Host.Sessions.Upsert(remote.Host.Sessions.All.Single());
+            remote.Host.Sessions.EndSnapshot();
+            Assert.False(remote.Current);
+            Assert.Empty(main.Sessions);
+            return true;
+        });
+        Return();
+        await Wait.UntilAsync(() => Remote().Current, "the confirmed machine returning to presence");
+        Assert.Equal(["there"], TestUi.Read(() => main.Sessions.Select(c => c.Id).ToArray()));
     }
 
     [Fact]
@@ -1862,6 +1943,15 @@ public sealed class FleetTests : IAsyncLifetime
         public string? Refusal { get; set; }
         public Exception? Throw { get; set; }
         public List<string> Forgotten { get; } = [];
+        // The account's role seats, as seat-read's seats; null from a relay without them.
+        public JsonElement? Seats { get; set; }
+        int seatReads;
+        public int SeatReads => Volatile.Read(ref seatReads);
+        public Task<JsonElement?> SeatsAsync(CancellationToken ct)
+        {
+            Interlocked.Increment(ref seatReads);
+            return Task.FromResult(Seats);
+        }
 
         public Task<string?> ForgetAsync(string machineId, CancellationToken ct)
         {

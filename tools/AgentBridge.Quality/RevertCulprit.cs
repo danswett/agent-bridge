@@ -38,10 +38,13 @@ static class RevertCulprit
 
     internal static Result Evaluate(IEnumerable<Run> input, DateTimeOffset now, int minutes, string repository, Evidence evidence)
     {
-        var runs = input.Where(Decisive).OrderBy(r => r.At).ToArray();
+        // Main's CI runs overlap and finish in any order, so the newest run (by id) decides, never the last to finish.
+        var runs = input.Where(Decisive).OrderBy(r => r.Id).ToArray();
         if (runs.Length == 0 || Success(runs[^1])) return new(Step.Done, "main is not red");
+        // A run that finished after a newer one never set main's state, so it neither ends nor restarts a spell.
+        var settled = runs.Where((r, i) => runs.Skip(i + 1).All(newer => newer.At > r.At));
         // Duration ignores future runs and clips spell membership to 24h; culprit selection does neither.
-        var spell = RedMinutesCommand.GetSpells(runs.Select(r => (r.At, r.Conclusion!, (string?)r.Sha, (string?)null)), now)
+        var spell = RedMinutesCommand.GetSpells(settled.Select(r => (r.At, r.Conclusion!, (string?)r.Sha, (string?)null)), now)
             .LastOrDefault(s => s.To > now.AddHours(-24)) ??
             throw new InvalidOperationException("No red spell exists within the duration window.");
         var redFor = (now - spell.From).TotalMinutes;

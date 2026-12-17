@@ -57,8 +57,16 @@ public sealed partial class SessionRow : UserControl
     public static FontWeight Weight(bool unread) => unread ? FontWeights.SemiBold : FontWeights.Normal;
     public static string Separator(string? place) => string.IsNullOrEmpty(place) ? "" : " · ";
     // This face's tabular figures widen hyphens too; only runs with counts need them (#903).
-    public static FontNumeralAlignment StatusFigures(string? status) => status?.Any(char.IsDigit) == true
+    public static FontNumeralAlignment StatusFigures(string? status) => HasDigit(status)
         ? FontNumeralAlignment.Tabular : FontNumeralAlignment.Proportional;
+
+    // A loop, not Any: this runs for every row on each upsert, on the UI thread (#6831).
+    static bool HasDigit(string? status)
+    {
+        foreach (var c in status ?? "") { if (char.IsDigit(c)) { return true; } }
+        return false;
+    }
+
     public static string WordsState(StatusTone tone) => $"Words{tone}";
 
     void OnCard(SessionCardViewModel? old, SessionCardViewModel? card)
@@ -195,7 +203,7 @@ public sealed partial class SessionRow : UserControl
     void TakeFocus()
     {
         if (parked || !attached || Card is not { WantsRowFocus: true } c) { return; }
-        DispatcherQueue.TryEnqueue(() =>
+        DispatcherQueue.TryEnqueue(UiCallbacks.Guarded(() =>
         {
             if (parked || !attached || !c.WantsRowFocus || Card != c || !IsLoaded || ListOf(this) is not { } list) { return; }
             list.UpdateLayout();
@@ -204,7 +212,7 @@ public sealed partial class SessionRow : UserControl
             if (!ReferenceEquals(item.Content, c) || !item.Focus(FocusState.Keyboard)) { return; }
             c.WantsRowFocus = false;
             item.StartBringIntoView();
-        });
+        }));
     }
 
     static ListViewBase? ListOf(DependencyObject node)
@@ -227,6 +235,41 @@ public sealed partial class SessionRow : UserControl
         PinItem.Text = Card?.Pinned == true ? "Unpin" : "Pin";
         PinItem.IsEnabled = row is not null;
         FillGroupMenu(row);
+    }
+
+    async void OnRename(object sender, RoutedEventArgs e)
+    {
+        if (Card is not { } card) { return; }
+        var box = new TextBox { Text = card.Title, AcceptsReturn = false, MaxLength = 120 };
+        var initialTitle = box.Text;
+        AutomationProperties.SetName(box, "Session title");
+        box.SelectAll();
+        var note = new TextBlock { Text = "Up to 120 characters. Leave blank to use the original title.", TextWrapping = TextWrapping.Wrap };
+        AutomationProperties.SetLiveSetting(note, AutomationLiveSetting.Polite);
+        var reset = new Button { Content = "Reset to original", Visibility = card.HasDisplayTitle ? Visibility.Visible : Visibility.Collapsed };
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, Title = "Rename session", PrimaryButtonText = "Save", CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            Content = new StackPanel { Spacing = 8, Children = { box, note, reset } },
+        };
+        var pending = false;
+        async Task Save(string title, string? unchangedTitle = null)
+        {
+            if (pending) { return; }
+            pending = true;
+            box.IsEnabled = reset.IsEnabled = dialog.IsPrimaryButtonEnabled = false;
+            try
+            {
+                note.Text = await card.RenameAsync(title, unchangedTitle);
+                if (note.Text.Length == 0) { dialog.Hide(); }
+                else { FrameworkElementAutomationPeer.CreatePeerForElement(note)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged); }
+            }
+            finally { pending = false; box.IsEnabled = reset.IsEnabled = dialog.IsPrimaryButtonEnabled = true; }
+        }
+        dialog.PrimaryButtonClick += async (_, args) => { args.Cancel = true; await Save(box.Text, initialTitle); };
+        reset.Click += async (_, _) => await Save("");
+        await dialog.ShowAsync();
     }
 
     // Move to group: each group with its count, the row's own checked, then New group... (G5b).
@@ -258,8 +301,8 @@ public sealed partial class SessionRow : UserControl
         if (Card is not { Row: { } row } c || sender is not ToggleMenuFlyoutItem { Tag: string id } item) { return; }
         if (row.GroupChoices.FirstOrDefault(choice => choice.Id == id) is not { } g || g.Current) { item.IsChecked = true; return; }
         c.WantsRowFocus = true;
-        row.MoveToGroup(id);
-        Say($"Moved to {g.Name}");
+        // Folded away into a collapsed group, its header takes focus and says so.
+        if (row.MoveToGroup(id)) { Say($"Moved to {g.Name}"); }
     }
 
     void OnRemoveFromGroup(object sender, RoutedEventArgs e)
@@ -334,8 +377,7 @@ public sealed partial class SessionRow : UserControl
         if (Card is not { Row: { } row } c) { return; }
         c.WantsRowFocus = true;
         var pinning = !c.Pinned;
-        row.TogglePin();
-        Say(pinning ? "Pinned" : "Unpinned");
+        if (row.TogglePin()) { Say(pinning ? "Pinned" : "Unpinned"); }
     }
 
     // What a move did, said to a screen reader, as the PWA's live region does.

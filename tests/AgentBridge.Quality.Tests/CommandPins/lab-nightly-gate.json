@@ -3,5 +3,8 @@
   "                  --ref refs/heads/main --repository danswett/agent-bridge",
   "                  --github-run-id ID --run-attempt 1 [--cut vMAJOR.MINOR.PATCH]",
   "      Offline validation/refusal only: the lab remains HELD by source-owned prerequisites.",
-  "      Observes dependency file presence under the explicit root; executes nothing."
+  "      Observes dependency file presence under the explicit root; executes nothing.",
+  "  lab-nightly-gate --verdict --results-dir DIR --run-id ID --cut-id TAG --sha SHA",
+  "                  --relay staging|ppe --ci-run ID --x64-digest DIGEST --arm64-digest DIGEST",
+  "      Offline verdict JSON; exit 0 only when both roles pass, 1 for fail/invalid, 2 for bad inputs."
 ]}

@@ -1,0 +1,5 @@
+{"Order":100,"Args":["--help"],"Code":0,"Text":"Rebuilds public diagnostics","Usage":[
+  "  stage-ci-diagnostics --kind coverage|selftest --results DIR --out DIR [--retry-results DIR]",
+  "      Rebuilds public diagnostics from allowlisted fields into a fresh directory.",
+  "      Never publishes original files, paths, names or free text."
+]}

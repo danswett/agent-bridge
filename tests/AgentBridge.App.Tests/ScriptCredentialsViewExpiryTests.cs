@@ -24,7 +24,7 @@ public sealed class ScriptCredentialsViewExpiryTests
         var syntax = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "ScriptCredentialsView.cs"))).GetRoot();
         var fields = string.Join("\n", syntax.DescendantNodes().OfType<FieldDeclarationSyntax>());
         var methods = string.Join("\n", syntax.DescendantNodes().OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.ValueText is "Draw" or "RowText")).Replace("DateTimeOffset.Now", "Now", StringComparison.Ordinal);
+            .Where(m => m.Identifier.ValueText is "Draw" or "RowText" or "Row")).Replace("DateTimeOffset.Now", "Now", StringComparison.Ordinal);
         var source = $$"""
             #nullable enable
             using System;
@@ -36,10 +36,20 @@ public sealed class ScriptCredentialsViewExpiryTests
             enum Visibility { Visible, Collapsed }
             enum TextWrapping { Wrap }
             enum Orientation { Horizontal }
-            class TextBlock { public string Text = ""; public TextWrapping TextWrapping; public bool IsTextSelectionEnabled; }
+            class UIElement { }
+            class TextBlock : UIElement { public string Text = ""; public TextWrapping TextWrapping; public bool IsTextSelectionEnabled; }
             class TextBox { public string Text = ""; public string PlaceholderText = ""; public int MaxLength; }
             class Button { public object? Content; public bool IsEnabled; }
-            class StackPanel { public int Spacing; public Orientation Orientation; public List<object> Children = []; }
+            class StackPanel : UIElement { public int Spacing; public Orientation Orientation; public List<object> Children = []; }
+            class SettingsListView {
+                public string Title = "";
+                public Func<object, UIElement> RowFactory = null!;
+                public Action BeforeDraw = null!;
+                public List<UIElement> Rows = [];
+                public IEnumerable<ScriptCredentialRow> ItemsSource {
+                    set { BeforeDraw(); Rows.Clear(); Rows.AddRange(value.Take(25).Select(r => RowFactory(r))); }
+                }
+            }
             class Model {
                 public bool Available => true;
                 public string? Notice => null;
@@ -60,9 +70,11 @@ public sealed class ScriptCredentialsViewExpiryTests
                 Task PressAsync(string op, string script) => throw new NotSupportedException();
                 public static void Run(int days, string note) {
                     var view = new Probe { viewModel = new() };
+                    view.list.RowFactory = row => view.Row((ScriptCredentialRow)row);
+                    view.list.BeforeDraw = () => { view.actionButtons.Clear(); view.rowTexts.Clear(); };
                     view.viewModel.ScriptCredentials.Rows.Add(new("dispatcher", "read+reply", view.Now.AddDays(8), 1, false, null));
                     view.Draw();
-                    var panel = (StackPanel)view.rows.Children.Single();
+                    var panel = (StackPanel)view.list.Rows.Single();
                     var text = (TextBlock)panel.Children[0];
                     if (text.Text.Contains("Warning:")) throw new InvalidOperationException("Premature warning.");
                     var buttons = view.actionButtons.ToArray();
@@ -71,7 +83,7 @@ public sealed class ScriptCredentialsViewExpiryTests
                     if (!text.Text.Contains(". Warning: expires in 7 days")) throw new InvalidOperationException("Missing first warning.");
                     view.Now = initial.AddDays(days); view.Draw();
                     if (!text.Text.Contains(". Warning: " + note)) throw new InvalidOperationException("Stale expiry warning: " + text.Text);
-                    if (!ReferenceEquals(panel, view.rows.Children.Single()) || !buttons.SequenceEqual(view.actionButtons))
+                    if (!ReferenceEquals(panel, view.list.Rows.Single()) || !buttons.SequenceEqual(view.actionButtons))
                         throw new InvalidOperationException("Unchanged credential buttons were replaced.");
                 }
             }

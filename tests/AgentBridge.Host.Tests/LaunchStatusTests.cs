@@ -1,7 +1,10 @@
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 public sealed class LaunchStatusTests : IDisposable
 {
@@ -32,6 +35,178 @@ public sealed class LaunchStatusTests : IDisposable
             });
         Assert.Equal(expected, code);
         Assert.Equal(outcome, JsonDocument.Parse(output.ToString()).RootElement.GetProperty("outcome").GetString());
+    }
+    [Theory]
+    [InlineData("launched", true, 0)]
+    [InlineData("launched", false, 7)]
+    [InlineData("queued", false, 7)]
+    [InlineData("starting", false, 7)]
+    [InlineData("following", false, 7)]
+    [InlineData("waiting-on-person", false, 8)]
+    [InlineData("failed", false, 9)]
+    [InlineData("refused", false, 5)]
+    public async Task Status_wait_attaches_once_and_requires_fresh_matching_registration_for_success(
+        string state, bool registered, int expected)
+    {
+        var operations = new List<string>();
+        var fullSession = "01234567-89ab-cdef-0123-456789abcdef";
+        var time = new FakeTimeProvider(At);
+        var exit = await LaunchStatusCommands.RunAsync(["launches", "status", "--request", Request, "--wait", "2", "--json"],
+            root, output, error, (_, op, data) =>
+            {
+                operations.Add(op);
+                if (op == LaunchWatch.Op)
+                {
+                    var (request, deadline) = LaunchWatch.Read(JsonSerializer.SerializeToElement(data, ProtocolJson.Options));
+                    Assert.Equal(Request, request);
+                    Assert.Equal(At.AddSeconds(2), deadline);
+                    return Task.FromResult(JsonSerializer.SerializeToElement(new AgentLaunchStatus(Request, state,
+                        state is "launched" or "waiting-on-person" ? fullSession : null,
+                        state == "failed" ? "process-exited" : null, At, At, null), ProtocolJson.Options));
+                }
+                return Task.FromResult(JsonSerializer.SerializeToElement(op == "launches.status"
+                    ? (object)new LaunchStatus(Request, "started", Session, "ask", registered, At) : new { }, ProtocolJson.Options));
+            }, token: "fixture", time: time);
+        Assert.Equal(expected, exit);
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LaunchWatch.Op }
+            .Concat(state == "launched" ? ["launches.status"] : []), operations);
+        using var json = JsonDocument.Parse(output.ToString());
+        Assert.Equal(expected == 0 ? "started" : expected == 7 ? "pending" : state,
+            json.RootElement.GetProperty("outcome").GetString());
+        Assert.Equal(expected == 0, json.RootElement.GetProperty("registered").GetBoolean());
+    }
+    [Theory]
+    [InlineData("wrong-request")]
+    [InlineData("unknown-state")]
+    [InlineData("stale-session")]
+    public async Task Status_wait_never_confirms_a_mismatched_record_or_registration(string damage)
+    {
+        var exit = await LaunchStatusCommands.RunAsync(["launches", "status", "--request", Request, "--wait", "--json"],
+            root, output, error, (_, op, _) =>
+            {
+                object reply = op == LaunchWatch.Op ? new AgentLaunchStatus(
+                    damage == "wrong-request" ? Guid.NewGuid().ToString("D") : Request,
+                    damage == "unknown-state" ? "invalid" : "launched",
+                    "01234567-89ab-cdef-0123-456789abcdef", null, At, At, null)
+                    : op == "launches.status" ? new LaunchStatus(Request, "started", "fedcba9876543210", "ask", true, At)
+                    : new { };
+                return Task.FromResult(JsonSerializer.SerializeToElement(reply, ProtocolJson.Options));
+            }, token: "fixture");
+        Assert.Equal(6, exit);
+        Assert.Empty(output.ToString());
+        Assert.Contains("stage=response", error.ToString());
+    }
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-1")]
+    [InlineData("1.5")]
+    [InlineData("2147483648")]
+    [InlineData("--wait")]
+    public async Task Status_wait_rejects_invalid_durations_before_connecting(string duration)
+    {
+        Assert.Equal(2, await LaunchStatusCommands.RunAsync(
+            ["launches", "status", "--request", Request, "--wait", duration], root, output, error,
+            (_, _, _) => throw new Exception("must not connect")));
+    }
+    [Fact]
+    public async Task Status_wait_requires_its_own_credential_and_never_uses_the_ledger_as_a_fallback()
+    {
+        Assert.Equal(4, await LaunchStatusCommands.RunAsync(["launches", "status", "--request", Request, "--wait"],
+            root, output, error, (_, _, _) => throw new Exception("must not connect")));
+        Assert.Empty(output.ToString());
+    }
+    [Fact]
+    public async Task Status_wait_reports_an_unknown_request_without_retrying_or_printing_host_details()
+    {
+        var watches = 0;
+        var exit = await LaunchStatusCommands.RunAsync(["launches", "status", "--request", Request, "--wait"],
+            root, output, error, (_, op, _) =>
+            {
+                if (op == LaunchWatch.Op) { watches++; throw new HostErrorException("refused: no launch request fixture-private"); }
+                Assert.Contains(op, new[] { Ops.Hello, AgentProtocol.Hello });
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+            }, token: "fixture");
+        Assert.Equal(6, exit);
+        Assert.Equal(1, watches);
+        Assert.Empty(output.ToString());
+        Assert.Contains("reason=HostErrorException", error.ToString());
+        Assert.DoesNotContain("fixture-private", error.ToString());
+    }
+    [Theory]
+    [InlineData(LaunchWatch.Op)]
+    [InlineData("launches.status")]
+    public async Task Status_wait_keeps_a_lost_answer_pending_without_retrying_or_leaking_transport_details(string lostAt)
+    {
+        var operations = new List<string>();
+        var exit = await LaunchStatusCommands.RunAsync(["launches", "status", "--request", Request, "--wait", "--json"],
+            root, output, error, (_, op, _) =>
+            {
+                operations.Add(op);
+                if (op == lostAt) { throw new IOException("fixture-private"); }
+                return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchWatch.Op
+                    ? (object)new AgentLaunchStatus(Request, "launched", "01234567-89ab-cdef-0123-456789abcdef", null, At, At, null)
+                    : new { }, ProtocolJson.Options));
+            }, token: "fixture");
+        Assert.Equal(7, exit);
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LaunchWatch.Op }
+            .Concat(lostAt == "launches.status" ? ["launches.status"] : []), operations);
+        using var json = JsonDocument.Parse(output.ToString());
+        Assert.Equal("pending", json.RootElement.GetProperty("outcome").GetString());
+        Assert.False(json.RootElement.GetProperty("registered").GetBoolean());
+        Assert.Contains("reason=IOException", error.ToString());
+        Assert.DoesNotContain("fixture-private", error.ToString());
+    }
+    [Theory]
+    [InlineData(false, 8)]
+    [InlineData(true, 7)]
+    public async Task Status_wait_uses_the_watch_deadline_instead_of_the_default_pipe_timeout(bool expire, int expected)
+    {
+        var time = new FakeTimeProvider();
+        await using var channel = new StatusWatchChannel(time, expire ? 1 : 600);
+        var running = LaunchStatusCommands.RunAsync(
+            ["launches", "status", "--request", Request, "--wait", .. expire ? new[] { "1" } : [], "--json"],
+            root, output, error, null, "fixture", time, _ => Task.FromResult<IClientChannel>(channel));
+        time.Advance(expire ? TimeSpan.FromSeconds(1) + LaunchWatch.ReplyMargin : TimeSpan.FromSeconds(20));
+        try
+        {
+            if (!expire)
+            {
+                Assert.False(running.IsCompleted);
+                channel.Response.SetResult(JsonSerializer.SerializeToElement(new { ok = true,
+                    result = new AgentLaunchStatus(Request, "waiting-on-person", null, null, At, At, null) }, ProtocolJson.Options));
+            }
+            Assert.Equal(expected, await running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(1, channel.Watches);
+        }
+        finally { channel.Response.TrySetResult(JsonSerializer.SerializeToElement(new { })); }
+    }
+    sealed class StatusWatchChannel(FakeTimeProvider time, int seconds) : IClientChannel
+    {
+        public readonly TaskCompletionSource<JsonElement> Response = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Watches { get; private set; }
+        public string PeerId => "fixture";
+        public string PeerName => "Fixture";
+        public string PeerKind => "host";
+        public bool IsOpen => true;
+        public Task Closed => throw new NotSupportedException();
+        public Exception? CloseReason => null;
+        public System.Threading.Channels.ChannelReader<ChannelEvent> Events => throw new NotSupportedException();
+        public Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
+        {
+            if (op == LaunchWatch.Op)
+            {
+                var (request, deadline) = LaunchWatch.Read(JsonSerializer.SerializeToElement(data, ProtocolJson.Options));
+                Assert.Equal(Request, request);
+                Assert.Equal(time.GetUtcNow().AddSeconds(seconds), deadline);
+                Watches++;
+                return Response.Task.WaitAsync(timeout ?? TimeSpan.FromSeconds(15), time, ct);
+            }
+            object result = op == Ops.Hello ? new HelloResult(1, new MachineInfo("fixture", "Fixture", "windows", "0.1.0"), []) : new { };
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { ok = true, result }, ProtocolJson.Options));
+        }
+        public Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) => throw new NotSupportedException();
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
     [Fact]
     public async Task Malformed_request_never_connects_and_host_down_reports_stage_and_reason()

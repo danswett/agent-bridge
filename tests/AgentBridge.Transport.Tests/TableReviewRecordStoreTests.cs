@@ -1,0 +1,93 @@
+using AgentBridge.Relay;
+using Xunit;
+using static AgentBridge.Relay.TableReviewRecordStore;
+
+namespace AgentBridge.Transport.Tests;
+
+// S2 (f-chain gap slices; Eng ruling Dec 14): durable review records in their own table, one per (repository, PR, exact head,
+// family), claimed by compare-and-swap with a lease and written once by the live claim's holder.
+public sealed class TableReviewRecordStoreTests
+{
+    const string Account = "account-a", Repo = "danswett/agent-bridge", A = "device-a/reader-1", B = "device-b/reader-2";
+    static readonly string Head = new('a', 40), Next = new('b', 40);
+    static readonly Key Gpt = new(Repo, 7278, Head, "gpt"), Claude = new(Repo, 7278, Head, "claude");
+    readonly RoleSeatTestTable table = new();
+    readonly TableReviewRecordStore store;
+
+    public TableReviewRecordStoreTests() => store = new(new RoleSeatFence(table, [.. Enumerable.Range(1, 32).Select(i => (byte)i)]));
+
+    Task<ReviewResult> Claim(Key key, string holder) => store.ClaimAsync(Account, key, holder, "reader-session", "gpt-6.1-sol");
+
+    [Fact]
+    public async Task One_reader_claims_a_family_at_a_head_until_its_lease_ends_and_only_it_writes_the_verdict_once()
+    {
+        Assert.Null((await Claim(Gpt, A)).Error);
+        Assert.Equal("held", (await Claim(Gpt, B)).Error);
+        Assert.Null((await Claim(Claude, B)).Error); // another family is its own record
+        Assert.Equal("stale", (await store.WriteVerdictAsync(Account, Gpt, B, "CLEAN", null)).Error);
+
+        // The holder renews; once the lease has lapsed by store time, another reader may claim it.
+        table.Now += Lease - TimeSpan.FromMinutes(1);
+        Assert.Null((await Claim(Gpt, A)).Error);
+        table.Now += Lease - TimeSpan.FromMinutes(1);
+        Assert.Equal("held", (await Claim(Gpt, B)).Error);
+        table.Now += TimeSpan.FromMinutes(2);
+        Assert.Null((await Claim(Gpt, B)).Error);
+        Assert.Equal("stale", (await store.WriteVerdictAsync(Account, Gpt, A, "CLEAN", null)).Error);
+
+        var written = await store.WriteVerdictAsync(Account, Gpt, B, "NOT CLEAN", "P1: seat-end needs the published session.");
+        Assert.Equal(("NOT CLEAN", B, "reader-session", "gpt-6.1-sol"), (written.Record!.Verdict, written.Record.Writer, written.Record.ReaderSession, written.Record.Model));
+        Assert.Equal("final", (await store.WriteVerdictAsync(Account, Gpt, B, "CLEAN", null)).Error);
+        Assert.Equal("final", (await Claim(Gpt, A)).Error);
+
+        // Bound to the exact head: a new head is a fresh record, and a read shows each family at one head only.
+        Assert.Null((await Claim(Gpt with { Head = Next }, A)).Error);
+        var read = await store.ReadAsync(Account, Repo, 7278, Head);
+        Assert.Equal([("claude", null, false), ("gpt", "NOT CLEAN", false)], // claude's claim has lapsed by now
+            read.Records!.Select(r => (r.Key.Family, r.Verdict, r.Claimed(table.Now))));
+    }
+
+    // Review: an expiry seen by a read or a refusal is committed, so a store clock that steps back cannot revive the holder.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_lapse_once_seen_stays_lapsed_when_the_store_clock_steps_back(bool byRead)
+    {
+        Assert.Null((await Claim(Gpt, A)).Error);
+        table.Now += Lease + TimeSpan.FromMinutes(1);
+        if (byRead) { Assert.False((await store.ReadAsync(Account, Repo, 7278, Head)).Records!.Single().Claimed(table.Now)); }
+        else { Assert.Equal("stale", (await store.WriteVerdictAsync(Account, Gpt, B, "CLEAN", null)).Error); }
+        table.Now -= TimeSpan.FromMinutes(2);
+        Assert.Equal("stale", (await store.WriteVerdictAsync(Account, Gpt, A, "CLEAN", null)).Error);
+    }
+
+    [Fact]
+    public async Task A_release_frees_the_claim_and_bad_input_or_a_refused_caller_writes_nothing()
+    {
+        Assert.Null((await Claim(Gpt, A)).Error);
+        Assert.Equal("stale", (await store.ReleaseAsync(Account, Gpt, B)).Error);
+        Assert.Null((await store.ReleaseAsync(Account, Gpt, A)).Error);
+        Assert.Null((await Claim(Gpt, B)).Error);
+
+        Assert.Equal("bad-request", (await store.WriteVerdictAsync(Account, Gpt, B, "FULL CLEAN", null)).Error);
+        Assert.Equal("bad-request", (await store.WriteVerdictAsync(Account, Gpt, B, "CLEAN", new string('x', MaxSummary + 1))).Error);
+        Assert.Equal("bad-request", (await Claim(Gpt with { Head = Head.ToUpperInvariant() }, A)).Error);
+        Assert.Equal("bad-request", (await Claim(Gpt with { Repository = "no-slash" }, A)).Error);
+        // Kill and revocation reach the store as the authorized callback, asked inside every fenced attempt.
+        Assert.Equal("not-allowed", (await store.WriteVerdictAsync(Account, Gpt, B, "CLEAN", null, _ => Task.FromResult(false))).Error);
+        Assert.Equal("not-allowed", (await store.ClaimAsync(Account, Claude, A, "s", "m", _ => Task.FromResult(false))).Error);
+        Assert.Null((await store.ReadAsync(Account, Repo, 7278, Head)).Records!.Single().Verdict);
+    }
+
+    [Fact]
+    public async Task A_head_takes_a_bounded_number_of_families_and_an_unreadable_record_is_unavailable()
+    {
+        for (var i = 0; i < MaxFamilies; i++) { Assert.Null((await Claim(Gpt with { Family = $"f{i}" }, A)).Error); }
+        Assert.Equal("too-many", (await Claim(Gpt, A)).Error);
+        // A final record whose verdict is outside the vocabulary.
+        Assert.Null((await store.WriteVerdictAsync(Account, Gpt with { Family = "f0" }, A, "CLEAN", null)).Error);
+        var row = table.Rows.Single(r => r.Value.GetString("verdict") is not null).Value;
+        row["verdict"] = "MAYBE";
+        Assert.Equal("unavailable", (await store.ReadAsync(Account, Repo, 7278, Head)).Error);
+    }
+}

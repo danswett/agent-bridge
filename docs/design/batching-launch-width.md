@@ -13,13 +13,13 @@ including one message per idle boundary. It is not a universal one-message cap:
 an oversized head can wait without typing, and a fitting prefix can contain more.
 Since https://github.com/danswett/agent-bridge/issues/5875, a head larger than a
 readable composer is refused once as `tooLargeToVerify`; a zero budget still waits.
-Each new Lite send reads the target's composer, and a readable too-small read refuses it
-at send time, so the sender hears the code; an unreadable read never refuses.
+Each new typed Lite send reads the target's composer, and a readable too-small read refuses it
+at send time, so the sender hears the code; an unreadable read never refuses. Mail the mailbox files is never read for this.
 [LaunchedConsoleSize](../../src/AgentBridge.Host.Delivery/Launch/LaunchedConsoleSize.cs)
 requests 100 columns at launch and first read, not a composer byte budget.
 
-Current [ReplyService](../../src/AgentBridge.Host.Delivery/ReplyService.cs) budgets
-`max(0, borderWidth - 4) * max(0, viewportHeight - 3)` before reservation.
+Since https://github.com/danswett/agent-bridge/issues/6110, `CopilotInputBoxReader.Fit` sizes the framed
+text before reservation as at most `max(3, (viewportHeight - 4) / 2)` word-wrapped lines of `borderWidth - 4` cells, and no more than the `viewportHeight - 3` rows it can show.
 [The 100-column fake](../../tests/AgentBridge.Host.Tests/DeliveryLaneSchedulerTests.Reply.cs)
 already wraps and confirms two journal frames. This supersedes the historical
 one-row assumption as source evidence, **not as live-renderer qualification**.

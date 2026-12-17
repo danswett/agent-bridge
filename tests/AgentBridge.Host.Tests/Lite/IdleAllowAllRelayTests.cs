@@ -26,6 +26,37 @@ public sealed class IdleAllowAllRelayTests
     public Task A_new_allow_all_message_drains_at_idle_after_an_older_unconfirmed_handoff_without_replaying_it() =>
         CheckDelivery(false, false, priorUnconfirmed: true);
 
+    // O1 (amendment c): the relay offering a capsule the lane already drained, under the same request id, is answered from the lane's
+    // record (delivered) and never queued or typed again; the id was consumed when the receiver acknowledged it.
+    [WindowsFact("relay delivery uses Windows process attribution")]
+    public async Task A_replay_of_a_drained_relay_capsule_is_answered_from_the_record_and_never_typed_again()
+    {
+        await using var h = new Harness(initiallyBusy: false, background: false);
+        await h.Source.RefreshAsync();
+        var settings = new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, LaneDelivery = true };
+        using var lane = new LaneComposition(() => settings, () => true, h.Gate, h.Replier,
+            LaneScreens.Create(h.Source, h, h.Clock, h.Log.Add), h.Folder, h.Log.Add, h.Clock,
+            open: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add),
+            openPriority: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add),
+            recovery: LiteComposition.RecoveryFence(h.Source, _ => () => false, () => "acct", _ => true));
+        await using var pump = new DeliveryDispatchPump(lane, h.Source, h.Log.Add);
+        var handoff = new LaneCompositionRelayHandoff(lane);
+        var request = Guid.NewGuid();
+        var sender = new DeliverySender("agent:SENDER/sender");
+        RelayLaneMessage Pulled() => new(request, Target, sender, "relayed once", () => true,
+            Durable: new(request, Target, Target, sender, "relayed once", "acct", h.Source.ProcessOf(Target)!, h.Clock.GetUtcNow()));
+
+        Assert.Equal(DeliveryOfferState.Queued, handoff.Offer(Pulled()).State);
+        await pump.WhenIdleAsync();
+        Assert.Equal(DeliveryOfferState.Delivered, lane.Status(request, Target, sender)!.State);
+
+        Assert.Equal(DeliveryOfferState.Delivered, handoff.Offer(Pulled()).State);
+        pump.Wake(Target);
+        await pump.WhenIdleAsync();
+        Assert.Single(h.Typed);
+        Assert.False(lane.HasPending(Target));
+    }
+
     static async Task CheckDelivery(bool initiallyBusy, bool background, bool priorUnconfirmed = false)
     {
         await using var h = new Harness(initiallyBusy, background);
@@ -112,7 +143,7 @@ public sealed class IdleAllowAllRelayTests
         }
     }
 
-    sealed class Harness : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard, IAsyncDisposable
+    internal sealed class Harness : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard, IAsyncDisposable
     {
         readonly Fixture fixture = new();
         readonly string transcript;

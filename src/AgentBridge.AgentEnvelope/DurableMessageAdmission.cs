@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using System.Text.Json;
 using AgentBridge.Roster;
 using AgentBridge.Transport;
 
@@ -30,13 +29,15 @@ public sealed class AdmittedDurableMessage
 
 public static class DurableMessageAdmission
 {
-    public static byte[] SigningBytes(DurableMessageClaim claim) => Framing.F(
-        Framing.Label("agent-bridge durable message admission v1"), JsonSerializer.SerializeToUtf8Bytes(claim));
+    public const string DeviceProofDomain = "agent-bridge durable message device proof v2";
+
+    // The canonical v2 frame (docs/design/durable-message-claim-bytes.md); its CapsuleException codes pass through.
+    public static byte[] SigningBytes(DurableMessageClaim claim) => DurableMessageClaimBytes.Encode(claim);
 
     public static byte[] DeviceProof(P256KeyPair local, byte[] peer, DurableMessageClaim claim)
     {
         var nonce = SHA256.HashData(SigningBytes(claim)); var b = claim.Binding;
-        var info = Framing.F(Framing.Label("agent-bridge durable message device proof v1"),
+        var info = Framing.F(Framing.Label(DeviceProofDomain),
             Framing.Utf8(b.Account), Framing.Utf8(b.SenderHost), Framing.Utf8(b.TargetHost));
         byte[] shared;
         try { shared = local.Dh(peer); }
@@ -50,10 +51,25 @@ public static class DurableMessageAdmission
         finally { CryptographicOperations.ZeroMemory(shared); }
     }
 
-    public static AdmittedDurableMessage Admit(DurableMessageBinding openedBinding, DurableMessageClaim claim,
+    // signingVersion is the sender's explicit selector; only v2 admits, so nothing downgrades to v1.
+    public static AdmittedDurableMessage Admit(int signingVersion, DurableMessageBinding openedBinding, DurableMessageClaim claim,
         ReadOnlySpan<byte> body, ReadOnlySpan<byte> signature, ReadOnlySpan<byte> deviceProof,
         DurableMessageContext current)
     {
+        var admitted = Authenticate(signingVersion, openedBinding, claim, body, signature, deviceProof, current, requireLaunchEvidence: true);
+        var b = admitted.Binding; var p = admitted.Principal;
+        if (current.Grant is not { Revoked: false } g || current.Now >= g.ExpiresAt ||
+            g.Account != b.Account || g.Principal != p || g.TargetHost != b.TargetHost ||
+            g.TargetSession != b.TargetSession || g.TargetInstance != b.TargetInstance)
+        { throw new CapsuleException("grant"); }
+        return admitted;
+    }
+
+    internal static AdmittedDurableMessage Authenticate(int signingVersion, DurableMessageBinding openedBinding, DurableMessageClaim claim,
+        ReadOnlySpan<byte> body, ReadOnlySpan<byte> signature, ReadOnlySpan<byte> deviceProof,
+        DurableMessageContext current, bool requireLaunchEvidence)
+    {
+        if (signingVersion != DurableMessageClaimBytes.SigningVersion) { throw new CapsuleException("signing-version"); }
         var b = claim?.Binding;
         if (b is null || b != openedBinding || b.Version != 1 || b.Request == Guid.Empty ||
             b.Account is not { Length: > 0 and <= 20 } || b.Account.Any(c => c is < '0' or > '9') ||
@@ -70,7 +86,9 @@ public static class DurableMessageAdmission
         if (p is null || p.Kind != "agent" || p.Identity is not null || p.Machine != b.SenderHost ||
             p.Add != Codec.Base64Url(SHA256.HashData(senderKey!)) ||
             b.SenderPrincipal != $"agent:{p.Machine}/{p.Session}" || !Text(p.Session, 128) ||
-            !Bytes(p.Instance, 12) || !Bytes(p.Credential, 16) || !Text(p.Agent, 64) || !Text(p.Launcher, 64))
+            !Bytes(p.Instance, 12) || !Text(p.Agent, 64) ||
+            ((requireLaunchEvidence || !string.IsNullOrEmpty(p.Credential)) && !Bytes(p.Credential, 16)) ||
+            ((requireLaunchEvidence || !string.IsNullOrEmpty(p.Launcher)) && !Text(p.Launcher, 64)))
         { throw new CapsuleException("principal"); }
         if (claim.Action != "session.reply") { throw new CapsuleException("action"); }
         if (claim.DataSha256 is not { Length: 43 } || body.Length is < 1 or > 4096)
@@ -93,10 +111,6 @@ public static class DurableMessageAdmission
         if (!current.SenderApproved || !current.TargetApproved) { throw new CapsuleException("device-approval"); }
         if (current.TargetHost != b.TargetHost || current.TargetSession != b.TargetSession ||
             current.TargetInstance != b.TargetInstance) { throw new CapsuleException("target-incarnation"); }
-        if (current.Grant is not { Revoked: false } g || current.Now >= g.ExpiresAt ||
-            g.Account != b.Account || g.Principal != p || g.TargetHost != b.TargetHost ||
-            g.TargetSession != b.TargetSession || g.TargetInstance != b.TargetInstance)
-        { throw new CapsuleException("grant"); }
         return new(claim, data);
     }
 

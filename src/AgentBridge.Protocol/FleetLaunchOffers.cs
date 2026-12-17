@@ -1,9 +1,12 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace AgentBridge.Protocol;
 
-public sealed record FleetLaunchOffer(int V, bool LaunchRequest, IReadOnlyList<FleetLaunchAgent> Agents, IReadOnlyList<FleetLaunchWorkspace> Workspaces);
+// SeatRoles: the host opens the catalog role seat a fleet launch names (seatRole); present only as true (rosterLaunchSeatRolesV1).
+public sealed record FleetLaunchOffer(int V, bool LaunchRequest, IReadOnlyList<FleetLaunchAgent> Agents, IReadOnlyList<FleetLaunchWorkspace> Workspaces,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? SeatRoles = null);
 public sealed record FleetLaunchAgent(string Id, IReadOnlyList<string> Models, IReadOnlyList<string> Efforts, IReadOnlyList<string> Contexts);
 public sealed record FleetLaunchWorkspace(string Label, bool Isolate = true);
 
@@ -11,6 +14,8 @@ public sealed record FleetLaunchWorkspace(string Label, bool Isolate = true);
 public static class FleetLaunchOffers
 {
     public const string RelayCapability = "rosterLaunchOffersV1";
+    // A relay that accepts the optional seatRoles member; an older one refuses the whole record as unknown.
+    public const string SeatRolesCapability = "rosterLaunchSeatRolesV1";
     public const int MaxBytes = 4 * 1024;
 
     public static bool IsLabel(string? label) => label is { Length: > 0 and <= LaunchProtocol.MaxLabel }
@@ -22,10 +27,15 @@ public static class FleetLaunchOffers
         catch (InvalidOperationException) { return false; } // Includes unpaired JSON surrogate escapes.
     }
 
+    // Whether a valid offer says the host opens the seat a fleet launch names.
+    public static bool SeatRoles(JsonElement value) => Valid(value) && value.TryGetProperty("seatRoles", out _);
+
     static bool Check(JsonElement value)
     {
+        var seat = value.ValueKind == JsonValueKind.Object && value.TryGetProperty("seatRoles", out var seatRoles) ? seatRoles : (JsonElement?)null;
         if (Encoding.UTF8.GetByteCount(value.GetRawText()) > MaxBytes
-            || !Fields(value, "v", "launchRequest", "agents", "workspaces")
+            || !(seat is null ? Fields(value, "v", "launchRequest", "agents", "workspaces") : Fields(value, "v", "launchRequest", "agents", "workspaces", "seatRoles"))
+            || seat is { ValueKind: not JsonValueKind.True }
             || value.GetProperty("v") is not { ValueKind: JsonValueKind.Number } v || !v.TryGetInt32(out var version) || version != 1
             || value.GetProperty("launchRequest").ValueKind is not (JsonValueKind.True or JsonValueKind.False)) { return false; }
         var agents = value.GetProperty("agents");

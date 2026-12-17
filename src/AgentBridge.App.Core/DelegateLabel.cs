@@ -29,6 +29,20 @@ public static class DelegateLabel
     // never has it.
     public static string For(string? name, string? id)
     {
+        // The status rules ask again for every property a row redraws on each upsert, on the UI
+        // thread, and working it out allocates enough to hang the app in GC (#6831). It depends on
+        // nothing else, so a name seen again is answered from what this thread worked out before.
+        var labels = Labels ??= [];
+        if (labels.TryGetValue((name, id), out var known)) { return known; }
+        if (labels.Count >= MaxKnown) { labels.Clear(); }
+        return labels[(name, id)] = Worked(name, id);
+    }
+
+    const int MaxKnown = 256;
+    [ThreadStatic] static Dictionary<(string? Name, string? Id), string>? Labels;
+
+    static string Worked(string? name, string? id)
+    {
         var clean = Undotted(Clean(name, MaxLength));
         if (clean.Length == 0) { return ShortId(id) is { Length: > 0 } s ? $"Delegate {s}" : "Delegate"; }
         // The host already labels such a name this way (DelegateName, #263); wrapping it again

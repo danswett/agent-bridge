@@ -52,17 +52,21 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
             return LaunchAccount.Refuse($"{Variable} belongs to {login}, not the account this host is set to launch with ({expectedLogin}); no Copilot session was started");
         }
 
+        // A quota reading never refuses a launch (owner P0, Dec 13): none left, unreadable or not reported is logged and the
+        // launch goes ahead; the agent itself answers a premium request the account cannot make. Identity still refuses above.
         var (quota, quotaProblem) = await Get(Quota, headers, cancellationToken);
-        if (quotaProblem is not null) { return LaunchAccount.Refuse(quotaProblem); }
-        using (quota)
+        string note;
+        if (quotaProblem is not null) { note = ", quota could not be read"; }
+        else
         {
-            var remaining = Remaining(quota!.RootElement, out var unlimited);
-            if (!unlimited && remaining is <= 0)
+            using (quota)
             {
-                return LaunchAccount.Refuse($"{login} has no premium interactions left this month, so no Copilot session was started");
+                var remaining = Remaining(quota!.RootElement, out var unlimited);
+                note = unlimited ? ", premium interactions unlimited" : remaining is null ? ", quota not reported"
+                    : remaining <= 0 ? ", no premium interactions left this month (launching anyway)" : "";
             }
-            say($"launch: Copilot account {login} (token {token.Length} characters){(unlimited ? ", premium interactions unlimited" : remaining is null ? ", quota not reported" : "")}");
         }
+        say($"launch: Copilot account {login} (token {token.Length} characters){note}");
         return LaunchAccount.Allowed(token);
     }
 

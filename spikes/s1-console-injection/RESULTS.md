@@ -80,9 +80,10 @@ else breaks when a long-lived host process does it.
 
 Both belong to the `agent-ha-bridge` repository and its own PR process.
 
-## Reproduce
+## Historical harness (retired)
 
-```powershell
-pwsh -NoProfile -File spikes\s1-console-injection\run-s1.ps1
-pwsh -NoProfile -File spikes\s1-console-injection\live-copilot.ps1 [-Unicode] [-Injector new|old]   # needs a logged-in Copilot CLI
-```
+The four PowerShell scripts described above were removed under
+[the S1 retirement slice](https://github.com/danswett/agent-bridge/issues/5737).
+These results and the native `Injector/` source remain as historical evidence.
+The FULL lane still builds the native spike projects; it no longer parses spike
+PowerShell scripts. Do not rerun the retired live experiment.

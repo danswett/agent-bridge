@@ -8,6 +8,7 @@ using Microsoft.Extensions.Time.Testing;
 using Xunit;
 using Xunit.Abstractions;
 using static RosterSloMeasurements;
+using Miss = AgentBridge.Host.Fleet.RosterReadMiss;
 
 public sealed class RosterSloTests(ITestOutputHelper output)
 {
@@ -210,7 +211,7 @@ public sealed class RosterSloTests(ITestOutputHelper output)
             {
                 Assert.Null(relay.Put("offline", $"{m:x32}", record));
                 return Task.CompletedTask;
-            }));
+            }, relaySupportsPages: true));
         }
         var machines = new RelayFleetRoster(time: clock).Read(Frames(relay));
         var measured = Measurement();
@@ -238,7 +239,7 @@ public sealed class RosterSloTests(ITestOutputHelper output)
         Assert.True(measured.P95("fleet.list") < 1000);
     }
 
-    [Theory(Skip = "https://github.com/danswett/agent-bridge/issues/5040: publisher/relay 64-row cap prevents complete scale reads; threshold unchanged")]
+    [Theory]
     [InlineData(1500)]
     [InlineData(5000)]
     public async Task Published_scale_availability_meets_five_nines(int total)

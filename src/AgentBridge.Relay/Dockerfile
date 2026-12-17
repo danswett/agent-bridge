@@ -12,14 +12,17 @@ RUN dotnet publish src/AgentBridge.Relay -c Release -o /app
 FROM mcr.microsoft.com/dotnet/aspnet:10.0
 # CVE-2026-109518 (HIGH) is in Ubuntu 24.04's apt and libapt-pkg6.0t64 2.8.3, fixed in
 # 2.8.4ubuntu0.1. The current aspnet:10.0 (built 2026-10-26) still ships 2.8.3, so a digest pin
-# can't carry the fix yet: upgrade just those two in place, as root (the base's default user,
+# can't carry the fix yet: upgrade the affected packages in place, as root (the base's default user,
 # before USER below), fail the build if the fixed version didn't arrive, and drop apt's lists.
-# Remove this once an aspnet:10.0 ships 2.8.4ubuntu0.1 or later.
+# Remove each mitigation only once aspnet:10.0 carries that package's fixed version.
 # apt retries a mirror that is mid-sync or slow (#1648: "File has unexpected size") instead of failing the build.
+# CVE-2026-136270 also requires libc6 and libc-bin >= 2.39-0ubuntu8.13 in the runtime image.
 RUN apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 update \
- && apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 install -y --no-install-recommends --only-upgrade apt libapt-pkg6.0t64 \
+ && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 install -y --no-install-recommends --only-upgrade apt libapt-pkg6.0t64 libc6 libc-bin \
  && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' apt)" ge 2.8.4ubuntu0.1 \
  && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libapt-pkg6.0t64)" ge 2.8.4ubuntu0.1 \
+ && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libc6)" ge 2.39-0ubuntu8.13 \
+ && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libc-bin)" ge 2.39-0ubuntu8.13 \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /app .

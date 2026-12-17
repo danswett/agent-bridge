@@ -15,12 +15,20 @@ internal static class StopAudit
         if (!Guid.TryParseExact(request.Request, "D", out var key) || !Guid.TryParseExact(request.Id, "D", out var target)
             || target == Guid.Empty) { return Refused("the stop needs valid request and session UUIDs"); }
         var (rows, complete) = GateAuditProjection.Load(audit.Profile);
-        // Owner decision (b): an HA stop is still performed when its audit cannot be read or written; the failure is recorded and counted.
-        if (!complete && path == "legacy-ha") { audit.RecordUnauditedHa("stop", request.Id); return await stops.StopAsync(request, ct); }
-        if (!complete) { return Refused("the stop audit is incomplete; check at the machine"); }
+        // Owner decisions (b, HA) and (A, Dec 12, a person's End): the stop is still performed when its audit cannot be read or
+        // written; the failure is recorded and counted.
+        void Unaudited() { if (path == "legacy-ha") { audit.RecordUnauditedHa("stop", request.Id); } else { audit.RecordUnauditedPerson("stop", request.Id); } }
+        // Request ownership is in memory, so it still binds the caller; only HA's legacy fallback was ever unowned.
+        if (!complete)
+        {
+            Unaudited();
+            return path == "legacy-ha" ? await stops.StopAsync(request, ct) : await stops.StopAuditedAsync(request, null, ct, principal: principal);
+        }
         var prior = rows.Where(r => r.Action == Ops.SessionStop && r.Request == key.ToString()).ToArray();
         if (prior.Any(r => r.Target != target.ToString() || r.Principal != principal || r.Gate is null))
         { return Refused("the stop request belongs to another operation"); }
+        // An intent voided with no key sent (a "cancelled" terminal) binds nothing, so its retry starts clean.
+        prior = prior.Where(r => !rows.Any(c => c.Request == r.Request && c.Gate is { Phase: "terminal", ReasonCode: "cancelled" } t && t.Operation == r.Gate!.Operation)).ToArray();
         var process = source.ProcessOf(request.Id);
         var incarnation = process is { StartedAt: { } started } ? Identity(target, process.Id, started) : (Guid?)null;
         var terminals = prior.Where(r => r.Gate!.Phase == "terminal").ToArray();
@@ -48,12 +56,13 @@ internal static class StopAudit
             intent = Entry(Identity(target, pid, at), "intent", "attempted", "none");
             if (audit.Append(intent)) { return true; }
             intent = null;
-            if (path != "legacy-ha") { return false; }
-            audit.RecordUnauditedHa("stop", request.Id);
+            Unaudited();
             return true;
         }
         var result = await stops.StopAuditedAsync(request, Prepare, ct,
-            principal: principal, onConflict: () => conflict = true, onReplay: () => replayed = true);
+            principal: principal, onConflict: () => conflict = true, onReplay: () => replayed = true,
+            // Proven to have sent no key: the intent closes with no effect; a failed write leaves it open, never a second terminal.
+            voidDispatch: () => { if (intent is { Gate: { } open }) { audit.Append(intent with { Outcome = "refused", Gate = open with { Phase = "terminal", ReasonCode = "cancelled" } }); intent = null; } });
         if (conflict || replayed) { return result; }
         var outcome = result.Outcome.ToString().ToLowerInvariant();
         if (intent is { Gate: { } gate })

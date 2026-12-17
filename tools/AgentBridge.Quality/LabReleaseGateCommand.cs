@@ -58,7 +58,7 @@ static class LabReleaseGateCommand
             {
                 (".github/workflows/lab-nightly.yml", "the lab nightly, #854, not on main"),
                 ("tools/AgentBridge.Quality/LabNightlyGateCommand.cs", "the native lab nightly gate"),
-                ("quality/lab/nightly-verdict.ps1", "the lab nightly, #854, not on main"),
+                ("tools/AgentBridge.Quality/LabNightlyVerdict.cs", "the native lab nightly verdict"),
                 ("quality/lab/provision.ps1", "the provisioning draft, #849, not on main"),
                 ("quality/lab/run.ps1", "the shared clean-VM runner, #736, unbuilt")
             })

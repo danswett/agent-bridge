@@ -20,7 +20,9 @@ public sealed partial class SettingsViewModel
     }
 
     public const string WorkspaceApprovalScope = $"Approve only this exact folder for {Product.Name} to start sessions in. Subfolders are not included. This does not grant CLI folder trust, hook trust, Allow all permissions, or permission to answer trust prompts from another device.";
+    // An older host answers restartRequired: true; a current one applies an approval to the next launch.
     public const string WorkspaceRestartGuidance = "Restart the host using Restart under Host on this machine when it is safe, then reload launch choices. Existing sessions are not restarted. Complete any CLI trust or permission prompts yourself.";
+    public const string WorkspaceReadyGuidance = "Reload launch choices to start sessions there; no restart is needed. Complete any CLI trust or permission prompts yourself.";
 
     public void WorkspaceApprovalFailed() => WorkspaceApprovalStatus = "The folder picker or approval dialog could not open. Close other dialogs and try again on this machine.";
 
@@ -60,9 +62,10 @@ public sealed partial class SettingsViewModel
             WorkspaceApprovalStatus = reply switch
             {
                 { Result: "added", RestartRequired: true } => $"Folder approval saved. {WorkspaceRestartGuidance}",
+                { Result: "added", RestartRequired: false } => $"Folder approval saved. {WorkspaceReadyGuidance}",
                 { Result: "refused" } => reply.Code switch
                 {
-                    "already-approved" => $"This folder is already approved. If it is missing from launch choices, {WorkspaceRestartGuidance}",
+                    "already-approved" => "This folder is already approved. If it is missing from launch choices, reload them.",
                     "label-in-use" => "That label is already used. Add the folder again with a different label.",
                     "invalid-request" => "The host rejected the folder details. Add the folder again and replace the optional label with a simple name.",
                     "not-a-path" or "missing" => "The folder is unavailable. Choose an existing folder on this machine.",
@@ -80,5 +83,5 @@ public sealed partial class SettingsViewModel
         });
     }
 
-    sealed record WorkspaceApprovalReply(string? Result = null, string? Code = null, bool RestartRequired = false);
+    sealed record WorkspaceApprovalReply(string? Result = null, string? Code = null, bool? RestartRequired = null);
 }

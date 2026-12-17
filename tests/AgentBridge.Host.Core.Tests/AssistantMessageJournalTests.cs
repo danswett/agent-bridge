@@ -200,6 +200,197 @@ public class AssistantMessageJournalTests
         Assert.Contains("assistant receipt journal: transcript-gap", logs);
     }
 
+    [Fact]
+    public void Receipts_past_the_bound_fold_into_a_checkpoint_so_the_file_plateaus_and_a_full_replay_still_proves_them()
+    {
+        using var f = new Fixture();
+        var file = Path.Combine(f.Root, "receipts.jsonl");
+        var logs = new List<string>();
+        var sizes = new List<long>();
+        using (var journal = new AssistantMessageJournal(file, logs.Add, f.Time, detail: 4, compactLines: 32))
+        {
+            for (var i = 0; i < 1000; i++)
+            {
+                journal.Record("session", i / 10, i * 100L, "Answer " + i, Fixture.T0.AddSeconds(i), deferFlush: i % 25 != 24);
+                if (i % 100 == 99) { sizes.Add(Bytes(file).Length); }
+            }
+        }
+        Assert.All(sizes, size => Assert.InRange(size, 1, 8 * 1024));
+        var bytes = Bytes(file);
+        // A build without checkpoints still reads every line as a receipt numbered from 1.
+        var lines = Encoding.UTF8.GetString(bytes).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(Enumerable.Range(1, lines.Length).Select(i => (long)i), lines.Select(l => JsonSerializer.Deserialize<AssistantMessageReceipt>(l)!.Sequence));
+        using var restarted = new AssistantMessageJournal(file, logs.Add, f.Time, detail: 4, compactLines: 32);
+        Assert.Equal(1000L, restarted.Read("session")[^1].Sequence);
+        Assert.InRange(restarted.Read("session").Count, 4, 32);
+        void Replay(Func<int, string?> text)
+        {
+            restarted.BeginReplay("session");
+            var observed = new HashSet<long>();
+            for (var i = 0; i < 1000; i++)
+            {
+                if (text(i) is not { } t) { continue; }
+                restarted.Record("session", i / 10, i * 100L, t, Fixture.T0.AddSeconds(i), deferFlush: true);
+                observed.Add(i * 100L);
+            }
+            restarted.VerifyReplay("session", observed);
+        }
+        Replay(i => "Answer " + i);
+        Assert.Empty(logs);
+        Assert.Equal(bytes, Bytes(file));
+        Assert.Throws<InvalidDataException>(() => Replay(i => i == 5 ? "Changed" : "Answer " + i));
+        Assert.Throws<InvalidDataException>(() => Replay(i => i == 5 ? null : "Answer " + i));
+        Assert.Throws<InvalidDataException>(() => Replay(i => i < 900 ? null : "Answer " + i));
+        Assert.Equal(["hash-mismatch", "missing-message", "missing-message"], logs.Select(l => l.Replace("assistant receipt journal: ", "")));
+        Assert.Equal(bytes, Bytes(file));
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(1)]
+    public void A_corrupt_checkpoint_count_never_proves_an_unchanged_replay(int countDelta)
+    {
+        using var f = new Fixture();
+        var file = Path.Combine(f.Root, "receipts.jsonl");
+        var logs = new List<string>();
+        using (var journal = new AssistantMessageJournal(file, logs.Add, f.Time, detail: 1, compactLines: 3))
+        {
+            for (var i = 0; i < 3; i++) { journal.Record("session", 0, i, "Answer " + i, Fixture.T0); }
+        }
+        var lines = File.ReadAllLines(file);
+        var checkpoint = JsonSerializer.Deserialize<AssistantReceiptCheckpoint>(lines[0])!;
+        lines[0] = JsonSerializer.Serialize(checkpoint with { Covered = checkpoint.Covered + countDelta });
+        File.WriteAllLines(file, lines);
+        var bytes = Bytes(file);
+        using var restarted = new AssistantMessageJournal(file, logs.Add, f.Time, detail: 1, compactLines: 3);
+        restarted.BeginReplay("session");
+        Assert.Throws<InvalidDataException>(() =>
+        {
+            for (var i = 0; i < 3; i++) { restarted.Record("session", 0, i, "Answer " + i, Fixture.T0); }
+        });
+        Assert.Throws<InvalidDataException>(() => restarted.VerifyReplay("session", new HashSet<long> { 0, 1, 2 }));
+        Assert.Equal(["assistant receipt journal: missing-message", "assistant receipt journal: missing-message"], logs);
+        Assert.Equal(bytes, Bytes(file));
+    }
+
+    [Fact]
+    public void Restart_preserves_recent_replay_freshness_for_old_message_timestamps()
+    {
+        using var f = new Fixture();
+        var file = Path.Combine(f.Root, "receipts.jsonl");
+        using (var journal = new AssistantMessageJournal(file, _ => { }, f.Time, detail: 1, compactLines: 2))
+        {
+            journal.Record("session", 0, 0, "Original", Fixture.T0);
+            f.Time.Advance(TimeSpan.FromDays(8));
+            journal.BeginReplay("session");
+            journal.Record("session", 0, 0, "Original", Fixture.T0);
+            journal.VerifyReplay("session", new HashSet<long> { 0 });
+        }
+        using var restarted = new AssistantMessageJournal(file, _ => { }, f.Time, detail: 1, compactLines: 2);
+        restarted.Record("other", 0, 0, "Other", f.Time.GetUtcNow());
+        Assert.Equal(1L, restarted.Read("session").Single().Sequence);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void Expiring_optional_detail_never_erases_unacknowledged_replay_evidence(bool restart, bool changed)
+    {
+        using var f = new Fixture();
+        var file = Path.Combine(f.Root, "receipts.jsonl");
+        var logs = new List<string>();
+        using var journal = new AssistantMessageJournal(file, logs.Add, f.Time, detail: 1, compactLines: 2);
+        journal.Record("session", 0, 0, "Original", Fixture.T0);
+        f.Time.Advance(TimeSpan.FromDays(8));
+        journal.Record("other", 0, 0, "Other", f.Time.GetUtcNow());
+        Assert.Empty(journal.Read("session"));
+        if (restart) { journal.Dispose(); }
+        using var reopened = restart ? new AssistantMessageJournal(file, logs.Add, f.Time, detail: 1, compactLines: 2) : null;
+        var target = reopened ?? journal;
+        target.BeginReplay("session");
+        target.Record("session", 0, 0, "Original", Fixture.T0);
+        target.VerifyReplay("session", new HashSet<long> { 0 });
+        target.BeginReplay("session");
+        Assert.Throws<InvalidDataException>(() =>
+        {
+            if (changed) { target.Record("session", 0, 0, "Changed!", Fixture.T0); }
+            else { target.VerifyReplay("session", new HashSet<long>()); }
+        });
+        Assert.Contains("assistant receipt journal: " + (changed ? "hash-mismatch" : "missing-message"), logs);
+    }
+
+    [Fact]
+    public void An_idle_live_tail_keeps_recording_appends_without_requiring_a_reset()
+    {
+        using var f = new Fixture();
+        var path = Path.Combine(f.Root, "events.jsonl");
+        var logs = new List<string>();
+        Fixture.Append(path, Copilot.TurnStart(1), Copilot.Assistant("Original", 2));
+        using var journal = new AssistantMessageJournal(Path.Combine(f.Root, "receipts.jsonl"), logs.Add, f.Time, detail: 1, compactLines: 2);
+        var sink = new AssistantReceiptSink("session", journal, new CopilotParser(new(), f.Time), logs.Add);
+        var tail = new TranscriptTail(path, f.Options());
+        sink.Finish(tail.Read(sink));
+        f.Time.Advance(TimeSpan.FromDays(8));
+        journal.Record("other", 0, 0, "Other", f.Time.GetUtcNow());
+        Fixture.Append(path, Copilot.Assistant("Resumed", 3));
+        var outcome = tail.Read(sink);
+        Assert.Equal(TailOutcome.Appended, outcome);
+        sink.Finish(outcome);
+        var receipt = Assert.Single(journal.Read("session"));
+        Assert.Equal((2L, Hash("Resumed")), (receipt.Sequence, receipt.TextHash));
+        Assert.Empty(logs);
+    }
+
+    [Fact]
+    public void Session_churn_retains_last_evidence_without_suppressing_later_appends()
+    {
+        using var f = new Fixture();
+        var file = Path.Combine(f.Root, "receipts.jsonl");
+        var sizes = new List<long>();
+        using var journal = new AssistantMessageJournal(file, _ => { }, f.Time, detail: 2, compactLines: 32);
+        for (var day = 0; day < 30; day++)
+        {
+            for (var s = 0; s < 10; s++)
+            {
+                journal.BeginReplay($"day{day}-{s}");
+                for (var i = 0; i < 6; i++) { journal.Record($"day{day}-{s}", 0, i, "Answer", f.Time.GetUtcNow(), deferFlush: true); }
+                journal.EndReplay($"day{day}-{s}");
+            }
+            journal.Flush();
+            sizes.Add(Bytes(file).Length);
+            f.Time.Advance(TimeSpan.FromDays(1));
+        }
+        Assert.All(sizes.Select((size, day) => (size, day)), entry => Assert.InRange(entry.size, 1, (entry.day + 1) * 10 * 2048));
+        var lines = Encoding.UTF8.GetString(Bytes(file)).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        var checkpoints = lines.Select(l => JsonSerializer.Deserialize<AssistantReceiptCheckpoint>(l)!).Where(c => c.Session.StartsWith("day0-", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(10, checkpoints.Length);
+        Assert.All(checkpoints, c => Assert.Equal(6L, c.Covered));
+        journal.Record("day0-0", 0, 99, "Late", f.Time.GetUtcNow());
+        Assert.Equal(7L, journal.Read("day0-0").Single().Sequence);
+    }
+
+    [Fact]
+    public void A_journal_grown_before_retention_compacts_on_its_next_flush_but_not_during_a_replay_pass()
+    {
+        using var f = new Fixture();
+        var file = Path.Combine(f.Root, "receipts.jsonl");
+        using (var legacy = new AssistantMessageJournal(file, _ => { }, f.Time, compactLines: 100_000))
+        {
+            for (var i = 0; i < 100; i++) { legacy.Record("session", 0, i, "Answer " + i, Fixture.T0, deferFlush: true); }
+            legacy.Record("other", 0, 0, "Answer", Fixture.T0, deferFlush: true);
+            legacy.Flush();
+        }
+        using var journal = new AssistantMessageJournal(file, _ => { }, f.Time, detail: 4, compactLines: 32);
+        journal.BeginReplay("session");
+        journal.Flush();
+        Assert.Equal(101, Lines());
+        journal.EndReplay("session");
+        journal.Flush();
+        Assert.Equal(6, Lines());
+        int Lines() => Encoding.UTF8.GetString(Bytes(file)).Split('\n', StringSplitOptions.RemoveEmptyEntries).Length;
+    }
     static byte[] Bytes(string path)
     {
         using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));

@@ -8,4 +8,8 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\AgentBridge.Roster\AgentBridge.Roster.csproj" />
+  </ItemGroup>
+
 </Project>

@@ -1,0 +1,12 @@
+{"Order":100,"Args":[],"Code":2,"Text":"HOLD","Usage":[
+  "  armed-blocked --snapshot FILE --state FILE --quality-session UUID",
+  "      One-shot armed/BLOCKED warning 30 minutes after merge-rule SUCCESS",
+  "      on the same head. Snapshot fields: Repository, PullRequest, Head, Armed,",
+  "      MergeStateStatus, MergeRuleHead, MergeRuleState, MergeRuleSucceededAt,",
+  "      BlockingReasons (threads, conflict, required-check, hold). All are required.",
+  "      Uses the existing durable alarm store and host send --session-id; no GitHub",
+  "      reads, owner fallback, retries, comments, statuses, arming or merging.",
+  "      Supply the current Quality holder's session UUID, never a name or node.",
+  "      Exit 0: no warning or delivered; 6: queued, not delivered; 2: HOLD.",
+  ""
+]}

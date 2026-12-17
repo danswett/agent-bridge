@@ -64,7 +64,16 @@ public sealed class FeedbackSender(IFeedbackUplink uplink, FeedbackRecipient? re
 
     static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
-    public async Task<FeedbackSendResult> SendAsync(FeedbackBundle bundle, CancellationToken cancellationToken)
+    public Task<FeedbackSendResult> SendAsync(FeedbackBundle bundle, CancellationToken cancellationToken) => SendCoreAsync(bundle, cancellationToken);
+
+    internal async Task<(FeedbackSendResult Result, bool UploadStarted)> SendTrackedAsync(FeedbackBundle bundle, CancellationToken ct)
+    {
+        var started = false;
+        var result = await SendCoreAsync(bundle, ct, () => started = true).ConfigureAwait(false);
+        return (result, started);
+    }
+
+    async Task<FeedbackSendResult> SendCoreAsync(FeedbackBundle bundle, CancellationToken cancellationToken, Action? uploadStarting = null)
     {
         if (bundle.Length == 0) { return new FeedbackSendResult.Refused(FeedbackSendRefusal.Empty); }
         if (recipient is null) { return new FeedbackSendResult.Failed(FeedbackFailureReason.KeyUnavailable, FeedbackRetry.Never); }
@@ -90,7 +99,7 @@ public sealed class FeedbackSender(IFeedbackUplink uplink, FeedbackRecipient? re
         catch (BlobRefusedException e) { return FromRelay(e.Reason, stored.Length, uplink.MaxBytes); }
         catch (Exception) { return Offline(); }
 
-        try { await uplink.UploadAsync(url, stored, limit.Token); }
+        try { uploadStarting?.Invoke(); await uplink.UploadAsync(url, stored, limit.Token); }
         catch (OperationCanceledException) { return Interrupted(cancellationToken); }
         catch (BlobRefusedException) { return new FeedbackSendResult.Failed(FeedbackFailureReason.UploadRejected, FeedbackRetry.Never); }
         catch (HttpRequestException e) { return FromStorage(e.StatusCode); }
@@ -127,12 +136,14 @@ public sealed class FeedbackSender(IFeedbackUplink uplink, FeedbackRecipient? re
     {
         foreach (var property in root.EnumerateObject())
         {
-            if (property.Name is "journal" or "crashes" && property.Value.ValueKind == JsonValueKind.Array)
+            if (property.Name is "journal" or "crashes" or "additionalLog" && property.Value.ValueKind == JsonValueKind.Array)
             {
                 var joined = new StringBuilder();
                 foreach (var item in property.Value.EnumerateArray())
                 {
                     if (item.ValueKind != JsonValueKind.String) { return true; }
+                    // A line the gatherer left out is its fixed notice; the lines on either side are still joined.
+                    if (item.GetString() is FeedbackBundleSource.TextOmitted) { continue; }
                     joined.Append(item.GetString());
                 }
                 if (FeedbackRedactor.MentionsSensitiveField(joined.ToString().Replace(FeedbackRedactor.EscapedMark, "", StringComparison.Ordinal))) { return true; }
