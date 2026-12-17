@@ -11,6 +11,8 @@ internal sealed record DeliveryOfferStatus(DeliveryOfferState State, string? Rea
     // Audit item 6: a typed item still waiting more than 30 s after its offer; Deferral is the lane's reason, if one is known.
     public bool Overdue { get; init; }
     public DeliveryDeferral? Deferral { get; init; }
+    // The outcome is the mailbox's: a page can be read before its commit, so a drop here never proves no delivery (S9b).
+    public bool Mailbox { get; init; }
 }
 internal sealed record DeliveryDeferral(string Reason, DateTimeOffset Since);
 
@@ -209,7 +211,8 @@ internal sealed partial class DeliveryLaneScheduler
                 var mailed = mail.Outcome switch { "queued" => DeliveryOfferState.Queued, "read" => DeliveryOfferState.Delivered, _ => DeliveryOfferState.Dropped };
                 // #5968: queued mail behind a parked doorbell says so, whether filed directly or migrated.
                 var why = mailed == DeliveryOfferState.Queued && RingParked(target) is not null ? "; doorbell parked" : "";
-                return new(mailed, $"Mailbox: {mail.Outcome}{why}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At);
+                return new(mailed, $"Mailbox: {mail.Outcome}{why}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At)
+                { Mailbox = true };
             }
             var found = journal.Find(request, target);
             // #5865: a message routed straight to the mailbox has no typed record; its mailbox entry binds target and sender.

@@ -328,6 +328,31 @@ public sealed class RelayMessageCompositionTests : IDisposable
         Assert.Equal((kind, code), (sent.Kind, sent.Code));
     }
 
+    // S9b: once the relay holds the host's ack, the host owes it the session outcome; a pass sends the lane's settled outcome.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task An_acknowledged_delivery_reports_its_session_outcome()
+    {
+        Directory.CreateDirectory(folder);
+        DeliveryOfferStatus? lane = new(DeliveryOfferState.Queued);
+        // A clock that never moves keeps the 5 s background pass from racing the explicit ones.
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true },
+            Parts() with { Status = (_, _, _) => lane, Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow) })!;
+        var socket = new Socket(Self);
+        await composed.AttachAsync(socket, CancellationToken.None);
+        var request = Guid.NewGuid();
+        socket.Raise(Frame(request));
+        // Tracked once the relay's answer to the ack is in, which is after the ack is sent.
+        var owed = Path.Combine(folder, "relay-message-outcomes");
+        await Until(() => Directory.Exists(owed) && Directory.EnumerateFiles(owed, "*.json").Any());
+        Assert.Equal(0, await composed.ReportOutcomesAsync(CancellationToken.None));
+        lane = new(DeliveryOfferState.Delivered);
+        Assert.Equal(1, await composed.ReportOutcomesAsync(CancellationToken.None));
+        var report = socket.Sent.Single(f => f.GetProperty("t").GetString() == "message-outcome");
+        Assert.Equal((request, Self, TargetSession, "delivered"), (report.GetProperty("request").GetGuid(), report.GetProperty("host").GetString(),
+            report.GetProperty("session").GetString(), report.GetProperty("outcome").GetString()));
+        Assert.Equal(0, await composed.ReportOutcomesAsync(CancellationToken.None));
+    }
+
     // One host's signed-in relay socket joined in process to the relay's real message handlers: what the host's connection sends goes to
     // the handlers, and what the handlers send to this peer comes back to the connection. Fake only: no network, no live session.
     sealed class Joined : IRelayMessageSocket, AgentBridge.Relay.IRelayMessagePeer
