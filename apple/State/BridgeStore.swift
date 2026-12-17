@@ -67,6 +67,15 @@ final class BridgeStore {
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var signInGeneration = UUID()
     @ObservationIgnored private var hostRelays: [String: ObjectIdentifier] = [:]
+    /// Which session (lower case) holds which role, from the relay's seat read (#4977 R9): what the
+    /// session order's setHolders takes, so a successor keeps its predecessor's row.
+    private(set) var roleHolders: [String: String] = [:]
+    @ObservationIgnored private lazy var seatReads = RoleSeatReads(
+        read: { [weak self] () async throws -> [String: String]? in try await self?.relay?.seatRead() },
+        apply: { [weak self] (holders: [String: String]) in
+            if self?.roleHolders != holders { self?.roleHolders = holders }
+        }
+    )
 
     var isLive: Bool {
         hosts.contains { $0.isLive }
@@ -273,6 +282,7 @@ final class BridgeStore {
         relayTask = nil
         let old = relay
         relay = nil
+        seatReads.cancel()
         if let old {
             Task { await old.disconnect() }
         }
@@ -362,6 +372,7 @@ final class BridgeStore {
         launchDrafts = [:]
         pinned = []
         manualOrder = []
+        roleHolders = [:]
         selectedMachine = nil
         remoteStatus = "Signed out"
         connect()
@@ -391,6 +402,7 @@ final class BridgeStore {
                     guard token == generation else { await connection.disconnect(); return }
                     delay = 1
                     remoteStatus = "Signed in as \(account.login)"
+                    seatReads.soon()
                     for try await event in events {
                         guard token == generation else { await connection.disconnect(); return }
                         switch event {
@@ -565,6 +577,10 @@ final class BridgeStore {
             guard let self, let host, !isFixture, !isSample else { return }
             registerSessions(after, host: host)
             resolvePendingSelection()
+            // A synced list, a new session or one gone may move a role's seat: pwa/js/main.js readSeats.
+            if initial || Set(after.map(\.id)) != Set(before.map(\.id)) {
+                seatReads.soon()
+            }
             let machineID = host.hello?["machine"]?["id"]?.string ?? host.id
             if !host.isLocal, hosts.contains(where: { $0.isLocal && $0.isLive && $0.hello?["machine"]?["id"]?.string == machineID }) {
                 return
