@@ -357,6 +357,45 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     LaunchConfig Config => options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config;
+
+    // ResumableRetention, when launch.resumableKeep turns it on. Null, deciding nothing, while discovery is held: a session
+    // missing from it may still be live. Protected: every live session, and every one a launch here started or is starting.
+    public RetentionResult? RetainResumable()
+    {
+        if (Config.ResumableKeep == 0 || source.Held is not null) { return null; }
+        var kept = new HashSet<string>(source.Snapshot().Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
+        lock (pendingGate) { kept.UnionWith(launchedOn.Keys); kept.UnionWith(pending.Select(p => p.SessionId).Where(id => id.Length > 0)); }
+        try
+        {
+            var result = new ResumableRetention(new CopilotResumableFolders(options.CopilotHome), options.Time, log)
+                .Prune(new RetentionLimits(Config.ResumableKeep, TimeSpan.FromDays(Config.ResumableMinAgeDays)), kept.Contains);
+            if (result.Archived > 0) { resumable.Forget(); }
+            return result;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log($"resumable retention: could not list sessions ({e.GetType().Name})");
+            return null;
+        }
+    }
+
+    public async Task RetainResumableAsync(TimeSpan first, TimeSpan every, CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(first, options.Time, ct);
+            using var timer = new PeriodicTimer(every, options.Time);
+            do
+            {
+                try { await Task.Run(RetainResumable, ct); }
+                // One failed pass must not end the watch.
+                catch (Exception e) when (e is not OperationCanceledException) { log($"resumable retention failed: {e.GetType().Name}"); }
+            }
+            while (await timer.WaitForNextTickAsync(ct));
+        }
+        catch (OperationCanceledException) { }
+    }
+
     public IReadOnlyList<LaunchStatus> LaunchStatuses() => statusLedger.Read();
     public void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result)
     {

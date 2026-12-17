@@ -1,4 +1,7 @@
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -142,5 +145,66 @@ public sealed class ResumableRetentionTests : IDisposable
 
         Assert.False(folders.Archive(seen));
         Assert.True(Directory.Exists(dir));
+    }
+
+    sealed class Source : ISessionSource
+    {
+        public IReadOnlyList<Session> Live = [];
+        public DiscoveryHeld? Held { get; set; }
+        public long Revision => 0;
+        public event EventHandler<SessionChange>? Changed { add { } remove { } }
+        public IReadOnlyList<Session> Snapshot() => Live;
+        public SessionList List(string? cursor = null) => new(Live, 0);
+        public Session? Get(string id) => Live.FirstOrDefault(s => s.Id == id);
+        public SessionSubscription Subscribe() => throw new NotSupportedException();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    (LaunchService Service, string Newest, string Old, string Waiting) Wired(Source source, int keep)
+    {
+        var old = T0.UtcDateTime.AddDays(-30);
+        string newest = Guid.NewGuid().ToString("D"), plain = Guid.NewGuid().ToString("D"), waiting = Guid.NewGuid().ToString("D");
+        Session(newest, T0.UtcDateTime.AddDays(-20));
+        Session(plain, old);
+        Session(waiting, old.AddDays(-1));
+        source.Live = [new Session { Id = waiting, Agent = AgentKind.Copilot, Status = SessionStatus.Waiting, StatusSince = T0, UpdatedAt = T0, Activity = new Activity() }];
+        var service = new LaunchService(new DeliveryGate(), source, null!, null!, null!, null!, null!, new LaunchServiceOptions
+        {
+            CopilotHome = home, ClaudeHome = home, CodexHome = home, Time = time,
+            Config = keep == 0 ? LaunchConfig.Default : LaunchConfig.Default with { ResumableKeep = keep },
+        }, log.Add);
+        return (service, newest, plain, waiting);
+    }
+
+    bool Archived(string id) => Directory.Exists(Path.Combine(home, "session-state-archive", id));
+
+    [Fact]
+    public void Off_by_default_the_host_archives_nothing()
+    {
+        var (service, newest, old, waiting) = Wired(new Source(), keep: 0);
+
+        Assert.Null(service.RetainResumable());
+        Assert.False(Archived(newest) || Archived(old) || Archived(waiting));
+    }
+
+    [Fact]
+    public void Turned_on_the_host_archives_an_old_session_past_the_cap_but_never_a_live_one()
+    {
+        var (service, newest, old, waiting) = Wired(new Source(), keep: 1);
+
+        Assert.Equal(new RetentionResult(3, 1, 2, 0), service.RetainResumable());
+        Assert.True(Archived(old));
+        Assert.False(Archived(newest) || Archived(waiting));
+    }
+
+    [Fact]
+    public void While_discovery_is_held_nothing_is_decided_from_absence()
+    {
+        var (service, newest, old, waiting) = Wired(new Source { Held = new("a slow pass", [AgentKind.Copilot]) }, keep: 1);
+
+        Assert.Null(service.RetainResumable());
+        Assert.False(Archived(newest) || Archived(old) || Archived(waiting));
     }
 }
