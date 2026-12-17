@@ -12,7 +12,7 @@
             <ItemsControl.ItemTemplate>
                 <DataTemplate x:DataType="core:QueueMessageRow">
                     <StackPanel Spacing="4" Margin="0,0,0,16">
-                        <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" Text="Sender (unverified)" />
+                        <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" Text="{x:Bind SenderLabel}" />
                         <TextBlock Style="{StaticResource AbTypeRow}" TextWrapping="Wrap" IsTextSelectionEnabled="True" Text="{x:Bind Sender}" />
                         <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}"
                                    TextWrapping="Wrap" Text="{x:Bind QueuedTime}" AutomationProperties.Name="{x:Bind QueuedTime}" />

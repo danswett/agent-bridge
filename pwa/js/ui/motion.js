@@ -22,16 +22,40 @@ const kebab = (s) => s.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
 
 // A catalogue entry's timing, read from the tokens now (so a change of the reduced-motion
 // setting applies to the next motion): { duration, easing, distance }, or the leaving half's.
+// Kept per document until the tokens could have changed (#7703 P12): reading them is a style
+// recalculation, and a redraw times many motions. They change with the reduced-motion setting,
+// or with <html>'s own style, class or platform.
+const tokenCache = new WeakMap();
+function tokens(doc) {
+  let c = tokenCache.get(doc);
+  if (!c) {
+    const win = doc.defaultView;
+    c = { values: new Map(), observer: win?.MutationObserver ? new win.MutationObserver(() => c.values.clear()) : null };
+    c.observer?.observe(doc.documentElement, { attributes: true, attributeFilter: ['style', 'class', 'data-platform'] });
+    win?.matchMedia?.('(prefers-reduced-motion: reduce)').addEventListener?.('change', () => c.values.clear());
+    tokenCache.set(doc, c);
+  }
+  if (c.observer?.takeRecords().length) { c.values.clear(); }
+  return c.values;
+}
+
 export function timing(entry, { exit = false, doc = globalThis.document } = {}) {
+  const cache = doc?.documentElement ? tokens(doc) : null;
+  const id = `${entry}${exit ? ':exit' : ''}`;
+  const hit = cache?.get(id);
+  if (hit) { return { ...hit }; }
   const css = doc?.documentElement ? getComputedStyle(doc.documentElement) : null;
   const read = (name) => css?.getPropertyValue(name).trim() ?? '';
   const p = `--ab-motion-${kebab(entry)}`;
   const half = exit && read(`${p}-exit-duration`) ? `${p}-exit` : p;
-  return {
+  const t = {
     duration: Math.max(0, length(read(`${half}-duration`))),
     easing: read(`${half}-ease`) || 'linear',
     distance: length(read(`${p}-distance`)),
   };
+  // Before the tokens' sheet applies there is nothing to keep.
+  if (cache && read('--ab-motion-standard')) { cache.set(id, t); }
+  return { ...t };
 }
 
 // The smooth scroll the catalogue's Scroll to a question asks for, or a jump under reduced motion.
@@ -251,7 +275,8 @@ const flips = new WeakMap();
 // Mutations act now; one frame measures the final layout for the whole burst. Capture the
 // drawn positions before cancelling a running shift, so another change never jumps back.
 // Keep it running through mutate(): a leaving item's copy must see that same drawn position.
-export function flip(container, mutate, { entry = 'shift', viewport = false } = {}) {
+// drawn(el, rect): where an element was drawn, when that is not where it is laid out now.
+export function flip(container, mutate, { entry = 'shift', viewport = false, drawn = null } = {}) {
   const doc = container.ownerDocument;
   if (isPageHidden(doc)) {
     const pending = flips.get(container);
@@ -263,7 +288,7 @@ export function flip(container, mutate, { entry = 'shift', viewport = false } = 
     state = { origin: container.getBoundingClientRect(), viewport: false, before: new Map(), interrupted: new Set(), animations: [], entries: new Map() };
     for (const el of container.children) {
       if (!el.getClientRects().length) { continue; }
-      state.before.set(el, el.getBoundingClientRect());
+      state.before.set(el, drawn ? drawn(el, el.getBoundingClientRect()) : el.getBoundingClientRect());
     }
     for (const el of state.before.keys()) {
       for (const a of el.getAnimations?.() ?? []) {
@@ -307,6 +332,22 @@ export function flip(container, mutate, { entry = 'shift', viewport = false } = 
     }
   }
   return result;
+}
+
+// Elements a change above them put down by dy px since they were drawn, seen once laid out
+// (a row that changed height): each eases from where it was drawn, as flip's do. One still
+// moving goes on from where it is seen, on listItem's easing.
+export function ease(moves) {
+  const drawn = moves.filter(([el]) => el.isConnected && el.getClientRects().length).map(([el, dy]) => [el, el.getBoundingClientRect().top - dy, (el.getAnimations?.() ?? []).filter((a) => /^ab-motion-(shift|reorder)$/.test(a.id))]);
+  for (const [, , running] of drawn) { for (const a of running) { a.cancel(); } }
+  for (const [el, was, running] of drawn) {
+    const y = was - el.getBoundingClientRect().top;
+    if (!y) { continue; }
+    const name = running.some((a) => a.id === 'ab-motion-reorder') ? 'reorder' : 'shift';
+    const t = timing(name, { doc: el.ownerDocument });
+    if (running.length) { t.easing = timing('listItem', { doc: el.ownerDocument }).easing; }
+    run(el, [{ transform: `translate(0px, ${y}px)` }, { transform: 'none' }], name, t);
+  }
 }
 
 // Where an element is on screen (its box), or null when none of it shows: off the viewport, or

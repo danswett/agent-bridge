@@ -48,7 +48,9 @@ static class ArmCheckCommand
         """;
 
     // A new pull request's WHOLE cap; a fix round (a receipt on an earlier head) may reach the hard
-    // cap, which nothing passes. A sensitive pull request over the soft cap still arms, with a warning.
+    // cap, which nothing passes. Either is lowered to merge-rule's size_cap hard limit for the class,
+    // which dropped below 600 for sensitive changes on Dec 15. A sensitive pull request over the soft
+    // cap still arms, with a warning.
     const long NewCap = 460, HardCap = 600, SensitiveSoft = 400;
 
     [QualityCommand("arm-check", Usage, 12)]
@@ -87,11 +89,15 @@ static class ArmCheckCommand
         using (snapshot)
         {
             var root = snapshot.RootElement;
+            JsonElement repository = default;
             if (root.TryGetProperty("data", out var data))
-                root = data.GetProperty("repository").GetProperty("pullRequest");
+            {
+                repository = data.GetProperty("repository");
+                root = repository.GetProperty("pullRequest");
+            }
             List<string> no;
             string head = "", warning = "";
-            try { no = Judge(config, required, root, out head, out warning); }
+            try { no = Judge(config, required, root, CurrentGeneration(config, repository), out head, out warning); }
             catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or JsonException)
             {
                 no = [$"incomplete the snapshot lacks a field the decision needs ({e.GetType().Name})"];
@@ -109,7 +115,20 @@ static class ArmCheckCommand
         }
     }
 
-    static List<string> Judge(MergeRuleConfig config, (string Context, long App)[] required, JsonElement json, out string head, out string warning)
+    // Barrier slice 3: the main generation merge-rule last judged against, from the merge-rule-generation checkpoint on
+    // main's head (pending while a sweep judges it, success once drained). Missing, foreign or malformed: none, so nothing arms.
+    internal static string? CurrentGeneration(MergeRuleConfig config, JsonElement repository) =>
+        repository.ValueKind == JsonValueKind.Object && repository.TryGetProperty("main", out var main) && main.ValueKind == JsonValueKind.Object
+        && main.TryGetProperty("target", out var target) && target.ValueKind == JsonValueKind.Object
+        && target.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.Object
+        && status.TryGetProperty("context", out var checkpoint) && checkpoint.ValueKind == JsonValueKind.Object
+        && checkpoint.TryGetProperty("creator", out var creator) && creator.ValueKind == JsonValueKind.Object
+        && creator.TryGetProperty("login", out var login) && login.GetString() == config.StatusPoster
+        && checkpoint.GetProperty("state").GetString() is "PENDING" or "SUCCESS"
+        && checkpoint.GetProperty("description").GetString() is { } generation && Regex.IsMatch(generation, @"\A[0-9a-f]{64}\z")
+            ? generation[..16] : null;
+
+    static List<string> Judge(MergeRuleConfig config, (string Context, long App)[] required, JsonElement json, string? generation, out string head, out string warning)
     {
         var pr = MergeRuleCommand.ParseFacts(json, config);
         head = pr.HeadSha;
@@ -141,18 +160,32 @@ static class ArmCheckCommand
         if (pr.BaseRef != config.Base) no.Add($"base {pr.BaseRef} is not {config.Base}");
         foreach (var (context, app) in required)
         {
+            var verdict = pr.Statuses.Where(s => s.Context == MergeRule.StatusContext && s.Creator == config.StatusPoster)
+                .OrderByDescending(s => s.CreatedAt).FirstOrDefault();
             var green = context == MergeRule.StatusContext
-                ? pr.Statuses.Where(s => s.Context == context && s.Creator == config.StatusPoster)
-                    .OrderByDescending(s => s.CreatedAt).FirstOrDefault()?.State == "success"
+                ? verdict?.State == "success"
                 : suites.GetProperty("nodes").EnumerateArray()
                     .Where(s => s.TryGetProperty("app", out var a) && a.ValueKind == JsonValueKind.Object
                         && a.TryGetProperty("databaseId", out var id) && id.GetInt64() == app)
-                    .SelectMany(s => s.GetProperty("checkRuns").GetProperty("nodes").EnumerateArray())
-                    .Where(r => r.GetProperty("name").GetString() == context)
-                    .OrderByDescending(r => r.GetProperty("databaseId").GetInt64()).FirstOrDefault() is { ValueKind: JsonValueKind.Object } run
+                    .Select(s => (Suite: s, Runs: s.GetProperty("checkRuns").GetProperty("nodes").EnumerateArray()
+                        .Where(r => r.GetProperty("name").GetString() == context).ToList()))
+                    .Where(s => s.Runs.Count > 0)
+                    // Between runs, as merge-rule reads the head's: the newest whose run didn't finish cancelled (Dec 15: a
+                    // cancelled duplicate hid the older run's green one), the newest when every one was. Within the run its
+                    // latest attempt, so a cancelled retry is never passed over for an earlier green one.
+                    .OrderBy(s => s.Suite.GetProperty("status").GetString() == "COMPLETED" && s.Suite.GetProperty("conclusion").GetString() == "CANCELLED" ? 1 : 0)
+                    .ThenByDescending(s => s.Suite.TryGetProperty("workflowRun", out var w) && w.ValueKind == JsonValueKind.Object
+                        ? w.GetProperty("databaseId").GetInt64() : s.Runs.Max(r => r.GetProperty("databaseId").GetInt64()))
+                    .Select(s => s.Runs.MaxBy(r => r.GetProperty("databaseId").GetInt64()))
+                    .FirstOrDefault() is { ValueKind: JsonValueKind.Object } run
                     && run.GetProperty("status").GetString() == "COMPLETED" && run.GetProperty("conclusion").GetString() == "SUCCESS";
             if (!green)
                 no.Add($"{(context == MergeRule.StatusContext ? context : "required-check")} {context} is not success on {head}");
+            // A success judged against another main generation is stale (Engineering ruling A, Dec 14): never arm on it.
+            else if (context == MergeRule.StatusContext && (generation is null || MergeRuleCommand.GenerationTag(verdict!.TargetUrl) != generation))
+                no.Add(generation is null
+                    ? $"merge-rule main's merge-rule-generation checkpoint is missing or unreadable, so no success on {head} is provably current"
+                    : $"merge-rule success on {head} was judged against generation {MergeRuleCommand.GenerationTag(verdict!.TargetUrl) ?? "none"}, not main's current {generation}");
         }
 
         // Guard 5: merge-rule's hold labels.
@@ -210,11 +243,13 @@ static class ArmCheckCommand
                         && x.GetProperty("creator") is { ValueKind: JsonValueKind.Object } who
                         && config.IndependentReview.Posters.Contains(who.GetProperty("login").GetString() ?? "", StringComparer.OrdinalIgnoreCase)));
         }
-        var cap = fixRound ? HardCap : NewCap;
+        var band = config.SizeCap is { } sizeCap ? (sensitive ? sizeCap.Sensitive : sizeCap.NonSensitive) : null;
+        var cap = Math.Min(fixRound ? HardCap : NewCap, band?.Hard ?? HardCap);
+        var soft = sensitive ? config.SizeCap?.Sensitive.Soft ?? SensitiveSoft : long.MaxValue;
         if (whole > cap)
             no.Add($"size WHOLE={whole} over {cap}{(sensitive ? " (sensitive)" : "")}");
-        else if (sensitive && whole > SensitiveSoft)
-            warning = $"sensitive WHOLE={whole} is over the soft {SensitiveSoft}";
+        else if (whole > soft)
+            warning = $"sensitive WHOLE={whole} is over the soft {soft}";
 
         // Guard 7: a sensitive change needs both receipts clean, each with its context's model prefix.
         if (sensitive && !receipts.All(config.AutoArm.Clean))

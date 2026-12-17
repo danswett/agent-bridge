@@ -46,7 +46,9 @@ static partial class MergeRuleCommand
     {
         try
         {
-            var rows = new List<string> { JsonSerializer.Serialize(new { session.CodexWaiver, session.Arm64Waiver }) };
+            // The train switch joins the fingerprint only when on, so markers written while it was unset stay valid.
+            var rows = new List<string> { session.ReleaseTrain ? JsonSerializer.Serialize(new { session.CodexWaiver, session.Arm64Waiver, session.ReleaseTrain })
+                : JsonSerializer.Serialize(new { session.CodexWaiver, session.Arm64Waiver }) };
             var heads = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
             for (var page = 1; ; page++)
             {

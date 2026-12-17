@@ -43,15 +43,18 @@ public sealed class SessionWindowTests
     }
 
     [Theory]
-    [InlineData(CallerKind.App)]
-    [InlineData(CallerKind.Agent)]
-    [InlineData(CallerKind.HostCli)]
-    [InlineData(CallerKind.Other)]
-    public async Task A_claimed_local_caller_cannot_show_a_window_over_another_transport(CallerKind kind)
+    [InlineData(CallerKind.App, SessionWindows.Show)]
+    [InlineData(CallerKind.Agent, SessionWindows.Show)]
+    [InlineData(CallerKind.HostCli, SessionWindows.Show)]
+    [InlineData(CallerKind.Other, SessionWindows.Show)]
+    [InlineData(CallerKind.App, SessionInput.Clear)]
+    [InlineData(CallerKind.Agent, SessionInput.Clear)]
+    [InlineData(CallerKind.HostCli, SessionInput.Clear)]
+    public async Task A_claimed_local_caller_cannot_show_a_window_or_clear_a_box_over_another_transport(CallerKind kind, string op)
     {
         var callers = new FreshCaller(kind);
         var handler = LocalApi.Handler(null!, null!, callers);
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => handler(new Channel(), SessionWindows.Show, Body()));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => handler(new Channel(), op, Body()));
         Assert.Contains("for the person in the app", error.Message);
         Assert.True(callers.Fresh);
     }
@@ -69,7 +72,8 @@ public sealed class SessionWindowTests
         await using var source = new SessionSource(fixture.Options(), fixture.Processes);
         var clock = new FakeTimeProvider(Fixture.T0);
         var machine = new MachineInfo("machine", "Fixture", "windows", "0.1.0");
-        var service = new SessionService(source, machine) { Time = clock, ShowSessionWindow = _ => Task.FromResult(new ShowWindowResult(ShowWindowOutcome.Shown)) };
+        var service = new SessionService(source, machine) { Time = clock, ShowSessionWindow = _ => Task.FromResult(new ShowWindowResult(ShowWindowOutcome.Shown)),
+            ClearInput = _ => Task.FromResult(new ClearInputResult(ClearInputOutcome.Cleared)) };
         var control = new HostControl(new HostControlOptions
         {
             Profile = "fixture", Folder = fixture.Root, Version = "0.1.0", Machine = machine, Running = new(RemoteApproval: true),
@@ -90,20 +94,22 @@ public sealed class SessionWindowTests
         var handler = LocalApi.Handler(service, control, new FreshCaller(kind), credentials: credentials);
         var hello = Assert.IsType<HelloResult>(await handler(channel, Ops.Hello, JsonSerializer.SerializeToElement(new { changes = true })));
         Assert.Equal(offered, hello.Capabilities.Contains(SessionWindows.Capability));
+        Assert.Equal(offered, hello.Capabilities.Contains(SessionInput.Capability));
         if (scoped) { credentials.RevokeSession(Id, "fixture"); } else { Scope(); }
         clock.Advance(service.HelloCheck);
         Assert.Equal(local && kind == CallerKind.App, local ? stream.Length > 0 : other.Sent > 0);
         hello = Assert.IsType<HelloResult>(await handler(channel, Ops.Hello, default));
         Assert.Equal(local && kind == CallerKind.App && scoped, hello.Capabilities.Contains(SessionWindows.Capability));
+        Assert.Equal(local && kind == CallerKind.App && scoped, hello.Capabilities.Contains(SessionInput.Capability));
     }
 
-    [Fact]
-    public async Task Remote_show_is_refused_when_person_pins_are_disabled()
+    [Theory, InlineData(SessionWindows.Show), InlineData(SessionInput.Clear)]
+    public async Task Remote_show_and_clear_are_refused_when_person_pins_are_disabled(string op)
     {
         using var fixture = new Fixture();
         using var key = P256KeyPair.Generate();
         using var policy = new RemoteAuthorization(false, new TrustedPeerStore(fixture.Root, key.Public, () => "account"));
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => policy.Handler(null!)(null!, SessionWindows.Show, Body()));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => policy.Handler(null!)(null!, op, Body()));
         Assert.Contains("current person pin", error.Message);
     }
 
