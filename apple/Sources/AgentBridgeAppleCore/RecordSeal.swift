@@ -99,7 +99,8 @@ public enum RecordSeal {
             let box = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: bytes[78 ..< 90]),
                                             ciphertext: bytes[90 ..< end], tag: bytes[end...])
             plaintext = try AES.GCM.open(box, using: key, authenticating: aad)
-        } catch CryptoKitError.authenticationFailure {
+        } catch {
+            // Any refusal to open, not only CryptoKitError.authenticationFailure, is the record's bad tag.
             throw Failure.badTag
         }
         let writer = Array(bytes[22 ..< 38])
