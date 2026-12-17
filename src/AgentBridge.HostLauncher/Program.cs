@@ -17,6 +17,8 @@ Environment.SetEnvironmentVariable(AgentBridge.Local.HostLauncherContract.Stable
 if (CoordinatorMode.Requested(args)) { return await CoordinatorMode.RunAsync(args); }
 // A person's slots on|off|status (SlotsMode), answered by this copy, the root's too: never forwarded to a slot or a host.
 if (SlotsMode.Requested(args)) { return await SlotsMode.RunAsync(args, LauncherLog.For(LauncherLog.ProfileFolder([]))); }
+// The update watchdog's and root observer's own runs of this image (ObserverMode), before any forwarding to a slot.
+if (ObserverMode.Requested(args)) { return await ObserverMode.RunAsync(args); }
 // A root copy beside Update.exe only forwards to the active slot's own copy (SlotEntry, #6636).
 if (await StableEntryMode.RunGuardedAsync(Environment.ProcessPath, args,
     LauncherLog.For(LauncherLog.ProfileFolder(args)), resumed: stableEntry is "switch", tell: StableEntryMode.Tell) is { } stableEntryCode) { return stableEntryCode; }
