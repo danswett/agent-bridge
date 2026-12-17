@@ -98,6 +98,9 @@ public final class SessionOrder {
         var groupDeviceTag: String?
         /// This device's collapsed groups (session-order-roaming.md §3): never in groupRecords.
         var collapsedGroups: [String] = []
+        /// Row registers from the order record (session-order-roaming.md §4), kept as a rows-only record
+        /// until rows are projected here, so a write of ours never drops them.
+        var orderRows: String?
     }
 
     private let storage: (any SessionOrderStorage)?
@@ -160,6 +163,7 @@ public final class SessionOrder {
         let tag = record["groupDeviceTag"] as? String ?? ""
         state.groupDeviceTag = tag.count == 32 && tag.allSatisfy { "0123456789abcdef".contains($0) } ? tag : nil
         state.collapsedGroups = strings("collapsedGroups").filter(live.contains)
+        state.orderRows = record["orderRows"] as? String
         return (state, groups, RegisterMap(records?["membership"]))
     }
 
@@ -560,11 +564,11 @@ public extension SessionOrder {
 
     /// A register written by this device, with a counter above every one it has seen.
     private func write(member: Bool, _ key: String, _ value: String?, tombstone: Bool = false) {
-        let counters = (groupRegisters.registers + memberRegisters.registers).map(\.counter)
+        let counters = (groupRegisters.registers + memberRegisters.registers + rowRegisters.values).map(\.counter)
         if state.groupDeviceTag == nil {
             state.groupDeviceTag = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         }
-        let day = tombstone ? Int64((now().timeIntervalSince1970 / Self.day).rounded(.down)) : nil
+        let day = tombstone ? today : nil
         let register = GroupRegister(value: value, counter: (counters.max() ?? 0) + 1,
                                      deviceTag: state.groupDeviceTag ?? "", tombstone: tombstone, day: day)
         if member {
@@ -594,5 +598,43 @@ public extension SessionOrder {
             }
         }
         return changed || (listingDirty && now().timeIntervalSince(listingSavedAt) >= Self.day)
+    }
+}
+
+// MARK: The order record, as SyncStore in SessionOrder.cs
+
+extension SessionOrder {
+    private var today: Int64 { Int64((now().timeIntervalSince1970 / Self.day).rounded(.down)) }
+
+    private var rowRegisters: [String: GroupRegister] {
+        state.orderRows.flatMap { try? OrderRecord.parse($0) }?.rows ?? [:]
+    }
+
+    private var orderState: OrderState {
+        let all = { (map: RegisterMap) -> [String: GroupRegister] in
+            Dictionary(uniqueKeysWithValues: map.keys.compactMap { key in map[key].map { (key, $0) } })
+        }
+        return OrderState(rows: rowRegisters, membership: all(memberRegisters), groups: all(groupRegisters))
+    }
+
+    /// The record to write, never which groups are collapsed; as SyncStore.Read, rows of no machine are left out.
+    func orderRecordText() throws -> String {
+        var local = orderState
+        (local.rows, local.membership) = (local.rows.filter { !$0.key.hasPrefix("\n") },
+                                          local.membership.filter { !$0.key.hasPrefix("\n") })
+        let text = OrderRecord.encode(local, nowDay: today)
+        _ = try OrderRecord.parse(text)
+        return text
+    }
+
+    /// Merges a record from the hub into this device's registers and saves them.
+    func applyOrderRecord(_ text: String) throws {
+        let merged = try OrderRecord.merge(orderState, OrderRecord.parse(text))
+        for key in merged.groups.keys.sorted(by: OrderRecord.ordinal) { groupRegisters[key] = merged.groups[key] }
+        for key in merged.membership.keys.sorted(by: OrderRecord.ordinal) {
+            memberRegisters[key] = merged.membership[key]
+        }
+        state.orderRows = merged.rows.isEmpty ? nil : OrderRecord.encode(OrderState(rows: merged.rows), nowDay: today)
+        save()
     }
 }
