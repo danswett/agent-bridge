@@ -648,9 +648,13 @@ async Task<int> ServeAsync(HostHandover handover)
         hostInbox.OrCreate, () => identity.Account?.AccountId, Path.Combine(identity.Folder, "inbox"),
         () => Launchers.Find("copilot") is { } copilot ? agentLocator.Find(copilot, settings.Launch.Agent(copilot.Id)) : null, (start, arguments) =>
         {
-            using var keeper = AgentBridge.Inbox.Launch.KeeperProcesses.Start(Environment.ProcessPath!, ["keeper", "--profile", profile, .. arguments],
-                start.Environment, start.Directory);
-            return keeper.Process;
+            // From the copied runtime, so a live keeper does not hold the installation against an app update.
+            return SessionConsoleImage.Start("keeper", Environment.ProcessPath!, exe =>
+            {
+                using var keeper = AgentBridge.Inbox.Launch.KeeperProcesses.Start(exe, ["keeper", "--profile", profile, .. arguments],
+                    start.Environment, start.Directory);
+                return keeper.Process;
+            }, Log);
         }, log: Log, alive: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open is { HasExited: false }; },
         terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; });
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
