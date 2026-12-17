@@ -45,6 +45,7 @@ See [sessions.list](v1-sessions.md#sessionslist) and
 ```
 
 - Only the caller's own account is listed; the relay sends no other account's machines, and the request carries no account or principal.
+- The person in the local app may also call `fleet.list` and `fleet.find` (Chief ruling, Dec 15), read-only, for the Fleet page: the same projection, `include`, paging (its cursor is bound to that connection) and audit, written as `person:local` before the read. Any other caller without `agent.hello` is refused as before; it grants no other agent op, write or launch right.
 - `displayRole` is the explicit host-recorded launcher claim (`lead`, `builder`, `reviewer`, `helper`), only on live rows. It is untrusted display metadata, independent of `sessionRole`, never inferred from names/titles or used as authority. Missing means unknown. Content-inclusive reads (including `Get-FleetList`) also retain native friendly names; neither field is scraped from agent workspaces.
 - Only those fields come back: no prompt or question text, paths or tokens. `name` is a person's text, so it is returned only with `include: "content"`. The additive `machines` field does not change the existing `sessions` projection; older clients may ignore it.
 - Sessions also carry optional observed evidence, following [the canonical contract](https://github.com/danswett/agent-bridge/issues/2688): `stale` (host-threshold boolean), `attention: {kind}`, `openAsks` (count), `unsentLength` (count), `unsentHash`, `observedAt`, `lastReplyAt`, `provenance`, and `senderVerified`.

@@ -104,7 +104,7 @@ public sealed class McpShimStageTests : IDisposable
             Assert.Equal(["mcp"], command.Args);
         }
         Assert.Equal("tampered", File.ReadAllText(copy));
-        Assert.Contains(problems, p => p.Contains("cannot be replaced"));
+        Assert.Contains(problems, p => p.StartsWith("[mcp-shim-direct] ") && p.Contains("cannot be replaced"));
     }
 
     [WindowsFact("the MCP shim is staged only on Windows")]
