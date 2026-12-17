@@ -285,6 +285,9 @@ public sealed partial class QuestionViewModel : Observable
     public bool ShowReadOnlyFields => !Answerable && Fields.Count > 0 && Why is not ("atMachine" or "approvalOff");
 
     public string FreeText { get => freeText; set { if (Set(ref freeText, value)) { Error = null; } } }
+    // Whether a quit would lose anything typed or chosen in this answer (#7004); a default the
+    // question offered is not. An answer that failed keeps what was chosen to send again.
+    public bool HasDraft => freeText.Length > 0 || Fields.Any(f => f.Edited) || deliveries.Get(Key)?.State == DeliveryState.Failed;
 
     public bool OtherOpen { get => otherOpen; private set { if (Set(ref otherOpen, value)) { Raise(nameof(ShowSend)); } } }
 
@@ -687,7 +690,15 @@ public sealed partial class FieldViewModel : Observable
             FieldType.Text => spec.Default is { ValueKind: JsonValueKind.String } t ? t.GetString()! : spec.Default is { ValueKind: JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False } x ? x.GetRawText() : "",
             _ => "",
         };
+        (initialOtherChosen, initialOtherText, initialBool, initialText) = (otherChosen, otherText, boolValue, text);
     }
+
+    readonly bool initialOtherChosen;
+    readonly string initialOtherText;
+    readonly bool? initialBool;
+    readonly string initialText;
+    // Whether the person has changed anything the question offered (#7004): a default is not typing.
+    public bool Edited => touched || otherChosen != initialOtherChosen || otherText != initialOtherText || boolValue != initialBool || text != initialText;
 
     public string Name => spec.Name;
     public string Label => spec.Title ?? spec.Name;

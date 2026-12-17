@@ -1,0 +1,29 @@
+using System.Security.Cryptography;
+using System.Text;
+
+namespace AgentBridge.Host.Fleet;
+
+// A catalog role's seat ID: the same on every host for the same role name (trimmed, case-insensitive), with no coordination.
+// Shaped as a version-4 UUID, which the seat store requires, from SHA-256 of the name.
+public static class RoleSeatId
+{
+    public static string For(string roleName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(roleName);
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes("agent-bridge role seat v1\n" + roleName.Trim().ToLowerInvariant()))[..16];
+        bytes[6] = (byte)((bytes[6] & 0x0F) | 0x40);
+        bytes[8] = (byte)((bytes[8] & 0x3F) | 0x80);
+        return new Guid(bytes, bigEndian: true).ToString("D");
+    }
+}
+
+public sealed record SeatClaim(string? Error, string RoleId, int Epoch);
+public sealed record SeatHolder(string? Error, string RoleId, string? HolderSessionId, int Epoch);
+
+// What the launch hook and send/find --role (LANE-NATIVE) use; the host's RoleSeatClient (#6866 step 4b) implements it.
+public interface IRoleSeatClient
+{
+    Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default);
+    Task<SeatHolder> ReadAsync(string roleName, CancellationToken ct = default);
+    Task<string?> EndAsync(string roleName, string sessionId, CancellationToken ct = default);
+}

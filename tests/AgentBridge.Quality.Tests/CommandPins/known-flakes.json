@@ -1,0 +1,5 @@
+{"Order":100,"Args":["--repository","not a repo"],"Code":1,"Text":"Give --repository OWNER/REPO","Usage":[
+  "  known-flakes [--repository OWNER/REPO]",
+  "      List main's trusted open flaky issues as the plan job's known-flakes",
+  "      output, for the known-flake retry on the Linux product shards."
+]}

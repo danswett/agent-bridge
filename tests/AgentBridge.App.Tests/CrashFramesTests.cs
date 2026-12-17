@@ -1,0 +1,180 @@
+using System.Text;
+using System.Text.Json;
+using AgentBridge.App.Core;
+using AgentBridge.App.Core.Feedback;
+using Xunit;
+
+namespace AgentBridge.App.Tests;
+
+// #7765 (owner ruling, Dec 16): an automatic crash report names the app's own methods the error passed through, and
+// nothing else of the error. Fakes only: an exception raised here through product code, never a real crash.
+public sealed class CrashFramesTests : IDisposable
+{
+    const string Canary = "canary-secret-person";
+    readonly string root = Directory.CreateTempSubdirectory("ab-crash-frames-").FullName;
+    public void Dispose() => Directory.Delete(root, true);
+
+    // An error raised inside product code (RunMarker's constructor), carrying the canary three ways: in the path it
+    // was given as an argument, in the message the runtime made from that path, and in an outer message of our own.
+    Exception Crash()
+    {
+        var file = Path.Combine(root, "a-file");
+        File.WriteAllText(file, "");
+        try { RunMarker.Start(Path.Combine(file, Canary), "1.2.3"); }
+        catch (Exception inner) { return new InvalidOperationException($"the title was {Canary}", inner); }
+        throw new InvalidOperationException("the fixture did not fail");
+    }
+
+    static void NoCanary(string text)
+    {
+        Assert.DoesNotContain(Canary, text, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("a-file", text, StringComparison.Ordinal);
+        Assert.DoesNotContain(".cs", text, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void A_crash_is_named_by_the_apps_own_methods_and_nothing_of_its_message_arguments_paths_or_other_code()
+    {
+        var crash = Crash();
+        Assert.Contains(Canary, crash.ToString());
+
+        var frames = CrashFrames.Of(crash);
+
+        // The inner exception's frames are there: the product method it came through, by type and method only.
+        Assert.Contains("AgentBridge.App.Core.RunMarker.Start", frames);
+        Assert.All(frames, f => Assert.True(CrashFrames.IsName(f), f));
+        Assert.All(frames, NoCanary);
+        // This test, xunit and the runtime are not the product: one "[external]" for each run of them, never a name.
+        Assert.Contains(CrashFrames.External, frames);
+        Assert.DoesNotContain(frames, f => f.Contains("Tests", StringComparison.Ordinal) || f.StartsWith("System", StringComparison.Ordinal) || f.Contains("Xunit", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(frames.Zip(frames.Skip(1)), pair => pair.First == CrashFrames.External && pair.Second == CrashFrames.External);
+        Assert.InRange(frames.Count, 2, CrashFrames.Max);
+        Assert.Empty(CrashFrames.Of(null));
+    }
+
+    [Fact]
+    public void What_a_marker_stored_is_checked_again_and_anything_that_is_not_a_name_of_ours_is_sent_as_external()
+    {
+        string?[] stored =
+        [
+            @"C:\Users\" + Canary + @"\src\RunMarker.cs:line 12", "AgentBridge.App.Core.RunMarker.Start", "AgentBridge.App.Session View.Show",
+            "System.IO.File.ReadAllText", null, "AgentBridge", "AgentBridge.App.Core.RunMarker..ctor", "AgentBridge.App.SessionView.<ShowResponse>b__12_0",
+            "AgentBridge.App.X/../y", "at AgentBridge.App.Core.RunMarker.Start(String dir)",
+        ];
+
+        Assert.Equal([CrashFrames.External, "AgentBridge.App.Core.RunMarker.Start", CrashFrames.External, "AgentBridge.App.Core.RunMarker..ctor",
+            "AgentBridge.App.SessionView.<ShowResponse>b__12_0", CrashFrames.External], CrashFrames.Kept(stored));
+        // Nothing of ours left is nothing worth sending; and a long list is cut at the bound, not refused.
+        Assert.Null(CrashFrames.Kept(["System.String.Concat", @"C:\secret"]));
+        Assert.Null(CrashFrames.Kept(null));
+        Assert.Equal(CrashFrames.Max, CrashFrames.Kept(Enumerable.Range(0, 60).Select(n => $"AgentBridge.App.Type{n}.Method"))!.Count);
+        Assert.False(CrashFrames.IsName("AgentBridge." + new string('x', 400)));
+    }
+
+    // #7981 review, P2: the sender refuses a whole report, never to retry, when any string in it reads like the name of a
+    // secret, and a method of ours may honestly be named so. Such a name is sent as "[app]": ours, unnamed.
+    const string NamedLikeASecret = "AgentBridge.App.Core.AuthState.RefreshToken";
+
+    [Fact]
+    public void A_name_of_ours_the_sender_would_take_for_a_secrets_name_is_sent_as_app_and_never_as_external()
+    {
+        Assert.Equal(["AgentBridge.App.Core.RunMarker.Start", CrashFrames.Unnamed, CrashFrames.External, "AgentBridge.App.Core.RunMarker..ctor"],
+            CrashFrames.Kept(["AgentBridge.App.Core.RunMarker.Start", NamedLikeASecret, "AgentBridge.App.Core.SignIn.<StorePassword>b__3_0", "System.String.Concat", "AgentBridge.App.Core.RunMarker..ctor"]));
+        // One stored as "[app]" by the run that crashed stays so; a run of them is one; and only markers is nothing worth sending.
+        Assert.Equal([CrashFrames.Unnamed, "AgentBridge.App.Core.RunMarker.Start"], CrashFrames.Kept([CrashFrames.Unnamed, CrashFrames.Unnamed, "AgentBridge.App.Core.RunMarker.Start"]));
+        Assert.Null(CrashFrames.Kept([NamedLikeASecret, "System.String.Concat", CrashFrames.Unnamed]));
+        // What is sent is exactly what Kept writes: the marker is allowed, the name it stands for is not.
+        using var withheld = JsonDocument.Parse("""["AgentBridge.App.Core.RunMarker.Start","[app]"]""");
+        using var named = JsonDocument.Parse($$"""["AgentBridge.App.Core.RunMarker.Start","{{NamedLikeASecret}}"]""");
+        Assert.True(CrashFrames.IsAllowed(withheld.RootElement));
+        Assert.False(CrashFrames.IsAllowed(named.RootElement));
+    }
+
+    sealed class Uplink : IFeedbackUplink
+    {
+        public int Uploads;
+        public long MaxBytes => 8 * 1024 * 1024;
+        public Task<string> RequestSlotAsync(long storedSize, CancellationToken ct) => Task.FromResult("/v1/feedback/x");
+        public Task UploadAsync(string slotUrl, byte[] stored, CancellationToken ct) { Uploads++; return Task.CompletedTask; }
+    }
+
+    [Fact]
+    public async Task A_crash_that_passed_through_a_method_named_like_a_secret_is_still_reported()
+    {
+        var dir = Path.Combine(root, "run");
+        using (var crashed = RunMarker.Start(dir, "1.2.3")) { crashed.RecordCrash(Crash()); }
+        using var next = RunMarker.Start(dir, "1.2.3");
+        var previous = next.Previous with { Frames = ["AgentBridge.App.Core.RunMarker.Start", NamedLikeASecret, "AgentBridge.App.Core.RunMarker..ctor"] };
+        using var key = NSec.Cryptography.Key.Create(NSec.Cryptography.KeyAgreementAlgorithm.X25519);
+        var recipient = new FeedbackRecipient("test", key.PublicKey.Export(NSec.Cryptography.KeyBlobFormat.RawPublicKey));
+
+        var bundle = Assert.IsType<FeedbackGatherResult.Ready>(RecoveryFeedback.Build(previous, DateTimeOffset.UnixEpoch)).Bundle;
+        var text = Encoding.UTF8.GetString(bundle.CanonicalBytes.Span);
+        Assert.DoesNotContain("RefreshToken", text, StringComparison.Ordinal);
+        Assert.Contains("\"[app]\"", text, StringComparison.Ordinal);
+        var uplink = new Uplink();
+        Assert.IsType<FeedbackSendResult.Sent>(await new FeedbackSender(uplink, recipient).SendAsync(bundle, default));
+        Assert.Equal(1, uplink.Uploads);
+
+        // The premise, so this cannot pass by the sender having stopped looking: the same report with the name in it is refused for good.
+        var named = RecoveryFeedback.Restore(Encoding.UTF8.GetBytes(text.Replace("\"[app]\"", $"\"{NamedLikeASecret}\"", StringComparison.Ordinal)), bundle.BundleId.ToArray(), DateTimeOffset.UnixEpoch, frames: true);
+        var refused = Assert.IsType<FeedbackSendResult.Failed>(await new FeedbackSender(uplink, recipient).SendAsync(named, default));
+        Assert.Equal((FeedbackFailureReason.BadRequest, FeedbackRetry.Never), (refused.Reason, refused.Retry));
+        Assert.Equal(1, uplink.Uploads);
+    }
+    [Fact]
+    public void A_crash_recorded_by_one_run_reaches_the_next_runs_report_as_frames_and_says_so_to_the_person()
+    {
+        var dir = Path.Combine(root, "run");
+        using (var crashed = RunMarker.Start(dir, "1.2.3")) { crashed.RecordCrash(Crash()); }
+        using var next = RunMarker.Start(dir, "1.2.3");
+        Assert.Contains("AgentBridge.App.Core.RunMarker.Start", next.Previous.Frames!);
+
+        var bundle = Assert.IsType<FeedbackGatherResult.Ready>(RecoveryFeedback.Build(next.Previous, DateTimeOffset.UnixEpoch)).Bundle;
+        var text = Encoding.UTF8.GetString(bundle.CanonicalBytes.Span);
+        NoCanary(text);
+        using var doc = JsonDocument.Parse(text);
+        var recovery = doc.RootElement.GetProperty("recovery");
+        Assert.Equal("crash", recovery.GetProperty("Stage").GetString());
+        Assert.Contains("AgentBridge.App.Core.RunMarker.Start", recovery.GetProperty("Frames").EnumerateArray().Select(f => f.GetString()));
+        Assert.True(RecoveryFeedback.IsAllowed(doc.RootElement));
+        var row = Assert.Single(bundle.Items);
+        Assert.Contains("names of the app's own methods", row.Summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("metadata only", row.Summary, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void A_run_with_no_frames_sends_the_report_it_always_sent_and_frames_are_never_sent_for_a_hang()
+    {
+        var plain = new PreviousRun(true, "1.2.3", DateTimeOffset.UnixEpoch, "System.InvalidOperationException 0x80131509\n   at AgentBridge.App.SessionView.Measure()");
+        var hang = new PreviousRun(true, "1.2.3", DateTimeOffset.UnixEpoch, Hang: new(DateTimeOffset.UnixEpoch, 1, 30, []))
+        { Frames = ["AgentBridge.App.Core.RunMarker.Start"] };
+        foreach (var run in new[] { plain, hang })
+        {
+            var bundle = Assert.IsType<FeedbackGatherResult.Ready>(RecoveryFeedback.Build(run, DateTimeOffset.UnixEpoch)).Bundle;
+            using var doc = JsonDocument.Parse(bundle.CanonicalBytes);
+            // Nothing is parsed out of the stored crash text (crash-reports.md), so its "at ..." line names no frame.
+            Assert.False(doc.RootElement.GetProperty("recovery").TryGetProperty("Frames", out _));
+            Assert.True(RecoveryFeedback.IsAllowed(doc.RootElement));
+            Assert.Contains("metadata only", Assert.Single(bundle.Items).Summary, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Theory]
+    [InlineData("""["AgentBridge.App.Core.RunMarker.Start","[external]"]""", true)]
+    [InlineData("""["[external]"]""", false)]
+    [InlineData("""[]""", false)]
+    [InlineData("\"AgentBridge.App.Core.RunMarker.Start\"", false)]
+    [InlineData("""["AgentBridge.App.Core.RunMarker.Start",7]""", false)]
+    [InlineData("""["[external]","[external]","AgentBridge.App.Core.RunMarker.Start"]""", false)]
+    [InlineData("""["AgentBridge.App.Core.RunMarker.Start","C:\\Users\\someone\\notes.txt"]""", false)]
+    [InlineData("""["AgentBridge.App.Core.RunMarker.Start","the title was secret"]""", false)]
+    public void A_stored_or_outgoing_report_is_refused_unless_its_frames_are_exactly_names_of_ours(string frames, bool allowed)
+    {
+        var json = $$$"""{"schema":"{{{FeedbackLimits.Schema}}}","bundleId":"AAAAAAAAAAAAAAAAAAAAAA","createdAt":"2026-11-18T12:00:00Z","recovery":{"Version":"1.2.3","Stage":"crash","StartedAt":null,"HangAt":null,"SecondsStalled":null,"ExceptionType":"System.InvalidOperationException","HResult":null,"Frames":{{{frames}}}}}""";
+        using var doc = JsonDocument.Parse(json);
+        Assert.Equal(allowed, RecoveryFeedback.IsAllowed(doc.RootElement));
+        using var tooMany = JsonDocument.Parse(json.Replace(frames, "[" + string.Join(",", Enumerable.Range(0, CrashFrames.Max + 1).Select(n => $"\"AgentBridge.App.Type{n}.Method\"")) + "]"));
+        Assert.False(RecoveryFeedback.IsAllowed(tooMany.RootElement));
+    }
+}

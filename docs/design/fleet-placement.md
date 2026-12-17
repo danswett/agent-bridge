@@ -56,3 +56,27 @@ placement reason before dispatch; the launch result returns `target` and
 `placementReason`. Refusal audits retain the actual refusal code separately from
 the selection explanation. Grant, cap, trust and dispatch checks remain unchanged. A
 refusal never triggers another candidate or HA fallback.
+
+## Host build compatibility
+
+For [old-host detection](https://github.com/danswett/agent-bridge/issues/5899),
+`fleet list` shows `health.hostVersion`, `minimumHostVersion` and `compatible`,
+`outdated` or `unknown` in text and JSON. The newer source-host/CLI release is the
+minimum; placement uses its executing release. A CLI/host without release metadata,
+or source `hello.machine.dev`, cannot establish release-feature parity: minimum and
+compatibility are `unknown`, with explicit warnings and observed versions retained.
+An unreadable source version falls back to the CLI baseline; stderr warnings name
+the source host, observed build (or unknown), and effective minimum.
+Release ordering normalizes three components to revision zero, ignores build
+metadata and ranks prereleases below the corresponding stable release.
+
+Placement reads the account-scoped registry before probing and dispatch, skipping
+fresh verified remote builds below the minimum before calling their placement verb.
+It rechecks the selected host after the final probe; becoming outdated refuses
+without replacement. The source executing build is known directly. Missing, stale
+or unverifiable evidence warns as `unknown`, not compatibility or authority.
+Logs name the exact host, observed version and minimum; `placementReason` retains
+one bounded warning even on early probe refusal/timeout. Unready/publishing registries
+also warn; account, connection, membership and kill-switch refusals never downgrade.
+Existing grants, trust, capacity, freshness and uncertainty gates remain. No wire
+fields change; this does not update or restart a live host.

@@ -36,18 +36,28 @@ public sealed record PromptOrigin(UserMessageFrom From, IReadOnlyList<string> Fa
 
     // The prompt of a turn in the stored conversation, drawn as the live one is (#1611); the
     // session's driver isn't known of an earlier turn, so no "by".
-    public static PromptOrigin? OfHistory(HistoryPrompt? prompt, bool allowLegacy = true, TurnKind? kind = null) => prompt is { Text.Length: > 0 } || kind is TurnKind.Notification or TurnKind.Scheduled
-        ? Build(FromOf(prompt?.From, kind), prompt?.Text ?? "", prompt?.Label, null, false,
+    public static PromptOrigin? OfHistory(HistoryPrompt? prompt, bool allowLegacy = true, TurnKind? kind = null, Func<string, string?>? machineNameOf = null) => prompt is { Text.Length: > 0 } || kind is TurnKind.Notification or TurnKind.Scheduled
+        ? Build(FromOf(prompt?.From, kind), prompt?.Text ?? "", Named(prompt?.Label, prompt?.From, machineNameOf), null, false,
             allowLegacy && prompt?.From is null && prompt?.Label is null && kind is not (TurnKind.Notification or TurnKind.Scheduled), kind)
         : null;
 
-    public static PromptOrigin? Of(Session s, bool repeat = false)
+    public static PromptOrigin? Of(Session s, bool repeat = false, Func<string, string?>? machineNameOf = null)
     {
         var a = s.Activity;
         var by = s.Driver == DriverKind.Agent ? s.DriverPrincipal : null;
         return string.IsNullOrEmpty(a.UserMessage) && a.Kind is not (TurnKind.Notification or TurnKind.Scheduled) ? null
-            : Build(FromOf(a.UserMessageFrom, a.Kind), a.UserMessage ?? "", a.UserMessageLabel, by, repeat,
+            : Build(FromOf(a.UserMessageFrom, a.Kind), a.UserMessage ?? "", Named(a.UserMessageLabel, a.UserMessageFrom, machineNameOf), by, repeat,
                 a.UserMessageFrom is null && a.UserMessageLabel is null && a.Kind is not (TurnKind.Notification or TurnKind.Scheduled), a.Kind);
+    }
+
+    // The host labels an agent's message "<session> on <machine>" with the sender's relay device id, cut to the label's
+    // 64 bytes, so often only its start. The person reads the name the app shows for that machine; an id it does not
+    // know stays as it is.
+    static string? Named(string? label, UserMessageFrom? from, Func<string, string?>? machineNameOf)
+    {
+        if (from != UserMessageFrom.Agent || machineNameOf is null || label is null) { return label; }
+        var at = label.LastIndexOf(" on ", StringComparison.Ordinal);
+        return at > 0 && machineNameOf(label[(at + 4)..].Trim()) is { Length: > 0 } name ? $"{label[..at]} on {name}" : label;
     }
 
     internal static UserMessageFrom FromOf(UserMessageFrom? from, TurnKind? kind) => from ?? kind switch
@@ -81,6 +91,8 @@ public sealed record PromptOrigin(UserMessageFrom From, IReadOnlyList<string> Fa
 
     static PromptOrigin? Build(UserMessageFrom from, string message, string? label, string? driver, bool repeat, bool legacy, TurnKind? kind)
     {
+        // What the person reads: the host's delivery headers are not words of the prompt (DeliveryEnvelope.ForDisplay).
+        message = DeliveryEnvelope.ForDisplay(message);
         var relay = from == UserMessageFrom.Agent || legacy ? Relay(message) : null;
         if (legacy && relay is { } hint)
         {

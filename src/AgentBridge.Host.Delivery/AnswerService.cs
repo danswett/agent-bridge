@@ -6,6 +6,7 @@ using AgentBridge.Host.Delivery.Claude;
 using AgentBridge.Host.Delivery.Codex;
 using AgentBridge.Host.Delivery.Copilot;
 using System.Security.Cryptography;
+using System.Text;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Delivery;
@@ -113,6 +114,10 @@ public sealed class AnswerOptions
     public bool CopilotRemoteApproval { get; init; } = true;
 
     public TimeProvider Time { get; init; } = TimeProvider.System;
+
+    // The host's version as hello reports it, for each answer's delivery record; null when the
+    // caller has none. The delivery library's own assembly version is not the host's.
+    public string? HostVersion { get; init; }
 
     // As ReplyOptions.Writes: confirmation looks again as soon as the transcript is written to.
     public TranscriptWrites? Writes { get; init; }
@@ -384,9 +389,11 @@ public sealed class AnswerService : ISessionAnswerer
             case "claude":
                 return () =>
                 {
+                    // Words of the person's own (#7947) were planned from the screen; read again later, only what Claude should
+                    // have recorded for them matters.
                     if (ClaudeTranscript.Find(at.Transcript, at.Call).Input is not { } input
                         || ClaudeForm.Read(input).Form is not { } form
-                        || ClaudePlanner.Plan(form, asked).Plan is not { } plan) { return Task.FromResult<AnswerResult?>(null); }
+                        || (ClaudeOther.Asked(form, asked) ? ClaudeOther.Expected(form, asked) : ClaudePlanner.Plan(form, asked).Plan) is not { } plan) { return Task.FromResult<AnswerResult?>(null); }
                     return Task.FromResult(LateClaude(at.Transcript, at.Call, at.Offset, plan, timeline));
                 };
             default:
@@ -552,11 +559,34 @@ public sealed class AnswerService : ISessionAnswerer
 
     async Task<AnswerResult> DeliverAsync(AnswerRequest request, Guid key, DeliveryTimeline timeline, IEscapedConfirmation? confirmed, AttemptLedger.Owner by, Func<Guid, Session, Question, Action<AnswerOutcome>?>? prepare)
     {
+        var trace = new CopilotAnswerTrace(options.Time, request.Request, request.Id);
+        var previous = CopilotAnswerTrace.Current.Value;
+        CopilotAnswerTrace.Current.Value = trace;
+        AnswerResult? result = null;
+        try { return result = await DeliverCoreAsync(request, key, timeline, confirmed, by, prepare, trace); }
+        finally
+        {
+            CopilotAnswerTrace.Current.Value = previous;
+            // A throw here would replace the outcome of an answer already typed; the record is
+            // only diagnostics, so its failure is dropped rather than reported as the delivery's.
+            try
+            {
+                var digest = SHA256.HashData(Encoding.UTF8.GetBytes("delivery-record/v1:session\0" + request.Id));
+                var keyed = ledger.Keyed(digest);
+                log(trace.Record(key, keyed is null ? null : Convert.ToHexString(keyed), timeline, result, options.HostVersion));
+            }
+            catch (Exception e) when (e is not OutOfMemoryException) { }
+        }
+    }
+
+    async Task<AnswerResult> DeliverCoreAsync(AnswerRequest request, Guid key, DeliveryTimeline timeline, IEscapedConfirmation? confirmed, AttemptLedger.Owner by, Func<Guid, Session, Question, Action<AnswerOutcome>?>? prepare, CopilotAnswerTrace trace)
+    {
         try
         {
             if (!options.PlatformSupported) { return Refused("answering is not supported on this platform yet; answer at the machine"); }
             if (probe.Active() is { } active) { return Refused(active); }
             var session = source.GetForDelivery(request.Id);
+            trace.Observe(session, request.Question);
             if (session is null) { return Stale("the session has ended"); }
             if (session.Question is not { } question || question.Id != request.Question) { return Stale("the session is no longer asking that question"); }
             var permission = session.Agent == AgentKind.Copilot && question.Kind == QuestionKind.Approval;
@@ -581,7 +611,7 @@ public sealed class AnswerService : ISessionAnswerer
                     AgentKind.Claude => await ClaudeAsync(session, question, request, timeline, by),
                     AgentKind.Codex => await CodexAsync(session, question, request, timeline, confirmed, by),
                     _ when permission => await CopilotPermissionAsync(session, question, request, timeline, confirmed, by),
-                    _ => await CopilotAsync(session, question, request, timeline, by),
+                    _ => await CopilotAsync(session, question, request, timeline, by, trace),
                 };
                 if (result.Outcome is AnswerOutcome.Refused or AnswerOutcome.Stale or AnswerOutcome.Busy) { timeline.CompleteAudit(AnswerOutcome.Refused); }
                 return result;
@@ -654,15 +684,12 @@ public sealed class AnswerService : ISessionAnswerer
 
     // Every answer to a Copilot form leaves one line in the log saying how it went
     // (CopilotAnswerTrace), whatever it ended in, the screen reads it made counted against it.
-    async Task<AnswerResult> CopilotAsync(Session session, Question question, AnswerRequest request, DeliveryTimeline timeline, AttemptLedger.Owner by)
+    async Task<AnswerResult> CopilotAsync(Session session, Question question, AnswerRequest request, DeliveryTimeline timeline, AttemptLedger.Owner by, CopilotAnswerTrace trace)
     {
-        var trace = new CopilotAnswerTrace(options.Time, request.Request, session.Id);
-        CopilotAnswerTrace.Current.Value = trace;
         AnswerResult? result = null;
         try { return result = await CopilotFormAsync(session, question, request, timeline, trace, by); }
         finally
         {
-            CopilotAnswerTrace.Current.Value = null;
             trace.Stage("confirmed");
             log(trace.Line(result));
         }
@@ -1692,6 +1719,7 @@ public sealed class AnswerService : ISessionAnswerer
             }
 
             ConsoleScreen screen;
+            CopilotAnswerTrace.Current.Value?.Read();
             try { screen = await injector.ReadScreenAsync(pid); }
             catch (Exception e) { return Failed(AnswerOutcome.Refused, $"could not read the screen of {Short(session.Id)} for permission {Short(requestId)}", e); }
             if (screen.Rows is not { } rows) { return Refused(DeliveryReasons.Of(screen.Problem ?? "the host could not read the session's screen; answer at the machine")); }
@@ -1809,7 +1837,18 @@ public sealed class AnswerService : ISessionAnswerer
             var (form, unreadable) = ClaudeForm.Read(input);
             if (form is null) { return Refused(unreadable!); }
             if (!form.Matches(question)) { return Refused("the question's form reads differently here than the client was shown; answer at the machine"); }
-            var (planned, problem) = ClaudePlanner.Plan(form, request);
+            ClaudePlan? planned;
+            string? problem;
+            if (ClaudeOther.Asked(form, request))
+            {
+                // Words of the person's own (#7947) go only into the prompt as it is read on screen now, in this typing turn:
+                // each of their sends is held to those rows, so nothing is typed into a prompt that cannot be recognised.
+                if (await ReadRowsAsync(pid) is not { } rows) { return Refused("the session's screen could not be read, so an answer of your own cannot be typed; answer at the machine"); }
+                var (screen, unseen) = ClaudeOther.Read(rows, form.Fields[0]);
+                if (screen is null) { return Refused(unseen!); }
+                (planned, problem) = ClaudeOther.Plan(form, request, screen);
+            }
+            else { (planned, problem) = ClaudePlanner.Plan(form, request); }
             if (planned is null) { return Refused(problem!); }
             (plan, from) = (planned, call.ScannedTo);
 
@@ -1864,7 +1903,8 @@ public sealed class AnswerService : ISessionAnswerer
             {
                 return Unconfirmed(NotRecorded);
             }
-            if (!reviewed && elapsed >= options.ClaudeReviewAfter)
+            // Never for a plan that submits directly (words of your own, #7947): this Enter is bound to no screen (#7986 review, P1).
+            if (!reviewed && !plan.SubmitsDirectly && elapsed >= options.ClaudeReviewAfter)
             {
                 reviewed = true;
                 await SubmitReviewAsync(sessionId, pid, transcript, toolUseId, from, timeline);

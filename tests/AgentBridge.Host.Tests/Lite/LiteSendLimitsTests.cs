@@ -42,6 +42,9 @@ public sealed class LiteSendLimitsTests : IDisposable
         Assert.True(Guid.TryParseExact(refused.Request, "D", out var id) && id != Guid.Empty);
         Assert.Equal(6, inner.Calls.Count);
 
+        // #7151: that execution's full id is the same target, so it shares the window.
+        Assert.Equal("senderRate", (await limited.SendAsync(caller, To("01234567-89ab-cdef-0123-456789abcdef"), default)).Code);
+        Assert.Equal(6, inner.Calls.Count);
         // Other sessions, the same session on another device and other callers keep their own windows.
         Assert.Equal(LiteKind.Delivered, (await limited.SendAsync(caller, To("agent_bridge_fedcba9876543210"), default)).Kind);
         Assert.Equal(LiteKind.Delivered, (await limited.SendAsync(caller, To("agent_bridge_0123456789abcdef", new string('4', 32)), default)).Kind);
@@ -51,6 +54,18 @@ public sealed class LiteSendLimitsTests : IDisposable
         Assert.Equal("senderRate", (await limited.SendAsync(caller, To("agent_bridge_0123456789abcdef"), default)).Code);
         now = Started.AddSeconds(60);
         Assert.Equal(LiteKind.Delivered, (await limited.SendAsync(caller, To("agent_bridge_0123456789abcdef"), default)).Kind);
+    }
+
+    [Fact]
+    public async Task A_senderRate_refusal_echoes_the_callers_request_id()
+    {
+        var limited = new LiteSendLimits(inner, store, () => now);
+        var caller = Caller("sess-1");
+        var request = Guid.NewGuid().ToString("D");
+        var send = To("agent_bridge_0123456789abcdef") with { Request = request };
+        for (var i = 0; i < 6; i++) { await limited.SendAsync(caller, send, default); }
+        var refused = await limited.SendAsync(caller, send, default);
+        Assert.Equal(("senderRate", request), (refused.Code, refused.Request));
     }
 
     [Fact]

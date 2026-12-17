@@ -269,6 +269,23 @@ test('a relay sender is cleaned and capped like any agent label: one line, 64 by
   assert.equal(o.text, 'hi');
 });
 
+test('a relay sender from a known machine is drawn by its name, not the id the host labels it with', () => {
+  const id = '47e5a5f148eb4c0f9a1d2b3c4d5e6f70';
+  const sid = 'b47884b5c0de4f1a9b2c3d4e5f607182';
+  const text = `[Slipgates \u00b7 from an agent on ${id} \u00b7 session ${sid} \u00b7 request r-1 \u00b7 not typed by your user] hi`;
+  const label = `${sid} on ${id}`.slice(0, LABEL_MAX_BYTES);
+  const names = (m) => (m === id ? 'BUILD-HOST-B' : null);
+  const o = promptOrigin(session({ from: 'agent', label, text }), { machineName: names });
+  assert.deepEqual([o.facts, o.text], [[`From: ${sid} on BUILD-HOST-B`], 'hi']);
+  assert.deepEqual(historyPromptOrigin({ text, from: 'agent', label }, null, names), o);
+  assert.equal(promptOrigin(session({ text }), { machineName: names }).facts[0], `Unverified sender: ${sid} on BUILD-HOST-B`);
+  // Unknown machine, a name that cleans to nothing, or a label of the host's own: as before.
+  assert.deepEqual(promptOrigin(session({ from: 'agent', label, text }), { machineName: () => null }).facts, [`From: ${promptFact(label)}`]);
+  assert.deepEqual(promptOrigin(session({ from: 'agent', label, text }), { machineName: () => '   ' }).facts, [`From: ${promptFact(label)}`]);
+  assert.deepEqual(promptOrigin(session({ from: 'agent', label: 'Build helper', text }), { machineName: names }).facts, ['From: Build helper']);
+  assert.deepEqual(promptOrigin(session({ from: 'agent', text }), { machineName: names }).facts, ['Sent by an agent']);
+});
+
 test('explicit owner or label-only provenance never reclassifies or strips a literal envelope', () => {
   for (const [from, label] of [['person', undefined], [undefined, 'untrusted claim']]) {
     for (const text of [`${ENVELOPE}${REPORT}`, ENVELOPE.trimEnd(), '[Slipgates \u00b7 from an agent script repair \u00b7 not typed by your user] Owner pasted this.']) {

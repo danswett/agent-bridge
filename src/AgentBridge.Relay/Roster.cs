@@ -33,11 +33,12 @@ public sealed class RosterOptions
     public TimeSpan WriteInterval { get; set; } = TimeSpan.FromSeconds(30);
     // How often an online host's "last seen" is brought up to date in storage, so a relay that
     // dies without draining leaves it at most this stale.
-    public TimeSpan RefreshInterval { get; set; } = TimeSpan.FromMinutes(10);
+    public TimeSpan RefreshInterval { get; set; } = TimeSpan.FromSeconds(20);
     // How long after first reading an account's roster it is read again: long enough for a relay
     // handing over in a deploy to have written its last (RosterWriter.FinalFlush). After that,
-    // every RefreshInterval while any of the account's devices is connected.
+    // every ReadInterval while any of the account's devices is connected.
     public TimeSpan ReadAgainAfter { get; set; } = TimeSpan.FromSeconds(60);
+    public TimeSpan ReadInterval { get; set; } = TimeSpan.FromMinutes(10);
     // How often the writer looks for something to write.
     public TimeSpan FlushEvery { get; set; } = TimeSpan.FromSeconds(5);
     // How long, and how many, forgets are kept: they settle a forget on one relay against the
@@ -54,6 +55,8 @@ public sealed class RosterOptions
     public IRosterStore? Store { get; set; }
     // Test only: the device log's store, likewise.
     public IRosterStore? DevicesStore { get; set; }
+    // Test only: the session registry's snapshot store (RegistrySnapshot.cs); else the azure backend's Container.
+    public IRosterStore? RegistryStore { get; set; }
 }
 
 // A machine the account has had: always a host, the only kind recorded.
@@ -128,11 +131,12 @@ public sealed class MemoryRosterStore : IRosterStore
 public sealed class AzureRosterStore : IRosterStore
 {
     // A roster of 64 machines is about 10 KiB; anything far bigger was not written by a relay.
-    const long MaxBytes = 256 * 1024;
+    readonly long MaxBytes;
     readonly BlobContainerClient container;
 
-    public AzureRosterStore(RosterOptions o, string? containerName = null)
+    public AzureRosterStore(RosterOptions o, string? containerName = null, long maxBytes = 256 * 1024)
     {
+        MaxBytes = maxBytes;
         TokenCredential credential = string.IsNullOrEmpty(o.ManagedIdentityClientId)
             ? new DefaultAzureCredential()
             : new ManagedIdentityCredential(ManagedIdentityId.FromUserAssignedClientId(o.ManagedIdentityClientId));
@@ -574,7 +578,7 @@ public sealed class MachineRoster
             var shown = Shown(a);
             a.ETag = stored?.ETag;
             // Soon after the first read, for a relay handing over; then now and then.
-            a.ReadAgainAt = Now + (a.Loaded ? o.RefreshInterval : o.ReadAgainAfter);
+            a.ReadAgainAt = Now + (a.Loaded ? o.ReadInterval : o.ReadAgainAfter);
             a.Loaded = true;
             var theirs = (doc?.Machines ?? [])
                 .Where(m => Wire.IsDeviceId(m.Id) && m.Name is not null)

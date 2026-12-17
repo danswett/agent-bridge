@@ -30,6 +30,28 @@ public class RedMinutesCommandTests
 
     static double Number(JsonElement report, string name) => report.GetProperty(name).GetDouble();
 
+    // Main's CI runs finish in any order: run 101 fails at 02:40, older run 100 succeeds at 02:50; main has been red since 02:40.
+    [Fact]
+    public void An_older_run_finishing_green_after_a_newer_red_does_not_end_the_spell()
+    {
+        var report = Report(new[] { new { id = 101L, conclusion = "failure", updated_at = "2026-11-09T02:40:00Z" },
+            new { id = 100L, conclusion = "success", updated_at = "2026-11-09T02:50:00Z" } }, "1", "2026-11-09T03:00:00Z");
+        Assert.Equal(20, Number(report, "red_minutes"));
+    }
+
+    [Fact]
+    public void Pinned_spell_fixture_matches_the_legacy_script_report()
+    {
+        var root = AppContext.BaseDirectory;
+        while (!File.Exists(Path.Combine(root, "AgentBridge.slnx")))
+            root = Path.GetDirectoryName(root) ?? throw new InvalidOperationException("No AgentBridge.slnx above the test's output.");
+        var folder = Path.Combine(root, "tests", "fixtures", "red-minutes");
+        var (exit, text) = Invoke(File.ReadAllText(Path.Combine(folder, "runs.json")), "--hours", "24", "--now", Now);
+        Assert.Equal(0, exit);
+        var expected = JsonSerializer.Deserialize<JsonElement>(File.ReadAllText(Path.Combine(folder, "expected.json")));
+        Assert.True(JsonElement.DeepEquals(expected, JsonSerializer.Deserialize<JsonElement>(text)), text);
+    }
+
     [Fact]
     public void Empty_and_success_only_snapshots_have_no_red_or_over_target_fields()
     {

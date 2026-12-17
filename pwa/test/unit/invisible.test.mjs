@@ -6,6 +6,7 @@ import { checkReply } from '../../js/replies.js';
 import { readQuestion } from '../../js/protocol.js';
 import { hasHidden, reveal, notesFor, unescapeShown, HIDDEN_NOTE } from '../../js/hidden-text.js';
 import { parseApproval, codeText, approvalNotes, textOf, revealed } from '../../js/markdown.js';
+import { wholePrompt } from '../../js/needs-you.js';
 
 // The cases of tests/AgentBridge.Protocol.Tests/InvisibleTests.cs: a reply, launch prompt or
 // answer is judged by its first visible base character, never by what hides in front of it,
@@ -33,6 +34,29 @@ const withOther = readQuestion({
 const text = (t) => checkAnswer(plain, { id: 's1', question: 'q1', request: 'r1', text: t });
 const other = (t) => checkAnswer(withOther, { id: 's1', question: 'q1', request: 'r1', fields: { answer: { other: t } } });
 const name = (s) => JSON.stringify(s);
+
+test('PowerShell syntax look-alikes are flagged only on approvals, kept visible, and not approved inline', () => {
+  for (const character of '\u2013\u2014\u2015\u2018\u2019\u201A\u201B\u201C\u201D\u201E') {
+    const raw = `Write-Output ${character}ready`;
+    const message = `Allow shell?\n\n\`\`\`\n${raw}\n\`\`\``;
+    assert.deepEqual(approvalNotes(message), ['Contains PowerShell look-alikes'], name(character));
+    assert.equal(revealed(parseApproval(message)).map(textOf).join(''), message);
+    assert.equal(wholePrompt({ message }), false);
+    assert.equal(reveal(raw), raw);
+    assert.equal(codeText(raw), raw);
+    assert.deepEqual(notesFor(raw), []);
+  }
+  const plain = 'Write-Output \'ready\' -NoNewline "ok" \\u2018 \\u2013 \u2012 \u2016 \u2017 \u201F';
+  assert.deepEqual(approvalNotes(plain), []);
+  assert.equal(wholePrompt({ message: plain }), true);
+});
+
+test('PowerShell look-alike notes coexist with hidden and right-to-left notes', () => {
+  const raw = 'Write-Output \u2018ready\u2019 \u2013 \u200B\u05D0';
+  const expected = ['Contains hidden characters', 'Contains right-to-left text', 'Contains PowerShell look-alikes'];
+  assert.deepEqual(approvalNotes(raw), expected);
+  assert.deepEqual(approvalNotes(reveal(raw, { rightToLeft: true })), expected);
+});
 
 test('a reply or prompt starting a command behind invisible characters is refused', () => {
   for (const lead of LEAD_INS) {

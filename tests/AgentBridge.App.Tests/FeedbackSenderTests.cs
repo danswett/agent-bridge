@@ -136,7 +136,9 @@ public class FeedbackSenderTests
         public IReadOnlyList<FeedbackAgent> Agents = [new("copilot", "1.0")];
         public IReadOnlyDictionary<string, string> Config = new Dictionary<string, string> { ["channel"] = "beta", ["theme"] = "dark", ["autoUpdate"] = "true" };
         public IReadOnlyList<FeedbackSessionTurn>? Turns;
+        public IReadOnlyList<string>? Wer;
         public FeedbackEnvironment Environment() => Env;
+        public Task<IReadOnlyList<string>?> WerRecordsAsync(int n, CancellationToken ct) => Task.FromResult(Wer);
         public Task<IReadOnlyList<FeedbackAgent>> DetectAgentsAsync(CancellationToken ct) => Task.FromResult(Agents);
         public Task<IReadOnlyDictionary<string, string>> ConfigAsync(CancellationToken ct) =>
             Task.FromResult(Config);
@@ -160,6 +162,20 @@ public class FeedbackSenderTests
         Assert.Equal(bundle.CanonicalBytes.ToArray(), FeedbackEnvelopeV1.Open(Assert.Single(fake.Uploaded), priv));
     }
 
+    [Fact]
+    public async Task A_gathered_bundle_with_windows_error_reports_is_not_refused_by_the_scan()
+    {
+        var (recipient, priv) = NewRecipient();
+        var fake = new Fake();
+        var sources = new Sources { Wer = [FeedbackBundleTests.WerText(), FeedbackBundleTests.WerText("agent-bridge-host.exe", "AppHangB1")] };
+        var gathered = await new FeedbackBundleSource(sources).GatherAsync(new FeedbackRequest { Note = "It crashed.", IncludeAdditional = true }, null, default);
+        var bundle = Assert.IsType<FeedbackGatherResult.Ready>(gathered).Bundle;
+        Assert.Contains("werRecords", bundle.Text);
+
+        Assert.IsType<FeedbackSendResult.Sent>(await new FeedbackSender(fake, recipient).SendAsync(bundle, default));
+        Assert.Equal(bundle.CanonicalBytes.ToArray(), FeedbackEnvelopeV1.Open(Assert.Single(fake.Uploaded), priv));
+    }
+
     [Theory]
     [InlineData("password=\nMapleBoat7!")]
     [InlineData("password:\r\n  MapleBoat7!")]
@@ -177,6 +193,7 @@ public class FeedbackSenderTests
         {
             System.Text.Json.JsonSerializer.Serialize(new { journal = new[] { "safe", text, "continuation" } }),
             System.Text.Json.JsonSerializer.Serialize(new { crashes = new[] { "safe", text } }),
+            System.Text.Json.JsonSerializer.Serialize(new { additionalLog = new[] { "safe", text, "continuation" } }),
         })
         {
             var fake = new Fake();
@@ -195,6 +212,7 @@ public class FeedbackSenderTests
         {
             "{\"journal\":[\"pass\",\"word=hidden\"]}",
             "{\"crashes\":[\"pass\",\"word=hidden\"]}",
+            "{\"additionalLog\":[\"pass\",\"word=hidden\"]}",
             "{\"sessionTurns\":{\"turns\":[{\"text\":\"pass\"},{\"text\":\"word=hidden\"}]}}",
         })
         {
@@ -213,13 +231,13 @@ public class FeedbackSenderTests
         var sources = new Sources
         {
             Journal = ["connected", "password:", "  value-on-next-line"],
-            Crashes = ["failure\npasswordValue -> hidden", "safe crash"],
+            Crashes = ["2026-11-08T01:59:00.0000000-08:00 System.OperationCanceledException 0x8013153B\n   at AgentBridge.App.Probe.Wait(CancellationToken ct)\npasswordValue -> hidden", "safe crash"],
         };
         var gathered = await new FeedbackBundleSource(sources).GatherAsync(new FeedbackRequest(), null, default);
         var bundle = Assert.IsType<FeedbackGatherResult.Ready>(gathered).Bundle;
         using var doc = System.Text.Json.JsonDocument.Parse(bundle.Text);
-        Assert.Equal(FeedbackBundleSource.JournalOmitted, doc.RootElement.GetProperty("journal").GetString());
-        Assert.Equal(FeedbackBundleSource.CrashOmitted, doc.RootElement.GetProperty("crashes").GetString());
+        Assert.Equal(FeedbackBundleSource.LineMasked, Assert.Single(doc.RootElement.GetProperty("journal").EnumerateArray()).GetString());
+        Assert.Equal(2, doc.RootElement.GetProperty("crashes").GetArrayLength());
         Assert.DoesNotContain("safe crash", bundle.Text);
         Assert.DoesNotContain("value-on-next-line", bundle.Text);
         Assert.DoesNotContain("hidden", bundle.Text);

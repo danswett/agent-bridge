@@ -14,6 +14,7 @@ import { h } from './dom.js';
 import { glyph } from './glyph.js';
 import { whileVisible } from './ticker.js';
 import { copyText } from '../markdown.js';
+import { displayName } from '../protocol.js';
 import { AGENT_NAME, RESOLVED_SHOWN_MS, SIGNED_IN_HOLD_MS, SIGN_IN, clockTime, confirming, flowExpired, needsSignIn, plainText, readCode, readDone, readStartResult, spelled } from '../auth-state.js';
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -94,7 +95,7 @@ export function signInBanners(links, { flows = new Map(), resolved = new Map(), 
         held: !waiting && signedInHold(flow),
         // An agent's title, revealed and at most a line long (as a host's sentence): a hidden or bidi
         // character can't reorder the banner, nor a long one stretch it (#979). Each opens by its id.
-        sessions: shown.map((s) => ({ id: s.id, title: plainText(s.title, TITLE_MAX) ?? 'Untitled session' })),
+        sessions: shown.map((s) => ({ id: s.id, title: plainText(displayName(s), TITLE_MAX) ?? 'Untitled session' })),
         // Only a provider the host says has no device flow is signed in at the machine. A value this
         // client doesn't know, or none, is not that (the no-RDP rule, #696).
         atMachine: g.signIn === 'machine',

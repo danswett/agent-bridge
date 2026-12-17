@@ -45,6 +45,35 @@ public class InvisibleTests
     });
 
     [Theory]
+    [InlineData("\u2013")]
+    [InlineData("\u2014")]
+    [InlineData("\u2015")]
+    [InlineData("\u2018")]
+    [InlineData("\u2019")]
+    [InlineData("\u201A")]
+    [InlineData("\u201B")]
+    [InlineData("\u201C")]
+    [InlineData("\u201D")]
+    [InlineData("\u201E")]
+    public void PowerShell_syntax_look_alikes_are_noted_without_escaping_visible_text(string character)
+    {
+        var text = $"Write-Output {character}ready";
+        Assert.Equal(["Contains PowerShell look-alikes"], ShownText.Notes(text));
+        Assert.Equal(text, ShownText.Reveal(text, rightToLeft: true));
+        Assert.Empty(ShownText.RevealMarked(text, rightToLeft: true).Marks);
+    }
+
+    [Fact]
+    public void PowerShell_look_alike_notes_coexist_with_hidden_and_right_to_left_notes()
+    {
+        const string text = "Write-Output \u2018ready\u2019 \u2013 \u200B\u05D0";
+        string[] notes = [ShownText.HiddenNote, ShownText.RightToLeftNote, "Contains PowerShell look-alikes"];
+        Assert.Equal(notes, ShownText.Notes(text));
+        Assert.Equal(notes, ShownText.Notes(ShownText.Reveal(text, rightToLeft: true)));
+        Assert.Empty(ShownText.Notes("Write-Output 'ready' -NoNewline \"ok\" \\u2018 \\u2013 \u2012 \u2016 \u2017 \u201F"));
+    }
+
+    [Theory]
     [InlineData("true \u0307#; echo RAN", "true \\u0307#; echo RAN")]
     [InlineData("true\n\u0307#; echo RAN", "true\n\\u0307#; echo RAN")]
     [InlineData("\u0307true", "\\u0307true")]

@@ -1,7 +1,7 @@
 name: Main red
 
 on:
-  # Only main's trusted script runs; the triggering run's code is never checked out.
+  # Only main's trusted source runs; the triggering run's code is never checked out.
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [CI]
     types: [completed]
@@ -11,7 +11,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: main-red
+  # A CI completion that wasn't a push (the daily whole ring, #2567) records nothing, so it has a group of its own and never
+  # displaces a push run's pending detection.
+  group: ${{ github.event.workflow_run.event == 'push' && 'main-red' || format('main-red-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
@@ -29,11 +31,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build native quality tool
+        shell: bash
+        run: dotnet build tools/AgentBridge.Quality -c Release -m:1
       - name: Record main CI state on GitHub only
-        shell: pwsh
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           REPOSITORY: ${{ github.repository }}
-        run: pwsh -NoProfile -File quality/main-red.ps1 -RunId $env:RUN_ID -Repository $env:REPOSITORY
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll main-red --run-id "$RUN_ID" --repository "$REPOSITORY"

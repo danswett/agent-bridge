@@ -49,7 +49,7 @@ internal static class ProductShardGateCommand
             foreach (var os in oses.Select(Value))
             {
                 Require(os is "ubuntu-latest" or "windows-latest" or "windows-11-arm", "Unknown product OS.");
-                foreach (var shard in Enumerable.Range(1, os == "windows-11-arm" ? 1 : 4)) expected.Add($"{os}/{shard}");
+                foreach (var shard in Enumerable.Range(1, os == "windows-11-arm" ? 1 : CiPlan.ProductShards(os))) expected.Add($"{os}/{shard}");
             }
             Require(files.Length == expected.Count, "Missing or extra product shard evidence.");
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

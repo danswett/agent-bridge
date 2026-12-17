@@ -64,8 +64,8 @@ public sealed class UiHangWatchdogTests
     readonly FakeDump dump = new();
     readonly List<string> said = [];
 
-    UiHangWatchdog Watchdog(IHangDumpWriter? writer = null, Func<bool>? debugger = null, Func<string>? uiState = null) =>
-        new(ui, writer ?? dump, time, said.Add, debuggerAttached: debugger ?? (() => false), uiState: uiState);
+    UiHangWatchdog Watchdog(IHangDumpWriter? writer = null, Func<bool>? debugger = null, Func<string>? uiState = null, Action<TimeSpan>? recordHang = null) =>
+        new(ui, writer ?? dump, time, said.Add, debuggerAttached: debugger ?? (() => false), uiState: uiState, recordHang: recordHang);
 
     // Beats a hung UI for this long, one beat at a time.
     void Hang(UiHangWatchdog watchdog, TimeSpan total)
@@ -76,10 +76,12 @@ public sealed class UiHangWatchdogTests
     [Fact]
     public void A_ui_that_answers_every_ping_never_dumps()
     {
-        var watchdog = Watchdog();
+        var records = 0;
+        var watchdog = Watchdog(recordHang: _ => records++);
         for (var i = 0; i < 200; i++) { watchdog.Tick(); ui.Run(); time.Advance(Beat); }
 
         Assert.Equal(0, dump.Writes);
+        Assert.Equal(0, records);
     }
 
     [Fact]
@@ -105,6 +107,78 @@ public sealed class UiHangWatchdogTests
 
         Assert.Equal(1, dump.Writes);
         Assert.Contains(said, line => line.Contains("hang.dmp", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void A_hang_is_recoverable_before_the_dump_is_attempted_even_when_the_dump_fails(int failure)
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-watchdog-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var marker = RunMarker.Start(folder, "1.2.3", time);
+            var notifications = 0;
+            var recordedBeforeDump = false;
+            var writer = new CallbackDump(() =>
+            {
+                recordedBeforeDump = notifications == 1;
+                if (failure == 1) { throw new IOException("synthetic dump failure"); }
+                if (failure == 2) { throw new HangDumpSkipped("synthetic skip"); }
+            });
+            using var watchdog = Watchdog(writer, recordHang: stalled =>
+            {
+                marker.RecordHang(42, stalled, []);
+                notifications++;
+            });
+
+            Hang(watchdog, TimeSpan.FromSeconds(30));
+            marker.Dispose();
+            using var restarted = RunMarker.Start(folder, "1.2.4", time);
+
+            Assert.True(recordedBeforeDump);
+            Assert.Equal(1, notifications);
+            Assert.True(restarted.Previous.Unclean);
+            var hang = Assert.IsType<HangRecord>(restarted.Previous.Hang);
+            Assert.Equal(42, hang.ThreadId);
+            Assert.Equal(18, hang.SecondsStalled);
+            Assert.Equal(time.GetUtcNow().AddSeconds(-15), hang.At);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, recursive: true); } }
+    }
+
+    [Fact]
+    public void Hang_recording_rearms_after_a_response_and_runs_once_for_each_freeze()
+    {
+        var recorded = new List<TimeSpan>();
+        using var watchdog = Watchdog(recordHang: recorded.Add);
+        Hang(watchdog, TimeSpan.FromSeconds(30));
+        ui.Run();
+        watchdog.Tick();
+        ui.Run();
+        time.Advance(Beat);
+
+        Hang(watchdog, TimeSpan.FromSeconds(30));
+
+        Assert.Equal(2, recorded.Count);
+        Assert.All(recorded, stalled => Assert.Equal(TimeSpan.FromSeconds(18), stalled));
+        Assert.Equal(2, dump.Writes);
+    }
+
+    [Fact]
+    public void A_failed_hang_record_does_not_prevent_the_dump_or_leak_the_failure_message()
+    {
+        var notifications = 0;
+        using var watchdog = Watchdog(recordHang: _ => { notifications++; throw new IOException("private marker path"); });
+
+        Hang(watchdog, TimeSpan.FromSeconds(30));
+
+        Assert.Equal(1, notifications);
+        Assert.Equal(1, dump.Writes);
+        Assert.False(watchdog.Stopped);
+        Assert.Contains(said, line => line.Contains("hang marker not written: IOException", StringComparison.Ordinal));
+        Assert.DoesNotContain(said, line => line.Contains("private marker path", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -141,11 +215,13 @@ public sealed class UiHangWatchdogTests
     [Fact]
     public void A_gap_between_beats_is_a_sleep_or_a_pause_not_a_hang()
     {
-        var watchdog = Watchdog();
+        var records = 0;
+        var watchdog = Watchdog(recordHang: _ => records++);
         watchdog.Tick();                              // posted, unanswered
         time.Advance(TimeSpan.FromHours(8));          // the machine slept: the watchdog thread was suspended too
         watchdog.Tick();
         Assert.Equal(0, dump.Writes);
+        Assert.Equal(0, records);
 
         time.Advance(Beat);                           // and the next beat starts from a fresh ping
         watchdog.Tick();
@@ -370,11 +446,13 @@ public sealed class UiHangWatchdogTests
     [Fact]
     public void A_debugger_attached_is_never_a_hang()
     {
-        var watchdog = Watchdog(debugger: () => true);
+        var records = 0;
+        var watchdog = Watchdog(debugger: () => true, recordHang: _ => records++);
 
         Hang(watchdog, TimeSpan.FromMinutes(2));
 
         Assert.Equal(0, dump.Writes);
+        Assert.Equal(0, records);
     }
 
     [Theory]

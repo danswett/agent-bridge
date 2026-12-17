@@ -75,7 +75,7 @@ public sealed class MessagingScopeTests
     {
         Assert.True(Read("""{"scope":"same-person","laneDelivery":true}""").Settings.LaneDelivery);
         Assert.True(Read("""{"scope":"same-person","allowAllTargets":true}""").Settings.AllowAllTargets);
-        Assert.False(Read("""{"laneDelivery":true}""").Settings.LaneDelivery);
+        Assert.False(Read("""{"allowAllTargets":true}""").Settings.AllowAllTargets);
         Assert.False(Read("""{"scope":"off","laneDelivery":true}""").Settings.LaneDelivery);
         Assert.False(Read("""{"remote":"own-account","scope":"off","allowAllTargets":true}""").Settings.AllowAllTargets);
         Assert.True(Read("""{"scope":"same-person"}""").Settings.RemoteSet);

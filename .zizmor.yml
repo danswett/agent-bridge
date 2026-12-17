@@ -11,6 +11,8 @@ rules:
       # Reads a finished CI run on main only; runs main's copy of the script and never checks
       # out or runs the triggering run's code (see the workflow's header).
       - rerun-known-flakes.yml:14
+      # Signs API/git evidence only; checkout pins its own protected workflow SHA, never PR code.
+      - pr-result-attest.yml:3
   impostor-commit:
     ignore:
       # Deliberately pinned to #854's reviewed head, which lives on a branch rather than main,

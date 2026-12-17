@@ -542,8 +542,10 @@ descriptor's fields and the unsigned publication contract remain unchanged.
 ### Fleet registry signatures (#2370)
 
 `FleetRecordSigning` signs compact UTF-8 JSON with object members recursively in ordinal
-key order and arrays in their original order. Integers are plain signed 64-bit decimal;
-strings retain their values (no time or Unicode normalization), using JSON escapes for
+key order and arrays in their original order. Integers are plain signed 64-bit decimal.
+The only noninteger number is session `contextUse.percent` (finite 0..100); its JSON
+number spelling is retained verbatim, including decimal and exponent forms.
+Strings retain their values (no time or Unicode normalization), using JSON escapes for
 quotes, backslashes and controls, not HTML escaping. Only the record's top-level `sig`
 is excluded; duplicate members are refused. Signatures are canonical base64url, minimal
 low-S P-256/SHA-256 DER over `F("agent-bridge fleet registry v1", canonicalRecordBytes)`.
@@ -647,7 +649,7 @@ Not in this slice: the handshake's empty introduction and the `transport` member
 The file is at most 4,096 bytes, owner-only, not a link, and has exactly
 `account`, `generation`, `genesis` and `heads`: the account id, a lowercase-hex generation,
 the full base64url genesis hash and one to four distinct hashes in head order.
-The reader has no write or creation API. `HostRosterPinWriter` (#3450) alone creates the
+The reader never writes or creates this pin. `HostRosterPinWriter` (#3450) alone creates the
 record, from a person's genesis (an 8-byte fingerprint compared out of band, or a 32-byte hash
 from a later app or enrollment caller): one v3 (capSign) genesis, for this account and the relay's generation,
 matching in fixed time, a chain with no refused entry, written atomically and never over a pin,
@@ -656,29 +658,25 @@ enrollment exchange, `HostEnrollment.Finish` (`host.enroll.finish`, below).
 
 A matching snapshot retains one verifier, including its probation clock. A different
 account, generation or genesis is `pin-mismatch`; heads not including or descending from
-all pinned and in-process accepted heads are `head-regress`. Neither replaces retained state.
+all pinned, in-process and durably accepted heads are `head-regress`. Neither replaces retained state.
 A missing pin reports `unpinned` and gives no trusted reader; a damaged, inaccessible,
 oversize or public pin reports the fixed `pin-unreadable` code. A failed sync reports
 `no-roster` without discarding the retained reader.
 
 This reader enables no mode by itself and refuses no operation. The OFF verifier never feeds it
-and explicitly reports `unpinned`; only observe mode (next section) does. Durable advancement of
-accepted heads remains follow-up work; this reader never advances a disk pin or claims rollback
-protection beyond it after restart.
+and explicitly reports `unpinned`; observe and enforce feed it. The [frontier contract](../design/roster-v2-transition.md#accepted-observe-frontier) commits accepted heads/order separately before any retained admission. Pin-writer read-back records this owner-only `roster-frontier.json` even in off mode, without feeding that host's retained reader or changing the original pin.
 
 ### Observe mode
 
 `security.roster` = `observe` (#3450, default `off`) feeds the relay's roster to `HostRosterReader`
 on each connection and again about every five minutes while connected (plus or minus 20 percent;
 doubling after each failed pass, up to 40 minutes), because the relay sends hosts no notice when
-the device roster changes. It is read-only: it never creates, writes, expands or re-pins
-`roster-pin.json`, and the only decision it moves is the pinned, verified roster that fleet
+the device roster changes. It never creates, writes, expands or re-pins `roster-pin.json`; it persists accepted heads separately, and the only decision it moves is the pinned, verified roster that fleet
 membership and the fleet-target gate read. A failed fetch, signature, account, generation or
 genesis leaves an unverified reader unverified, so those refuse; with no pin they behave as today.
 The host logs one line per change of state with a closed code (`verified`, `unpinned`, `no-roster`,
-`pin-mismatch`, `head-regress`, `pin-unreadable`, `not-verified` or `unavailable`), never the
-roster's contents. A restart re-verifies from the pin, so a relay serving an older valid roster
-after a restart is not detected across restarts; this matters for removals only (follow-up #3460).
+`pin-mismatch`, `head-regress`, `pin-unreadable`, `frontier-store`, `not-verified` or `unavailable`), never the roster's contents.
+A restart also requires the stored frontier, so an older valid roster cannot restore removed devices. Failed persistence leaves prior membership unchanged; local whole-store restoration or deletion across restarts is not prevented.
 Pin creation and enforce mode are separate slices.
 
 ### Fail-closed transition persistence foundation (#2288, slice 2b-1)

@@ -1,6 +1,7 @@
 {"Order":100,"Args":[],"Code":1,"Text":"Missing --recorded","Usage":[
   "  ha-contract-compare --recorded DIR --upstream COMMIT --out-dir DIR [--fixtures DIR]",
+  "      [--export-exit CODE --export-log FILE]",
   "      Compare eight already-recorded HA JSON artifacts; never records a Source checkout.",
   "      Writes pinned/upstream copies, upstream.txt, summary.md and contract.diff on drift.",
-  "      Exit 0 unchanged, 1 changed or refused. PowerShell recording remains separate."
+  "      Exit 0 unchanged, 1 changed or refused, 2 exporter failed. Recording remains separate."
 ]}

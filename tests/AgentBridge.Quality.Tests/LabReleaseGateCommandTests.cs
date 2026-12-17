@@ -5,7 +5,7 @@ public sealed class LabReleaseGateCommandTests : IDisposable
     readonly string root = Directory.CreateTempSubdirectory("ab-release-gate-").FullName;
     static readonly string[] Holds = ["contract-approval", "nightly-landed", "nightly-cleared", "release-consumer"];
     static readonly string[] Dependencies = [".github/workflows/lab-nightly.yml",
-        "tools/AgentBridge.Quality/LabNightlyGateCommand.cs", "quality/lab/nightly-verdict.ps1",
+        "tools/AgentBridge.Quality/LabNightlyGateCommand.cs", "tools/AgentBridge.Quality/LabNightlyVerdict.cs",
         "quality/lab/provision.ps1", "quality/lab/run.ps1"];
 
     string[] Args(params (string Name, string? Value)[] changes)
@@ -93,7 +93,7 @@ public sealed class LabReleaseGateCommandTests : IDisposable
     [Theory]
     [InlineData(".github/workflows/lab-nightly.yml")]
     [InlineData("tools/AgentBridge.Quality/LabNightlyGateCommand.cs")]
-    [InlineData("quality/lab/nightly-verdict.ps1")]
+    [InlineData("tools/AgentBridge.Quality/LabNightlyVerdict.cs")]
     [InlineData("quality/lab/provision.ps1")]
     [InlineData("quality/lab/run.ps1")]
     public void Each_missing_or_directory_dependency_is_refused_without_execution(string dependency)

@@ -46,6 +46,8 @@ public sealed partial class SettingsViewModel
     public string VerificationActionStatus { get => verificationActionStatus; private set => Set(ref verificationActionStatus, value); }
     public IReadOnlyList<AgentVerificationRow> Verifications => HostRunning && host.Can(HostOps.AgentVerificationCapability)
         ? [.. (Status?.AgentVerifications ?? []).Select(r => new AgentVerificationRow(r, !Busy))] : [];
+    public string VerificationSummary => Verifications.Count == 0 ? "No current-host results"
+        : string.Join(", ", Verifications.GroupBy(r => r.Outcome).Select(g => $"{g.Count()} {g.Key}"));
     public bool CanRefreshVerification => HostRunning && host.Can(HostOps.AgentVerificationCapability) && !Busy;
     public bool CanLoadVerificationChoices => CanRefreshVerification && VerificationUnavailable is null
         && !(Status?.AgentVerifications?.Any(r => r.State == VerificationState.Running) ?? false);
@@ -147,7 +149,7 @@ public sealed partial class SettingsViewModel
     {
         foreach (var name in new[] { nameof(VerificationAgent), nameof(VerificationWorkspace), nameof(VerificationProfile),
             nameof(VerificationAgents), nameof(VerificationWorkspaces), nameof(VerificationProfiles), nameof(ShowVerificationProfiles),
-            nameof(CanLoadVerificationChoices), nameof(CanRunVerification), nameof(CanRefreshVerification), nameof(Verifications), nameof(VerificationStateText) }) { Raise(name); }
+            nameof(CanLoadVerificationChoices), nameof(CanRunVerification), nameof(CanRefreshVerification), nameof(Verifications), nameof(VerificationSummary), nameof(VerificationStateText) }) { Raise(name); }
     }
 }
 
@@ -156,6 +158,7 @@ public sealed class AgentVerificationRow(AgentVerificationReport report, bool ca
     public string Request => report.Request;
     public string Selection => $"{report.Agent} in {report.Workspace}{(report.Profile is { Length: > 0 } p ? $" (profile {p})" : "")}";
     public string State => $"Last reported: {report.State} at {At(report.CheckedAt)}.";
+    public VerificationState Outcome => report.State;
     public string Detail => report.Detail;
     public string Checks => $"Launch: {report.Launch.Detail}\nDiscovery: {report.Discovery.Detail}\nProvider: {report.Provider.Detail}\nHooks: {report.Hooks.Detail}";
     public string Evidence => $"Session: {report.Session ?? "not bound"}"

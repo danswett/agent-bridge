@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- agent-bridge-mcp: the stable stdio shim an agent's MCP entry runs (#7455). It runs from outside the
+       installation, so an update's Update.exe never ends it; it starts the installed host's `mcp` server as
+       its child and starts it again, from the updated host, after an update ends it. NativeAOT: one small
+       file the host can copy whole. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>AgentBridge.McpShim</RootNamespace>
+    <AssemblyName>agent-bridge-mcp</AssemblyName>
+    <Product>Slipgates</Product>
+    <AssemblyTitle>Slipgates MCP shim</AssemblyTitle>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <PublishAot>true</PublishAot>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="AgentBridge.Hooks.Tests" />
+  </ItemGroup>
+
+</Project>

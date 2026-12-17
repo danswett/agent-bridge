@@ -15,7 +15,7 @@ test.use({
   userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
 });
 
-async function say(page, turn, lines) {
+async function send(page, turn, lines) {
   await page.evaluate(({ id, turn, response }) => {
     const d = window.agentBridgeDemo;
     const s = d.host.get(id);
@@ -28,8 +28,16 @@ async function say(page, turn, lines) {
       },
     });
   }, { id: ID, turn, response: paragraphs(turn, lines) });
+}
+
+async function shows(page, turn, lines) {
   await expect(page.locator(`.session-view[data-id="${ID}"] .stream-scroll`)).toContainText(`Turn ${turn}, paragraph ${lines} of the streaming reply.`);
   await motionsDone(page);
+}
+
+async function say(page, turn, lines) {
+  await send(page, turn, lines);
+  await shows(page, turn, lines);
 }
 
 const gap = (pane) => pane.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
@@ -46,8 +54,10 @@ async function start(page) {
   await page.addInitScript(() => { Object.defineProperty(navigator, 'standalone', { value: true }); });
   await page.goto('?demo=1&static=1');
   await page.waitForSelector('html[data-demo-ready]');
-  await say(page, 12, 30);
+  // Sent before the session is opened: its reply is drawn as the view opens.
+  await send(page, 12, 30);
   const v = await open(page, ID);
+  await shows(page, 12, 30);
   const pane = v.locator('.stream-scroll');
   await loadEarlierTo(pane, 11);
   await expect(pane.locator('.history-turn')).toHaveCount(11);

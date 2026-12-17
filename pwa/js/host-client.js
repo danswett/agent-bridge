@@ -5,7 +5,7 @@
 // `onmessage(message)` / `onclose(error)` callbacks, carrying already-parsed JSON. In the
 // app that is an end-to-end Noise channel (channels.js); in demo mode and the unit tests
 // it is an in-process fake. Nothing here knows which.
-import { Capabilities, Events, Ops, readAnswerResult, readReplyResult, readAttachmentState, readDiscoveryHeld, readHello, readProgress, readSession, readStopResult, readSubagent } from './protocol.js';
+import { Capabilities, Events, Ops, readAnswerResult, readReplyResult, readAttachmentState, readDiscoveryHeld, readHello, readProgress, readSession, readStopResult, readSubagent, readTitleResult } from './protocol.js';
 import { PatchError, applyPatch, readPatch, readHandles, resolveId } from './session-patch.js';
 import { USAGE, readUsage } from './usage.js';
 import { UPDATE, readUpdateState } from './update.js';
@@ -166,6 +166,8 @@ export class HostClient {
 
   // Requests awaiting their response.
   get pending() { return this.#pending.size; }
+  // The run of the host its list comes from (hello's machine.instance), once subscribed; null from a host that does not say.
+  get instance() { return this.#instance; }
 
   // Every page of sessions.list. Not used by the live view, which subscribes instead (pages
   // can overlap or miss a session if anything changes between them), but kept for one-shot
@@ -247,6 +249,12 @@ export class HostClient {
   // than an answer.
   async stop(data, { timeoutMs = this.#stopTimeoutMs } = {}) {
     return readStopResult(await this.request(Ops.sessionStop, data, { timeoutMs }));
+  }
+
+  async setTitle(id, title, { timeoutMs = this.#timeoutMs } = {}) {
+    const result = readTitleResult(await this.request(Ops.sessionTitle, { id, title }, { timeoutMs }));
+    if (!result || result.id !== id) { throw new HostError(Ops.sessionTitle, 'the machine sent a result this app cannot read'); }
+    return result;
   }
 
 // launch.options: what session.launch can name on this machine now.

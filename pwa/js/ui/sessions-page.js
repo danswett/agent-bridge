@@ -228,7 +228,7 @@ export class SessionsPage {
     this.replies = new ReplyService({ current, accepts, ...timing, blobs, onTap: (e) => this.turns.sent(e.hostId, e.sessionId),
       persistence: replyScope ? { storage, account: replyScope } : null });
     this.stops = new StopService({ current, accepts, ...timing });
-    this.launches = new LaunchService({ current, accepts, ...timing });
+    this.launches = new LaunchService({ current, accepts, ...timing, persistence: replyScope ? { storage, account: replyScope } : null });
     // Each machine's last launch.options, asked for in the background, so Start a session shows at once (#1527).
     this.launchOptions = new LaunchOptionsCache();
     this.launchPanel = new LaunchPanel($('launch'), {
@@ -267,6 +267,7 @@ export class SessionsPage {
         return client ? client.getSubagent(id, agent) : Promise.reject(new Error('not connected'));
       },
       machine: (hostId) => ({ name: hosts.nameOf(hostId) ?? 'another machine', show: this.#several() }),
+      machineNameOf: (id) => hosts.nameOf(id),
       answering: (hostId) => this.answering(hostId),
       order: this.order,
       shows: (hostId) => hosts.shows(hostId),
@@ -331,6 +332,7 @@ export class SessionsPage {
       // A session registered may be the one a launch's machine was busy with, or the one a launch
       // reported unconfirmed started (#896).
       if (c?.type === 'upsert') { this.launchPanel.sessionSeen(c.hostId, hosts.sessions.get(c.hostId, c.id)); }
+      if (c?.type === 'upsert') { this.replies.sessionSeen?.(c.hostId, hosts.sessions.get(c.hostId, c.id)); }
       // A question that came or went in the session shown is said again (sessions.focus).
       if (c?.type === 'upsert') { this.#reportOpen(); }
     });
@@ -538,10 +540,20 @@ export class SessionsPage {
     if (!link) { return null; }
     return {
       service: this.answers, replies: this.replies, stops: this.stops, hostId,
+      setTitle: (id, title) => {
+        const route = this.hosts.route(hostId);
+        if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
+        return route.client.setTitle(id, title);
+      },
       showWindow: (id) => {
         const route = this.hosts.route(hostId);
         if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
         return route.client.request('session.window.show', { id }, { timeoutMs: 15000 });
+      },
+      clearInput: (id, confirm) => {
+        const route = this.hosts.route(hostId);
+        if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
+        return route.client.request('session.input.clear', confirm ? { id, confirm } : { id }, { timeoutMs: 15000 });
       },
       // #5868's person verbs for one session's inbox (#5891), offered with inbox.person.
       inbox: (verb, session) => {
@@ -796,7 +808,7 @@ export class SessionsPage {
     const was = body.dataset.sessionOpen;
     body.dataset.sessionOpen = this.#open && this.view?.selected ? 'true' : 'false';
     body.dataset.inspector = this.#inspectorHidden ? 'hidden' : 'shown';
-    this.dividers?.refresh();
+    this.dividers?.apply();
     const none = this.$('no-session');
     if (none) { none.hidden = !!this.view?.selected; }
     // Push and pop (ui.md §5.3): on a phone the screen that comes covers the other at once, and
