@@ -52,19 +52,19 @@ public sealed partial class SessionDriver
                 // Recheck complete text for late launches too; known agent prompts keep their sender.
                 foreach (var prompt in discarded || openingPrompt is not null ? prompts : fresh)
                 {
-                    if (!discarded && openingPrompt is { } launch && Matches(launch, prompt.Text, truncated: false, Words(prompt))) { continue; }
+                    if (!discarded && openingPrompt is { } launch && Matches(launch, prompt.Text, cut: false, Words(prompt))) { continue; }
                     if (!promptAttributions.TryGetValue(prompt.Turn, out var had) || !had.IsAgent) { promptAttributions[prompt.Turn] = (false, null); }
                 }
             }
             var groups = expectedPrompts.Where(p => p.Words is not null).GroupBy(p => p.Words!).ToArray();
             foreach (var group in groups)
             {
-                var matches = fresh.Where(p => Matches(group.Key, p.Text, truncated: false, Words(p))).ToArray();
+                var matches = fresh.Where(p => Matches(group.Key, p.Text, cut: false, Words(p))).ToArray();
                 if (matches.Length == 0) { continue; }
                 // Consume ambiguous matches too: they cannot claim a later owner's identical words.
                 foreach (var candidate in matches) { promptAttributions[candidate.Turn] = (false, null); }
                 if (matches is [var match] && group.Count() == 1
-                    && groups.Count(g => Matches(g.Key, match.Text, truncated: false, Words(match))) == 1 && (match.From is null or UserMessageFrom.Agent))
+                    && groups.Count(g => Matches(g.Key, match.Text, cut: false, Words(match))) == 1 && (match.From is null or UserMessageFrom.Agent))
                 {
                     var label = group.First().Label;
                     attributed.Add((match.Turn, label));

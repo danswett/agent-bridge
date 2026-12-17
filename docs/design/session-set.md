@@ -1,5 +1,11 @@
 # Session set from the relay account registry (roaming D1)
 
+**Dec 9 design amendment, not activation:** [Durable partitioned session
+log](durable-partitioned-session-log.md) supplies #6406's stronger service-side
+lifecycle/field recovery target, replacing memory-only recovery assumptions below.
+Recovered offline rows are not live/actionable; this adds no cross-device Ended
+UI, arrangement pruning authority or sync activation. Serving stays single-replica.
+
 Design only, for https://github.com/danswett/agent-bridge/issues/759.
 Owner direction, Dec 2, 2026, 09:21 PT: the relay account registry supplies the session
 set; one sealed, revisioned account record supplies order, pins, groups, names and
@@ -26,20 +32,17 @@ Their revisioned stream is not a durable, complete or universally verified catal
 |---|---|---|
 | Local Windows sessions, including while signed out or sharing off | Only the subset the local host publishes while connected/sharing; the local pipe itself does not need the registry | [Machines.cs:7-20][machines], [FleetPublisher.cs:34-40][publisher] |
 | Other machines of this account | Live, publishable rows only; not necessarily every row a channel lists | [FleetPublisher.cs:38-103][publisher], [ISessionSource.cs:6-19][source] |
-| Offline machines and previously observed rows | No durable session inventory; relay records are in memory, disappear on disconnect/restart, and become offline after 60 seconds without a heartbeat | [RosterFields.cs:110-173][registry], [RelayHub.cs:258][hub-drop] |
+| Offline machines and previously observed rows | No durable session inventory; relay records are in memory, disappear on disconnect, and become offline after 60 seconds without a heartbeat. A restarted relay shows its last snapshot as stale rows for at most that minute (#6420) | [RosterFields.cs:110-173][registry], [RelayHub.cs:258][hub-drop] |
 | Ended rows visible in clients | No: the publisher reads live sessions. Both clients retain up to 20 Ended rows in memory, not a roaming history | [session-order.js:11-12,32,358-388][pwa-order], [SessionOrder.cs:35-48,361-370][win-order] |
 | Another account's shared host/sessions | No: registry reads/fanout are own-account only. Current discovery follows its account; the decided Collaborators section uses separate link-grant projections, not this registry | [RelayHub.cs:453-525][hub], [Machines.cs:124-138][machines], [ui.md:723-729,2518-2565][ui] |
 
-Bounds matter even with every host online. Publication skips unusable node IDs, selects
-at most 64 sessions per machine by latest status change, and drops more rows to fit a
-16 KiB completed record, setting `truncated`/`total`. A discovery hold suppresses
-publication; sharing off publishes an empty set. Neither an empty set nor
+Production skips unusable IDs and publishes the newest fitting subset, at most 64 rows, with `truncated`/`total`; pages stay dark ([roster contract](../protocol/roster.md#session-registry-each-machines-sessions)).
+A discovery hold keeps held agents' rows and sets `truncated` (absence unknown); sharing off publishes an empty set. Neither an empty set nor
 `truncated=false` proves the host's discovery is complete. Names are fleet labels,
 not the channel's full title/workspace metadata. Full `sessionId` is negotiated and
 may be absent; a short node ID is not a collision-free arrangement key.
-Evidence: [FleetPublisher.cs:34-103][publisher]. The decided replacement pages beyond
-both limits and distinguishes sharing-off and held discovery from "no sessions";
-the current snapshot is not the final enumeration contract.
+Evidence: [FleetPublisher.cs][publisher]. Reader page assembly remains a follow-up:
+multi-page reads refuse `update-needed`; this is not yet a complete enumeration contract.
 
 ### Publication, signing and freshness
 
@@ -355,7 +358,7 @@ All implementation is dark until the prerequisites above; no slice enables sync.
 1. Show live sessions plus this device's own Ended sessions only. There is no
    cross-device Ended history. The local/private overlay and separate, decided
    Collaborators projection retain their existing authority boundaries.
-2. Page beyond the 64-row / 16 KiB registry snapshot. Show sharing-off and held
+2. Assemble bounded registry page sets. Show sharing-off and held
    discovery distinctly from "no sessions"; a bounded snapshot is not the whole set.
 3. Keep today's local Ended behavior. Automatically prune shared pins and positions
    only on a verified signed end from the owning machine; there is no relay Ended

@@ -256,3 +256,21 @@ test('A stale answer keeps the form reset code, which is said only on a stale an
   assert.equal(readAnswerResult({ outcome: 'unconfirmed', reason: 'r', code: 'formReset' }).code, undefined);
   assert.equal(field({ otherUnavailable: 'formReset' }).otherUnavailable, null);
 });
+
+// Owner P1 (Dec 12): the phone shows a delivered message's words, not the [ab:from=...] header the host typed before them.
+test('a delivered message and prompt read as their words without the delivery header', () => {
+  const header = (id, from = 'owner:me') => `[ab:from=${from}|id=${id}|seq=u1|at=2026-12-12T16:55:51-08:00|pri=urgent|n=15] `;
+  const one = `${header('r-1')}fix the build`;
+  const two = `${header('r-2', 'agent:a-1 (Builder)')}done`;
+  assert.equal(protocol.forDisplay(one), 'fix the build');
+  assert.equal(protocol.forDisplay(`${one}\n\n${two}`), 'fix the build\n\ndone');
+  assert.equal(protocol.forDisplay(`${header('r-1')}(${header('r-0').slice(1)}fix the build`), 'fix the build');
+  assert.equal(protocol.forDisplay('see [ab:from=owner:x] in the log'), 'see [ab:from=owner:x] in the log');
+  const notOne = '[ab:from=owner:me|id=r-1|seq=u1|at=tomorrow|pri=urgent|n=15] hi';
+  assert.equal(protocol.forDisplay(notOne), notOne);
+  assert.equal(readSession({ id: 's', activity: { userMessage: one } }).activity.userMessage, 'fix the build');
+  assert.equal(protocol.readPrompt({ text: one }).text, 'fix the build');
+  // Whitespace as .NET reads it, so the phone and Windows show the same words: U+0085 is space, U+FEFF is not.
+  assert.equal(protocol.forDisplay('\u0085' + one), 'fix the build');
+  assert.equal(protocol.forDisplay(one + '\uFEFF'), 'fix the build\uFEFF');
+});

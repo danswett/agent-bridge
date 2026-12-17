@@ -831,6 +831,7 @@ export class DemoHost {
     if (outcome === 'stale') { return { outcome, reason: scripted.reason ?? 'the session has ended' }; }
     if (outcome === 'busy') { return { outcome, reason: scripted.reason ?? 'another answer or reply to this session is being delivered' }; }
     if (outcome === 'refused') { return { outcome, reason: scripted.reason ?? 'the session is running elevated' }; }
+    if (outcome === 'queued') { return { outcome }; }
     // Typed: the session has a new message from you, and works on it. Files lead as the host
     // types them, @ and the path it staged them at.
     for (const f of files) { f.used = true; }

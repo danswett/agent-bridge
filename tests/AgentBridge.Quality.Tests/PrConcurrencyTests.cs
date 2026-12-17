@@ -6,7 +6,7 @@ namespace AgentBridge.Quality.Tests;
 public class PrConcurrencyTests
 {
     [Fact]
-    public void Main_pushes_replace_only_the_pending_slot_and_reruns_keep_their_own_group()
+    public void Every_main_push_runs_in_its_own_group_and_is_never_cancelled()
     {
         var concurrency = Load("ci.yml");
         var context = Context("push", "");
@@ -15,28 +15,28 @@ public class PrConcurrencyTests
         var first = Group(concurrency, context);
         context["github.sha"] = "second";
         context["github.run_id"] = "new-run";
-        Assert.Equal(first, Group(concurrency, context));
+        Assert.NotEqual(first, Group(concurrency, context));
         Assert.False(Cancels(concurrency, context));
         Assert.False(concurrency.Children.ContainsKey("queue"));
         context["github.run_attempt"] = "2";
-        Assert.NotEqual(first, Group(concurrency, context));
+        Assert.False(Cancels(concurrency, context));
     }
 
     [Theory]
-    [InlineData("pull_request_target", "synchronize", "", false)]
+    [InlineData("pull_request_target", "synchronize", "", true)]
     [InlineData("pull_request_target", "synchronize", "off", false)]
-    [InlineData("pull_request_target", "labeled", "", false)]
-    [InlineData("pull_request_target", "converted_to_draft", "", false)]
+    [InlineData("pull_request_target", "labeled", "", true)]
+    [InlineData("pull_request_target", "converted_to_draft", "", true)]
     [InlineData("pull_request_target", "labeled", "off", false)]
-    [InlineData("status", "", "", false)]
+    [InlineData("status", "", "", true)]
     [InlineData("status", "", "off", false)]
-    [InlineData("workflow_run", "in_progress", "", false)]
+    [InlineData("workflow_run", "in_progress", "", true)]
     [InlineData("workflow_run", "completed", "", false)]
     [InlineData("push", "", "", false)]
     [InlineData("release", "", "", false)]
     [InlineData("schedule", "", "", false)]
     [InlineData("workflow_dispatch", "", "", false)]
-    public void Merge_rule_admission_never_cancels_a_potential_recovery_writer(string name, string action, string kill, bool cancels)
+    public void Merge_rule_admission_replaces_scoped_waiters_but_preserves_sweeps_and_the_kill_switch(string name, string action, string kill, bool cancels)
     {
         var context = Context(name, "42");
         context["github.event.sha"] = name == "status" ? "old-head" : null;
@@ -58,7 +58,7 @@ public class PrConcurrencyTests
         var concurrency = Load(file);
         var context = Context(eventName, "42");
         var first = Group(concurrency, context);
-        if (eventName != "pull_request_target") { Assert.True(Cancels(concurrency, context)); }
+        Assert.True(Cancels(concurrency, context));
         context["github.event.pull_request.head.sha"] = "new-head";
         context["github.run_id"] = "new-run";
         Assert.Equal(first, Group(concurrency, context));
@@ -125,8 +125,10 @@ public class PrConcurrencyTests
             context["github.event.action"] = "synchronize";
             if (!yaml.Children.TryGetValue("concurrency", out var node)) { Assert.Equal("relay.yml", file); continue; }
             var concurrency = (YamlMappingNode)node;
+            // Relay never cancels a run: only the train and deploy dispatches share a group, to serialize production (RelayDeployWorkflowTests).
+            if (file == "relay.yml") { Assert.False(Cancels(concurrency, context)); continue; }
             var canRun = triggers.Children.ContainsKey(name);
-            var expected = canRun && file != "merge-rule.yml" && name.StartsWith("pull_request", StringComparison.Ordinal);
+            var expected = canRun && name.StartsWith("pull_request", StringComparison.Ordinal);
             Assert.Equal(expected, canRun && Cancels(concurrency, context));
             if (!expected) { continue; }
             var first = Group(concurrency, context);

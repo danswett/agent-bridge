@@ -255,7 +255,7 @@ public class AnswerTests
     [Fact]
     public void An_outcome_from_a_newer_host_reads_as_unconfirmed_never_as_delivered()
     {
-        var result = JsonSerializer.Deserialize<AnswerResult>("""{"outcome":"queued","reason":"later"}""", ProtocolJson.Options)!;
+        var result = JsonSerializer.Deserialize<AnswerResult>("""{"outcome":"future","reason":"later"}""", ProtocolJson.Options)!;
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.Equal("""{"outcome":"delivered"}""", JsonSerializer.Serialize(new AnswerResult(AnswerOutcome.Delivered), ProtocolJson.Options));
     }

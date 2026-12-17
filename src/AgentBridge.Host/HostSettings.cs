@@ -80,7 +80,8 @@ public sealed record HostSettings(bool RemoteApproval)
     public const string FileName = "config.json";
     public const int Version = 1;
 
-    public static readonly HostSettings Default = new(RemoteApproval: true);
+    // No config.json: Phase 1's agents default too (agents and launch on, owner Dec 13).
+    public static readonly HostSettings Default = new(RemoteApproval: true) { Agents = AgentPolicy.Default };
 
     public LaunchConfig Launch { get; init; } = LaunchConfig.Default;
 
@@ -112,14 +113,19 @@ public sealed record HostSettings(bool RemoteApproval)
 
     public IReadOnlyList<string> AgentMessagingProblems { get; init; } = [];
 
-    // messageDelivery.mailbox (#5865): which Copilot CLI sessions may be mailboxed; off unless set here.
+    // messageDelivery.mailbox (#5865): all when absent (#6344), but an unreadable file may have said off,
+    // so Off uses Closed rather than Default.
     public MessageDeliverySettings MessageDelivery { get; init; } = MessageDeliverySettings.Default;
 
     public IReadOnlyList<string> MessageDeliveryProblems { get; init; } = [];
 
     // The AP5-lite settings as config.json says now, for a caller that must not need a restart:
     // read afresh on each call, and off for anything that cannot be read with confidence.
-    public static AgentMessagingSettings CurrentAgentMessaging(string folder) => Load(folder).Settings.AgentMessaging;
+    public static AgentMessagingSettings CurrentAgentMessaging(string folder)
+    {
+        var (settings, problem) = Load(folder);
+        return settings.AgentMessaging with { RestrictionsOff = problem is null && settings.AgentsProblems.Count == 0 && !settings.Agents.Restrictions };
+    }
 
     // What agents may do on this machine (#1295, design/agent-principals.md 5.1): off unless
     // turned on here, and off whenever the section or the file cannot be read, for what reads it: a broken section stops
@@ -136,6 +142,9 @@ public sealed record HostSettings(bool RemoteApproval)
         return (settings.Agents, problem ?? (settings.AgentsProblems.Count == 0 ? null : string.Join("; ", settings.AgentsProblems)));
     }
 
+    // Phase 1 (#6382): true only when the agents section reads cleanly and agents.restrictions is not "on". Any problem keeps them on.
+    public static bool RestrictionsOff(string folder) => CurrentAgentMessaging(folder).RestrictionsOff;
+
     // Every problem a section reported, for the log, config show, and config set's check.
     public IEnumerable<string> SectionProblems => LaunchProblems.Concat(HomeAssistantProblems).Concat(UsageProblems).Concat(DevBoxProblems).Concat(AgentMessagingProblems).Concat(AgentsProblems).Concat(PermissionProblems).Concat(SecurityProblems).Concat(MessageDeliveryProblems);
 
@@ -145,6 +154,11 @@ public sealed record HostSettings(bool RemoteApproval)
     public bool FleetRosterSnapshot { get; init; }
     public string FleetLaunchRule { get; init; } = "on";
     public bool LoadEnabled { get; init; } = true;
+    // mcp.shim (#7455): true registers every agent's MCP server as the shim (McpShimStage); otherwise the host itself. Off unless exactly
+    // true: the shim ships off until it is proven on a fleet machine (Eng's release gate for #7559), and pre-releases reach outside testers.
+    public bool McpShim { get; init; }
+    // relayMessages.enabled (#5671, X2): composes the relay message sender route, lane and socket. Off unless exactly true.
+    public bool RelayMessages { get; init; }
     public string LoadStatus => $"relay load sharing is {(LoadEnabled ? "on" : "off")} (load.enabled); machine totals and per-session numbers only";
 
     public bool ReadOnly { get; init; }
@@ -180,10 +194,10 @@ public sealed record HostSettings(bool RemoteApproval)
     // anyway would read a setting meant as off as on.
     static HostSettings Off => Default with
     {
-        RemoteApproval = false, Launch = LaunchConfig.Default with { Enabled = false }, Push = false, SessionWatch = false, FleetShare = false, FleetLaunchRule = "off", LoadEnabled = false, ReadOnly = true,
+        RemoteApproval = false, Launch = LaunchConfig.Default with { Enabled = false }, Agents = AgentPolicy.Off, Push = false, SessionWatch = false, FleetShare = false, FleetLaunchRule = "off", LoadEnabled = false, ReadOnly = true,
         Usage = UsageSettings.Default with { Publish = false }, TrustedPeers = true, RemoteManage = false, RestoreOnStart = false, RestoreKept = true,
         EscapedApproval = AgentBridge.Protocol.EscapedApproval.Machine, EscapedApprovalDevices = [],
-        AgentMessaging = AgentMessagingSettings.Closed,
+        AgentMessaging = AgentMessagingSettings.Closed, MessageDelivery = MessageDeliverySettings.Closed,
     };
 
     public static (HostSettings Settings, string? Problem) Load(string folder)
@@ -260,6 +274,22 @@ public sealed record HostSettings(bool RemoteApproval)
                             JsonValueKind.True => true,
                             JsonValueKind.False => false,
                             _ => throw new JsonException("load.enabled is not true or false"),
+                        },
+                    };
+                }
+            }
+            if (root.TryGetProperty("mcp", out var mcp) && mcp.ValueKind != JsonValueKind.Null)
+            {
+                if (mcp.ValueKind != JsonValueKind.Object) { throw new JsonException("mcp is not an object"); }
+                if (mcp.TryGetProperty("shim", out var shim) && shim.ValueKind != JsonValueKind.Null)
+                {
+                    settings = settings with
+                    {
+                        McpShim = shim.ValueKind switch
+                        {
+                            JsonValueKind.True => true,
+                            JsonValueKind.False => false,
+                            _ => throw new JsonException("mcp.shim is not true or false"),
                         },
                     };
                 }
@@ -348,6 +378,11 @@ public sealed record HostSettings(bool RemoteApproval)
             {
                 // Read in the direction that does least: anything but the exact word confirm is off.
                 settings = settings with { ClearAndSend = clear.ValueKind == JsonValueKind.String && clear.GetString() == AgentBridge.Protocol.ReplyClear.Confirm ? AgentBridge.Protocol.ReplyClear.Confirm : AgentBridge.Protocol.ReplyClear.Off };
+            }
+            if (root.TryGetProperty("relayMessages", out var relayMessages) && relayMessages.ValueKind == JsonValueKind.Object
+                && relayMessages.TryGetProperty("enabled", out var relayOn))
+            {
+                settings = settings with { RelayMessages = relayOn.ValueKind == JsonValueKind.True };
             }
             if (!root.TryGetProperty("permissions", out var permissions)) { return (settings, null); }
             if (permissions.ValueKind != JsonValueKind.Object) { throw new JsonException("permissions is not an object"); }
