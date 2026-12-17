@@ -79,6 +79,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     public Func<IReadOnlyList<PendingCopilotLaunch>>? PendingCopilotLaunches { get; set; }
     public Func<string, QueueDeferral?>? QueueDeferral { get; set; }
     public Func<string, (string? Text, DateTimeOffset At)?>? DisplayTitle { get; set; }
+    // The host's fleet name for a session: its title while the agent itself names it nothing (a headless
+    // session's ACP Copilot takes no --name), so it reads as its fleet name and not its first prompt.
+    public Func<string, string?>? FleetTitle { get; set; }
     // The most a Codex nothing accounts for keeps a registration naming no process held, from when
     // it was written: a backstop where what launched what cannot be read (macOS), so nothing
     // that only looks like a session holds discovery for good.
@@ -130,6 +133,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public Session? CommittedFull;
         public QueueDeferral? CommittedDeferral;
         public (string? Text, DateTimeOffset At)? CommittedTitle;
+        public string? CommittedFleetTitle;
         public (DateTimeOffset? Touched, DateTimeOffset? Ending, DriverKind? Driver, string? Principal, bool AgentsPrompt, string? AgentLabel, SessionRestored? Restored, DateTimeOffset? Boundary, bool Prompted, SessionStatus Turn, bool PhoneSignIn, bool Attempted) CommittedWith;
         // The turns whose prompt the host showed as an agent's (#489), newest last, as many as
         // history serves: the transcript does not mark them, and history shows them as live did.
@@ -167,6 +171,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     void Log(string message) => _options.Log?.Invoke(message);
 
     public DiscoveryHeld? Held { get { lock (_gate) { return _held; } } }
+    // When the current hold began, whatever its reasons since; null while none is held (the roster's discoveryHeld).
+    public DateTimeOffset? HeldSince { get { lock (_gate) { return _heldSince; } } }
+    DateTimeOffset? _heldSince;
 
     // The current user's sessions on the real machine, with default roots.
     public static SessionSource ForCurrentUser() => new(SessionSourceOptions.ForCurrentUser());
@@ -256,6 +263,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     }
 
     public event EventHandler<string>? UnbudgetedChanged;
+    // A member only the fleet roster publishes moved with nothing a client sees (lastActivityAt, a person's NamedTitle): no upsert
+    // and no revision, so the roster's publisher is told here, or it waits for its heartbeat.
+    public event Action? RosterOnlyChanged;
 
     // Tests: how many times a session was fitted and serialised (Commit), and built (its tracker).
     internal int Commits { get; private set; }
@@ -285,6 +295,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             return _entries.TryGetValue(id, out var e) && e.Tracker.Discovered is { ProcessId: { } pid } d ? new SessionProcess(pid, d.ProcessStartedAt) : null;
         }
     }
+
+    public string? OtherHolder(string id, ISet<SessionProcess> console) =>
+        CopilotDiscovery.OtherHolder(_options.CopilotHome, id, _processes.Observe(AgentKind.Copilot), console);
 
     public SessionFiles? Files(string id)
     {
@@ -1038,6 +1051,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         lock (_gate)
         {
             if (Same(_held, held)) { return; }
+            _heldSince = held is null ? null : _held is null ? now : _heldSince ?? now;
             _held = held;
             foreach (var s in _subscribers) { s.Channel.Writer.TryWrite(new SessionEvent(Events.DiscoveryChanged, new DiscoveryChanged(held))); }
         }
@@ -1444,6 +1458,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var attempted = _answerAttempted?.Invoke(full) == true;
         var deferral = QueueDeferral?.Invoke(full.Id);
         var title = DisplayTitle?.Invoke(full.Id);
+        var fleetTitle = full.NamedTitle is null ? FleetTitle?.Invoke(full.Id) : null;
         var inputs = (entry.Touched, endingSince, driver.Kind, driver.Principal, agentsPrompt, agentLabel, restored, boundary, prompted, turn, phoneSignIn, attempted);
         // The tracker hands back the very session it built last when nothing it reads changed.
         // Fitting and serialising it again (about 37 MB/min, #608) found the same JSON every time.
@@ -1451,7 +1466,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // Pending), and the clearing of one gone stale, is decided below and nowhere else, often
         // with the same session and the same time (#634 review, H2). It is held only while a
         // sign-in is under way.
-        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && title == entry.CommittedTitle)
+        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle)
         {
             lock (_gate)
             {
@@ -1460,6 +1475,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
         var shown = entry.Touched is { } touched && touched > full.UpdatedAt ? full with { UpdatedAt = touched } : full;
         shown = shown with { StartedAt = null };
+        if (fleetTitle is not null) { shown = shown with { Title = fleetTitle }; }
+        entry.CommittedFleetTitle = fleetTitle;
         if (title is { } display) { shown = shown with { DisplayTitle = display.Text, UpdatedAt = display.At > shown.UpdatedAt ? display.At : shown.UpdatedAt }; }
         entry.CommittedTitle = title;
         lock (_gate)
@@ -1534,6 +1551,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var json = JsonSerializer.Serialize(getForm, ProtocolJson.Options);
         // Only a session Fit trimmed has another form to tell apart.
         var unbudgetedJson = ReferenceEquals(getForm, shown) ? null : JsonSerializer.Serialize(shown, ProtocolJson.Options);
+        bool rosterMoved = false, unbudgetedMoved = false;
         lock (_gate)
         {
             entry.GuardForm = guardForm;
@@ -1547,16 +1565,20 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 if (entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.NamedTitle != shown.NamedTitle
                     || entry.ListForm?.LastActivityAt != shown.LastActivityAt)
                 {
+                    rosterMoved = entry.ListForm?.NamedTitle != shown.NamedTitle || entry.ListForm?.LastActivityAt != shown.LastActivityAt;
                     entry.GetForm = getForm;
                     entry.ListForm = listForm;
                     entry.Unbudgeted = shown;
                 }
-                if (unbudgetedJson == entry.UnbudgetedJson) { return; }
                 // Only what Fit trimmed changed: no client is sent anything new, so no revision and
                 // no upsert (each up to 40 KiB, a byte-identical repeat; found in review). Kept for
                 // GetUnbudgeted, and said to its readers below.
-                entry.Unbudgeted = shown;
-                entry.UnbudgetedJson = unbudgetedJson;
+                if (unbudgetedJson != entry.UnbudgetedJson)
+                {
+                    entry.Unbudgeted = shown;
+                    entry.UnbudgetedJson = unbudgetedJson;
+                    unbudgetedMoved = true;
+                }
             }
             else
             {
@@ -1574,7 +1596,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 return;
             }
         }
-        if (UnbudgetedChanged is not { } handlers) { return; }
+        if (rosterMoved) { try { RosterOnlyChanged?.Invoke(); } catch (Exception) { } }
+        if (!unbudgetedMoved || UnbudgetedChanged is not { } handlers) { return; }
         // Each on its own, as Changed's are: one that throws must not keep the rest from hearing.
         foreach (var handler in handlers.GetInvocationList().Cast<EventHandler<string>>())
         {

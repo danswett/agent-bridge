@@ -260,14 +260,18 @@ public class AttentionTests
     }
 
     // #5728: a record that moves only the host-only LastActivityAt (a tool result for a call the tracker does not hold, a delegate's)
-    // changes nothing a client sees, and still reaches the snapshot the publisher reads.
+    // changes nothing a client sees, and still reaches the snapshot the publisher reads, waking it (RosterOnlyChanged) rather than
+    // leaving it to its heartbeat.
     [Fact]
     public async Task An_activity_only_record_still_reaches_the_snapshot()
     {
         await using var s = new Session_();
         await s.After(Copilot.User("Carry on", 1), Copilot.TurnStart(2), Copilot.Assistant("Working.", 3));
         var revision = s.Source.Revision;
+        var woken = 0;
+        s.Source.RosterOnlyChanged += () => Interlocked.Increment(ref woken);
         await s.After(Copilot.Event("tool.execution_complete", new { toolCallId = "call-unknown", success = true, result = new { content = "ok" } }, 9));
+        Assert.True(Volatile.Read(ref woken) >= 1);
         var after = Assert.Single(s.Source.Snapshot());
         Assert.Equal(Fixture.T0.AddSeconds(9), after.LastActivityAt);
         Assert.Equal(Fixture.T0.AddSeconds(3), after.AnsweredAt);

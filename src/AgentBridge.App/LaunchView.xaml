@@ -167,6 +167,13 @@
                         Visibility="{x:Bind local:Ui.Show(ViewModel.ShowCoordinatorRole), Mode=OneWay}"
                         Text="{x:Bind ViewModel.CoordinatorRole, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                     <TextBox
+                        Header="Fleet name"
+                        AutomationProperties.AutomationId="LaunchFleetName"
+                        MaxLength="64"
+                        PlaceholderText="Optional. The name agents find this session by"
+                        Visibility="{x:Bind local:Ui.Show(ViewModel.ShowFleetName), Mode=OneWay}"
+                        Text="{x:Bind ViewModel.FleetName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                    <TextBox
                         Header="First message"
                         AutomationProperties.AutomationId="LaunchPrompt"
                         AcceptsReturn="True" TextWrapping="Wrap" MinHeight="110" MaxHeight="320"

@@ -86,6 +86,43 @@ public sealed class FeedbackReviewTests
     }
 
     [Fact]
+    public async Task With_automatic_crash_reports_off_recovery_waits_for_send_and_closing_unsent_declines_it()
+    {
+        foreach (var press in new[] { false, true })
+        {
+            var sender = new FakeSender();
+            var send = new FeedbackSendViewModel(sender);
+            var source = new Source();
+            var declined = new List<FeedbackBundle>();
+            var vm = new FeedbackReviewViewModel(source, send, ui: source, recovery: new PreviousRun(true), autoSend: false, declined: declined.Add);
+            vm.Start();
+            var bundle = Bundle("Previous app run");
+            await Finish(source.Calls[0].Done, t => t.SetResult(new FeedbackGatherResult.Ready(bundle)));
+            Assert.Empty(sender.Sent);
+            Assert.Equal(FeedbackSendState.Ready, send.State);
+            Assert.True(send.CanSend);
+            if (press) { await send.SendAsync(); Assert.Same(bundle, Assert.Single(sender.Sent)); }
+            vm.Close();
+            Assert.Equal(press ? [] : [bundle], declined);
+        }
+    }
+
+    [Fact]
+    public async Task Closing_an_automatic_recovery_report_never_declines_it()
+    {
+        var sender = new FakeSender { Hold = new() };
+        var send = new FeedbackSendViewModel(sender);
+        var source = new Source();
+        var declined = new List<FeedbackBundle>();
+        var vm = new FeedbackReviewViewModel(source, send, ui: source, recovery: new PreviousRun(true), declined: declined.Add);
+        vm.Start();
+        await Finish(source.Calls[0].Done, t => t.SetResult(new FeedbackGatherResult.Ready(Bundle("Previous app run"))));
+        vm.Close();
+        Assert.Empty(declined);
+        sender.Hold.TrySetResult(new FeedbackSendResult.Sent(DateTimeOffset.UnixEpoch));
+    }
+
+    [Fact]
     public async Task Closing_recovery_during_its_automatic_upload_lets_the_upload_finish()
     {
         var sender = new FakeSender { Hold = new() };
@@ -128,8 +165,10 @@ public sealed class FeedbackReviewTests
         vm.Note = "private note";
         vm.ScreenshotPng = [1, 2, 3];
         vm.IncludeSessionTurns = true;
+        vm.IncludeAdditional = true;
         Assert.All(source.Calls, call =>
         {
+            Assert.False(call.Request.IncludeAdditional);
             Assert.NotNull(call.Request.Recovery);
             Assert.Empty(call.Request.Note);
             Assert.Null(call.Request.ScreenshotPng);
@@ -188,10 +227,13 @@ public sealed class FeedbackReviewTests
         vm.Start();
         vm.IncludeSessionTurns = true;
         vm.Note = "it broke";
-        Assert.Equal(3, source.Calls.Count);
+        vm.IncludeAdditional = true;
+        Assert.Equal(4, source.Calls.Count);
+        Assert.False(source.Calls[0].Request.IncludeAdditional);
         Assert.Equal("s1", source.Calls[1].Request.SessionTurnsFor);
         Assert.Equal("it broke", source.Calls[2].Request.Note);
         Assert.Equal("s1", source.Calls[2].Request.SessionTurnsFor);
+        Assert.True(source.Calls[3].Request.IncludeAdditional);
     }
 
     [Fact]
