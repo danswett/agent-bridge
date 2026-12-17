@@ -103,6 +103,20 @@ const count = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0);
 const whole = (v) => (Number.isSafeInteger(v) ? v : null);
 const list = (v) => (Array.isArray(v) ? v : []);
 
+// The roster's figures (DiagnosticsRoster): absent or null from a host that keeps none; when sent,
+// every member, a count, or a figure null while nothing is measured, as the app's strict reader.
+const ROSTER = ['reads', 'readMisses', 'listCalls', 'listFailed', 'listSlow', 'findCalls', 'refused', 'published'];
+const ROSTER_OR_NULL = ['readP95Ms', 'listP95Ms', 'findP95Ms', 'publishP95Ms', 'machines', 'online', 'staleMaxS'];
+const intOrNull = (o, k) => { need(has(o, k)); return o[k] === null ? null : count(int(o[k])); };
+function readRoster(v) {
+  if (v == null) { return null; }
+  const r = section(v);
+  return {
+    since: at(r.since),
+    ...Object.fromEntries(ROSTER.map((k) => [k, count(int(r[k]))])),
+    ...Object.fromEntries(ROSTER_OR_NULL.map((k) => [k, intOrNull(r, k)])),
+  };
+}
 // One journal entry, or null for one this does not read (counted as unreadable).
 function readEntry(raw) {
   const e = isObj(raw) ? raw : null;
@@ -184,6 +198,7 @@ export function readDiagnostics(raw) {
         droppedOnLoad: counter('droppedOnLoad'), loadFailed: bool(journal.loadFailed), persistFailures: counter('persistFailures'),
         missing: maybe(MISSING, journal.missing),
       },
+      roster: readRoster(s.roster),
     };
   } catch (e) {
     if (e instanceof Bad) { return null; }
@@ -209,6 +224,12 @@ const heldText = (h) => (h.discoveryHeld.length
   : h.discoveryUnknown ? or(null, null) : 'none');
 const when = (v, missing) => (v ? pacific(v) : or(v, missing));
 
+const ms = (v) => (v === null ? 'p95 -' : `p95 ${v}ms`);
+// One line, as the Windows app's (MachineDiagnosis.cs); counts are since the host started.
+const rosterText = (r) => `roster: since ${pacific(r.since)}; reads ${r.reads} (${r.readMisses} missed, ${ms(r.readP95Ms)}); `
+  + `fleet.list ${r.listCalls} (${r.listFailed} failed, ${r.listSlow} slow, ${ms(r.listP95Ms)}); fleet.find ${r.findCalls} (${ms(r.findP95Ms)}); `
+  + `refused ${r.refused}; published ${r.published} (${ms(r.publishP95Ms)}); `
+  + `machines ${r.machines ?? '-'} (${r.online ?? '-'} online); stale max ${r.staleMaxS === null ? '-' : `${r.staleMaxS}s`}`;
 // The plain text shown for review and copied after it: only what readDiagnostics kept. name: the
 // machine's name as this device lists it, which the person already sees.
 export function diagnosticsText(d, name = 'this machine') {
@@ -222,6 +243,7 @@ export function diagnosticsText(d, name = 'this machine') {
     `readiness: ${d.readiness.missing ? `unavailable (${d.readiness.missing})` : `checked ${when(d.readiness.checkedAt)}`}${d.readiness.omitted ? `, ${d.readiness.omitted} more not shown` : ''}`,
     ...d.readiness.agents.map((a) => `  ${a.id} ${or(a.version, a.versionMissing)}: ${CHECKS.map((c) => `${c} ${a[c]}`).join(', ')}${a.lastHookHandledAt ? `, last hook ${pacific(a.lastHookHandledAt)}` : ''}`),
   ];
+  if (d.roster) { lines.push(rosterText(d.roster)); }
   const j = d.journal;
   if (j.missing) {
     lines.push(`journal: unavailable (${j.missing})`);

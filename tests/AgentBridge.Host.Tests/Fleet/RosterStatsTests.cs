@@ -59,7 +59,12 @@ public sealed class RosterStatsTests
         var json = JsonSerializer.Serialize(view, ProtocolJson.Options);
         foreach (var leak in new[] { "0123456789abcdef0123456789abcdef", "private", "agent_bridge_" }) { Assert.DoesNotContain(leak, line + json); }
         Assert.Equal(line, RosterStats.Line(JsonSerializer.Deserialize<RosterStats.View>(json, ProtocolJson.Options)!));
-    }
+        // The end-to-end figures: sums of the keyed counts, so no cause or outcome key travels either.
+        var figures = RosterStats.Diagnostics(view);
+        Assert.Equal((3L, 1L, 2L, 1L, 1L, 3L, 1L, 1L, 1, 1, 30L), (figures.Reads, figures.ReadMisses, figures.ListCalls, figures.ListFailed, figures.ListSlow,
+            figures.FindCalls, figures.Refused, figures.Published, figures.Machines!.Value, figures.Online!.Value, figures.StaleMaxS!.Value));
+        var wire = JsonSerializer.Serialize(figures, ProtocolJson.Options);
+        foreach (var leak in new[] { "0123456789abcdef0123456789abcdef", "private", "agent_bridge_", "disconnected", "notFound", "roster-" }) { Assert.DoesNotContain(leak, wire); }    }
 
     // A listing during a reconnect is served from retained history: that is a read too, counted once.
     [Fact]
