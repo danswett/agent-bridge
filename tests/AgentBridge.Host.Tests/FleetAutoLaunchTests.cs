@@ -454,6 +454,9 @@ public sealed class FleetAutoLaunchTests
         Assert.Equal("unavailable", receipt.Reason);
     }
 
+    // Bounds only a failure: fake time drives the deadline, while entry and completion need pool threads under CI load.
+    static readonly TimeSpan BlockedProbeBound = TimeSpan.FromSeconds(60);
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -486,9 +489,11 @@ public sealed class FleetAutoLaunchTests
             new(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto")));
         try
         {
-            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // #5393: the 30 s deadline is armed before the worker enters, so only real-time bounds remain. Under thread-pool
+            // starvation a 5 s entry bound failed before Advance; the finally then released the gate and its dispatch masked that.
+            await entered.Task.WaitAsync(BlockedProbeBound);
             time.Advance(TimeSpan.FromSeconds(31));
-            var receipt = await pending.WaitAsync(TimeSpan.FromSeconds(2));
+            var receipt = await pending.WaitAsync(BlockedProbeBound);
             Assert.Equal(LaunchOutcome.Refused, receipt.Result.Outcome);
             Assert.Equal("unavailable", receipt.Reason);
             Assert.Equal(recheck ? Self : null, receipt.Target);
@@ -523,9 +528,10 @@ public sealed class FleetAutoLaunchTests
         var pending = Task.Run(() => adapter.ProbeAsync(channel, query));
         try
         {
-            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // #7501: as in #5393, a starved pool missed the 5 s entry bound and the finally's clean completion masked it.
+            await entered.Task.WaitAsync(BlockedProbeBound);
             time.Advance(TimeSpan.FromSeconds(31));
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(2)));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(BlockedProbeBound));
         }
         finally
         {
