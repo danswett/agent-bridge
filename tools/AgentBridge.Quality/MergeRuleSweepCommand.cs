@@ -22,7 +22,7 @@ static class MergeRuleSweepCommand
     internal const string Workflow = ".github/workflows/merge-rule.yml";
     internal static readonly Regex Judge = new(@"^merge-rule-(scoped|sweep)-v\d+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     internal const string MergeJob = "merge-step-v1";
-    const RegexOptions Ci =RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+    const RegexOptions Ci = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
     const int NewestWaitingMax = 120, NewestRunningMax = 45, MaxReads = 20, IgnoreOlderThanDays = 7, MinRate = 150;
     static readonly string[] Unfinished = ["queued", "in_progress", "waiting", "pending", "requested"];
     internal sealed record Result(int Acted, int Failed, List<string> Lines);

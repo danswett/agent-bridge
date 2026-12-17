@@ -8,7 +8,7 @@ namespace AgentBridge.Quality.Tests;
 // evaluate job never holds it, and the merge job runs no repo code (no checkout of PR content)."
 public sealed class MergeJobWorkflowTests
 {
-    const string Key = "AB_CI_AUTOMATION_APP_PRIVATE_KEY";
+    const string Key = "AB_CI_AUTOMATION_APP_PRIVATE_KEY", MergeEnvironment = "merge-step";
     static readonly string Root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
 
     static YamlMappingNode Workflow(string file)
@@ -39,9 +39,11 @@ public sealed class MergeJobWorkflowTests
         // The evaluate job never holds the merge key or the merging App, and its own App gains no write but statuses.
         Assert.DoesNotMatch(Key + "|6005029|permission-(contents|pull-requests): write", Text(evaluate));
         Assert.Equal(["backstop", "evaluate", "merge"], jobs.Children.Keys.Select(k => k.ToString()));
-        Assert.Equal(("evaluate", "merge-step-v1", "merge-rule", "ubuntu-latest", "5"),
+        Assert.Equal(("evaluate", "merge-step-v1", MergeEnvironment, "ubuntu-latest", "5"),
             (Scalar(merge, "needs"), Scalar(merge, "name"), Scalar(merge, "environment"), Scalar(merge, "runs-on"), Scalar(merge, "timeout-minutes")));
         Assert.Equal(["contents: read"], ((YamlMappingNode)merge["permissions"]).Children.Select(p => $"{p.Key}: {p.Value}"));
+        // A Dependabot-triggered run gets no environment secret: as for evaluate, its failed mint doesn't turn the run red.
+        Assert.Equal(("${{ github.actor == 'dependabot[bot]' }}", Scalar(evaluate, "continue-on-error")), (Scalar(merge, "continue-on-error"), Scalar(merge, "continue-on-error")));
         Assert.Equal(("merge-step", "false"), (Scalar(merge["concurrency"], "group"), Scalar(merge["concurrency"], "cancel-in-progress")));
         // No pull request ref, event field or input anywhere in the job: one checkout, of main's quality/, with no credential kept.
         Assert.DoesNotMatch(@"github\.event|github\.head_ref|github\.ref|inputs\.|head_sha|head_branch|refs/pull|pull_request", Text(merge));
@@ -76,7 +78,31 @@ public sealed class MergeJobWorkflowTests
         // runner-pool reads it with no environment today (the owner's move of the key is in the pull request's description).
         var arm = ((YamlMappingNode)Workflow("auto-arm.yml")["jobs"])["arm"];
         Assert.Contains(Key, Text(arm), StringComparison.Ordinal);
-        Assert.Equal("merge-rule", Scalar(arm, "environment"));
+        Assert.Equal(MergeEnvironment, Scalar(arm, "environment"));
+        // The first step refuses an environment GitHub created unprotected when the job first named it, or one without the key.
+        Assert.Equal(("The merge environment deploys from main only and holds the key", "${{ github.token }}", "${{ secrets." + Key + " != '' }}"),
+            (Scalar(steps[0], "name"), Scalar(steps[0]["env"], "GH_TOKEN"), Scalar(steps[0]["env"], "HAS_KEY")));
+        Assert.Contains($"repos/$GITHUB_REPOSITORY/environments/{MergeEnvironment}/deployment-branch-policies", Scalar(steps[0], "run"), StringComparison.Ordinal);
+        Assert.Contains("""[ "$branches" = main ] && [ "$HAS_KEY" = true ] || {""", Scalar(steps[0], "run"), StringComparison.Ordinal);
+    }
+
+    // One environment per power, since an environment's secrets reach every job that names it: merge-rule is the judge's (the
+    // merge-rule App's key, to post statuses) and merge-step is for merging (the automation App's key). No job names both, no
+    // job in one refers to the other's key or App, and no other workflow names the merge environment.
+    [Fact]
+    public void The_judges_environment_and_the_merge_environment_are_separate_and_only_the_two_merging_jobs_name_the_second()
+    {
+        var named = new List<(string Job, string Environment, string Text)>();
+        foreach (var file in Directory.GetFiles(Path.Combine(Root, ".github", "workflows"), "*.yml"))
+            foreach (var job in ((YamlMappingNode)Workflow(Path.GetFileName(file))["jobs"]).Children)
+                if (((YamlMappingNode)job.Value).Children.TryGetValue("environment", out var environment))
+                    named.Add(($"{Path.GetFileName(file)}:{job.Key}", environment is YamlScalarNode scalar ? scalar.Value! : Scalar(environment, "name"), Text(job.Value)));
+
+        Assert.Equal(["auto-arm.yml:arm", "merge-rule.yml:merge"], named.Where(n => n.Environment == MergeEnvironment).Select(n => n.Job).Order(StringComparer.Ordinal));
+        Assert.Contains("merge-rule.yml:evaluate", named.Where(n => n.Environment == "merge-rule").Select(n => n.Job));
+        Assert.All(named.Where(n => n.Environment == MergeEnvironment), n => Assert.DoesNotMatch("MERGE_RULE_APP_KEY|MERGE_RULE_APP_CLIENT_ID|permission-statuses", n.Text));
+        Assert.All(named.Where(n => n.Environment == "merge-rule"), n => Assert.DoesNotMatch(Key + "|6005029|permission-(contents|pull-requests): write", n.Text));
+        Assert.Contains("OWNER PRECONDITION, before this lands: create the environment merge-step, deploying from main only as merge-rule", File.ReadAllText(Path.Combine(Root, ".github", "workflows", "merge-rule.yml")), StringComparison.Ordinal);
     }
 
     // Exactly one of the two acts: with MERGE_STEP on (the one expression, so in any case) the merge job runs after a judgement

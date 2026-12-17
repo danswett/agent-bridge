@@ -44,9 +44,9 @@ jobs:
       && (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # The automation App's key is read from this environment first, so arming (the kill switch) keeps working once the
-    # owner moves the key there from the repository's secrets; only main deploys to it, and every trigger here runs main.
-    environment: merge-rule
+    # The environment for the power to merge (merge-rule.yml's merge job names it too, and nothing else): the automation
+    # App's key lives there, never in merge-rule, the judge's. Only main deploys to it, and every trigger here runs main.
+    environment: merge-step
     permissions:
       contents: read # check out main; every read and write after the build uses the App's token
     concurrency:

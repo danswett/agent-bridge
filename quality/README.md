@@ -2120,9 +2120,12 @@ workflow finishing, a label, main's CI finishing, the 30-minute cron), on its ow
 candidate each time, about 1 GraphQL point a page of 50 open pull requests and 2 a candidate, nothing under 500 points
 left. Engineering's ruling: "the merge App's key lives only in the merge-rule environment, restricted to main with
 required reviewers or a branch policy. The evaluate job never holds it, and the merge job runs no repo code (no checkout
-of PR content)." It checks out main's `quality/` only, restores (never saves) the evaluator evaluate caches per main
-commit, building main on a miss, and mints the automation App's token after that; this workflow's job reads the same key
-from the same environment. Its timeout is 5 minutes, and `merge-rule-sweep` force-cancels a run whose merge job it has
+of PR content)." It is met by a separate environment for merging, `merge-step`, so the judge's environment (`merge-rule`,
+which evaluate names) never contains the merge key: an environment's secrets reach every job that names it. The owner
+creates `merge-step` deploying from main only, as `merge-rule` does, before putting the automation App's key there and
+before this lands (GitHub creates a missing environment unprotected); the job's first step refuses any other. It checks out main's `quality/` only, restores (never saves) the evaluator evaluate caches per main
+commit, building main on a miss, and mints the automation App's token after that; this workflow's job names the same
+environment and reads the same key, and no other job does. Its timeout is 5 minutes, and `merge-rule-sweep` force-cancels a run whose merge job it has
 seen queued for a runner on sweeps 10 minutes apart (a merge is atomic; the next run reads everything again).
 After each merge of its own it carries main's generation checkpoint to the merge commit (`merge-rule --carry`, pending,
 its target_url naming the main it came from and the pull request), only where a sweep would record the same: the
