@@ -22,11 +22,7 @@ public sealed class ObserverRecoveryTests : IDisposable
     readonly List<ProcessStartInfo> starts = [];
     bool ends = true;
 
-    public void Dispose()
-    {
-        Directory.Delete(root, recursive: true);
-        Directory.Delete(profile, recursive: true);
-    }
+    public void Dispose() { Directory.Delete(root, recursive: true); Directory.Delete(profile, recursive: true); }
 
     void Pair(int host, int launcher, string folder, int alias = 1)
     {
@@ -85,13 +81,8 @@ public sealed class ObserverRecoveryTests : IDisposable
         Pair(300, 301, Next.Slot.RelativePath);
         var refusals = 1;
         var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
-            (pid, _) =>
-            {
-                acts.Add($"end {pid}");
-                if (pid == 300 && refusals-- > 0) { return false; }
-                table.Remove(pid);
-                return true;
-            }, starts.Add, (pid, _) => table.ContainsKey(pid)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
+            (pid, _) => { acts.Add($"end {pid}"); if (pid == 300 && refusals-- > 0) { return false; } table.Remove(pid); return true; },
+            starts.Add, (pid, _) => table.ContainsKey(pid)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
 
         Assert.False(actions.StopFailedPair(Record));
         table[300] = [table[300][0]];
@@ -204,8 +195,7 @@ public sealed class ObserverRecoveryTests : IDisposable
         Pair(100, 101, "current", alias: 2);
         if (personsStop) { File.WriteAllText(Path.Combine(profile, HostLauncherContract.StopMarker), "stopped by a person"); }
         var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
-            (pid, _) => true, starts.Add, (pid, _) => table.ContainsKey(pid))
-        { Time = new Ending(() => { table.Remove(100); table.Remove(101); }) }.Actions;
+            (pid, _) => true, starts.Add, (pid, _) => table.ContainsKey(pid)) { Time = new Ending(() => { table.Remove(100); table.Remove(101); }) }.Actions;
 
         Assert.False(actions.StartPreviousPair(Record));
         Assert.Empty(starts);
@@ -244,9 +234,7 @@ public sealed class ObserverRecoveryTests : IDisposable
     public void The_real_end_ends_only_the_exact_process()
     {
         var info = OperatingSystem.IsWindows() ? new ProcessStartInfo("ping", "-n 60 127.0.0.1") : new ProcessStartInfo("sleep", "60");
-        info.UseShellExecute = false;
-        info.CreateNoWindow = true;
-        info.RedirectStandardOutput = true;
+        (info.UseShellExecute, info.CreateNoWindow, info.RedirectStandardOutput) = (false, true, true);
         using var child = Process.Start(info)!;
         try
         {
@@ -259,4 +247,3 @@ public sealed class ObserverRecoveryTests : IDisposable
         finally { if (!child.HasExited) { child.Kill(); } }
     }
 }
-
