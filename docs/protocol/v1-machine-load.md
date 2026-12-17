@@ -16,7 +16,8 @@ response-before-update ordering and at most one update per second. Unsubscribe o
 Counts and sizes only. Nothing here carries a path, command line, PID, prompt, transcript or
 credential. Numerical machine totals and per-session figures were
 [cleared by the owner, #1150 comment 6787433188](https://github.com/danswett/agent-bridge/issues/1150#issuecomment-6787433188),
-for the relay channel. This does not clear process names or change the Home Assistant path.
+for the relay channel, and later for the user's own agents over the end-to-end channel ([`load.read`](#loadread-the-users-agents-read_machine_load)).
+This does not clear process names or change the Home Assistant path.
 
 ## 1. `machine.load` (#1150)
 
@@ -49,6 +50,19 @@ There is no `sessions`, nothing per session, no `cpu`, `memory`, `sampledAt` or 
 caller the pipe admits gets exactly them (the app, the host's command line, a process inside an agent session, anything else of the
 user's); a script credential is refused `load.get`, as it is every op but `fleet.list`, `fleet.find`, `agent.send` and the fleet
 launch. It is served only when `load.enabled` is on; `load.subscribe` and `load.unsubscribe` are refused on the pipe.
+
+### `load.read`: the user's agents (read_machine_load)
+
+The owner widened the clearance to the user's own agents (Chief S54, Dec 15, relaying the owner's GO): `load.read` on the local
+pipe answers the whole [MachineLoad](#machineload), as the Fleet cards get it, to any caller the pipe admits (agents included; a
+script credential is refused it), and the MCP tool `read_machine_load` is that op.
+`{}` (or this machine's own device id as `machine`) reads this machine, while its `load.enabled` is on; `{"machine": "<device id>"}`
+reads another host of the account **only over the end-to-end channel**: this host opens a channel to that host (online, a host in
+presence, pinned as a host when pins are enforced), checks its `hello` names that machine and offers `load`, and asks `load.get`
+once. That host answers a pinned host's `load.get` as it answers the person's devices, only while its own `load.enabled` is on;
+a host may not subscribe. Never the roster or the relay's store. The answer is `{ "machine", "load": MachineLoad }`; refusals are
+fixed words (`refused: ...` for a machine that is not an online host of the account, is not pinned, does not share its load or is
+too old to; `unavailable: ...` when it cannot be reached or does not answer in time).
 ### MachineLoad
 
 | Field | Type | Notes |

@@ -991,6 +991,7 @@ async Task<int> ServeAsync(HostHandover handover)
     fleetNames.Committed += fleetPublication.MetadataCommitted;
     launcher.RegistryMetadataCommitted += fleetPublication.MetadataCommitted;
     var loadService = new LoadService(source, () => load.Current, () => settings.LoadEnabled, Log);
+    var machineLoads = new MachineLoadReads(machine.Id, () => settings.LoadEnabled ? loadService.Record() : null) { Trust = trustedPeers };
     var recentFleetActivity = new AgentBridge.Host.Fleet.RecentFleetActivity(() => identity.Account?.AccountId, samePcPin.AccountGate);
     // Owner P0 (Dec 14): the person's remote clear of a Copilot input box. Its own composer (the mailbox's opens with the lane), under the
     // inbox fence, the delivery gate and a reply's final fences: not read-only, no launch holding the window, the same live incarnation.
@@ -1375,7 +1376,7 @@ async Task<int> ServeAsync(HostHandover handover)
             keeperRegister: new KeeperRegisterOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Registration,
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
-                committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))), meter: hostMeter)), Log); }
+                committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))), meter: hostMeter, loadReads: machineLoads)), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);
@@ -1498,6 +1499,7 @@ async Task<int> ServeAsync(HostHandover handover)
             liteRegistry.Attach(relay);
             Volatile.Write(ref pinRelay, relay);
             usagePeers?.Attach(relay, hub);
+            machineLoads.Attach(relay, hub);
             trustAnswers.Attach(relay);
             escapedApprovals.Attach(relay);
             replyClear.Attach(relay);
@@ -1598,6 +1600,7 @@ async Task<int> ServeAsync(HostHandover handover)
             liteRegistry.Attach(null);
             Volatile.Write(ref pinRelay, null);
             usagePeers?.Attach(null, null);
+            machineLoads.Attach(null, null);
             trustAnswers.Attach(null);
             escapedApprovals.Attach(null);
             replyClear.Attach(null);
