@@ -7,29 +7,32 @@ namespace AgentBridge.Inbox.Adapters.Claude;
 
 // §5/§6 Claude Code over `claude -p` with stream-json both ways (C1, INERT: nothing constructs it). One session per adapter, under the
 // id we chose (--session-id). Unlike Codex the runtime queues input itself: a message written with priority "later" during a turn waits
-// for that turn's end and then starts its own, so this adapter holds nothing across a turn: every append is written at once, "later"
-// unless it is urgent. Receipts need the runtime to name OUR uuid for the message in this session: command_lifecycle "queued" admits
+// for that turn's end and then starts its own, so this adapter holds nothing across a turn: every append is written at once, always
+// "later". Receipts need the runtime to name OUR uuid for the message in this session: command_lifecycle "queued" admits
 // it, "started" ingests it, and a result listing it settles it (processed only for a success). Cancel (interrupt) and questions are
 // later slices.
-// Steering (§5a, C2): an urgent append is the same one write with priority "next". The runtime has one door and decides by itself: with a
-// turn open it reads the message at that turn's next tool boundary, without interrupting anything; with none it starts a turn. So there
-// is no separate steer attempt to refuse or queue again, and the message is delivered once either way. The wire names no turn, so the
-// targeted steer verb cannot be fenced and stays unsupported. Priority "now" (which interrupts) and the interrupt request are never written.
+// Steering (§5a, C2): the keeper steers, through SteerAsync, with the turn it read; a send never steers on its own. A steer is the same
+// one user line written with priority "next", which the runtime reads at the open turn's next tool boundary without interrupting
+// anything. THE FENCE IS THIS ADAPTER'S ONLY: the wire names no turn, so the runtime checks none. The steer is written only while the
+// named turn is the open one, but if that turn ends before the runtime reads the line, the runtime starts a turn with the message
+// instead. Delivered once either way; never lost, never twice. Priority "now" (which interrupts) and the interrupt request are never written.
 // KNOWN GAP until the questions slice: a can_use_tool control request (a permission the owner's own rules do not already allow, or an
 // AskUserQuestion) is neither answered nor refused here, so the turn that asked waits on it for good and every message queued behind
 // that turn waits with it. Nothing is allowed or denied on a person's behalf; only ending the runtime clears it.
 public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionId, int capacity = ClaudeStreamJsonAdapter.Capacity) : IInboxAdapter
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
-    static readonly Capability NoTurn = new(Support.Unsupported, "claude:no-turn-on-the-wire"), Cancel = new(Support.Unsupported, "deferred:claude-cancel"),
+    static readonly Capability Cancel = new(Support.Unsupported, "deferred:claude-cancel"),
         Questions = new(Support.Unsupported, "deferred:claude-questions");
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
     {
         [Cap.Append] = Capability.Supported, [Cap.NextTurn] = Capability.Supported,
-        [Cap.Steer] = NoTurn, [Cap.EffectTimeFencing] = NoTurn, [Cap.CancelTurn] = Cancel, [Cap.CancelScope] = Cancel,
-        // "next": read at the next tool boundary of the open turn, or starts a turn. That boundary is the one place a steered message has
+        [Cap.CancelTurn] = Cancel, [Cap.CancelScope] = Cancel,
+        // A steer joins the turn it names, or starts a turn if that turn ended first: the runtime does not check the turn, so there is
+        // no effect-time fence. "next": read at the next tool boundary of the open turn, or starts a turn. That boundary is the one place a steered message has
         // been seen read (once, behind a running tool); a turn with no tool running is untried. No other door's input is observed, and no
         // line tells a turn held open only by background agents from a working one, so the snapshot never says Background.
+        [Cap.Steer] = new(Support.Qualified, "claude:priority-next:joins-or-starts"), [Cap.EffectTimeFencing] = new(Support.Unsupported, "claude:no-turn-on-the-wire"),
         [Cap.NextEligibleBoundary] = new(Support.Qualified, "claude:priority-next"), [Cap.SafePoints] = new(Support.Qualified, "claude:tool-boundary-only-seen"),
         [Cap.ConcurrentOwnerInput] = new(Support.Unsupported, "claude:not-observed"), [Cap.BackgroundPhase] = new(Support.Unsupported, "claude:no-background-signal"),
         [Cap.KeyedIdempotence] = new(Support.Unsupported, "claude:uuid-dedup-unproven"), [Cap.DurableIngestionQuery] = new(Support.Unsupported, "adapter-lifetime-only"),
@@ -44,7 +47,10 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         public ReadOnlyMemory<byte>? Payload = payload;
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
-        public bool Urgent { get; init; }
+        // Into: for a steer, the turn it was meant for (it is written "next"); null for a send. Digest: the payload's, which is what the
+        // two doors compare, since a steer envelope and an append envelope for one message never share a fingerprint.
+        public string? Into { get; init; }
+        public required string Digest { get; init; }
     }
     readonly Lock gate = new();
     readonly Dictionary<Guid, Op> ops = [];
@@ -86,48 +92,64 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         lock (gate) { negotiated = true; Emit("negotiated", null, null); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
     }
-    // Admitted only once the runtime names the message "queued" (or later evidence names it); until its write begins a caller cancel
-    // withdraws it without effect.
-    public Task<AdapterResult> SendAsync(Envelope envelope, CancellationToken ct)
+    // §5a: the keeper decides when to steer (one a minute for agents' mail, the owner's exemption, ordinary mail held two minutes), so a
+    // send never steers on its own: it is "later" whatever its class or schedule. The runtime takes "later" messages in the order
+    // written, so an urgent message that is SENT keeps its place behind ordinary mail already written: this adapter holds nothing and
+    // cannot reorder what the runtime already has. That is a stated limit, not a bug.
+    public Task<AdapterResult> SendAsync(Envelope envelope, CancellationToken ct) => Accept(envelope, ct, steer: false);
+    // §5a: a message into the turn that is open, and only when the keeper names that turn. Any other turn, or none open, is stale with
+    // nothing written, so this never starts a turn by its own choice (see the fence, above, for what the runtime may still do).
+    public Task<AdapterResult> SteerAsync(Envelope envelope, CancellationToken ct) => Accept(envelope, ct, steer: true);
+    // One operation, two doors, delivered once. Admitted only once the runtime names the message "queued" (or later evidence names
+    // it); until its write begins a caller cancel withdraws it without effect.
+    Task<AdapterResult> Accept(Envelope envelope, CancellationToken ct, bool steer)
     {
         var f = envelope.Fields;
         if (f.Payload.Length > MaxInputBytes) { return Done(Outcome.Unsupported, "unsupported:max-input-bytes"); }
         Op op;
         lock (gate)
         {
-            if (ops.TryGetValue(f.OperationId, out var old)) { return old.Key.Fingerprint == envelope.Fingerprint ? old.Admission.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
+            // The same envelope shares its attempt. So does the same payload by the other door: a message whose steer was written
+            // (admitted, or unknown) is answered by that attempt when sent, and the reverse, and is never written again. A steer that was
+            // stale or withdrawn is not here, so the keeper may then send that message.
+            if (ops.TryGetValue(f.OperationId, out var old))
+            {
+                return old.Key.Fingerprint == envelope.Fingerprint || (old.Into is null) == steer && old.Digest.Equals(f.PayloadDigest, StringComparison.OrdinalIgnoreCase)
+                    ? old.Admission.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict);
+            }
             if (down is not null || !negotiated) { return Done(Outcome.Refused, down ?? "claude:not-negotiated"); }
+            if (steer && (string.IsNullOrEmpty(f.ExpectedTurnId) || open?.Uuid != f.ExpectedTurnId)) { return Stale; }
             if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
-            // §5a: the adapter decides, and a sender never names a turn. Urgent class is how the inbox writes urgent and owner mail.
-            var urgent = f.Verb == Verb.Append && (f.Class == MessageClass.Urgent || f.Schedule == Schedule.NextEligibleBoundary);
-            held.Add(ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, f.Payload) { Urgent = urgent });
+            held.Add(ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, f.Payload) { Into = steer ? f.ExpectedTurnId : null, Digest = f.PayloadDigest });
         }
         if (ct.CanBeCanceled) { ct.Register(() => Withdraw(op, "withdrawn-before-write")); }
         _ = PumpAsync();
         return op.Admission.Task;
     }
-    public Task<AdapterResult> SteerAsync(Envelope envelope, CancellationToken ct) => Done(Outcome.Unsupported, Capabilities.Unsupported(Cap.Steer));
     public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope envelope, CancellationToken ct) => Done(Outcome.Unsupported, Capabilities.Unsupported(Cap.Answer));
     public Task<AdapterResult> CancelAsync(Guid controlId, Guid runtimeEpoch, string expectedTurnId, long expectedOwnerRevision, CancelScope scope, CancellationToken ct) =>
         Done(Outcome.Unsupported, Capabilities.Unsupported(Cap.CancelTurn));
     // One write at a time, in the order sent. The caller's token is not passed on: a write that has begun is never abandoned part-way.
-    // Among messages already written the RUNTIME orders them (a "next" ahead of a "later"); an urgent message sent after an ordinary one
-    // is not held back or moved ahead here, because this adapter holds nothing.
+    // Among messages already written the RUNTIME orders them (a steer's "next" ahead of a "later", and "later" in the order written).
     async Task PumpAsync()
     {
         while (true)
         {
-            Op op; string text;
+            Op op; string text; bool stale;
             lock (gate)
             {
                 if (writing || quiesced || down is not null || held.Count == 0) { return; }
-                (writing, op) = (true, held[0]);
+                op = held[0];
                 held.RemoveAt(0);
-                (text, op.Payload) = (Encoding.UTF8.GetString(op.Payload!.Value.Span), null);
+                // The steer's fence, at the moment of writing: its turn must still be the open one, or it is forgotten with no effect.
+                stale = op.Into is not null && open?.Uuid != op.Into;
+                (text, op.Payload, writing) = (stale ? "" : Encoding.UTF8.GetString(op.Payload!.Value.Span), null, !stale);
+                if (stale) { ops.Remove(op.Key.Id); }
             }
-            // Ordinary mail waits for the turn's end ("later"); urgent mail reaches the open turn, or starts one ("next"). Never "now".
-            try { await client.SendUserAsync(op.Uuid, sessionId, text, op.Urgent ? "next" : "later", default); }
+            if (stale) { op.Admission.TrySetResult(Stale.Result); continue; }
+            // A send waits for the turn's end ("later"); a steer is read inside the open turn ("next"). Never "now", which interrupts.
+            try { await client.SendUserAsync(op.Uuid, sessionId, text, op.Into is null ? "later" : "next", default); }
             // The line may have arrived whole, in part or not at all: unknown, never written again, and nothing is written after it.
             catch (Exception e) when (e is not OutOfMemoryException)
             {
@@ -241,5 +263,6 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         if (log.Count > capacity) { log.RemoveAt(0); }
         Interlocked.Exchange(ref changed, new(TaskCreationOptions.RunContinuationsAsynchronously)).SetResult();
     }
+    static readonly Task<AdapterResult> Stale = Done(Outcome.Stale, "stale:turn", RejectedStale);
     static Task<AdapterResult> Done(Outcome outcome, string reason, ReceiptState? state = null) => Task.FromResult(new AdapterResult(outcome, Reason: reason, ProvenNoEffect: true, State: state));
 }
