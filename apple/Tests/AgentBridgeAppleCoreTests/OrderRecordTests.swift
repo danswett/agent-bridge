@@ -2,7 +2,7 @@
 import Foundation
 import Testing
 
-// docs/protocol/vectors/order-records.json's order section, and OrderRecordTests.cs and OrderMergeTests.cs in part.
+/// docs/protocol/vectors/order-records.json's order section, and OrderRecordTests.cs and OrderMergeTests.cs in part.
 private let tag0 = String(repeating: "0", count: 32), work = "11111111-1111-4111-8111-111111111111"
 
 private func vectors(_ kind: String) throws -> [[String: Any]] {
@@ -12,23 +12,31 @@ private func vectors(_ kind: String) throws -> [[String: Any]] {
     let root = try JSONSerialization.jsonObject(with: data) as? [String: Any]
     return try #require((root?["order"] as? [String: Any])?[kind] as? [[String: Any]])
 }
+
 private func code(_ text: String) -> String? {
     do { _ = try OrderRecord.parse(text); return nil } catch { return (error as? OrderRecordError)?.code ?? "?" }
 }
+
 private func reg(_ n: Int64, _ tag: String = tag0, _ value: String? = "a", day: Int64? = nil, pin: Bool = false)
-    -> GroupRegister {
+    -> GroupRegister
+{
     GroupRegister(value: value, counter: n, deviceTag: tag, tombstone: day != nil, day: day, pinned: pin)
 }
+
 /// A vector's mergeForm (OrderRecord.ToMergeForm), and a limits vector's record as OrderRecordTests.Build makes it.
 private func state(_ form: [String: Any]) -> OrderState {
-    let map = { (name: String) in (form[name] as? [String: [String: Any]] ?? [:]).mapValues { r in
-        let (row, int) = (r["value"] as? [String: Any], { (r[$0] as? NSNumber)?.int64Value })
-        return GroupRegister(value: row?["key"] as? String ?? r["value"] as? String, counter: int("counter") ?? -1,
-                             deviceTag: r["deviceTag"] as? String ?? "", tombstone: r["tombstone"] != nil,
-                             day: int("day"), pinned: row?["pinned"] as? Bool ?? false)
-    } }
+    let map = { (name: String) -> [String: GroupRegister] in
+        (form[name] as? [String: [String: Any]] ?? [:]).mapValues { (r: [String: Any]) -> GroupRegister in
+            let row = r["value"] as? [String: Any]
+            let int = { (key: String) -> Int64? in (r[key] as? NSNumber)?.int64Value }
+            return GroupRegister(value: row?["key"] as? String ?? r["value"] as? String, counter: int("counter") ?? -1,
+                                 deviceTag: r["deviceTag"] as? String ?? "", tombstone: r["tombstone"] != nil,
+                                 day: int("day"), pinned: row?["pinned"] as? Bool ?? false)
+        }
+    }
     return OrderState(rows: map("rows"), membership: map("membership"), groups: map("groups"))
 }
+
 private func build(_ v: [String: Any]) -> String {
     let (count, tag) = ({ (key: String) in v[key] as? Int ?? 0 }, String(repeating: "0", count: 31) + "1")
     func id(_ n: Int, _ series: Int = 8) -> String { "00000000-0000-4000-\(series)000-" + String(format: "%012d", n) }
@@ -54,7 +62,7 @@ private func build(_ v: [String: Any]) -> String {
             #expect(Array(OrderRecord.encode(parsed, nowDay: 0).utf8) == Array(text.utf8), "\(v["name"] ?? "")")
             #expect(try OrderRecord.merge(parsed, parsed) == parsed)
             if let form = v["mergeForm"] as? [String: Any] { #expect(state(form) == parsed) }
-            #expect(kind != "limits" || text.utf8.count == 43_616)
+            #expect(kind != "limits" || text.utf8.count == 43616)
         }
     }
 }
@@ -83,7 +91,8 @@ private func build(_ v: [String: Any]) -> String {
     #expect(kept.sorted() == ["h101\ns", "h70\ns"])
     let f = "f" + tag0.dropFirst()
     for (win, lose) in [(reg(2, tag0, "b"), reg(1, f)), (reg(1, f), reg(1, tag0, "z")), (reg(1, day: 3), reg(1)),
-                        (reg(1, pin: true), reg(1))] {
+                        (reg(1, pin: true), reg(1))]
+    {
         #expect(try OrderRecord.merge(win, lose, row: true) == win && OrderRecord.merge(lose, win, row: true) == win)
     }
     #expect(throws: OrderRecordError(code: "conflicting-tombstone")) {
@@ -93,7 +102,7 @@ private func build(_ v: [String: Any]) -> String {
 
 @Test func sessionOrderMergesARecordKeepsItsRowsAndNeverWritesCollapse() throws {
     let text = try #require(try vectors("merge").first?["text"] as? String)
-    let storage = UserDefaultsSessionOrderStorage(try #require(UserDefaults(suiteName: UUID().uuidString)))
+    let storage = try UserDefaultsSessionOrderStorage(#require(UserDefaults(suiteName: UUID().uuidString)))
     let order = SessionOrder(storage: storage)
     try order.applyOrderRecord(text)
     try order.setGroupCollapsed(work, true)
