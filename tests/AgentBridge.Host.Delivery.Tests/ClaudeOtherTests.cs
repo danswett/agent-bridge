@@ -46,6 +46,30 @@ public class ClaudeOtherTests
         Fields = new Dictionary<string, JsonElement> { [name] = JsonSerializer.SerializeToElement(new { other = words }) },
     };
 
+    // Found by the live end-to-end run (Dec 16): Claude Code 2.1.341, a day after 2.1.340, writes its footer in lower case
+    // ("enter to select", "enter to submit", "esc to cancel"). Matched by case, the prompt was not found and every answer of
+    // your own was refused. Both spellings are the same prompt, and each send's checks hold on either.
+    [Theory]
+    [InlineData("  ↑/↓ to navigate · Enter to select · Esc to cancel", "  ↑/↓ to navigate · Enter to submit · ctrl+g to edit in Notepad · Esc to cancel")]
+    [InlineData("  ↑/↓ to navigate · enter to select · esc to cancel", "  ↑/↓ to navigate · enter to submit · ctrl+g to edit in Notepad · esc to cancel")]
+    public void The_prompt_is_the_same_prompt_whichever_case_its_footer_is_written_in(string selecting, string submitting)
+    {
+        var opened = With(r => r[19] = selecting);
+        var (screen, problem) = ClaudeOther.Read(opened, Colour);
+        Assert.Null(problem);
+        var sends = ClaudeOther.Plan(new([Colour]), Own("violet"), screen!).Plan!.Keys.Sends;
+        static bool Holds(KeySend send, List<string> rows) =>
+            (send.Expect ?? []).All(e => e.Row < rows.Count && rows[e.Row].TrimEnd(' ') == e.Text) && (send.Checks ?? []).All(c => c.Passes(rows));
+        var moved = With(r => { r[11] = "    1. Red"; r[17] = "  > 4. Type something else"; r[19] = submitting; });
+        var typed = With(r => { r[11] = "    1. Red"; r[17] = "  > 4. violet"; r[19] = submitting; });
+        Assert.True(Holds(sends[0], opened));
+        Assert.True(Holds(sends[1], moved));
+        Assert.True(Holds(sends[2], typed));
+        // Still only on the row that submits: with the footer offering to select, in either case, no words and no Enter.
+        Assert.False(Holds(sends[1], With(r => { r[11] = "    1. Red"; r[17] = "  > 4. Type something else"; r[19] = selecting; })));
+        Assert.False(Holds(sends[2], With(r => { r[11] = "    1. Red"; r[17] = "  > 4. violet"; r[19] = selecting; })));
+    }
+
     [Fact]
     public void The_prompt_is_found_as_it_was_captured_with_its_free_text_row_and_footer()
     {
@@ -130,6 +154,40 @@ public class ClaudeOtherTests
         Assert.Contains("no answer of your own", ClaudeOther.Plan(new([Colour]), Own("violet", "Another question?"), screen!).Problem);
         Assert.Contains("longer than 64", ClaudeOther.Plan(new([Colour]), Own(new string('x', ClaudeOther.MaxWords + 1)), screen!).Problem);
         Assert.Null(ClaudeOther.Plan(new([Colour]), Own(new string('x', ClaudeOther.MaxWords)), screen!).Problem);
+        // #7986 review, P1 (both families): the doc promised every character one cell wide, refused before any key, and the
+        // check was by category only, so a word two cells wide to a character was typed and left for the read-back to stop.
+        // CJK, a fullwidth letter and a wide symbol are each two cells; all are refused here, before a key.
+        // The last is one character of two cells and two UTF-16 units, so its cells equal its length: refused as a surrogate pair.
+        foreach (var wide in new[] { "日本", "ＡBC", "ok ✅", "😀" })
+        {
+            Assert.Contains("cannot be checked", ClaudeOther.Plan(new([Colour]), Own(wide), screen!).Problem);
+        }
+        // #7986 review at c85306dff, P1 (GPT): the width was still counted from a partial table, which took these two-cell
+        // characters of the basic plane for one cell each, so their keys were sent and only the read-back stopped it: a watch,
+        // an umbrella, a hot beverage, and the two angle brackets.
+        foreach (var missed in new[] { "⌚", "☔", "☕", "〈", "〉", "at 5 ⌚", "〈x〉" })
+        {
+            Assert.Contains("cannot be checked", ClaudeOther.Plan(new([Colour]), Own(missed), screen!).Problem);
+        }
+        // So nothing is admitted by a width table at all: only scripts known to hold no wide character, and of those nothing that
+        // takes no cell. Everything else is refused, whatever its width is (most of these are one cell; that is not proved here).
+        foreach (var unproved in new[] { "שלום", "สวัส", "a→b", "✓ done", "А҃", "ｶﾅ", "①" })
+        {
+            Assert.Contains("cannot be checked", ClaudeOther.Plan(new([Colour]), Own(unproved), screen!).Problem);
+        }
+        // A soft hyphen or a no-break space never reaches the check as itself: whatever the words are made of before it
+        // (InjectableText), what is typed holds neither.
+        foreach (var odd in new[] { "x­y", "x y" })
+        {
+            var (plan, problem) = ClaudeOther.Plan(new([Colour]), Own(odd), screen!);
+            Assert.True(problem is not null || !plan!.Fields[0].Answer.Any(c => c is '­' or ' '), odd);
+        }
+        // What is accepted is exactly one cell to a character, so the row's text after typing is as long as the words: Latin with
+        // its accents, Greek, Cyrillic, and the dashes and quotes a keyboard or a phone puts in.
+        foreach (var plain in new[] { "café über naïve", "Ærø Łódź ß", "γαλάζιο", "синий", "it’s “navy” – dark…", "5 € or £5" })
+        {
+            Assert.Null(ClaudeOther.Plan(new([Colour]), Own(plain), screen!).Problem);
+        }
         // A zero-width space, a direction override, half a pair, a combining accent, and a whole emoji (two cells wide).
         foreach (var hidden in new[] { "vio​let", "vio‮let", "violet\uD83D", "é", "violet 🎨" })
         {

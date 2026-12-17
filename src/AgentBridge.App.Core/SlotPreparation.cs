@@ -239,7 +239,8 @@ public static class SlotPreparation
                 || (runtimeTarget is not null && runtimeTarget != target))
                 throw new InvalidDataException("Slot runtime closures must target the same Windows architecture.");
             runtimeTarget = target;
-            foreach (var (name, _) in SlotPayloadRules.RuntimeAssets(deps.RootElement, target)) Require(files, name, requiredPaths);
+            foreach (var (name, type) in SlotPayloadRules.RuntimeAssets(deps.RootElement, target))
+                if (!SlotPayloadRules.Optional(name, type) || files.ContainsKey(name)) Require(files, name, requiredPaths);
         }
         return (files, "AgentBridgeApp/" + actualVersion, runtimeTarget!, !separateHelper, requiredPaths);
     }

@@ -148,6 +148,8 @@ test('a signed-in phone sees a machine\'s live sessions over an end-to-end chann
   const t = new Date(Date.now() + 1000).toISOString();
   await host.upsert({ id: 'live-1', agent: 'codex', title: 'Pushed live', status: 'working', statusSince: t, updatedAt: t, activity: { response: 'From the **host**.' } });
   await expect(page.locator('.session').first()).toHaveAttribute('data-id', 'live-1');
+  // A card's reply is drawn as Markdown once its view is chosen (#8010).
+  await open(page, 'live-1');
   await expect(card(page, 'live-1').locator('.response strong')).toHaveText('host');
   await host.remove(CLAUDE);
   await expect(card(page, CLAUDE)).toHaveCount(0);
