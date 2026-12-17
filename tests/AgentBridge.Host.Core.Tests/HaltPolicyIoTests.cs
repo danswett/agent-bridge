@@ -142,12 +142,107 @@ public sealed class HaltPolicyIoTests : IDisposable
         Assert.Equal(2, handler.Requests);
     }
 
+    // #6516: a caller that stops waiting mid-renewal leaves the last good policy fresh and a bounded retry, not the hourly reservation.
+    [Fact]
+    public async Task A_renewal_whose_caller_stops_waiting_keeps_the_good_policy_and_retries_after_a_backoff()
+    {
+        using var discovery = Discovery();
+        var original = await discovery.ReadHaltPolicyAsync((_, _) => Verify(Original));
+        time.Advance(ReleaseDiscovery.PolicyInterval);
+        using var closed = new CancellationTokenSource();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => discovery.ReadHaltPolicyAsync((_, ct) =>
+        {
+            closed.Cancel();
+            ct.ThrowIfCancellationRequested();
+            return Verify(Replacement);
+        }, closed.Token));
+
+        using var peer = Discovery();
+        var kept = await peer.ReadHaltPolicyAsync((_, _) => throw new InvalidOperationException("retry is not due"));
+        AssertPolicy(Original, kept.Policy);
+        Assert.True(kept.Fresh);
+        Assert.Equal(original.At, kept.At);
+        Assert.Equal((HaltPolicyPhase.RetryPending, time.GetUtcNow() + ReleaseDiscovery.FirstBackoff), (kept.Phase, kept.RetryAt));
+        time.Advance(ReleaseDiscovery.FirstBackoff);
+        var renewed = await discovery.ReadHaltPolicyAsync((_, _) => Verify(Replacement));
+        AssertPolicy(Replacement, renewed.Policy);
+        Assert.True(renewed.Fresh);
+    }
+
+    // A renewal that never finished (the app killed mid-request on a dev machine, Dec 14, left the policy revoked for the
+    // hour): its state file, as that process left it, is read by the next process. Within a live renewal's bound nothing
+    // changes; past it, the reservation becomes a retry after the first backoff, and the policy is renewed then. Its old
+    // freshness is never given back (a writer that could not save may have verified newer halts).
+    [Fact]
+    public async Task A_renewal_that_never_finished_is_retried_after_a_backoff_not_the_hour()
+    {
+        using (var first = Discovery()) { await first.ReadHaltPolicyAsync((_, _) => Verify(Original)); }
+        time.Advance(ReleaseDiscovery.PolicyInterval);
+        var asked = new TaskCompletionSource();
+        var never = new TaskCompletionSource<HttpResponseMessage>();
+        handler.Next = () => { asked.TrySetResult(); return never.Task; };
+        using var stop = new CancellationTokenSource();
+        var dying = Discovery();
+        var renewal = Task.Run(() => dying.ReadHaltPolicyAsync((_, _) => Verify(Replacement), stop.Token));
+        await asked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        handler.Next = null;
+        // What the process left on disk when it ended, mid-request.
+        var after = Path.Combine(Path.GetTempPath(), "ab-policy-io-dead-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(after);
+        try
+        {
+            File.WriteAllText(Path.Combine(after, ReleaseDiscovery.FileName), File.ReadAllText(PathToState));
+            using (var early = new ReleaseDiscovery(after, handler, time, random: () => 0))
+            {
+                var underWay = await early.ReadHaltPolicyAsync((_, _) => throw new InvalidOperationException("still renewing"));
+                Assert.Equal((false, HaltPolicyPhase.Renewing), (underWay.Fresh, underWay.Phase));
+            }
+            time.Advance(TimeSpan.FromMinutes(6));
+            using var next = new ReleaseDiscovery(after, handler, time, random: () => 0);
+            var pending = await next.ReadHaltPolicyAsync((_, _) => throw new InvalidOperationException("retry is not due"));
+            AssertPolicy(Original, pending.Policy);
+            Assert.False(pending.Fresh);
+            Assert.Equal((HaltPolicyPhase.RetryPending, time.GetUtcNow() + ReleaseDiscovery.FirstBackoff), (pending.Phase, pending.RetryAt));
+            time.Advance(ReleaseDiscovery.FirstBackoff);
+            var renewed = await next.ReadHaltPolicyAsync((_, _) => Verify(Replacement));
+            AssertPolicy(Replacement, renewed.Policy);
+            Assert.True(renewed.Fresh);
+        }
+        finally
+        {
+            stop.Cancel();
+            never.TrySetCanceled();
+            await Record.ExceptionAsync(() => renewal.WaitAsync(TimeSpan.FromSeconds(10)));
+            Directory.Delete(after, recursive: true);
+        }
+    }
+
+    // A live writer whose final save failed is not given back an older policy's freshness by a reader past the bound.
+    [Fact]
+    public async Task An_unsaved_newer_policy_is_never_undone_by_an_older_ones_freshness()
+    {
+        using var discovery = Discovery();
+        await discovery.ReadHaltPolicyAsync((_, _) => Verify(Original));
+        time.Advance(ReleaseDiscovery.PolicyInterval);
+        var replace = discovery.ReplaceState;
+        var writes = 0;
+        discovery.ReplaceState = (path, text) => { if (++writes == 2) { throw new IOException("interrupted replacement"); } replace(path, text); };
+        await discovery.ReadHaltPolicyAsync((_, _) => Verify(Replacement));
+
+        time.Advance(TimeSpan.FromMinutes(6));
+        using var peer = Discovery();
+        Assert.False((await peer.ReadHaltPolicyAsync((_, _) => throw new InvalidOperationException("retry is not due"))).Fresh);
+    }
+
     sealed class Replies : HttpMessageHandler
     {
         public int Requests;
+        public Func<Task<HttpResponseMessage>>? Next;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Requests++;
+            if (Next is { } next) { return next(); }
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") });
         }
     }

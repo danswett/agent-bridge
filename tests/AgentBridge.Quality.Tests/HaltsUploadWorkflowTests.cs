@@ -103,7 +103,7 @@ public sealed class HaltsUploadWorkflowTests
     [InlineData("run", "dotnet build tools/AgentBridge.Quality -c Release")]
     public void The_offline_upload_suite_provisions_its_native_validator_in_the_light_job(string field, string command)
     {
-        var step = Assert.Single(Steps("ci.yml", "light"),
+        var step = Assert.Single(Steps("ci.yml", "light-dotnet"),
             s => Field(s, field)?.StartsWith(command, StringComparison.Ordinal) == true &&
                 Field(s, "if")?.Contains("'halts-upload-test'", StringComparison.Ordinal) == true);
         Assert.Null(Field(step, "continue-on-error"));

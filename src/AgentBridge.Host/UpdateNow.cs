@@ -71,16 +71,16 @@ public sealed class UpdateBusyView
 }
 
 // How an Update now's departure ended (UpdateService.DepartAsync): committed (the host is fenced
-// until it exits, and the app stops it and installs), waiting (an unconfirmed machine became busy:
-// Code is the waiting code, and the download is kept for the next quiet moment), or
+// until it exits, and the app stops it and installs), waiting (past the consent window, or older hosts), or
 // refused (Code is why, and the host serves on).
-public enum UpdateDepartureOutcome { Committed, Waiting, Refused }
+public enum UpdateDepartureOutcome { Committed, Waiting, Refused, Cleared }
 
 public sealed record UpdateDeparture(UpdateDepartureOutcome Outcome, string? Code = null, string? Transition = null)
 {
     public static UpdateDeparture Committed(string transition) => new(UpdateDepartureOutcome.Committed, null, transition);
     public static UpdateDeparture Waiting(string code) => new(UpdateDepartureOutcome.Waiting, code);
     public static UpdateDeparture Refused(string code) => new(UpdateDepartureOutcome.Refused, code);
+    public static UpdateDeparture Cleared() => new(UpdateDepartureOutcome.Cleared);
 }
 
 // The rules an Update now press's signed args follow (docs/protocol/v1-update.md, "The press"): now
@@ -300,7 +300,7 @@ sealed class UpdateNowRecord
         {
             var i = entries.FindIndex(e => e.Request == request);
             if (i < 0) { return false; }
-            var before = command is null ? null : entries.ToArray();
+            var before = outcome == "accepted" ? entries.ToArray() : null;
             if (outcome == "accepted" && command is not null)
             {
                 for (var j = 0; j < entries.Count; j++) { if (j != i && Live(entries[j])) { entries[j] = entries[j] with { Done = true }; } }

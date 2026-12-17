@@ -280,6 +280,9 @@ arming and merges. A docs merge or green dry-run CI is not live activation.
    Failed discovery and cancellation still propagate to the caller; invalidation
    does not advance the last successful tick or its timestamp. A later successful
    tick can establish Current evidence again.
+   A null discovery collection or null identity is failed discovery, not an empty
+   or partial roster: reject the tick before starting reads and retain the prior
+   sessions as Unknown. An explicitly empty collection remains a valid empty roster.
 4. **Audited action adapter and policy migration:** separately review provenance,
    replay, same-process quiescence and the immediate-completion threshold change;
    include Agent-error/idle-reader Stop cases. Ship default-off with dry-run/live

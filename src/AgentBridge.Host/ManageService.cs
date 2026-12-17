@@ -23,9 +23,8 @@ namespace AgentBridge.Host;
 //     when the lease cannot be had, never forced; a restart is never carried out later (owner, Q-O7);
 //     an update a person asks for now (#1159, owner 2026-11-07) waits for its download, up to 11
 //     minutes for a Codex usage check and up to a minute for the lease, and goes over no busy
-//     session its confirmation didn't cover (and none at all past 15 minutes from its signature,
-//     #6507): if the machine became busier meanwhile it keeps the download and installs at the next
-//     quiet moment (Product and the security review, #1161);
+//     session past 15 minutes from its signature (#6507); before then, later activity does not
+//     defer durable acceptance (#6513). After that it keeps the download for the next quiet moment;
 //   * at most 2 committed restarts per machine every 6 hours until the signed roster (#55), counted
 //     together with Update now's, which has an allowance of its own (1 in 6 hours) it spends first;
 //   * a repair only for an agent this installation set up (its ownership record names this
@@ -164,6 +163,7 @@ public sealed class ManageService
         if (Who(secure.PeerId) is not { } who || !SignedPress.IsPerson(who.Kind) || IsLocalApp(secure.PeerId)) { yield break; }
         yield return ManageProtocol.Capability;
         if (Hooks?.Available == true) { yield return ManageProtocol.HooksCapability; }
+        if (HostSettings.CurrentAgents(folder) is { Problem: null, Policy.Restrictions: false }) { yield return ManageProtocol.AgentsCapability; }
     }
 
     public async Task<object?> HandleAsync(IProtocolChannel channel, string op, JsonElement data)
@@ -188,6 +188,8 @@ public sealed class ManageService
                 return await RestartAsync(secure, data);
             case ManageProtocol.HooksRepair:
                 return await RepairAsync(secure, data);
+            case ManageProtocol.AgentsSet:
+                return AgentsSet(secure, data);
             default:
                 return null;
         }
@@ -364,6 +366,38 @@ public sealed class ManageService
 
     internal sealed record Checked(SignedPress? Verified, ManageResult? Refusal);
 
+    // manage.agents.set (Phase 1, #6382): the person's agent switches written into this host's config.json (ManageAgents), only
+    // while agents.restrictions is off. The switch and read-only are looked at again just before the write, as a repair does.
+    object AgentsSet(SecureChannel channel, JsonElement data)
+    {
+        var check = Check(channel, data, ManageProtocol.AgentsSet, "agents");
+        if (check.Verified is not { } v) { return check.Refusal!; }
+        try
+        {
+            var (change, code, words) = v.Body.ContentSha256 is null ? ManageAgents.Parse(v.Body.Args) : (null, ManageReason.BadArgs, ManageAgents.Usage);
+            if (change is { } parsed) { (change, code, words) = ManageAgents.Bind(parsed, data); }
+            if (change is null) { return Refused(v, "agents", code!, words!); }
+            if (!Enabled()) { return Refused(v, "agents", ManageReason.Disabled, "managing this machine from other devices was turned off here (permissions.remoteManage); nothing was changed"); }
+            if (ReadOnly() is { } nowReadOnly) { return Refused(v, "agents", ManageReason.ReadOnly, $"this machine became read-only for other devices: {nowReadOnly}; nothing was changed"); }
+            var (outcome, reason, detail) = ManageAgents.Apply(folder, change);
+            Entry entry;
+            lock (gate)
+            {
+                entry = Remember(new Entry(v.Request, "agents", outcome, reason, Limits.KeepStart(detail, ManageProtocol.Detail), v.By, time.GetUtcNow(), null, null));
+                Save();
+            }
+            Audit("agents", v.By, v.Name, v.Request, outcome, reason, detail);
+            if (outcome == ManageOutcome.Done) { _ = Notify(v, $"had its agent settings changed ({detail})"); }
+            return Result(entry);
+        }
+        finally
+        {
+            lock (gate) { inFlight.Remove(v.Request); }
+            // Every verified outcome, a refusal included, is the new Last for manage.subscribe.
+            PushState();
+        }
+    }
+
     static readonly SignedPress.Words ManageWords = new("manage a machine", "a management command");
 
     // Every rule a press must pass, in the order docs/protocol/v1-sessions.md ("Managing a machine") gives. A request
@@ -484,6 +518,17 @@ public sealed class ManageService
                 TrySave();
             }
             return (departure, own, true);
+        }
+    }
+
+    // D3c, a slot install: whether CommitUpdateNow would find a slot (its own or the shared cap's), spending none, so a slot
+    // install is refused restart-cap exactly when a departure would be.
+    internal bool UpdateNowSlotLeft()
+    {
+        lock (gate)
+        {
+            var now = time.GetUtcNow();
+            return UpdateNowLeft(now).Left > 0 || RestartsLeft(now).Left > 0;
         }
     }
 

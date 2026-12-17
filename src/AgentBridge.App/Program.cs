@@ -4,6 +4,7 @@ using AgentBridge.Host.Core.Usage;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Velopack;
+using Velopack.Locators;
 
 namespace AgentBridge.App;
 
@@ -15,6 +16,13 @@ public static class Program
     {
         try { Marker?.Complete(); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { AppLog.Write($"run marker not cleared: {error.GetType().Name}"); }
+    }
+
+    // Closing for another profile's update, whose Update.exe may end this process before its quit completes the run.
+    internal static void EndingForUpdate()
+    {
+        try { Marker?.EndingForUpdate(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { AppLog.Write($"run marker not marked for the update: {error.GetType().Name}"); }
     }
 
     [STAThread]
@@ -34,17 +42,20 @@ public static class Program
         // exe, a second start that only shows the window included, stopping every process in the
         // package (this profile's running app and host, and every other profile's) without a word.
         // A release downloaded waits for Restart to update (AutoUpdater).
-        // No after-update callback (#497, #1167): the host it started was ended by Velopack as soon
+        // No host start in the after-update callback (#497, #1167): it was ended by Velopack as soon
         // as the hook exited (1.2.161's run_hook force-stops the package after every hook), and the
         // hook, waiting up to 10 s for that host, took 4-15 s in Velopack's log on one machine (11
         // of 49 killed at its 15 s limit). The restarted app starts the host, once (App.StartHostAsync).
-        VelopackApp.Build()
+        Lifecycle.SlotLocated(VelopackApp.Build())
             .SetAutoApplyOnStartup(false)
+            .OnAfterInstallFastCallback(_ => Lifecycle.RegisterHostPath())
+            .OnAfterUpdateFastCallback(_ => Lifecycle.RegisterHostPath())
             .OnBeforeUpdateFastCallback(_ => Lifecycle.BeforeUpdate())
             .OnBeforeUninstallFastCallback(_ => Lifecycle.BeforeUninstall())
             .Run();
 
         var options = AppOptions.Parse(args);
+        CrashLog.Profile = options.Demo ? "demo" : options.Profile;
         if (options.HistoryScrollPreserve) { Paths.DiagnosticRoot = Path.Combine(Path.GetDirectoryName(options.SelfTest!)!, "scroll-preserve-logs"); }
         if (options.LiveListReplay) { Paths.DiagnosticRoot = Path.Combine(Path.GetDirectoryName(options.SelfTest!)!, "live-list-logs"); }
         if (options.WheelNotch) { Paths.DiagnosticRoot = Path.Combine(Path.GetDirectoryName(options.SelfTest!)!, "wheel-notch-logs"); }
@@ -62,6 +73,9 @@ public static class Program
             {
                 Marker = RunMarker.Start(Path.Combine(Paths.AppData, "runs", options.Demo ? "demo" : options.Profile), version);
                 foreach (var warning in Marker.RecoveryWarnings) { AppLog.Write(warning); }
+                if (Marker.EndedForUpdate is { } updated) { AppLog.Write($"last run ({updated}) ended for an update; not offered as a crash"); }
+                else if (Marker.StartedAfterUpdate) { AppLog.Write("last run closed for an update; kept recovery reports wait for a later start"); }
+                Marker.Reports.Report = outcome => AppLog.Write($"recovery report: {outcome}");
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppLog.Write($"run marker not started: {e.GetType().Name}"); }
             AppLog.Write($"app started: {version}");
@@ -72,6 +86,7 @@ public static class Program
         var installed = !options.Demo && options.IsDefaultProfile && Lifecycle.Installed;
         if (installed)
         {
+            Lifecycle.RegisterHostPath();
             _ = ToastActivator.SetCurrentProcessExplicitAppUserModelID(ToastActivator.Aumid);
             ToastActivator.Start();
         }
@@ -172,6 +187,30 @@ static class Lifecycle
         return true;
     }
 
+    public static void RegisterHostPath()
+    {
+        if (Refused("PATH registration")) { return; }
+        SetHostPath(true);
+    }
+
+    static void SetHostPath(bool installed)
+    {
+        try
+        {
+            if (!VelopackLocator.IsCurrentSet || VelopackLocator.Current.RootAppDir is not { Length: > 0 } root)
+            {
+                throw new InvalidOperationException("The installation root is unavailable.");
+            }
+            InstalledHostPath.SetForUser(Path.Combine(root, "current"), installed, VelopackLocator.Current.IsPortable);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException
+            or ArgumentException or System.Security.SecurityException or System.ComponentModel.Win32Exception
+            or DllNotFoundException or EntryPointNotFoundException)
+        {
+            AppLog.Write($"PATH {(installed ? "registration" : "removal")} failed: {e.GetType().Name}: {e.Message}");
+        }
+    }
+
     // Velopack gives each update hook 15 s, and kills one still running then, going on with the
     // update whatever it was doing (https://docs.velopack.io/integrating/hooks). The waits here were 25 s,
     // so a slow stop was killed part-way. Now the hook waits at most HookWait, which leaves the app's
@@ -185,7 +224,14 @@ static class Lifecycle
     // they took (HostManager.StopAndApplyAsync), so nothing is begun here. One started otherwise
     // finds it running: it is stopped only if its probes are done within HookProbeWait; if not, it
     // is left to Velopack, which ends it with the package (docs/app-windows.md says what that leaves).
-    public static void BeforeUpdate() => StopForHook("update");
+    public static void BeforeUpdate()
+    {
+        // First, while every profile's app is still running: Update.exe ends them all after this hook (even when the host
+        // is left alone below), so their runs are not crashes.
+        try { AppLog.Write($"update: {RunMarker.MarkLiveRunsForUpdate(Path.Combine(Paths.AppData, "runs"))} running app(s) marked as ending for it"); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppLog.Write($"update: running apps not marked as ending for it: {e.GetType().Name}"); }
+        StopForHook("update");
+    }
 
     static void StopForHook(string what)
     {
@@ -206,6 +252,7 @@ static class Lifecycle
     public static void BeforeUninstall()
     {
         if (Refused("uninstall")) { return; }
+        SetHostPath(false);
         var manager = Manager();
         // Velopack terminates this callback after 30 seconds; reserve time for registration cleanup.
         // The stop waits for a busy usage probe (#238) only within those 12 s: past them it is not
@@ -230,4 +277,8 @@ static class Lifecycle
         try { ToastActivator.Unregister(); } catch (Exception e) { AppLog.Write($"uninstall: the toast registration stays: {e.Message}"); }
         try { AgentBridge.Host.Core.Restore.VolatileLogonMarker.RemoveAll(); } catch (Exception e) { AppLog.Write($"uninstall: the host's logon marker stays: {e.Message}"); }
     }
+
+    // D3c: started from a slot, the app's installed identity is the slot's own (SlotVelopackLocator); anywhere else Velopack's.
+    internal static VelopackApp SlotLocated(VelopackApp app) =>
+        OperatingSystem.IsWindows() && SlotInstall.RunsFromSlot(Environment.ProcessPath) ? app.SetLocator(AgentBridge.Host.SlotVelopackLocator.Create()) : app;
 }

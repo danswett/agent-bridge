@@ -34,6 +34,7 @@
     <ProjectReference Include="..\AgentBridge.Local\AgentBridge.Local.csproj" />
     <ProjectReference Include="..\AgentBridge.HomeAssistant\AgentBridge.HomeAssistant.csproj" />
     <ProjectReference Include="..\AgentBridge.AgentEnvelope\AgentBridge.AgentEnvelope.csproj" />
+    <ProjectReference Include="..\AgentBridge.Inbox\AgentBridge.Inbox.csproj" />
   </ItemGroup>
 
   <ItemGroup>

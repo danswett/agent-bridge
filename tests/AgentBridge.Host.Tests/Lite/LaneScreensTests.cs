@@ -242,7 +242,8 @@ public sealed class LaneScreensTests
         var folder = Directory.CreateTempSubdirectory("composer-samples-");
         try
         {
-            var id = Guid.NewGuid().ToString("D");
+            // Fixed, not random: the sample holds the id, and a random one can contain "123", which the check below forbids.
+            var id = "0f9e8d7c-6b5a-4f3e-8d2c-0b9a8e7f6d5c";
             var transcript = Directory.CreateDirectory(Path.Combine(folder.FullName, "home", "session-state", id)).FullName;
             File.WriteAllText(Path.Combine(transcript, "events.jsonl"), """{"type":"session.start","data":{"copilotVersion":"1.0.122"}}""" + "\n");
             var source = new FleetPublisherTests.Source { Sessions = [FleetPublisherTests.NewSession(1) with { Id = id, ProcessId = 100 }] };

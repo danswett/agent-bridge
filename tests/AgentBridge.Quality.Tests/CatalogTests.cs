@@ -64,7 +64,7 @@ public class CatalogTests
     [InlineData("docs/protocol/examples/sessions-list.json", "app-package")]
     // The native rollback fence belongs to quality-tool; the shared Pages script tests select it through quality/**'s global trigger.
     [InlineData("tools/AgentBridge.Quality/PagesRollbackCommand.cs", "quality-tool")]
-    [InlineData("quality/test-pages-gate.ps1", "quality-tool")]
+    [InlineData("quality/test-pages-workflow.ps1", "quality-tool")]
     [InlineData("tools/AgentBridge.Quality/LabNightlyGateCommand.cs", "lab-nightly")]
     [InlineData("tools/AgentBridge.Quality/LabNightlyVerdict.cs", "lab-nightly")]
     public void A_file_a_job_checks_from_outside_its_folders_selects_that_suite_in_the_repository_catalog(string file, string suite)
@@ -136,7 +136,8 @@ public class CatalogTests
             Assert.Matches(new Regex(roots, RegexOptions.IgnoreCase), file);
             Assert.Contains(file, catalog.GlobalTriggers);
             Assert.Contains(owners, line => Regex.IsMatch(line, $"^/{Regex.Escape(file)}\\s+@danswett\\s*$"));
-            Assert.Contains($"'{file}'", evaluatorKey, StringComparison.Ordinal);
+            // The evaluator is cached per main's exact commit, which pins every source it links (#7462).
+            Assert.Contains("${{ steps.main.outputs.sha }}", evaluatorKey, StringComparison.Ordinal);
         }
     }
 

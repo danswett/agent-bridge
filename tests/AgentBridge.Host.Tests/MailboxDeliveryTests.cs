@@ -1,5 +1,9 @@
 using AgentBridge.Host;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Lite;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -25,6 +29,8 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     int fenced, unfenced; // settings fences open now, and composer reads made outside one
     readonly HashSet<Guid> gone = []; // recovered mail whose own sender's authority is revoked
     readonly HashSet<Guid> unknown = []; // recovered mail whose payload cannot be loaded, so its authority is unknown
+    readonly HashSet<Guid> stale = []; // recovered mail whose own authority is not current (its sender's address or account)
+    Func<string, DoorbellTarget?>? bound; // the session's live incarnation; unset, no probe runs (mailbox-default PR2)
 
     public MailboxDeliveryTests() { readers = new(doors); target = new(S, 42, time.GetUtcNow().AddHours(-1).UtcTicks); doors.Advertise(target); }
 
@@ -47,6 +53,9 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         public int Prefixed, Entered;
         public bool Proof; // the own-prefix proof holds; OnProof runs during its fresh read, before the final `enter` check
         public Action? OnProof;
+        public bool? Fit; // the width rule: false, nothing pastes (CanType), and Fits says so
+        public bool CanType(string session, string text) => Fit != false;
+        public bool? Fits(string session, string text) => Fit;
         public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
         {
             OnType?.Invoke();
@@ -65,6 +74,15 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             if (!Proof || !enter()) { return false; }
             (Entered, Holding) = (Entered + 1, false);
             return true;
+        }
+        public bool? Clears = false; // ClearOwn: true clears its own held words, null may have keyed but never reads empty
+        public int Wiped;
+        public bool? ClearOwn(string session, string text, Func<bool> clear, (int Pid, long StartedAt)? incarnation = null)
+        {
+            Wiped++;
+            if (Clears == false || !Holding || Foreign is not null || !clear()) { return false; }
+            if (Clears == true) { Holding = false; }
+            return Clears;
         }
     }
 
@@ -92,7 +110,8 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         var gate = new DeliveryGate(time);
         var ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate, readers.Version);
         var mail = withMailbox ? new MailboxDelivery(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal,
-            _ => { onRing?.Invoke(); return ++position; }, e => recoverable && !unknown.Contains(e.Id) ? (() => current, () => revoked || gone.Contains(e.Id)) : null, _ => new HashSet<Guid>()) : null;
+            _ => { onRing?.Invoke(); return ++position; }, e => recoverable && !unknown.Contains(e.Id) ? (() => current && !stale.Contains(e.Id), () => revoked || gone.Contains(e.Id)) : null,
+            _ => new HashSet<Guid>()) { Current = bound } : null;
         var lane = new DeliveryLaneScheduler(journal, gate, _ => { unfenced += fenced == 0 ? 1 : 0; return composer.Holding ? (true, false) : box; },
             (_, _, _) => throw new InvalidOperationException("legacy dispatch"), _ => { }, time)
         {
@@ -108,12 +127,12 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         return new(journal, lane, lines, blobs, ringer, gate, store, mail);
     }
 
-    DeliveryOfferStatus Offer(Rig rig, string body = "private words", bool owner = false, Guid? id = null, int pid = 42,     Func<string, bool>? budget = null, bool keep = true, string? priority = null)
+    DeliveryOfferStatus Offer(Rig rig, string body = "private words", bool owner = false, Guid? id = null, int pid = 42,     Func<string, bool>? budget = null, bool keep = true, string? priority = null, bool queued = false)
     {
         var request = id ?? Guid.NewGuid();
         var sender = new DeliverySender(owner ? "me" : "peer", Owner: owner);
         var item = new DeliveryQueueItem(request, S, S, sender, body, "account",
-            new(pid, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+            new(pid, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow()) { Owner = queued ? new OwnerReplyAuthority("me") : null };
         return rig.Lane.Offer(request, S, sender, body, () => current, durable: keep ? item : null, composerFit: budget,
             priority: priority is null ? null : new(priority));
     }
@@ -165,13 +184,60 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         (current, composer.OnType) = (true, null);
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(Doorbell.Format(new(2, 3, 1, 3, S)), Assert.Single(composer.Typed));
-        Assert.Contains("--session-id " + S, composer.Typed[0]);
+        Assert.Contains("--session-id " + FleetSessionId.Short(S), composer.Typed[0]);
         Assert.Empty(typed);
         Assert.False(rig.Lane.HasPending(S));
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Single(composer.Typed);
         Assert.All(rig.Lines, l => Assert.DoesNotContain("private words", System.Text.Encoding.UTF8.GetString(l)));
         Assert.Equal(0, unfenced); // #5979: the fences at paste and Enter each read under their own settings fence
+    }
+
+    // #6215: the app's queued owner reply is sized at offer. One the composer cannot show is filed as owner mail where the mailbox
+    // covers the session, and refused at offer (naming about how much fits) where it does not; a short one keeps the typed route.
+    [Fact]
+    public void A_queued_owner_reply_too_large_for_the_composer_is_filed_or_refused_at_offer_and_a_short_one_stays_typed()
+    {
+        var rig = Open();
+        Func<string, bool> small = t => t.Length <= 400;
+        var (big, shortId) = (Guid.NewGuid(), Guid.NewGuid());
+        Assert.Equal(DeliveryOfferState.Queued, Offer(rig, new string('w', 1000), owner: true, id: big, budget: small, queued: true).State);
+        Assert.Equal(big, Assert.Single(rig.Journal.Mailbox(S)).Id);
+        Assert.NotNull(rig.Blobs[big].Owner);
+        Assert.NotEqual(DeliveryOfferState.Refused, Offer(rig, "short words", owner: true, id: shortId, budget: small, queued: true).State);
+        Assert.Single(rig.Journal.Mailbox(S));
+        Assert.Contains(rig.Journal.PendingRecords(S), r => r.Header.Id == shortId.ToString("D"));
+
+        doors.Close(target);
+        var refusedId = Guid.NewGuid();
+        var refused = Offer(rig, new string('w', 1000), owner: true, id: refusedId, budget: small, queued: true);
+        Assert.Equal((DeliveryOfferState.Refused, "tooLargeToVerify"), (refused.State, refused.Code));
+        var room = int.Parse(System.Text.RegularExpressions.Regex.Match(refused.Reason ?? "", @"about (\d+) characters fit now").Groups[1].Value);
+        Assert.InRange(room, 1, 399);
+        Assert.Single(rig.Journal.Mailbox(S));
+        Assert.DoesNotContain(rig.Journal.PendingRecords(S), r => r.Header.Id == refusedId.ToString("D"));
+        // Sized only between Unicode scalars: an emoji body is refused by name, never thrown on half a surrogate pair.
+        Assert.Equal("tooLargeToVerify", Offer(rig, string.Concat(Enumerable.Repeat("\U0001F600", 500)), owner: true, budget: small, queued: true).Code);
+    }
+
+    [Fact]
+    public void Owner_mail_recovers_on_the_owner_queue_fence_and_is_held_without_one_never_on_a_lite_grant()
+    {
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("me", Owner: true), "words", "account", new(42, time.GetUtcNow()), time.GetUtcNow());
+        (Func<bool>, Func<bool>) Lite(DeliveryQueueItem _) => (() => true, () => false);
+        (Func<bool>, Func<bool>) Queue(DeliveryQueueItem _) => (() => false, () => true);
+        (Func<bool>, Func<bool>) Live(DeliveryQueueItem _) => (() => true, () => false);
+        var on = true;
+        Assert.True(AgentBridge.Host.Lite.LiteComposition.MailRecovery(Lite, () => Queue, () => on)(item with { Owner = null }).Item1());
+        var owned = item with { Owner = new OwnerReplyAuthority("me") };
+        Assert.True(AgentBridge.Host.Lite.LiteComposition.MailRecovery(Lite, () => Queue, () => on)(owned).Item2());
+        var live = AgentBridge.Host.Lite.LiteComposition.MailRecovery(Lite, () => Live, () => on)(owned);
+        Assert.True(live.Item1());
+        on = false; // the lane's switch (kill or lane delivery off) holds recovered owner mail, as it holds its typed restore
+        Assert.False(live.Item1());
+        var held = AgentBridge.Host.Lite.LiteComposition.MailRecovery(Lite, () => null, () => true)(owned);
+        Assert.False(held.Item1());
+        Assert.False(held.Item2());
     }
 
     public static TheoryData<string> Fallbacks => new() { "unproven", "claude", "fleet-only", "other-incarnation" };
@@ -196,6 +262,131 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Single(typed);
         Assert.Empty(composer.Typed);
+    }
+
+    // Mailbox-default PR2: an unproven covered incarnation's agent mail waits two minutes from one probe, which leaves no ring record.
+    [Fact]
+    public async Task An_unproven_Copilot_incarnation_gets_one_probe_and_its_agent_mail_is_typed_only_two_minutes_after_it()
+    {
+        var live = target; doors.Close(target); bound = _ => live;
+        var rig = Open();
+        Assert.Equal(DeliveryOfferState.Pending, Offer(rig).State);
+        box = (true, false); // a draft: no probe yet, and nothing typed
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(composer.Typed);
+        box = (true, true); time.Advance(TimeSpan.FromMinutes(5)); // the window starts at the probe, not the offer
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal($"[ab:inbox n=0 run: agent-bridge-host inbox read --session-id {FleetSessionId.Short(S)}]", Assert.Single(composer.Typed));
+        Assert.Null(Doorbell.Parse(composer.Typed[0]));
+        Assert.Empty(rig.Journal.Rings(S));
+        Assert.False(rig.Lane.HasPending(S));
+        Assert.Equal(time.GetUtcNow() + TimeSpan.FromMinutes(2), rig.Lane.WakeAt(S));
+        time.Advance(TimeSpan.FromSeconds(119));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(typed);
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(rig.Lane.HasPending(S));
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Contains("private words", Assert.Single(typed));
+        Offer(rig, "later words");
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(2, typed.Count); Assert.Single(composer.Typed); Assert.Empty(rig.Journal.Rings(S));
+        live = target with { Pid = 43 }; // a restarted process is probed once more
+        Offer(rig, "words for the new process", pid: 43);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(2, composer.Typed.Count); Assert.Equal(2, typed.Count);
+    }
+
+    [Fact]
+    public async Task Owner_words_are_typed_at_once_while_a_probe_holds_agent_mail()
+    {
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Offer(rig, "owner words", owner: true);
+        Assert.True(rig.Lane.HasPending(S));
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Contains("owner words", Assert.Single(typed));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(typed); Assert.Single(composer.Typed);
+    }
+
+    [Fact]
+    public async Task A_probe_left_in_the_box_without_its_enter_stays_owed_and_is_submitted_as_its_own_prefix_before_the_window_starts()
+    {
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        composer.RefuseEnter = true;
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(composer.Typed); Assert.True(composer.Holding); Assert.True(rig.Lane.HasPending(S));
+        (composer.RefuseEnter, composer.Proof) = (false, true); time.Advance(TimeSpan.FromMinutes(3));
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(1, composer.Entered); Assert.Single(composer.Typed); Assert.False(rig.Lane.HasPending(S));
+        Assert.Equal(time.GetUtcNow() + TimeSpan.FromMinutes(2), rig.Lane.WakeAt(S));
+        Assert.Empty(typed);
+    }
+
+    [Fact]
+    public async Task Owner_words_after_a_probe_left_in_the_box_first_submit_that_probe_then_type_with_no_second_probe()
+    {
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        composer.RefuseEnter = true;
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Offer(rig, "owner words", owner: true);
+        composer.RefuseEnter = false; // Proof false: a sure refusal of the leftover's Enter, which keeps it to recover
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(typed); Assert.Equal(0, composer.Entered);
+        composer.Proof = true;
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(1, composer.Entered); Assert.Empty(typed);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Contains("owner words", Assert.Single(typed)); Assert.Single(composer.Typed);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(typed); Assert.Single(composer.Typed);
+    }
+
+    [Fact]
+    public async Task A_cleared_leftover_probe_is_never_pasted_again_ahead_of_owner_words()
+    {
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        composer.RefuseEnter = true;
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        (composer.RefuseEnter, composer.Holding) = (false, false); // the person cleared the box
+        Offer(rig, "owner words", owner: true);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Contains("owner words", Assert.Single(typed)); Assert.Single(composer.Typed);
+    }
+
+    [Fact]
+    public async Task A_probe_that_cannot_fit_the_console_ends_probing_and_the_mail_is_typed_at_once()
+    {
+        doors.Close(target); bound = _ => target; composer.Fit = false;
+        var rig = Open();
+        Offer(rig);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Contains("private words", Assert.Single(typed)); Assert.Empty(composer.Typed);
+        Offer(rig, "later words");
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(2, typed.Count); Assert.Empty(composer.Typed);
+    }
+
+    [Theory, InlineData("off"), InlineData("fleet-only"), InlineData("claude"), InlineData("proven"), InlineData("no-mailbox")]
+    public async Task Only_a_covered_unproven_Copilot_incarnation_with_a_mailbox_is_probed(string why)
+    {
+        bound = _ => target;
+        if (why != "proven") { doors.Close(target); }
+        (mode, agent) = (why == "off" ? MessageDeliverySettings.Off : why == "fleet-only" ? MessageDeliverySettings.Fleet : mode, why == "claude" ? AgentKind.Claude : agent);
+        var rig = Open(withMailbox: why != "no-mailbox");
+        Offer(rig);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.DoesNotContain(Doorbell.Probe(S), composer.Typed);
+        Assert.Equal(why == "proven" ? 0 : 1, typed.Count);
     }
 
     [Fact]
@@ -247,12 +438,15 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Single(composer.Typed);
     }
 
-    sealed class NoSessions : AgentBridge.Host.Core.ISessionSource
+    sealed class NoSessions(SessionProcess? process = null) : AgentBridge.Host.Core.ISessionSource
     {
         public long Revision => 0;
         public event EventHandler<AgentBridge.Host.Core.SessionChange>? Changed { add { } remove { } }
         public IReadOnlyList<Session> Snapshot() => [];
-        public Session? Get(string id) => null;
+        public Session? Get(string id) => id == S && process is not null ? new() { Id = S, Agent = AgentKind.Copilot,
+            ProcessId = process.Id, Status = SessionStatus.Idle, Activity = new(),
+            StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch } : null;
+        public SessionProcess? ProcessOf(string id) => id == S ? process : null;
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
         public AgentBridge.Host.Core.SessionSubscription Subscribe() => throw new NotSupportedException();
         public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
@@ -260,11 +454,13 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    sealed class NoReplies : ISessionReplier
+    sealed class NoReplies : ISessionReplier, IConsoleInjector
     {
         public bool Available => true;
         public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken cancellationToken = default,
             DeliveryWatch? watch = null) => throw new InvalidOperationException("typed");
+        public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("keys");
     }
 
     // #6335: the person paths' submit seam. Off (or a mode this host lacks, even stopped), unwired, failed to open, lane off or
@@ -339,8 +535,8 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     // #5979 F4: no event says when a Submitted ring's proof window closes or a re-ring falls due, so the pump keeps one bounded
     // look for each; unchanged mail's reminder delay is not pending work. Fresh mail must wake immediately.
     // #5984: a pump replaced inside either window recovers that look.
-    [Theory, InlineData(false), InlineData(true)]
-    public async Task The_pump_recovers_proof_and_reminder_timers_but_fresh_mail_bypasses_the_reminder(bool replace)
+    [Theory, InlineData(false, false), InlineData(true, false), InlineData(false, true)]
+    public async Task The_pump_recovers_proof_and_reminder_timers_but_fresh_mail_bypasses_the_reminder(bool replace, bool abort)
     {
         var (reads, gate, blobs) = (0, new DeliveryGate(time), new Dictionary<Guid, DeliveryQueueItem>());
         DoorbellRinger? ringer = null;
@@ -360,7 +556,16 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         };
         var sessions = new NoSessions();
         var pump = new DeliveryDispatchPump(lane, sessions, _ => { });
-        async Task Replace() { if (replace) { await pump.DisposeAsync(); pump = new(lane, sessions, _ => { }); } }
+        async Task Replace()
+        {
+            if (replace) { await pump.DisposeAsync(); pump = new(lane, sessions, _ => { }); }
+            if (abort)
+            {
+                Assert.False(lane.HasPending(S));
+                Assert.NotNull(lane.WakeAt(S));
+                pump.BeginStop(); pump.AbortStop();
+            }
+        }
         DeliveryOfferState Mail()
         {
             var (request, sender) = (Guid.NewGuid(), new DeliverySender("peer"));
@@ -425,6 +630,16 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal((DeliveryOfferState.Queued, "Mailbox: queued.", false, null), (status.State, status.Reason, status.Overdue, status.Deferral));
     }
 
+    // #6809 A2: MailboxStore.Accept saves the payload, then journals `mailboxed`, before the route answers queued, so it is durable.
+    [Fact]
+    public void Filed_mail_answers_a_durable_queued_only_after_its_payload_and_journal_record_are_saved()
+    {
+        var rig = Open();
+        var id = Guid.NewGuid();
+        var status = Offer(rig, id: id);
+        Assert.Equal((DeliveryOfferState.Queued, true, true), (status.State, rig.Blobs.ContainsKey(id), rig.Journal.MailboxOwns(id)));
+        Assert.True(AgentBridge.Host.Lite.LiteDeliver.FromLane(status).Durable);
+    }
     [Fact]
     public void A_retry_of_filed_mail_is_answered_from_the_mailbox_after_the_proof_closes_and_a_changed_body_is_refused()
     {
@@ -522,9 +737,9 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     }
 
     // #6417: one message whose authority is unknown after a restart (its payload cannot be loaded) is held alone and the doorbell
-    // still rings for the rest; a known message whose authority is not current (session-wide fences live there) still holds it all.
+    // still rings for the rest; with no known message current there is nothing to announce.
     [Theory, InlineData(false), InlineData(true)]
-    public async Task One_unverifiable_message_is_held_alone_and_the_rest_rings_unless_known_authority_is_not_current(bool blocked)
+    public async Task One_unverifiable_message_is_held_alone_and_rings_only_when_a_known_message_is_current(bool blocked)
     {
         var before = Open();
         var (bad, good) = (Guid.NewGuid(), Guid.NewGuid());
@@ -534,6 +749,135 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal(blocked ? LaneResult.Waiting : LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(blocked ? 0 : 1, composer.Typed.Count);
         Assert.All(rig.Journal.Mailbox(S), e => Assert.Equal("mailboxed", e.State));
+    }
+
+    // #6417: a known message whose own authority is not current is held alone too, and the rest still rings; stale or unknown
+    // authority never counts as allowed, so with nothing else current there is no ring.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_message_whose_own_authority_is_not_current_is_held_alone_and_the_rest_rings(bool rings)
+    {
+        var before = Open();
+        var (bad, good) = (Guid.NewGuid(), Guid.NewGuid());
+        (_, _) = (Offer(before, id: bad), Offer(before, id: good));
+        var rig = Open(from: before);
+        stale.Add(bad);
+        if (!rings) { unknown.Add(good); }
+        Assert.Equal(rings ? LaneResult.HandedOff : LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(rings ? 1 : 0, composer.Typed.Count);
+        Assert.All(rig.Journal.Mailbox(S), e => Assert.Equal("mailboxed", e.State));
+    }
+
+    // #6813: on that mixed fixture the pointer counts and ranges only the message a read shows, the read that follows shows
+    // it and counts the held one, and a held message newer than the settled ring does not re-ring it before the backoff.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task The_doorbell_counts_only_what_the_following_read_shows(bool heldFirst)
+    {
+        var before = Open();
+        var (bad, good) = (Guid.NewGuid(), Guid.NewGuid());
+        if (heldFirst) { (_, _) = (Offer(before, "held words", id: bad), Offer(before, "shown words", id: good)); }
+        else { (_, _) = (Offer(before, "shown words", id: good), Offer(before, "held words", id: bad)); }
+        var rig = Open(from: before);
+        stale.Add(bad);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        var m = heldFirst ? 2 : 1;
+        Assert.Equal(Doorbell.Format(new(0, 1, m, m, S)), Assert.Single(composer.Typed));
+        var at = new DateTimeOffset(target.StartedAt, TimeSpan.Zero);
+        var reader = new MailboxReader(rig.Store, rig.Journal, id => rig.Blobs.GetValueOrDefault(id),
+            i => rig.Mail!.Readable(i.Request, () => current && !stale.Contains(i.Request)), () => [new(S, new(42, at), "account")], _ => { });
+        var page = reader.Read(S, new AgentBridge.Local.ProcessAncestry([new(900, at, "pwsh.exe"), new(42, at, "node.exe")], true), $"m{m}").Text!;
+        Assert.Contains("shown words", page);
+        Assert.DoesNotContain("held words", page);
+        Assert.Equal(heldFirst, page.Contains("[ab:held=1|authority=1]", StringComparison.Ordinal));
+        Assert.True(rig.Ringer.Sighted(target, composer.Typed[0], ++position));
+        Assert.Equal(time.GetUtcNow().AddMinutes(10), rig.Mail!.WakeAt(S));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(composer.Typed);
+    }
+
+    LaneComposition PersonLane(Rig rig) => new(() => new() { LaneDelivery = true }, () => true, rig.Gate, new NoReplies(),
+        new((_, _) => Task.FromResult(box), time), folder, _ => { }, time, () => rig.Journal,
+        () => new DeliveryJournal(new byte[32], _ => { }, _ => { })) { OpenMailbox = (_, _) => rig.Mail };
+
+    sealed class Writable : IAgentHaBridgeProbe { public string? Active() => null; }
+
+    Guid FileMail(Rig rig, LaneComposition lane, NoSessions sessions, string senderClass, Func<AgentMessagingSettings> settings)
+    {
+        var id = Guid.NewGuid();
+        var sender = new DeliverySender(senderClass, Owner: senderClass == "owner");
+        var item = new DeliveryQueueItem(id, S, S, sender, senderClass + " private words", "account",
+            sessions.ProcessOf(S)!, time.GetUtcNow()) { Owner = sender.Owner ? new(sender.Id, Local: true) : null };
+        var targetFence = LiteComposition.TargetFence(new LiteLaunchLog(sessions.ProcessOf), settings, () => true, () => true);
+        var replies = new NoReplies();
+        var fence = sender.Owner
+            ? new OwnerReplyQueue(lane, sessions, replies, replies, () => "account", _ => true, () => null, _ => null).Recovery(item)
+            : LiteComposition.RecoveryFence(sessions, targetFence, () => "account")(item);
+        rig.Mail!.Remember(id, fence.Current, fence.Revoked);
+        Assert.Equal(MailboxAdmission.Queued, rig.Store.Accept(item, senderClass, "normal"));
+        return id;
+    }
+
+    Guid FilePersonReply(LaneComposition lane, NoSessions sessions)
+    {
+        var id = Guid.NewGuid();
+        var person = new PersonReplyMailbox(lane, sessions, () => "account", new Writable(), time);
+        var reply = person.Offer(new() { Id = S, Request = id.ToString("D"), Text = "person words",
+            IntentSource = () => ReplyIntent.Steer }, "phone", out _);
+        Assert.Equal(ReplyStage.Mailboxed, reply?.Stage);
+        return id;
+    }
+
+    [Fact]
+    public async Task A_person_reply_ring_never_exposes_held_agent_or_system_mail_to_the_reader()
+    {
+        var rig = Open();
+        var sessions = new NoSessions(new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)));
+        using var lane = PersonLane(rig);
+        var settings = AgentMessagingSettings.Default;
+        var held = new[] { "agent", "system" }.Select(c => FileMail(rig, lane, sessions, c, () => settings)).ToArray();
+        settings = settings with { Remote = AgentMessagingSettings.Off };
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(composer.Typed);
+        var person = FilePersonReply(lane, sessions);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(composer.Typed);
+        Assert.All(rig.Journal.Mailbox(S), e => Assert.Equal("mailboxed", e.State));
+        var reader = new MailboxReader(rig.Store, rig.Journal, id => rig.Blobs.GetValueOrDefault(id),
+            item => rig.Mail!.Readable(item.Request, () => false), () => [new(S, sessions.ProcessOf(S)!, "account")], _ => { }, time);
+        var caller = new ProcessAncestry([new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero), "node.exe")], true);
+        var page = reader.Read(S, caller);
+        Assert.Null(page.Refused);
+        Assert.Contains("person words", page.Text!);
+        Assert.Contains("[ab:section=owner]", page.Text!);
+        Assert.Contains("[ab:held=2|authority=2]", page.Text!);
+        foreach (var c in new[] { "agent", "system" })
+        {
+            Assert.DoesNotContain(c + " private words", page.Text!);
+            Assert.DoesNotContain("[ab:section=" + c + "]", page.Text!);
+        }
+        Assert.All(held, id => Assert.DoesNotContain(id.ToString("D"), page.Text!));
+        Assert.False(page.More);
+        Assert.Null(reader.Commit(S, caller, page.Page!).Refused);
+        Assert.Equal("read", rig.Journal.Mailbox(S).Single(e => e.Id == person).State);
+        Assert.All(rig.Journal.Mailbox(S).Where(e => held.Contains(e.Id)), e => Assert.Equal("mailboxed", e.State));
+        Assert.Empty(typed);
+    }
+
+    [Theory, InlineData("agent", false), InlineData("system", false), InlineData("owner", true), InlineData("person", true)]
+    public async Task The_kill_switch_holds_agent_and_system_rings_but_not_owner_or_person_words(string senderClass, bool rings)
+    {
+        var rig = Open();
+        var sessions = new NoSessions(new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)));
+        using var lane = PersonLane(rig);
+        var settings = AgentMessagingSettings.Default;
+        if (senderClass == "person") { FilePersonReply(lane, sessions); }
+        else { FileMail(rig, lane, sessions, senderClass, () => settings); }
+        Assert.True(rig.Mail!.Authorized(S));
+        settings = settings with { Remote = AgentMessagingSettings.Off };
+        Assert.Equal(rings ? LaneResult.HandedOff : LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(rings ? 1 : 0, composer.Typed.Count);
+        Assert.Equal(rings ? 1 : 0, rig.Journal.Rings(S).Length);
+        Assert.Equal("mailboxed", Assert.Single(rig.Journal.Mailbox(S)).State);
+        Assert.Empty(typed);
     }
 
     // #5966: a message whose sender is revoked between its parts is dropped with the rest of the batch, and the doorbell
