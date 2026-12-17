@@ -1272,6 +1272,14 @@ public static class ProtocolVectors
             // Read as absent, a page with more before it would read as the start of history.
             .Refused("a-cursor-that-is-not-text", Broken(new HistoryResult { Turns = [Whole], Before = Cursor }, j => j["before"] = 7))
             .Refused("a-start-that-is-not-a-record", Broken(new HistoryResult { Turns = [Whole], Start = new HistoryStart { At = T0 } }, j => j["start"] = "session"));
+        const string Staged = "@C:\\Users\\a\\AppData\\Local\\AgentBridge\\attachments\\0123456789abcdef0123456789abcdef-shot.png";
+        f.Record<ThumbnailRequest>(Client, VectorChecks.Thumbnail)
+            .Valid("a-sent-image", new ThumbnailRequest { Session = SessionId, Ref = Staged })
+            .Refused("a-ref-without-at", new ThumbnailRequest { Session = SessionId, Ref = Staged[1..] })
+            .Refused("a-ref-over-1024-bytes", new ThumbnailRequest { Session = SessionId, Ref = "@" + Repeat('a', ThumbnailProtocol.MaxRefBytes) });
+        f.Record<ThumbnailResult>(Host)
+            .Valid("a-picture", new ThumbnailResult { Width = 1920, Height = 1080, Type = "image/png", Data = "iVBORw0KGgo=" })
+            .Valid("an-outcome", new ThumbnailResult { Outcome = ThumbnailProtocol.NotFound });
     }
 
     // ---- usage ----

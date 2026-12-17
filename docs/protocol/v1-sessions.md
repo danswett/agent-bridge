@@ -327,6 +327,7 @@ once whenever `machine.readOnly`, `machine.restore`, `machine.fleetFlags` or `ca
 |---|---|
 | `sessions.read` | `sessions.list`, `session.get`, `sessions.subscribe` |
 | `sessions.history` | `session.history`: a session's earlier turns, a page at a time, for the conversation pane ([v1-history.md](v1-history.md)). Offered to a person's devices and the app; never to the HA connector or an agent on the pipe |
+| `sessions.attach.thumbnail` | `session.attachment.thumbnail`: a small picture of an image sent into the session, from the host's staged copy ([Sent images](#sent-images-sessionattachmentthumbnail)). Same audience as `sessions.history` |
 | `sessions.patch` | `sessions.subscribe` takes `patch` and `since`: live changes as `session.patch`, only what changed ([Patches](#patches-sessionpatch)), and a reconnect to the same run of the host sent only the sessions that changed meanwhile ([Resuming](#resuming-without-a-snapshot)). Without it, or without asking, a client gets whole upserts and whole snapshots as before |
 | `sessions.handles` | With `patch: true`, `sessions.subscribe` also takes `handles: true`: the snapshot assigns small session handles and live patches can omit `id` |
 | `hello.changed` | `hello` takes `{ "changes": true }`, and the host then sends `hello.changed` on that channel when its `readOnly` or capabilities change ([Changes](#hello)). Without it, a client asks hello again to see a change |
@@ -1487,6 +1488,40 @@ with that same safe reason, never blob-fetch exception text, paths or URLs.
 A host that has no relay with a blob store just then
 fails `attachment.start` with a `blob` and stops offering `sessions.attach.blob`.
 `attachment.chunk` for an attachment started with a `blob` fails.
+
+#### Sent images (`session.attachment.thumbnail`)
+
+With `sessions.attach.thumbnail`, a device can show a small picture of an image some device
+sent into the session, read from the host's staged copy
+([design](../design/sent-image-thumbnails.md)). Same audience as `session.history`: a
+person's devices and the app, never the HA connector or an agent on the pipe.
+
+```json
+{ "op": "session.attachment.thumbnail", "session": "<id>", "ref": "@<staged path>" }
+```
+
+`ref` is the `@path` exactly as the session's history shows it (at most 1024 bytes). The
+host answers with a picture only when all hold:
+
+* the path is fully qualified, sits directly in its staging folder and has a name it issues;
+* a prompt in the session's kept history names that `@path` as a whole word;
+* the file is there, neither it nor the folder is a link, it is at most 100 MiB, and its
+  bytes are the image its extension says.
+
+The reply is `{ width, height, type, data }`: `width` and `height` are the original's, so a
+client sizes the picture's box before it loads; `type` is `image/png` or `image/jpeg`, its
+longest side at most 240 px, `data` the picture in base64 (at most 32 KiB before encoding),
+so every reply fits the 48 KiB message cap. Metadata is never carried over. Otherwise it is
+`{ outcome }`, one of:
+
+| outcome | meaning |
+|---|---|
+| `not-found` | any check above failed, the file is gone (past the 24-hour sweep) or does not decode. Never says which |
+| `too-large` | the picture would not fit in 32 KiB |
+| `busy` | the host is already making 4; ask again later |
+
+A malformed request (a bad session id, or a `ref` without `@` or too long) fails. A host
+keeps the last 64 pictures, keyed by file, size and time written.
 
 ### `session.stop`
 
