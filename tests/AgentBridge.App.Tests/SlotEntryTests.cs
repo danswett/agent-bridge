@@ -34,22 +34,113 @@ public sealed partial class SlotPreparationTests
     }
 
     [Fact]
-    public void Invalid_active_pointer_is_not_a_legacy_launch_fallback()
+    public void An_invalid_active_pointer_falls_back_to_legacy_only_while_legacy_exists()
     {
-        LegacyFile();
+        var legacy = LegacyFile();
         File.WriteAllText(PointerFile, "{}");
-        Assert.Throws<InvalidDataException>(() => SlotEntry.Resolve(Root, "AgentBridge.exe"));
+        var logs = new List<string>();
+        using (var launch = SlotEntry.Resolve(Root, "AgentBridge.exe", logs.Add)) { Assert.Equal((legacy, (SlotPointer.Target?)null), (launch.Executable, launch.Target)); }
+        Assert.StartsWith("stable-entry fallback: no usable slot (InvalidDataException", Assert.Single(logs));
         Assert.Throws<InvalidDataException>(() => SlotEntry.Resolve(Root, "../outside.exe"));
+        File.Delete(legacy);
+        Assert.Throws<InvalidDataException>(() => SlotEntry.Resolve(Root, "AgentBridge.exe"));
+    }
+
+    [Theory]
+    [InlineData("tampered")]
+    [InlineData("quarantined")]
+    [InlineData("dropped-in")]
+    public void A_damaged_active_slot_is_extracted_again_from_its_package(string damage)
+    {
+        var target = PointerTarget("new");
+        new SlotPointer(Root).Publish(target);
+        var slot = Path.Combine(Root, target.Slot.RelativePath);
+        var original = File.ReadAllBytes(Path.Combine(slot, "AgentBridge.exe"));
+        if (damage == "tampered") { File.WriteAllText(Path.Combine(slot, "AgentBridge.exe"), "tampered"); }
+        else if (damage == "quarantined") { File.Delete(Path.Combine(slot, "AgentBridge.exe")); }
+        else { File.WriteAllText(Path.Combine(slot, "dropped.txt"), "stray"); }
+        var logs = new List<string>();
+        using (var launch = SlotEntry.Resolve(Root, "agent-bridge-hostw.exe", logs.Add)) { Assert.Equal(target, launch.Target); }
+        Assert.Equal(original, File.ReadAllBytes(Path.Combine(slot, "AgentBridge.exe")));
+        Assert.False(File.Exists(Path.Combine(slot, "dropped.txt")));
+        Assert.Empty(Directory.GetDirectories(Path.Combine(Root, "slots"), ".damaged-*"));
+        Assert.StartsWith("stable-entry repair: slot ", Assert.Single(logs));
+        using var strict = new SlotPointer(Root).Read();
+        Assert.Equal(target, strict!.Target);
     }
 
     [Fact]
-    public void Corrupt_active_slot_is_not_a_legacy_launch_fallback()
+    public void An_unrepairable_active_slot_falls_back_to_previous_then_legacy_then_fails_closed()
     {
-        LegacyFile();
+        var old = PointerTarget("old");
+        var store = new SlotPointer(Root);
+        store.Publish(old);
+        var next = PointerTarget("next");
+        store.Publish(next);
+        File.Delete(Path.Combine(Root, next.Package));
+        File.Delete(Path.Combine(Root, next.Slot.RelativePath, "agent-bridge-hostw.exe"));
+        var logs = new List<string>();
+        using (var launch = SlotEntry.Resolve(Root, "agent-bridge-hostw.exe", logs.Add)) { Assert.Equal(old, launch.Target); }
+        Assert.Contains(logs, l => l.StartsWith("stable-entry fallback: active slot ", StringComparison.Ordinal));
+
+        File.Delete(Path.Combine(Root, old.Package));
+        File.WriteAllText(Path.Combine(Root, old.Slot.RelativePath, "dropped.txt"), "stray");
+        var legacy = Path.Combine(Directory.CreateDirectory(Path.Combine(Root, "current")).FullName, "agent-bridge-hostw.exe");
+        File.WriteAllText(legacy, "legacy host");
+        using (var launch = SlotEntry.Resolve(Root, "agent-bridge-hostw.exe")) { Assert.Equal((legacy, (SlotPointer.Target?)null), (launch.Executable, launch.Target)); }
+
+        File.Delete(legacy);
+        Assert.ThrowsAny<IOException>(() => SlotEntry.Resolve(Root, "agent-bridge-hostw.exe"));
+    }
+
+    [Fact]
+    public void A_slot_whose_files_are_held_is_never_replaced()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var old = PointerTarget("old");
+        var store = new SlotPointer(Root);
+        store.Publish(old);
+        var next = PointerTarget("next");
+        store.Publish(next);
+        var slot = Path.Combine(Root, next.Slot.RelativePath);
+        using var running = new FileStream(Path.Combine(slot, "agent-bridge-hostw.exe"), FileMode.Open, FileAccess.Read, FileShare.Read);
+        File.WriteAllText(Path.Combine(slot, "dropped.txt"), "stray");
+        using (var launch = SlotEntry.Resolve(Root, "agent-bridge-hostw.exe")) { Assert.Equal(old, launch.Target); }
+        Assert.True(File.Exists(Path.Combine(slot, "dropped.txt")));
+    }
+
+    [Fact]
+    public void A_slot_another_launcher_holds_after_a_transient_failure_is_used_not_abandoned()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
         var target = PointerTarget("new");
         new SlotPointer(Root).Publish(target);
-        File.WriteAllText(Path.Combine(Root, target.Slot.RelativePath, "AgentBridge.exe"), "tampered");
-        Assert.Throws<InvalidDataException>(() => SlotEntry.Resolve(Root, "AgentBridge.exe"));
+        var blocker = new FileStream(Path.Combine(Root, target.Slot.RelativePath, "agent-bridge-hostw.exe"), FileMode.Open, FileAccess.Read, FileShare.None);
+        SlotEntry.Launch? other = null;
+        try
+        {
+            using var launch = SlotEntry.Resolve(Root, "agent-bridge-hostw.exe", _ =>
+            {
+                blocker.Dispose();
+                other ??= SlotEntry.Resolve(Root, "agent-bridge-hostw.exe");
+            });
+            Assert.Equal(target, launch.Target);
+            Assert.Equal(target, other!.Target);
+        }
+        finally { blocker.Dispose(); other?.Dispose(); }
+    }
+
+    [Fact]
+    public void The_apps_last_healthy_slot_is_repaired_during_an_update()
+    {
+        var old = PointerTarget("old");
+        new SlotPointer(Root).Publish(old);
+        var next = PointerTarget("new");
+        Switching(next, old);
+        new SlotPointer(Root).Publish(next);
+        File.WriteAllText(Path.Combine(Root, old.Slot.RelativePath, "AgentBridge.exe"), "tampered");
+        using var app = SlotEntry.Resolve(Root, "AgentBridge.exe");
+        Assert.Equal(old, app.Target);
     }
 
     [Fact]

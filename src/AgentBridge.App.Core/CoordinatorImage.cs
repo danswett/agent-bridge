@@ -16,6 +16,11 @@ internal static class CoordinatorImage
             throw new InvalidDataException("slot-apply-protocol-unavailable: helper lacks atomic slot activation.");
     }
 
+    // #7990: a root alias image with the stable entry's launch repair and fallback (#7822). Ahead of the other markers, so
+    // older readers, which check the suffix, still accept it.
+    internal static bool HasSlotRepairV1(Stream image, Func<Stream, string?>? metadata = null) =>
+        (metadata is null ? ReadDescription(image) : metadata(image))?.EndsWith(" [slot-repair-v1] [slot-apply-v1] [slot-entry-v1] [coordinator-v1]", StringComparison.Ordinal) == true;
+
     internal static void RequireSlotEntryV1(Stream image, Func<Stream, string?>? metadata = null)
     {
         var description = metadata is null ? ReadDescription(image) : metadata(image);
