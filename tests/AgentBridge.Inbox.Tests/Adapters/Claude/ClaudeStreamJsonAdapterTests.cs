@@ -45,13 +45,13 @@ public sealed class ClaudeStreamJsonAdapterTests
     }
 
     [Fact]
-    public async Task Negotiation_declares_ordinary_mail_and_cancel_and_answer_are_unsupported_without_a_write()
+    public async Task Negotiation_declares_ordinary_mail_and_a_session_cancel_and_oversized_input_are_unsupported_without_a_write()
     {
         var n = await Ready();
         Assert.Equal((true, false, Session, null), (n.Capabilities.Allows(Cap.Append) && n.Capabilities.Allows(Cap.NextTurn),
-            new[] { Cap.EffectTimeFencing, Cap.CancelTurn, Cap.CancelScope, Cap.KeyedIdempotence }.Any(n.Capabilities.Allows), adapter.SessionId, n.Snapshot.TurnId));
-        Assert.Equal(("claude:no-turn-on-the-wire", "deferred:claude-cancel", "claude:can-use-tool-response"), (n.Capabilities.Declared[Cap.EffectTimeFencing].Reason, n.Capabilities.Declared[Cap.CancelTurn].Reason, n.Capabilities.Declared[Cap.Answer].Reason));
-        foreach (var refused in new[] { await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, A, 0, CancelScope.Turn, default).WaitAsync(Within), await adapter.SendAsync(Env("", pad: 256 * 1024 + 1), default).WaitAsync(Within) })
+            new[] { Cap.EffectTimeFencing, Cap.KeyedIdempotence }.Any(n.Capabilities.Allows), adapter.SessionId, n.Snapshot.TurnId));
+        Assert.Equal(("claude:no-turn-on-the-wire", "claude:interrupt:adapter-fenced:cancel-unknown-only", "claude:can-use-tool-response"), (n.Capabilities.Declared[Cap.EffectTimeFencing].Reason, n.Capabilities.Declared[Cap.CancelTurn].Reason, n.Capabilities.Declared[Cap.Answer].Reason));
+        foreach (var refused in new[] { await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, A, 0, CancelScope.Session, default).WaitAsync(Within), await adapter.SendAsync(Env("", pad: 256 * 1024 + 1), default).WaitAsync(Within) })
         {
             Assert.Equal((Outcome.Unsupported, true), (refused.Outcome, refused.ProvenNoEffect));
         }

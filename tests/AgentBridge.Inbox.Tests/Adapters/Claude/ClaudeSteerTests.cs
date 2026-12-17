@@ -201,13 +201,12 @@ public sealed class ClaudeSteerTests
         Assert.True(await claude.Silent() && claude.Written.Count == 2);
     }
     [Fact]
-    public async Task The_capability_table_says_what_is_true_and_nothing_written_is_ever_an_interrupt_or_priority_now()
+    public async Task The_capability_table_says_what_is_true_and_nothing_a_send_or_a_steer_writes_is_ever_an_interrupt_or_priority_now()
     {
         await Ready();
         var first = await Opened("first");
         await Admitted(Env("steered", Uuid(first)), "steered", "next");
         await adapter.SteerAsync(Env("stale", B), default).WaitAsync(Within);
-        await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, Uuid(first), 0, CancelScope.Turn, default).WaitAsync(Within);
         var caps = (await adapter.NegotiateAsync(default).WaitAsync(Within)).Capabilities;
         Capability Of(Cap cap) => caps.Declared[cap];
         Assert.Equal((new(Support.Qualified, "claude:priority-next:tool-boundary-or-next-turn"), new(Support.Unsupported, "claude:no-turn-on-the-wire"), new(Support.Qualified, "claude:priority-next"),

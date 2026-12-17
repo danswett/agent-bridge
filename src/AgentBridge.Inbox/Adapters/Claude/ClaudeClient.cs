@@ -88,11 +88,12 @@ public sealed class ClaudeClient(IAcpLines lines)
         }
     });
     // {"type":"control_request","request_id":"<id>","request":{...}}, answered by a control_response naming that id: returns its inner response.
-    public async Task<JsonElement> RequestAsync<T>(T request, JsonTypeInfo<T> info, CancellationToken ct)
+    // still: as for RespondAsync, asked once this write holds the line; false and nothing is written (ClaudeException "not-written").
+    public async Task<JsonElement> RequestAsync<T>(T request, JsonTypeInfo<T> info, CancellationToken ct, Func<bool>? still = null)
     {
         var id = "bridge-" + Interlocked.Increment(ref nextId);
         var call = pending[id] = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        try { await WriteAsync($"{{\"type\":\"control_request\",\"request_id\":\"{id}\",\"request\":{JsonSerializer.Serialize(request, info)}}}", ct); return await call.Task.WaitAsync(ct); }
+        try { return await WriteAsync($"{{\"type\":\"control_request\",\"request_id\":\"{id}\",\"request\":{JsonSerializer.Serialize(request, info)}}}", ct, still) ? await call.Task.WaitAsync(ct) : throw new ClaudeException("not-written"); }
         finally { pending.TryRemove(id, out _); }
     }
     // The handshake: the answer's own capability names.
@@ -138,10 +139,12 @@ public sealed record ClaudeControlRequest(string RequestId, string? Subtype, Jso
 // decided ("user_temporary" and "user_reject" for an answer of ours, "config" for the owner's own rules).
 public sealed record ClaudeToolResult(string ToolUseId, string Decision, string? Source, string? SessionId);
 public sealed record ClaudeInitialize(string Subtype, string? Hooks);
+// {"subtype":"interrupt"}: ends the turn that is running. Its answer's still_queued lists the messages left waiting, which then run.
+public sealed record ClaudeInterrupt(string Subtype);
 public sealed record ClaudeText(string Type, string Text);
 public sealed record ClaudeMessage(string Role, IReadOnlyList<ClaudeText> Content);
 public sealed record ClaudeUser(string Type, string Uuid, string SessionId, string? ParentToolUseId, ClaudeMessage Message,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Priority);
-[JsonSerializable(typeof(ClaudeInitialize)), JsonSerializable(typeof(ClaudeUser))]
+[JsonSerializable(typeof(ClaudeInitialize)), JsonSerializable(typeof(ClaudeInterrupt)), JsonSerializable(typeof(ClaudeUser))]
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]
 public sealed partial class ClaudeJson : JsonSerializerContext;
