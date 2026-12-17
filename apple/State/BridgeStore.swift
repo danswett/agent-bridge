@@ -103,7 +103,11 @@ final class BridgeStore {
         set {
             guard let roaming else { return }
             Task {
-                await roaming.setEnabled(newValue)
+                do {
+                    try await roaming.setEnabled(newValue)
+                } catch {
+                    roamStatus = BridgeShownError.sentence(for: error)
+                }
                 roamRevision += 1
             }
         }
@@ -418,7 +422,13 @@ final class BridgeStore {
             }
         } catch { remoteStatus = BridgeShownError.sentence(for: error); return }
         if let leaving {
-            Task { await leaving.signedOut() }
+            Task {
+                do {
+                    try await leaving.signedOut()
+                } catch {
+                    remoteStatus = BridgeShownError.sentence(for: error)
+                }
+            }
         }
         account = nil
         activeAccountID = nil

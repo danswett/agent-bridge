@@ -100,7 +100,10 @@ public struct AccountKeyManifest: Sendable, Equatable {
     public var dropped = 0
 }
 
-/// The account key's Phase 1 grantless profile (account-key.md §6), as pwa/js/account-keyring.js.
+/// The account key's Phase 1 grantless profile, as the PWA keyring keeps it (docs/protocol/session-list-sync.md).
+/// Unlike account-key.md's signed, roster-authenticated manifest, `manifest/p1` is unsigned: its only admission is
+/// the relay's same-account check, and a holder wraps the epoch key to any pending device. The manifest hash binds
+/// only the fields that never change (account, epoch, commitment), so moving a device into holders needs no rewrap.
 public enum AccountKeyP1 {
     public static let id = "p1", generation = String(repeating: "0", count: 32)
     public static let maximumHolders = 64, maximumPending = 16
@@ -199,7 +202,7 @@ public struct KeychainAccountKeyStore: AccountKeyStore {
 /// `waiting`: no holder has wrapped to this device yet, or the relay answered `needs-device-approval`.
 public enum AccountKeyringPull: Sendable, Equatable { case ready(epochKey: Data, epoch: String), waiting, unavailable(String) }
 
-/// Phase 1 grantless keying (account-key.md §6), from pwa/js/account-keyring.js; trust is the relay's same-account admission.
+/// Phase 1 grantless keying (`AccountKeyP1`); trust is the relay's same-account admission, not a signed roster.
 public actor AccountKeyring {
     private let records: any AccountRecords
     private let device: NoiseKeyPair
@@ -286,9 +289,19 @@ public actor AccountKeyring {
         // Another device created it first: its key is the account's, so this candidate goes unused.
         if made.error == "conflict" { return try await pass() }
         if let error = made.error { return .unavailable(error) }
+        // The manifest is published, so the key must outlive this pass. Its own wrap (§4) goes first: a failed
+        // local store then throws and the next pass unwraps it. The key is kept even when the wrap fails, and that
+        // failure throws too, so the caller never runs on a key the relay cannot give back.
+        var wrapped = false
+        var wrapFailure: (any Error)?
+        do {
+            wrapped = try await wrapTo(manifest, hash: AccountKeyP1.manifestHash(manifest), key: key, id: device.deviceID, point: device.publicKey)
+        } catch {
+            wrapFailure = error
+        }
         try await store.put(rawEpoch + key, name: AccountKeyP1.storeName(account))
-        // Its own wrap (§4), so it can recover the key if this device's storage is cleared.
-        _ = try? await wrapTo(manifest, hash: AccountKeyP1.manifestHash(manifest), key: key, id: device.deviceID, point: device.publicKey)
+        if let wrapFailure { throw wrapFailure }
+        guard wrapped else { throw AccountKeyFailure(code: "self-wrap") }
         return .ready(epochKey: key, epoch: epoch)
     }
 
