@@ -658,7 +658,8 @@ export class LaunchPanel {
       if (!e.fields[axis].hidden && e[axis].value !== (agent?.defaults[axis] ?? AGENT_DEFAULT)) { parts.push(`${word} ${label(e[axis])}`); }
     }
     if (e.permissions.value !== ALLOW_ALL) { parts.push(label(e.permissions)); }
-    if (!e.fields.headless.hidden && !e.headless.checked) { parts.push('Headless off'); }
+    if (!e.fields.headless.hidden && e.headless.checked !== (agent?.id === 'copilot')) { parts.push(e.headless.checked ? 'Headless' : 'Headless off'); }
+    if (!e.fields.plan.hidden && e.plan.checked) { parts.push('Plan mode'); }
     if (!e.fields.mayStart.hidden && !e.mayStart.checked) { parts.push('May not start agents'); }
     if (!e.fields.role.hidden && e.role.value.trim()) { parts.push(`Role ${e.role.value.trim()}`); }
     return parts;
