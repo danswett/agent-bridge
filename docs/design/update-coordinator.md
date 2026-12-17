@@ -111,6 +111,12 @@ CHANGES for the owner's approval (none is approved by the relayed "Finish it"):
   slot beside the running hosts, keepers and headless sessions, which keep running and move at
   their next start. Set again while on, it stays on. A legacy install refused because another
   process runs from the installation says to turn it on.
+- **From a terminal** (#8071's follow-up), `agent-bridge-hostw.exe slots on|off|status`, from the install root or
+  `current\`, calls the same two methods, so it has the same guard and refusals; `status` prints on or off, the
+  install root and the active slot. Exit 0 done, 4 refused (nothing written), 2 usage, 1 failed. In hostw because
+  the host does not carry App.Core; hostw joins its parent's console, and a pipe makes PowerShell wait for the exit code.
+  While it runs it is a launcher to `PackageProcesses.StateHolder` (it writes installation state); the host's verb
+  classifier (`NativeHostProcesses`) never sees it, as it reads only `agent-bridge-host` processes.
 
 Convergence of a running host onto newer installed files is `VersionSkewHeal`, not section E (E
 is the retry only): detection #2888, the pure decision #3981, the banner #4078 (merged Nov 23),
@@ -137,7 +143,7 @@ an install.
 | Situation | Behaviour |
 |---|---|
 | App on a newer slot than the running host | Expected with the setting on (C4). Banner only; `VersionSkewHeal` restarts the host once quiet; never an install. |
-| Pointer damaged or missing a slot | Stable entry repairs, then falls back (#7822): a slot that fails validation is moved aside and extracted again from its digest-checked cached package (never while any of its files is held); if that fails, the previous slot, then legacy `current\`, starts, each logged `stable-entry repair` or `stable-entry fallback`. With none usable it fails closed, logs `stable-entry failed`, exits 1. The coordinator's own pointer reads stay strict. The root aliases come from the immutable first bootstrap (D3a), so an install activated with an older bootstrap keeps failing closed. |
+| Pointer damaged or missing a slot | Stable entry repairs, then falls back (#7822): a slot that fails validation is moved aside and extracted again from its digest-checked cached package (never while any of its files is held); if that fails, the previous slot, then legacy `current\`, starts, each logged `stable-entry repair` or `stable-entry fallback`. With none usable it fails closed, logs `stable-entry failed`, exits 1. The coordinator's own pointer reads stay strict. A launch hashes each leased payload file once against the result of the last full verification, kept beside the slot as `<slot>.verified.json` and bound to its receipt and package length (#7823); without a matching one it takes the full verification. The root aliases come from the immutable first bootstrap (D3a), so an install activated with an older bootstrap keeps failing closed. |
 | Relay offers a release the host has halted | Refused at acceptance and at departure (Binding rules). |
 | `slot-apply-v1` fails before publication | Prior pointer and legacy payloads stay authoritative; the result keeps its step; held and visible; no automatic retry of the whole update. |
 | Apply fails | E only: at most three attempts, 1 s then 2 s backoff, only a known nonzero exit at `apply-completion` or a sharing or lock violation before publication; a repeated step, code or exit stops it. |

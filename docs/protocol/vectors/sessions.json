@@ -1773,6 +1773,19 @@
               "observedAt": "2026-10-28T04:22:43.182Z"
             }
           }
+        },
+        {
+          "name": "roster-stats",
+          "json": {
+            "hostVersion": {
+              "value": "0.1.200",
+              "observedAt": "2026-10-28T04:22:43.182Z"
+            },
+            "rosterStats": {
+              "value": "degraded",
+              "observedAt": "2026-10-28T04:22:43.182Z"
+            }
+          }
         }
       ],
       "refused": [

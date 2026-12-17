@@ -197,6 +197,8 @@ A cycle is either code (`0x802B0014`, or `0x88000FA8` from a queued callback's l
 that a cycle was seen even when a later error replaces its recorded crash, so a run that dies afterwards, in another
 exception or a CoreMessaging fail-fast, still resets the next start. The first cycle in a run also places the window
 at the first start's size on its display, once, from a low-priority callback (the owner's desktop P0, Dec 14).
+Every cycle also asks, from one low-priority callback, for the whole window to be measured and arranged again: a
+cycle abandons its layout pass, and a window resized in it could keep drawing only its earlier top-left part (#7529).
 An exception leaving any other `DispatcherQueue` callback ends the process the same way, as `0xC000027B` in
 `CoreMessagingXP.dll` ([WinUI issue 8940](https://github.com/microsoft/microsoft-ui-xaml/issues/8940)), and a cycle
 anywhere in the window can throw from any explicit `UpdateLayout`. So await continuations and `async void` failures
@@ -223,8 +225,12 @@ the latest exchange's first frame and pauses during active navigation or scrolli
 Sent person-message bubbles recognise host-staged attachment references, including earlier
 turns. Images available on a local disk show thumbnails that open a named image viewer;
 missing, oversized and non-image attachments keep filename chips without exposing paths.
-No remote paths are probed, no bytes are fetched, and decoded images are held only while
-their bubble or viewer is loaded. Preview reads are limited to 32 MiB and 16 million pixels.
+No remote paths are probed and no bytes are fetched. Chips for what is not an image on a local
+disk now are drawn with the message's words; only image boxes, sized from their headers, are
+added after the bubble is loaded, never in `Loaded` itself, and a bubble unloaded and loaded again
+keeps its drawing. Rebuilding it in `Loaded` changed rows' heights inside the layout tick, the likely
+reason a virtualised history never settled (`0x802B0014`, #7529). Preview reads are limited to 32 MiB
+and 16 million pixels.
 
 ### Local API: a named pipe owned by the host
 
@@ -888,7 +894,8 @@ controls consume that same contract; this extraction does not disable or remove 
   without stopping the host or closing anything. Below them, "Install updates beside running
   sessions" (per installation, person-only; `HostManager.ActivateSlotsAsync` and
   `DeactivateSlotsAsync`, docs/design/update-coordinator.md) installs into a new slot so running
-  hosts and headless sessions keep running and move at their next start. Then **When an update is ready**, a two-choice
+  hosts and headless sessions keep running and move at their next start (from a terminal:
+  `& <install root>\agent-bridge-hostw.exe slots on|off|status | Out-Host`). Then **When an update is ready**, a two-choice
   picker kept per machine and profile (`whenUpdateReady`, unset meaning the default,
   `AppPreferences.DefaultWhenReady`), says what happens:
   * **Restart to update** (*For a machine you use*), the default for a new install and any
@@ -1230,6 +1237,9 @@ controls consume that same contract; this extraction does not disable or remove 
     host launchers are identified by a held process handle, creation time, executable folder and
     command-line profile, never a cached host PID alone: this
     profile's host/launcher pair is not another profile, even without a connected host PID.
+    Session consoles and headless keepers run from a runtime copy outside the installation
+    ([host-launch.md](host-launch.md)), so they are not in the package and do not block an update;
+    they run the old version until their next start.
     Leftover profile markers alone never block; unreadable process identity still refuses,
     unless the host's own profile pipe (user-checked) proves it (#6497): this profile's host, or
     another profile's signed in to the same account (or both signed out), whose launcher then goes
