@@ -5,14 +5,15 @@ namespace AgentBridge.Relay;
 
 // Put-only custody. Delivery controls stay unsupported until durable host admission is wired.
 public sealed class RelayMessageIngress(IRosterStore? store, DeviceRoster roster,
-    ILogger<RelayMessageIngress> log, ILogger<RelayMessageQueue> queueLog, IRelayMessageAdmissionLog? admissions = null, RoleSeatBackend? seats = null)
+    ILogger<RelayMessageIngress> log, ILogger<RelayMessageQueue> queueLog, IRelayMessageAdmissionLog? admissions = null, RoleSeatBackend? seats = null,
+    RelayMessageOptions? policy = null)
 {
     // A role-addressed put (roleId and epoch) is admitted by the seat store's S1 transaction before it is queued (#6866). Only a
     // relay with seats and messages on advertises it; a sender must never send roleId to one that does not, since an older relay
     // ignores the member and would queue the put unadmitted.
     public const string RoleSendCapability = "roleSendV1";
 
-    readonly RelayMessageQueue? queue = store is null ? null : new(store, queueLog);
+    readonly RelayMessageQueue? queue = store is null ? null : (policy ?? new()).Queue(store, queueLog);
     readonly IRelayMessageAdmissionLog admissions = admissions ?? new LoggedRelayMessageAdmissions(log);
 
     public static IRosterStore? CreateStore(RelayMessageOptions options) => !options.Enabled ? null :
