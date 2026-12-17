@@ -122,6 +122,7 @@ public sealed class FeedbackSendViewModel : Observable
             FeedbackRefusalReason.RecoveryUnavailable => "No unsent recovery report is available. Unconfirmed uploads are retained and are not sent again automatically.",
             FeedbackRefusalReason.NoteTooLong => $"Your note is over {FeedbackLimits.MaxNoteChars} characters. Shorten it.",
             FeedbackRefusalReason.ScreenshotTooLarge or FeedbackRefusalReason.ScreenshotNotPng => "The screenshot can't be attached. Remove it and try again.",
+            FeedbackRefusalReason.RedactionFailed => "Not sent: the activity log couldn't be masked, so nothing left this device. Try again.",
             _ => "That session's turns couldn't be read. Turn them off and try again.",
         };
         Apply(FeedbackSendState.Refused, text, Tone.Bad, null, FeedbackFailureReason.BadRequest, null, true);

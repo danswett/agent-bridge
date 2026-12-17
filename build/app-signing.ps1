@@ -21,7 +21,7 @@ $AppSigningPeExtensions = '.exe', '.dll', '.node'
 # a runtime file Microsoft already signed say, must carry a valid signature, whoever's.
 $AppSigningOwnedPattern = '^(AgentBridge|agent-bridge).*\.(exe|dll)$|^(Squirrel|Update)\.exe$|_ExecutionStub\.exe$'
 # The executables a package must hold: a check that found none of them would prove nothing.
-$AppSigningAppExecutables = 'AgentBridge.exe', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe'
+$AppSigningAppExecutables = 'AgentBridge.exe', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', 'agent-bridge-mcp.exe'
 
 function Assert-AppSignerEku([string]$Eku) {
     # Public Trust's own EKU (97.1.0) is in every Artifact Signing certificate, anyone's; only the

@@ -94,7 +94,7 @@ public sealed class MessageTimeView : Button
         {
             timer = DispatcherQueue.CreateTimer();
             timer.IsRepeating = false;
-            timer.Tick += (_, _) => Refresh();
+            timer.Tick += UiCallbacks.Ticks((_, _) => Refresh());
         }
         timer.Interval = delay;
         timer.Start();
