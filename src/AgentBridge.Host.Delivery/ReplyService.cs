@@ -44,6 +44,8 @@ public sealed class ReplyOptions
     // while it is idle is recorded at once, so this is only ever waited out in full when
     // the reply did not land.
     public TimeSpan ConfirmTimeout { get; init; } = TimeSpan.FromSeconds(60);
+    // P0 (Dec 13): a lane recovery Enter after a whole paste whose read-back timed out needs the same whole box on two looks this far apart.
+    public TimeSpan RecoverySettle { get; init; } = ReplyService.SettleTime;
 
     public TimeSpan PollInterval { get; init; } = TimeSpan.FromMilliseconds(250);
 
@@ -694,7 +696,7 @@ public sealed partial class ReplyService : ISessionReplier
             keys = new KeyPlan(
             [
                 line with { Submit = SubmitKey.None, EnterDelayMs = 0, PauseAfterMs = line.EnterDelayMs, Expect = box.Rows, Checks = [.. mode, .. idle] },
-                new KeySend("", request.QueueSubmit ? QueueSubmitPolicy.Inputs[session.Agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : line.Submit, 0, line.PauseAfterMs, [box.Rows[^1]], [.. mode, .. heldIdle, .. CopilotInputBoxReader.HintGone(box), new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]),
+                new KeySend("", request.QueueSubmit ? QueueSubmitPolicy.Inputs[session.Agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : line.Submit, 0, line.PauseAfterMs, [box.Rows[^1]], [.. mode, .. heldIdle, new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]),
             ]);
             if (stillCurrent is not null)
             {
@@ -762,8 +764,9 @@ public sealed partial class ReplyService : ISessionReplier
             try
             {
                 request.KeysGoing?.Invoke();
-                result = request.HandoffText is null ? await injector.InjectAsync(pid, keys) :
-                    await InjectHandoffAsync(session.Id, pid, keys, words, requireIdle, request.AllowBackgroundWait, choose);
+                // A box read empty under its hint may be a torn redraw holding a draft: its Enter waits for the box to read back exactly the words.
+                result = request.HandoffText is null && box.Hint.Length == 0 ? await injector.InjectAsync(pid, keys) :
+                    await InjectHandoffAsync(session.Id, pid, keys, request.HandoffText is null ? line.Text : words, requireIdle, request.AllowBackgroundWait, choose, box.Hint);
                 if (result.Status == InjectionStatus.NothingTyped) { nothingTyped?.Invoke(); }
                 // A steer that sent no Enter (refused before, interrupted after the paste, or stopped at the final fence) is refunded.
                 if (steered && (result.Status == InjectionStatus.NothingTyped || result.SubmitWritten == false)) { Steers.Refund(session.Id); }

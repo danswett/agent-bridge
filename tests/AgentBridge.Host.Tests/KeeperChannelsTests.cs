@@ -1,4 +1,6 @@
+using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Inbox.Keeper;
 using AgentBridge.Transport;
 using Xunit;
 
@@ -67,6 +69,50 @@ public sealed class KeeperChannelsTests
         Assert.True(await channels.EndAsync(Session, default));
         Assert.Empty(before.Sent);
         Assert.Equal(["keeper.end"], after.Sent);
+    }
+
+    static JsonElement Turn(Guid request, string? turn, string? since = "2026-12-16T18:00:00.0000000+00:00", int held = 0, int urgent = 0) =>
+        JsonSerializer.SerializeToElement(new { request = request.ToString("D"), turn, since = turn is null ? null : since, held, urgent });
+
+    static string? Result(object answer) => JsonSerializer.SerializeToElement(answer) is var e && e.TryGetProperty("result", out var r) ? r.GetString() : null;
+    static string? Reason(object answer) => JsonSerializer.SerializeToElement(answer).TryGetProperty("reason", out var r) ? r.GetString() : null;
+
+    // FABLE-TURNS-REVIEW step 1: the keeper's turn report, taken only over its own registered connection, said in the log when it changes,
+    // forgotten when the turn ends or the connection closes, and not believed once stale.
+    [Fact]
+    public void A_keeper_reports_its_turn_over_its_own_connection()
+    {
+        var log = new List<string>();
+        var channels = new KeeperChannels(s => s == Session ? request : null) { Log = log.Add };
+        var (keeper, other) = (new Chan(), new Chan());
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        Assert.Equal("not-registered", Reason(channels.Report(keeper, Turn(request, "acp-turn-1"), now)));
+        channels.Registered(request, keeper);
+        Assert.Equal("not-registered", Reason(channels.Report(other, Turn(request, "acp-turn-1"), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, Turn(request, "acp-turn-1", held: 1, urgent: 2), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, Turn(request, "acp-turn-1", since: "yesterday"), now)));
+        Assert.Empty(log);
+
+        Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1", held: 0), now)));
+        Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1", held: 2, urgent: 1), now)));
+        Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1", held: 2, urgent: 1), now)));
+        Assert.Equal(("acp-turn-1", 2, 1, now), channels.TurnOf(Session, now) is { } t ? (t.Turn.Turn, t.Turn.Held, t.Turn.Urgent, t.At) : default);
+        Assert.Null(channels.TurnOf(Session, now + KeeperTurnReport.Stale));
+        Assert.Null(channels.TurnOf("0e7a2b1c-3d4f-4a5b-8c6d-7e8f9a0b1c2d", now));
+
+        channels.Report(keeper, Turn(request, "acp-turn-2", held: 1), now);
+        Assert.Equal("reported", Result(channels.Report(keeper, JsonSerializer.SerializeToElement(new { request = request.ToString("D"), held = 0, urgent = 0 }), now)));
+        Assert.Null(channels.TurnOf(Session, now));
+        channels.Report(keeper, Turn(request, "acp-turn-3"), now);
+        keeper.Closing.SetResult();
+        Assert.Null(channels.TurnOf(Session, now));
+        Assert.Equal([
+            $"[keeper-turn] launch {request:D} turn acp-turn-1 opened 18:00:00Z, 0 held (0 urgent)",
+            $"[keeper-turn] launch {request:D} turn acp-turn-1: 2 held (1 urgent)",
+            $"[keeper-turn] launch {request:D} turn acp-turn-1 ended",
+            $"[keeper-turn] launch {request:D} turn acp-turn-2 opened 18:00:00Z, 1 held (0 urgent)",
+            $"[keeper-turn] launch {request:D} turn acp-turn-2 ended",
+            $"[keeper-turn] launch {request:D} turn acp-turn-3 opened 18:00:00Z, 0 held (0 urgent)"], log);
     }
 
     // A connection that broke between the open check and the send is the same as none: the stop then terminates the keeper.
