@@ -1520,16 +1520,17 @@ so every reply fits the 48 KiB message cap. Metadata is never carried over. Othe
 | outcome | meaning |
 |---|---|
 | `not-found` | any check above failed, the file is gone (past the 24-hour sweep) or does not decode. Never says which |
-| `too-large` | the picture would not fit in 32 KiB |
-| `busy` | the host is already making 4; ask again later |
+| `too-large` | the picture would not fit in 32 KiB, is over 32 megapixels, or was not made within 10 seconds (remembered, so it is not tried again) |
+| `busy` | the host is already making 4; ask again later. A decode past 10 seconds keeps its place until it ends |
 
 A malformed request (a bad session id, or a `ref` without `@` or too long) fails. A host
 keeps the last 64 pictures, keyed by file, size and time written.
 
-Only a Windows host offers it: the picture is made with the Windows Imaging Component, so it
-reads the formats the machine has codecs for (PNG, JPEG, GIF, BMP always; WebP or HEIC only
-with the system codec, else `not-found`). An image over 64 megapixels is `too-large` without
-being decoded. EXIF orientation is not applied, so a rotated phone photo shows as stored. The
+Only a Windows host offers it: the picture is made with the Windows Imaging Component, from the
+formats staging takes (PNG, JPEG, GIF always; WebP or HEIC only with the system codec, else
+`not-found`), preferring Microsoft's codecs; a file another codec claims is `not-found`. An image
+over 32 megapixels is `too-large` without being decoded. Transparent parts of a JPEG picture are
+white. EXIF orientation is not applied, so a rotated phone photo shows as stored. The
 file is checked again on the opened handle: a link of any kind (symbolic, junction or a second
 hard link) is `not-found`.
 

@@ -165,6 +165,29 @@ public sealed class AttachmentThumbnailsTests : IDisposable
     }
 
     [Fact]
+    public async Task A_decode_past_the_timeout_is_too_large_once_and_holds_its_slot_until_it_ends()
+    {
+        using var release = new ManualResetEventSlim();
+        codec.Next = () => { release.Wait(TimeSpan.FromSeconds(10)); return null; };
+        var quick = new AttachmentThumbnails(root, codec, timeout: TimeSpan.FromMilliseconds(50));
+        Task<ThumbnailResult> Ask(string reference) => quick.GetAsync(new ThumbnailRequest { Session = "s", Ref = reference }, Prompts(reference));
+        var slow = Stage();
+        Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(slow)).Outcome);
+        var started = DateTime.UtcNow.AddSeconds(10);
+        while (codec.Calls == 0 && DateTime.UtcNow < started) { await Task.Delay(10); }
+        Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(slow)).Outcome);
+        Assert.Equal(1, codec.Calls);
+        for (var i = 1; i < AttachmentThumbnails.Decodes; i++) { Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(Stage())).Outcome); }
+        Assert.Equal(ThumbnailProtocol.Busy, (await Ask(Stage())).Outcome);
+        codec.Next = null;
+        release.Set();
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        var freed = await Ask(Stage());
+        while (freed.Outcome == ThumbnailProtocol.Busy && DateTime.UtcNow < deadline) { await Task.Delay(10); freed = await Ask(Stage()); }
+        Assert.Null(freed.Outcome);
+    }
+
+    [Fact]
     public async Task A_thumbnail_is_made_once_until_its_file_changes()
     {
         var reference = Stage();

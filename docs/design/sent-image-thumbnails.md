@@ -64,7 +64,8 @@ Result: `{ "width": <px>, "height": <px>, "type": "image/png" | "image/jpeg", "d
 - `width` and `height` give the **original** size, so the bubble's caption and box need
   no second request.
 - The host caches thumbnails in memory: 64 entries, LRU. A request runs at most 4 decodes
-  at once, and the host answers `busy` beyond that.
+  at once, and the host answers `busy` beyond that. A decode not done in 10 seconds answers
+  `too-large`, is remembered so it is not tried again, and keeps its slot until it ends.
 - Read-only: it never resets the sweep's 24 h clock.
 
 ## Client behaviour
@@ -84,7 +85,8 @@ Result: `{ "width": <px>, "height": <px>, "type": "image/png" | "image/jpeg", "d
 - Path confinement: the full-path check, the issued-name check, refusing reparse points,
   and requiring the ref to be in the session's own prompts. This rules out reading any
   other file on the host.
-- Re-encoding strips metadata; the decoder runs with a size limit.
+- Re-encoding strips metadata; the decoder runs with a size limit (32 megapixels), only for
+  the formats staging takes, preferring Microsoft's codecs.
 - Same audience as `session.history`, so no new reader gets access.
 
 ## Slices

@@ -20,10 +20,11 @@ public sealed record ThumbnailImage(int Width, int Height, string Type, byte[] B
 // re-encoded copy. Every failed check is not-found, with no reason, so a reply never says which
 // check failed; too-large comes only after all of them pass. Reading never touches the file's
 // time, so the store's 24 h sweep is unchanged.
-public sealed class AttachmentThumbnails(string stagingRoot, IThumbnailCodec codec, Action<string>? log = null)
+public sealed class AttachmentThumbnails(string stagingRoot, IThumbnailCodec codec, Action<string>? log = null, TimeSpan? timeout = null)
 {
     public const int Cached = 64;
     public const int Decodes = 4;
+    public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
     static readonly ThumbnailResult NotFound = new() { Outcome = ThumbnailProtocol.NotFound };
     static readonly ThumbnailResult TooLarge = new() { Outcome = ThumbnailProtocol.TooLarge };
     static readonly ThumbnailResult Busy = new() { Outcome = ThumbnailProtocol.Busy };
@@ -54,13 +55,20 @@ public sealed class AttachmentThumbnails(string stagingRoot, IThumbnailCodec cod
             if (cache.TryGetValue(key, out var hit)) { order.Remove(hit); order.AddFirst(hit); return hit.Value.Result; }
         }
         if (!decodes.Wait(0)) { return Busy; }
-        try
+        // A decode cannot be stopped, so its slot is freed only when it ends; one past the timeout answers
+        // too-large and is remembered, so the same picture never takes another slot.
+        var work = Task.Run(() => Make(file));
+        _ = work.ContinueWith(_ => decodes.Release(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        ThumbnailResult result;
+        try { result = await work.WaitAsync(timeout ?? Timeout, ct); }
+        catch (TimeoutException)
         {
-            var result = await Task.Run(() => Make(file), ct);
-            if (result.Outcome is null or ThumbnailProtocol.TooLarge) { Remember(key, result); }
-            return result;
+            log?.Invoke("thumbnail not made in time");
+            Remember(key, TooLarge);
+            return TooLarge;
         }
-        finally { decodes.Release(); }
+        if (result.Outcome is null or ThumbnailProtocol.TooLarge) { Remember(key, result); }
+        return result;
     }
 
     // The staged file a ref names, or null unless it is directly in the staging folder, under a

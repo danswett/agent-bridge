@@ -10,11 +10,17 @@ namespace AgentBridge.Host;
 [SupportedOSPlatform("windows")]
 sealed class WicThumbnailCodec(long maxPixels = WicThumbnailCodec.MaxPixels) : IThumbnailCodec
 {
-    // An image with more pixels is never decoded: its frame could need gigabytes.
-    internal const long MaxPixels = 64L * 1024 * 1024;
+    // An image with more pixels is never decoded: its frame could need gigabytes (32 MP is 128 MB as BGRA).
+    internal const long MaxPixels = 32L * 1024 * 1024;
     static readonly Guid Factory = new("cacaf262-9370-4615-a13b-9f5539da4c0a");
+    static readonly Guid Microsoft = new("f0e749ca-edef-4589-a73a-ee0e626a2a2b");
     static readonly Guid Png = new("1b7cfaf4-713f-473c-bbcd-6137425faeaf");
     static readonly Guid Jpeg = new("19e4a5aa-5662-4fc5-a0c0-1758028e1057");
+    // The containers staging accepts as images (PNG, JPEG, GIF, WebP, HEIF); a file another codec claims is refused.
+    static readonly Guid[] Containers =
+    [
+        Png, Jpeg, new("1f8a5601-7d4d-4cbd-9c82-1bc8d4eeb9a5"), new("e094b0e2-67f2-45b3-b0ea-115337ca7cf3"), new("e1e62521-6787-405b-a339-500715b5763f"),
+    ];
     static readonly Guid Bgra = new("6fddc324-4e03-4bfe-b185-3d77768dc90f");
     static readonly Guid Bgr = new("6fddc324-4e03-4bfe-b185-3d77768dc90c");
     const int OnDemand = 0, NoCache = 2, CacheOnLoad = 1, Fant = 3;
@@ -24,11 +30,19 @@ sealed class WicThumbnailCodec(long maxPixels = WicThumbnailCodec.MaxPixels) : I
     {
         if (image is not FileStream file) { throw new ArgumentException("a thumbnail is made from a file", nameof(image)); }
         var held = new List<object>();
+        // The decoder reads through the raw handle until it is released, so the handle may not close before then.
+        var handle = file.SafeFileHandle;
+        var added = false;
+        var vendor = Marshal.AllocCoTaskMem(16);
         try
         {
+            handle.DangerousAddRef(ref added);
+            Marshal.StructureToPtr(Microsoft, vendor, false);
             var factory = Hold(held, (IWICImagingFactory)Activator.CreateInstance(Type.GetTypeFromCLSID(Factory, throwOnError: true)!)!);
-            factory.CreateDecoderFromFileHandle(file.SafeFileHandle.DangerousGetHandle(), IntPtr.Zero, OnDemand, out var decoder);
-            Hold(held, decoder).GetFrame(0, out var frame);
+            factory.CreateDecoderFromFileHandle(handle.DangerousGetHandle(), vendor, OnDemand, out var decoder);
+            Hold(held, decoder).GetContainerFormat(out var container);
+            if (!Containers.Contains(container)) { throw new NotSupportedException("not a staged image format"); }
+            decoder.GetFrame(0, out var frame);
             Hold(held, frame).GetSize(out var width, out var height);
             if (width == 0 || height == 0 || (long)width * height > maxPixels) { return null; }
             var scale = Math.Min(1.0, (double)maxSide / Math.Max(width, height));
@@ -39,16 +53,38 @@ sealed class WicThumbnailCodec(long maxPixels = WicThumbnailCodec.MaxPixels) : I
             // Decoded and scaled once; each encode below reads these few pixels.
             factory.CreateBitmapFromSource((IWICBitmapSource)scaler, CacheOnLoad, out var small);
             Hold(held, small);
-            foreach (var (container, type, quality) in new (Guid, string, float?)[] { (Png, "image/png", null), (Jpeg, "image/jpeg", 0.8f), (Jpeg, "image/jpeg", 0.6f) })
+            IWICBitmapSource? opaque = null;
+            foreach (var (into, type, quality) in new (Guid, string, float?)[] { (Png, "image/png", null), (Jpeg, "image/jpeg", 0.8f), (Jpeg, "image/jpeg", 0.6f) })
             {
-                if (Encode(factory, small, w, h, container, quality, maxBytes, held) is { } bytes) { return new((int)width, (int)height, type, bytes); }
+                // JPEG has no alpha: transparent parts go white, as a viewer would show them, not black.
+                var source = quality is null ? small : opaque ??= OnWhite(factory, small, w, h, held);
+                if (Encode(factory, source, w, h, into, quality, maxBytes, held) is { } bytes) { return new((int)width, (int)height, type, bytes); }
             }
             return null;
         }
         finally
         {
             for (var i = held.Count - 1; i >= 0; i--) { Marshal.FinalReleaseComObject(held[i]); }
+            if (added) { handle.DangerousRelease(); }
+            Marshal.FreeCoTaskMem(vendor);
         }
+    }
+
+    // The BGRA pixels composited over white, every alpha 255.
+    static IWICBitmapSource OnWhite(IWICImagingFactory factory, IWICBitmapSource small, uint w, uint h, List<object> held)
+    {
+        var stride = w * 4;
+        var pixels = new byte[stride * h];
+        small.CopyPixels(IntPtr.Zero, stride, (uint)pixels.Length, pixels);
+        for (var i = 0; i < pixels.Length; i += 4)
+        {
+            var a = pixels[i + 3];
+            for (var c = 0; c < 3; c++) { pixels[i + c] = (byte)((pixels[i + c] * a + 255 * (255 - a) + 127) / 255); }
+            pixels[i + 3] = 255;
+        }
+        var format = Bgra;
+        factory.CreateBitmapFromMemory(w, h, ref format, stride, (uint)pixels.Length, pixels, out var bitmap);
+        return Hold(held, bitmap);
     }
 
     static T Hold<T>(List<object> held, T com) where T : class { held.Add(com); return com; }
@@ -64,8 +100,8 @@ sealed class WicThumbnailCodec(long maxPixels = WicThumbnailCodec.MaxPixels) : I
     static byte[]? Encode(IWICImagingFactory factory, IWICBitmapSource small, uint w, uint h, Guid container, float? quality, int maxBytes, List<object> held)
     {
         Marshal.ThrowExceptionForHR(CreateStreamOnHGlobal(IntPtr.Zero, true, out var stream));
-        factory.CreateEncoder(ref container, IntPtr.Zero, out var encoder);
         Hold(held, stream);
+        factory.CreateEncoder(ref container, IntPtr.Zero, out var encoder);
         Hold(held, encoder).Initialize(stream, NoCache);
         encoder.CreateNewFrame(out var frame, out var options);
         Hold(held, frame);
@@ -124,12 +160,17 @@ sealed class WicThumbnailCodec(long maxPixels = WicThumbnailCodec.MaxPixels) : I
         void CreateBitmapScaler(out IWICBitmapScaler scaler);
         void _9(); void _10(); void _11(); void _12(); void _13(); void _14();
         void CreateBitmapFromSource(IWICBitmapSource source, int option, out IWICBitmapSource bitmap);
+        void _16();
+        void CreateBitmapFromMemory(uint width, uint height, ref Guid format, uint stride, uint size,
+            [In, MarshalAs(UnmanagedType.LPArray)] byte[] buffer, out IWICBitmapSource bitmap);
     }
 
     [ComImport, Guid("9edde9e7-8dee-47ea-99df-e6faf2ed44bf"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IWICBitmapDecoder
     {
-        void _0(); void _1(); void _2(); void _3(); void _4(); void _5(); void _6(); void _7(); void _8(); void _9();
+        void _0(); void _1();
+        void GetContainerFormat(out Guid format);
+        void _3(); void _4(); void _5(); void _6(); void _7(); void _8(); void _9();
         void GetFrame(uint index, out IWICBitmapSource frame);
     }
 
@@ -137,6 +178,8 @@ sealed class WicThumbnailCodec(long maxPixels = WicThumbnailCodec.MaxPixels) : I
     interface IWICBitmapSource
     {
         void GetSize(out uint width, out uint height);
+        void _1(); void _2(); void _3();
+        void CopyPixels(IntPtr rect, uint stride, uint size, [Out, MarshalAs(UnmanagedType.LPArray)] byte[] buffer);
     }
 
     [ComImport, Guid("00000301-a8f2-4877-ba0a-fd2b6645fb94"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
