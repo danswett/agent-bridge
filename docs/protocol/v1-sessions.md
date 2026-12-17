@@ -1678,10 +1678,11 @@ Result is `{ "outcome", "reason"?, "exited"? }` (`ToHeadlessResult`): `converted
 loaded the session, or `refused` with a reason. A reason from before `/exit` (such as
 `in-turn`, `asking` or `headless-unavailable`) means the session is untouched; one saying
 its console exited means it has ended and is resumed at the machine. A refusal also says
-`exited`: `false` when the console was left alone, `true` when it had already exited (a resume
-that failed after it, whatever its reason's words), so a client keeps the "look at it on the
-machine" warning without parsing the reason; an older host leaves it out, which a client reads
-as unknown. Unknown outcomes read as `refused`.
+`exited`: `false` when nothing was typed into the console, `true` when it had already exited (a
+resume that failed after it, whatever its reason's words), so a client keeps the "look at it on
+the machine" warning without parsing the reason. It is left out when `/exit` was typed but the
+console did not exit in time (`console-did-not-exit`: it was written to and may still exit), and
+by an older host; a client reads it as unknown. Unknown outcomes read as `refused`.
 
 ### `push.subscribe`
 

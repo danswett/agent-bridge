@@ -1440,6 +1440,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     {
         static ToHeadlessResult Untouched(string why) => new(ToHeadlessOutcome.Refused, why, Exited: false);
         static ToHeadlessResult Ended(string why) => new(ToHeadlessOutcome.Refused, why, Exited: true);
+        // /exit was typed but the console did not exit in time: it was written to and may still exit, so whether it exited is unknown.
+        static ToHeadlessResult Unknown(string why) => new(ToHeadlessOutcome.Refused, why);
         if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return Untouched("headless-unavailable"); }
         // Checked before /exit, as a launch is: launching turned off, or no reply path, leaves the console as it is.
         if (!Config.Enabled) { return Untouched(KillSwitchCode); }
@@ -1450,7 +1452,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if ((await CheckAccount(key, ct)).Refusal is { } refused) { return Untouched(refused); }
         var settings = new HeadlessSuspended(key, sessionId, cwd, session.Model is { Length: > 0 } model ? model : null, allowAll, provenance.DepthKept(sessionId));
         var exited = await exit(key, () => headless.Adopt(settings));
-        if (!exited.Exited) { return Untouched(exited.Refusal ?? "console-did-not-exit"); }
+        if (!exited.Exited) { return exited.Typed ? Unknown(exited.Refusal ?? "console-did-not-exit") : Untouched(exited.Refusal ?? "exit-not-typed"); }
         if (exited.Refusal is { } notAdopted) { return Ended($"its console exited but it was not adopted ({notAdopted}); resume it at the machine"); }
         var console = new HashSet<SessionProcess>(exited.Console ?? new HashSet<SessionProcess>());
         var resumed = await ResumeOneAsync(headless, settings, "converted from its console", ct, () => source.OtherHolder(sessionId, console));

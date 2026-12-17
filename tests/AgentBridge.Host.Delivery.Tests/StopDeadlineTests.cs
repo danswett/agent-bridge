@@ -283,6 +283,7 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         var exited = kind is "exits" or "refused" or "holder-appears" or "wrapper-outlives";
         var adopted = exited && kind != "holder-appears";
         Assert.Equal((exited, refusal), (result.Exited, result.Refusal));
+        Assert.Equal(kind == "stays", result.Typed);
         Assert.Equal((adopted ? 1 : 0, exited || kind == "stays" ? 1 : 0), (adopts, injector.Writes));
         if (kind == "wrapper-outlives") { Assert.Contains(new SessionProcess(Other, Started.AddSeconds(-1)), result.Console!); }
         Assert.Equal((0, 0), (control.Terminations, control.Handles));

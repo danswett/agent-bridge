@@ -168,7 +168,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [InlineData("account", "no premium interactions left", false)]
     [InlineData("off", "headless-unavailable", false)]
     [InlineData("disabled", "kill-switch", false)]
-    [InlineData("stays", "console-did-not-exit", false)]
+    [InlineData("stays", "console-did-not-exit", null)]
     [InlineData("not-adopted", "its console exited but it was not adopted (backpressure: launches); resume it at the machine", true)]
     [InlineData("resume-fails", "its keeper ended without loading the session", true)]
     [InlineData("held-at-load", "its console exited but another process may hold it (other-holder); resume it at the machine", true)]
@@ -189,7 +189,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var result = await launcher.ToHeadlessAsync(Typed, allowAll: false, (key, adopt) =>
         {
             exits.Add(key);
-            if (how == "stays") { return Task.FromResult(new HeadlessExit(false, "console-did-not-exit")); }
+            if (how == "stays") { return Task.FromResult(new HeadlessExit(false, "console-did-not-exit", Typed: true)); }
             f.Processes.Exit(AgentKind.Copilot, 7200);
             // A runtime that resumed it after the exit check is fenced off from the keeper's load.
             if (how == "held-at-load") { f.Processes.Run(AgentKind.Copilot, 7300, $"copilot --session-id {Typed}", DateTimeOffset.UtcNow); }
