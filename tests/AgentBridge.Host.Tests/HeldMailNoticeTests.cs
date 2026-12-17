@@ -3,7 +3,7 @@ using Xunit;
 
 namespace AgentBridge.Host.Tests;
 
-// FABLE-TURNS-REVIEW step 2: the phone is told once when urgent mail stays held behind a headless turn for ten minutes.
+// FABLE-TURNS-REVIEW step 2 and the loop report: the phone is told once per turn when urgent mail, or any mail, stays held behind a headless turn for ten minutes.
 public class HeldMailNoticeTests
 {
     static readonly DateTimeOffset T0 = new(2026, 12, 16, 18, 0, 0, TimeSpan.Zero);
@@ -29,14 +29,44 @@ public class HeldMailNoticeTests
     }
 
     [Fact]
-    public void Mail_that_is_not_urgent_never_tells_the_phone()
+    public void Any_mail_held_ten_minutes_is_told_once_as_a_turn_that_may_be_looping()
     {
-        open.Add(("s1", Turn("t1", 5, 0)));
+        open.Add(("0123456789abcdef", Turn("t1", 5, 0)));
         notice.Pass(T0);
-        notice.Pass(T0.AddHours(1));
+        notice.Pass(T0.AddMinutes(9));
         Assert.Empty(told);
+
+        notice.Pass(T0.AddMinutes(10));
+        notice.Pass(T0.AddHours(1));
+        Assert.Equal(("A turn may be looping", "Mail held over 10 min, may be looping: 01234567"), Assert.Single(told));
     }
 
+    [Fact]
+    public void Urgent_mail_joining_a_turn_already_told_as_looping_is_still_told_as_urgent_once()
+    {
+        open.Add(("s1", Turn("t1", 1, 0)));
+        notice.Pass(T0);
+        notice.Pass(T0.AddMinutes(10));
+        open[0] = ("s1", Turn("t1", 2, 1));
+        notice.Pass(T0.AddMinutes(12));
+        notice.Pass(T0.AddMinutes(21));
+        Assert.Single(told);
+
+        notice.Pass(T0.AddMinutes(22));
+        notice.Pass(T0.AddMinutes(50));
+        Assert.Equal(2, told.Count);
+        Assert.Equal(("Urgent mail is held behind a turn", "Held over 10 min: s1"), told[1]);
+    }
+
+    [Fact]
+    public void Urgent_and_looping_turns_due_together_share_one_notice_led_by_urgent()
+    {
+        open.Add(("aaaa", Turn("t1", 1, 1)));
+        open.Add(("bbbb", Turn("t2", 2, 0)));
+        notice.Pass(T0);
+        notice.Pass(T0.AddMinutes(10));
+        Assert.Equal(("Urgent mail is held behind a turn", "Held over 10 min: aaaa; Mail held over 10 min, may be looping: bbbb"), Assert.Single(told));
+    }
     [Fact]
     public void A_new_turn_holding_urgent_mail_is_counted_afresh_and_told_again()
     {

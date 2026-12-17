@@ -75,15 +75,17 @@ public sealed class FleetTurnHoldTests
     [Fact]
     public void Fleet_list_shows_the_held_count_and_the_turn_start()
     {
-        static string Line(string hold)
+        static string Line(string hold, int minutes = 9)
         {
             var output = new StringWriter();
-            FleetListCommands.WriteSession(JsonDocument.Parse("{\"node\":\"n\",\"machine\":\"m\",\"state\":\"working\"" + hold + "}").RootElement, output);
+            FleetListCommands.WriteSession(JsonDocument.Parse("{\"node\":\"n\",\"machine\":\"m\",\"state\":\"working\"" + hold + "}").RootElement, output, DateTimeOffset.Parse("2026-12-15T09:00:00Z").AddMinutes(minutes));
             return output.ToString().TrimEnd();
         }
         var local = Since.ToLocalTime().ToString("HH:mm");
         Assert.EndsWith("\tworking\theld: 3 behind a turn since " + local + " (1 urgent)", Line(",\"turnHold\":{\"since\":\"2026-12-15T09:00:00Z\",\"held\":3,\"urgent\":1}"));
         Assert.EndsWith("\tworking\theld: 2 behind a turn since " + local, Line(",\"turnHold\":{\"since\":\"2026-12-15T09:00:00Z\",\"held\":2,\"urgent\":0}"));
         Assert.EndsWith("\tworking", Line(""));
+        // The loop report: a turn open ten minutes with mail held behind it may be looping.
+        Assert.EndsWith("\tworking\theld: 2 behind a turn since " + local + ", may be looping", Line(",\"turnHold\":{\"since\":\"2026-12-15T09:00:00Z\",\"held\":2,\"urgent\":0}", 10));
     }
 }

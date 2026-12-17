@@ -287,7 +287,7 @@ step 2). `since` is when that turn began, `held` how many messages wait (at leas
 (0 to `held`). It comes from the keeper's turn report and is absent when nothing is held or the report is more than five
 minutes old, which readers treat as none or unknown. The object has exactly those three members; anything else rejects the
 record. Counts only: no sender, text or id, and it grants nothing. It is never stamped in `fieldObservedAt`. `fleet list`
-adds a trailing `held: N behind a turn since HH:MM` column (local time, with `(U urgent)` when any are), and `--json`
+adds a trailing `held: N behind a turn since HH:MM` column (local time, with `(U urgent)` when any are, and `, may be looping` once the turn has been open 10 minutes), and `--json`
 carries it on the row. Host readers other than the dark shard reader ignore a member they lack.
 
 ### Screen and composer proof
