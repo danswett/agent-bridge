@@ -163,6 +163,10 @@ same head against today's main:
   skipped `quality-gate`, which GitHub counts as passing.
 Owner: LANE-CI R4, the one re-run owner, on merge-rule's stale refusal, only for a head whose last
 CI run is complete (so nothing is cancelled). Letting main's merge-rule do R1 itself is D6.
+Conditions (Eng Lead, D5): (a) before closing, check that the pull request is not the base of an
+open stacked layer; if it is, refresh only the stack's bottom. (b) Reopening drops any
+auto-merge arm, so LANE-CI R4 re-arms only with `--match-head-commit` at the same head, and only
+once the new run is green.
 
 ## 6. Slices (each under 520 lines, each with both reviewer families: CI and quality paths are sensitive)
 
@@ -187,7 +191,10 @@ CI run is complete (so nothing is cancelled). Letting main's merge-rule do R1 it
   exemption, fail closed, a day in shadow mode. Eng Lead: agreed; replaces the Nov 15 clause,
   so it goes to the owner once Fable also agrees. Fable: pending.
 - D4: no freshness exemption for `fixes-main`. Eng Lead: agreed. Fable: pending.
-- D5: refresh by close and reopen (C6 R1), by LANE-CI R4 only. Fable, Eng Lead and Quality.
+- D5: refresh by close and reopen (C6 R1), by LANE-CI R4 only. Eng Lead: agreed with C6's
+  conditions (a) and (b). Fable and Quality: pending.
+- B2 reuse rule: Eng Lead agreed as written (equal tested trees, checked only through the API).
+  It stays off until Quality R8 agrees in writing; Option 1 leaves it off.
 - D6: may main's merge-rule do R1 itself on a stale refusal? It starts a new run, not a re-run,
   but the standing rule says no script starts runs by itself. For the Chief.
 
