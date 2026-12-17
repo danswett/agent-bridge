@@ -621,6 +621,7 @@ export class SessionCard {
         const { inspector, wide } = this.layout();
         if ((wide && !inspector) || (!inspector && this.#tab !== 'delegates')) { this.openDelegate(this.#delegate); } else { this.closeDelegate(); }
       },
+      shown: () => this.#selected,
     });
 
     // Conversation / Delegates / Tools, where the inspector isn't a pane of its own (ui.md §6.3).
@@ -829,7 +830,8 @@ export class SessionCard {
       input: this.view,
       content: () => e.scroll.querySelectorAll('.response, .history-reply, .history-prompt, .history-tool, .user-message .bubble, .prompt-preview, .tool-line'),
       scroll: (fn) => this.collapse ? this.collapse.appScroll(fn) : fn(),
-      visible: () => this.viewing() && e.scroll.getClientRects().length > 0,
+      // A card not chosen has its view hidden: nothing to measure, so nothing laid out to learn so.
+      visible: () => this.#selected && this.viewing() && e.scroll.getClientRects().length > 0,
       canFollow: (revealed) => !this.#s?.question || (!revealed && (!this.#placed || (!this.#touches && !this.#pressing && !this.#hovering))),
       canDefer: () => !!this.historyStore && (!e.user.hidden || !e.prompt.hidden || !e.agentBlock.hidden),
       onFollow: () => this.update(this.#s),
@@ -989,9 +991,7 @@ export class SessionCard {
     // The main agent's own words only (ui.md §1 principle 3); a delegate's are on its own row.
     const voice = liveVoice(displayed);
     const response = currentReply(this.historyStore?.get(this.hostId, displayed.id), displayed);
-    if (this.#changed('response', response)) {
-      e.response.replaceChildren(renderMarkdown(response));
-    }
+    this.#drawResponse(response);
     e.response.hidden = !voice.response;
     e.truncated.hidden = !voice.responseTruncated;
     e.dropped.hidden = !voice.responseDropped;
@@ -1428,6 +1428,10 @@ export class SessionCard {
     this.element.classList.toggle('selected', selected);
     if (selected) { this.els.open.setAttribute('aria-current', 'true'); } else { this.els.open.removeAttribute('aria-current'); }
     this.view.hidden = !selected;
+    if (selected && this.#s) {
+      const s = this.#follow.shown ?? this.#s;
+      this.#drawResponse(currentReply(this.historyStore?.get(this.hostId, s.id), s));
+    }
     if (selected) {
       if (this.#fromRow) {
         this.#placed = false;
@@ -1755,6 +1759,13 @@ export class SessionCard {
     if (reveal?.view.isConnected) { reveal.view.scrollIntoView({ block: 'nearest', behavior: reveal.behavior }); }
   }
 
+  // Its words drawn only while its view shows (#7703 P12): a hidden card's reply streams in
+  // without being parsed, and is drawn as it stands when the view is chosen.
+  #drawResponse(response) {
+    if (!this.#selected) { return; }
+    if (this.#changed('response', response)) { this.els.response.replaceChildren(renderMarkdown(response)); }
+  }
+
   // A stored latest turn with questions supplies their order, including after reload. Only words
   // not in that record still need the live exchange below it.
   #syncStoredLatest() {
@@ -1764,7 +1775,7 @@ export class SessionCard {
     const focus = [e.userTime, e.promptAge, e.agentAge].map(holdTimeFocus);
     const voice = liveVoice(s);
     const response = currentReply(this.historyStore?.get(this.hostId, s.id), s);
-    if (this.#changed('response', response)) { e.response.replaceChildren(renderMarkdown(response)); }
+    this.#drawResponse(response);
     const recorded = (kind) => t?.parts.filter((p) => p.kind === kind && p.text).at(-1)?.text;
     e.user.hidden = !!t || !s.activity.userMessage || !!promptOrigin(s);
     e.prompt.hidden = !!t || !promptOrigin(s);

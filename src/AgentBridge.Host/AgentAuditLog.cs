@@ -55,6 +55,8 @@ public sealed partial class AgentAuditLog
     public const int MaxReason = 200;
     public const int MaxField = 256;
     public const int MaxChain = 16;
+    // How far back a clock may step and still append to the newest day file (#7814): at most the next UTC day's.
+    internal static readonly TimeSpan AheadTolerance = TimeSpan.FromDays(1);
 
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { DefaultIgnoreCondition = JsonIgnoreCondition.Never };
 
@@ -189,6 +191,12 @@ public sealed partial class AgentAuditLog
                 string[] faults = anchored ? new[] { Continuity(profile, false, log), Continuity(profile, true, log) } : [];
                 var fault = faults.Contains("coverage-break") ? "coverage-break" : faults.FirstOrDefault(f => f != "none") ?? "none";
                 var file = Path.Combine(folder, FileFor(now, launch));
+                // #7814: a clock once ahead across UTC midnight left tomorrow's file, and every audited action was refused until real
+                // time reached it. A newest day file no later than the day AheadTolerance from now takes the line instead, so the chain
+                // still runs in day order; one further ahead (a clock set back further) still refuses.
+                if (Files(folder, launch).LastOrDefault() is { } newest && StringComparer.Ordinal.Compare(newest, file) > 0
+                    && StringComparer.Ordinal.Compare(Path.GetFileName(newest), FileFor(now + AheadTolerance, launch)) <= 0)
+                { file = newest; }
                 if (!File.Exists(file) && Path.GetFileName(file) == expected?.Tail) { throw new IOException("missing audit evidence must not be recreated"); }
                 if (Files(folder, launch).Any(f => StringComparer.Ordinal.Compare(f, file) > 0)) { throw new IOException("the agent audit clock moved backwards"); }
                 var length = File.Exists(file) ? new FileInfo(file).Length : 0;

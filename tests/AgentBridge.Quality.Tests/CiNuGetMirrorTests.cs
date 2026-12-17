@@ -52,6 +52,11 @@ public class CiNuGetMirrorTests
         Assert.Contains("'--configfile', $env:NUGET_MIRROR_CONFIG", Scalar(tools, "run"));
     }
 
+    // A gate builds only to explain a failure, so its mirror step waits for one too.
+    static string MirrorIf(string job) => job is "quality-gate" or "app-gate"
+        ? "contains(needs.*.result, 'failure') && runner.environment == 'self-hosted'"
+        : "runner.environment == 'self-hosted'";
+
     [Fact]
     public void Only_a_self_hosted_plan_product_app_or_light_dotnet_step_reads_the_runners_mirror_and_it_writes_the_tested_config()
     {
@@ -60,10 +65,10 @@ public class CiNuGetMirrorTests
             .Where(s => (Scalar(s.Step, "run") ?? "").Contains("AGENT_BRIDGE_NUGET_SOURCE", StringComparison.Ordinal))
             .ToList();
 
-        Assert.Equal(["app", "app-pack", "light-dotnet", "plan", "product", "product-complete"], readers.Select(r => r.Job).Order(StringComparer.Ordinal));
-        foreach (var (_, step) in readers)
+        Assert.Equal(["app", "app-gate", "app-pack", "light-dotnet", "plan", "product", "product-complete", "quality-gate"], readers.Select(r => r.Job).Order(StringComparer.Ordinal));
+        foreach (var (job, step) in readers)
         {
-            Assert.Equal("runner.environment == 'self-hosted'", Scalar(step, "if"));
+            Assert.Equal(MirrorIf(job!), Scalar(step, "if"));
             Assert.Contains("nuget-mirror-config --mode ab-ci", Scalar(step, "run"), StringComparison.Ordinal);
         }
     }
@@ -74,17 +79,18 @@ public class CiNuGetMirrorTests
     [InlineData("ci.yml", "app")]
     [InlineData("ci.yml", "plan")]
     [InlineData("ci.yml", "product-complete")]
+    [InlineData("ci.yml", "quality-gate")]
     [InlineData("merge-rule.yml", "backstop")]
     public void Mirror_generation_bootstraps_without_packages_and_refuses_before_exporting_restore_settings(string file, string name)
     {
         var steps = Steps((YamlMappingNode)Jobs(file).Children[new YamlScalarNode(name)]);
         var mirror = Assert.Single(steps, s => (Scalar(s, "run") ?? "").Contains("AGENT_BRIDGE_NUGET_SOURCE", StringComparison.Ordinal));
         var run = Scalar(mirror, "run")!;
-        Assert.Equal("runner.environment == 'self-hosted'", Scalar(mirror, "if"));
+        Assert.Equal(MirrorIf(name), Scalar(mirror, "if"));
         Assert.Equal("pwsh", Scalar(mirror, "shell"));
         Assert.Null(Scalar(mirror, "continue-on-error"));
         Assert.Contains("[guid]::NewGuid()", run);
-        var buildFlags = name is "plan" or "backstop" ? " --disable-build-servers" : "";
+        var buildFlags = name is "plan" or "backstop" or "quality-gate" ? " --disable-build-servers" : "";
         Assert.Contains($"dotnet run --project tools/AgentBridge.QualityBootstrap -c Release{buildFlags} -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg", run);
         Assert.DoesNotContain("$env:AGENT_BRIDGE_NUGET_SOURCE", run);
         Assert.Contains("if ($LASTEXITCODE) { exit $LASTEXITCODE }", run);
@@ -106,6 +112,7 @@ public class CiNuGetMirrorTests
     [InlineData("ci.yml", "app")]
     [InlineData("ci.yml", "plan")]
     [InlineData("ci.yml", "product-complete")]
+    [InlineData("ci.yml", "quality-gate")]
     [InlineData("merge-rule.yml", "backstop")]
     [Trait("Category", "Process")]
     public async Task A_native_refusal_fails_the_actual_mirror_step_without_exporting_settings(string file, string name)
