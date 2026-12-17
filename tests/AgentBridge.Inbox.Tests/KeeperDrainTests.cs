@@ -146,6 +146,8 @@ public sealed class KeeperDrainTests : IDisposable
         held.SetResult(new(Outcome.Admitted, "native"));
         await pass.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal([a, urgent, normal], runtime.Order);
+        Assert.Equal([urgent], runtime.Steered); // steered into t1, never also sent
+        Assert.Equal(0, runtime.Sends(urgent));
     }
 
     [Fact]
@@ -604,7 +606,13 @@ public sealed class KeeperDrainTests : IDisposable
         public Task<AdapterResult> QueryOutcomeAsync(Guid id, CancellationToken ct) => !Query ? Task.FromResult(new AdapterResult(Outcome.Unknown))
             : Interlocked.Decrement(ref FailQueries) >= 0 ? Task.FromException<AdapterResult>(new IOException("runtime query failed"))
             : Task.FromResult(Sends(id) == 0 ? new AdapterResult(Outcome.Evidence, ProvenNoEffect: true) : new AdapterResult(Outcome.Unknown));
-        public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => throw new NotSupportedException();
+        // Every cap is declared and the turn is t1, so the host steers urgent mail (contract §5a): taken into the turn, in Order with the rest.
+        public readonly List<Guid> Steered = [];
+        public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct)
+        {
+            lock (sends) { Steered.Add(e.Fields.OperationId); Order.Add(e.Fields.OperationId); }
+            return Task.FromResult(new AdapterResult(Outcome.Admitted, e.Fields.ExpectedTurnId, State: S.ProviderAdmitted));
+        }
         public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct)
         {
             lock (sends) { Cancels.Add(id); }

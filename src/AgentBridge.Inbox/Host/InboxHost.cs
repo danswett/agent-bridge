@@ -30,6 +30,8 @@ public sealed class InboxHost : IDisposable
     public const string Updating = "pending: host-updating", Overdue = "pending: host-updating-overdue", Held = "held: ";
     public const int MaxNoEffectRetries = 3;
     public static readonly TimeSpan CancelWait = TimeSpan.FromSeconds(60);
+    // Normal mail this old is steered like urgent mail (contract §5a, owner decision): nothing waits on a turn held open by background agents.
+    public static readonly TimeSpan SteerAfter = TimeSpan.FromMinutes(2);
 
     readonly InboxStore store;
     readonly string account;
@@ -167,7 +169,7 @@ public sealed class InboxHost : IDisposable
         }
         Fault?.Invoke("after-claim");
         AdapterResult result;
-        try { result = answer ? await adapter.AnswerAsync(f.QuestionId!.Value, env, ct) : cancel ? await Cancel(f, n, ct) : await adapter.SendAsync(env, ct); }
+        try { result = answer ? await adapter.AnswerAsync(f.QuestionId!.Value, env, ct) : cancel ? await Cancel(f, n, ct) : await Deliver(env, n, ct); }
         catch (Exception error) when (error is not OutOfMemoryException) { result = new(Outcome.Unknown, Reason: "outcome-unknown:" + error.GetType().Name); }
         Fault?.Invoke("after-call");
         var next = result switch
@@ -182,6 +184,22 @@ public sealed class InboxHost : IDisposable
             _ => r.Uncertain(result.Reason ?? "outcome-unknown:" + result.Outcome),
         };
         return Settle(operationId, revision + 1, next, result.ProvenNoEffect);
+    }
+
+    // Contract §5a, decided at dispatch from the adapter's phase: in a Working turn, urgent mail, the owner's, and mail older than SteerAfter
+    // are steered into that turn (the keeper naming the turn it read); otherwise, and after a steer proven to have had no effect (the turn
+    // ended, the minute limit, the runtime declined), it is sent. An unknown steer is never sent again: the journal answers the retry.
+    async Task<AdapterResult> Deliver(Envelope env, Negotiation n, CancellationToken ct)
+    {
+        var f = env.Fields;
+        if (n.Snapshot is { Phase: TurnPhase.Working, TurnId: { } turn } && n.Capabilities.Allows(Cap.Steer)
+            && (f.Class == MessageClass.Urgent || env.Origin.Kind == OriginKind.Person || clock() - f.CreatedAt >= SteerAfter))
+        {
+            var steer = Envelope.Create(f with { Verb = Verb.Steer, ExpectedTurnId = turn, ExpectedOwnerRevision = 0 }, env.Origin);
+            var steered = await adapter.SteerAsync(steer, ct);
+            if (steered is not { ProvenNoEffect: true, Outcome: Outcome.Stale or Outcome.Refused or Outcome.Unsupported }) { return steered; }
+        }
+        return await adapter.SendAsync(env, ct);
     }
 
     // FABLE step 7: the scope is the adapter's declared one (ACP's session/cancel is session-scoped). The wait for the turn's end is bounded, so

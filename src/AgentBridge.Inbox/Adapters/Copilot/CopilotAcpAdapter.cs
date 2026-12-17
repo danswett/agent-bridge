@@ -10,7 +10,8 @@ namespace AgentBridge.Inbox.Adapters.Copilot;
 // §5/§8 Copilot over ACP (`copilot --acp`). ACP v1 runs one session/prompt per session at a time: a turn ends only when the agent answers
 // the prompt with a stopReason, and only then may the client prompt again (https://agentclientprotocol.com/protocol/v1/prompt-turn).
 // So a send during a turn is held in this adapter's FIFO, never refused or typed, and becomes the next session/prompt. The exception is when the
-// agent's initialize advertised _meta.steering: urgent mail at once, and normal mail held HoldBound, go into the running turn with _session/steering (SteerUrgent).
+// agent's initialize advertised _meta.steering: the keeper then steers urgent and owner mail into the running turn (SteerAsync, contract §5a),
+// and mail held here HoldBound (or an agent's urgent mail held past the minute limit) is steered too, both with _session/steering (SteerUrgent).
 // resume: a session to load (ACP session/load) rather than one to start; see ResumeFailure.
 // forms: offer elicitation forms (clientCapabilities.elicitation.form), which is what makes Copilot give its model ask_user; each
 // elicitation/create is then an open question, answered with its fields. Off, the agent has no ask_user and never sends one.
@@ -27,8 +28,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     readonly TimeProvider clock = time ?? TimeProvider.System;
     // At most one urgent steer a minute per session, as the typed path limits urgent steers: an injected message lands mid-work.
     public static readonly TimeSpan SteerEvery = TimeSpan.FromMinutes(1);
-    // Normal mail held this long behind a running turn is steered into it too, so nothing waits on a turn held open by background agents.
-    public static readonly TimeSpan HoldBound = TimeSpan.FromSeconds(90);
+    // Normal mail held this long behind a running turn is steered into it too, so nothing waits on a turn held open by background agents
+    // (ACP cannot tell such a turn from a main agent at work, so this adapter never states Background).
+    public static readonly TimeSpan HoldBound = TimeSpan.FromMinutes(2);
     long? steeredAt, steerWake;
     const string OnePrompt = "acp:one-prompt-per-turn";
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
@@ -41,6 +43,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         [Cap.Questions] = new(Support.Qualified, "acp:request-permission-and-elicitation-form"), [Cap.Answer] = new(Support.Qualified, "acp:offered-options-or-form-fields"),
         [Cap.AnswerResolution] = new(Support.Qualified, "acp:tool-call-update-after-response"),
     }, MaxInputBytes);
+    // With _meta.steering: a steer into the named open turn. The CLI echoes nothing steered, so it proves provider admission only.
+    Capabilities Caps() => !Steers ? Declared : Declared with
+    { Declared = new Dictionary<Cap, Capability>(Declared.Declared) { [Cap.Steer] = new(Support.Qualified, "acp:_session/steering:provider-admitted-only") } };
     // Turn-content session/update variants (prompt-turn#session-updates); command, mode, config, info and usage updates may come outside any turn.
     static readonly HashSet<string> TurnContent = ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"];
     // Only identity, progress and result outlive submission: the payload is dropped once its prompt write was attempted or it was withdrawn.
@@ -53,7 +58,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
         // For steering held mail: its class and sender, when it was held, and whether a steer was already tried (never twice).
-        public bool Urgent, Person, Tried;
+        // Direct: handed in by SteerAsync, so a declined steer goes back to the keeper (which sends it) rather than into the FIFO.
+        public bool Urgent, Person, Tried, Direct;
         public long HeldAt;
         // The caller's token: a steer not taken goes back to the FIFO only if it was not cancelled meanwhile, and its withdrawal is re-armed.
         public CancellationToken Cancel;
@@ -161,37 +167,19 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 catch (Exception e) when (e is not OutOfMemoryException) { failure = $"acp:load-failed: {e.GetType().Name}: {e.Message}"; }
             }
             lock (gate) { if (failure is null) { sessionId = resume; } else { resumeFailure = failure; } Emit("negotiated", null, null); }
-            return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
+            return new(Caps(), RuntimeEpoch, new(null, new HashSet<Guid>()));
         }
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
         lock (gate) { sessionId = session.GetProperty("sessionId").GetString(); Emit("negotiated", null, null); }
-        return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
+        return new(Caps(), RuntimeEpoch, new(null, new HashSet<Guid>()));
     }
     // Admitted only once session/prompt is written; until then the envelope waits in the FIFO and a caller cancel withdraws it without effect.
     public Task<AdapterResult> SendAsync(Envelope envelope, CancellationToken ct)
     {
-        var f = envelope.Fields;
-        if (f.Payload.Length > MaxInputBytes) { return Done(Outcome.Unsupported, "unsupported:max-input-bytes"); }
-        // A reply with attachments (InboxPrompt) names the host's staged files; any other payload is the prompt's text.
-        var body = f.ContentType != InboxPrompt.ContentType ? new InboxPromptBody(Encoding.UTF8.GetString(f.Payload.Span), [])
-            : InboxPrompt.Decode(f.Payload.Span);
-        if (body is null) { return Done(Outcome.Unsupported, "unsupported:prompt-body"); }
         Op op;
         lock (gate)
         {
-            if (ops.TryGetValue(f.OperationId, out var old)) { return old.Key.Fingerprint == envelope.Fingerprint ? old.Admission.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
-            if (lost || sessionId is null) { return Done(Outcome.Refused, lost ? "acp:transport-closed" : "acp:not-negotiated"); }
-            // At the cap a settled identity makes room; unsettled work is never evicted, so new work is refused without effect instead.
-            if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
-            if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
-            // A person's (the owner's) mail is never limited (steering contract V2-5) and does not use up an agent's minute.
-            ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, body)
-            { Urgent = f.Class == MessageClass.Urgent, Person = envelope.Origin.Kind == OriginKind.Person, HeldAt = clock.GetTimestamp(), Cancel = ct };
-            if (op.Urgent && CanSteer(out var running) && Due(op) <= TimeSpan.Zero)
-            {
-                Steer(op, running);
-                return op.Admission.Task;
-            }
+            if (Take(envelope, ct, out op) is { } refused) { return refused; }
             held.Add(op);
             ArmSteer();
         }
@@ -205,6 +193,26 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         if (!op.Cancel.CanBeCanceled) { return; }
         var withdrawal = op.Cancel.Register(() => Withdraw(op, "withdrawn-before-prompt"));
         lock (gate) { if (held.Contains(op)) { op.Withdrawal = withdrawal; } else { withdrawal.Unregister(); } }
+    }
+    // Under gate: the op for this envelope, or why none is taken: a retry of a known id gets its first attempt's result.
+    Task<AdapterResult>? Take(Envelope envelope, CancellationToken cancel, out Op op)
+    {
+        op = null!;
+        var f = envelope.Fields;
+        if (f.Payload.Length > MaxInputBytes) { return Done(Outcome.Unsupported, "unsupported:max-input-bytes"); }
+        // A reply with attachments (InboxPrompt) names the host's staged files; any other payload is the prompt's text.
+        var body = f.ContentType != InboxPrompt.ContentType ? new InboxPromptBody(Encoding.UTF8.GetString(f.Payload.Span), [])
+            : InboxPrompt.Decode(f.Payload.Span);
+        if (body is null) { return Done(Outcome.Unsupported, "unsupported:prompt-body"); }
+        if (ops.TryGetValue(f.OperationId, out var old)) { return old.Key.Fingerprint == envelope.Fingerprint ? old.Admission.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
+        if (lost || sessionId is null) { return Done(Outcome.Refused, lost ? "acp:transport-closed" : "acp:not-negotiated"); }
+        // At the cap a settled identity makes room; unsettled work is never evicted, so new work is refused without effect instead.
+        if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
+        if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
+        // A person's (the owner's) mail is never limited (steering contract V2-5) and does not use up an agent's minute.
+        ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, body)
+        { Urgent = f.Class == MessageClass.Urgent, Person = envelope.Origin.Kind == OriginKind.Person, HeldAt = clock.GetTimestamp(), Cancel = cancel };
+        return null;
     }
     // Under gate: how long a held op still waits before it may be steered into a running turn. Urgent mail goes at once and normal mail once
     // held HoldBound; an agent's steer also waits out the minute since the last one (a person's is never limited).
@@ -287,7 +295,24 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
-    public Task<AdapterResult> SteerAsync(Envelope envelope, CancellationToken ct) => Done(Outcome.Unsupported, Capabilities.Unsupported(Cap.Steer));
+    // Contract §5a: the keeper's steer into the turn it names, and only that one. A turn no longer open, or being cancelled, is stale:turn; an
+    // agent's second steer within SteerEvery is limited (a person's never is); a steer the CLI declines (the turn just ended) or refuses is
+    // proven no effect and goes back to the keeper, which then sends it. None of these takes the op, so the keeper's SendAsync of the same id
+    // starts afresh. Admission never waits on the caller's token: once written, a steer cannot be withdrawn.
+    public Task<AdapterResult> SteerAsync(Envelope envelope, CancellationToken ct)
+    {
+        lock (gate)
+        {
+            if (ops.TryGetValue(envelope.Fields.OperationId, out var known)) { return known.Key.Fingerprint == envelope.Fingerprint ? known.Admission.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
+            if (!Steers) { return Done(Outcome.Unsupported, OnePrompt); }
+            if (!CanSteer(out var running) || running.Id != envelope.Fields.ExpectedTurnId) { return Done(Outcome.Stale, "stale:turn"); }
+            if (envelope.Origin.Kind != OriginKind.Person && steeredAt is { } at && clock.GetElapsedTime(at) < SteerEvery) { return Done(Outcome.Refused, "limited"); }
+            if (Take(envelope, default, out var op) is { } refused) { return refused; }
+            op.Direct = true;
+            Steer(op, running);
+            return op.Admission.Task;
+        }
+    }
     // Urgent mail during a running turn: _session/steering adds it to that turn without cancelling it (a background agent keeps running, a
     // foreground tool is moved to the background). "injected" is provider admission on that turn. The CLI never echoes steered text, so no turn
     // content is correlated to it: it stays provider-admitted, never claimed ingested or processed (§ Copilot steer). Any other answer
@@ -315,8 +340,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         {
             if (outcome != "injected")
             {
-                // Mail cancelled while its steer was answered is withdrawn, never sent as a prompt (its withdrawal was off while it was out of the FIFO).
-                refused = lost ? "acp:transport-closed" : op.Cancel.IsCancellationRequested ? "withdrawn-before-prompt" : null;
+                // Mail cancelled while its steer was answered is withdrawn, never sent as a prompt (its withdrawal was off while it was out of the FIFO);
+                // the keeper's own steer is never held: declined, it goes back to the keeper.
+                refused = lost ? "acp:transport-closed" : op.Direct ? "acp:steer-declined:" + (outcome ?? "error")
+                    : op.Cancel.IsCancellationRequested ? "withdrawn-before-prompt" : null;
                 if (refused is not null) { op.Prompt = null; ops.Remove(op.Key.Id); }
                 else { held.Add(op); }
             }

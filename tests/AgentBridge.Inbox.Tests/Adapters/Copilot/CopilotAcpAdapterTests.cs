@@ -257,13 +257,47 @@ public sealed class CopilotAcpAdapterTests
         await Prompted("now");
         Assert.Equal(Outcome.Admitted, (await sent.WaitAsync(HangGuard)).Outcome);
     }
+    // Contract §5a: the keeper's steer names the turn it read. With steering advertised Cap.Steer is declared; a steer into that turn is
+    // provider-admitted on it, any other turn is stale, an agent's second inside the minute is limited (the owner's never is), and one the CLI
+    // declines is proven no effect and not taken, so the keeper's send of the same id becomes the next prompt.
+    [Fact]
+    public async Task The_keepers_steer_goes_into_the_named_turn_and_is_otherwise_refused_without_effect()
+    {
+        var n = await Ready(meta: Steering);
+        Assert.Equal((Support.Qualified, "acp:_session/steering:provider-admitted-only"), (n.Capabilities.Declared[Cap.Steer].Level, n.Capabilities.Declared[Cap.Steer].Reason));
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var turn = (await adapter.NegotiateAsync(default)).Snapshot.TurnId!;
+        Assert.Equal((Outcome.Stale, true), await adapter.SteerAsync(Steer("other", "acp-turn-9"), default) is var s ? (s.Outcome, s.ProvenNoEffect) : default);
+        var a = Steer("a", turn);
+        var steered = adapter.SteerAsync(a, default);
+        await Steered("a");
+        Assert.Equal((Outcome.Admitted, S.ProviderAdmitted, turn), await steered.WaitAsync(HangGuard) is var r ? (r.Outcome, r.State, r.NativeId) : default);
+        Assert.Same(steered, adapter.SteerAsync(a, default));
+        Assert.Equal((Outcome.Refused, "limited", true), await adapter.SteerAsync(Steer("b", turn), default) is var l ? (l.Outcome, l.Reason, l.ProvenNoEffect) : default);
+        var owner = Steer("owner", turn, OriginKind.Person);
+        var declined = adapter.SteerAsync(owner, default);
+        await Steered("owner", "promptRequired");
+        Assert.Equal((Outcome.Refused, true), await declined.WaitAsync(HangGuard) is var d ? (d.Outcome, d.ProvenNoEffect) : default);
+        Assert.True(await agent.Silent());
+        var sent = adapter.SendAsync(Envelope.Create(owner.Fields with { Verb = Verb.Append, ExpectedTurnId = null }, owner.Origin), default);
+        await Steered("owner", "promptRequired"); // held urgent mail is steered once more by the adapter, then waits as the next prompt
+        Assert.True(await agent.Silent() && !sent.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("owner");
+        Assert.Equal(Outcome.Admitted, (await sent.WaitAsync(HangGuard)).Outcome);
+    }
+    static Envelope Steer(string text, string turn, OriginKind from = OriginKind.Agent) => Urgent(text, from) is var e
+        ? Envelope.Create(e.Fields with { Verb = Verb.Steer, ExpectedTurnId = turn, ExpectedOwnerRevision = 0 }, e.Origin) : null!;
     // Without the agent's steering advertisement, or with no turn running, urgent mail is a prompt like any other.
     [Fact]
     public async Task Urgent_mail_is_never_steered_unless_advertised_and_a_turn_runs()
     {
-        await Ready();
+        Assert.False((await Ready()).Capabilities.Allows(Cap.Steer));
         await adapter.SendAsync(Env("first"), default);
         var first = await Prompted("first");
+        var turn = (await adapter.NegotiateAsync(default)).Snapshot.TurnId!;
+        Assert.Equal((Outcome.Unsupported, true), await adapter.SteerAsync(Steer("x", turn), default) is var u ? (u.Outcome, u.ProvenNoEffect) : default);
         var held = adapter.SendAsync(Urgent("held"), default);
         Assert.True(await agent.Silent() && !held.IsCompleted);
         agent.Reply(first, """{"stopReason":"end_turn"}""");
@@ -307,7 +341,7 @@ public sealed class CopilotAcpAdapterTests
         await Steered("b");
         Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await b.WaitAsync(HangGuard) is var r ? (r.Outcome, r.State) : default);
         var c = adapter.SendAsync(Env("c"), default);
-        var bound = await clock.Pending(CopilotAcpAdapter.HoldBound);
+        var bound = await clock.Pending(CopilotAcpAdapter.HoldBound, latest: true);
         Assert.True(await agent.Silent() && !c.IsCompleted);
         time.Add(CopilotAcpAdapter.HoldBound);
         bound.SetResult();
@@ -834,11 +868,12 @@ public sealed class CopilotAcpAdapterTests
             lock (waits) { waits.Add((delay, done)); }
             return done.Task;
         }
-        public async Task<TaskCompletionSource> Pending(TimeSpan delay)
+        // latest: the newest such wait (HoldBound and StallAfter are both two minutes; a turn's stall wait is armed first).
+        public async Task<TaskCompletionSource> Pending(TimeSpan delay, bool latest = false)
         {
             for (var until = DateTime.UtcNow + HangGuard; DateTime.UtcNow < until; await Task.Delay(5))
             {
-                lock (waits) { if (waits.FirstOrDefault(w => w.Delay == delay && !w.Done.Task.IsCompleted) is { Done: { } done }) { return done; } }
+                lock (waits) { if (waits.Where(w => w.Delay == delay && !w.Done.Task.IsCompleted) is var open && (latest ? open.LastOrDefault() : open.FirstOrDefault()) is { Done: { } done }) { return done; } }
             }
             throw new TimeoutException($"no {delay} wait");
         }
