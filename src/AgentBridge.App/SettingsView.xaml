@@ -460,6 +460,9 @@
                     <ToggleSwitch Header="Include pre-releases in updates" AutomationProperties.AutomationId="Prereleases" IsOn="{x:Bind ViewModel.Prereleases, Mode=TwoWay}" />
                     <ToggleSwitch Header="Download updates automatically" AutomationProperties.AutomationId="AutoUpdate" IsOn="{x:Bind ViewModel.AutoUpdate, Mode=TwoWay}" />
                     <TextBlock Style="{StaticResource AbSecondaryText}" Text="Checked every half hour, and downloaded in the background." />
+                    <!-- C6 (#7820): only a person turns slot installs on or off. -->
+                    <ToggleSwitch Header="Install updates beside running sessions" AutomationProperties.AutomationId="SlotInstalls" IsOn="{x:Bind ViewModel.SlotInstalls, Mode=TwoWay}" />
+                    <TextBlock Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap" Text="Updates install into a new folder, so running hosts and headless sessions keep running and move over when they next start." />
                     <!-- Per machine and profile (#689 6674007815; Product's names and hints, 6674016765). -->
                     <!-- Headed as the toggles above are, a group's gap below them (Creative, 6675195544). -->
                     <RadioButtons

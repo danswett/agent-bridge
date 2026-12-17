@@ -21,6 +21,7 @@ import { accountStore } from './signin.js';
 const REPLY = '';
 
 export const CANCELLED = 'cancelled';
+export const QUEUED_RECHECK_MS = 60 * 60 * 1000;
 
 export class ReplyService extends AnswerService {
   #current;
@@ -166,6 +167,20 @@ export class ReplyService extends AnswerService {
     const entry = this.get(hostId, sessionId);
     return this.#state && entry?.state === 'failed'
       ? this.submit({ hostId, sessionId, ...entry.answer }) : super.resend(hostId, sessionId, REPLY);
+  }
+
+  // The host sends no word when a queued reply types, so each change of the session's status
+  // asks again what became of it, as the Windows app does (#8066): the same request and words,
+  // which the host answers with its current outcome and never types twice. Only a session
+  // queue's, for an hour from the first send; an inbox's queued is final. Queued again, busy,
+  // an error or no answer change nothing.
+  recheck(hostId, sessionId) {
+    return super.askAgain(hostId, sessionId, REPLY, {
+      withinMs: QUEUED_RECHECK_MS,
+      holds: (e) => e.outcome === 'queued' && !e.reason?.startsWith('inbox:'),
+      takes: (r) => !!r?.outcome && r.outcome !== 'queued' && r.outcome !== 'busy',
+      ask: (client, data) => client.reply({ id: data.id, request: data.request, text: data.text }),
+    });
   }
 
   // Whether the session's reply is still sending its files, and so can be cancelled.

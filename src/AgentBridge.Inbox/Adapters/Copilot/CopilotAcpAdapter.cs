@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Inbox.Contract;
+using AgentBridge.Inbox.Keeper;
 using static AgentBridge.Inbox.Contract.ReceiptState;
 
 namespace AgentBridge.Inbox.Adapters.Copilot;
@@ -36,6 +37,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public InboxPromptBody? Prompt = prompt;
         // The caller's withdrawal while held; released (never waited on, as its callback takes the gate) once the op leaves the FIFO.
         public CancellationTokenRegistration Withdrawal;
+        public bool Urgent;
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
     }
@@ -73,6 +75,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     Turn? current, writing; // writing: its prompt write has started; current: written, awaiting its stopReason
     bool early, quiesced, lost; // early: turn content arrived for `writing` before its write completed
     long cursor, turns;
+    DateTimeOffset since; // when `current`'s prompt was written
+    public Func<DateTimeOffset> Clock { get; init; } = () => DateTimeOffset.UtcNow;
+    // The turn every next prompt waits on (one prompt per turn): its id, when its prompt was written, and how many prompts are held behind
+    // it. Null between turns. A turn that never ends (an agent looping, a lost response) holds them all, so the keeper watches this (KeeperWatch).
+    public (string Turn, DateTimeOffset Since, int Held)? Running { get { lock (gate) { return current is { } t ? (t.Id, since, held.Count) : null; } } }
+    // The same, with how many held prompts are urgent: what the keeper reports to its host (KeeperTurnReport).
+    public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, since, held.Count, held.Count(o => o.Urgent)) : null; } } }
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public bool CanLoadSession { get; private set; }
     // promptCapabilities.image from initialize: whether an attached image may go inline rather than as a link to its staged copy.
@@ -150,7 +159,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             // At the cap a settled identity makes room; unsettled work is never evicted, so new work is refused without effect instead.
             if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
-            held.Add(ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, body));
+            held.Add(ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, body) { Urgent = f.Class == MessageClass.Urgent });
         }
         if (ct.CanBeCanceled)
         {
@@ -290,7 +299,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         // Turn content counts only from the start of this prompt's write, and only once the write succeeded.
         lock (gate)
         {
-            (current, writing, turn.Op.Now.State) = (turn, null, early ? RuntimeIngested : ProviderAdmitted);
+            (current, writing, turn.Op.Now.State, since) = (turn, null, early ? RuntimeIngested : ProviderAdmitted, Clock());
             Emit("turn-start", turn, ProviderAdmitted); if (early) { Emit("ingested", turn, RuntimeIngested); }
         }
         turn.Op.Admission.TrySetResult(new(Outcome.Admitted, turn.Id, State: ProviderAdmitted));

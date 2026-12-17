@@ -164,7 +164,8 @@ public sealed partial class SettingsViewModel : Observable
     {
         LinkState.Connected => $"Running (pid {Status?.ProcessId}, since {Status?.StartedAt.ToLocalTime():g})"
             + (Status?.PathWarning is { } warning ? $" - {warning}" : "")
-            + (Status?.SenderCustody is { } custody ? $" - {custody}" : ""),
+            + (Status?.SenderCustody is { } custody ? $" - {custody}" : "")
+            + (Status?.InboxStore is { } inbox ? $" - {inbox}" : ""),
         LinkState.Refused => $"The host refused this app: {host.StateDetail}",
         LinkState.NotRunning => manager.HostInstalled ? "Not running" : "Not installed beside the app",
         _ => host.StateDetail is { } d ? $"Connecting… ({d})" : "Connecting…",
@@ -701,6 +702,19 @@ public sealed partial class SettingsViewModel : Observable
         }
     }
     public bool AutoUpdate { get => prefs().AutoUpdate; set { if (value != AutoUpdate) { Save(prefs() with { AutoUpdate = value }); } } }
+    // Install updates beside running sessions (C6, #7820): only a person turns it on or off. On restarts nothing; off
+    // restarts the hosts onto current. A refusal (an agent, an install under way) is shown as any other.
+    public bool SlotInstalls
+    {
+        get { try { return manager.SlotsOn; } catch (Exception) { return false; } }
+        set { if (value != SlotInstalls) { _ = RunAsync(value ? () => manager.ActivateSlotsAsync() : TurnSlotsOffAsync); } }
+    }
+    async Task TurnSlotsOffAsync()
+    {
+        var (_, notRestarted) = await manager.DeactivateSlotsAsync();
+        if (notRestarted.Count > 0)
+        { throw new InvalidOperationException($"Updates now replace the installed app, but a host was not restarted; it moves at its next restart: {string.Join("; ", notRestarted)}"); }
+    }
     public bool AutoSendCrashReports { get => prefs().AutoSendCrashReports; set { if (value != AutoSendCrashReports) { Save(prefs() with { AutoSendCrashReports = value }); } } }
     // When an update is ready (#689, 6674007815; Product's names, 6674016765): the options in the
     // order Settings lists them, Restart to update first. Kept for this machine and profile; the

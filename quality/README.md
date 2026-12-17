@@ -230,6 +230,10 @@ progress pushes often. So a push to a draft PR runs, in CI:
   `Network` or `HomeAssistantIntegration` tests);
 - the catalog check (the plan job);
 - the silent-revert guard (#4465), a warning-only step of that job;
+- once the PR is ready (never on a draft or a main push), the merge rule's static rules in that job
+  (`merge-rule-static`): `size_cap` on merge-rule's own facts (main's current `quality/merge-rule.yml`
+  and GitHub's compare of main...head), which fails the job with merge-rule's own text, and
+  `outcome_guard`, a warning only, since the description can satisfy it (a failed read warns too);
 - the machine-name scan (`machine-name-scan`, Chief rule Dec 15), a step of that job on every pull request and main
   push: a line the change adds that names a fleet machine (MachineNameScanTests' and NeutralMachineNameTests' rules)
   fails the plan with its file:line, in about a minute;
@@ -1988,6 +1992,17 @@ post-receipt --pr <N> --head <40-lowercase-hex> --comment-url <PR-comment-URL>
 network access. It records approved evidence, not review or merge authorization.
 Effects are never retried automatically; a transport failure is unconfirmed.
 Failed token revocation fails the command even when posting succeeded.
+
+After a stack rebase (GitHub's "Rebase stack" or an auto-retarget), `post-receipt --pr <N>
+--head <new-head> --carry-from <old-head> --old-base <old-parent-head> --new-base <new-base>
+[--git-dir <clone>]` carries a layer's receipts when its own diff is byte-identical: the
+verbatim `git patch-id` of old-base..old-head must equal new-base..new-head, both bases
+must be ancestors of their heads, and the PR's base must be the new base now. It then
+re-posts the newest poster receipt in each context from the old head on the new head,
+with the same comment link and " (carried from <old8>)" appended. It refuses, and posts
+nothing, when any carried receipt is not success, links another PR, or the new head
+already has a poster's receipt. Any change to the layer's own diff needs fresh reads.
+Merge-rule and arm-check stay exact-head: they read the carried statuses like any other.
 The PowerShell publisher and its script tests are retired. CI's `post-receipt`
 suite runs `ReceiptCommandTests` and `ReceiptWorkflowTests` with fake HTTP and a
 throwaway key; it never publishes receipts or reads an authorized host's key.

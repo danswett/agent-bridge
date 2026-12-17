@@ -95,7 +95,7 @@ public sealed class ProductTestRetryTests : IDisposable
         Assert.Contains("https://github.com/danswett/agent-bridge/issues/3191", File.ReadAllText(Summary));
         Assert.Contains(System.Net.WebUtility.HtmlEncode(Failed.Name), File.ReadAllText(Summary));
         Assert.Contains("original failed TRX retained", File.ReadAllText(Summary));
-        Assert.Equal("Failed", ProductTrx.Read(Results).First().Outcome);
+        Assert.Equal("Failed", ProductTrx.Read(Results).Single(c => c.Assembly == Failed.Assembly && c.Name == Failed.Name).Outcome);
     }
     [Theory]
     [InlineData("green", 0, 1)]

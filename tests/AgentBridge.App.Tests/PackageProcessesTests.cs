@@ -50,6 +50,18 @@ public sealed class PackageProcessesTests
     }
 
     [Fact]
+    public void Startup_files_wait_for_a_host_that_holds_state_or_its_launcher_but_not_for_a_client_or_an_app()
+    {
+        var install = Path.GetDirectoryName(Root)!;
+        Assert.Null(PackageProcesses.StateHolder(install, [Process(1, "agent-bridge-host", "status"), Process(2, "AgentBridge", "--profile work")]));
+        Assert.Contains("host (pid 3) runs from this installation", PackageProcesses.StateHolder(install, [Process(3, "agent-bridge-host")]), StringComparison.Ordinal);
+        Assert.Contains("launcher (pid 4)", PackageProcesses.StateHolder(install, [Process(4, "agent-bridge-hostw")]), StringComparison.Ordinal);
+        Assert.Contains("cannot be looked at", PackageProcesses.StateHolder(install, [new(5, "agent-bridge-host", null, null)]), StringComparison.Ordinal);
+        var elsewhere = Path.Combine(Path.GetTempPath(), "another-install", "agent-bridge-host.exe");
+        Assert.Null(PackageProcesses.StateHolder(install, [Process(6, "agent-bridge-host") with { Image = elsewhere }]));
+    }
+
+    [Fact]
     public void A_host_that_cannot_be_looked_at_joins_the_update_only_once_its_own_pipe_proves_it()
     {
         var hidden = new PackageProcesses.Observed(35080, "agent-bridge-host", null, null) { StartedAt = DateTimeOffset.UnixEpoch };
@@ -283,7 +295,7 @@ public sealed class PackageProcessesTests
 
         Assert.NotNull(why);
         Assert.Equal($"bridge profile 'work' {kind} (pid 4242) runs from this installation", why);
-        Assert.Equal($"The update didn't install because {why}.", AppUpdateViewModel.DidNotInstall(why, true));
+        Assert.Equal($"The update didn't install because {why}. {AppUpdateViewModel.SlotInstallsHint}", AppUpdateViewModel.DidNotInstall(why, true));
     }
 
     [Theory]
