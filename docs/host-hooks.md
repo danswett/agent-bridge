@@ -332,7 +332,7 @@ and is not counted as a failed attempt, nor dropped, even when its handling fail
 and the write it guards, are the window left: agent-ha-bridge takes no lock the host could
 share.) It takes the spool again once the daemon is gone. Every read is of a copy in memory, through a
 handle that shares delete, so a reader never makes another consumer's delete fail. The shadow
-comparison (#40, `docs/host-shadow.md`) never reads the spool at all. It does read the
+comparison (#40, since retired) never read the spool at all. It does read the
 heartbeat as the daemon's, so it is for a machine before it migrates: once migrated the
 heartbeat is the host's.
 

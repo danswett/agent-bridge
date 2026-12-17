@@ -1056,11 +1056,6 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:AGENT_BRIDGE_INJECTOR = "$env:RUNNER_TEMP/injector/agent-bridge-injector.exe"
           dotnet test tests/AgentBridge.Host.Delivery.Tests -c Release --no-build --nologo --filter "FullyQualifiedName~InjectorIntegrationTests"
-      - name: The shadow install leaves the previous one running when it fails
-        # Against stand-ins for the scheduled tasks, dotnet and the host: nothing is registered.
-        if: runner.os == 'Windows' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'build-scripts'))
-        shell: pwsh
-        run: pwsh -NoProfile -File build/test-shadow-week.ps1
       - name: Publishing makes one pre-release per version and prunes only old pre-releases
         # Against stand-ins for gh, vpk and dotnet: nothing is uploaded or deleted.
         if: runner.os == 'Windows' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'build-scripts'))

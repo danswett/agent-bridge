@@ -2810,7 +2810,7 @@ Copilot, Claude Code and Codex report `background` and `subagents`, each from wh
 transcript says (below, and [design/subagents.md](../design/subagents.md) §3). A host
 older than `subagents` sends counts alone.
 
-On a machine that still runs agent-ha-bridge, a shadow host **only reads**. It never
+On a machine that still runs agent-ha-bridge, a read-only host **only reads**. It never
 opens the hook spool, never writes into a session folder, and never deletes or locks
 anything another process uses.
 
