@@ -66,6 +66,18 @@ public sealed class WicThumbnailCodecTests : IDisposable
     }
 
     [Fact]
+    public async Task A_staged_png_comes_back_through_the_host_checks_after_its_header_is_read()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var staged = Path.Combine(root, $"{Guid.NewGuid():N}-shot.png");
+        File.WriteAllBytes(staged, Make(Bmp(200, 100, (x, _) => (byte)x))!.Bytes);
+        var reference = "@" + staged;
+        var result = await new AttachmentThumbnails(root, new WicThumbnailCodec()).GetAsync(new ThumbnailRequest { Session = "s", Ref = reference },
+            _ => Task.FromResult(new HistoryResult { Turns = [new HistoryTurn { Id = "t", At = DateTimeOffset.UnixEpoch, Prompt = new HistoryPrompt { Text = reference } }], Start = new HistoryStart() }));
+        Assert.Equal((null, 200, 100, "image/png"), (result.Outcome, result.Width, result.Height, result.Type));
+    }
+
+    [Fact]
     public void An_image_past_the_pixel_limit_is_refused_before_decoding_and_junk_throws()
     {
         if (!OperatingSystem.IsWindows()) { return; }
