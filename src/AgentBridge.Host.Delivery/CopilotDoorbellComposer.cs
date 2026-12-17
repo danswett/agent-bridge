@@ -17,6 +17,8 @@ internal sealed partial class CopilotDoorbellComposer(Func<string, Session?> tar
     static readonly TimeSpan Redraw = TimeSpan.FromSeconds(2);
     // #6191: text written whole into an incarnation's box with no Enter, owned on write evidence; recovery submits nothing else.
     readonly ConcurrentDictionary<string, (SessionProcess Process, string Text)> owned = new(StringComparer.Ordinal);
+    // Owner P0 (Dec 14): text written whole whose Enter was sent; only ReenterOwn uses it, and only on a fresh exact read of it.
+    readonly ConcurrentDictionary<string, (SessionProcess Process, string Text)> entered = new(StringComparer.Ordinal);
 
     // #6191: the session's bound process with a known start; every key holds it up to the key.
     (Session, SessionProcess)? Bound(string session) => target(session) is { ProcessId: { } id } now && process(session) is { StartedAt: not null } p && p.Id == id ? (now, p) : null;
@@ -39,7 +41,7 @@ internal sealed partial class CopilotDoorbellComposer(Func<string, Session?> tar
     public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
     {
         if (AgentBound(session) is not null) { return AgentType(session, text, paste, enter); }
-        owned.TryRemove(session, out _);
+        owned.TryRemove(session, out _); entered.TryRemove(session, out _);
         if (Ready(session, text) is not ({ } p, { Box: { } box, State: { } state }))
         { return DoorbellKeys.NotTyped; }
         var footer = box.Rows[^1].Row + 1;
@@ -51,6 +53,7 @@ internal sealed partial class CopilotDoorbellComposer(Func<string, Session?> tar
             return typed?.Status switch { InjectionStatus.NothingTyped => DoorbellKeys.NotTyped, InjectionStatus.Interrupted => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain };
         }
         var sent = Submit(session, p, text, enter, recovery: false);
+        if (sent?.Status == InjectionStatus.Typed && typed.TextWritten == text.Length && typed.TextFingerprint == InjectionResult.Fingerprint(text)) { entered[session] = (p, text); }
         if (sent is { Status: not InjectionStatus.Typed } && !ReferenceEquals(sent, Lost) && (sent.Status == InjectionStatus.NothingTyped || (sent.SubmitWritten ?? sent.EnterWritten) == false)
             && typed.TextWritten == text.Length && typed.TextFingerprint == InjectionResult.Fingerprint(text)) { owned[session] = (p, text); }
         return sent?.Status switch { InjectionStatus.Typed => DoorbellKeys.Submitted, InjectionStatus.NothingTyped => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain };
@@ -63,12 +66,28 @@ internal sealed partial class CopilotDoorbellComposer(Func<string, Session?> tar
         if (Bound(session) is not (_, { } p) || !owned.TryGetValue(session, out var mine) || mine != (p, text)) { return false; }
         var sent = Submit(session, p, text, enter, recovery: true);
         if (sent?.Status != InjectionStatus.NothingTyped || ReferenceEquals(sent, Lost)) { owned.TryRemove(session, out _); }
+        if (sent?.Status == InjectionStatus.Typed) { entered[session] = (p, text); }
+        return sent?.Status switch { InjectionStatus.Typed => true, InjectionStatus.NothingTyped => false, _ => null };
+    }
+
+    // The same exact one-row read and Enter as recovery, for text whose Enter already went; a box without it exactly spends the evidence.
+    // `recovered`: a ring the journal recorded for an incarnation before a host restart lost `entered`. Only that same live incarnation
+    // stands in for it; the exact read still gates the key, so a person's words, a longer line or a partial prefix get none. The restart
+    // also lost `effect`'s paste anchor, so its Enter takes the paste's fresh final-effect proof, which anchors any later key.
+    public bool? ReenterOwn(string session, string text, Func<bool> enter, (int Pid, long StartedAt)? recovered = null)
+    {
+        if (AgentBound(session) is not null || Bound(session) is not (_, { } p)) { return false; }
+        if (recovered is { } ring ? ring.Pid != p.Id || ring.StartedAt != p.StartedAt!.Value.UtcTicks
+            : !entered.TryGetValue(session, out var mine) || mine != (p, text)) { return false; }
+        var sent = Submit(session, p, text, enter, recovery: true, anchor: recovered is not null);
+        if (sent?.Status == InjectionStatus.Typed) { entered[session] = (p, text); }
+        else if (sent?.Status != InjectionStatus.NothingTyped || ReferenceEquals(sent, Lost)) { entered.TryRemove(session, out _); }
         return sent?.Status switch { InjectionStatus.Typed => true, InjectionStatus.NothingTyped => false, _ => null };
     }
 
     // Unheld: no Enter sent; null is unknown. #6191: a box drawing a start of the text is read again up to Redraw; recovery reads once,
     // needs it exactly on one row, keeps ownership while a start is drawn ("incomplete") and spends it on any other box.
-    InjectionResult? Submit(string session, SessionProcess p, string text, Func<bool> enter, bool recovery)
+    InjectionResult? Submit(string session, SessionProcess p, string text, Func<bool> enter, bool recovery, bool anchor = false)
     {
         var started = Stopwatch.GetTimestamp(); CopilotInputBoxState? state;
         while ((state = Read(p.Id)?.State) is { Main: true, Complete: true, Shell: false } && !recovery && Left(state.Content, text) > 0
@@ -78,7 +97,7 @@ internal sealed partial class CopilotDoorbellComposer(Func<string, Session?> tar
         if (inexact || Left(state.Content, text) != 0)
         { return Left(string.Join('\n', state.Content.Split('\n').Where(r => r.Length > 0)), text) is var left && left >= (inexact ? 1 : 0) && left < text.Length ? Unheld : Lost; }
         var footer = state.Rows[^1].Row + 1; return Inject(p.Id, new KeySend("", SubmitKey.Enter, 0, 0, state.Rows,
-            [.. Mode(footer, state, held: true), new(state.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]), Held(session, p, state, enter));
+            [.. Mode(footer, state, held: true), new(state.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]), Held(session, p, state, enter, paste: anchor));
     }
 
     // How much of `words` wrapped rows have yet to show: 0 all, -1 anything else or a blank row (ReplyService.Left).

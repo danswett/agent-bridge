@@ -67,6 +67,8 @@ public sealed class KeeperMainTests
         Assert.Equal(launch, KeeperArguments.Parse(launch.ToArguments()));
         var noModel = launch with { Model = null };
         Assert.Equal(noModel, KeeperArguments.Parse(noModel.ToArguments()));
+        var resume = launch with { Resume = Guid.NewGuid().ToString("D") };
+        Assert.Equal(resume, KeeperArguments.Parse(resume.ToArguments()));
     }
 
     public static TheoryData<string[]> NotALaunch => new()
@@ -79,6 +81,7 @@ public sealed class KeeperMainTests
         new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--permissions", "allowAll" },
         new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--allow-all" },
         new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--model" },
+        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--resume", "sess_1" },
     };
 
     [Theory, MemberData(nameof(NotALaunch))]

@@ -107,6 +107,7 @@ public sealed class GrantIssueViewFailureTests
             public class Queue
             {
                 public bool TryEnqueue(System.Action action) { action(); return true; }
+                public bool TryEnqueueGuarded(System.Action action) => TryEnqueue(action);
             }
             public class TextBox { public string Text { get; set; } = ""; }
             public class TextBlock : Microsoft.UI.Xaml.FrameworkElement
