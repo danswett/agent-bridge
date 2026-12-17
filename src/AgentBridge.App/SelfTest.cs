@@ -364,6 +364,11 @@ static partial class SelfTest
             var before = main.AllCards.Count();
             launch.Prompt = YoursPrompt;
             await Picture(window.RootElement, Path.ChangeExtension(outFile, ".launch.png"));
+            Check(launch.ShowMachines && launch.State == "none", $"captures the Launch page offering two machines, nothing launched yet ({launch.Title})");
+            await CaptureLaunchState(window, outFile, "two-machines");
+            await CaptureLaunchOfflineMachine(window, main, launch, demoFleet, Check, outFile);
+            launch.Prompt = YoursPrompt;
+            await Until(() => ById<Button>(window.RootElement, "LaunchButton") is { IsEnabled: true }, TimeSpan.FromSeconds(10));
             if (ById<Button>(window.RootElement, "LaunchButton") is { } go)
             {
                 ((IInvokeProvider)new ButtonAutomationPeer(go).GetPattern(PatternInterface.Invoke)).Invoke();
@@ -373,6 +378,11 @@ static partial class SelfTest
             }
             else { Check(false, "finds the Launch button"); }
             await Picture(window.RootElement, Path.ChangeExtension(outFile, ".launched.png"));
+            // The launch opened its session on the Sessions page; the gallery's started state is the Launch page after it.
+            window.ShowPage("launch");
+            var startedShown = await Until(() => launch.State == "started" && ById<Button>(window.RootElement, "LaunchOpen") is { ActualHeight: > 0 }, TimeSpan.FromSeconds(10));
+            Check(startedShown, $"captures the Launch page after a launch started, with Open session ({launch.StatusText})");
+            await CaptureLaunchState(window, outFile, "started");
             await CheckYourMessages(window, main, Check, outFile, YoursPrompt);
             await CheckPrompts(window, main, demo, Check, outFile);
             await CheckSentAttachments(window, main, demo, Check);
@@ -387,6 +397,10 @@ static partial class SelfTest
             launch.Prompt = "";
             launch.Launch();
             Check(launch.Problem.StartsWith("Not launched: Codex starts its session only on a first message", StringComparison.Ordinal), "refuses to launch Codex on another machine without a first message");
+            var refusedShown = await Until(() => ById<TextBlock>(window.RootElement, "LaunchProblem") is { ActualHeight: > 0 }, TimeSpan.FromSeconds(5));
+            // The app's own refusal, drawn under the earlier launch's status, which stays on the page.
+            Check(refusedShown, "captures the Launch page with a launch it refused, its reason drawn");
+            await CaptureLaunchState(window, outFile, "refused-in-app");
 
             window.ShowPage("usage");
             await Task.Delay(500);

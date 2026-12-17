@@ -2050,6 +2050,35 @@ reaches the real host or its profile. Its Settings agents move as a real host's 
 after a setup, without writing anything: a setup that completes leaves the agent set up and not
 tested yet (no Set up beside "Hooks registered…"), and a removal leaves it to set up again.
 
+## Launch page gallery (before-change baseline, #7717 L5a)
+
+The self-test's `launch` stage draws the current Launch page from the demo's fake machines ("Demo
+machine", "Build server") in Light and Dark, each picture with a check that it shows the state it
+is named for (`SelfTest.LaunchCaptures.cs`). They are written beside the result as
+`<result>.launch-current-<state>.png` and `.dark.png`, matching the PWA baseline's names
+(`pwa/test/renders/launch.render.mjs`). They are pictures, not a pixel gate.
+
+| State | Picture | How the demo reaches it |
+| --- | --- | --- |
+| Offline machine | `offline-machine` | Build server leaves the relay's presence (`DemoFleetLink.SetPresent`) and is chosen; the app keeps it offline and shows it read-only ("Waiting on Build server"), before anything is launched. |
+| Several machines | `two-machines` | This machine and Build server, with nothing launched yet. |
+| Started | `started` | The Launch page after a launch has started, with Open session. |
+| Refused in the app | `refused-in-app` | A Codex launch on Build server without a first message is refused before anything is sent, and the page says why. The earlier launch's started status and Open session stay drawn under it, as the current app shows them. This is not the host's `refused` outcome of the PWA picture of that name. |
+| Busy | `launch-resume-held.{light,dark}` | Already drawn by `CheckResumeHeld`: a resume held while discovery waits. |
+
+The current app cannot draw these states from the demo, so they are not faked:
+
+- **One machine only.** A relay that drops keeps every machine as it was, and the demo always has two.
+- **A reason for an offline machine.** The page says only that it waits on the machine; Travel laptop, known only from the relay's roster, is not listed.
+- **No approved workspace.** Both demo hosts always offer one.
+- **Cold versus cached choices.** Choices are fetched each time the page opens, and the loading moment is not a state that holds still long enough to draw.
+- **Unconfirmed.** This needs the relay or loopback to drop while a launch is on its way, but the demo answers a launch at once.
+
+**Not published.** CI runs these captures on its desktop, but the self-test pictures stay on the
+runner. Public diagnostic artifacts are rebuilt, never copied (`stage-ci-diagnostics --kind
+selftest` keeps only attempt counts; see quality/README.md), so no app picture appears in an
+artifact. Publishing them would be a separate, reviewed change to that policy.
+
 ## Installed self-test exit-cause diagnostics
 
 The existing self-test wrapper redirects only the app process's stderr to
