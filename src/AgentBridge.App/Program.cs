@@ -201,7 +201,7 @@ static class Lifecycle
             {
                 throw new InvalidOperationException("The installation root is unavailable.");
             }
-            InstalledHostPath.SetForUser(root, installed, VelopackLocator.Current.IsPortable);
+            InstalledHostPath.SetForUser(root, installed, VelopackLocator.Current.IsPortable, AppLog.Write);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException
             or ArgumentException or System.Security.SecurityException or System.ComponentModel.Win32Exception

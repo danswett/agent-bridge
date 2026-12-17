@@ -68,20 +68,28 @@ public sealed class InstalledHostPath(string directory, IUserPath storage, bool 
     static string Normalize(string entry) =>
         Environment.ExpandEnvironmentVariables(entry.Trim().Trim('"')).Replace('/', '\\').TrimEnd('\\');
 
-    // The installation's entry: legacy current until slot migration writes the root's stable aliases (SlotMigration),
-    // then the root itself, moved there in place. Uninstalling removes either.
-    public static void ForRoot(string root, IUserPath storage, bool installed, bool portable)
+    // The commands the entry serves; it moves to the root only once the root holds every one of them.
+    static readonly string[] Commands = ["agent-bridge-host.exe", "agent-bridge-hostw.exe"];
+
+    // The installation's entry: legacy current until the root holds every command current served (slot migration's stable
+    // aliases), then the root itself, moved there in place. Uninstalling removes either.
+    public static void ForRoot(string root, IUserPath storage, bool installed, bool portable, Action<string>? log = null)
     {
         var current = new InstalledHostPath(Path.Combine(root, "current"), storage, portable);
         var stable = new InstalledHostPath(root, storage, portable);
-        if (!installed) { current.Set(false); stable.Set(false); }
-        else if (File.Exists(Path.Combine(root, "agent-bridge-hostw.exe"))) { stable.Follow(current); }
-        else { current.Set(true); }
+        if (!installed) { current.Set(false); stable.Set(false); return; }
+        var missing = Commands.Where(command => !File.Exists(Path.Combine(root, command))).ToArray();
+        if (missing.Length == 0) { stable.Follow(current); return; }
+        if (missing.Length < Commands.Length && !portable)
+        {
+            log?.Invoke($"PATH entry left on current: the install root has no {string.Join(", ", missing)}");
+        }
+        current.Set(true);
     }
 
     [SupportedOSPlatform("windows")]
-    public static void SetForUser(string root, bool installed, bool portable) =>
-        ForRoot(root, new WindowsUserPath(), installed, portable);
+    public static void SetForUser(string root, bool installed, bool portable, Action<string>? log = null) =>
+        ForRoot(root, new WindowsUserPath(), installed, portable, log);
 
     [SupportedOSPlatform("windows")]
     sealed class WindowsUserPath : IUserPath

@@ -637,8 +637,9 @@ controls consume that same contract; this extraction does not disable or remove 
   repair older installs. Uninstall removes only that installation's entries.
   Other PATH entries and expandable values are preserved. Windows is notified
   after a change; already-open terminals may retain their inherited PATH.
-  Portable copies never register PATH. Once slot migration writes the root's stable
-  aliases, the entry moves in place from `current` to the install root (#6842).
+  Portable copies never register PATH. Once the install root holds every command
+  `current` served (`agent-bridge-host.exe` and slot migration's `agent-bridge-hostw.exe`),
+  the entry moves in place from `current` to the root (#6842); until then it stays.
   Agent-session lifecycle refusals apply, and registration failures are logged.
 * `OnBeforeUpdateFastCallback` (the old version, before files are replaced) stops the host
   over the pipe and waits for its process to exit, so nothing in `current\` is locked. Every

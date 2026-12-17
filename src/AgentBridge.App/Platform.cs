@@ -282,7 +282,7 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
         var signIn = new RunKey(Path.Combine(root, "AgentBridge.exe"));
         if (signIn.Enabled) { signIn.Set(true); }
         // The user PATH entry follows the root aliases too (#6842); best effort, as at install.
-        try { InstalledHostPath.SetForUser(root, true, VelopackLocator.Current.IsPortable); }
+        try { InstalledHostPath.SetForUser(root, true, VelopackLocator.Current.IsPortable, log); }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { log?.Invoke($"update: the PATH entry was not moved: {e.Message}"); }
         using (System.Diagnostics.Process.Start(start) ?? throw new InvalidOperationException("the update coordinator did not start; nothing was installed")) { }
         try { handedOverTo?.Invoke(); }

@@ -192,7 +192,7 @@ public sealed class RunCompletionTests : IDisposable
             class CoordinatorHandoff { public static string RuntimeTarget => ""; public CoordinatorHandoff(string folder, string runtimeTarget) { } }
             class SlotMigration { public SlotMigration(string root, string runtimeTarget) { } public void Prepare(string package, string version, PackageDigest digest) { } }
             class RunKey { public RunKey(string exe) { } public bool Enabled => false; public void Set(bool on) { } }
-            static class InstalledHostPath { public static void SetForUser(string root, bool installed, bool portable) { } }
+            static class InstalledHostPath { public static void SetForUser(string root, bool installed, bool portable, Action<string> log) { } }
             class Process {
                 public void StartProcess(string exe, IReadOnlyList<string> args, string dir, bool wait) { State.Exe = exe; State.Args = [.. args]; }
                 public void Exit(int code) => State.Exit();
