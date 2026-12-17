@@ -906,29 +906,126 @@ public abstract class AnswerFlowTests : IAsyncLifetime
         ? ["    a", "    b", "    c", "  ❯ Other (type your answer below)"]
         : ["  ❯ a", "    b", "    c", "    Other (type your answer)"]);
 
+    // #7947: the box as Copilot CLI 1.0.103 and 1.0.128 draw it (captured live, Dec 16): the session's own prompt row between
+    // two rules, straight under the form. The console's cursor is the box's caret: at its first cell while it is empty.
+    const string OwnWords = "DuckDB";
+    const string Rule24 = "────────────────────────";
+    static List<string> OtherBoxScreen(string box) => [.. OtherScreen(open: true), Rule24, box, Rule24];
+
+    // The session as it answers each write: the walk opens the box, the words show in it, Enter records them.
+    void TakesOther(string opened = "❯ Type your answer...", int caret = 2, Func<string, string>? shows = null)
+    {
+        var (open, typed) = (false, "");
+        injector.Screen = () => open ? OtherBoxScreen(typed.Length == 0 ? opened : (shows ?? (w => $"❯ {w}"))(typed)) : OtherScreen(open: false);
+        injector.Cursor = () => open ? new ScreenCell(typed.Length == 0 ? caret : 2 + typed.Length, OtherScreen(open: true).Count + 1) : null;
+        injector.OnInject = () =>
+        {
+            var plan = injector.Plans[^1].Plan;
+            if (!open) { open = true; }
+            else if (plan.Sends is [{ Enter: false, Text: { Length: > 0 } words }]) { typed = words; }
+            else if (HasEnterOnly(plan)) { Fixture.Append(events, Recorded("q1", new { pick = typed })); }
+        };
+    }
+
     public sealed partial class Early : AnswerFlowTests
     {
-    [Theory]
-    [InlineData("Type your answer...")]
-    [InlineData("")]
-    [InlineData("a local draft")]
-    public async Task An_Other_answer_to_a_lone_list_is_refused_before_any_key_saying_why_as_the_list_already_does(string box)
+    [Fact]
+    public async Task An_Other_answer_to_a_lone_list_is_typed_into_the_empty_answer_box_held_to_it_and_delivered_once_recorded()
     {
-        // Live, the words go into a box drawn apart from the form, which no key is held to; the
-        // host typed them into the form it modelled, which the session never draws, and either
-        // stopped with Other left open or withheld the Enter. The listing shows Other unavailable,
-        // and the refusal carries the same reason, as a code and its sentence (#908).
-        injector.Screen = () => [.. OtherScreen(open: true), "\u257B\u2584\u2584\u2584", "\u2503 " + box, "\u2579\u2580\u2580\u2580"];
+        TakesOther();
+        var ch = await OpenAsync();
+        var field = Assert.Single(source.Get(Id)!.Question!.Fields);
+        Assert.Equal((true, null), (field.AllowOther, field.OtherUnavailable));
+
+        var result = await AnswerResultAsync(ch, new { pick = new { other = OwnWords } }, Guid.NewGuid().ToString(), question: "q1");
+
+        Assert.Equal("delivered", result.GetProperty("outcome").GetString());
+        // Three writes: the walk held to the form, the words held to the empty box and the cursor at its first cell, Enter held
+        // to the box reading as exactly the words with the cursor after them.
+        Assert.Equal(3, injector.Plans.Count);
+        var (walk, words, enter) = (injector.Plans[0].Plan.Sends[0], injector.Plans[1].Plan.Sends[0], injector.Plans[2].Plan.Sends[0]);
+        Assert.Equal((KeyPlan.Up + KeyPlan.Up + KeyPlan.Down + KeyPlan.Down + KeyPlan.Down, false), (walk.Text, walk.Enter));
+        Assert.Equal((OwnWords, false), (words.Text, words.Enter));
+        Assert.Contains(words.Checks!, c => c.Kind == ScreenCheck.CursorAt && c.Values is ["2"]);
+        Assert.Contains(words.Expect!, e => e.Text == "❯ Type your answer...");
+        Assert.Equal(("", true), (enter.Text, enter.Enter));
+        Assert.Contains(enter.Checks!, c => c.Kind == ScreenCheck.CursorAt && c.Values is ["8"]);
+        Assert.Contains(enter.Expect!, e => e.Text == "❯ " + OwnWords);
+        Assert.Empty(injector.Refused);
+    }
+
+    // The #908 cases and the layouts not captured: whatever the box reads, words go only into one proved empty. The walk
+    // has gone by then (it only moves the selection), so the answer is unconfirmed, with no word and no Enter typed.
+    [Theory]
+    [InlineData("a draft that reads as the placeholder", "❯ Type your answer...", 21, null)]
+    [InlineData("one space typed", "❯", 3, null)]
+    [InlineData("a local draft", "❯ a local draft", 15, null)]
+    [InlineData("no cursor read", "❯ Type your answer...", -1, null)]
+    [InlineData("the 1.0.105 rail box", "┃ Type your answer...", 2, "rail")]
+    public async Task An_Other_answer_is_never_typed_into_a_box_not_proved_empty(string what, string box, int caret, string? layout)
+    {
+        TakesOther(box, caret);
+        if (caret < 0) { injector.Cursor = () => null; }
+        if (layout == "rail")
+        {
+            var opened = false;
+            injector.OnInject = () => opened = true;
+            injector.Screen = () => opened ? [.. OtherScreen(open: true), "╻▄▄▄", box, "╹▀▀▀"] : OtherScreen(open: false);
+        }
         var ch = await OpenAsync();
 
-        var result = await AnswerResultAsync(ch, new { pick = new { other = OtherWords } }, Guid.NewGuid().ToString(), question: "q1");
+        var result = await AnswerResultAsync(ch, new { pick = new { other = OwnWords } }, Guid.NewGuid().ToString(), question: "q1");
+
+        Assert.True(result.GetProperty("outcome").GetString() == "unconfirmed", what);
+        Assert.Contains("finish it at the machine", result.GetProperty("reason").GetString());
+        // Only the walk went, and the words were not even offered to the worker: refused by the host on what it read.
+        var only = Assert.Single(injector.Plans).Plan;
+        Assert.DoesNotContain(only.Sends, s => s.Enter || s.Text.Contains(OwnWords, StringComparison.Ordinal));
+        Assert.Empty(injector.Refused);
+    }
+
+    // A form left part answered is resumed or reset with an Esc (#1123). That recovery knows the form's fields, not this
+    // box: with it switched on, a stopped Other answer still gets nothing more typed, and no Esc.
+    [Fact]
+    public async Task An_Other_answer_stopped_at_its_box_is_never_resumed_or_reset_as_a_part_answered_form()
+    {
+        Serve(Answerer(resume: true, resumeWait: TimeSpan.FromMilliseconds(600)));
+        TakesOther("❯ a local draft", 15);
+        var ch = await OpenAsync();
+
+        var result = await AnswerResultAsync(ch, new { pick = new { other = OwnWords } }, Guid.NewGuid().ToString(), question: "q1");
+
+        Assert.Equal("unconfirmed", result.GetProperty("outcome").GetString());
+        Assert.Single(injector.Attempts);
+        Assert.DoesNotContain(injector.Attempts, p => p.Sends.Any(s => s.Text == KeyPlan.Escape));
+    }
+
+    [Fact]
+    public async Task An_Other_answer_whose_words_do_not_show_as_typed_gets_no_Enter()
+    {
+        // The box shows more than the words (they landed beside something): not exactly them.
+        TakesOther(shows: w => $"❯ {w} too");
+        var ch = await OpenAsync();
+
+        var result = await AnswerResultAsync(ch, new { pick = new { other = OwnWords } }, Guid.NewGuid().ToString(), question: "q1");
+
+        Assert.Equal("unconfirmed", result.GetProperty("outcome").GetString());
+        Assert.Equal(2, injector.Plans.Count);
+        Assert.DoesNotContain(injector.Plans, p => p.Plan.Sends.Any(s => s.Enter));
+        // The Enter was not even offered to the worker: the host waited for the words to show, and they did not.
+        Assert.Empty(injector.Refused);
+    }
+
+    [Fact]
+    public async Task An_Other_answer_is_refused_with_nothing_typed_when_the_form_is_not_on_screen()
+    {
+        injector.Screen = () => ["> something else"];
+        var ch = await OpenAsync();
+
+        var result = await AnswerResultAsync(ch, new { pick = new { other = OwnWords } }, Guid.NewGuid().ToString(), question: "q1");
 
         Assert.Equal("refused", result.GetProperty("outcome").GetString());
-        Assert.Equal(AnswerReasons.OtherNotSendable, result.GetProperty("code").GetString());
-        Assert.Equal(AnswerReasons.Text(AnswerReasons.OtherNotSendable), result.GetProperty("reason").GetString());
-        Assert.Empty(injector.Attempts);
-        var field = Assert.Single(source.Get(Id)!.Question!.Fields);
-        Assert.Equal((null, AnswerReasons.OtherNotSendable), (field.AllowOther, field.OtherUnavailable));
+        Assert.Empty(injector.Plans);
     }
 
     [Fact]
@@ -4099,6 +4196,8 @@ public abstract class AnswerFlowTests : IAsyncLifetime
         public InjectionResult Result = new(InjectionStatus.Typed, "ok");
         // The session's screen as the CLI draws it, or null for a host that cannot read it.
         public Func<IReadOnlyList<string>?> Screen = () => null;
+        // Where the console's cursor is in that screen, or null for a read that gives none.
+        public Func<ScreenCell?> Cursor = () => null;
         // When each plan went, and when the screen was first seen showing what Shows names.
         public readonly List<DateTime> At = [];
         public string? Shows;
@@ -4136,7 +4235,7 @@ public abstract class AnswerFlowTests : IAsyncLifetime
                 if ((send.Expect is { Count: > 0 } || send.Checks is { Count: > 0 })
                     && (Screen() is not { } screen
                         || (send.Expect ?? []).Any(e => e.Row >= screen.Count || Worker.Read(screen[e.Row]) != Worker.Read(e.Text))
-                        || (send.Checks ?? []).Any(c => !c.Passes([.. screen.Select(Worker.Read)]))))
+                        || (send.Checks ?? []).Any(c => !c.Passes([.. screen.Select(Worker.Read)], Cursor()))))
                 {
                     if (i > 0) { return new InjectionResult(InjectionStatus.Interrupted, AgentBridge.Host.Delivery.Windows.WorkerInjector.ScreenChangedPartway); }
                     refusal = AgentBridge.Host.Delivery.Windows.WorkerInjector.ScreenChanged;
@@ -4162,7 +4261,7 @@ public abstract class AnswerFlowTests : IAsyncLifetime
         {
             var rows = Screen();
             if (rows is not null && Shows is not null && SeenAt is null && string.Concat(rows).Contains(Shows, StringComparison.Ordinal)) { SeenAt = Time.GetUtcNow().UtcDateTime; }
-            return Task.FromResult(new ConsoleScreen(rows, rows is null ? "this host cannot read the session's screen" : null));
+            return Task.FromResult(new ConsoleScreen(rows, rows is null ? "this host cannot read the session's screen" : null) { Cursor = rows is null ? null : Cursor() });
         }
     }
 }

@@ -111,7 +111,7 @@ This section states C3's minimum person contract; [S4 cut C1](design/host-cli-s4
 |---|---|---|
 | Copilot CLI | `ask_user` with no form or list: free text, or a `requestedSchema` with no fields the host can read (empty, not an object, or with a property that is not an object) | Refused, `answerAtMachine`: there is no form on screen to hold its keys to (below), or one the host cannot read |
 | Copilot CLI | `ask_user` form (`requestedSchema`): `choice` (`type: string` with `enum` or `oneOf`), `boolean`, `multi` (`type: array`, items `anyOf` or `enum`), `text`, `number`, any number of fields | Yes |
-| Copilot CLI | Other words for a question that is one option list | Refused for now, before any key, and shown disabled with why (`otherUnavailable`: `otherNotSendable`; the refusal carries that `code` and sentence). The pinned box cannot yet be proved empty (below). A temporary exception to #876 |
+| Copilot CLI | Other words for a question that is one option list | Yes, `allowOther` (#7947): typed only into the session's answer box once it is proved empty by the console's cursor, one row of known width (below). A box drawn any other way than captured, or not proved empty, is not typed into: the answer is unconfirmed after the walk that opens Other |
 | Copilot CLI | Other in a form of several fields, or in a checkbox list | Refused: no walk reaches it |
 | Copilot CLI | The older `question` / `choices` format (any present, non-null `choices`, an empty list or blank string beside a `requestedSchema` included) | Refused, `answerAtMachine`: agent-ha-bridge never drove it, and no current build writes it |
 | Copilot CLI | Permission prompts: a shell command, path access, a file edit or read, a URL, an MCP tool, a custom tool | Yes, beyond agent-ha-bridge (below): approve once or deny. Refused, `answerAtMachine`, when `permissions.remoteApproval` is off. A character not drawn where it runs and a right-to-left letter are shown escaped (#220); such an approval carries `escaped`, and Approve on it takes the two-step confirmation from a person's device this machine approved, through the relay only, or is held at the machine by `permissions.escapedApproval` (#803, [v1-sessions.md](protocol/v1-sessions.md#escaped-approvals)). Deny goes as for any approval. While other permission requests wait, such a character in the text Copilot was given for any of them, the listed one's own included, makes the listed one `answerAtMachine`, Deny included, unless it is only in a path request's access kind (#690, below) |
@@ -597,22 +597,32 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
     would draw as something its schema does not mean (options with no `type`, a `type` it does
     not know, an option with no `const`) is never typed into, and the question is shown to be
     answered at the machine.
-* **Other** (a lone option list): refused before any key for now. The walk is planned as
-  agent-ha-bridge drove it (Up × (N−1), Down × N as one burst with no Enter, 400 ms for Other
-  to hand over the input, then the words and Enter; agent-ha-bridge #240: Down on the last
-  option opens Other at once, and an empty Enter returns to the last option), but in a live
-  1.0.105 session that Down turns the Other row into a label ("Other (type your answer
-  below)", `Dxn` with `onExternalFreeform`) and the words go into a box of the session's own
-  (`bOe` in `pinnedFooterContent`), drawn above or below the form by the footer's mode. No
-  key here is held to that box, so the host does not type into it (#510 review). The field is
-  listed with `otherUnavailable: "otherNotSendable"`, so the PWA and the Windows app show Other
-  disabled with "Your own answer can't be sent from here yet. Pick an option, or answer at the
-  machine."; an Other answer sent anyway is refused with that sentence and `code`. This remains
-  a temporary exception to #876. #908 prepares a read-only recognizer for the captured
-  below-form rail box, but it does not authorize keys: the captured empty box's placeholder
-  could also be a draft with the same text, and a blank row could hide trailing spaces. Other
-  footer layouts and wrapped boxes are unrecognized. A later capture must establish how to
-  prove the box empty before the interim can be removed.
+* **Other** (a lone option list; #7947). The walk is as agent-ha-bridge drove it (Up × (N−1),
+  Down × N as one burst with no Enter; agent-ha-bridge #240: Down on the last option opens
+  Other at once). That Down turns the Other row into a label ("Other (type your answer
+  below)") and the words go into a box of the session's own, drawn apart from the form. Typed
+  blind, they reached that box whatever it held, so Other was long refused (#510 review, #908):
+  the empty box's placeholder reads exactly as the same words typed. The console's cursor tells
+  them apart. As captured live on Copilot CLI 1.0.103 and 1.0.128, the box is the session's
+  prompt row between two full-width rules straight under the form, and its caret is the
+  cursor: at the box's first cell while it is empty (column 2), past the words when they are
+  a draft (21 for the placeholder's own text), one cell on after a single space. Three
+  writes, each its own attach, each held to the screen as read just before it
+  (`AnswerService.TypeOtherAsync`): the walk, while the form shows at its field with nothing
+  under it; the words, once the box is on screen with its placeholder and the cursor at its
+  first cell; Enter, once the box reads as exactly the words with the cursor straight after
+  them. Before the walk a screen that does not show the form is a refusal with nothing typed.
+  After it, any stop presses nothing more and the answer is unconfirmed, the prompt left with
+  Other open for the person at the machine: a box not proved empty (a draft, a space, no
+  cursor read), a box drawn any other way (the 1.0.105 rail box of `PinnedOther`, a wrapped
+  or cut box, anything under it), words that do not show exactly as typed. Words must fit one
+  row, every character proved one display cell wide by its block (printable ASCII; the letters,
+  digits, punctuation and symbols of Latin-1, Latin Extended-A and -B, Greek, Cyrillic, General
+  Punctuation up to U+2027 and the currency signs); anything else (CJK, emoji, arrows, other
+  scripts, combining marks) is refused before the words are typed, whatever its width. A
+  partial width table once let a two-cell character through to the box. A part-answered form's recovery (resume, or Esc and ask again)
+  is never run for an Other answer: it knows the form's fields, not this box. Not captured:
+  the rail layout with a cursor, a narrow window, a draft in the box before the question opens.
 
 Typed words have every control character (C0, C1, CR, LF, tab, escape) and line or
 paragraph separator collapsed to a space first, and a lone surrogate replaced. The worker
