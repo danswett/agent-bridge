@@ -21,12 +21,13 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
     public FleetPublicationCadenceTests() => publication = new(source, "machine", share: true, time: clock, launchOffers: () => new(1, true, [], []));
     public Task InitializeAsync() => Task.CompletedTask;
     void Start(Func<JsonElement, CancellationToken, Task>? put = null, bool roles = false, bool observations = false, bool screenProof = false, bool modelContext = false,
-        bool health = false, bool devBoxKeepAwake = false, bool hostBuild = false, bool hostState = false)
+        bool health = false, bool devBoxKeepAwake = false, bool hostBuild = false, bool hostState = false, bool loadBand = false, bool rosterStats = false)
     {
         disconnected = new(TaskCreationOptions.RunContinuationsAsynchronously);
         running = publication.RunAsync(put ?? Put, disconnected.Task, stop.Token, relaySupportsSessionRole: roles, relaySupportsLaunchOffers: true,
             relaySupportsFieldObservedAt: observations, relaySupportsModelContext: modelContext, relaySupportsScreenProof: screenProof,
-            relaySupportsHealth: health, relaySupportsDevBoxKeepAwake: devBoxKeepAwake, relaySupportsHostBuild: hostBuild, relaySupportsHostState: hostState);
+            relaySupportsHealth: health, relaySupportsDevBoxKeepAwake: devBoxKeepAwake, relaySupportsHostBuild: hostBuild, relaySupportsHostState: hostState, relaySupportsLoadBand: loadBand,
+            relaySupportsRosterStats: rosterStats);
     }
     Task Put(JsonElement record, CancellationToken token)
     {
@@ -150,6 +151,46 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         Assert.Equal((hostState ? "agent-ha-bridge" : null, hostState ? since : (DateTimeOffset?)null), (health.ViewOnly?.Value, health.DiscoveryHeld?.Since));
     }
 
+    // The roster band goes only to a relay offering rosterStatsV1, and a band change wakes a publication before the heartbeat there.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Roster_band_goes_only_to_a_relay_that_offers_it_and_a_change_publishes(bool rosterStats)
+    {
+        var band = "ok";
+        publication = new(source, "machine", share: true, time: clock,
+            health: now => new(new("0.1.123", now), null, RosterStats: new(band, now)));
+        var heartbeat = clock.Expect(20000);
+        Start(health: true, rosterStats: rosterStats);
+        var health = MachineHealth.Read((await Read()).GetProperty("health"))!;
+        Assert.Equal("0.1.123", health.HostVersion!.Value);
+        Assert.Equal(rosterStats ? "ok" : null, health.RosterStats?.Value);
+        await heartbeat;
+        band = "poor";
+        var coalescing = clock.Expect(75);
+        source.Notify();
+        await coalescing;
+        clock.Time.Advance(TimeSpan.FromMilliseconds(75));
+        if (rosterStats) { Assert.Equal("poor", MachineHealth.Read((await Read()).GetProperty("health"))!.RosterStats!.Value); return; }
+        await Task.Delay(50);
+        Assert.False(sent.Reader.TryPeek(out _));
+    }
+
+    // The health band goes only to a relay offering rosterLoadBandV1, and the record round-trips through the strict reader.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_health_band_goes_only_to_a_relay_that_offers_it(bool loadBand)
+    {
+        var measured = clock.GetUtcNow().AddSeconds(-2);
+        publication = new(source, "machine", share: true, time: clock,
+            health: now => new(new("0.1.123", now), null, Load: new(HealthBand.Tight, "fresh", measured, now)));
+        Start(health: true, loadBand: loadBand);
+        var health = MachineHealth.Read((await Read()).GetProperty("health"))!;
+        Assert.Equal("0.1.123", health.HostVersion!.Value);
+        Assert.Equal(loadBand ? (HealthBand.Tight, "fresh", measured) : null, health.Load is { } b ? (b.Value, b.State, b.MeasuredAt!.Value) : ((string, string, DateTimeOffset)?)null);
+    }
+
     // An older relay refuses unknown health members: channel and architecture go only to one offering rosterHostBuildV1.
     [Theory]
     [InlineData(false)]
@@ -191,6 +232,25 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         }
         Assert.Empty(source.Subscriptions);
         stop.Dispose();
+    }
+
+    // RosterStats: a change's publication delay runs from the change to the put that sends it; the first publish is no change's.
+    [Fact]
+    public async Task A_changes_publication_delay_runs_from_the_change_to_its_put()
+    {
+        var delays = new List<TimeSpan>();
+        publication.Published = delays.Add;
+        var heartbeat = clock.Expect(20000);
+        Start();
+        await Read();
+        await heartbeat;
+        var coalescing = clock.Expect(75);
+        source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working };
+        source.Notify();
+        await coalescing;
+        clock.Time.Advance(TimeSpan.FromMilliseconds(75));
+        await Read();
+        Assert.Equal(TimeSpan.FromMilliseconds(75), Assert.Single(delays));
     }
 
     [Fact]

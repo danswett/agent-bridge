@@ -383,9 +383,7 @@ public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? lo
     {
         var l = Volatile.Read(ref now) ?? throw new LitePeerOfflineException("not connected to the relay");
         if (peerId == l.Relay.DeviceId) { throw new LitePeerOfflineException("not another host"); }
-        SecureChannel ch;
-        try { ch = await l.Hub.OpenAsync(peerId, TimeSpan.FromSeconds(10)); }
-        catch (IOException e) { throw new LitePeerOfflineException(e.Message); }
+        var ch = await OpenedForRequestAsync(l.Hub.OpenAsync(peerId, TimeSpan.FromSeconds(10)));
         try
         {
             var c = LiteChannel.Of(ch);
@@ -402,6 +400,16 @@ public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? lo
             return result.Clone();
         }
         finally { await l.Hub.CloseAsync(ch); }
+    }
+
+    // #7833: any fault opening the channel means the request was never sent, the rule SendAfterOpenAsync already keeps for a lite
+    // send (#7502). Only an IOException read as offline here, so an unanswered handshake (TimeoutException) or a refused one
+    // reached the remote launch sender as some other failure and was reported `unconfirmed`: the caller was told not to send
+    // again something that never left.
+    internal static async Task<T> OpenedForRequestAsync<T>(Task<T> opening)
+    {
+        try { return await opening; }
+        catch (Exception e) when (e is not OutOfMemoryException) { throw new LitePeerOfflineException(e.Message); }
     }
 
     // A watch waits for its own deadline. A first remote launch waits for the target's start and ready wait (Chief P0, Dec 13: a 20 s ready wait

@@ -32,4 +32,39 @@ public class PlaywrightPackagesCacheKeyTests
         Assert.All(prefixes, p => Assert.EndsWith($"{Packages}-{Index}-", p, StringComparison.Ordinal));
         Assert.Single(System.Text.RegularExpressions.Regex.Matches(Scalar(with, "key"), System.Text.RegularExpressions.Regex.Escape(Index)));
     }
+
+    // Main run 49821222700: the hosted image's packages.microsoft.com source answered 403 and failed the update, though no Playwright package comes from it.
+    // The packages step, run for real under bash with a stub download.sh that fails: on a hosted runner apt never sees microsoft-prod, and it is back after;
+    // on a self-hosted runner it is never touched.
+    [Theory, Trait("Category", "Process")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void The_packages_step_hides_the_hosted_images_microsoft_source_from_apt_and_puts_it_back(bool hosted)
+    {
+        var bash = OperatingSystem.IsWindows() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "/bin/bash";
+        var packages = ((YamlSequenceNode)((YamlMappingNode)Action()["runs"])["steps"]).Children.OfType<YamlMappingNode>()
+            .Single(s => s.Children.ContainsKey("id") && Scalar(s, "id") == "packages");
+        Assert.Equal("${{ runner.environment == 'github-hosted' }}", Scalar(packages["env"], "GITHUB_HOSTED"));
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"msprod-{Guid.NewGuid():N}")).FullName;
+        var lists = Directory.CreateDirectory(Path.Combine(dir, "etc", "sources.list.d")).FullName;
+        File.WriteAllText(Path.Combine(lists, "microsoft-prod.list"), "deb https://packages.microsoft.com/ubuntu/24.04/prod noble main\n");
+        File.WriteAllText(Path.Combine(lists, "ubuntu.sources"), "Types: deb\n");
+        File.WriteAllText(Path.Combine(dir, "download.sh"), "ls \"$PLAYWRIGHT_APT_ETC/sources.list.d\" > \"$RUNNER_TEMP/seen\"; exit 100\n");
+        string Unix(string p) => p.Replace('\\', '/');
+        var start = new System.Diagnostics.ProcessStartInfo(bash, ["-eo", "pipefail", "-c", "sudo() { \"$@\"; }\n" + Scalar(packages, "run")]) { RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var (key, value) in new[] { ("BROWSERS", "webkit"), ("GITHUB_HOSTED", hosted ? "true" : "false"), ("RUNNER_TEMP", Unix(dir)),
+                     ("GITHUB_ACTION_PATH", Unix(dir)), ("PLAYWRIGHT_APT_ETC", Unix(Path.Combine(dir, "etc"))) })
+            start.Environment[key] = value;
+        using var p = System.Diagnostics.Process.Start(start)!;
+        var output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+        p.WaitForExit();
+
+        Assert.True(p.ExitCode == 100, output);
+        var seen = File.ReadAllText(Path.Combine(dir, "seen"));
+        Assert.Contains("ubuntu.sources", seen, StringComparison.Ordinal);
+        Assert.Equal(!hosted, seen.Contains("microsoft-prod.list", StringComparison.Ordinal));
+        Assert.True(File.Exists(Path.Combine(lists, "microsoft-prod.list")), output);
+        Assert.Equal(hosted, output.Contains("moved ", StringComparison.Ordinal));
+        Directory.Delete(dir, recursive: true);
+    }
 }

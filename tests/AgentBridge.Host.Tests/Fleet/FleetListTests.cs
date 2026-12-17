@@ -72,6 +72,24 @@ public sealed partial class FleetListTests : IDisposable
         Assert.Contains("my project", named);
     }
 
+    // RosterStats (owner, Dec 15): every listing counts, refused ones included, so a slow or failed call is a rate.
+    [Fact]
+    public async Task Every_listing_and_find_is_counted_with_its_outcome()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        roster.Machines = Frames("build-box");
+        var stats = new RosterStats(TimeProvider.System);
+        var op = Op();
+        op.Stats = stats;
+        await op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body("{}"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => op.HandleAsync(Hello(AgentProtocol.ScopeNone), Body("{}")));
+        // A find refused before any lookup (here, its credential's scope) counts too.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(Hello(AgentProtocol.ScopeNone), Body("""{"sessionId":"agent_bridge_aaaaaaaaaaaaaaaa"}""")));
+        var view = stats.Read(new RosterReadMetrics(_ => { }), null);
+        Assert.Equal((2L, 1L), (view.FleetList.Total, view.FleetList.Ok));
+        Assert.Equal((1L, 1L), (view.FleetFind.Total, view.FleetFind.Outcomes["refused"]));
+    }
+
     static IReadOnlyList<FleetMachine> Frames(object? name, bool includeName = true)
     {
         var frame = new Dictionary<string, object?>
