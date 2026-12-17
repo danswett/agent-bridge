@@ -195,7 +195,8 @@ Slice 4 (Engineering, Dec 14: yes, after the (C) measurement showed global-lock 
 `MERGE_STEP` on, is our own merge step. GitHub's auto-merge is never used (it merges on whatever success stands, stale
 or not); the step merges through the API pinned to the verdict's head, only on arm-check's yes (a success tagged with
 the generation main's head checkpoint names) and only while main's head and that checkpoint, read again just before the
-merge, are still the commit and generation the snapshot judged, and otherwise merges nothing (fail closed). Its runs
+merge, are still the commit and generation the snapshot judged and the checkpoint is still the status poster's own
+(review, Dec 17: another status writer could post a superseded generation back under the same name), and otherwise merges nothing (fail closed). Its runs
 are serialized in one group, so main moves under it only by a merge outside the step, in the second between that read
 and the merge (GitHub offers no base-sha fence). Main's CI evidence can also change (a run finishing red) before the sweep
 it starts records the new generation; until then the checkpoint still names the old one. Engineering accepted both
@@ -224,7 +225,9 @@ its description the bare generation (what arm-check and every writer match), its
 `carried-from=M&pr=N&generation=`; the pull request's number is only named there. It is never a verdict on main's CI:
 when main's CI says something new the generation changes, nothing more is carried, and the sweep that follows records
 the new one. Between that last read and the post, only a writer outside the lock could write C's checkpoint: a
-cancelled writer's request still in flight (the accepted cancellation residual above) or a post made by hand.
+cancelled writer's request still in flight, or a post made by hand. That is an OPEN residual, awaiting Engineering's
+disposition, and not the accepted one above: that acceptance covers an obsolete verdict on a head that has moved, while
+a late C/G1 post landing after C/G2 is a checkpoint on a commit that is still main's head.
 ## Code slice and activation boundary
 
 The safe implementation is not a concurrency-expression-only edit. Moving the

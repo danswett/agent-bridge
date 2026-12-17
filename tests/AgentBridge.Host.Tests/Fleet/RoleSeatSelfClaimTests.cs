@@ -25,6 +25,7 @@ public sealed class RoleSeatSelfClaimTests : IDisposable
         public Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default)
         { Claims.Add((roleName, roleClass, sessionId, activationId)); return Task.FromResult(new SeatClaim(Error, RoleSeatId.For(roleName), Error is null ? 4 : 0)); }
         public Task<SeatHolder> ReadAsync(string roleName, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<SeatList> ReadAllAsync(CancellationToken ct = default) => throw new NotSupportedException();
         public Task<string?> EndAsync(string roleName, string sessionId, CancellationToken ct = default) => throw new NotSupportedException();
     }
 

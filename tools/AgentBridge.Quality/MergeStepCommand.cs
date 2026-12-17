@@ -22,8 +22,8 @@ static class MergeStepCommand
         """;
     internal const string Merge = "mutation($id: ID!, $head: GitObjectID!) { mergePullRequest(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { pullRequest { mergeCommit { oid } } } }";
     const string Disable = "mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }";
-    const string Fresh = """query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: "refs/heads/main") { target { oid ... on Commit { status { context(name: "merge-rule-generation") { state description } } } } } } }""";
-    const string FreshJq = """.data.repository.ref.target | [.oid, (.status.context.state // ""), (.status.context.description // "")] | join(" ")""";
+    // Main as the snapshot names it (repository.main), creator included, so arm-check's own reading of the checkpoint judges it.
+    internal const string Fresh = """query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { main: ref(qualifiedName: "refs/heads/main") { target { oid ... on Commit { status { context(name: "merge-rule-generation") { state description creator { login } } } } } } } }""";
     const string Open = """
         query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) {
           pullRequests(states: OPEN, baseRefName: "main", first: 50, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) { pageInfo { hasNextPage endCursor } nodes {
@@ -155,17 +155,40 @@ static class MergeStepCommand
                 output.WriteLine($"#{pr} not merged at {head} in this run: it already merged #{merged[0]!["pr"]}, and the new main is not recorded yet");
                 return true;
             }
-            // One read: main's head now, and its merge-rule-generation checkpoint (the generation arm-check matched).
-            var fresh = Gh(["api", "graphql", .. repo, "-f", "query=" + Fresh, "--jq", FreshJq]);
-            if (fresh.Exit != 0)
+            // One read: main's head now, and its merge-rule-generation checkpoint (the generation arm-check matched) with its
+            // poster. Review, Dec 17: this read took any writer's checkpoint, so after the evaluator recorded a new generation
+            // another status writer could post the old one back and the step merged on it. The poster is now judged by the
+            // code that judged the snapshot (ArmCheckCommand.CurrentGeneration, against DIR's status_poster).
+            var fresh = Gh(["api", "graphql", .. repo, "-f", "query=" + Fresh]);
+            string now;
+            bool posters;
+            try
+            {
+                if (fresh.Exit != 0) throw new JsonException();
+                using var read = JsonDocument.Parse(fresh.Out);
+                var repositoryNow = read.RootElement.GetProperty("data").GetProperty("repository");
+                var target = repositoryNow.GetProperty("main").GetProperty("target");
+                var checkpoint = target.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.Object
+                    && status.TryGetProperty("context", out var context) && context.ValueKind == JsonValueKind.Object ? context : default;
+                string Field(string name) => checkpoint.ValueKind == JsonValueKind.Object && checkpoint.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString()! : "";
+                now = $"{target.GetProperty("oid").GetString()} {Field("state")} {Field("description")}";
+                posters = ArmCheckCommand.CurrentGeneration(MergeRuleConfig.Load(Path.Combine(dir, "quality", "merge-rule.yml")), repositoryNow) == generation[..16];
+            }
+            catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or IOException or UnauthorizedAccessException
+                or ArgumentException or FormatException or YamlDotNet.Core.YamlException)
             {
                 output.WriteLine($"::warning::#{pr} not merged at {head}: main unreadable");
                 return false;
             }
-            var now = fresh.Out.ReplaceLineEndings("\n").TrimEnd('\n');
             if (now != $"{main} PENDING {generation}" && now != $"{main} SUCCESS {generation}")
             {
                 output.WriteLine($"#{pr} not merged at {head}: main or its generation moved since the verdict was read ({main} {generation}, now {now})");
+                return true;
+            }
+            if (!posters)
+            {
+                output.WriteLine($"::warning::#{pr} not merged at {head}: main's checkpoint was not posted by the merge rule's status poster");
+                Unmerged(pr, head, "main's merge-rule-generation checkpoint was not posted by the merge rule's status poster");
                 return true;
             }
             var merge = Gh("api", "graphql", "-f", "id=" + id, "-f", "head=" + head, "-f", "query=" + Merge, "--jq", ".data.mergePullRequest.pullRequest.mergeCommit.oid // \"\"");
