@@ -605,7 +605,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // L5 activation (session-adoption.md §4 and §9): each session's input owner is read from the account's inbox store, and every console
     // typist goes through one fence, so nothing typed or read acts on an inbox-owned session. A session is inbox-owned only once keeper.session
     // persists it (agents.headless.copilot on); until then no store exists and nothing changes.
-    using var hostInbox = new HostInbox(Path.Combine(identity.Folder, "inbox"), () => identity.Account?.AccountId, () => DateTimeOffset.UtcNow);
+    using var hostInbox = new HostInbox(Path.Combine(identity.Folder, "inbox"), () => identity.Account?.AccountId, () => DateTimeOffset.UtcNow, Log);
     var inputOwnership = new InboxInputOwnership(hostInbox.Owns, Log);
     // Before the source starts, so a headless session listed at start already reads as its fleet name. Only a title: a store that
     // can't be read leaves it the agent's own, where typing fails closed (InboxInputOwnership).
@@ -648,9 +648,13 @@ async Task<int> ServeAsync(HostHandover handover)
         hostInbox.OrCreate, () => identity.Account?.AccountId, Path.Combine(identity.Folder, "inbox"),
         () => Launchers.Find("copilot") is { } copilot ? agentLocator.Find(copilot, settings.Launch.Agent(copilot.Id)) : null, (start, arguments) =>
         {
-            using var keeper = AgentBridge.Inbox.Launch.KeeperProcesses.Start(Environment.ProcessPath!, ["keeper", "--profile", profile, .. arguments],
-                start.Environment, start.Directory);
-            return keeper.Process;
+            // From the copied runtime, so a live keeper does not hold the installation against an app update.
+            return SessionConsoleImage.Start("keeper", Environment.ProcessPath!, exe =>
+            {
+                using var keeper = AgentBridge.Inbox.Launch.KeeperProcesses.Start(exe, ["keeper", "--profile", profile, .. arguments],
+                    start.Environment, start.Directory);
+                return keeper.Process;
+            }, Log);
         }, log: Log, alive: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open is { HasExited: false }; },
         terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; });
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
@@ -950,6 +954,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // Owner, Dec 15: every roster read and fleet.list/fleet.find call counted, with outcomes and latency (host.roster.stats).
     var rosterStats = new AgentBridge.Host.Fleet.RosterStats(TimeProvider.System);
     Func<object?> rosterStatsView = () => null;
+    Func<DateTimeOffset, HealthObservation?> rosterBand = _ => null;
     // This host's discovery hold and when it began, for the roster (MachineHealth.DiscoveryHeld).
     HeldSince? HeldNow(DateTimeOffset now) => source.HeldSince is { } since ? new("held", since, now) : null;
     // This host's health band (ui.md §6.6.1), from the reading the load channel answers with (LoadService); none while load sharing is off.
@@ -973,6 +978,8 @@ async Task<int> ServeAsync(HostHandover handover)
             // The Fleet page (owner, Dec 15): why this host is view only, and since when its discovery is held, as fixed words.
             ViewOnly = ViewOnlyCode() is { } code ? new(code, now) : null,
             DiscoveryHeld = HeldNow(now),
+            // The roster's own performance on this host as a band word (owner, Dec 15); not computed while it is dark.
+            RosterStats = MachineHealth.PublishRosterStats ? rosterBand(now) : null,
             Load = LoadBandNow(now),
         },
         // Cut 22: the lane's own fresh screen reads ride the row; each read that changes them wakes the publication.
@@ -988,6 +995,7 @@ async Task<int> ServeAsync(HostHandover handover)
     fleetNames.Committed += fleetPublication.MetadataCommitted;
     launcher.RegistryMetadataCommitted += fleetPublication.MetadataCommitted;
     var loadService = new LoadService(source, () => load.Current, () => settings.LoadEnabled, Log);
+    var machineLoads = new MachineLoadReads(machine.Id, () => settings.LoadEnabled ? loadService.Record() : null) { Trust = trustedPeers };
     var recentFleetActivity = new AgentBridge.Host.Fleet.RecentFleetActivity(() => identity.Account?.AccountId, samePcPin.AccountGate);
     // Owner P0 (Dec 14): the person's remote clear of a Copilot input box. Its own composer (the mailbox's opens with the lane), under the
     // inbox fence, the delivery gate and a reply's final fences: not read-only, no launch holding the window, the same live incarnation.
@@ -1192,6 +1200,7 @@ async Task<int> ServeAsync(HostHandover handover)
         Disk = new ProfileDisk(serveFolder!, log: Log).StatusLine,
         PathWarning = () => PathHealth.Capture().Warning,
         SenderCustody = () => senderOutbox?.StatusLine(),
+        InboxStore = () => hostInbox.Attention,
         Agents = agentReadiness,
         AgentSetup = agentSetup,
         AgentInstall = agentInstall,
@@ -1254,6 +1263,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var liteRegistry = new AgentBridge.Host.Fleet.RelayFleetRoster(accountGate: samePcPin.AccountGate, currentAccount: () => identity.Account?.AccountId,
         verifiedHealth: fleetTrust.VerifiedRoster, checkpointPath: Path.Combine(identity.Folder, "fleet-reader-checkpoint.json")) { ReadMetrics = rosterReads };
     rosterStatsView = () => rosterStats.Read(rosterReads, liteRegistry.PublishedMachines);
+    rosterBand = now => new(AgentBridge.Host.Fleet.RosterStats.Band(rosterStats.Read(rosterReads, liteRegistry.PublishedMachines)), now);
+    diagnostics.BindRoster(() => AgentBridge.Host.Fleet.RosterStats.Diagnostics(rosterStats.Read(rosterReads, liteRegistry.PublishedMachines)));
     // One fixed-key line every 10 minutes for the fleet telemetry collector (RosterStats.Line).
     _ = Task.Run(async () =>
     {
@@ -1370,7 +1381,7 @@ async Task<int> ServeAsync(HostHandover handover)
             keeperRegister: new KeeperRegisterOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Registration,
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
-                committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))), meter: hostMeter, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel))), Log); }
+                committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel))), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);
@@ -1493,6 +1504,7 @@ async Task<int> ServeAsync(HostHandover handover)
             liteRegistry.Attach(relay);
             Volatile.Write(ref pinRelay, relay);
             usagePeers?.Attach(relay, hub);
+            machineLoads.Attach(relay, hub);
             trustAnswers.Attach(relay);
             escapedApprovals.Attach(relay);
             replyClear.Attach(relay);
@@ -1520,6 +1532,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsDevBoxKeepAwake: relay.Capabilities.Contains(MachineHealth.DevBoxKeepAwakeCapability),
                 relaySupportsHostBuild: MachineHealth.PublishHostBuild && relay.Capabilities.Contains(MachineHealth.HostBuildCapability),
                 relaySupportsHostState: MachineHealth.PublishHostState && relay.Capabilities.Contains(MachineHealth.HostStateCapability),
+                relaySupportsRosterStats: MachineHealth.PublishRosterStats && relay.Capabilities.Contains(MachineHealth.RosterStatsCapability),
                 relaySupportsLoadBand: MachineHealth.PublishLoadBand && relay.Capabilities.Contains(MachineHealth.LoadBandCapability),
                 // Eng flip (#6397): every online roster reader runs #6947 or later (v0.1.13043; host floors met per the owner, Dec 12), so widened stamps break none.
                 relaySupportsFieldObservedAtV2: relay.Capabilities.Contains(RosterFieldObservedAt.WidenedCapability),
@@ -1592,6 +1605,7 @@ async Task<int> ServeAsync(HostHandover handover)
             liteRegistry.Attach(null);
             Volatile.Write(ref pinRelay, null);
             usagePeers?.Attach(null, null);
+            machineLoads.Attach(null, null);
             trustAnswers.Attach(null);
             escapedApprovals.Attach(null);
             replyClear.Attach(null);
