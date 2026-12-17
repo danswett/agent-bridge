@@ -139,8 +139,10 @@ the bound is time, per Fable's 09:37 counter):
   lane (section 7, D3).
 - Shadow mode logs both numbers for every head judged: hours and commits between the tested
   base and main's head. After a day, the age limit is chosen from that distribution.
-- This is the general floor. Any carry-forward of a result (Eng Lead's 08:32 ruling for
-  Fable's S-A) stays stricter: the exact base (0 behind) and an equal tree.
+- This is the general floor, and it also applies to Fable's S-A carry-forward. Per Eng Lead
+  (09:39), S-A is built with conditions 2 to 5 only and no exact-base condition; the base
+  requirement belongs to this rule. MERGE_STEP stays off until S-A to S-C have landed and this
+  rule is enforced.
 - There is no file- or project-overlap exemption: #6141 and #6602 broke main through
   tests written against behaviour main no longer had (#8291); a file-overlap check need not
   catch that. This replaces the Nov 15 policy's "more than 3 behind only with no overlap"
