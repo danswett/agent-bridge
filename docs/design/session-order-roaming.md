@@ -184,6 +184,14 @@ never while a row is grabbed (#1209). It applies as one batch when the pointer l
 refresh, with `shift` motion; instant with reduced motion. Focus stays on its row. Nothing is
 announced.
 
+S6p wires this into the PWA (`pwa/js/order-roam-wire.js`). Settings has one switch, "Sync order,
+pins and groups across your devices", off until switched on; read state does not roam yet, so the
+label leaves it out. While on, the PWA pulls on connect and every 30 s while visible, and pushes
+1 s after the person's own edit (a roamed record never echoes back as a push). A pulled record is
+released only when the list reports itself quiet (`SessionListView.quiet`/`onQuiet`). The second
+line shows the §6 wording, and a relay that names no account is "Not fully synced". Turning the
+switch off or signing out forgets that account's key and floors on this device.
+
 ## 8. Read state (visible behaviour)
 
 1. A session is read when it is open, visible and focused and the newest main-agent message (#521)

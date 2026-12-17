@@ -1,0 +1,141 @@
+// Your order roams, wired (#759 S6p): off until switched on, pull on connect and while visible,
+// a debounced push of this device's own edits, and a roamed record drawn only when the list is quiet.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { SessionOrder, orderKey } from '../../js/session-order.js';
+import { createOrderSync } from '../../js/order-sync.js';
+import { LIMITS } from '../../js/order-record.js';
+import { OrderRoaming, roamStores } from '../../js/order-roam-wire.js';
+
+class MemoryStorage {
+  map = new Map();
+  getItem(k) { return this.map.has(k) ? this.map.get(k) : null; }
+  setItem(k, v) { this.map.set(k, String(v)); }
+}
+const entry = (id, n) => ({ hostId: 'h1', session: { id, title: id, updatedAt: `2026-11-01T12:00:${String(n).padStart(2, '0')}.000Z` } });
+const key = (id) => orderKey('h1', id);
+const list = [entry('a', 3), entry('b', 2), entry('c', 1)];
+const sealer = {
+  async seal(text) { const b = new TextEncoder().encode(text); const body = new Uint8Array(LIMITS.overhead + b.length); body.set(b, LIMITS.overhead); return body; },
+  async open(body) { return new TextDecoder().decode(body.subarray(LIMITS.overhead)); },
+};
+function server() {
+  return {
+    version: 0, body: null, gets: 0,
+    async get() { this.gets += 1; return { status: 'ok', version: this.version, body: this.body?.slice() ?? null }; },
+    async put({ version, body }) {
+      if (version !== this.version) { return { status: 'conflict' }; }
+      this.body = body.slice(); this.version += 1;
+      return { status: 'ok', version: this.version };
+    },
+  };
+}
+function timers() {
+  const t = { queue: new Map(), next: 1 };
+  t.setTimeout = (fn) => { const id = t.next++; t.queue.set(id, fn); return id; };
+  t.clearTimeout = (id) => { t.queue.delete(id); };
+  t.flush = () => { const fns = [...t.queue.values()]; t.queue.clear(); for (const fn of fns) { fn(); } };
+  return t;
+}
+const settle = () => new Promise((r) => { setTimeout(r, 0); });
+const where = { records: {}, identity: { deviceId: 'd' }, account: '12345' };
+
+function device(relay, { on = true, ready = () => 'ready' } = {}) {
+  const storage = new MemoryStorage();
+  if (on) { storage.setItem('agent-bridge.order-roam', 'on'); }
+  const order = new SessionOrder({ storage: new MemoryStorage(), now: () => Date.UTC(2026, 11, 16) });
+  order.arrange(list);
+  const d = { order, quiet: true, draws: 0, lines: [], starts: 0, stops: [], timers: timers() };
+  d.view = () => order.arrange(list).sessions.map((e) => e.session.id);
+  d.roaming = new OrderRoaming({
+    order, kv: {}, storage, timers: d.timers, clock: { now: () => 0 },
+    quiet: () => d.quiet, redraw: () => { d.draws += 1; }, onStatus: (line) => d.lines.push(line),
+    start: async ({ order: store, clock, account }) => {
+      d.starts += 1;
+      assert.equal(account, '12345');
+      const state = ready();
+      return state === 'ready' ? { state, sync: createOrderSync({ transport: relay, sealer, order: store, clock }) } : { state, sync: null };
+    },
+    stop: async (stores) => { d.stops.push(stores); },
+  });
+  return d;
+}
+
+test('roaming is off until switched on: connecting reads and writes nothing', async () => {
+  const relay = server();
+  const d = device(relay, { on: false });
+  assert.equal(d.roaming.enabled, false);
+  await d.roaming.connected(where);
+  d.order.place(key('c'), key('a'));
+  d.timers.flush();
+  await d.roaming.tick();
+  assert.equal(d.starts, 0);
+  assert.equal(relay.gets, 0);
+  assert.equal(d.roaming.line, '');
+});
+
+test('an edit is pushed once after a pause; a roamed one draws only when the list is quiet', async () => {
+  const relay = server();
+  const one = device(relay), two = device(relay);
+  await one.roaming.connected(where);
+  await two.roaming.connected(where);
+  const id = one.order.createGroup('Builds');
+  one.order.setGroup(key('c'), id);
+  one.order.place(key('c'), key('a'));
+  assert.equal(one.timers.queue.size, 1, 'three edits, one push waiting');
+  const before = relay.version;
+  one.timers.flush();
+  await settle();
+  assert.equal(relay.version, before + 1);
+
+  two.quiet = false;
+  await two.roaming.tick();
+  assert.deepEqual(two.view(), ['a', 'b', 'c'], 'nothing moves under the pointer');
+  assert.equal(two.draws, 0);
+  assert.equal(two.timers.queue.size, 0, 'a roamed record is not pushed back as an edit');
+  two.quiet = true;
+  assert.equal(two.roaming.release(), true);
+  assert.equal(two.draws, 1);
+  assert.deepEqual(two.order.groups, [{ id, name: 'Builds' }]);
+  assert.equal(two.order.groupFor(key('c')), id);
+  assert.deepEqual(two.view(), one.view());
+  assert.equal(two.roaming.release(), false, 'nothing staged, nothing drawn');
+});
+
+test('no other device holding the key yet: the quiet second line waits, and a later pull starts', async () => {
+  const relay = server();
+  let state = 'waiting';
+  const d = device(relay, { ready: () => state });
+  await d.roaming.connected(where);
+  assert.equal(d.roaming.line, 'Waiting for another of your devices');
+  state = 'ready';
+  await d.roaming.tick();
+  assert.equal(d.starts, 2);
+  assert.equal(d.roaming.line, '');
+  assert.deepEqual(d.lines, ['Waiting for another of your devices', '']);
+});
+
+test('a relay that names no account is Not fully synced, never a guess', async () => {
+  const d = device(server());
+  await d.roaming.connected({ ...where, account: null });
+  assert.equal(d.starts, 0);
+  assert.equal(d.roaming.line, 'Not fully synced');
+});
+
+test('turning it off or signing out forgets this account\'s key and floors, and stops pushing', async () => {
+  const relay = server();
+  const d = device(relay);
+  await d.roaming.connected(where);
+  await d.roaming.setEnabled(false);
+  assert.equal(d.stops.length, 1);
+  d.order.place(key('c'), key('a'));
+  assert.equal(d.timers.queue.size, 0);
+  await d.roaming.setEnabled(true);
+  assert.equal(d.starts, 2, 'switched back on while connected, it starts again');
+  await d.roaming.signedOut();
+  assert.equal(d.stops.length, 2);
+  const kv = new Map();
+  const stores = roamStores({ get: (k) => kv.get(k), put: (k, v) => kv.set(k, v), delete: (k) => kv.delete(k) }, '12345');
+  stores.kept.put(1);
+  assert.deepEqual([...kv.keys()], ['order-roam.keyring.12345']);
+});

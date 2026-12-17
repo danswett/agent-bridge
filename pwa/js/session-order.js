@@ -75,6 +75,7 @@ export class SessionOrder {
   #state;
   #usable = true;
   #pinListeners = new Set();
+  #changeListeners = new Set();
   #told;
   #ended = [];
   // What the last arrange() showed, by group: moves are among the rows on screen, not among
@@ -111,6 +112,10 @@ export class SessionOrder {
   get pinnedKeys() { return [...this.#state.pinned]; }
 
   onPinsChange(fn) { this.#pinListeners.add(fn); return () => this.#pinListeners.delete(fn); }
+
+  // A listener for this device's own edits (order roaming pushes them); a merged record
+  // written or drawn by syncStore() is not one. Returns what removes the listener.
+  onChange(fn) { this.#changeListeners.add(fn); return () => this.#changeListeners.delete(fn); }
 
   get groups() {
     return Object.entries(this.#state.groupRecords.groups)
@@ -498,7 +503,7 @@ export class SessionOrder {
       write: (text) => {
         kept();
         s.staged = mergeOrder(s.staged, toMergeForm(parseOrder(text)));
-        this.#save();
+        this.#save(false);
         kept();
       },
       applyBatch: (text) => {
@@ -511,7 +516,7 @@ export class SessionOrder {
         s.order = lists.order;
         const live = (id) => s.groupRecords.groups[id] && !s.groupRecords.groups[id].tombstone;
         s.collapsedGroups = s.collapsedGroups.filter(live);
-        this.#save();
+        this.#save(false);
       },
     });
   }
@@ -525,8 +530,13 @@ export class SessionOrder {
     }
   }
 
-  #save() {
+  #save(own = true) {
     this.#tellPins();
+    if (own) {
+      for (const fn of this.#changeListeners) {
+        try { fn(); } catch (e) { console.error(e); }
+      }
+    }
     if (!this.#usable) { return; }
     try {
       this.storage.setItem(KEY, JSON.stringify(this.#state));
