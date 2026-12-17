@@ -6,6 +6,7 @@ using AgentBridge.Host.Core.Intake;
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Tests;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -50,10 +51,14 @@ public sealed class LocalApiTests : IAsyncLifetime
     string? haRefused;
     Func<Uri, Action<string, string>, CancellationToken, Task<SignInResult>> signIn = (_, _, _) => Task.FromException<SignInResult>(new InvalidOperationException("no relay in these tests"));
     (SignInResult Account, Uri Relay)? saved;
+    object? rosterStats;
     RelayAccount? credential;
     string? probesFinishing;
+    IReadOnlyList<JsonElement> crashes = [];
     int probeHolds;
+    int probesAbandoned;
     Func<Task<IDisposable?>> prepareStop = () => Task.FromResult<IDisposable?>(new CancellationTokenSource());
+    Func<CancellationToken, Task<IDisposable?>>? prepareUpdateStop;
 
     public LocalApiTests()
     {
@@ -71,7 +76,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         await source.RefreshAsync();
         var machine = new MachineInfo("host-id", "Test host", "windows", "0.1.0");
         updates = new UpdateService("0.1.0");
-        service = new SessionService(source, machine, replies: intentReplies, push: new PushNotifier(source, machine, PushStore.Load(null, "acct"))) { Updates = updates };
+        service = new SessionService(source, machine, replies: intentReplies, push: new PushNotifier(source, machine, PushStore.Load(null, "acct"))) { Updates = updates, Thumbnails = new AttachmentThumbnails(Path.Combine(profile, "staged"), new FakeThumbnailCodec()) };
         var roots = f.Options();
         readiness = new AgentReadinessService(profile, new IntakeState.AgentHomes(roots.CopilotHome, roots.ClaudeHome, roots.CodexHome),
             LaunchConfig.Default, new MissingAgents(), new NoCommands(), () => null);
@@ -105,13 +110,18 @@ public sealed class LocalApiTests : IAsyncLifetime
             HomeAssistant = () => Volatile.Read(ref haRefused),
             Relay = () => new Uri("https://relay.example/"),
             Credential = () => credential,
+            RosterStats = () => rosterStats,
             SignIn = (relay, show, ct) => signIn(relay, show, ct),
             SignedIn = (account, relay) => saved = (account, relay),
             Stop = () => Interlocked.Increment(ref stops),
+            AbandonUsageProbes = () => Interlocked.Increment(ref probesAbandoned),
+            PrepareReplacement = () => Interlocked.Increment(ref replacementsPrepared),
             PrepareStop = () => prepareStop(),
+            PrepareUpdateStop = ct => prepareUpdateStop is { } update ? update(ct) : prepareStop(),
             Restart = () => Interlocked.Increment(ref restarts),
             HoldProbes = () => { Interlocked.Increment(ref probeHolds); return probesFinishing; },
-        });
+            Crashes = () => crashes,
+        }, m => { lock (logged) { logged.Add(m); } });
         authorization = new RemoteAuthorization(false, new TrustedPeerStore(profile, hostKey.Public, () => "acct"));
         server = LocalServer.Start(LocalEndpoint.For(profile), LocalApi.Handler(service, control, callers, m => { lock (logged) { logged.Add(m); } }, authorization));
         owned.Add(server);
@@ -140,6 +150,138 @@ public sealed class LocalApiTests : IAsyncLifetime
     {
         using var cts = new CancellationTokenSource(Patience);
         return await ch.Events.ReadAsync(cts.Token);
+    }
+
+    static LocalChannel PriorityChannel(ProcessAncestry ancestry)
+    {
+        var constructor = typeof(LocalChannel).GetConstructors(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Single();
+        var local = (LocalChannel)constructor.Invoke([Stream.Null, "fixture", "fixture", "local", null, ProtocolJson.Options, 8]);
+        typeof(LocalChannel).GetProperty(nameof(LocalChannel.Peer))!.SetValue(local,
+            new PipePeer(int.MaxValue, "fixture", false, "host") { Ancestry = ancestry });
+        return local;
+    }
+
+    [Theory]
+    [InlineData("agent")]
+    [InlineData("app")]
+    [InlineData("credential")]
+    [InlineData("revoked")]
+    [InlineData("script")]
+    [InlineData("nonDesktop")]
+    [InlineData("incomplete")]
+    [InlineData("remote")]
+    public async Task Priority_mutations_refuse_nonperson_callers_before_changing_state(string reason)
+    {
+        var shell = CallerGuard.DesktopShell() ?? new PeerProcess(7, Fixture.T0, @"C:\Windows\explorer.exe");
+        var ancestry = new ProcessAncestry([new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!),
+            reason == "nonDesktop" ? shell with { Id = -1 } : shell], reason != "incomplete");
+        var credentials = new AgentCredentials(profile, "machine");
+        var changed = new List<string>();
+        var kind = reason == "agent" ? CallerKind.Agent : reason == "app" ? CallerKind.App : CallerKind.HostCli;
+        var handler = LocalApi.Handler(service, control, new FixedCallerGuard(new Caller(kind, "fixture")),
+            credentials: credentials, priority: (op, _, _) => { changed.Add(op); return new object(); },
+            inbox: _ => { changed.Add("inbox"); return new object(); });
+        foreach (var op in new[] { "priority.issue", "priority.revoke", MailboxPersonCommands.Op })
+        {
+            await using var local = PriorityChannel(ancestry);
+            if (reason is "credential" or "revoked")
+            {
+                var token = credentials.Mint("fixture", "launch", int.MaxValue, Fixture.T0, AgentProtocol.ScopeRead);
+                credentials.Accept(local, credentials.Check(token, ancestry).Accepted!);
+                if (reason == "revoked") { Assert.True(credentials.Revoke("fixture", "fixture")); Assert.Null(credentials.Of(local)); }
+            }
+            if (reason == "script") { credentials.Accept(local, credentials.MintScript(op == MailboxPersonCommands.Op ? "inbox-fixture" : "priority-fixture").Credential); }
+            var before = credentials.Count;
+            IProtocolChannel channel = reason == "remote" ? new OtherPriorityChannel() : local;
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => handler(
+                channel, op, JsonSerializer.SerializeToElement(new { })));
+            Assert.StartsWith("refused:", error.Message);
+            Assert.Empty(changed);
+            Assert.Equal(before, credentials.Count);
+        }
+    }
+
+    [Theory]
+    [InlineData("agent", false)]
+    [InlineData("credential", false)]
+    [InlineData("remote", false)]
+    [InlineData("app", true)]
+    public async Task Fleet_flags_are_set_only_by_the_uncredentialed_person(string reason, bool accepted)
+    {
+        var ancestry = new ProcessAncestry([new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!)], true);
+        var credentials = new AgentCredentials(profile, "machine");
+        var flags = new AgentBridge.Host.Lite.FleetFlags(profile, new string('a', 32));
+        var sessions = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0")) { FleetFlags = flags };
+        var handler = LocalApi.Handler(sessions, control, new FixedCallerGuard(new Caller(reason == "agent" ? CallerKind.Agent : CallerKind.App, "fixture")), credentials: credentials);
+        await using var local = PriorityChannel(ancestry);
+        if (reason == "credential") { credentials.Accept(local, credentials.Check(credentials.Mint("fixture", "launch", int.MaxValue, Fixture.T0, AgentProtocol.ScopeRead), ancestry).Accepted!); }
+        IProtocolChannel channel = reason == "remote" ? new OtherPriorityChannel() : local;
+        var body = JsonSerializer.SerializeToElement(new { messaging = "off", relay = "on" });
+        if (!accepted) { Assert.StartsWith("refused:", (await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, AgentBridge.Host.Lite.FleetFlags.SetOp, body))).Message); }
+        else { await handler(channel, AgentBridge.Host.Lite.FleetFlags.SetOp, body); }
+        Assert.Equal(!accepted, flags.MessagingOn);
+    }
+
+    [DesktopPriorityFact]
+    public async Task Priority_mutations_admit_the_uncredentialed_persons_desktop_cli()
+    {
+        var shell = Assert.IsType<PeerProcess>(CallerGuard.DesktopShell());
+        var ancestry = new ProcessAncestry(
+            [new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!), shell], true);
+        await using var local = PriorityChannel(ancestry);
+        var current = ancestry;
+        var guard = new CallerGuard(() => [], null, time: new Microsoft.Extensions.Time.Testing.FakeTimeProvider(),
+            ancestryOf: _ => current, hostImage: Environment.ProcessPath);
+        var credentials = new AgentCredentials(profile, "machine");
+        var changed = new List<string>();
+        var body = JsonSerializer.SerializeToElement(new { principal = "fixture", hourly = 1, minutes = 60, id = Guid.NewGuid() });
+        var result = new object();
+        var handler = LocalApi.Handler(service, control, guard,
+            credentials: credentials, priority: (op, data, person) =>
+            {
+                Assert.True(person());
+                current = ProcessAncestry.Unknown;
+                Assert.False(person());
+                Assert.Equal(body.GetRawText(), data.GetRawText());
+                changed.Add(op);
+                return result;
+            });
+        foreach (var op in new[] { "priority.issue", "priority.revoke" })
+        { current = ancestry; Assert.Same(result, await handler(local, op, body)); }
+        Assert.Equal(["priority.issue", "priority.revoke"], changed);
+    }
+
+    sealed class DesktopPriorityFactAttribute : FactAttribute
+    {
+        public DesktopPriorityFactAttribute()
+        {
+            if (CallerGuard.DesktopShell() is null) { Skip = "Priority person admission requires a Windows desktop shell."; }
+        }
+    }
+
+    sealed class OtherPriorityChannel : IProtocolChannel
+    {
+        public string PeerId => "fixture";
+        public string PeerName => "fixture";
+        public string PeerKind => "relay";
+        public bool IsOpen => true;
+        public Task Closed => Task.CompletedTask;
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => throw new NotSupportedException();
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("88888888-8888-4888-8888-888888888888")]
+    public async Task Pending_queue_content_is_for_the_person_not_an_agent(string? queueRequest)
+    {
+        var channel = await ConnectAsync();
+        var person = await channel.CallAsync<Session>(Ops.SessionGet, new { id = Id, include = "queue", queueRequest });
+        Assert.NotNull(person.Queue);
+        callers.Current = new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture agent"));
+        var refused = await Assert.ThrowsAsync<HostErrorException>(() =>
+            channel.CallAsync(Ops.SessionGet, new { id = Id, include = "queue", queueRequest }));
+        Assert.Contains("reading pending messages is for the person", refused.Message);
+        Assert.Equal(Id, (await channel.CallAsync<Session>(Ops.SessionGet, new { id = Id })).Id);
     }
 
     [Theory]
@@ -373,6 +515,8 @@ public sealed class LocalApiTests : IAsyncLifetime
     {
         var ch = await ConnectAsync();
         Assert.Contains(HostOps.AgentSetupCapability, (await ch.HelloAsync()).Capabilities);
+        Assert.Contains(HostOps.AgentMcpSetupCapability, (await ch.HelloAsync()).Capabilities);
+        Assert.Contains(HostOps.AgentMcpMultiAgentSetupCapability, (await ch.HelloAsync()).Capabilities);
 
         var result = await ch.CallAsync<AgentSetupResult>(HostOps.AgentsSetup, new AgentSetupRequest("claude", "install"));
 
@@ -391,9 +535,11 @@ public sealed class LocalApiTests : IAsyncLifetime
         callers.Current = new FixedCallerGuard(new Caller(kind, "test caller"));
         var ch = await ConnectAsync();
         Assert.DoesNotContain(HostOps.AgentSetupCapability, (await ch.HelloAsync()).Capabilities);
+        Assert.DoesNotContain(HostOps.AgentMcpSetupCapability, (await ch.HelloAsync()).Capabilities);
+        Assert.DoesNotContain(HostOps.AgentMcpMultiAgentSetupCapability, (await ch.HelloAsync()).Capabilities);
 
         await Assert.ThrowsAsync<HostErrorException>(() =>
-            ch.CallAsync(HostOps.AgentsSetup, new AgentSetupRequest("claude", "install")));
+            ch.CallAsync(HostOps.AgentsSetup, new AgentSetupRequest("claude", "install", true)));
 
         Assert.Null(IntakeState.Load(profile).State);
         Assert.False(setup.RestartRequired);
@@ -655,6 +801,131 @@ public sealed class LocalApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task The_apps_agent_messaging_scope_round_trips_keeps_other_agent_messaging_keys_and_needs_no_restart()
+    {
+        var path = Path.Combine(profile, "config.json");
+        File.WriteAllText(path, """{"agentMessaging":{"remote":"own-account","allowAllTargets":true},"permissions":{"remoteApproval":true}}""");
+        var ch = await ConnectAsync();
+        await ch.CallAsync<HostStatus>(HostOps.Subscribe);
+
+        var off = await ch.CallAsync(HostOps.Settings, new { agentMessagingScope = "off" });
+
+        Assert.Equal("off", off.GetProperty("settings").GetProperty("agentMessagingScope").GetString());
+        Assert.False(off.GetProperty("restartRequired").GetBoolean());
+        Assert.Equal("off", (await NextAsync(ch)).Data.GetProperty("settings").GetProperty("agentMessagingScope").GetString());
+        var saved = JsonNode.Parse(File.ReadAllText(path))!;
+        Assert.Equal("off", saved["agentMessaging"]!["scope"]!.GetValue<string>());
+        Assert.True(saved["agentMessaging"]!["allowAllTargets"]!.GetValue<bool>());
+        Assert.Equal("own-account", saved["agentMessaging"]!["remote"]!.GetValue<string>());
+        Assert.True(saved["permissions"]!["remoteApproval"]!.GetValue<bool>());
+        Assert.False((await ch.CallAsync<HostStatus>(HostOps.Status)).RestartRequired);
+
+        var on = await ch.CallAsync(HostOps.Settings, new { agentMessagingScope = "same-person" });
+        Assert.Equal("same-person", on.GetProperty("settings").GetProperty("agentMessagingScope").GetString());
+        Assert.False(on.GetProperty("restartRequired").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData("unknown", "{}")]
+    [InlineData("SAME-PERSON", "{}")]
+    [InlineData("own-account", "{}")]
+    [InlineData("same-person", """{"agentMessaging":false}""")]
+    [InlineData("same-person", """{"agentMessaging":{"remote":"off"}}""")]
+    public async Task An_invalid_or_killed_agent_messaging_scope_is_refused_without_writing_any_part_of_the_request(string scope, string config)
+    {
+        var path = Path.Combine(profile, "config.json");
+        File.WriteAllText(path, config);
+        var ch = await ConnectAsync();
+
+        await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Settings, new { agentMessagingScope = scope, name = "not saved" }));
+
+        Assert.Equal(config, File.ReadAllText(path));
+    }
+
+    // A recorded kill with no remote own-account keeps messaging dead whatever the file says: off with the reason, never a toggle on over dead messaging.
+    [Theory]
+    [InlineData("""{"agentMessaging":{"allowAllLaunchedTargets":true}}""", "kill")]
+    [InlineData("""{"agentMessaging":{"allowAllLaunchedTargets":true,"scope":"off"}}""", null)]
+    [InlineData("""{"agentMessaging":{"remote":"own-account"}}""", null)]
+    public async Task A_recorded_kill_is_reported_as_off_with_its_reason_and_an_own_account_key_is_not_a_kill(string config, string? offBy)
+    {
+        File.WriteAllText(Path.Combine(profile, "config.json"), config);
+        File.WriteAllText(Path.Combine(profile, "lite-kill-epoch.json"), """{"epoch":1700000000}""");
+        var ch = await ConnectAsync();
+
+        var view = (await ch.CallAsync<HostStatus>(HostOps.Status)).Settings;
+
+        Assert.Equal(config.Contains("own-account") ? "same-person" : "off", view.AgentMessagingScope);
+        Assert.Equal(offBy, view.AgentMessagingOffBy);
+    }
+
+    [Theory]
+    [InlineData("""{"agentMessaging":{"allowAllLaunchedTargets":true}}""")]
+    [InlineData("""{"agentMessaging":{"allowAllLaunchedTargets":true,"scope":"off"}}""")]
+    public async Task Turning_messaging_on_after_a_recorded_kill_with_no_remote_key_is_refused_and_leaves_the_file_as_it_was(string config)
+    {
+        var path = Path.Combine(profile, "config.json");
+        File.WriteAllText(path, config);
+        File.WriteAllText(Path.Combine(profile, "lite-kill-epoch.json"), """{"epoch":1700000000}""");
+        var ch = await ConnectAsync();
+
+        await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Settings, new { agentMessagingScope = "same-person" }));
+
+        Assert.Equal(config, File.ReadAllText(path));
+    }
+
+    List<string> ScopeLines() { lock (logged) { return logged.Where(l => l.Contains("agent messaging scope")).ToList(); } }
+
+    [Fact]
+    public async Task A_scope_change_by_the_app_logs_exactly_one_line_and_the_same_scope_again_writes_and_logs_nothing()
+    {
+        var path = Path.Combine(profile, "config.json");
+        File.WriteAllText(path, """{"agentMessaging":{"remote":"own-account"}}""");
+        var ch = await ConnectAsync();
+
+        await ch.CallAsync(HostOps.Settings, new { agentMessagingScope = "off" });
+        Assert.Equal(["agent messaging scope changed by the app: off"], ScopeLines());
+        var written = File.ReadAllBytes(path);
+        var stamp = File.GetLastWriteTimeUtc(path);
+
+        await ch.CallAsync(HostOps.Settings, new { agentMessagingScope = "off" });
+
+        Assert.Single(ScopeLines());
+        Assert.Equal(written, File.ReadAllBytes(path));
+        Assert.Equal(stamp, File.GetLastWriteTimeUtc(path));
+    }
+
+    [Fact]
+    public async Task A_scope_write_that_fails_logs_the_failure_and_not_a_change()
+    {
+        File.WriteAllText(Path.Combine(profile, "config.json"), "{ not json");
+        var ch = await ConnectAsync();
+
+        await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Settings, new { agentMessagingScope = "same-person" }));
+
+        var lines = ScopeLines();
+        Assert.Single(lines);
+        Assert.StartsWith("agent messaging scope not changed by the app:", lines[0]);
+    }
+
+    [Theory]
+    [InlineData(CallerKind.Agent)]
+    [InlineData(CallerKind.Other)]
+    [InlineData(CallerKind.HostCli)]
+    public async Task An_agent_or_other_non_app_caller_cannot_change_the_agent_messaging_scope(CallerKind kind)
+    {
+        var path = Path.Combine(profile, "config.json");
+        const string config = """{"agentMessaging":{"scope":"off"}}""";
+        File.WriteAllText(path, config);
+        callers.Current = new FixedCallerGuard(new Caller(kind, "test caller"));
+        var ch = await ConnectAsync();
+
+        await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Settings, new { agentMessagingScope = "same-person" }));
+
+        Assert.Equal(config, File.ReadAllText(path));
+    }
+
+    [Fact]
     public async Task Keeping_a_Dev_Box_awake_is_turned_on_from_the_app_beside_its_interval_and_applies_at_once()
     {
         File.WriteAllText(Path.Combine(profile, "config.json"), """{ "devBox": { "intervalMinutes": 20 } }""");
@@ -830,6 +1101,19 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Null(saved);
     }
 
+    // Owner, Dec 15: roster stats are counts and fixed codes, so an agent session or the CLI may read them; other host ops stay the app's.
+    [Fact]
+    public async Task Any_local_caller_reads_the_roster_stats()
+    {
+        callers.Current = new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture agent"));
+        var ch = await ConnectAsync();
+        var none = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.RosterStats));
+        Assert.Equal("this host keeps no roster stats yet", none.Message);
+        rosterStats = new { reads = new { total = 3 } };
+        await ch.CallAsync(HostOps.RosterStats);
+        await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Crashes));
+    }
+
     [Fact]
     public async Task The_app_reads_the_relay_account_so_it_can_reach_the_other_machines_without_signing_in_again()
     {
@@ -843,36 +1127,44 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Equal(new RelayAccount("https://relay.example/", "token-1", "acct-1", "octo"), account);
     }
 
-    [Fact]
-    public async Task Stop_and_restart_answer_first_and_then_act()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stop_and_restart_answer_first_and_then_act(bool update)
     {
         var ch = await ConnectAsync();
 
-        var stopping = await ch.CallAsync(HostOps.Stop);
+        var stopping = await ch.CallAsync(HostOps.Stop, new { abandonUsageProbes = update, plannedReplacement = update });
         Assert.True(stopping.GetProperty("stopping").GetBoolean());
         await HostWait.UntilAsync(() => Volatile.Read(ref stops) == 1, "the stop to follow its response", Patience);
+        Assert.Equal(update ? 1 : 0, Volatile.Read(ref probesAbandoned));
+        Assert.Equal(update ? 1 : 0, Volatile.Read(ref replacementsPrepared));
         var restarting = await ch.CallAsync(HostOps.Restart);
         Assert.True(restarting.GetProperty("restarting").GetBoolean());
         await HostWait.UntilAsync(() => Volatile.Read(ref restarts) == 1, "the restart to follow its response", Patience);
     }
 
+    int replacementsPrepared;
     // #4134: the action a client asked for and the host accepted does not depend on the client hearing the answer. The client hangs up while the
     // host is still preparing its stop, so the answer cannot be sent; the host stops all the same.
-    [Fact]
-    public async Task A_stop_the_host_accepted_stops_it_though_the_client_hung_up_before_the_answer()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stop_the_host_accepted_stops_it_though_the_client_hung_up_before_the_answer(bool update)
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         prepareStop = async () => { entered.TrySetResult(); await release.Task; return new CancellationTokenSource(); };
         var ch = await ConnectAsync();
 
-        var asked = ch.RequestAsync(HostOps.Stop);
+        var asked = ch.RequestAsync(HostOps.Stop, new { abandonUsageProbes = update });
         await entered.Task.WaitAsync(Patience);
         await ch.DisposeAsync();
         release.SetResult();
         try { await asked; } catch (IOException) { }
 
         await HostWait.UntilAsync(() => Volatile.Read(ref stops) == 1, "the stop the client never heard the answer to", Patience);
+        Assert.Equal(update ? 1 : 0, Volatile.Read(ref probesAbandoned));
     }
 
     [Fact]
@@ -913,12 +1205,79 @@ public sealed class LocalApiTests : IAsyncLifetime
         prepareStop = () => gate.PrepareStopAsync(TimeSpan.FromMilliseconds(50));
         var ch = await ConnectAsync();
 
-        var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Stop));
+        var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Stop, new { abandonUsageProbes = true }));
 
         Assert.Contains("delivery or typing is still in progress", refused.Message);
         Assert.Equal(0, Volatile.Read(ref stops));
+        Assert.Equal(0, Volatile.Read(ref probesAbandoned));
         using var next = gate.TryEnterDelivery();
         Assert.NotNull(next);
+    }
+
+    [Fact]
+    public async Task An_update_stop_holds_new_deliveries_and_waits_out_one_a_planned_stop_would_refuse_for()
+    {
+        var gate = new DeliveryGate();
+        var delivery = gate.TryEnterDelivery();
+        Assert.NotNull(delivery);
+        prepareStop = () => gate.PrepareStopAsync(TimeSpan.FromMilliseconds(50));
+        prepareUpdateStop = ct => gate.PrepareStopAsync(Patience, ct);
+        var ch = await ConnectAsync();
+
+        var stopping = ch.CallAsync(HostOps.Stop, new { abandonUsageProbes = true, plannedReplacement = true });
+        await HostWait.UntilAsync(() => { var probe = gate.TryEnterDelivery(); probe?.Dispose(); return probe is null; }, "the update's stop to hold new deliveries", Patience);
+        await Task.Delay(TimeSpan.FromMilliseconds(200));
+        Assert.False(stopping.IsCompleted, "the update's stop waits past a planned stop's bound for the delivery in flight");
+        delivery.Dispose();
+
+        Assert.True((await stopping).GetProperty("stopping").GetBoolean());
+        await HostWait.UntilAsync(() => Volatile.Read(ref stops) == 1, "the update's stop once the delivery finished", Patience);
+    }
+
+    [Fact]
+    public async Task An_update_stop_whose_app_goes_while_it_waits_leaves_the_host_up_and_deliveries_open()
+    {
+        var gate = new DeliveryGate();
+        var delivery = gate.TryEnterDelivery();
+        Assert.NotNull(delivery);
+        prepareUpdateStop = ct => gate.PrepareStopAsync(TimeSpan.FromMinutes(5), ct);
+        var ch = await ConnectAsync();
+
+        var asked = ch.RequestAsync(HostOps.Stop, new { abandonUsageProbes = true, plannedReplacement = true });
+        await HostWait.UntilAsync(() => { var probe = gate.TryEnterDelivery(); probe?.Dispose(); return probe is null; }, "the update's stop to hold new deliveries", Patience);
+        await ch.DisposeAsync();
+        try { await asked; } catch (IOException) { }
+
+        await HostWait.UntilAsync(() => { var probe = gate.TryEnterDelivery(); probe?.Dispose(); return probe is not null; }, "deliveries to open again once the app went", Patience);
+        delivery.Dispose();
+        await Task.Delay(TimeSpan.FromMilliseconds(200));
+        Assert.Equal(0, Volatile.Read(ref stops));
+    }
+
+    [Fact]
+    public async Task An_update_stop_granted_only_after_its_app_went_is_given_back()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lease = new CancellationTokenSource();
+        prepareUpdateStop = async _ => { entered.TrySetResult(); await release.Task; return lease; };
+        var ch = await ConnectAsync();
+
+        var asked = ch.RequestAsync(HostOps.Stop, new { abandonUsageProbes = true, plannedReplacement = true });
+        await entered.Task.WaitAsync(Patience);
+        await ch.DisposeAsync();
+        try { await asked; } catch (IOException) { }
+        await Task.Delay(TimeSpan.FromMilliseconds(200));
+        release.SetResult();
+
+        await HostWait.UntilAsync(() => lease.IsCancellationRequested || IsDisposed(lease), "the late lease to be given back", Patience);
+        Assert.Equal(0, Volatile.Read(ref stops));
+    }
+
+    static bool IsDisposed(CancellationTokenSource source)
+    {
+        try { _ = source.Token; return false; }
+        catch (ObjectDisposedException) { return true; }
     }
 
     // ---- §6.3 invariant 13: no agent session stops or restarts its host ----
@@ -941,7 +1300,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         var hello = await ch.HelloAsync();
         Assert.DoesNotContain(HostOps.Capability, hello.Capabilities);
         Assert.DoesNotContain(Capabilities.SessionsAnswer, hello.Capabilities);
-        foreach (var op in new[] { HostOps.Restart, HostOps.Stop, HostOps.Settings, HostOps.SignIn, HostOps.SignInCancel, HostOps.RelayAccount, HostOps.ProbeHold })
+        foreach (var op in new[] { HostOps.Restart, HostOps.Stop, HostOps.Settings, HostOps.SignIn, HostOps.SignInCancel, HostOps.RelayAccount, HostOps.ProbeHold, HostOps.Crashes })
         {
             var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(op, new { }));
             Assert.Equal($"refused: this connection is from pid {Environment.ProcessId}, inside the copilot session 77777777 (pid {parent.Id}); stopping, restarting, signing in, changing settings and reading the relay account are for the person, from the {Product.App}", refused.Message);
@@ -960,6 +1319,19 @@ public sealed class LocalApiTests : IAsyncLifetime
         await source.RefreshAsync();
         Assert.True((await ch.CallAsync(HostOps.Restart)).GetProperty("restarting").GetBoolean());
         await HostWait.UntilAsync(() => Volatile.Read(ref restarts) == 1, "the app's restart", Patience);
+    }
+
+    // #742: the app beside the host reads its crash records; an agent session cannot (above).
+    [Fact]
+    public async Task The_app_reads_the_hosts_crash_records()
+    {
+        var ch = await ConnectAsync();
+        await ch.HelloAsync();
+        crashes = [JsonSerializer.Deserialize<JsonElement>("""{"schema":1,"seq":4}""")];
+
+        var read = await ch.CallAsync<HostCrashesResult>(HostOps.Crashes);
+
+        Assert.Equal(4, Assert.Single(read.Records).GetProperty("seq").GetInt32());
     }
 
     [Fact]
@@ -1025,14 +1397,21 @@ public sealed class LocalApiTests : IAsyncLifetime
             Assert.True((await reader.CallAsync<HistoryResult>(HistoryProtocol.Op, new { id = "gone" })).Missing);
             var malformed = await Assert.ThrowsAsync<HostErrorException>(() => reader.CallAsync(HistoryProtocol.Op, new { id = Id, limit = 51 }));
             Assert.Equal($"limit must be 1 to {HistoryLimits.MaxTurns}", malformed.Message);
+            Assert.Contains(ThumbnailProtocol.Capability, (await reader.HelloAsync()).Capabilities);
+            var unnamed = await reader.CallAsync<ThumbnailResult>(ThumbnailProtocol.Op, new { session = Id, @ref = "@" + Path.Combine(profile, "staged", new string('a', 32) + "-x.png") });
+            Assert.Equal(ThumbnailProtocol.NotFound, unnamed.Outcome);
         }
 
         callers.Current = new FixedCallerGuard(new Caller(CallerKind.Agent, "pid 4242, inside the copilot session 77777777"));
         var agent = await ConnectAsync();
         Assert.DoesNotContain(HistoryProtocol.Capability, (await agent.HelloAsync()).Capabilities);
+        Assert.DoesNotContain(ThumbnailProtocol.Capability, (await agent.HelloAsync()).Capabilities);
         var refused = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(HistoryProtocol.Op, new { id = Id }));
         Assert.Equal("refused: this connection is from pid 4242, inside the copilot session 77777777; reading a session's history is for the person, from the app or a phone", refused.Message);
         lock (logged) { Assert.Contains("local pipe: refused session.history from pid 4242, inside the copilot session 77777777", logged); }
+        // A sent image is part of the history, for the same readers.
+        var thumbnail = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(ThumbnailProtocol.Op, new { session = Id, @ref = "@x" }));
+        Assert.EndsWith("reading a session's history is for the person, from the app or a phone", thumbnail.Message);
     }
 
     // #1190: a device that says it is in use holds back the person's pushes, so an agent on the pipe
@@ -1185,10 +1564,74 @@ public sealed class LocalApiTests : IAsyncLifetime
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Canonical_update_reports_survive_agent_or_unreadable_app_ancestry_without_person_authority(bool agent)
+    {
+        var image = Path.Combine(Path.GetTempPath(), "canonical-app", CallerGuard.AppExecutable);
+        ProcessAncestry Chain(bool insideAgent) => new(
+            [new PeerProcess(30, DateTimeOffset.UtcNow, image),
+                new PeerProcess(20, DateTimeOffset.UtcNow, insideAgent ? @"C:\bin\copilot.exe" : @"C:\Windows\explorer.exe")],
+            Complete: insideAgent);
+        var chain = Chain(agent);
+        var guard = new CallerGuard(() => [], image, ancestryOf: _ => chain);
+        Assert.NotEqual(CallerKind.App, guard.Classify(chain).Kind);
+        callers.Current = guard;
+        var reporter = await ConnectAsync();
+        var state = new UpdateState { Current = "0.2.0", Installer = true, Available = "0.3.0", Phase = UpdatePhase.Downloading, Progress = 25 };
+
+        await reporter.CallAsync(HostOps.UpdateReport, new UpdateReport(state));
+        Assert.Equal(state, updates.State());
+        chain = Chain(!agent);
+        state = state with { Progress = 75 };
+        await reporter.CallAsync(HostOps.UpdateReport, new UpdateReport(state));
+        Assert.Equal(state, updates.State());
+
+        foreach (var op in new[] { HostOps.Stop, HostOps.Restart, HostOps.UpdateDepart, UpdateProtocol.Install })
+        {
+            await Assert.ThrowsAsync<HostErrorException>(() => reporter.CallAsync(op, new { request = Guid.NewGuid().ToString() }));
+        }
+        Assert.Equal(0, stops);
+        Assert.Equal(0, restarts);
+        Assert.Equal(state, updates.State());
+    }
+
+    [Theory]
+    [InlineData(@"C:\other\AgentBridge.exe")]
+    [InlineData(@"C:\app\agent-bridge-host.exe")]
+    [InlineData(@"C:\bin\copilot.exe")]
+    [InlineData(null)]
+    public async Task Canonical_update_reporting_rejects_other_executables_and_unknown_peers(string? image)
+    {
+        var chain = image is null ? ProcessAncestry.Unknown
+            : new ProcessAncestry([new PeerProcess(30, DateTimeOffset.UtcNow, image),
+                new PeerProcess(20, DateTimeOffset.UtcNow, @"C:\app\AgentBridge.exe")], Complete: false);
+        callers.Current = new CallerGuard(() => [], @"C:\app\AgentBridge.exe", ancestryOf: _ => chain);
+        var other = await ConnectAsync();
+
+        await Assert.ThrowsAsync<HostErrorException>(() => other.CallAsync(HostOps.UpdateReport,
+            new UpdateReport(new UpdateState { Current = "9.9.9", Installer = true, Progress = 75 })));
+        Assert.NotEqual("9.9.9", updates.State().Current);
+    }
+
+    [Fact]
+    public async Task Canonical_update_reporting_does_not_resolve_an_unverified_image_name_against_the_hosts_working_folder()
+    {
+        var chain = new ProcessAncestry([new PeerProcess(30, null, CallerGuard.AppExecutable)], Complete: false);
+        callers.Current = new CallerGuard(() => [], Path.GetFullPath(CallerGuard.AppExecutable), ancestryOf: _ => chain);
+        var other = await ConnectAsync();
+
+        await Assert.ThrowsAsync<HostErrorException>(() => other.CallAsync(HostOps.UpdateReport,
+            new UpdateReport(new UpdateState { Current = "9.9.9", Installer = true })));
+        Assert.NotEqual("9.9.9", updates.State().Current);
+    }
+
     sealed class Callers : ICallerGuard
     {
         public ICallerGuard Current { get; set; } = new FixedCallerGuard(new Caller(CallerKind.App, $"the {Product.App}"));
         public Caller Classify(IProtocolChannel channel, bool fresh = false) => Current.Classify(channel, fresh);
+        public bool IsUpdateReporter(IProtocolChannel channel) => Current.IsUpdateReporter(channel);
     }
 
     [Theory]

@@ -103,8 +103,9 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
     {
         foreach (var line in FileEnds(events, ends, out read))
         {
-            if (!line.Contains("\"type\":\"user.message\"", StringComparison.Ordinal)) { continue; }
-            if (Parse(line) is { } r && r.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("content", out var content)
+            if (!line.Contains("\"user.message\"", StringComparison.Ordinal)) { continue; }
+            if (Parse(line) is { } r && Str(r, "type") == "user.message"
+                && r.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("content", out var content)
                 && PromptSummary(content) is { Length: > 0 } prompt)
             {
                 return prompt;
@@ -136,7 +137,7 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
             string custom = "", ai = "", prompt = "", folder = "";
             foreach (var line in FileEnds(file))
             {
-                if (!line.Contains("\"type\":\"custom-title\"", StringComparison.Ordinal) && !line.Contains("\"type\":\"ai-title\"", StringComparison.Ordinal) && !line.Contains("\"type\":\"user\"", StringComparison.Ordinal)) { continue; }
+                if (!line.Contains("\"custom-title\"", StringComparison.Ordinal) && !line.Contains("\"ai-title\"", StringComparison.Ordinal) && !line.Contains("\"user\"", StringComparison.Ordinal)) { continue; }
                 if (Parse(line) is not { } r || Str(r, "type") is not { } type) { continue; }
                 switch (type)
                 {
@@ -179,8 +180,8 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
             {
                 // The prompt is in the older user_message event, or the newer item_completed
                 // one carrying a UserMessage (as CodexParser reads both).
-                if (!line.Contains("\"type\":\"session_meta\"", StringComparison.Ordinal) && !line.Contains("\"type\":\"user_message\"", StringComparison.Ordinal)
-                    && !line.Contains("\"type\":\"UserMessage\"", StringComparison.Ordinal)) { continue; }
+                if (!line.Contains("\"session_meta\"", StringComparison.Ordinal) && !line.Contains("\"user_message\"", StringComparison.Ordinal)
+                    && !line.Contains("\"UserMessage\"", StringComparison.Ordinal)) { continue; }
                 if (Parse(line) is not { } r || !r.TryGetProperty("payload", out var payload) || payload.ValueKind != JsonValueKind.Object) { continue; }
                 if (Str(r, "type") == "session_meta")
                 {
@@ -327,13 +328,20 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
             text = File.ReadAllText(path);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return values; }
-        foreach (var raw in text.Split('\n'))
+        var lines = text.Split('\n');
+        for (var i = 0; i < lines.Length; i++)
         {
-            var line = raw.TrimEnd('\r');
+            var line = lines[i].TrimEnd('\r');
             if (line.Length == 0 || char.IsWhiteSpace(line[0]) || line[0] is '#' or '-') { continue; }
             var colon = line.IndexOf(": ", StringComparison.Ordinal);
             if (colon <= 0) { continue; }
             var value = line[(colon + 2)..].Trim();
+            if (AgentBridge.Host.Core.Parsing.Workspace.Block(lines, i, value) is { } block)
+            {
+                // A block is a string as written, even "null".
+                if (block.Length > 0) { values[line[..colon]] = block; }
+                continue;
+            }
             if (value.Length >= 2 && value[0] == '\'' && value[^1] == '\'') { value = value[1..^1].Replace("''", "'"); }
             else if (value.Length >= 2 && value[0] == '"' && value[^1] == '"')
             {

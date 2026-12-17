@@ -203,6 +203,47 @@ public class TailTests
     }
 
     [Fact]
+    public void Skimmed_history_stays_incomplete_through_appends_until_a_full_restart()
+    {
+        using var f = new Fixture();
+        var path = Path.Combine(f.Root, "t.jsonl");
+        File.WriteAllText(path, "prefix\nmiddle\nlast\n");
+        var tail = Tail(f, path, tail: 5);
+        var sink = new Recorder();
+
+        Assert.Equal(TailOutcome.Restarted, tail.Read(sink));
+        Assert.False(tail.Complete);
+        Assert.Equal(TailOutcome.Unchanged, tail.Read(sink));
+        Assert.False(tail.Complete);
+        Fixture.Append(path, "next");
+        Assert.Equal(TailOutcome.Appended, tail.Read(sink));
+        Assert.False(tail.Complete);
+
+        File.WriteAllText(path, "new\n");
+        Assert.Equal(TailOutcome.Restarted, tail.Read(sink));
+        Assert.True(tail.Complete);
+    }
+
+    [Fact]
+    public void A_dropped_appended_line_invalidates_previously_complete_evidence()
+    {
+        using var f = new Fixture();
+        var path = Path.Combine(f.Root, "t.jsonl");
+        File.WriteAllText(path, "one\n");
+        var tail = Tail(f, path, maxLine: 10);
+        var sink = new Recorder();
+        tail.Read(sink);
+        Assert.True(tail.Complete);
+
+        Fixture.Append(path, new string('x', 20), "after");
+        Assert.Equal(TailOutcome.Appended, tail.Read(sink));
+        Assert.Equal(["one", "after"], sink.Parsed);
+        Assert.False(tail.Complete);
+        Assert.Equal(TailOutcome.Unchanged, tail.Read(sink));
+        Assert.False(tail.Complete);
+    }
+
+    [Fact]
     public void A_missing_transcript_reads_as_missing_and_is_picked_up_once_it_appears()
     {
         using var f = new Fixture();

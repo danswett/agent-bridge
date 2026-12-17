@@ -42,11 +42,13 @@ namespace AgentBridge.Host.Core.Parsing;
 //     A notice that reaches the main agent mid-turn is written as an attachment entry instead
 //     (type "queued_command", commandMode "task-notification", 2.1.317), after a remove with
 //     reason "absorbed_mid_turn" that is not read.
-//     So only a marked delivery, or a remove or marked attachment delivering a notice queued
-//     earlier, ends anything.
+//     A notice ends work only through a marked delivery, or a remove or marked attachment
+//     delivering a notice queued earlier.
 //     An agent notifies only once none of its own background agents is
 //     live, and notifies again each time a message (SendMessage, as its launch says) has
 //     woken it and it stops.
+//   - A successful TaskStop result with task_type "local_bash" and task_id ends that
+//     background command without a task-notification (2.1.318, #4152).
 // A nested agent's start and parent are written only beside it (ClaudeSubagents, Nested).
 // What any sub-agent says is in its own transcript, never in the session's response.
 // Sign-in and turn-ending errors (session.attention): TODO(#800), once a real redacted sample of
@@ -58,6 +60,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
         Marker("\"user\""),
         Marker("\"compact_boundary\""),
         Marker("\"ai-title\""),
+        Marker("\"custom-title\""),
         Marker("\"summary\""),
         // A delegate's or a background command's end, and a message waking a delegate: an
         // agent started long before the window is still listed as it is now.
@@ -81,6 +84,11 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
     // The tool calls and questions of the turn, as history counts their parts.
     readonly HashSet<string> _replyTools = new(StringComparer.Ordinal);
     readonly HashSet<string> _replyQuestions = new(StringComparer.Ordinal);
+    // The ids of the last results read. Claude Code can write a result before the entry holding its
+    // call (parallel calls): a question read after its own result is over, not asked.
+    readonly HashSet<string> _resulted = new(StringComparer.Ordinal);
+    readonly Queue<string> _resultedOrder = new();
+    const int MaxResulted = 64;
     // Notices queued and not yet delivered, by task id, oldest first, each by its content's hash.
     // The queue carries no mark of who wrote to it, and a prompt the person types while the agent
     // works is queued the same way, so a queued notice is not an end until its delivery is (see
@@ -106,6 +114,8 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
         _wokenAt.Clear();
         _unclaimed.Clear();
         _unclaimedDropped = false;
+        _resulted.Clear();
+        _resultedOrder.Clear();
     }
 
     // A command or delegate the skim saw start may have ended in bytes never read; counted, it
@@ -148,7 +158,13 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
     protected override void Unreadable(ReadOnlySpan<byte> line)
     {
         base.Unreadable(line);
-        _replyIdentityKnown = false;
+        // The record may have held text of a message that continues after it, or tool calls a later record repeats:
+        // the same doubt as a window that opens mid-turn, so it opens the same gap (every message seen up to the next
+        // record with text or thinking has no id) instead of leaving the rest of the turn without ids, which made a
+        // client rewrite the last reply's part (#3649). A record that may start a turn (UnreadableTurn) still leaves
+        // the turn unknown until a readable prompt.
+        _replyGap = true;
+        _edgeOpen = true;
         _responseContiguous = false;
     }
 
@@ -185,6 +201,9 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             case "system" when Json.Str(e, "subtype") == "compact_boundary":
                 S.Compactions++;
                 break;
+            case "custom-title":
+                if (Json.Str(e, "customTitle") is { } set && !Invisible.Blank(set)) { S.CustomTitle = set; }
+                break;
             case "ai-title":
                 S.AgentTitle = Text.NonBlank(Json.Str(e, "aiTitle")) ?? S.AgentTitle;
                 break;
@@ -197,7 +216,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
     protected override bool Apply(JsonElement e, DateTimeOffset? at)
     {
         var type = Json.Str(e, "type");
-        if (type is "ai-title" or "summary") { Count(e); return true; }
+        if (type is "custom-title" or "ai-title" or "summary") { Count(e); return true; }
         if (Json.Bool(e, "isSidechain") == true || Json.Bool(e, "isMeta") == true) { return false; }
         var before = S.Background.Version;
         Delegation(e, at);
@@ -278,6 +297,13 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                     else if (Text.NonBlank(Json.Str(result, "backgroundTaskId")) is { } shell)
                     {
                         work.ShellStarted(shell, at);
+                    }
+                    // TaskStop kills a background command and Claude writes no task-notification for it, so its result is the only word
+                    // that it is gone (#1396). Only a stop that succeeded counts: a local_bash task, named, and a result that is not an error.
+                    else if (Json.Str(result, "task_type") == "local_bash" && Text.NonBlank(Json.Str(result, "task_id")) is { } stopped
+                        && !Blocks(message).Any(b => Json.Str(b, "type") == "tool_result" && Json.Bool(b, "is_error") == true))
+                    {
+                        work.ShellEnded(stopped);
                     }
                     break;
                 }
@@ -446,6 +472,11 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                 var id = Json.Str(r, "tool_use_id");
                 S.Tools.End(id, Json.Bool(r, "is_error") != true, at);
                 S.Answer(id);
+                if (id is not null && _resulted.Add(id))
+                {
+                    _resultedOrder.Enqueue(id);
+                    if (_resultedOrder.Count > MaxResulted) { _resulted.Remove(_resultedOrder.Dequeue()); }
+                }
             }
             S.SetStatus(SessionStatus.Working);
             S.Activity(at);
@@ -525,9 +556,16 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                         S.ResponseId = !identified ? null
                             : append ? (S.ResponseTurn == S.TurnId ? S.ResponseId : null)
                             : Conversation.TurnIds.Part(record!, part);
+                        // Which reply it is, whether or not the history part is known (#4245): a growing composite keeps its first part's, anything else is a new reply.
+                        // Message identity survives a window that skips the composite's first record. Without it,
+                        // the record alone is stable: history's part index depends on earlier deduplicated calls.
+                        S.ResponseRef = append && S.ResponseTurn == S.TurnId && S.ResponseRef is not null ? S.ResponseRef
+                            : messageId is not null ? Conversation.TurnIds.Of(Encoding.UTF8.GetBytes("claude-message:" + messageId))
+                            : record ?? Guid.NewGuid().ToString("N");
                         part++;
                     }
                     S.Response = append ? S.Response + "\n\n" + text : text;
+                    if (Json.Str(message, "model")?.StartsWith('<') != true) { PublishMainText(S.Response); }
                     S.ResponseTurn = S.TurnId;
                     _responseMessage = key;
                     _responseContiguous = messageId is not null;
@@ -551,6 +589,8 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                         if (name == "AskUserQuestion" && input is { } i)
                         {
                             S.Ask(QuestionMapper.FromClaudeAskUserQuestion(id, i, Now(at)));
+                            // Its result was read first: the call is over as it is read.
+                            if (_resulted.Contains(id)) { S.Answer(id); }
                         }
                         break;
                     }

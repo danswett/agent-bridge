@@ -9,7 +9,7 @@ using Xunit;
 // that install things, restarting and updating. Task Scheduler, processes, the Run entry and
 // Velopack are fakes.
 [Trait("Category", "Network")]
-public sealed class SettingsTests : IAsyncLifetime
+public sealed partial class SettingsTests : IAsyncLifetime
 {
     readonly FakeHost host = new();
     readonly FakeTasks tasks = new();
@@ -72,6 +72,7 @@ public sealed class SettingsTests : IAsyncLifetime
         host.Capabilities.Add(HostOps.AgentVerificationCapability);
         host.Capabilities.Add(LaunchProtocol.Capability);
         host.Capabilities.Add(HostOps.AgentSignInCapability);
+        host.Capabilities.Add(HostOps.WorkspacesCapability);
         host.Start();
         connection = host.Connect(ui);
         // Start and stop timeouts on a clock that never moves, as in AutoUpdaterTests: they wait
@@ -99,6 +100,53 @@ public sealed class SettingsTests : IAsyncLifetime
     }
 
     Task Connected() => Wait.UntilAsync(() => settings.HostRunning && connection.Status is not null, "the connection");
+
+    [Theory]
+    [InlineData("", "Agent title", "Agent title")]
+    [InlineData(" \t", "Agent title", "Agent title")]
+    [InlineData(null, "", "Untitled session")]
+    [InlineData(" ", " \t", "Untitled session")]
+    [InlineData("Display title", "Agent title", "Display title")]
+    public async Task Send_history_uses_the_same_whitespace_aware_titles_as_session_cards(string? display, string title, string expected)
+    {
+        await Connected();
+        var main = new MainViewModel(connection, new CardContext { Deliveries = new Deliveries(connection, ui), Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection }, new UsageViewModel(), settings);
+        await host.SendAsync(Events.SessionUpsert, Make.Session("history-title") with { DisplayTitle = display, Title = title });
+        await Wait.UntilAsync(() => main.Sessions.Any(c => c.Id == "history-title"), "the history session");
+        Assert.Equal(expected, main.Sessions.Single(c => c.Id == "history-title").Title);
+        Assert.Equal($"{expected} on Test PC", settings.SendHistory.NameFor("host-id/history-title"));
+    }
+
+    [Fact]
+    public async Task Send_history_keeps_local_session_and_script_names_when_the_host_disconnects()
+    {
+        await Connected();
+        var main = new MainViewModel(connection, new CardContext { Deliveries = new Deliveries(connection, ui), Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection }, new UsageViewModel(), settings);
+        await host.SendAsync(Events.SessionUpsert, Make.Session("history-local") with { Title = "Local builder" });
+        await Wait.UntilAsync(() => main.Sessions.Any(c => c.Id == "history-local"), "the local history session");
+        Assert.Equal("Local builder on Test PC", settings.SendHistory.NameFor("host-id/history-local"));
+        await host.StopAsync();
+        await Wait.UntilAsync(() => !settings.HostRunning, "the disconnected host");
+        Assert.Null(connection.Hello);
+        Assert.Equal("host-id", main.LocalMachineId);
+        Assert.Contains("Local builder on ", settings.SendHistory.NameFor("agent:host-id/history-local"));
+        Assert.DoesNotContain("unknown machine", settings.SendHistory.NameFor("script:host-id/dispatcher"));
+    }
+
+    [Fact]
+    public async Task Send_history_names_machines_retained_only_in_the_offline_roster()
+    {
+        await Connected();
+        var main = new MainViewModel(connection, new CardContext { Deliveries = new Deliveries(connection, ui), Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection }, new UsageViewModel(), settings);
+        main.OfflineMachines.Add(new(new("offline-id", "Offline build PC", "host", Make.T0), (_, _) => Task.FromResult<string?>(null), TimeProvider.System));
+        main.OfflineMachines.Add(new(new("host-id", "Stale name", "host", Make.T0), (_, _) => Task.FromResult<string?>(null), TimeProvider.System));
+        Assert.DoesNotContain(main.AllMachines, m => m.Key == "offline-id");
+        Assert.Equal("Session no longer in roster on Offline build PC", settings.SendHistory.NameFor("offline-id/ended-session"));
+        Assert.Equal("Script dispatcher on Offline build PC", settings.SendHistory.NameFor("script:offline-id/dispatcher"));
+        Assert.Equal("Script dispatcher on Test PC", settings.SendHistory.NameFor("script:host-id/dispatcher"));
+        main.OfflineMachines.Clear();
+        Assert.Equal("Script dispatcher on an unknown machine", settings.SendHistory.NameFor("script:offline-id/dispatcher"));
+    }
 
     [Fact]
     public async Task The_reply_Return_choice_is_local_persisted_and_updates_existing_cards_at_once()
@@ -191,6 +239,7 @@ public sealed class SettingsTests : IAsyncLifetime
         Assert.True(Guid.TryParseExact(sent.Request, "D", out _));
         Assert.Equal(("agency", "approved", "work"), (sent.Agent, sent.Workspace, sent.Profile));
         await Wait.UntilAsync(() => settings.Verifications.Count == 1, "current verification report");
+        Assert.Equal("1 Running", settings.VerificationSummary);
         Assert.True(Assert.Single(settings.Verifications).CanStopObserving);
         Assert.False(settings.CanRunVerification);
         Assert.DoesNotContain(host.Received, r => r.Op == LaunchProtocol.Launch);
@@ -245,9 +294,11 @@ public sealed class SettingsTests : IAsyncLifetime
         await host.SendAsync(HostOps.StatusEvent, host.Status);
         await Wait.UntilAsync(() => settings.Verifications.Count == 1, "host verification");
         Assert.Contains("Verified", Assert.Single(settings.Verifications).State, StringComparison.Ordinal);
+        Assert.Equal("1 Verified", settings.VerificationSummary);
         await host.StopAsync();
         await Wait.UntilAsync(() => !settings.HostRunning, "disconnected");
         Assert.Empty(settings.Verifications);
+        Assert.Equal("No current-host results", settings.VerificationSummary);
         host.Start();
         connection.RetryNow();
         await Connected();
@@ -539,6 +590,26 @@ public sealed class SettingsTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task An_unsaved_name_or_role_catalog_edit_keeps_an_update_from_quitting_the_app()
+    {
+        await Connected();
+        host.On(HostOps.Settings, _ => new SettingsResult(FakeHost.StatusOf().Settings, false));
+        Assert.False(settings.HasDraft);
+
+        settings.MachineName = "Renamed";
+        Assert.True(settings.HasDraft);
+        await settings.SaveNameAsync();
+        Assert.False(settings.HasDraft);
+
+        Assert.True(settings.RoleCatalog.Add("lead"));
+        Assert.True(settings.HasDraft);
+
+        var relay = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
+        Assert.False(relay.HasDraft);
+        relay.RelayUrl = "https://relay.example";
+        Assert.True(relay.HasDraft);
+    }
+    [Fact]
     public async Task A_lost_install_reply_keeps_cancellation_visible_and_recovers_host_progress_on_reconnect()
     {
         await Connected();
@@ -759,6 +830,66 @@ public sealed class SettingsTests : IAsyncLifetime
         Assert.Empty(host.Sent(HostOps.Restart));
     }
 
+    [Theory]
+    [InlineData("claude", true, true)]
+    [InlineData("claude", true, false)]
+    [InlineData("codex", true, false)]
+    [InlineData("claude", false, false)]
+    [InlineData("codex", false, false)]
+    public async Task MCP_setup_requires_host_support_and_displays_its_structured_notice(string agent, bool supported, bool restart)
+    {
+        await Connected();
+        await OfferMcpAsync(multiAgent: supported);
+        await WithAgents([Agent(agent, agent, ReadinessState.Unknown, setup: HookSetupState.Completed)]);
+        Assert.Equal(supported, settings.Agents.Single().CanSetUpMcp);
+        host.On(HostOps.AgentsSetup, _ => new AgentSetupResult(true, "Registered", restart, new("fixture-config", "fixture-backup", true)));
+        await settings.SetUpAgentAsync(agent, mcpConsent: true);
+        if (supported)
+        {
+            Assert.True(Assert.Single(host.Sent(HostOps.AgentsSetup)).GetProperty("registerMcp").GetBoolean());
+            Assert.Contains("fixture-backup", settings.Agents.Single().Status);
+            Assert.Contains("agent-bridge to slipgates", settings.Agents.Single().Status);
+        }
+        else
+        {
+            Assert.Empty(host.Sent(HostOps.AgentsSetup));
+            Assert.Contains("MCP", settings.Error);
+        }
+    }
+
+    [Theory]
+    [InlineData("copilot", false)]
+    [InlineData("agency", false)]
+    [InlineData("claude", false)]
+    [InlineData("codex", true)]
+    public void Migrated_rows_offer_MCP_setup_only_where_the_backend_supports_it(string agent, bool supported)
+    {
+        var row = new AgentReadinessRow(Agent(agent, agent, ReadinessState.Unknown, setup: HookSetupState.Completed)
+            with { HookMigrated = true }, canManage: true, mcpSetup: true);
+        Assert.Equal(supported, row.ShowSetUpMcp);
+        Assert.Equal(supported, row.CanSetUpMcp);
+        Assert.Equal("Not tested yet", row.Status);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Completed_hooks_still_offer_explicit_MCP_setup_without_claiming_hook_failure(bool seen)
+    {
+        await Connected();
+        await OfferMcpAsync(multiAgent: true);
+        await WithAgents([Agent("claude", "Claude", ReadinessState.Unknown, setup: HookSetupState.Completed)
+            with { LastHookHandledAt = seen ? Make.T0 : null }]);
+        var row = Assert.Single(settings.Agents);
+        Assert.Null(row.SetUpVerb);
+        Assert.False(row.CanSetUp);
+        Assert.True(row.CanSetUpMcp);
+        Assert.Equal(seen ? "Ready" : "Not tested yet", row.Status);
+        host.On(HostOps.AgentsSetup, _ => new AgentSetupResult(true, "MCP already matches", false));
+        await settings.SetUpAgentAsync("claude", mcpConsent: true);
+        Assert.Equal(Tone.Ok, settings.Agents.Single().StatusTone);
+    }
+
     [Fact]
     public async Task Settings_setup_failures_keep_partial_work_visible_and_do_not_restart()
     {
@@ -809,6 +940,31 @@ public sealed class SettingsTests : IAsyncLifetime
     public void A_failed_setup_says_why_from_a_known_set_never_its_path(string raw, string words)
     {
         Assert.Equal(words, AgentWords.SetupFailed(remove: false, "Set up", raw));
+    }
+
+    // #3644: a leftover agent-ha-bridge folder is named by path with the one step for it, not "older bridge".
+    [Fact]
+    public void A_full_legacy_installation_names_its_folder_and_the_two_Migrate_commands()
+    {
+        const string raw = @"Hook setup incomplete: agent-ha-bridge folder at C:\Users\dana\.agent-ha-bridge: full installation (installation.json); use Migrate";
+        Assert.Equal(@"Setup failed · an older bridge is installed at C:\Users\dana\.agent-ha-bridge. Setup won't touch it. In a terminal of your own run agent-bridge-host migrate --dry-run, then agent-bridge-host migrate",
+            AgentWords.SetupFailed(remove: false, "Set up", raw));
+    }
+
+    [Fact]
+    public void A_legacy_folder_that_may_be_in_use_names_its_folder_why_and_what_to_press()
+    {
+        const string raw = @"Hook setup incomplete: agent-ha-bridge folder at C:\Users\dana\.agent-ha-bridge: may still be in use (a running process uses it: PID 42 pwsh)";
+        Assert.Equal(@"Setup failed · C:\Users\dana\.agent-ha-bridge may still be in use (a running process uses it: PID 42 pwsh). Nothing was changed. Close what uses it, then press Set up again",
+            AgentWords.SetupFailed(remove: false, "Set up", raw));
+    }
+
+    [Fact]
+    public void A_setup_that_renamed_an_unused_legacy_folder_says_so_and_how_to_undo_it()
+    {
+        const string detail = @"Retired the unused older bridge folder: renamed 'C:\Users\dana\.agent-ha-bridge' to 'C:\Users\dana\.agent-ha-bridge.legacy-20261124-181500'. Undo: Rename-Item";
+        Assert.Equal("Set up · restart the bridge, then start a new session to check it · the unused older bridge folder was renamed to .agent-ha-bridge.legacy-20261124-181500 (rename it back to undo)",
+            AgentWords.SetupResult(remove: false, "Set up", new AgentSetupResult(true, detail, true)));
     }
 
     [Fact]
@@ -902,17 +1058,17 @@ public sealed class SettingsTests : IAsyncLifetime
         Assert.Equal(("Done", "Next", "Yours to check", "Done"), (Mark(setUp, "hooks"), Mark(setUp, "session"), Mark(setUp, "cli-signin"), Mark(setUp, "account")));
 
         var working = SetupGuide.Steps(true, [Row(Agent("claude", "Claude Code", ReadinessState.Working, hooksDetail: "owned setup record"))], false);
-        Assert.Equal("Done", Mark(working, "session"));
+        Assert.Equal("Next", Mark(working, "session"));
 
         var heard = SetupGuide.Steps(true, [Row(Agent("claude", "Claude Code", ReadinessState.Unknown, hooksDetail: "owned setup record") with { LastHookHandledAt = DateTimeOffset.UtcNow })], false);
-        Assert.Equal("Done", Mark(heard, "session"));
-        Assert.All(heard, s => Assert.True(s.Settled));
+        Assert.Equal("Next", Mark(heard, "session"));
+        Assert.Contains(heard, s => !s.Settled);
         Assert.Contains(installed, s => !s.Settled);
 
         var one = SetupGuide.Steps(true, [
             Row(Agent("claude", "Claude Code", ReadinessState.Unknown, hooksDetail: "owned setup record")),
             Row(Agent("codex", "Codex", ReadinessState.NeedsAction))], false);
-        Assert.Equal(("Done", "Next"), (Mark(one, "hooks"), Mark(one, "session")));
+        Assert.Equal(("Next", "Later"), (Mark(one, "hooks"), Mark(one, "session")));
     }
 
     [Fact]
@@ -934,11 +1090,132 @@ public sealed class SettingsTests : IAsyncLifetime
         var rows = new[] { new AgentReadinessRow(Agent("claude", "Claude Code", ReadinessState.Unknown, hooksDetail: "owned setup record")) };
         string Session(params AgentVerificationReport[] v) => SetupGuide.Steps(true, rows, false, v).Single(x => x.Id == "session").Mark;
 
-        var claude = VerificationReport("r1", VerificationState.Verified) with { Agent = "claude" };
+        var good = new ReadinessCheck(ReadinessState.Working, "Correlated test proof.");
+        var claude = VerificationReport("r1", VerificationState.Verified) with { Agent = "claude",
+            Launch = good, Discovery = good, Provider = good, Hooks = good };
+        claude = claude with { DiscoveredAt = claude.StartedAt, ProviderObservedAt = claude.StartedAt, HookReceivedAt = claude.StartedAt };
         Assert.Equal("Next", Session());
         Assert.Equal("Next", Session(claude with { State = VerificationState.Running }));
         Assert.Equal("Next", Session(claude with { Agent = "codex" }));
         Assert.Equal("Done", Session(claude));
+    }
+
+    [Fact]
+    public async Task Settings_reduces_the_selected_configuration_and_keeps_remote_paths_incomplete()
+    {
+        await WithAgents([Agent("claude", "Claude", ReadinessState.Working, setup: HookSetupState.Completed),
+            Agent("codex", "Codex", ReadinessState.Working, setup: HookSetupState.Completed)]);
+        var good = new ReadinessCheck(ReadinessState.Working, "Correlated test proof.");
+        var report = VerificationReport("r1", VerificationState.Verified) with { Agent = "claude",
+            Launch = good, Discovery = good, Provider = good, Hooks = good };
+        report = report with { DiscoveredAt = report.StartedAt, ProviderObservedAt = report.StartedAt, HookReceivedAt = report.StartedAt };
+        host.Status = host.Status with { AgentVerifications = [report] };
+        await host.SendAsync(HostOps.StatusEvent, host.Status);
+        await Wait.UntilAsync(() => settings.Verifications.Count == 1, "verification report");
+        Assert.False(settings.CanFinishSetup);
+        Assert.True(settings.ShowSetupSteps);
+        settings.SetupChoices = new(["claude"]);
+        Assert.True(settings.CanFinishSetup);
+        Assert.False(settings.ShowSetupSteps);
+        settings.SetupChoices = new(["claude"], Phone: true);
+        Assert.False(settings.CanFinishSetup);
+        Assert.True(settings.ShowSetupSteps);
+        Assert.Contains("Phone round trip not verified", settings.SetupSteps.Single(s => s.Id == "account").Detail);
+        Assert.Equal(SetupStepState.Next, settings.SetupSteps.Single(s => s.Id == "account").State);
+    }
+
+    async Task<AgentVerificationReport> VerifiedSetup()
+    {
+        await WithAgents([Agent("claude", "Claude", ReadinessState.Working, setup: HookSetupState.Completed)]);
+        var good = new ReadinessCheck(ReadinessState.Working, "Correlated test proof.");
+        var report = VerificationReport("r1", VerificationState.Verified) with { Agent = "claude",
+            Launch = good, Discovery = good, Provider = good, Hooks = good };
+        report = report with { DiscoveredAt = report.StartedAt, ProviderObservedAt = report.StartedAt, HookReceivedAt = report.StartedAt };
+        host.Status = host.Status with { AgentVerifications = [report] };
+        await host.SendAsync(HostOps.StatusEvent, host.Status);
+        await Wait.UntilAsync(() => settings.CanFinishSetup && connection.Sessions.Complete, "verified setup");
+        return report;
+    }
+
+    [Theory]
+    [InlineData("The verified session exited.")]
+    [InlineData("Discovery is held.")]
+    public async Task Setup_reopens_when_polling_invalidates_verification(string reason)
+    {
+        var report = await VerifiedSetup();
+        host.Status = host.Status with { AgentVerifications = [report with { State = VerificationState.NeedsAction, Detail = reason }] };
+        ui.Hold();
+        try
+        {
+            await host.SendAsync(Events.HelloChanged, new { });
+            await Wait.UntilAsync(() => ui.QueuedCount > 0, "polled status queued");
+        }
+        finally { ui.Release(); }
+        Assert.False(settings.CanFinishSetup);
+        Assert.True(settings.ShowSetupSteps);
+        Assert.Equal(reason, Assert.Single(settings.Verifications).Detail);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Setup_ignores_a_polled_verification_overtaken_by_an_event_or_disconnect(bool disconnect)
+    {
+        var report = await VerifiedSetup();
+        var shown = new List<bool>();
+        settings.PropertyChanged += (_, _) => shown.Add(settings.SetupReadiness.Checks.Any(c => c.State == SetupCheckState.Failed));
+        host.Status = host.Status with { AgentVerifications = [report with { State = VerificationState.Failed }] };
+        ui.Hold();
+        try
+        {
+            await host.SendAsync(Events.HelloChanged, new { });
+            await Wait.UntilAsync(() => ui.QueuedCount == 1, "polled status queued");
+            if (disconnect) { await host.StopAsync(); await Wait.UntilAsync(() => connection.HostInstance is null, "connection closed"); }
+            else
+            {
+                await host.SendAsync(HostOps.StatusEvent, host.Status with { AgentVerifications = [report] });
+                await Wait.UntilAsync(() => ui.QueuedCount == 2, "newer status queued");
+            }
+        }
+        finally { ui.Release(); }
+        Assert.DoesNotContain(true, shown);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Setup_expiry_notifies_bindings_on_the_UI_unless_detached(bool detach)
+    {
+        await VerifiedSetup();
+        settings.Detach();
+        var time = new FakeTimeProvider(connection.Status!.AgentVerifications!.Single().CheckedAt);
+        settings = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p,
+            "0.1.0", "https://relay.default", time: time);
+        var changed = new List<string?>();
+        settings.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        time.Advance(TimeSpan.FromMinutes(5));
+        host.Status = host.Status with { AgentVerifications = [host.Status.AgentVerifications!.Single() with { CheckedAt = time.GetUtcNow() }] };
+        await host.SendAsync(HostOps.StatusEvent, host.Status);
+        await Wait.UntilAsync(() => connection.Status!.AgentVerifications!.Single().CheckedAt == time.GetUtcNow(), "renewed verification");
+        changed.Clear();
+        time.Advance(TimeSpan.FromMinutes(5));
+        Assert.True(settings.CanFinishSetup);
+        Assert.Empty(changed);
+        time.Advance(TimeSpan.FromMinutes(5) - TimeSpan.FromTicks(1));
+        Assert.True(settings.CanFinishSetup);
+        Assert.Empty(changed);
+        ui.Hold();
+        time.Advance(TimeSpan.FromTicks(1));
+        Assert.Empty(changed);
+        if (detach) { settings.Detach(); }
+        ui.Release();
+        if (detach) { Assert.Empty(changed); return; }
+        foreach (var name in new[] { nameof(settings.SetupReadiness), nameof(settings.CanFinishSetup), nameof(settings.SetupSteps), nameof(settings.ShowSetupSteps) })
+        { Assert.Contains(name, changed); }
+        Assert.False(settings.CanFinishSetup);
+        Assert.True(settings.ShowSetupSteps);
+        Assert.Equal(SetupCheckState.Stale, settings.SetupReadiness.Checks.Single(c => c.Id == "agent:claude").State);
+        settings.Detach();
     }
 
     [Fact]
@@ -1474,6 +1751,10 @@ public sealed class SettingsTests : IAsyncLifetime
         await Wait.UntilAsync(() => asked.SetupSteps.Single(s => s.Id == "hooks").Mark == "Done", "hooks connected");
 
         Assert.Equal(0, wanted);
+        await HostNowSays(
+            Agent("claude", "Claude Code", ReadinessState.Unknown, hooksDetail: "owned setup record") with { Version = "1.3.0" },
+            NeverSetUp("codex", "Codex"));
+        Assert.Equal(0, wanted);
         background.Detach();
         asked.Detach();
     }
@@ -1487,6 +1768,33 @@ public sealed class SettingsTests : IAsyncLifetime
         File.WriteAllText(file, "{ not json");
         Assert.False(AppPreferences.IsFirstRun(file));
         Assert.False(AppPreferences.Load(file).GuidePending);
+    }
+
+    [Fact]
+    public void Saving_preferences_replaces_the_file_without_rewriting_a_readers_open_snapshot()
+    {
+        var file = Path.Combine(app, "atomic-settings.json");
+        prefs.Save(file);
+        var before = File.ReadAllText(file);
+        using var snapshot = new StreamReader(new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete));
+
+        (prefs with { AutoUpdate = false }).Save(file);
+
+        Assert.False(AppPreferences.Load(file).AutoUpdate);
+        Assert.Equal(before, snapshot.ReadToEnd());
+        Assert.Empty(Directory.GetFiles(app, "*.tmp"));
+    }
+
+    [Fact]
+    public void Turning_off_automatic_crash_reports_is_kept_across_restarts_and_an_older_settings_file_defaults_on()
+    {
+        var file = Path.Combine(app, "crash-settings.json");
+        File.WriteAllText(file, "{\"autoUpdate\":true}");
+        Assert.True(AppPreferences.Load(file).AutoSendCrashReports);
+
+        (prefs with { AutoSendCrashReports = false }).Save(file);
+
+        Assert.False(AppPreferences.Load(file).AutoSendCrashReports);
     }
 
     [Theory]
@@ -1887,17 +2195,16 @@ public sealed class SettingsTests : IAsyncLifetime
         Assert.False(settings.CanSignIn);
     }
 
-    // Only a saved production name gives way to the build's relay; any other saved relay (staging, self-hosted, a
-    // lookalike host) stays, shown as such, so a release build never signs in to production silently.
+    // There is one relay (owner, Dec 15): whatever relay was saved (an old production name, staging, self-hosted, a lookalike, or
+    // text that is no address), a release build signs in to its own.
     [Theory]
-    [InlineData("https://relay.bad-duck.com", "https://relay.slipgates.com", "")]
-    [InlineData("https://RELAY.Bad-Duck.com/", "https://relay.slipgates.com", "")]
-    [InlineData("https://relay.slipgates.com", "https://relay.slipgates.com", "")]
-    [InlineData("https://staging.relay.example", "https://staging.relay.example", "This install uses staging.relay.example")]
-    [InlineData("https://relay.slipgates.com.evil.example", "https://relay.slipgates.com.evil.example", "This install uses relay.slipgates.com.evil.example")]
-    [InlineData("https://staging.relay.example:8443", "https://staging.relay.example:8443", "This install uses staging.relay.example:8443")]
-    [InlineData("not an address", "not an address", "This install uses not an address")]
-    public async Task A_release_build_replaces_a_saved_production_relay_and_keeps_any_other(string saved, string signedInTo, string note)
+    [InlineData("https://relay.bad-duck.com")]
+    [InlineData("https://relay.slipgates.com")]
+    [InlineData("https://staging.relay.example")]
+    [InlineData("https://relay.slipgates.com.evil.example")]
+    [InlineData("https://staging.relay.example:8443")]
+    [InlineData("not an address")]
+    public async Task A_release_build_signs_in_to_its_own_relay_whatever_was_saved(string saved)
     {
         host.On(HostOps.SignIn, _ => new SignInStatus(SignInState.Pending));
         prefs = prefs with { Relay = saved };
@@ -1908,14 +2215,12 @@ public sealed class SettingsTests : IAsyncLifetime
         await release.SignInAsync();
 
         Assert.False(release.RelayEditable);
-        Assert.Equal(note, release.RelayNote);
-        Assert.Equal(signedInTo, Assert.Single(host.Sent(HostOps.SignIn)).GetProperty("relay").GetString());
-        Assert.Equal(saved, prefs.Relay);
+        Assert.Equal("https://relay.slipgates.com", Assert.Single(host.Sent(HostOps.SignIn)).GetProperty("relay").GetString());
     }
 
-    // A host that signed in to a staging relay keeps it in relay.txt, and an app with no saved relay of its own must not move it to production.
+    // Nor does a host's relay.txt from a staging sign-in move a release build's next sign-in off its own relay.
     [Fact]
-    public void A_release_build_keeps_the_relay_the_host_last_signed_in_to_and_names_its_port()
+    public void A_release_build_signs_in_to_its_own_relay_whatever_the_host_last_used()
     {
         var folder = Path.Combine(host.Folder, "test");
         Directory.CreateDirectory(folder);
@@ -1923,47 +2228,8 @@ public sealed class SettingsTests : IAsyncLifetime
 
         var release = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.slipgates.com", relayEditable: false);
 
-        Assert.Equal("https://staging.relay.example:8443/", release.RelayUrl);
-        Assert.Equal("This install uses staging.relay.example:8443", release.RelayNote);
-        Assert.Equal("Sign in with GitHub to staging.relay.example:8443", release.SignInLabel);
-    }
-    // Keep the host's refusal, but make its token remedy usable without the executable on PATH.
-    [Fact]
-    public async Task Home_Assistant_refusal_banner_gives_the_installed_token_command_and_pipe_form_and_clears()
-    {
-        await Connected();
-        Assert.False(settings.HasHomeAssistantRefused);
-        var told = new List<(string? Said, bool Shown)>();
-        settings.PropertyChanged += (_, e) =>
-        {
-            if (e.PropertyName is "" or null or nameof(SettingsViewModel.HomeAssistantRefused) or nameof(SettingsViewModel.HasHomeAssistantRefused))
-            {
-                lock (told) { told.Add((settings.HomeAssistantRefused, settings.HasHomeAssistantRefused)); }
-            }
-        };
-        bool Told((string?, bool) seen) { lock (told) { return told.Contains(seen); } }
-
-        const string command = """& "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe" ha token set""";
-        const string banned = "Home Assistant has banned this machine's address; see docs/ha-connector.md, Troubleshooting";
-        foreach (var (said, banner) in new[]
-        {
-            ("Home Assistant rejected the token: run `agent-bridge-host ha token set`, then restart the host. Stopped after 3 refused attempts with it",
-             $"Home Assistant rejected the token: run `{command}` (or pipe it: `Get-Clipboard | {command}`), then restart the host. Stopped after 3 refused attempts with it"),
-            (banned, banned),
-        })
-        {
-            host.Status = FakeHost.StatusOf() with { HomeAssistant = said };
-            await host.SendAsync(HostOps.StatusEvent, host.Status);
-            await Wait.UntilAsync(() => Told((banner, true)), "the refusal, announced");
-            Assert.Equal(banner, settings.HomeAssistantRefused);
-            Assert.True(settings.HasHomeAssistantRefused);
-        }
-
-        host.Status = FakeHost.StatusOf();
-        await host.SendAsync(HostOps.StatusEvent, host.Status);
-        await Wait.UntilAsync(() => Told((null, false)), "the refusal gone, announced");
-        Assert.Null(settings.HomeAssistantRefused);
-        Assert.False(settings.HasHomeAssistantRefused);
+        Assert.Equal("https://relay.slipgates.com", release.RelayUrl);
+        Assert.Equal("Sign in with GitHub to relay.slipgates.com", release.SignInLabel);
     }
 
     [Fact]
@@ -1986,29 +2252,46 @@ public sealed class SettingsTests : IAsyncLifetime
     public async Task The_fleet_name_toggle_saves_through_the_host_and_refreshes_without_a_restart_or_status_event()
     {
         host.Status = host.Status with { Settings = new HostSettingsView(true, FleetLaunchRule: "on") };
+        var saveStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         host.OnAsync(HostOps.Settings, async data =>
         {
-            await FakeHost.Until(release.Task);
+            saveStarted.TrySetResult();
+            await release.Task;
             host.Status = host.Status with { Settings = host.Status.Settings with { FleetLaunchRule = data.GetProperty("fleetLaunchRule").GetString() } };
             return new SettingsResult(host.Status.Settings, RestartRequired: false);
         });
         await ConnectedWith(host.Status);
-        await Wait.UntilAsync(() => settings.CanChangeFleetLaunchRule, "the fleet name control");
+        Assert.True(settings.CanChangeFleetLaunchRule);
         Assert.True(settings.FleetLaunchNamesEnabled);
         var disabled = false;
         settings.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(SettingsViewModel.CanChangeFleetLaunchRule)) { disabled |= !settings.CanChangeFleetLaunchRule; } };
 
-        settings.FleetLaunchNamesEnabled = false;
-        await Wait.UntilAsync(() => host.Sent(HostOps.Settings).Count == 1, "the fleet name save");
-        Assert.True(disabled);
-        Assert.False(settings.CanChangeFleetLaunchRule);
-        Assert.Equal("off", host.Sent(HostOps.Settings)[0].GetProperty("fleetLaunchRule").GetString());
-        release.SetResult();
+        try
+        {
+            settings.FleetLaunchNamesEnabled = false;
+            await saveStarted.Task.WaitAsync(FakeHost.Patience * Wait.Watchdog);
+            Assert.True(disabled);
+            Assert.True(settings.Busy);
+            Assert.False(settings.FleetLaunchNamesSave.IsCompleted);
+            Assert.False(settings.CanChangeFleetLaunchRule);
+            Assert.True(settings.FleetLaunchNamesEnabled);
+            Assert.Equal("off", Assert.Single(host.Sent(HostOps.Settings)).GetProperty("fleetLaunchRule").GetString());
+        }
+        finally { release.TrySetResult(); }
 
-        await Wait.UntilAsync(() => !settings.Busy && !settings.FleetLaunchNamesEnabled, "the saved rule read back");
+        await settings.FleetLaunchNamesSave;
+        Assert.Null(settings.Error);
+        Assert.False(settings.Busy);
+        Assert.False(settings.FleetLaunchNamesEnabled);
+        Assert.True(settings.CanChangeFleetLaunchRule);
         settings.FleetLaunchNamesEnabled = true;
-        await Wait.UntilAsync(() => !settings.Busy && settings.FleetLaunchNamesEnabled, "the rule turned back on");
+        await settings.FleetLaunchNamesSave;
+        Assert.Null(settings.Error);
+        Assert.False(settings.Busy);
+        Assert.True(settings.FleetLaunchNamesEnabled);
+        Assert.True(settings.CanChangeFleetLaunchRule);
+        Assert.Equal(2, host.Sent(HostOps.Settings).Count);
         Assert.Equal("on", host.Sent(HostOps.Settings)[1].GetProperty("fleetLaunchRule").GetString());
         Assert.False(settings.RestartRequired);
         Assert.Empty(host.Sent(HostOps.Restart));
@@ -2051,6 +2334,108 @@ public sealed class SettingsTests : IAsyncLifetime
 
         Assert.Contains("fixture refusal", settings.Error);
         Assert.True(settings.FleetLaunchNamesEnabled);
+    }
+
+    [Fact]
+    public async Task The_agent_messaging_toggle_saves_the_scope_through_the_host_and_reads_it_back_without_a_restart()
+    {
+        host.Status = host.Status with { Settings = new HostSettingsView(true, AgentMessagingScope: "same-person") };
+        host.On(HostOps.Settings, data =>
+        {
+            host.Status = host.Status with { Settings = host.Status.Settings with { AgentMessagingScope = data.GetProperty("agentMessagingScope").GetString() } };
+            return new SettingsResult(host.Status.Settings, RestartRequired: false);
+        });
+        await ConnectedWith(host.Status);
+        await Wait.UntilAsync(() => settings.CanChangeAgentMessaging, "the agent messaging control");
+        Assert.True(settings.AgentMessagingSamePerson);
+        settings.AgentMessagingSamePerson = true;
+        await connection.CallAsync(FakeHost.Barrier);
+        Assert.Empty(host.Sent(HostOps.Settings));
+
+        settings.AgentMessagingSamePerson = false;
+        await Wait.UntilAsync(() => !settings.Busy && !settings.AgentMessagingSamePerson, "the scope saved off");
+        settings.AgentMessagingSamePerson = true;
+        await Wait.UntilAsync(() => !settings.Busy && settings.AgentMessagingSamePerson, "the scope saved on");
+
+        Assert.Equal("off", host.Sent(HostOps.Settings)[0].GetProperty("agentMessagingScope").GetString());
+        Assert.Equal("same-person", host.Sent(HostOps.Settings)[1].GetProperty("agentMessagingScope").GetString());
+        Assert.False(settings.RestartRequired);
+        Assert.Empty(host.Sent(HostOps.Restart));
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("everyone", true)]
+    [InlineData("off", false)]
+    public async Task An_older_or_non_managing_host_never_receives_an_agent_messaging_write(string? scope, bool manage)
+    {
+        await using var older = new FakeHost { Status = FakeHost.StatusOf() with { Settings = new HostSettingsView(true, AgentMessagingScope: scope) } };
+        if (!manage) { older.Capabilities.Remove(HostOps.Capability); }
+        older.Start();
+        await using var olderConnection = older.Connect(ui);
+        var page = new SettingsViewModel(olderConnection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
+        try
+        {
+            await Wait.UntilAsync(() => page.HostRunning, "the older host");
+
+            Assert.False(page.CanChangeAgentMessaging);
+            if (manage) { Assert.Equal(scope == "off" ? "Off" : "Unknown", page.AgentMessagingStatus.Split(':')[0]); }
+            page.AgentMessagingSamePerson = !page.AgentMessagingSamePerson;
+            await olderConnection.CallAsync(FakeHost.Barrier);
+
+            Assert.Empty(older.Sent(HostOps.Settings));
+        }
+        finally { page.Detach(); }
+    }
+
+    [Fact]
+    public async Task A_kill_that_keeps_messaging_off_disables_the_toggle_and_names_why()
+    {
+        host.Status = host.Status with { Settings = new HostSettingsView(true, AgentMessagingScope: "off", AgentMessagingOffBy: "kill") };
+        await ConnectedWith(host.Status);
+        await Wait.UntilAsync(() => settings.HostRunning, "the host");
+
+        Assert.False(settings.CanChangeAgentMessaging);
+        Assert.Contains("a kill is recorded", settings.AgentMessagingStatus);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Turning_agent_messaging_off_asks_first_and_writes_only_when_confirmed(bool confirmed)
+    {
+        host.Status = host.Status with { Settings = new HostSettingsView(true, AgentMessagingScope: "same-person") };
+        host.On(HostOps.Settings, data =>
+        {
+            host.Status = host.Status with { Settings = host.Status.Settings with { AgentMessagingScope = data.GetProperty("agentMessagingScope").GetString() } };
+            return new SettingsResult(host.Status.Settings, RestartRequired: false);
+        });
+        await ConnectedWith(host.Status);
+        await Wait.UntilAsync(() => settings.CanChangeAgentMessaging, "the agent messaging control");
+        var asked = 0;
+        settings.ConfirmAgentMessagingOff = () => { asked++; return Task.FromResult(confirmed); };
+
+        settings.AgentMessagingSamePerson = false;
+        await Wait.UntilAsync(() => asked == 1 && !settings.Busy, "the question");
+        await connection.CallAsync(FakeHost.Barrier);
+
+        Assert.Equal(confirmed ? 1 : 0, host.Sent(HostOps.Settings).Count);
+        Assert.Equal(!confirmed, settings.AgentMessagingSamePerson);
+    }
+
+    [Fact]
+    public async Task A_refused_agent_messaging_save_shows_the_error_and_keeps_the_hosts_scope()
+    {
+        host.Status = host.Status with { Settings = new HostSettingsView(true, AgentMessagingScope: "off") };
+        host.On(HostOps.Settings, _ => throw new InvalidOperationException("fixture refusal"));
+        await ConnectedWith(host.Status);
+        await Wait.UntilAsync(() => settings.CanChangeAgentMessaging, "the agent messaging control");
+
+        settings.AgentMessagingSamePerson = true;
+        await Wait.UntilAsync(() => settings.HasError && !settings.Busy, "the refused agent messaging save");
+
+        Assert.Contains("fixture refusal", settings.Error);
+        Assert.False(settings.AgentMessagingSamePerson);
     }
 
     [Fact]
@@ -2559,6 +2944,19 @@ public sealed class SettingsTests : IAsyncLifetime
         Assert.True(host.Sent(HostOps.Settings)[3].GetProperty("remoteFolderTrust").GetBoolean());
     }
 
+    // Install updates beside running sessions: a copy of the app that is not an installation says why and stays off.
+    [Fact]
+    public async Task Slot_installs_switched_on_outside_an_installation_says_why_and_stays_off()
+    {
+        await Connected();
+        await Wait.UntilAsync(() => !settings.Busy, "nothing under way");
+
+        settings.SlotInstalls = true;
+        await Wait.UntilAsync(() => !settings.Busy, "the switch answered");
+
+        Assert.False(settings.SlotInstalls);
+        Assert.Contains("not an installation", settings.Error, StringComparison.Ordinal);
+    }
     [Fact]
     public async Task A_switch_set_to_what_it_already_says_installs_or_sends_nothing()
     {
@@ -2597,6 +2995,19 @@ public sealed class SettingsTests : IAsyncLifetime
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.Equal([tasks.Registered.Keys.Single()], tasks.Ran);
         Assert.Empty(host.Sent(HostOps.Restart));
+    }
+
+    [Fact]
+    public async Task A_host_the_app_cannot_start_is_asked_to_restart_itself_as_a_persons_request()
+    {
+        await Connected();
+        File.Delete(manager.Layout.HostExe);
+        host.On(HostOps.Restart, _ => new { });
+
+        await settings.RestartHostAsync();
+
+        Assert.Null(settings.Error);
+        Assert.True(Assert.Single(host.Sent(HostOps.Restart)).GetProperty("asked").GetBoolean());
     }
 
     [Fact]
@@ -2663,7 +3074,7 @@ public sealed class SettingsTests : IAsyncLifetime
         Assert.Equal(1, asked);
         // No banner shows it here, so this line does, once, as a status (Creative, 6677102646).
         Assert.Null(settings.Error);
-        Assert.Equal("The update didn't install because another bridge profile is running from this installation.", settings.UpdateStatus);
+        Assert.Equal(AppUpdateViewModel.DidNotInstall(why, again: true), settings.UpdateStatus);
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
     }
@@ -2763,7 +3174,8 @@ public sealed class SettingsTests : IAsyncLifetime
 
         Assert.False(settings.UpdateAvailable);
         // Why the restart didn't install, never dropped (6677216492), then what Settings learned since.
-        Assert.Equal($"The update didn't install because a newer update was downloaded meanwhile; {Product.Name} offers it again once it is downloaded. Version 0.2.0 is no longer the newest; check for updates again.", settings.UpdateStatus);
+        Assert.Equal(AppUpdateViewModel.DidNotInstall("the update downloaded has changed since (0.2.0 is no longer the newest for this machine): the newest is being downloaded now, so try again in a moment", again: false)
+            + " Version 0.2.0 is no longer the newest; check for updates again.", settings.UpdateStatus);
         // And an event after Settings went idle changes nothing.
         settings.UpdatesChanged();
         Assert.False(settings.UpdateAvailable);
@@ -3017,7 +3429,7 @@ public sealed class SettingsTests : IAsyncLifetime
         await settings.CheckForUpdatesAsync();
         await settings.InstallUpdateAsync();
 
-        Assert.Equal("The update didn't install because nothing has been downloaded yet.", settings.Error);
+        Assert.Equal(AppUpdateViewModel.DidNotInstall(updater.ApplyFails.Message, again: true), settings.Error);
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.Single(tasks.Ran);
         // Still downloaded, so still offered, for the person to try again (as the banner does).
@@ -3029,7 +3441,7 @@ public sealed class SettingsTests : IAsyncLifetime
     public async Task An_update_from_Settings_that_fails_is_reported_to_the_devices_and_leaves_their_press_to_the_app()
     {
         await Connected();
-        prefs = prefs with { UpdateInstallAsked = "a-device-press" };
+        prefs = prefs with { UpdateInstallPress = new("a-device-press") };
         updater.ApplyFails = new InvalidOperationException("no downloaded update to install; check for updates again");
         // The host the failed update stopped is started again, as its launcher would. Without
         // it, the start waited out its 5 s of wall time; its timeout is now on a clock that never moves.
@@ -3077,21 +3489,234 @@ public sealed class SettingsTests : IAsyncLifetime
         Assert.Equal($"The update didn't download. {Product.Name} will try again at {observed.RetryAt!.Value.ToLocalTime():t}.", page.Error);
     }
 
-    // When an update is ready (#689, 6674007815): Restart to update unless this machine was set
+    // When an update is ready (#689, 6674007815; owner, Dec 14 15:09): Install between turns unless this machine was set
     // otherwise, kept per machine and profile, each choice saying what it does.
     [Fact]
-    public async Task When_an_update_is_ready_starts_at_Restart_to_update_and_keeps_Install_between_turns_once_chosen()
+    public async Task When_an_update_is_ready_starts_at_Install_between_turns_and_keeps_Restart_to_update_once_chosen()
     {
         await Connected();
-        Assert.Equal(0, settings.WhenReadyIndex);
-        Assert.Equal(SettingsViewModel.WhenReadyRestart, settings.WhenReadyNote);
+        Assert.Equal(1, settings.WhenReadyIndex);
+        Assert.Equal(SettingsViewModel.WhenReadyBetweenTurns, settings.WhenReadyNote);
         Assert.Null(prefs.WhenUpdateReady);
 
-        settings.WhenReadyIndex = 1;
+        settings.WhenReadyIndex = 0;
 
-        Assert.Equal(UpdateWhenReady.InstallBetweenTurns, prefs.WhenUpdateReady);
-        Assert.Equal(SettingsViewModel.WhenReadyBetweenTurns, settings.WhenReadyNote);
-        Assert.DoesNotContain("at the machine", settings.WhenReadyNote, StringComparison.Ordinal);
+        Assert.Equal(UpdateWhenReady.RestartToUpdate, prefs.WhenUpdateReady);
+        Assert.Equal(SettingsViewModel.WhenReadyRestart, settings.WhenReadyNote);
+    }
+
+    // #4468 slice 2: when this machine installs by itself, per machine and profile: any time (the default; owner, Dec 13
+    // 10:27 PT), the update window (02:00-05:00 Pacific Time as offered), or a hold. A person's own Restart to update is
+    // never limited, and each choice says so.
+    [Fact]
+    public async Task The_default_installs_at_any_time_and_choosing_the_window_offers_02_to_05_Pacific_Time()
+    {
+        await Connected();
+
+        Assert.Equal(1, settings.InstallWhenIndex);
+        Assert.False(settings.InstallWindowEditable);
+        Assert.Equal("Installs by itself at any hour. Restart to update is never limited.", settings.InstallWhenNote);
+        Assert.Equal(((string?)null, (string?)null, false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
+
+        settings.InstallWhenIndex = 0;
+
+        Assert.True(settings.InstallWindowEditable);
+        Assert.Equal(("02:00", "05:00"), (prefs.InstallWindowStart, prefs.InstallWindowEnd));
+        Assert.Equal(new TimeSpan(2, 0, 0), settings.InstallWindowStartTime);
+        Assert.Equal(new TimeSpan(5, 0, 0), settings.InstallWindowEndTime);
+        Assert.Equal("Installs by itself only from 02:00 to 05:00 Pacific Time. Restart to update is never limited.", settings.InstallWhenNote);
+    }
+
+    [Fact]
+    public async Task Each_install_choice_is_kept_for_the_machine_and_a_new_page_shows_it()
+    {
+        await Connected();
+        settings.InstallWhenIndex = 0;
+
+        settings.InstallWhenIndex = 1;
+        Assert.Equal(((string?)null, (string?)null, false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
+        Assert.True(InstallWindow.Of(prefs).IsOpen(Make.T0));
+        Assert.False(settings.InstallWindowEditable);
+        Assert.Equal("Installs by itself at any hour. Restart to update is never limited.", settings.InstallWhenNote);
+
+        settings.InstallWhenIndex = 2;
+        Assert.True(prefs.InstallHold);
+        Assert.False(InstallWindow.Of(prefs).IsOpen(Make.T0));
+        Assert.False(settings.InstallWindowEditable);
+        Assert.Equal("Nothing installs by itself. Restart to update still works.", settings.InstallWhenNote);
+        var again = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
+        Assert.Equal(2, again.InstallWhenIndex);
+
+        // Back to the window: the offered hours, not the all day it was.
+        settings.InstallWhenIndex = 0;
+        Assert.Equal(("02:00", "05:00", false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
+        Assert.Equal(0, settings.InstallWhenIndex);
+        Assert.Equal(new TimeSpan(2, 0, 0), settings.InstallWindowStartTime);
+    }
+
+    [Theory]
+    [InlineData("00:00", false)]
+    [InlineData("12:34", false)]
+    [InlineData("00:00", true)]
+    public async Task Install_window_picker_round_trips_of_saved_all_day_preferences_never_recurse(string hour, bool held)
+    {
+        await Connected();
+        var file = Path.Combine(app, "install-window-settings.json");
+        (prefs with { InstallWindowStart = hour, InstallWindowEnd = hour, InstallHold = held }).Save(file);
+        prefs = AppPreferences.Load(file);
+        var before = prefs;
+        var saves = 0;
+        var rounds = 0;
+        var page = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => { saves++; prefs = p; }, "0.1.0", "https://relay.default");
+        void RoundTrip()
+        {
+            // Bound the old failure instead of overflowing the test runner's stack.
+            Assert.True(++rounds <= 8, "Time picker write-back recursed.");
+            page.InstallWindowStartTime = page.InstallWindowStartTime;
+            page.InstallWindowEndTime = page.InstallWindowEndTime;
+        }
+        page.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is "" or nameof(SettingsViewModel.InstallWindowStartTime) or nameof(SettingsViewModel.InstallWindowEndTime)) { RoundTrip(); }
+        };
+        try
+        {
+            RoundTrip();
+            page.Refresh();
+            Assert.Equal(2, rounds);
+            Assert.Equal(0, saves);
+            Assert.Equal(before, prefs);
+            Assert.Equal(held ? 2 : 1, page.InstallWhenIndex);
+        }
+        finally { page.Detach(); }
+    }
+
+    [Fact]
+    public async Task Install_window_picker_write_backs_cannot_change_any_time_or_hold()
+    {
+        await Connected();
+        settings.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is "")
+            {
+                settings.InstallWindowStartTime = settings.InstallWindowStartTime;
+                settings.InstallWindowEndTime = settings.InstallWindowEndTime;
+            }
+        };
+        settings.InstallWhenIndex = 1;
+        var anytime = prefs;
+        settings.InstallWindowStartTime = new TimeSpan(3, 0, 0);
+        settings.InstallWindowEndTime = new TimeSpan(6, 0, 0);
+        Assert.Equal(anytime, prefs);
+        Assert.Equal(1, settings.InstallWhenIndex);
+
+        settings.InstallWhenIndex = 0;
+        settings.InstallWindowStartTime = new TimeSpan(1, 30, 0);
+        settings.InstallWhenIndex = 2;
+        var held = prefs;
+        settings.InstallWindowStartTime = new TimeSpan(3, 0, 0);
+        settings.InstallWindowEndTime = new TimeSpan(6, 0, 0);
+        Assert.Equal(held, prefs);
+        settings.InstallWhenIndex = 0;
+        Assert.Equal(new TimeSpan(1, 30, 0), settings.InstallWindowStartTime);
+    }
+
+    [Theory]
+    [InlineData("05:00", null)]
+    [InlineData("00:00", "25:00")]
+    [InlineData("garbage", "02:00")]
+    public async Task Install_window_unreadable_saved_hours_can_be_shown_without_rewriting_preferences(string start, string? end)
+    {
+        await Connected();
+        var file = Path.Combine(app, "unreadable-install-window-settings.json");
+        (prefs with { InstallWindowStart = start, InstallWindowEnd = end, InstallWindowZone = "Nowhere/Never" }).Save(file);
+        prefs = AppPreferences.Load(file);
+        var before = prefs;
+        var page = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
+        try
+        {
+            Assert.Equal(new TimeSpan(2, 0, 0), page.InstallWindowStartTime);
+            Assert.Equal(new TimeSpan(5, 0, 0), page.InstallWindowEndTime);
+            page.InstallWindowStartTime = page.InstallWindowStartTime;
+            page.InstallWindowEndTime = page.InstallWindowEndTime;
+            Assert.Equal(before, prefs);
+            Assert.Equal(0, page.InstallWhenIndex);
+        }
+        finally { page.Detach(); }
+    }
+
+    [Fact]
+    public async Task A_hold_keeps_the_hours_the_person_set_for_when_it_is_turned_off()
+    {
+        await Connected();
+        settings.InstallWhenIndex = 0;
+        settings.InstallWindowStartTime = new TimeSpan(1, 30, 0);
+        settings.InstallWindowEndTime = new TimeSpan(4, 0, 0);
+        Assert.Equal(("01:30", "04:00"), (prefs.InstallWindowStart, prefs.InstallWindowEnd));
+        Assert.Equal(0, settings.InstallWhenIndex);
+
+        settings.InstallWhenIndex = 2;
+        settings.InstallWhenIndex = 0;
+
+        Assert.Equal(("01:30", "04:00", false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
+        Assert.Equal("Installs by itself only from 01:30 to 04:00 Pacific Time. Restart to update is never limited.", settings.InstallWhenNote);
+    }
+
+    [Theory]
+    [InlineData(2, 0)]
+    [InlineData(5, 0)]
+    [InlineData(-1, 0)]
+    [InlineData(24, 0)]
+    public async Task A_window_time_that_is_the_other_end_or_not_a_time_of_day_is_refused_and_the_picker_told(int hours, int minutes)
+    {
+        await Connected();
+        settings.InstallWhenIndex = 0;
+        var told = new List<string?>();
+        settings.PropertyChanged += (_, e) => told.Add(e.PropertyName);
+        var before = prefs;
+
+        // The chosen window starts 02:00, so an end of 02:00 would make it all day, and 05:00 as a start the same.
+        if (hours == 5) { settings.InstallWindowStartTime = new TimeSpan(hours, minutes, 0); } else { settings.InstallWindowEndTime = new TimeSpan(hours, minutes, 0); }
+
+        Assert.Equal(before, prefs);
+        Assert.Equal(0, settings.InstallWhenIndex);
+        Assert.Contains(hours == 5 ? nameof(SettingsViewModel.InstallWindowStartTime) : nameof(SettingsViewModel.InstallWindowEndTime), told);
+    }
+
+    // The note says it where a person looks: a release ready and held back by the window or a hold, and when it goes.
+    [Fact]
+    public async Task A_ready_update_the_window_or_a_hold_keeps_waiting_says_so_and_when_it_installs()
+    {
+        await Connected();
+        prefs = new() { WhenUpdateReady = UpdateWhenReady.InstallBetweenTurns };
+        var clock = new FakeTimeProvider(Make.T0);
+        var page = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default", time: clock);
+        Assert.False(page.HasInstallWaitNote);
+
+        // The default, any time: a ready update waits for nothing.
+        updater.Ready = "0.2.0";
+        Assert.Equal("", page.InstallWaitNote);
+        updater.Ready = null;
+        prefs = prefs with { InstallWindowStart = "02:00", InstallWindowEnd = "05:00" };
+
+        // 21:00 Pacific, outside 02:00-05:00.
+        updater.Ready = "0.2.0";
+        Assert.True(page.HasInstallWaitNote);
+        Assert.Equal("An update is ready; it installs at 02:00 Pacific Time.", page.InstallWaitNote);
+
+        // 02:00 Pacific: inside the window, nothing is held back by it.
+        clock.Advance(TimeSpan.FromHours(5));
+        Assert.Equal("", page.InstallWaitNote);
+        Assert.False(page.HasInstallWaitNote);
+
+        page.InstallWhenIndex = 2;
+        Assert.Equal("An update is ready; it is held until you turn the hold off or choose Restart to update.", page.InstallWaitNote);
+
+        // Restart to update mode, or downloads off: nothing installs by itself, so nothing is waiting for the window.
+        prefs = prefs with { WhenUpdateReady = UpdateWhenReady.RestartToUpdate };
+        Assert.Equal("", page.InstallWaitNote);
+        prefs = prefs with { WhenUpdateReady = UpdateWhenReady.InstallBetweenTurns, AutoUpdate = false };
+        Assert.Equal("", page.InstallWaitNote);
     }
     // Copilot on eae43827 (r4488279975): the app ticks its updater when a preference changes, so
     // the shared updater must already know the source changed when it hears Include pre-releases did.
@@ -3170,7 +3795,7 @@ public sealed class SettingsTests : IAsyncLifetime
 
         await page.InstallUpdateAsync(_ => Task.FromResult(true));
 
-        const string refused = "The update didn't install because another bridge profile is running from this installation.";
+        var refused = "The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation. " + AppUpdateViewModel.SlotInstallsHint;
         Assert.Equal((true, true, "Try again", refused), (banner.Shown, banner.Failed, banner.ActionLabel, banner.Message));
         // The banner above Settings says it; Settings doesn't repeat it (Creative, 6677102646),
         // and its Restart to update stays.
@@ -3282,7 +3907,7 @@ public sealed class SettingsTests : IAsyncLifetime
     public async Task An_update_from_Settings_answers_the_install_a_device_pressed_and_the_app_had_not_yet_carried_out()
     {
         await Connected();
-        prefs = prefs with { UpdateInstallAsked = "a-device-press" };
+        prefs = prefs with { UpdateInstallPress = new("a-device-press") };
 
         await settings.CheckForUpdatesAsync();
         await settings.InstallUpdateAsync();

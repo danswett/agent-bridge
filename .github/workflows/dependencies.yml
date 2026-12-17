@@ -34,7 +34,7 @@ jobs:
       contents: read
     steps:
       - name: The review
-        uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: high
           # Development packages too: Playwright and its kind run in CI, next to its token.
@@ -58,7 +58,7 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           dotnet-version: '10.0.x'
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: ${{ !cancelled() }}
         with:
           node-version: '22'

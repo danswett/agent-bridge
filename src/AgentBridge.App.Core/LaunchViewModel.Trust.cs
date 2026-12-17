@@ -87,7 +87,7 @@ public sealed partial class LaunchViewModel
     // shows when its machine is picked again.
     readonly Dictionary<string, TrustAnswer> trustAnswers = new(StringComparer.Ordinal);
     // By machine key: the question an unconfirmed launch from here met, and the prompt it sent.
-    readonly Dictionary<string, (TrustQuestion Question, string? Prompt, string Request)> askedBy = new(StringComparer.Ordinal);
+    readonly Dictionary<string, (TrustQuestion Question, string? Prompt, string? FleetName, string Request)> askedBy = new(StringComparer.Ordinal);
     readonly Dictionary<string, TrustCard> trustCards = new(StringComparer.Ordinal);
     // This machine's questions as its host lists them through the relay, where each says whether
     // this app may answer it: the pipe's never can. Null until asked, or when it could not be.
@@ -172,16 +172,20 @@ public sealed partial class LaunchViewModel
         var pending = !orphaned && d?.State is DeliveryState.Sending or DeliveryState.Waiting;
         var retry = !orphaned && d?.State == DeliveryState.Failed;
         var live = liveTrust.Contains(q.Id);
-        var canAnswer = q.Answerable && live && Answers(via) && !settled && !pending && !retry;
+        // Listed after its machine stopped reading the window (#4742): nothing to answer or to allow from here.
+        var unread = q.WasAskingAt;
+        var canAnswer = unread is null && q.Answerable && live && Answers(via) && !settled && !pending && !retry;
         var name = m.Name;
-        var atMachine = canAnswer || settled || pending || retry ? ""
+        var atMachine = unread is { } at && live ? $"It was asking at {TimeZoneInfo.ConvertTime(at, main.Time.LocalTimeZone):t}. Its window is no longer read, so it can't be answered from here."
+            : canAnswer || settled || pending || retry ? ""
             : !live && (options is not null || localTrust is not null) ? $"{name} no longer lists this question as waiting."
             : q.AtMachine ?? (q.Answerable ? $"Answer at the machine: this app cannot answer it on {name} now." : "Answer at the machine.");
         var status = orphaned
             ? ("Not confirmed: answer at the machine. The relay connection changed before it said what the answer did.", Tone.Warn)
             : answer is null || d is null ? ("", Tone.None) : DescribeTrust(d, answer, q.Label, name);
         var state = orphaned ? "unconfirmed" : d is null ? "waiting" : d.State == DeliveryState.Done ? outcome! : d.State.ToString().ToLowerInvariant();
-        card.Update(q, $"{q.Label} on {name} is asking whether to trust a folder", canAnswer, retry, atMachine, !canAnswer && live && !settled && !pending && !retry && AllowsHere(m, q), status, state);
+        var title = unread is null ? $"{q.Label} on {name} is asking whether to trust a folder" : $"{q.Label} is waiting at a question: answer at the machine {name}";
+        card.Update(q, title, canAnswer, retry, atMachine, unread is null && !canAnswer && live && !settled && !pending && !retry && AllowsHere(m, q), status, state);
     }
 
     // Whether a person here can allow answering this machine's question from this app: the
@@ -313,7 +317,7 @@ public sealed partial class LaunchViewModel
             if (askedBy.TryGetValue(answer.Machine, out var by) && SameQuestion(by.Question, answer.Question))
             {
                 askedBy.Remove(answer.Machine);
-                if ((string.IsNullOrWhiteSpace(prompt) ? null : prompt) == by.Prompt) { Prompt = ""; }
+                WentWith(by.Prompt, by.FleetName);
                 // That launch's own status says so too, rather than that it was not confirmed,
                 // whether or not its session could be followed (Codex's has no id until it starts;
                 // a Copilot's may be listed already).
@@ -324,7 +328,7 @@ public sealed partial class LaunchViewModel
                 // Its unchanged prompt goes too: once late is let go, StartedLate never clears it.
                 if (lost is null && last is { } launched && launched.Request == late!.Request)
                 {
-                    if (launched.Payload is LaunchRequest sent && (string.IsNullOrWhiteSpace(prompt) ? null : prompt) == sent.Prompt) { Prompt = ""; }
+                    if (launched.Payload is LaunchRequest sent) { WentWith(sent.Prompt, sent.FleetName); }
                     startedLate = late.Request;
                     Show();
                 }

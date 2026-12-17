@@ -6,6 +6,19 @@ using Xunit;
 
 public sealed class LaunchConsoleSizeTests
 {
+    [Theory]
+    [InlineData(240, 80, 35, 25, 160, 50, 159, 49)]
+    [InlineData(100, 40, 35, 25, 100, 40, 99, 39)]
+    [InlineData(140, 45, 35, 25, 140, 45, 139, 44)]
+    [InlineData(300, 100, 240, 300, 240, 300, 159, 49)]
+    public void The_session_console_uses_a_reply_safe_window_within_the_display_and_preserves_a_larger_buffer(
+        short largestColumns, short largestRows, short columns, short rows,
+        short bufferColumns, short bufferRows, short right, short bottom)
+    {
+        Assert.Equal(new ConsoleGeometry(bufferColumns, bufferRows, 0, 0, right, bottom),
+            ConsoleStartup.Size(largestColumns, largestRows, columns, rows));
+    }
+
     [Fact]
     public void A_narrow_launch_grows_the_buffer_before_requesting_a_modest_window()
     {

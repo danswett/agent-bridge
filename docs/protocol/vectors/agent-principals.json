@@ -12,14 +12,13 @@
           "json": {
             "token": "abat1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
           }
+        },
+        {
+          "name": "by-ancestry",
+          "json": {}
         }
       ],
       "refused": [
-        {
-          "name": "missing-token",
-          "json": {},
-          "refusedBy": "parse"
-        },
         {
           "name": "wrong-type-token",
           "json": {
@@ -28,6 +27,30 @@
           "refusedBy": "parse"
         }
       ]
+    },
+    "AgentHelloPending": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "not-discovered-yet",
+          "json": {
+            "retryAfterMs": 500,
+            "pending": true
+          }
+        },
+        {
+          "name": "wrong-type-retryAfterMs",
+          "json": {
+            "retryAfterMs": "many",
+            "pending": true
+          },
+          "reads": {
+            "retryAfterMs": 0,
+            "pending": true
+          }
+        }
+      ],
+      "refused": []
     },
     "AgentHelloResult": {
       "direction": "host",
@@ -40,6 +63,14 @@
           }
         },
         {
+          "name": "with-expiry",
+          "json": {
+            "principal": "agent:machine1/session-1",
+            "scope": "read",
+            "expiresAt": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
           "name": "wrong-type-principal",
           "json": {
             "principal": 42,
@@ -48,6 +79,36 @@
           "reads": {
             "principal": "",
             "scope": "read"
+          }
+        }
+      ],
+      "refused": []
+    },
+    "AgentRenewResult": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "renewed",
+          "json": {
+            "principal": "agent:machine1/session-1",
+            "scope": "read",
+            "expiresAt": "2026-10-28T04:22:43.182Z",
+            "renewed": true
+          }
+        },
+        {
+          "name": "wrong-type-principal",
+          "json": {
+            "principal": 42,
+            "scope": "read",
+            "expiresAt": "2026-10-28T04:22:43.182Z",
+            "renewed": true
+          },
+          "reads": {
+            "principal": "",
+            "scope": "read",
+            "expiresAt": "2026-10-28T04:22:43.182Z",
+            "renewed": true
           }
         }
       ],

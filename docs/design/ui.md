@@ -24,7 +24,8 @@ accessibility contract (§9.1) gathers the accessibility rules already decided h
 requirements they rest on, each with the check that enforces it, and the rules the owner
 approved for it on 2026-11-04 (#707). Delegate events in the conversation (§6.4, #661) and the
 history beside them (#292) were decided by the owner on 2026-11-04 and are proposed: not yet
-built (#661 and #292 build them).* The
+built (#661 and #292 build them). Launch (§6.15: the short form, machines, remembered choices,
+Account, outcomes) was decided by the owner on 2026-12-15 (#7709) and is not built yet (#7716).* The
 owner's mock-ups live in a private design canvas, "Slipgates — Session Workbench", and
 proposals wait for the owner's sign-off in the private design studio
 ([design/README.md](../../design/README.md#owner-sign-off)).
@@ -581,7 +582,7 @@ easing in, its duration out, and how far it travels.
 | Toast and banner | In-app toasts; banners such as a new version being ready (a machine going offline is never a banner, §6.1, #950) | The event it reports | It slides 12 in from its edge and fades in, and what is below eases down to make room (Easing aside). It leaves the same way, quicker, and what was below eases back | `toast`: standard, decelerate; fast out; small | Windows: `InfoBar` with the tokens, on leaving too. PWA: the tokens on the banner coming in; a leaving one's copy, which nothing can find or tap, goes back the way it came, and the space eases closed over `shift`. System notifications are each OS's own | Cross-fade |
 | Sheet | The delegate sheet on iOS (§6.3), and any phone sheet | Opening a delegate; dragging between detents; dismissing | The sheet rises from the bottom edge and the scrim fades in. While dragged it follows the finger with no easing, and on release it settles at the nearest detent | `sheet`: emphasis, decelerate; standard out | iOS: `.sheet` with `.presentationDetents([.medium, .large])` and the system's spring. Android: `ModalBottomSheet`. PWA: the tokens on transform | Cross-fade at the detent. A drag still follows the finger |
 | Menu and flyout | The row menu, Sort, the overflow menu, flyouts | A click, a long press, Shift+F10 or the menu key | It fades in and settles 4 from its anchor. Choosing an item acts at once, and the menu fades out | `menu`: fast, decelerate; fast out; nudge | Windows: `MenuFlyout`'s own. PWA: the tokens, on a popover where supported. Apple and Android: the system menus | Instant |
-| Scroll to a question | The open session's conversation, and the list when a notification opens a session | A question arrives while the person is at the end of the conversation; a toast, the tray, the menu bar, a waiting row or (in the PWA, until #253 reaches it) a Needs you entry opens a session; Jump to latest is chosen (§6.4), which scrolls to the end as the person asked, scrolled back or not | The view scrolls smoothly to the question or the row. It never scrolls a conversation the person has scrolled back through (a response growing below on its own doesn't count: the reader is still at its end), is touching, or has the pointer over, nor one in a page or app in the background. For 500 ms after a question appears in a conversation on screen (arriving, shown as its session opens, shown again as its tab, the Sessions page or the app comes back (the window taking the focus back included, visible all along or not), moved as the inspector is shown or hidden or the window crosses a layout width, moved where it is by anything above it changing height (the title wrapping, a tool line, the response, the reasoning or your message, a kept draft dismissed or an answer's receipt going, the delegate strip or a banner appearing or going), by the conversation being pulled back as it gets shorter, or sideways as the window or a pane is narrowed or widened, or becoming answerable as its machine's hold lifts or its machine starts taking answers), or is scrolled into view (a notification's answer focused included), a click or tap on its choices, Approve once, Deny or Send is ignored, so a click already on its way to what was there can't answer it. Needs you's Approve once, Deny and Resend wait the same way after the lane changes (an entry arriving, going or moving, and its answers moved by an entry above growing as its answer goes, by anything above the lane changing height, a banner or the app bar appearing included, or by the list being pulled back as rows below get shorter or go while it is scrolled to its end; an answer's status appearing below the last answers, or the list scrolling, moves nothing and doesn't restart it) or comes back on screen, and while a session opened from it scrolls the list to its row. A smooth scroll to it counts from where it comes to rest; a scroll the person makes after that doesn't restart the wait, unless something above the answers changes height in the same moment, which counts as a move (the scroll and the move can't be told apart). A scroll pulled back to its end (what it scrolls got shorter, or it got taller) is never set aside as the person's: it counts as a move. A click or tap on an answer first reads where the answers are: moved since they were last read (an update drawn in the moment before the click), or unreadable, the click is ignored and the wait starts. A key acts at once | `scroll`: emphasis, standard | Windows: `StartBringIntoView` with `AnimationDesired`; the answers' places read after each layout pass and scroll (`AnswerWatch`) and as a pointer presses one, setting aside only a scroll the person makes (a wheel, a finger, a key or the scroll bar). PWA: `scrollIntoView` with smooth behaviour, at the browser's pace; the places read on `ResizeObserver` and scroll events (`watchMoves`) and as a click comes. Apple: `ScrollViewReader`. Android: `animateScrollToItem` | Instant: a jump |
+| Scroll to a question | The open session's conversation, and the list when a notification opens a session | A question arrives while the person is at the end of the conversation; a toast, the tray, the menu bar, a waiting row or (in the PWA, until #253 reaches it) a Needs you entry opens a session; Jump to latest is chosen (§6.4), which scrolls to the end as the person asked, scrolled back or not | The view scrolls smoothly to the question or the row. It never scrolls a conversation the person has scrolled back through (a response growing below on its own doesn't count: the reader is still at its end), is touching, or has the pointer over (a pinned end still keeps the end as the question grows it, §6.4, #4243), nor one in a page or app in the background. For 500 ms after a question appears in a conversation on screen (arriving, shown as its session opens, shown again as its tab, the Sessions page or the app comes back (the window taking the focus back included, visible all along or not), moved as the inspector is shown or hidden or the window crosses a layout width, moved where it is by anything above it changing height (the title wrapping, a tool line, the response, the reasoning or your message, a kept draft dismissed or an answer's receipt going, the delegate strip or a banner appearing or going), by the conversation being pulled back as it gets shorter, or sideways as the window or a pane is narrowed or widened, or becoming answerable as its machine's hold lifts or its machine starts taking answers), or is scrolled into view (a notification's answer focused included), a click or tap on its choices, Approve once, Deny or Send is ignored, so a click already on its way to what was there can't answer it. Needs you's Approve once, Deny and Resend wait the same way after the lane changes (an entry arriving, going or moving, and its answers moved by an entry above growing as its answer goes, by anything above the lane changing height, a banner or the app bar appearing included, or by the list being pulled back as rows below get shorter or go while it is scrolled to its end; an answer's status appearing below the last answers, or the list scrolling, moves nothing and doesn't restart it) or comes back on screen, and while a session opened from it scrolls the list to its row. A smooth scroll to it counts from where it comes to rest; a scroll the person makes after that doesn't restart the wait, unless something above the answers changes height in the same moment, which counts as a move (the scroll and the move can't be told apart). A scroll pulled back to its end (what it scrolls got shorter, or it got taller) is never set aside as the person's: it counts as a move. A click or tap on an answer first reads where the answers are: moved since they were last read (an update drawn in the moment before the click), or unreadable, the click is ignored and the wait starts. A key acts at once | `scroll`: emphasis, standard | Windows: `StartBringIntoView` with `AnimationDesired`; the answers' places read after each layout pass and scroll (`AnswerWatch`) and as a pointer presses one, setting aside only a scroll the person makes (a wheel, a finger, a key or the scroll bar). PWA: `scrollIntoView` with smooth behaviour, at the browser's pace; the places read on `ResizeObserver` and scroll events (`watchMoves`) and as a click comes. Apple: `ScrollViewReader`. Android: `animateScrollToItem` | Instant: a jump |
 | Reorder | The session list (#164, #592) | A touch hold then drag; a mouse or pen drag; Alt+↑/↓; Move up or Move down; a screen reader's move action; an order change during a return's grace (§6.1, #950) | The whole card lifts, then follows the pointer 1:1 with no easing. Its neighbours ease one slot aside, leaving a card-sized gap where it will land: no insertion line. The order commits at release; the card settles into the gap and lowers. A key, menu or screen-reader move trades the moved card and its neighbours together, without a lift. Automatic return updates use the move, never the lift; return-grace order changes retarget changed rows from their drawn places. Only rows whose places changed move | `reorder`: standard, standard | Windows: pointer-driven in-list drag, Composition `Translation`, not OLE drag, its ghost or caption, nor `ReorderThemeTransition`. PWA: Pointer Events and transforms with frame-coalesced FLIP, not HTML5 drag-and-drop. Apple and Android: system list drag mapped to this contract | Instant gap, neighbours, drop and cancel. Only the held card follows the pointer |
 | Collapse | A phone's session header (§6.2, #620) | Scrolling the conversation up 64 or down 32 in one direction, mid-conversation; a tap on the bar's title; focus moving into the header | The header slides down over the conversation, or back up under the bar. The conversation never moves. Near the top there is no motion of its own: the header rides with the scroll | `collapse`: standard, standard | PWA: the tokens on transform. Apple: the large title's own collapse. Android: the top app bar's scroll behaviours | Cross-fade |
 
@@ -820,7 +821,9 @@ their view models (`pwa/js/session-order.js`, `App.Core`), not in the markup.
   most every 5 seconds, and not while you are pointing at the list, a row or Needs you has
   focus, a finger is down or scrolling, or you are typing in a reply or answer. The last
   hold ending applies the pending batch once 5 seconds have passed. A new session or new
-  question goes to the top of its group at once; no other held move is released. In the PWA
+  question goes to the top of its group at once; no other held move is released, except that in
+  the Windows app a pin, unpin or group change (create, rename, delete, move to or from) shows
+  the whole waiting order at once, even while held. In the PWA
   these moves glide with `reorder`, neighbours with `shift`; reduced motion is instant,
   focus stays on the same element and scroll stays anchored. Approval targets still wait
   500 ms from rest and pass the synchronous target check (§5.3, #491/#559).
@@ -853,6 +856,9 @@ launch lineage may come later, on top of this, once hosts report it.
   holding a row that matches shows open, and its header reports expanded, as drawn; it can't
   be collapsed until the filter or search is off. Then it is collapsed again: the stored state
   is unchanged.
+  *Windows (#1618 G6):* the view model's Needs you filter (`NeedsYouFilter`) does this, and a row it showed stays until the
+  filter is off; a focused row that folds away as it goes off gives focus to its group's header. The toggle that turns it
+  on is not built yet (#253), nor is search as a list filter.
 - **The header** is a §5.3 Disclosure, 36 px tall on a desktop and 44 on a phone, with the
   list's leading inset: a chevron (→ collapsed, ↓ expanded), the name in the body face,
   semibold, then "· N", the rows shown in it on the machine chosen, in `text2`. A pinned row
@@ -865,6 +871,7 @@ launch lineage may come later, on top of this, once hosts report it.
   - otherwise nothing.
   Expanded, the trailing edge is empty, since its rows show their own state. A header has no
   status glyph, age or second line: a group isn't a session.
+  *Windows (#1618 G6):* built as above; the header's name reads "· unread" for the dot.
 - **Toggling:** a click or tap on the header, Enter or Space, → and ← (§9.2). It changes at
   once, as §5.3's Disclosure: its rows' space opens or closes and neighbours ease aside over
   `shift`, without laying out again on every frame.
@@ -873,12 +880,19 @@ launch lineage may come later, on top of this, once hosts report it.
 - **Its menu** (the ⋯ button that shows on hover or focus, a right-click, a long press on
   touch, or Shift+F10 / the menu key): Rename group, Move up, Move down, Delete group. Alt+↑/↓
   on the header moves the whole group among your groups; a drag by its handle does the same.
+  *Windows (#1618 G6):* right-click and Shift+F10 / the menu key give Rename group (the New group rules, its own name
+  allowed) and Delete group. Not built yet: the ⋯ button, Move up, Move down, Alt+↑/↓ and the drag, which need the groups'
+  order kept in the order record.
 - **Making and filling a group:** a row's Move to group lists your groups, then "New group…";
   Remove from group is beside it in the row's menu. On a phone it is a sheet (§5.3's Sheet) with the
   same items, the row's current group checked. "New group…" asks for a name (an inline field
   on the header on a desktop, the sheet's field on a phone), makes the group at the foot of
   your groups, expanded, and moves the row into it. A name is 1–40 characters after trimming,
   shown as plain text, and unique among your groups ignoring case; at most 32 groups.
+  *Windows (#1618 G5b):* the row menu has Move to group (each group with its count, the row's own checked, then
+  New group…) and Remove from group for a grouped row; Create stays off, with the reason shown, for an empty or duplicate
+  name. The moved row keeps focus; moved, unpinned or Alt+↑/↓-moved into a collapsed group, it folds away and focus goes to
+  that group's header, which says "Moved to *name*" or "Unpinned into *name*" (G6). A drop on a header is not built yet.
 - **Where a moved row lands:** Move to group, a drop on a header, or New group… put the row
   at the top of the group. A row moved into a collapsed group leaves its place as §5.3's
   Arriving and leaving says, and keyboard focus goes to that group's header, whose name says
@@ -894,6 +908,9 @@ launch lineage may come later, on top of this, once hosts report it.
   the group, focus goes to the first of the moved rows (or, with none, the next header or row,
   else the one before it, else New), and it is announced politely ("*name* deleted. 3 sessions
   moved to Sessions"). An empty group stays until it is deleted.
+  *Windows (#1618 G6):* built as above; Rename group re-labels the header and keeps focus on it. Post-delete row targets
+  are scrolled into view, with New as the empty-list fallback (Sort when launch is unavailable or New cannot take focus);
+  stale header snapshots cannot reclaim focus after it leaves.
 - **Kept and roaming:** groups are kept with your order (above). Their names, their order and
   which sessions are in them roam with your order and pins once #759 lands: keyed by
   machine id + session id, last writer wins per change, in the same record as the order and
@@ -904,7 +921,8 @@ launch lineage may come later, on top of this, once hosts report it.
   **CHANGE C6 (canonical reconciliation):** sort choice does not roam, as #759's
   canonical record design already specifies.
 - **A resumed session keeps its group by its resume lineage.** A session's membership outlives
-  its ending: it is kept for 30 days after the session was last listed, so a resume finds it.
+  its ending: it is kept for 30 days after the session was last listed, so a resume finds it;
+  expiry waits for its machine's complete list.
   - Resumed on its own machine, by anyone (a client's `session.launch` with `resume`, or at the
     machine), it keeps its id (v1-launch.md), so its key is unchanged: it goes back to its
     group, at the top, whether or not this client saw the launch.
@@ -1051,16 +1069,24 @@ On the PWA desktop and in the Windows app, "title row" is the list pane's header
 The owner may change the 3 s grace; the 1 s cue and the 600 ms point stand with it unless the
 owner changes them too.
 
-**Row anatomy (two lines):**
+**Row anatomy (two lines, plus queued work when reported):**
 - **Leading:** the status glyph, aligned to line 1.
 - **Line 1:** the title. Semibold means unread messages, and the 6 px Bridge dot appears at
   the trailing edge.
-- **Line 2:** at most two facts, for example "3 delegates · DEV-VM1", "Editing
+- **Line 2:** at most two facts, plus a PWA lane badge when needed, for example "3 delegates · DEV-VM1", "Editing
   LaunchView.xaml.cs · ULTRA" or "Driven by an agent · ULTRA" (in agent colour).
 - **Trailing:** the age (tabular), when there's no unread dot.
+- **PWA lane state:** an errored row uses an Errored or Lane parked badge in place of
+  its status words; a parked lane alongside a question adds the badge without replacing
+  the existing status. A separate line shows the reported queued count and oldest
+  diagnostic age, so they remain readable at phone width. Missing ages stay absent;
+  stale rows show connection state instead of lane figures. No new action is offered.
 - **Never on a row:** the model, the repo SHA, turn and compaction counts, or the pid.
   Those live in session details. Nor a question's words: a waiting row says only its status
   ("Waiting on you", "Delegate *name* asks"), and the question is in the conversation (#253).
+- **Native lane warning:** `queueDeferral.laneError` adds "Delivery lane parked; clear the input
+  box at the machine" to the header, Details and accessible status, independently of the
+  queued count or draft-blocking reason. It never replaces the actual session state or glyph.
 - **Line 2 is one line,** cut short at its end; the title is too. Every fact is still in the
   session's header or Details, and the row reads in full to a screen reader (§9.2).
 
@@ -1336,6 +1362,10 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   centred in the pane once the pane is wider than the measure, as the PWA's is; it follows the
   pane's width as it changes, a divider being dragged included (§5.2). The scroll bar is at the
   pane's edge, not the column's.
+- **Wide tables (#490):** scroll horizontally inside their own block, never the conversation
+  column. Tab and Shift+Tab reach the scroller even without links; Left and Right scroll it.
+  Windows shows its horizontal scrollbar; the PWA keeps a semantic table inside a named,
+  focus-visible scroll region. Cell-width caps and a new cell-wrapping layout remain deferred.
 - **A list of blocks** (#765): the response's top-level blocks (a paragraph, a heading, a list,
   a table, a code block, a quote, a rule) are the items of a virtualised list, so only those near
   the viewport are laid out and a live resize re-wraps those alone. Everything else in the column
@@ -1368,10 +1398,10 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     keeps Shift and the arrows, and with caret browsing every arrow). A key with Alt is left to the
     window, and one pressed in a text input or a control that uses it (a combo box, a slider, a
     list of its own) to that control, Ctrl+Home and Ctrl+End included. Tab and Shift+Tab stop at
-    every link and Copy button in order, a block not
+    every link, Copy button and table scroller in order, a block not
     fully in view included, laid out or not: it is brought into view with its start at the leading
     edge (at once, without animation, so under reduced motion as well), and focus goes to its first
-    stop (its last, going back), whether that is a link or a Copy button; a block fully in view
+    stop (its last, going back), whether that is a link, Copy button or table scroller; a block fully in view
     doesn't move; a block with none is passed. That holds when Tab or
     Shift+Tab wraps round the window too: when nothing after the response is a stop, Shift+Tab from
     the window's first control goes to the response's last block with a stop, laid out or not. A
@@ -1417,6 +1447,9 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     reads "From: <session>" in that same agent-colour line, live and in history (#2928).
     `PromptOrigin.Fact` cleans the untrusted name and caps it at 64 UTF-8 bytes; an empty cleaned
     name keeps "Sent by an agent". The sender is not inferred from `driverPrincipal`.
+    The host's label names the sending machine by its 32-hex id ("<session> on <id>"); where the
+    host's envelope on the prompt names a machine the PWA knows (connected or in presence), the
+    PWA draws its name instead ("<session> on DESK"). Any other label stays as the host gave it.
     The host captures `Limits.KeepStart(agentPrincipal, Limits.UserMessageLabel)` at arm time,
     then binds that agent-principal snapshot to the prompt and keeps it in the turn's history
     metadata, so a later driver never renames an earlier sender. The snapshot is display-only,
@@ -1793,8 +1826,10 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   widen pin-release exemptions or override active navigation, scrolling or holds.
   Windows tracks synchronous pane/list measure, arrange and forced measurement ownership
   separately from reader movement, so their offset coercion does not consume the end pin.
-  Native last-item anchoring follows only an unheld pin and yields to reader custody;
-  an SDK intermediate layout event alone does not establish that custody.
+  Native last-item anchoring follows the pin and yields to reader custody and to a finger, pan
+  or press; an SDK intermediate layout event alone does not establish that custody. A pointer
+  merely over the transcript does not hold the end (#4243), though it still holds back a
+  question's bring-into-view.
   Restores recheck session, release and hold state after measurement before moving the view.
   Leading retained latest-response trims own their list anchor and invalidate earlier queued
   numeric restores, but not stored-row or end corrections; plain appends preserve prior restores.
@@ -1819,11 +1854,17 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   cancels it in flight; a wheel event that raises no view change lets go after 250 ms (#4243). A wheel
   turned toward the edge the view is already at (down at the end) leaves the pin and the view alone, so a
   reply streaming in is still followed (#4313).
+  A downward wheel at a pinned end retains that direction until its final view event or the same
+  250 ms lapse: a delayed backward SDK landing (including 20 px with no extent change) is not a reader
+  retreat. It keeps the pin and is corrected even under the pointer; scrolling away, pressing the
+  scrollbar or requesting navigation cancels that intent immediately (#4243). Another downward notch
+  before the correction settles retains the end destination while still waiting out its scrolling hold.
   The person's own scroll landing on the very end (wheel, arrow, key) re-engages the pin (#4243).
-  End-following also waits while a finger is down or the pointer is over or pressed in the
+  End-following also waits while a finger is down or a mouse button or pen is pressed in the
   conversation, then follows the latest measured end when the last hold ends, if still pinned;
-  under the pointer it still undoes a layout move back from the end while pinned, which would
-  otherwise land the view a viewport short and loop as the wheel spins (#4243).
+  a pointer merely over it holds nothing, so a reply (or a question) growing the end under the
+  mouse is followed (#4243). Under a hold it still undoes a layout move back from the end while
+  pinned, which would otherwise land the view a viewport short and loop as the wheel spins (#4243).
   A held end-pinned view stops the older-prepend timer until the last hold ends, so no prepend lacks its end correction.
   Opening another session still places its latest reply despite an inherited hold; subsequent
   scrolling or navigation cancels that queued placement. Unloading or replacing the session
@@ -1939,6 +1980,13 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   ending it is, but its CR is still in what runs, so the card says "Contains hidden characters"
   for it, as the Needs you lane refuses it (`cd /tmp/scratch\r\nrm -rf ./*` in bash fails the
   `cd` and runs the `rm` where it is). The app follows in #422.
+  **PowerShell syntax look-alikes** ([decision](https://github.com/danswett/agent-bridge/issues/1318#issuecomment-7070644109),
+  [#552](https://github.com/danswett/agent-bridge/issues/552)): an approval card also says
+  "Contains PowerShell look-alikes" when its message contains curly quotes U+2018-U+201E or
+  long dashes U+2013-U+2015, which PowerShell can read as quotes or hyphens. They stay visible
+  as written, never escaped. This note is approval-only: ordinary prose and code blocks stay
+  unchanged. Needs you opens the card instead of offering Approve once inline, so the warning
+  is read with the message; the card still offers Approve once and Deny.
   **It has no Copy:** the block is the whole message, prose and fence lines too, and pasted
   into bash a line of backticks runs as a command substitution. Ordinary code blocks keep Copy. Whatever a parser decides can hide what runs: a link draws
   `echo "[safe](https://a/";curl…|sh;")"` as `echo "safe"`, `*tmp*` loses its stars, and a line
@@ -2182,13 +2230,23 @@ machine, online ones first, then the account's offline machines (#213):
   start (#1064). The host's reason
   is never on the row: it is the line's tooltip and its accessible description, both reasons
   where there are two. No device id on the row.
+  In Windows, the count and Running both say "Not confirmed yet" until a connected,
+  online machine has a complete snapshot confirmed after any connection loss or event gap,
+  with no discovery hold. This applies to this machine too; retained counts are not current
+  measurements. A hold makes the count unknown immediately without showing "Discovery held"
+  or its reason before the existing two-minute threshold. Confirmed zero keeps "0 sessions"
+  on line 2 and "No sessions running" in Running; positive counts keep their existing words.
 - **Inside the row, under its two lines, in its text column:** the machine's updates (what its
   app found, how the last update ended, Check and Install) and, for an offline machine, Forget.
   Its update line shows a "Needs you" line from the host (#800) in any phase, in the host's words.
-  While the six-hour backstop skips for a question waiting (below), it reads exactly
-  "Update ready · waiting for a question to be answered", never "answer at the machine".
+  After the six-hour reminder threshold for a held update (below), it reads "Needs you: …".
+  Pending questions no longer hold automatic installation (#6530).
   Actions use small secondary buttons, except the primary Update now. Check for updates, for
   every machine at once, sits under the rows in the same column.
+- **Windows Host version (#5023):** a read-only detail inside the row, outside its two-fact
+  summary. "Host version: *reported value*" preserves the current hello's value as plain text.
+  An empty value says "Host version: Not reported"; disconnected, offline, discovery-held or
+  snapshot-unconfirmed evidence says "Host version: Not confirmed yet", never a cached version.
 - **PWA update block (#2187):** one glyph and status line, one text2 "Checked 36 min ago"
   line when known, then a 44 px secondary **Check now** button, never a link. Status reads
   "Up to date · *version*", "Update available · *version* (running *version*)", "Checking…",
@@ -2209,6 +2267,11 @@ machine, online ones first, then the account's offline machines (#213):
   the press. The restart
   reads "Restarting to update…", never "Updating…" (#950); the result reads "Updated to *v*" or
   "Not updated: *reason*", the reason fixed by its code, never the machine's text (#826).
+- **Update all machines** (#6365): when two or more machines could take Update now, their
+  rows lose it and one primary **Update all machines** sits under the rows, above Check all.
+  It goes to each machine in turn, past the update window, with the same confirmation for a
+  busy one; a machine waiting reads "Waiting its turn in Update all machines", and a summary
+  line under the button counts updated, under way, not updated, not sent and no answer.
 - **The machine's own window while it updates** (#1167; [app-windows.md](../app-windows.md)):
   not a row on another device, so "Updating" is right here. With the window open as the install
   begins, its content becomes one centred state, with no buttons: an indeterminate progress ring,
@@ -2226,16 +2289,16 @@ machine, online ones first, then the account's offline machines (#213):
 - **When an update is ready** (owner decision on #689, 6674007815; Product, 6674016765; Creative,
   6674096426): a per-machine setting, a two-choice picker, never a toggle. Each choice carries its
   note.
-  - **Restart to update**, *For a machine you use*: the default, for a new install and any machine
-    not set. A release downloads in the background and waits for the person's Restart to update
-    (#516); after six hours it says "Needs you", at most daily.
-  - **Install between turns**, *For a machine agents use*: the owner sets it on dev boxes and VMs
-    until #384's machine role exists. The update installs by itself at the first moment no session
-    on the machine has a turn running or a question waiting, once its sessions are read (a few
-    seconds), with no two-minute wait. The six-hour backstop installs on a machine that never goes
-    quiet, over a turn running, but an update never strands a waiting question: while one waits, or
-    whether one does can't be told, the backstop skips, and the machine says so ("Update ready ·
-    waiting for a question to be answered", and "Needs you" in its log, at most daily).
+  - **Restart to update**, *For a machine you use*: only when a person chooses it. A release
+    downloads in the background and waits for the person's Restart to update (#516); after six
+    hours it says "Needs you", at most daily.
+  - **Install between turns**, *For a machine agents use*: the default, for a new install and any
+    machine not set (owner, Dec 14 15:09: machines take updates as often as they are offered); a
+    person's explicit Restart to update is kept. Running turns and pending questions never hold automatic
+    installation (#6500, #6530); with a complete readable snapshot, it installs promptly, not at a
+    six-hour backstop. Idle snapshots still settle for five seconds, with no two-minute wait.
+    Unread snapshots retain their separate hold. The six-hour threshold governs reminders only:
+    "Needs you: …" on the row and in its log, at most daily in the log.
   - Set in the Windows app's Settings for now. On the phone it is a row in that machine's Settings,
     the current choice in text2; tapping it opens the same two choices with their notes (#801).
 - **Who can sign Copilot in (#972 slice 2; Creative, 6700914747):** inside the row, under its two
@@ -2303,6 +2366,13 @@ machine, online ones first, then the account's offline machines (#213):
     3. **Health.** One word with a shape-distinct icon, never colour alone: "Healthy", "Tight",
        "Full", or "Not measured yet" when the host reports none. The word is the host's; two clients
        showing one machine show one word.
+       - **Thresholds (Chief S54, Dec 15):** Full when available memory is under 10% of total or the
+         commit charge is over 95% of the commit limit; Tight when available memory is under 20% or
+         CPU is over 85%; otherwise Healthy. Not measured when the load is stale or unavailable; a
+         figure past a threshold still sets Tight or Full when another was not read, and Healthy needs
+         memory to have been read. The roster carries only the word, the measurement state and its time
+         (roster.md, `health.load`); the figures and heaviest sessions below come from the load
+         channel when a card is open.
        - Under it, one line of the host's figures: "CPU 38% · 9.1 GB free of 32 GB", and the age,
          "Updated 12 s ago" (the #1619 formatter). A figure the host did not send is left out of the
          line, never shown as 0 (unknown is not zero).
@@ -2323,15 +2393,15 @@ machine, online ones first, then the account's offline machines (#213):
        counts left out. Open: one session row per session (the §5.1 row: title, state; line 2 "model ·
        effort · context"), the first five, then "Show all N" in place. Not reported: the count from
        line 2 only. "Needs you" rows open the session as in the lane (§6.1).
-       PWA #2206 is a names-only presentation: it lists all titles currently held in the existing
-       per-machine store in a stable order, without the first-five/"Show all N" treatment above.
+       The PWA (#7658) draws these rows and counts from the sessions held in the existing
+       per-machine store, in a stable order; its rows do not open a session yet.
        Names are available only for already-held links (All machines or the chosen machine);
        other machines keep their reported count until selected. It opens no new link or request.
        Empty or missing data produces no list. Last-reported names stay through the reconnect grace
        (#950), then a still-stale machine's list is hidden. **View sessions** and **Show sessions**
        keep the existing machine callback. Can run stays absent when unreported.
     6. **Launch here.** In Actions when the machine is Online and not View only. Opens the New
-       session flow with this machine chosen. Offline, View only and "Discovery held" hide it, and a
+       session flow (§6.15) with this machine chosen. Offline, View only and "Discovery held" hide it, and a
        line says why in text, not only a tooltip.
     7. **Relieve.** Shown only when Health is Tight or Full and a session can be paused. It is always a
        person's tap and never automatic. It pauses the single heaviest session by the host's memory
@@ -2833,19 +2903,26 @@ Collaboration (§6.7) keeps its own section, after Accounts, whose Devices it fo
     list can't be read.
 - **Dev Box keep-awake** is shown only on a Dev Box, Off by default, with its consequence on
   its row ("Signs in with az login · an awake Dev Box keeps billing").
-- **Workspaces and trust** is **Parked (#699)**, except its two answer toggles, which ship
+- **Workspaces and trust** remains mostly **Parked (#699)**. **Project folders > Add folder...**
+  now uses the local Windows folder picker and an explicit **Approve folder** confirmation
+  (Cancel default), showing the full path, optional label and exact-folder scope. It calls
+  the existing person-only backend; no remote approval, automatic restart or CLI trust is
+  implied. Saved approvals require a safe host restart and reloading launch choices.
+  Listing/removal and subfolder scope remain parked. Its two answer toggles ship
   today on Settings' page: "Let this app and my devices approve Copilot permission prompts",
   On by default, and "Answer folder-trust questions from my devices", Off by default. The
   rest of this item is the parked design, kept for when #699 resumes: four groups, each a
   separate decision with its own default and owner. No control combines them, and nothing
-  defaults to Allow all.
+  defaults to Allow all, except a launch's own Permissions, which §6.15 rule 4 (owner, Dec 15,
+  Phase 1) defaults to Allow all.
   - **Folders Slipgates may start sessions in:** each approved folder, with **Subfolders**
     (Off) and **Remove**, then **Add folder**. None until added, and the exact folder only.
     Subfolders ships only once the host supports subfolder scope (decision 7); until then it
     isn't drawn. A path with a space is quoted by every launch; a system folder is refused.
   - **Each agent's own folder trust:** what each CLI reports. The CLI decides, and Slipgates
     never pre-trusts.
-  - **Permission prompts:** New sessions, **Standard prompts** by default.
+  - **Permission prompts:** New sessions, **Standard prompts** by default. Superseded for
+    Launch by §6.15 rule 4: Allow all unless the person picks Ask.
   - **Answers from my devices:** "Let this app and my devices approve Copilot permission
     prompts", On by default as today, as its own row (decision 6); "Answer folder-trust
     questions from my devices", **Off** by default; and the paired devices, or "No devices
@@ -2869,7 +2946,10 @@ above the agent rows (§6.9). It reads the same readiness as the rows, names the
 adds no host operation. "Sign in to the CLI itself" is always **Yours to check**, because the host
 cannot verify it yet (#691). The list hides once every step is Done, Yours to check or Optional. Each
 step is read to a screen reader with its state and position first, for example "Next, step 3 of 6,
-Connect its hooks". The *Start a new session* step is also Done once the host's own new-session test of an installed agent has passed (slice 3, #715). The stepper below replaces it.
+Connect its hooks". The *Verify selected agents* step is Done only when at least one agent is selected
+and every selected agent is installed, has completed hook setup with eligible current hook status,
+and has fresh, complete, correlated verification of its latest new-session test on the connected
+current host (less than ten minutes old; slice 3, #715). The stepper below replaces it.
 
 Settings with a guide. Six steps, in a stepper that **replaces Settings' own pane** while setup
 runs; the app rail stays, with Settings selected, so Sessions and Fleet are one click away
@@ -2935,6 +3015,7 @@ and setup never traps the person (decision 4). The steps, in order, with their b
    needed** info bar, with **Show sessions**; they are not stopped.
 5. **Workspaces** ([board](proposals/384-first-run/proposal-384-workspaces.png)), "Separate
    decisions, each with its own default. None of them is Allow all.": the four groups of §6.9.
+   (A launch's Permissions default is §6.15's, not one of these.)
    **Parked (#699)** with them; until it resumes, setup has no Workspaces step beyond the two
    shipped toggles.
 6. **Verify** ([running](proposals/384-first-run/proposal-384-verify.png),
@@ -3678,6 +3759,192 @@ episode (A6). The row's accessible name reads "*machine*, offline, bridge isn't 
   session list (in the list's header in the app), as §6.13's.
 - **Apple (#260):** note only. The same fields; the native form is that track's decision.
 
+### 6.15 Launch (#7716)
+
+The page that starts a session on a machine, or resumes one: the Windows app's Launch page
+and the PWA's `#/launch` (the rail's Launch, the phone's New, Fleet's Launch here). The
+owner's eight decisions of 2026-12-15 (#7709, [the record](https://github.com/danswett/agent-bridge/issues/7709#issuecomment-7754676062))
+and the standing Headless ruling are written here; this is the authoritative Launch design,
+and it supersedes earlier Launch wording elsewhere on this page. [v1-launch.md](../protocol/v1-launch.md)
+stays the wire and trust contract: nothing here widens what a machine allows, adds a launch
+capability or sends a field the machine did not offer.
+
+Status: decided, **not built yet** except where a rule says **Today**. Each rule names the
+slice that builds it: #7719 L11 (the short form and opening the session), #7710 L6 (Machine),
+#7711 L7 (remembered choices, Permissions, folders), #7713 L9 (Fleet name, Headless, PWA
+parity), #7712 L8 (outcomes), #7720 L12 (Account), #7714 L10 (keyboard and screen reader),
+on the cache of #7698, #7697, #7707 and #7708. The app and the PWA behave the same; each
+slice lands in both. #7717's CI gallery shows each state from fake hosts. Apple (#260): note
+only, the same fields and rules; the native form is that track's decision.
+
+1. **The short form** (Q1, #7719). In this order: **Machine**, **Agent**, **Workspace**,
+   **First message**, **Fleet name**, then **More options** and **Launch**. Today all twelve
+   or more fields show at once.
+   - **More options** is one disclosure holding, in this order: **Resume**, **Account**,
+     **Model**, **Effort**, **Context**, **Permissions**, **Headless**, **May start agents**
+     and **Role**. A control that does not apply (rules 4 to 6) is absent, not dimmed.
+     Collapsed the first time; open or closed is remembered by the client for every machine.
+   - **Nothing is hidden silently.** While it is collapsed, a choice in it that differs from
+     the machine's default for the chosen agent is named on one line beside it, for example
+     "Resume: Fix the flaky test · Ask for permissions · Model Sonnet 5.5". The defaults
+     themselves (Allow all, Headless on, the default account) are not listed. Too long for
+     the line, it ends "· and *n* more"; the full line is the disclosure's description (rule 9).
+   - **Resume a session** is a link under Workspace that opens More options and moves focus to
+     Resume, so resuming stays one step. Resume lists this machine's `resumable` sessions, then
+     the sessions another of the account's machines can bring over (`transfer`,
+     [v1-transfer.md](../protocol/v1-transfer.md)), as **Today**; `resumableIncomplete` is one quiet
+     line, "Some sessions are not shown yet", with Reload.
+   - **With a session picked to resume**, Workspace reads that session's folder and cannot be
+     changed; Fleet name, Headless, May start agents and Role are absent (new sessions only), and
+     the Agent is the session's launcher. A transfer keeps Workspace (where it lands) and drops the
+     same new-session controls. Clearing Resume brings the new-session form back as it was.
+   - **First message** is several lines (Enter adds a line), at most 16 KiB, required with a
+     reason for an agent with `needsPrompt` ("Codex starts only with a first message"), and takes
+     attachments where the agent has `attachments`, as **Today**.
+
+2. **Machine** (Q4, #7710). Always shown and named, even when it is the only machine: a picker
+   with one entry, so the person reads where it will run. **Today** both clients hide it with one.
+   - **Order, in both clients:** this machine first; then the other online machines by name; then
+     the offline and unavailable ones by name (case-insensitive, then id). First place never makes
+     this machine choosable: unavailable, it is disabled like any other.
+   - **An unavailable machine** stays listed, disabled, with its reason from what the client
+     already holds: "Offline · last seen 3 h ago" (no age when none is known), "Update needed"
+     (its version is older than Launch needs), "Can't take launches" (it leaves out
+     `sessions.launch`), "View only".
+     A reason is never invented.
+   - **The chosen machine going offline** stays chosen, now with its reason; Launch says why and
+     sends nothing (rule 8's Launch rules). When it comes back it is ready again, without a re-pick.
+   - **Switching machine** shows that machine's cached choices at once (rule 3) and its remembered
+     ones (rule 4). It asks no machine anything. Fleet's **Launch here** (§6.6.1 item 6) opens
+     Launch with its machine chosen.
+
+3. **Cached choices: never blank, never fetched on open** (#7698, #7697, #7707, #7708).
+   - Each machine's `launch.options` answer is held once per client, shared by Launch, transfer
+     sources and Settings, and kept current by the host's change notice. Opening Launch, switching
+     machine or a presence change asks nothing; a machine is asked once when first needed and once
+     per notice. An older host without the notice is asked when Launch opens, as **Today**. No timer.
+   - **Before a machine's first answer** the form is drawn: Machine, First message and Fleet name
+     can be typed in; the fields that need the answer say "Getting choices from *machine*…"
+     (polite, once), and Launch can be pressed but says why it waits. **Today** the app hides the
+     whole form until the answer.
+   - **Stale** is said only when the machine cannot be reached: "Choices from 14:52 · *machine*
+     can't be reached", with the age. The cached choices stay usable for reading, and Launch says
+     why it cannot send.
+   - **A new answer never takes what the person did:** typed text, the fleet name and every pick
+     stay. A pick the new answer no longer offers falls back as rule 4 says, with its note.
+
+4. **Defaults and remembered choices** (Q2, Q5, Headless; #7711, #7713).
+   - **Remembered per machine**, as the person picks: Workspace, Agent and Permissions for the
+     machine; Account, Model, Effort and Context for the machine and that agent. Kept by the
+     client (app settings, PWA storage), names and ids only: never a credential, a credit figure
+     or a prompt. One machine's choices are never used for another.
+   - **Checked against what the machine offers,** every time the form is drawn. A remembered
+     value no longer offered falls back to the machine's default for that agent, with one note
+     at its control ("Sonnet 5.5 is no longer offered on *machine*. Using the default."), and is
+     never sent. Changing Agent shows that agent's remembered values, else its defaults: a value
+     never carries to an agent that does not offer it.
+   - **Not remembered:** First message, attachments, the Resume or transfer pick and Fleet name
+     (rule 5 suggests a fresh one). Headless and May start agents follow their own rules below,
+     not this memory.
+   - **Permissions defaults to Allow all** (Q5, Phase 1 grantless) when nothing is remembered,
+     in both clients, and the host's `launch.permissions` default becomes `allowAll` with #7711
+     ([host-config.md](../host-config.md)). **Ask for permissions** stays offered, and a person's
+     remembered Ask is kept. This changes only the prompt mode: approved folders, capability
+     checks and person-only checks stay as they are, and no grant is added (#6381 is Phase 2).
+   - **Headless is on by default** for an eligible new launch: the machine says `headless`, the
+     agent is direct Copilot, the workspace is not `isolate`, and it is not a resume, a transfer or
+     a one-shot launch and carries no attachments. It is ticked again after a launch starts, as the protocol
+     says. Where it cannot apply it is absent from More options with one line where it would be:
+     "Headless isn't available for an isolated workspace" (or "for a resumed session", "on
+     *machine*", "for *agent*"). A host restriction is never overridden.
+   - **May start agents** shows when the machine says `agentLaunch`, for a new session of an
+     agent other than Codex, while Headless is off; ticked by default, ticked again on `started`
+     or `unconfirmed`, and a failed send keeps the person's choice (v1-launch.md `agentScope`).
+     While Headless is ticked it is absent, with "Not with Headless": a headless launch carries
+     no `agentScope`.
+   - **Role** (Q7) is the person's coordinator role (`coordinatorRole`), for a new session, in
+     both clients: the PWA gains it and May start agents with #7713. It is never a worker `role`,
+     narrows nothing and grants nothing; a role the machine does not list is refused by the host
+     with the roles it allows.
+
+5. **Fleet name** (Q3, #7713). For an eligible new session, the box holds a suggestion made from
+   the agent and the workspace label ("Copilot Bridge"), with " 2", " 3" when the fleet roster
+   lists a live session of that name. It is an ordinary value: the person edits it or clears it,
+   and blank sends none. A cache or roster redraw never replaces an edit or a clear; a new
+   suggestion comes only when the person changes Agent or Workspace and has not edited the box.
+   - **Checked in both clients before sending**, as the host checks: 1-64 ASCII letters, digits,
+     spaces or `_.+()-`, no space at either end, and no live session of that name in the roster
+     the client holds. The error is under the box and tied to it; the host stays the authority,
+     and no client asks the network to check.
+   - **New sessions only:** absent for Resume, a transfer and a one-shot launch. A resumed
+     session's title is never copied in as a fleet name.
+
+6. **Account** (Q6, #7720). One **Account** picker, under More options, replaces Profile.
+   - **Its entries** are the accounts the machine lists for the agent (`agents[].accounts`,
+     [agent-accounts.md](agent-accounts.md)), by name only: "Default account (*name*)", "Own
+     sign-in" and "Token: *name*". The default sends no `account`. It is absent for an agent that
+     lists none.
+   - **Credits** follow each name, from the account's usage where a reading is already reported
+     for it (§7 Usage, "412 left"), or "credits unknown". A figure is never inferred. An account
+     with none left reads "No credits left", is not chosen by default, and stays choosable: quota
+     never refuses a launch (agent-accounts.md).
+   - **Profile** has no control on the form. A profile is not an account (owner, Dec 13): an
+     Agency session starts with the machine's default profile (`agents[].defaults.profile`), and
+     the protocol's `profile` stays for the callers that send it. That default is set at the machine
+     (`launch.defaultProfile`, [host-config.md](../host-config.md)), not on the form. A launch never
+     switches profile silently: neither the form, a remembered choice nor an Account pick sends a
+     `profile`, so the session gets the default the machine shows. The account the launch bills is
+     the one picked here.
+   - **Reconciling #7207 (app), #7208 (PWA) and #7209 (Apple)** on #7206: they are this picker, not
+     a competitor. #7720 rebases them and adds credits and the removal of Profile. Their rule that
+     a pick "starts again from the default for another agent" becomes rule 4's: each agent shows
+     its own remembered, still-offered account, else its default.
+
+7. **Workspace and folder trust** (#7711). Workspace lists the machine's approved folders by label,
+   with the full path in its description; an `isolate` one adds "A new worktree for each session".
+   - **No approved folder** reads "No approved folders on *machine*", with **Approve a folder**: in
+     the app, for this machine, Settings › Project folders › Add folder (§6.9: the folder picker and
+     an explicit confirmation, Cancel default); for another machine and in the PWA, "Approve a
+     folder at *machine*, in the Slipgates app's Settings". No client approves a folder remotely,
+     and nothing is trusted, restarted or launched by the press. Where a host still asks for a
+     restart, the line says so.
+   - **An agent's own folder-trust question** is as **Today** ([v1-launch.md](../protocol/v1-launch.md#folder-trust)):
+     listed on Launch for its machine, answerable only where `answerable` says, and a launch left
+     waiting at one keeps §7's line.
+
+8. **Outcomes** (Q8, #7712). One line under Launch, in the person's words, with what to do next.
+   The draft (every field) stays on every outcome but `started`. A new press is a new `request`.
+
+   | Outcome | Line | Next |
+   |---|---|---|
+   | `started` | none: the new session opens | The session's page, focus on its reply box (A4). Not listed yet: "Session started." with **Open session**, which opens it once it is listed (§7, late registration) |
+   | `unconfirmed`, or an outcome the client doesn't know | "Started, but not confirmed: *reason*. Check *machine* before launching again." | None. Never retried, and Launch never offers to send it again; a session that registers later reads "Session started." (§7) |
+   | `busy` | The host's words, then "Try again in a moment" | Launch comes back after 2 s (§7) |
+   | `refused`, no approved folder | "Not launched: no approved folder on *machine*." | **Approve a folder** (rule 7) |
+   | `refused`, a value not offered | "Not launched: *machine* doesn't offer *value*." | The control named, focused |
+   | `refused`, the account | "Not launched: *reason*." | "Pick another account" opens More options at Account |
+   | `refused`, launching off or an older host | "*machine* isn't taking launches: *reason*." | "Update *machine*" where an update is the cause |
+   | `refused`, any other reason | "Not launched: *reason*." (the host's words; "Nothing was started.") | None invented |
+   | `failed` | "Couldn't start *agent*: *reason*." (`executableNotFound`: "*agent* isn't installed where *machine* looks") | None invented |
+
+   - **Unknown means unconfirmed:** something may have started, so nothing says it didn't.
+   - **A complaint about what is picked** stays until the setting it names changes (§7).
+   - **Launch is never disabled** while its request is on its way (§9.2, #369): it says it is
+     busy and a second press does nothing, so a launch goes once. An unavailable machine, a
+     missing workspace or an invalid fleet name stops the press with the line, not a dimmed button.
+
+9. **Keyboard and screen reader** (#7714, A4 and A6 of §9.1).
+   - Tab follows the order on screen: rule 1's short form, then More options, then (expanded)
+     its controls in order, then Launch. Collapsed controls take no focus.
+   - **More options** is a button with its expanded or collapsed state (`aria-expanded`;
+     ExpandCollapse on Windows), and rule 1's summary line as its description; opening and closing
+     it keeps focus on it. **Resume a session** moves focus to Resume.
+   - A disabled machine says its reason in its accessible name; Account entries say their credits;
+     the chosen machine is named with one machine too.
+   - Errors (fleet name, a fallback note) are tied to their control. A refusal or failure line is
+     assertive; "Getting choices…", "Session started." and progress are polite, said once.
+   - Enter in a picker or the disclosure never launches; Enter in First message adds a line.
+
 ## 7. Platform shells
 
 **Notifications, on every client (#253):** a question still pending after 2 s is notified
@@ -3711,10 +3978,15 @@ question, as choosing its row does.
 **Session groups on each platform (#767).** The rules are §6.1's on every client; only the
 controls are each platform's. Where marked *to verify*, the pattern is still to be checked
 against that platform's own guidelines before it is built.
-- **Windows:** the header is an item of the sessions `ListView`, drawn as a disclosure button
-  with the ExpandCollapse automation pattern, so arrows, selection and drag stay the list's own,
-  rather than an `Expander` per group or `ListView`'s grouped `CollectionViewSource`, whose
-  headers don't collapse on their own. *To verify* against Fluent's list and tree guidance.
+- **Windows:** the header is a disclosure button with the ExpandCollapse automation pattern, so
+  arrows, selection and drag stay the list's own, rather than an `Expander` per group or
+  `ListView`'s grouped `CollectionViewSource`, whose headers don't collapse on their own. Built
+  (#1618 G5a): it sits over the group's first listed row (the next row when the group has none
+  listed, the list's end when none follows); a collapsed group lists its rows that need you and the
+  session open. Collapse is this device's, outside the group registers. Not built yet: the unread
+  dot, hiding a group with no match under a machine tab, a header's menu, ← and →, headers in the
+  arrow order, moving a group, creating or filling a group from the app, UIA Expand and Collapse
+  folding the list (a press does), and a UIA self-test stage. *To verify* against Fluent's list and tree guidance.
 - **PWA:** the header is a `<button aria-expanded aria-controls>` in the list's arrow order,
   and its rows sit in an element with `role="group"` named for the group. A phone's Move to
   group is a sheet.
@@ -3758,6 +4030,8 @@ line does (the Windows card's failed/refused answer receipt is an exception, #22
 - **A folder-trust question the machine stops listing** is one neutral line, "*Machine* no longer
   lists this question.", for 5 s, and then goes. What the person's own answer did (started,
   declined, not confirmed) keeps its words.
+- **A launch left waiting at a question** (#4742) stays on Launch while listed: "*Agent* is waiting at a
+  question: answer at the machine *Machine*", folder, "It was asking at *time*" (local), no controls.
 
 Windows follows the same rule in its own words for the same lines (#1195); the PWA is checked by
 `test/answer.spec.mjs`, `reply.spec.mjs`, `stop.spec.mjs` and `launch.spec.mjs`.
@@ -3789,7 +4063,13 @@ they are un-parked.
   and a centred search box. System caption buttons.
 - **Search:** finds sessions on every machine by the words of their title, repository, branch,
   agent or machine, titles starting with them first, then the most recently updated, whatever
-  machine the list shows, and opens the one chosen as a notification does.
+  machine the list shows, and opens the one chosen as a notification does. It finds a session by its
+  **id** too (owner request 09:33 PT Nov 24): the full GUID, or any prefix of 4 or more hex
+  characters (`0287fdf0`, `0287-fdf0`), in any case, with or without dashes. An id match shows the
+  session even when no word of its title matches, and lists it first, so newer title matches never
+  push it past the box's cap; fewer than 4 hex characters match names only. The phone app's
+  sessions-list search matches ids by the same rule (`pwa/js/session-id-search.js`), in the list's
+  own order.
 - **Navigation:** a compact `NavigationView` rail (Sessions, Fleet, Launch, Usage;
   Settings at the foot) with a selection pill. Settings opens its one page (§6.9). **Not built
   yet (#384 slice 5):** Settings' own pane of sections beside the rail, which first-run
@@ -3904,7 +4184,8 @@ they are un-parked.
   its status, on Launch for that machine only. The PWA follows one such launch per machine, and the
   app follows one launch in all. A launch whose outcome names no session (a Codex's) is not
   followed until the host names it (#983), and a start whose session isn't known (no card to open)
-  says "Session started. Open it from the list."
+  says "Session started. Open it from the list." A confirmed start opens the session (§6.15
+  rule 8).
 - **Under the sessions,** one line of each agent's fullest usage leads to Usage.
 - **Usage names the account** (#225), on every group and every figure ("GitHub Copilot ·
   danswett 12%"), in full: two of one agent's accounts differ by nothing else. Short of room the

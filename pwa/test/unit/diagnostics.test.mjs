@@ -158,6 +158,28 @@ test('what a host does not know is said as unavailable, never as healthy', () =>
   assert.equal(readDiagnostics({ ...snapshot(), schema: 2 }), null);
 });
 
+test('a recorded restart cause is shown, an unknown one is unknown, and a host without the field still reads (#1964)', () => {
+  const line = (lastRestart) => diagnosticsText(readDiagnostics(snapshot({ lastRestart })), 'Laptop').split('\n').find((l) => l.startsWith('last restart'));
+  assert.match(line({ at: '2025-01-01T00:00:00Z', causeMissing: null, cause: 'watchdog' }), /, cause watchdog$/);
+  assert.match(line({ at: '2025-01-01T00:00:00Z', causeMissing: null, cause: 'meteor' }), /, cause unknown$/);
+  assert.match(line({ at: '2025-01-01T00:00:00Z', causeMissing: 'notRecorded' }), /, cause unavailable \(notRecorded\)$/);
+});
+
+test('the roster figures are read only from an older host\'s absence or every member, and shown as one line of counts', () => {
+  const roster = { since: '2026-11-03T10:30:00+00:00', reads: 240, readMisses: 3, readP95Ms: 180, listCalls: 41, listFailed: 1, listSlow: 2, listP95Ms: null,
+    findCalls: 6, findP95Ms: 410, refused: 1, published: 12, publishP95Ms: 2600, machines: null, online: null, staleMaxS: null };
+  assert.equal(readDiagnostics(snapshot()).roster, null);
+  assert.equal(readDiagnostics(snapshot({ roster: null })).roster, null);
+  assert.ok(!diagnosticsText(readDiagnostics(snapshot())).includes('roster:'));
+  const d = readDiagnostics(snapshot({ roster: { ...roster, cause: CANARY } }));
+  assert.deepEqual(d.roster, roster);
+  assert.equal(diagnosticsText(d).split('\n').find((l) => l.startsWith('roster:')),
+    'roster: since 2026-11-03 02:30:00 PST; reads 240 (3 missed, p95 180ms); fleet.list 41 (1 failed, 2 slow, p95 -); fleet.find 6 (p95 410ms); '
+    + 'refused 1; published 12 (p95 2600ms); machines - (- online); stale max -');
+  for (const bad of [{ ...roster, reads: '240' }, { ...roster, staleMaxS: undefined }, 'figures']) {
+    assert.equal(readDiagnostics(snapshot({ roster: bad })), null);
+  }
+});
 test('the report names the product, the machine and the time, and shows times in Pacific', () => {
   const text = diagnosticsText(readDiagnostics(snapshot({ lastRestart: { at: '2025-01-01T00:00:00Z', causeMissing: 'notRecorded' } })), 'Laptop');
   assert.equal(text.split('\n')[0], `${BRAND.name} diagnostics \u00B7 Laptop \u00B7 2026-11-03 04:00:00 PST`);

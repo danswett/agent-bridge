@@ -1,0 +1,5 @@
+{"Order":100,"Args":[],"Code":2,"Text":"Missing --repository.","Usage":[
+  "  publish-flakes --plan FILE --repository OWNER/REPO [--dry-run]",
+  "      Carries out the flakes issue plan (quality/README.md section 5), using gh",
+  "      with the caller's token. Dry run reads labels/issues but only prints writes."
+]}

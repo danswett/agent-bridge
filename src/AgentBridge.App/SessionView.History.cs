@@ -61,15 +61,18 @@ public sealed partial class SessionView
     }
 
     // Raised on whichever thread finished the load.
-    void OnHistoryChanged() => DispatcherQueue.TryEnqueue(ShowHistory);
+    void OnHistoryChanged() => DispatcherQueue.TryEnqueueGuarded(ShowHistory);
 
     void ShowHistory() => ShowHistory(opening: false);
+
+    // An agent's message names its sender's machine by relay device id: drawn with the name this app shows.
+    Func<string, string?>? Names() => Card is { } card ? card.MachineNameOf : null;
 
     void ShowHistory(bool opening)
     {
         var turns = history?.Turns ?? [];
         var liveTurn = Card?.LiveTurn;
-        var key = (history, history?.State, history?.HasOlder, history?.Start, liveTurn, Card?.UserMessage);
+        var key = (history, history?.State, history?.HasOlder, history?.Start, liveTurn, Card?.UserMessage, Card?.MachineNames);
         var retained = turns.Where(t => t.Id != liveTurn).ToArray();
         if (Equals(historyDrawKey, key) && historyDrawn.SequenceEqual(retained)) { return; }
         historyDrawKey = key;
@@ -81,7 +84,7 @@ public sealed partial class SessionView
         {
             for (var i = 0; i < from; i++) { if (turns[i].Id == first.Id) { from = i; break; } }
         }
-        var rows = HistoryDraw.Rows(turns.Skip(from).ToArray(), Card?.UserMessage, openPrompts, liveTurn: liveTurn);
+        var rows = HistoryDraw.Rows(turns.Skip(from).ToArray(), Card?.UserMessage, openPrompts, liveTurn: liveTurn, machineNameOf: Names());
         historyVisible = Math.Max(1, turns.Count - from);
         var scroll = ConversationScroll;
         // Measured before the rows change: the pane collapsing under the view must not read as scrolled back.
@@ -102,16 +105,16 @@ public sealed partial class SessionView
             {
                 historyDraw = DispatcherQueue.CreateTimer();
                 historyDraw.Interval = TimeSpan.FromMilliseconds(16);
-                historyDraw.Tick += (_, _) =>
+                historyDraw.Tick += UiCallbacks.Ticks((_, _) =>
                 {
                     if (historyDrawQueued) { return; }
                     var session = shownHistory;
-                    historyDrawQueued = DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+                    historyDrawQueued = DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
                     {
                         historyDrawQueued = false;
                         if (session == shownHistory) { DrawEarlier(); }
                     });
-                };
+                });
             }
             if (!historyDraw.IsRunning && historyFirstFrame is null)
             {
@@ -145,18 +148,25 @@ public sealed partial class SessionView
         return moved;
     }
 
-    void DrawEarlier()
+    bool DrawEarlier()
     {
-        if (follow.Held && HistoryAtEnd()) { historyDraw?.Stop(); return; }
-        if (!IsLoaded || navigationPending is not null || scrollbarPointers.Count > 0 || ReaderScrolling && anchoring is null || panning || keyTarget is not null) { return; }
+        if (follow.Held && HistoryAtEnd()) { historyDraw?.Stop(); return true; }
+        if (!IsLoaded || navigationPending is not null || scrollbarPointers.Count > 0 || ReaderScrolling && anchoring is null || panning || keyTarget is not null) { return true; }
         var turns = history?.Turns ?? [];
         var first = historyShown.FirstOrDefault();
         var end = first is null ? turns.Count - 1 : 0;
         while (first is not null && end < turns.Count && turns[end].Id != first.Id) { end++; }
-        if (end <= 0 || end == turns.Count) { historyDraw?.Stop(); return; }
+        if (end <= 0 || end == turns.Count) { historyDraw?.Stop(); return true; }
         var from = Math.Max(0, end - 2);
-        var rows = HistoryDraw.Rows(turns.Skip(from).Take(end - from).ToArray(), null, openPrompts);
+        var rows = HistoryDraw.Rows(turns.Skip(from).Take(end - from).ToArray(), null, openPrompts, machineNameOf: Names());
         var scroll = ConversationScroll;
+        // Count from a settled layout: rows measured since the last prepend have moved the extent, and a stale read counts that drift as this prepend's height (#4500).
+        if (scroll is not null && !UpdateConversationLayout(HistoryColumn))
+        {
+            // Resume only on changed history or reader input, not another 16 ms tick of the same failed layout.
+            historyDraw?.Stop();
+            return false;
+        }
         var atEnd = HistoryAtEnd();
         // Where the view is going, not where an earlier prepend's correction has animated to (ConversationKeep.PrependBaseline).
         var offset = ConversationKeep.PrependBaseline(anchoring, scroll?.VerticalOffset ?? 0);
@@ -178,6 +188,7 @@ public sealed partial class SessionView
             if (atEnd) { KeepPlace(true, 0); }
         }
         if (from == 0) { historyDraw?.Stop(); }
+        return true;
     }
 
     (string Id, double Top)? ReadingHistory()
@@ -221,11 +232,24 @@ public sealed partial class SessionView
         var (session, releases, anchors) = (shownHistory, pinReleases, responseAnchors);
         bool Current() => session == shownHistory && releases == pinReleases && restoreReading is null
             && scrollbarPointers.Count == 0 && !panning && (!ReaderScrolling || anchoring is not null)
-            && keyTarget is null && (opening || !follow.Held || !atEnd && !pinEnd);
+            && keyTarget is null && (opening || !follow.Gripped || !atEnd && !pinEnd);
+        var retried = false;
+        bool LayoutReady()
+        {
+            if (UpdateConversationLayout(HistoryColumn)) { return true; }
+            historyDraw?.Stop();
+            // Rows already inserted still owe a correction, but a persistent cycle must not feed itself.
+            if (earlierExtent is not null && !retried)
+            {
+                retried = true;
+                DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Restore);
+            }
+            return false;
+        }
         void Restore()
         {
             if (!Current() || ConversationScroll is not { } scroll) { return; }
-            UpdateConversationLayout(HistoryColumn);
+            if (!LayoutReady()) { return; }
             if (!Current()) { return; }
             if (!atEnd && !pinEnd && reading is null && anchors != responseAnchors) { return; }
             var target = atEnd || pinEnd ? scroll.ScrollableHeight : Math.Min(offset + (earlierExtent is { } extent ? scroll.ScrollableHeight - extent : 0), scroll.ScrollableHeight);
@@ -234,7 +258,7 @@ public sealed partial class SessionView
                 var index = historyShown.ToList().FindIndex(r => r.Id == kept.Id);
                 if (index >= 0 && HistoryRows.GetOrCreateElement(index) is FrameworkElement row)
                 {
-                    UpdateConversationLayout(HistoryColumn);
+                    if (!LayoutReady()) { return; }
                     if (!Current()) { return; }
                     // For a prepend, from where the view is going when an earlier correction is still on its way: this offset is the animation's, and counting from it loses that correction's height.
                     var from = earlierExtent is not null ? ConversationKeep.PrependBaseline(anchoring, scroll.VerticalOffset) : scroll.VerticalOffset;
@@ -246,7 +270,7 @@ public sealed partial class SessionView
         }
         // Compensate a prepend before input can land between insertion and correction.
         if (earlierExtent is not null) { Restore(); }
-        else { DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Restore); }
+        else { DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Restore); }
     }
 
     void OnHistoryRetry(object sender, RoutedEventArgs e) => _ = history?.LoadOlderAsync();

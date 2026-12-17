@@ -8,10 +8,8 @@ using Xunit;
 namespace AgentBridge.App.Tests;
 
 // Execute the actual platform method bodies against offline window/installer contracts.
-// In flight in two of the three App.Tests host hangs on CI, and it sets a process-wide environment variable and compiles with Roslyn
-// behind a static lazy: so it runs ALONE, in a collection with no parallelism, and keeps its coverage (QuarantineTests lists it).
-// That removes a suspected cause of the hang; the root cause is not known to be this.
-[Collection(nameof(RunCompletionTests))]
+// Safe beside other tests (#4104): it sets no process-wide environment variable (the real guard is asked with the agent's
+// session named, LifecycleGuard.Refusal(session)), and its one compile, the first test's, runs on its own thread rather than the thread pool every test shares.
 public sealed class RunCompletionTests : IDisposable
 {
     static readonly Lazy<MethodInfo> run = new(Compile);
@@ -31,14 +29,29 @@ public sealed class RunCompletionTests : IDisposable
         Assert.True(Run("Quit", queued));
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void Update_handoff_completes_the_marker_before_exit_even_if_recording_the_handoff_fails(bool callbackThrows) =>
-        Assert.True(Run("Update", callbackThrows));
+    [InlineData("Update", false)]
+    [InlineData("Update", true)]
+    [InlineData("Slots", false)]
+    [InlineData("Slots", true)]
+    public void Update_handoff_completes_the_marker_before_exit_even_if_recording_the_handoff_fails(string operation, bool callbackThrows) =>
+        Assert.True(Run(operation, callbackThrows));
+
+    // Owner (Dec 14): the start after this app's own update offers no recovery dialog, even for a report kept from an earlier run.
+    [Theory]
+    [InlineData("Quit", false)]
+    [InlineData("Update", true)]
+    [InlineData("Slots", true)]
+    public void Only_an_update_handoff_tells_the_next_start_an_update_ended_the_app(string operation, bool afterUpdate)
+    {
+        Assert.True(Run(operation, false));
+        using var next = RunMarker.Start(folder, "1");
+        Assert.Equal(afterUpdate, next.StartedAfterUpdate);
+    }
 
     [Theory]
     [InlineData("Quit")]
     [InlineData("Update")]
+    [InlineData("Slots")]
     public void Failed_close_or_update_handoff_keeps_the_run_unclean(string operation)
     {
         Assert.Throws<TargetInvocationException>(() => Run(operation, false, fail: true));
@@ -48,6 +61,7 @@ public sealed class RunCompletionTests : IDisposable
     [Theory]
     [InlineData("Quit")]
     [InlineData("Update")]
+    [InlineData("Slots")]
     public void Successful_quit_or_update_preserves_existing_crash_evidence(string operation) =>
         Assert.False(Run(operation, false, crash: true));
 
@@ -65,16 +79,10 @@ public sealed class RunCompletionTests : IDisposable
     [Fact]
     public void An_agent_caller_is_refused_by_LifecycleGuard_before_anything_is_copied_installed_or_started()
     {
-        var was = Environment.GetEnvironmentVariable("AGENT_BRIDGE_SESSION");
-        Environment.SetEnvironmentVariable("AGENT_BRIDGE_SESSION", "run-completion");
         var ran = false;
-        try
-        {
-            Assert.Contains("nothing was installed", Assert.Throws<TargetInvocationException>(() => Run("Update", false, agent: true)).InnerException!.Message);
-            Assert.Equal(4, new InPlaceHandoff(Path.Combine(folder, "Update.fake"), new(PackageDigest.Sha256, "00"), folder, folder, 1, 2, [])
-                .Run(LifecycleGuard.Refusal, Path.Combine(folder, "staged"), _ => { ran = true; return 0; }, () => [], _ => ran = true, _ => { }));
-        }
-        finally { Environment.SetEnvironmentVariable("AGENT_BRIDGE_SESSION", was); }
+        Assert.Contains("nothing was installed", Assert.Throws<TargetInvocationException>(() => Run("Update", false, agent: true)).InnerException!.Message);
+        Assert.Equal(4, new InPlaceHandoff(Path.Combine(folder, "Update.fake"), new(PackageDigest.Sha256, "00"), folder, folder, 1, 2, [])
+            .Run(() => LifecycleGuard.Refusal("run-completion"), Path.Combine(folder, "staged"), _ => { ran = true; return 0; }, () => [], _ => ran = true, _ => { }));
         Assert.False(ran || Directory.Exists(Path.Combine(folder, "profile")) || Started().Exe is not null);
         Assert.Single(Directory.GetFiles(folder, "run-marker*.json"));
     }
@@ -105,6 +113,13 @@ public sealed class RunCompletionTests : IDisposable
         string Methods(string file, params string[] names) =>
             string.Join("\n", CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", file)))
                 .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Where(m => names.Contains(m.Identifier.ValueText)));
+        // The coordinator's start is recorded rather than run.
+        string SlotApply()
+        {
+            var method = Methods("Platform.cs", "ApplyThroughSlots");
+            Assert.Contains("System.Diagnostics.Process.Start(start)", method);
+            return method.Replace("System.Diagnostics.Process.Start(start)", "State.Start(start)");
+        }
         var source = $$"""
             using System;
             using System.Collections.Generic;
@@ -116,20 +131,23 @@ public sealed class RunCompletionTests : IDisposable
             public static class Harness {
                 public static bool Run(string operation, RunMarker marker, string folder, bool flag, bool fail, bool agent) {
                     Program.Marker = marker; State.Folder = folder; State.Clean = false; State.Agent = agent; State.Exe = null; State.Args = null;
+                    State.Slots = operation == "Slots"; State.Fail = fail;
                     if (operation == "Quit") App.Run(flag, fail); else Updater.Run(flag, fail);
                     return State.Clean;
                 }
                 public static (string, string[]) Started() => (State.Exe, State.Args);
             }
             static class State {
-                public static string Folder = ""; public static bool Clean, Agent; public static string Exe; public static string[] Args;
+                public static string Folder = ""; public static bool Clean, Agent, Slots, Fail; public static string Exe; public static string[] Args;
+                public static Fake Start(System.Diagnostics.ProcessStartInfo start) { Exe = start.FileName; Args = [.. start.ArgumentList]; return new(); }
                 public static void Exit() => Clean = Directory.GetFiles(Folder, "run-marker*.json").Length == 0;
             }
-            // The real guard for an agent caller; a test runner's own ancestry may be an agent's, so a person is stubbed.
-            static class LifecycleGuard { public static string Refusal() => State.Agent ? AgentBridge.App.Core.LifecycleGuard.Refusal() : null; }
+            // The real guard, LifecycleGuard.Refusal(session), for an agent caller, its session named rather than set in the
+            // environment every test shares; a person is stubbed, since a test runner's own ancestry may be an agent's.
+            static class LifecycleGuard { public static string Refusal() => State.Agent ? AgentBridge.App.Core.LifecycleGuard.Refusal("run-completion") : null; }
             static class Program {
                 public static RunMarker Marker = null!;
-                {{Methods("Program.cs", "CompleteRun")}}
+                {{Methods("Program.cs", "CompleteRun", "EndingForUpdate")}}
             }
             static class AppLog { public static void Write(string text) { } }
             class Fake : IDisposable, IAsyncDisposable {
@@ -139,16 +157,18 @@ public sealed class RunCompletionTests : IDisposable
                 public void Quit(TimeSpan wait, Action<string> log) { } public void Unregister(object state) { }
                 public void Dispose() { } public ValueTask DisposeAsync() => ValueTask.CompletedTask;
                 public void Hide() { } public void Close() { if (Fail) throw new InvalidOperationException(); }
+                public int RouteSignInThroughStableEntry() => 0;
                 public bool TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority priority, Action action) {
                     if (Queued) action(); return Queued;
                 }
             }
             class App {
                 bool quitting;
-                Fake timer, updateTimer, main, manager, showWait, connection, demo, fleet;
+                Fake timer, updateTimer, main, manager, showWait, connection, demo, fleet, updateQuit, updateQuitWait;
                 Fake tray = new(), options = new(), window;
                 public static void Run(bool queued, bool fail) => new App { window = new Fake { Queued = queued, Fail = fail } }.Quit();
                 void Exit() => State.Exit();
+                public static Fake ManagerFor(string profile) => new();
                 {{Methods("App.xaml.cs", "Quit", "CompleteRun")}}
             }
             class Asset { public string Version => "2"; }
@@ -161,6 +181,17 @@ public sealed class RunCompletionTests : IDisposable
                     if (Fail) throw new InvalidOperationException(); start(args); return null;
                 }
             }
+            // The slot install's staging, without a coordinator: State.Slots stands for the slot setting.
+            static class SlotInstall {
+                public static bool On(string root) => State.Slots;
+                public static PackageDigest Digest(DownloadMark mark, string version, string source) => new(PackageDigest.Sha256, "00");
+                public static (IDisposable, System.Diagnostics.ProcessStartInfo) Stage(CoordinatorHandoff handoff, UpdateCoordinatorRequest request,
+                    string installedHostw, Action<string, string, PackageDigest> prepareSlot) =>
+                    State.Fail ? throw new InvalidOperationException() : (null, new System.Diagnostics.ProcessStartInfo("coordinator", ["--apply"]));
+            }
+            class CoordinatorHandoff { public static string RuntimeTarget => ""; public CoordinatorHandoff(string folder, string runtimeTarget) { } }
+            class SlotMigration { public SlotMigration(string root, string runtimeTarget) { } public void Prepare(string package, string version, PackageDigest digest) { } }
+            class RunKey { public RunKey(string exe) { } public bool Enabled => false; public void Set(bool on) { } }
             class Process {
                 public void StartProcess(string exe, IReadOnlyList<string> args, string dir, bool wait) { State.Exe = exe; State.Args = [.. args]; }
                 public void Exit(int code) => State.Exit();
@@ -173,12 +204,14 @@ public sealed class RunCompletionTests : IDisposable
             }
             class Updater {
                 string Ready => "2"; Release pending = new(); Asset local; string source = "", profile = "", profileFolder = Path.Combine(State.Folder, "profile");
-                Handoff Handoff = new(); IDisposable handedOver; Action<string> log = AppLog.Write;
+                Handoff Handoff = new(); IDisposable handedOver, slotHandedOver; Action<string> log = AppLog.Write; bool? pinnedKeep;
+                DownloadMark mark = new(Path.Combine(State.Folder, "update-downloaded.txt"));
                 void Manager() { } string PackageFile(Asset asset) => Path.Combine(State.Folder, "Update.fake");
                 public static void Run(bool callbackThrows, bool fail) =>
                     new Updater { Handoff = new Handoff { Fail = fail } }.ApplyAndRestart("2",
                         () => { if (callbackThrows) throw new InvalidOperationException(); });
                 {{Methods("Platform.cs", "ApplyAndRestart")}}
+                {{SlotApply()}}
             }
             }
             """;
@@ -186,11 +219,8 @@ public sealed class RunCompletionTests : IDisposable
             .Append(typeof(RunMarker).Assembly.Location).Distinct().Select(path => MetadataReference.CreateFromFile(path));
         using var output = new MemoryStream();
         var result = CSharpCompilation.Create("RunCompletionProbe", [CSharpSyntaxTree.ParseText(source)], references,
-            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)).Emit(output);
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, concurrentBuild: false)).Emit(output);
         Assert.True(result.Success, string.Join("\n", result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)));
         return Assembly.Load(output.ToArray()).GetType("AgentBridge.App.Harness")!.GetMethod("Run")!;
     }
 }
-
-[CollectionDefinition(nameof(RunCompletionTests), DisableParallelization = true)]
-public sealed class RunCompletionCollection;

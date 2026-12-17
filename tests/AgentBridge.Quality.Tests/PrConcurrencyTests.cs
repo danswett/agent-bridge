@@ -5,6 +5,23 @@ namespace AgentBridge.Quality.Tests;
 
 public class PrConcurrencyTests
 {
+    [Fact]
+    public void Every_main_push_runs_in_its_own_group_and_is_never_cancelled()
+    {
+        var concurrency = Load("ci.yml");
+        var context = Context("push", "");
+        context["github.run_attempt"] = "1";
+        context["github.sha"] = "first";
+        var first = Group(concurrency, context);
+        context["github.sha"] = "second";
+        context["github.run_id"] = "new-run";
+        Assert.NotEqual(first, Group(concurrency, context));
+        Assert.False(Cancels(concurrency, context));
+        Assert.False(concurrency.Children.ContainsKey("queue"));
+        context["github.run_attempt"] = "2";
+        Assert.False(Cancels(concurrency, context));
+    }
+
     [Theory]
     [InlineData("pull_request_target", "synchronize", "", true)]
     [InlineData("pull_request_target", "synchronize", "off", false)]
@@ -19,9 +36,7 @@ public class PrConcurrencyTests
     [InlineData("release", "", "", false)]
     [InlineData("schedule", "", "", false)]
     [InlineData("workflow_dispatch", "", "", false)]
-    // #4104 (the run backlog): every newer run about the same pull request or head cancels the older one, not only a
-    // new head; a sweep (no head: cron, dispatch, main's CI) never cancels, nor does anything with the kill switch on.
-    public void Only_a_newer_run_of_the_same_PR_or_head_cancels_its_admission_and_never_a_sweep(string name, string action, string kill, bool cancels)
+    public void Merge_rule_admission_replaces_scoped_waiters_but_preserves_sweeps_and_the_kill_switch(string name, string action, string kill, bool cancels)
     {
         var context = Context(name, "42");
         context["github.event.sha"] = name == "status" ? "old-head" : null;
@@ -43,7 +58,7 @@ public class PrConcurrencyTests
         var concurrency = Load(file);
         var context = Context(eventName, "42");
         var first = Group(concurrency, context);
-        if (eventName != "pull_request_target") { Assert.True(Cancels(concurrency, context)); }
+        Assert.True(Cancels(concurrency, context));
         context["github.event.pull_request.head.sha"] = "new-head";
         context["github.run_id"] = "new-run";
         Assert.Equal(first, Group(concurrency, context));
@@ -110,6 +125,8 @@ public class PrConcurrencyTests
             context["github.event.action"] = "synchronize";
             if (!yaml.Children.TryGetValue("concurrency", out var node)) { Assert.Equal("relay.yml", file); continue; }
             var concurrency = (YamlMappingNode)node;
+            // Relay never cancels a run: only the train and deploy dispatches share a group, to serialize production (RelayDeployWorkflowTests).
+            if (file == "relay.yml") { Assert.False(Cancels(concurrency, context)); continue; }
             var canRun = triggers.Children.ContainsKey(name);
             var expected = canRun && name.StartsWith("pull_request", StringComparison.Ordinal);
             Assert.Equal(expected, canRun && Cancels(concurrency, context));

@@ -122,8 +122,12 @@ public sealed class AgentAdoptionTests : IDisposable
         foreach (var kind in new[] { CallerKind.Agent, CallerKind.Other })
         {
             var handler = LocalApi.Handler(null!, null!, new FreshCaller(kind), credentials: store);
-            await using var server = LocalServer.Start(LocalEndpoint.For(root), handler);
-            await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(root));
+            // Its own endpoint per caller kind: a server started on the name the previous one just closed can still find
+            // an old pipe instance alive under load, and fail as EndpointInUse (#2558). The folder must exist first: on
+            // Linux and macOS the socket is <folder>/host.sock, and Bind does not create its folder.
+            var endpoint = LocalEndpoint.For(Directory.CreateDirectory(Path.Combine(root, kind.ToString())).FullName);
+            await using var server = LocalServer.Start(endpoint, handler);
+            await using var channel = await LocalClient.ConnectAsync(endpoint);
             var error = await Assert.ThrowsAsync<HostErrorException>(() => channel.CallAsync(op, new { session = "sess-1" }));
             Assert.Contains(OperatingSystem.IsWindows() ? "for the person at this machine" : "isn't available", error.Message);
         }
@@ -289,6 +293,29 @@ public sealed class AgentAdoptionTests : IDisposable
         store.Adopt("sess-1", 100, Started, AgentProtocol.ScopeRead);
         store.Adopt("sess-1", 100, Started, AgentProtocol.ScopeReadReply);
         Assert.Equal(AgentProtocol.ScopeReadReply, store.Claim(Inside()).Credential!.Scope);
+    }
+
+    [Theory]
+    [InlineData(200, 0, AgentProtocol.ScopeRead, false)]
+    [InlineData(100, 1, AgentProtocol.ScopeRead, false)]
+    [InlineData(100, 0, AgentProtocol.ScopeReadReply, false)]
+    [InlineData(200, 0, AgentProtocol.ScopeRead, true)]
+    [InlineData(100, 1, AgentProtocol.ScopeRead, true)]
+    [InlineData(100, 0, AgentProtocol.ScopeReadReply, true)]
+    public void App_retry_preservation_does_not_reuse_a_different_process_or_scope(int pid, int startOffset, string scope, bool claimed)
+    {
+        var store = Store();
+        store.Adopt("sess-1", 100, Started, AgentProtocol.ScopeRead);
+        var old = claimed ? store.Claim(Inside()).Token! : null;
+        var started = Started.AddMinutes(startOffset);
+
+        store.Adopt("sess-1", pid, started, scope, preserveExisting: true);
+
+        if (claimed) { Assert.Null(store.Check(old, Inside()).Accepted); }
+        var next = store.Claim(Inside(pid, started));
+        Assert.NotNull(next.Token);
+        Assert.Equal(scope, next.Credential!.Scope);
+        Assert.Equal((pid, started), (next.Credential.RootPid, next.Credential.RootStartUtc));
     }
 
     [Fact]

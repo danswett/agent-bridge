@@ -457,7 +457,16 @@
           "name": "this-process",
           "json": {
             "at": "2026-10-28T02:22:43.182Z",
-            "causeMissing": "notRecorded"
+            "causeMissing": "notRecorded",
+            "cause": null
+          }
+        },
+        {
+          "name": "a-planned-restart",
+          "json": {
+            "at": "2026-10-28T02:22:43.182Z",
+            "causeMissing": null,
+            "cause": "watchdog"
           }
         }
       ],
@@ -733,6 +742,98 @@
         }
       ]
     },
+    "DiagnosticsRoster": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "figures",
+          "json": {
+            "since": "2026-10-28T02:22:43.182Z",
+            "reads": 240,
+            "readMisses": 3,
+            "readP95Ms": 180,
+            "listCalls": 41,
+            "listFailed": 1,
+            "listSlow": 2,
+            "listP95Ms": 950,
+            "findCalls": 6,
+            "findP95Ms": 410,
+            "refused": 1,
+            "published": 12,
+            "publishP95Ms": 2600,
+            "machines": 4,
+            "online": 3,
+            "staleMaxS": 75
+          }
+        },
+        {
+          "name": "nothing-measured-or-published",
+          "json": {
+            "since": "2026-10-28T04:22:43.182Z",
+            "reads": 0,
+            "readMisses": 0,
+            "readP95Ms": null,
+            "listCalls": 0,
+            "listFailed": 0,
+            "listSlow": 0,
+            "listP95Ms": null,
+            "findCalls": 0,
+            "findP95Ms": null,
+            "refused": 0,
+            "published": 0,
+            "publishP95Ms": null,
+            "machines": null,
+            "online": null,
+            "staleMaxS": null
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "a-figure-left-out",
+          "json": {
+            "since": "2026-10-28T02:22:43.182Z",
+            "reads": 240,
+            "readMisses": 3,
+            "listCalls": 41,
+            "listFailed": 1,
+            "listSlow": 2,
+            "listP95Ms": 950,
+            "findCalls": 6,
+            "findP95Ms": 410,
+            "refused": 1,
+            "published": 12,
+            "publishP95Ms": 2600,
+            "machines": 4,
+            "online": 3,
+            "staleMaxS": 75
+          },
+          "refusedBy": "parse"
+        },
+        {
+          "name": "wrong-type-reads",
+          "json": {
+            "since": "2026-10-28T02:22:43.182Z",
+            "reads": "many",
+            "readMisses": 3,
+            "readP95Ms": 180,
+            "listCalls": 41,
+            "listFailed": 1,
+            "listSlow": 2,
+            "listP95Ms": 950,
+            "findCalls": 6,
+            "findP95Ms": 410,
+            "refused": 1,
+            "published": 12,
+            "publishP95Ms": 2600,
+            "machines": 4,
+            "online": 3,
+            "staleMaxS": 75
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
     "DiagnosticsSnapshot": {
       "direction": "host",
       "valid": [
@@ -749,7 +850,8 @@
             },
             "lastRestart": {
               "at": "2026-10-28T02:22:43.182Z",
-              "causeMissing": "notRecorded"
+              "causeMissing": "notRecorded",
+              "cause": null
             },
             "relay": {
               "state": "connected",
@@ -849,7 +951,8 @@
             },
             "lastRestart": {
               "at": "2026-10-28T02:22:43.182Z",
-              "causeMissing": "notRecorded"
+              "causeMissing": "notRecorded",
+              "cause": null
             },
             "relay": {
               "state": "unknown",
@@ -883,6 +986,124 @@
               "missing": "notConfigured"
             }
           }
+        },
+        {
+          "name": "with-roster-figures",
+          "json": {
+            "schema": 1,
+            "at": "2026-10-28T04:22:43.182Z",
+            "host": {
+              "version": "0.1.200",
+              "dev": false,
+              "startedAt": "2026-10-28T02:22:43.182Z",
+              "uptimeSeconds": 7200
+            },
+            "lastRestart": {
+              "at": "2026-10-28T02:22:43.182Z",
+              "causeMissing": "notRecorded",
+              "cause": null
+            },
+            "relay": {
+              "state": "connected",
+              "since": "2026-10-28T03:22:43.182Z"
+            },
+            "holds": {
+              "readOnly": "none",
+              "discoveryHeld": []
+            },
+            "readiness": {
+              "checkedAt": "2026-10-28T04:21:43.182Z",
+              "agents": [
+                {
+                  "id": "copilot",
+                  "version": "1.0.12",
+                  "installation": "working",
+                  "versionCheck": "working",
+                  "hooks": "working",
+                  "authentication": "working",
+                  "activation": "working",
+                  "lastHookHandledAt": "2026-10-28T04:17:43.182Z"
+                }
+              ],
+              "omitted": 0
+            },
+            "journal": {
+              "entries": [
+                {
+                  "schema": 1,
+                  "seq": 42,
+                  "at": "2026-10-28T04:25:43.182Z",
+                  "family": "Crash",
+                  "kind": "UnhandledException",
+                  "outcome": "Failed",
+                  "version": "0.1.200",
+                  "exception": {
+                    "type": "System.InvalidOperationException",
+                    "frames": [
+                      {
+                        "type": "AgentBridge.Protocol.JournalCodec",
+                        "method": "Write"
+                      },
+                      {
+                        "type": "<external>",
+                        "method": "<external>"
+                      }
+                    ]
+                  },
+                  "omitted": 64
+                },
+                {
+                  "schema": 1,
+                  "seq": 41,
+                  "at": "2026-10-28T04:22:43.182Z",
+                  "family": "RelayConnect",
+                  "kind": "RelayConnected",
+                  "outcome": "Ok",
+                  "version": "0.1.200",
+                  "ms": 160,
+                  "stages": [
+                    {
+                      "name": "Connect",
+                      "ms": 120
+                    },
+                    {
+                      "name": "Handshake",
+                      "ms": 40
+                    }
+                  ]
+                }
+              ],
+              "omittedByLimit": 3,
+              "omittedBySize": 0,
+              "invalid": 0,
+              "evictedByCount": 12,
+              "evictedByAge": 0,
+              "evictedByBytes": 0,
+              "rejectedOversized": 0,
+              "rejectedMalformed": 1,
+              "droppedOnLoad": 0,
+              "loadFailed": false,
+              "persistFailures": 0
+            },
+            "roster": {
+              "since": "2026-10-28T02:22:43.182Z",
+              "reads": 240,
+              "readMisses": 3,
+              "readP95Ms": 180,
+              "listCalls": 41,
+              "listFailed": 1,
+              "listSlow": 2,
+              "listP95Ms": 950,
+              "findCalls": 6,
+              "findP95Ms": 410,
+              "refused": 1,
+              "published": 12,
+              "publishP95Ms": 2600,
+              "machines": 4,
+              "online": 3,
+              "staleMaxS": 75
+            }
+          }
         }
       ],
       "refused": [
@@ -899,7 +1120,8 @@
             },
             "lastRestart": {
               "at": "2026-10-28T02:22:43.182Z",
-              "causeMissing": "notRecorded"
+              "causeMissing": "notRecorded",
+              "cause": null
             },
             "relay": {
               "state": "connected",
@@ -995,7 +1217,8 @@
             },
             "lastRestart": {
               "at": "2026-10-28T02:22:43.182Z",
-              "causeMissing": "notRecorded"
+              "causeMissing": "notRecorded",
+              "cause": null
             },
             "relay": {
               "state": "connected",

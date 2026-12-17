@@ -25,9 +25,9 @@ The C# and PWA person-command parsers register `accept-host-sign`; their shared
 vectors prove the command contract, not authorization to enable v2.
 `RosterVerifier.AcceptHostSign` is init-only and defaults to false in production;
 the PWA verifier also defaults to false. `HostRosterReader` reads an existing
-four-field pin and retains a verifier in memory, but has no disk write API.
+four-field pin and retains a verifier in memory; its separate persisted frontier never changes the pin.
 `DeviceRoster.Apply` reconstructs the relay verifier without v2 enabled.
-`SecuritySettings` reads `off` and `observe`; observe feeds the read-only pin reader
+`SecuritySettings` reads `off` and `observe`; observe feeds the pinned reader
 (#3450) but reports no would-refuse reasons yet. The pin-reader foundation (#1830), the pin
 writer and that read-only feed merged; observe reporting remains the
 follow-up dependency described by devices.md, despite #1358's closed issue state.
@@ -89,6 +89,12 @@ in its verified roster. Account replacement invalidates pending handoffs; the fi
 check and pin commit share the replacement gate. In observe mode, success populates the serving
 reader immediately, without a restart; in off mode, it writes the pin without feeding the reader
 or activating roster-based fleet membership. Existing pins are never replaced, re-read or advanced; the capSign gate still applies.
+
+## Accepted observe frontier
+
+[Issue 3460](https://github.com/danswett/agent-bridge/issues/3460): owner-only `roster-frontier.json` has exactly `v` (1), `account`, `generation`, `genesis`, sorted `heads` and acceptance `order`. Full base64url hashes are bounded to 103,424 heads, 105,472 ordered entries and 9,613,312 bytes.
+Signature replay preserves the stored order prefix, quarantine and applied removals; candidates cover every pinned, retained and stored head. An exclusive writer lease covers verification and flushed atomic private-file replacement before publication; only committed accepted entries and admitted evidence reach the retained, probation-bearing verifier, never refusal-only candidates, with full-snapshot refusals still reported once per input entry.
+Missing history, regression, damaged/public/unknown-schema or mismatched stores refuse without repair. `frontier-store` preserves prior membership/snapshot; cleanup cannot mask it. Unchanged heads/order need no write. No pin, v2 authorization or transition state changes. In-process deletion refuses; local whole-store rollback/deletion across restart remains a risk.
 
 ## Proposed command and capability precondition
 
@@ -258,7 +264,7 @@ the blocked transition. Never fork a replacement roster, change genesis or
 silently drop the entry. Bounded holding/retry and recovery behavior need the
 separate reviewed consumer cut below; no current implementation is claimed.
 
-`off` remains the default. Live `observe` now only feeds the read-only pin reader
+`off` remains the default. Live `observe` feeds the pinned reader and persists accepted heads
 (#3450); its reporting contract below is a dependency not yet built, not behavior delivered by this note or #1830.
 Its intended contract is to allow ordinary operations and report would-refuse
 reasons with bounded recent reports and an overflow counter; that integration

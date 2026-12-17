@@ -33,7 +33,8 @@ public static class FleetGrantReadDataProof
     sealed record Caps(int Hourly, int Daily, int Live);
     sealed record Document(int Version, Guid Id, string Account, Issuer Issuer, Audience Audience,
         Subject[] Subjects, string[] Actions, Scope Scope, Caps Caps, DateTimeOffset NotBefore, long Generation,
-        DateTimeOffset ExpiresAt, Role[] Roles, Target[] StopTargets, bool AllowAllLaunch);
+        DateTimeOffset? ExpiresAt, Role[] Roles, Target[] StopTargets, bool AllowAllLaunch,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool UntilRevoked = false);
     internal sealed record Counters(int Hour, int Day, int Pending, int Live, string[] Requests,
         string? LastCaller, string? LastOutcome, DateTimeOffset ObservedAt, string[] PendingRequests, string[] LiveSessions);
 
@@ -75,7 +76,8 @@ public static class FleetGrantReadDataProof
                 var d = row.Document.Deserialize<Document>(Wire) ?? throw Invalid();
                 var c = row.Counters.Deserialize<Counters>(Wire) ?? throw Invalid();
                 if (d.Version != 1 || d.Id == Guid.Empty || d.Generation <= 0 || d.NotBefore == default
-                    || d.ExpiresAt == default || d.Issuer.IssuedAt == default || d.Issuer.Account != d.Account
+                    || (d.UntilRevoked ? d.ExpiresAt is not null : d.ExpiresAt is null || d.ExpiresAt == default(DateTimeOffset))
+                    || d.Issuer.IssuedAt == default || d.Issuer.Account != d.Account
                     || d.Issuer.Digest.Length != 64 || !d.Issuer.Digest.All(ch => ch is >= '0' and <= '9' or >= 'a' and <= 'f')
                     || d.Caps is not { Hourly: > 0 and <= 1000, Daily: > 0 and <= 5000, Live: > 0 and <= 100 }
                     || d.Caps.Hourly > d.Caps.Daily || d.Subjects.Length is < 1 or > 64
@@ -123,7 +125,7 @@ public static class FleetGrantReadDataProof
     }
     static bool Strict(JsonElement element, string name = "")
     {
-        if (element.ValueKind == JsonValueKind.Null) { return name is "lastCaller" or "lastOutcome"; }
+        if (element.ValueKind == JsonValueKind.Null) { return name is "lastCaller" or "lastOutcome" or "expiresAt"; }
         if (element.ValueKind == JsonValueKind.Undefined) { return false; }
         if (element.ValueKind == JsonValueKind.Array) { return element.EnumerateArray().All(item => Strict(item)); }
         if (element.ValueKind != JsonValueKind.Object) { return true; }

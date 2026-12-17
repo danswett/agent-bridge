@@ -6,15 +6,16 @@ using AgentBridge.Host.Core.Intake;
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Migration;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
 // Explicit opt-in for machines with no legacy installation. Migration keeps its own
 // registrations and shared runtime; this path never writes anything under the legacy home.
-public sealed class StandaloneHooks(
+public sealed partial class StandaloneHooks(
     string profile, IntakeState.AgentHomes homes, string hookSource, string legacyHome,
-    Func<string?> active, IAgentLocator locator, ICommandRunner codex)
+    Func<string?> active, IAgentLocator locator, ICommandRunner codex, Func<string, string?>? processUsing = null)
 {
     const string OwnerFile = "agent-bridge-owner.json";
     const string Marketplace = "agent-bridge";
@@ -22,6 +23,8 @@ public sealed class StandaloneHooks(
     string HookFolder => Path.Combine(profile, "hooks");
     // Set by Preflight, which every install and removal runs first.
     MigrationRecord.HookRecord? adopted;
+    internal bool UsesMigratedHook => adopted is not null;
+    internal AgentMcpRegistrationNotice? McpRegistration { get; private set; }
     string Hook => adopted?.Path ?? Path.Combine(HookFolder, "agent-bridge-host-hook.exe");
     string Runtime => Path.Combine(profile, "runtime");
     string CodexMarketplace => Path.Combine(HookFolder, "codex");
@@ -108,7 +111,9 @@ public sealed class StandaloneHooks(
         var found = agent == "codex" && problem is null ? Migrated(state) : null;
         // A read-only check from another flow must not change what a running install or removal uses.
         if (commit) { adopted = found; }
-        if (found is null && Directory.Exists(legacyHome)) { throw new InvalidOperationException("an agent-ha-bridge directory exists and may retain legacy state; inspect it for migration, not fresh hook setup"); }
+        // A full install goes to Migrate and anything unclear refuses; an unused leftover passes here
+        // and is renamed aside by InstallAsync, once every other check has passed (#3644).
+        if (found is null && Directory.Exists(legacyHome) && JudgeLegacy() is var legacy && (removing || legacy.Kind != LegacyKind.Dead)) { throw new InvalidOperationException(legacy.Refusal); }
         if (problem is not null) { throw new InvalidOperationException(problem); }
         if (found is null && (state is { Standalone: false } || File.Exists(Path.Combine(profile, MigrationRecord.FileName))))
         {
@@ -219,8 +224,9 @@ public sealed class StandaloneHooks(
         return settings.Launch;
     }
 
-    public async Task InstallAsync(string agent, bool dryRun, TextWriter output, CancellationToken ct = default)
+    public async Task InstallAsync(string agent, bool dryRun, TextWriter output, CancellationToken ct = default, bool registerMcp = false)
     {
+        McpRegistration = null;
         Preflight(agent, removing: false);
         using var held = dryRun ? null : Lock(profile);
         Preflight(agent, removing: false);
@@ -257,9 +263,25 @@ public sealed class StandaloneHooks(
         }
         if (agent == "codex") { ManagedInstructions.CheckNotShadowed(Path.Combine(homes.Codex, "AGENTS.override.md")); }
         var instructions = ManagedInstructions.Plan(Instructions(agent), profile, removing: false);
+        var mcp = agent == "copilot" && registerMcp ? McpPlan(true) : null;
+        var otherMcp = agent != "copilot" && registerMcp ? await PlanMcpAsync(agent, output, ct) : null;
         Preflight(agent, removing: false);
         output.WriteLine($"{(dryRun ? "Would register" : "Registering")} {agent} hooks for {profile}; runtime {Runtime}.");
-        if (dryRun) { return; }
+        // Preflight let a leftover through only as unused; it is judged again here, just before it is renamed.
+        var retiring = adopted is null && Directory.Exists(legacyHome);
+        if (dryRun)
+        {
+            mcp?.Describe(output, dryRun: true);
+            if (retiring) { output.WriteLine($"Would rename {legacyHome}, an unused older bridge folder, to {LegacyHome.Target(legacyHome, DateTimeOffset.UtcNow)}."); }
+            return;
+        }
+        if (retiring)
+        {
+            var verdict = JudgeLegacy();
+            if (verdict.Kind != LegacyKind.Dead) { throw new InvalidOperationException(verdict.Refusal); }
+            var moved = LegacyHome.Retire(legacyHome, profile, DateTimeOffset.UtcNow);
+            output.WriteLine($"Retired the unused older bridge folder: renamed '{legacyHome}' to '{moved}'. Undo: Rename-Item -LiteralPath '{moved}' -NewName '{Path.GetFileName(legacyHome)}'");
+        }
         if (agent == "claude" && before is not null)
         {
             var backup = Path.Combine(HookFolder, "backups", "claude-settings.json");
@@ -270,7 +292,10 @@ public sealed class StandaloneHooks(
         // outlive a repair that fails below; readiness reports this record as incomplete.
         var incomplete = Bytes(new JsonObject { ["version"] = 1, ["profile"] = profile });
         DurableFile.Replace(owner, incomplete, ownerBefore);
+        if (otherMcp != null) { await otherMcp(ct); }
         RefreshHook();
+        mcp?.Apply(output);
+        if (mcp != null) { McpRegistration = mcp.Notice; ClearMcpOptOut(); }
         instructions.Apply(InstructionBackup(agent));
         if (root is not null) { DurableFile.Replace(path, Bytes(root), before); }
         else
@@ -302,8 +327,18 @@ public sealed class StandaloneHooks(
         if (agent == "codex") { output.WriteLine("Start Codex at this machine and approve its hook trust prompt once; until then Codex silently skips its hooks."); }
     }
 
+    LegacyVerdict JudgeLegacy() => LegacyHome.Assess(legacyHome, homes, DateTimeOffset.UtcNow, processUsing ?? LegacyHome.ProcessUsing);
+
+    // Undoes a Set up's rename of the legacy folder, if nothing has taken its name since.
+    public void RestoreLegacy(TextWriter output)
+    {
+        using var held = Lock(profile);
+        output.WriteLine($"Restored {LegacyHome.Restore(legacyHome, profile)}. Set up refuses again while it is there; use Migrate, or retire it again with Set up.");
+    }
+
     public async Task RemoveAsync(string agent, bool dryRun, TextWriter output, CancellationToken ct = default)
     {
+        McpRegistration = null;
         Preflight(agent, removing: true);
         using var held = dryRun ? null : Lock(profile);
         Preflight(agent, removing: true);
@@ -325,6 +360,7 @@ public sealed class StandaloneHooks(
             if (before is not null) { root = Read(path); Unregister(root, agent); }
         }
         var instructions = ManagedInstructions.Plan(Instructions(agent), profile, removing: true);
+        var mcp = agent == "copilot" ? McpPlan(false) : null;
         var original = agent == "claude" && root is not null ? ClaudeOriginal(root, output) : null;
         Preflight(agent, removing: true);
         output.WriteLine($"{(dryRun ? "Would remove" : "Removing")} only {agent} hooks owned by {profile}.");
@@ -336,6 +372,9 @@ public sealed class StandaloneHooks(
         var owner = Path.Combine(Home(agent), OwnerFile);
         var incomplete = Bytes(new JsonObject { ["version"] = 1, ["profile"] = profile });
         DurableFile.Replace(owner, incomplete, MigrationRecord.Hash(owner));
+        // A person removing Copilot's setup removes slipgates with it; a later setup without the MCP tick must not bring it back at serve start.
+        if (agent == "copilot") { SetMcpOptOut("the person removed Copilot's setup"); }
+        mcp?.Apply(output);
         if (agent == "codex")
         {
             if (present)
@@ -390,6 +429,152 @@ public sealed class StandaloneHooks(
         return new FileStream(Path.Combine(Path.GetDirectoryName(profile)!, "migration.lock"),
             FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
     }
+
+    CopilotMcpRegistration McpPlan(bool enabled, bool refreshOnly = false)
+    {
+        var executable = Path.Combine(Path.GetDirectoryName(hookSource)!, "agent-bridge-host.exe");
+        if (enabled && !AgentBridge.Host.Lite.LiteKill.IsOn(profile))
+            throw new InvalidOperationException("Turn on agent messaging before setting up its MCP server.");
+        if (enabled && !File.Exists(executable))
+            throw new InvalidOperationException("The native MCP server is missing beside the hook; reinstall the app.");
+        var command = enabled ? Mcp() : McpCommand.Direct(executable);
+        return CopilotMcpRegistration.Plan(homes.Copilot, profile, command.Command, enabled, refreshOnly, args: command.Args, direct: executable);
+    }
+
+    McpCommand? mcp;
+
+    // Why the last MCP command was the host itself in an installed host's shim's place; null when it was not.
+    internal string? McpShimProblem { get; private set; }
+
+    // Where each such reason is said as it happens (the host's log, or setup's stderr), so setup at any time is logged, not only startup.
+    internal Action<string>? McpLog { get; set; }
+
+    // The command agents' CLIs run as this profile's MCP server (McpShimStage): the host itself unless config.json's mcp.shim is true (it is
+    // off by default; read each time), though the shim is still staged so its pointer follows this host for any registration still on it.
+    internal McpCommand Mcp()
+    {
+        McpShimProblem = null;
+        var command = Staged();
+        if (HostSettings.Load(profile).Settings.McpShim) { return command; }
+        McpShimProblem = $"[{McpShimStage.DirectCode}] mcp.shim is not true in config.json (it is off by default), so the host is registered as its own MCP server";
+        McpLog?.Invoke(McpShimProblem);
+        return McpCommand.Direct(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(hookSource))!, "agent-bridge-host.exe"));
+    }
+
+    // A staged shim is kept for the host's life (its files do not change under it); a fallback is not, so the next use tries again.
+    McpCommand Staged()
+    {
+        if (mcp is not null) { return mcp; }
+        McpShimProblem = null;
+        var command = McpShimStage.Prepare(profile, Path.GetDirectoryName(Path.GetFullPath(hookSource))!,
+            new[] { "copilot", "claude", "codex" }.Select(agent => OwnershipText(Path.Combine(Home(agent), "agent-bridge-mcp.json"))),
+            problem => { McpShimProblem = problem; McpLog?.Invoke(problem); });
+        if (McpShimProblem is null) { mcp = command; }
+        return command;
+    }
+
+    // At serve start: a profile whose registrations ever used the shim gets this host in the shim's pointer, whichever agent registered it.
+    internal void RefreshMcpPointer()
+    {
+        if (Directory.Exists(Path.Combine(Runtime, "mcp"))) { _ = Staged(); }
+    }
+
+    // An MCP ownership record's text: empty when there is none, null when there may be one that cannot be read.
+    static string? OwnershipText(string path)
+    {
+        try { return File.ReadAllText(path); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return ""; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    internal AgentMcpRegistrationNotice? MessagingMcp(bool enabled, bool ownedOnly = false)
+    {
+        McpRegistration = null;
+        if (ownedOnly)
+        {
+            try { _ = File.GetAttributes(Path.Combine(homes.Copilot, "agent-bridge-mcp.json")); }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        }
+        using var held = Lock(profile);
+        if (active() is { } why) { throw new InvalidOperationException($"MCP setup is unavailable while this host is read-only: {why}"); }
+        // Turning messaging off removes the host's entry without an opt-out, but an owned entry the person had already
+        // taken out by hand is their choice: record it before the claim goes, so serve start does not add it back.
+        if (!enabled && OwnedEntryRemovedByHand()) { SetMcpOptOut("the person removed the slipgates entry the host registered"); }
+        var plan = McpPlan(enabled, refreshOnly: ownedOnly);
+        plan.Apply();
+        // A person's own press (Settings messaging on, with its confirm) is a fresh consent: it clears an earlier opt-out.
+        if (enabled && !ownedOnly) { ClearMcpOptOut(); }
+        return McpRegistration = plan.Notice;
+    }
+
+    // The fixed code the serve-start registration's one log line starts with (Chief, Dec 15).
+    internal const string AutoMcpCode = "mcp-auto-register";
+    // Written when the person removed the slipgates entry the host registered, or removed Copilot's setup; while it is
+    // there the serve-start registration never adds slipgates again. Only a person's own registration clears it.
+    string McpOptOut => Path.Combine(profile, "mcp-optout.json");
+    void ClearMcpOptOut()
+    {
+        if (File.Exists(McpOptOut)) { File.Delete(McpOptOut); }
+    }
+    void SetMcpOptOut(string why)
+    {
+        if (!File.Exists(McpOptOut)) { DurableFile.Replace(McpOptOut, Bytes(new JsonObject { ["version"] = 1, ["why"] = why, ["at"] = DateTimeOffset.UtcNow.ToString("O") }), null); }
+    }
+
+    // At serve start: with agent messaging on and Copilot set up for this profile, the host registers slipgates as
+    // Copilot's MCP server itself, so no person has to press anything for their agents to message (Chief, Dec 15). It
+    // never writes over a foreign or edited entry (the plan refuses one), never re-adds an entry the person removed
+    // (McpOptOut), and registers what Mcp() says: the shim, or the host itself while mcp.shim is false. Returns the one
+    // line to log, starting with [mcp-auto-register], or null when there is nothing to say (already owned, messaging
+    // off, Copilot not set up).
+    internal string? AutoRegisterMcp()
+    {
+        using var held = Lock(profile);
+        if (active() is not null) { return null; }
+        var config = Path.Combine(homes.Copilot, "mcp-config.json");
+        try
+        {
+            // Whatever messaging and setup now say, an owned entry the person took out is their choice: remember it
+            // first, so a failure part way leaves the ownership record and the next start tries again, then drop the
+            // host's claim.
+            if (OwnedEntryRemovedByHand())
+            {
+                SetMcpOptOut("the person removed the slipgates entry the host registered");
+                McpPlan(false).Apply();
+                return $"[{AutoMcpCode}] slipgates was removed from {config} by hand, so it is not added again; turning agent messaging on in Settings registers it";
+            }
+        }
+        catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            return $"[{AutoMcpCode}] could not record that slipgates was removed by hand: {e.Message}";
+        }
+        if (!AgentBridge.Host.Lite.LiteKill.IsOn(profile)) { return null; }
+        var copilotOwner = Path.Combine(homes.Copilot, OwnerFile);
+        try
+        {
+            var setup = File.Exists(copilotOwner) ? Read(copilotOwner) : null;
+            if (setup is null || (bool?)setup["setupCompleted"] != true || (string?)setup["profile"] is not { } owner || !Same(owner, profile)) { return null; }
+        }
+        // A record this cannot read or validate is not "set up": leave it to the person's own setup or repair.
+        catch (Exception e) when (e is JsonException or InvalidDataException or InvalidOperationException or FormatException
+            or ArgumentException or NotSupportedException or IOException or UnauthorizedAccessException) { return null; }
+        try
+        {
+            if (File.Exists(Path.Combine(homes.Copilot, "agent-bridge-mcp.json"))) { return null; }
+            if (File.Exists(McpOptOut)) { return $"[{AutoMcpCode}] not registered: the person removed slipgates earlier ({McpOptOut}); turning agent messaging on in Settings registers it"; }
+            var plan = McpPlan(true);
+            plan.Apply();
+            McpRegistration = plan.Notice;
+            return $"[{AutoMcpCode}] slipgates registered as Copilot's MCP server in {config}, running {Mcp().Command}, as agent messaging is on";
+        }
+        catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            return $"[{AutoMcpCode}] not registered: {e.Message}";
+        }
+    }
+
+    bool OwnedEntryRemovedByHand() => CopilotMcpRegistration.OwnedEntryRemoved(homes.Copilot, profile);
 
     public static void Refresh(string profile, string source)
     {

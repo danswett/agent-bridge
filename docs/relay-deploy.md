@@ -5,8 +5,10 @@ probe) is in [ops/](../ops/README.md).
 
 The relay runs on Azure Container Apps (Linux, consumption) as one regional **stamp**
 (design §5.8, size `lean`). `infra/` describes the stamp in Bicep; `.github/workflows/relay.yml`
-builds an image per commit, rolls it onto **staging**, smoke-tests it there, and offers it to
-**production**, which waits for a person to approve.
+builds an image per commit, rolls it onto **staging**, smoke-tests it there, and deploys it to
+**production** on the 4-hour train or a dispatch, only when a relay path changed since the commit
+production runs (owner, Dec 12: each rollout drops every connected host). Failed production smoke automatically restores the digest it replaced
+and leaves the run failed.
 
 | | Production | Staging |
 |---|---|---|
@@ -17,7 +19,7 @@ builds an image per commit, rolls it onto **staging**, smoke-tests it there, and
 | Identity (ACR pull, Key Vault) | `id-agent-bridge-relay` | `id-agent-bridge-relay-staging` |
 | Key Vault (`token-key`, `vapid-key`) | `kv-abrelay-prod-wus2` | `kv-abrelay-stg-wus2` |
 | Blob store ([below](#blob-store)) | `abblobprodwus2` (made by the first `deploy.ps1 -Production` after it was added) | `abblobstgwus2` |
-| Deploys from | `main`, after approval | `main` and pull requests touching the relay |
+| Deploys from | `main`, after staging smoke passes | `main` and pull requests touching the relay |
 | GitHub environment / OIDC principal | `production` / `agent-bridge-relay-deploy-production` | `staging` / `agent-bridge-relay-deploy-staging` |
 
 Shared in the stamp: the Container Apps environment `cae-agent-bridge-relay-wus2`, the Log
@@ -65,6 +67,18 @@ At the cutover itself the token key **was rotated** (the copied one had been exp
 session's output), so every host and the PWA signed in again once; the VAPID key was carried
 over unchanged, so push subscriptions survived.
 
+## Public fleet aggregates (not enabled)
+
+`GET`/`HEAD /v1/stats/public/fleet` is default OFF (`Relay:PublicFleet:Enabled=false`).
+Rollout sets `Account` and one HTTPS `AllowedOrigin` in that section; the owner
+enables it by configuration after review and deploy. Exact working-role counts
+are rebuilt at most every 30 seconds from the current in-memory registry, without
+a release delay; generation expires after five minutes. Cost stays unavailable.
+Queries are rejected. Only the redacted DTO is cached; there is no timer, store or
+worker. The existing token bucket bounds global reads and 512 peer budgets; the
+public path uses raw transport peers before forwarded headers (shared ingress
+peers conservatively share a budget), without widening proxy trust.
+
 ## Why one replica
 
 Presence and routing are in memory on the replica a device is connected to. Two replicas
@@ -97,6 +111,9 @@ replicas no stable addresses to forward to, so that step is the `standard` size 
    blocking (ci.yml's `relay-image-sarif` reports those to code scanning from main). It also
    writes the image's CycloneDX SBOM (artifact `relay-image-sbom`). CI's `product` job runs the
    same check on every pull request, so this catches only what was published since.
+   The runtime image upgrades only `apt`, `libapt-pkg6.0t64`, `libc6` and `libc-bin`,
+   then refuses a build below the Dockerfile's fixed-version floors; scan severity and
+   the unprivileged runtime user are unchanged.
 4. **attest** (`main` only, beside staging): SLSA build provenance and the SBOM, bound to the
    pushed digest, in GitHub's attestation store (nothing is pushed to the registry). To check
    the image a revision runs, after `az acr login -n abrelaywus2`:
@@ -114,12 +131,23 @@ replicas no stable addresses to forward to, so that step is the `standard` size 
    fetched, checked and deleted the same way. The two-device step also checks the machine
    roster ([protocol/roster.md](protocol/roster.md)): the host that left is listed as offline in
    the app's presence, and the app (kind `app`, a person's device) forgets it.
-6. **production** (`main` only, environment `production`): waits for approval by the
-   required reviewer. `infra/roll-production.sh` refuses an app `infra/` has not adopted,
-   writes the image it replaces to the job summary, rolls the digest, and the smoke test
-   runs again without a token.
+6. **production** (`main` only, environment `production`): follows successful staging on the train
+   (`schedule`, every 4 hours) or a `workflow_dispatch`, never a push. The `gate` job, which holds no
+   secret, reads the commit production reports on its public `/healthz` and deploys only when a path
+   the push trigger lists changed since then (or that commit is unknown); otherwise the run builds nothing. Before changing production, it reads `latestReadyRevisionName`, captures that revision's
+   image digest and validates it with `infra/rollback-target.sh`, retaining its image and version
+   for recovery. A missing ready revision, tag or unavailable/ambiguous production revision fails
+   before rollout. The ready revision matters: after a failed rollout, the app template can name
+   a failed candidate while the previous ready revision still serves production. `infra/roll-production.sh`
+   refuses an app `infra/` has not adopted, writes the app template's image to the job summary,
+   rolls the digest, and RelaySmoke runs again without a token (also on `relay.slipgates.com`
+   when `RELAY_SLIPGATES_LIVE=true`). If either smoke fails after a successful rollout, the same
+   job restores the captured image and version and smoke-tests recovery at the Azure FQDN and
+   the enabled custom domain (even if the FQDN recovery check fails), holding `relay-production`
+   throughout. The original smoke failure keeps the run red even if recovery succeeds; annotations
+   and the job summary call out recovery, including a failed rollback requiring SRE intervention.
 7. **rollback**: run the workflow by hand with `rollback_to=<image digest>` (`sha256:…`); see
-   [Rollback](#rollback). Same approval, same script, same smoke test. Not scanned again: it
+   [Rollback](#rollback). Same production lock, same script, same smoke test. Not scanned again: it
    returns to an image that ran.
 
 Every job that touches Azure (build, staging, production, rollback) signs in with GitHub OIDC
@@ -136,7 +164,8 @@ client secret anywhere. Each environment has its own principal:
 | `agent-bridge-relay-deploy-production` | Contributor on the production app; Managed Identity Operator on its identity; Reader on the resource group |
 
 Each has one federated credential for its environment. GitHub now presents subjects with the owner's and repository's numeric ids, `repo:danswett@3709749/agent-bridge@1436251473:environment:<name>`, so a renamed or recreated repository of the same name cannot sign in; the plain `repo:danswett/agent-bridge:…` form is refused (AADSTS700213). The
-`production` environment allows only `main` and requires `danswett`'s approval. Repository
+`production` environment allows only `main`; its required reviewer was removed following the
+owner's Dec 1, 2026 10:51 PT decision. Repository
 variables `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` (the stamp's subscription), and each environment's
 `AZURE_CLIENT_ID`, are ids, not secrets. The repository variable `RELAY_DEPLOY=true` turns
 the Azure jobs on; without it (a fresh clone) the workflow only compiles `infra/`. A fork's
@@ -189,6 +218,34 @@ does not cover retained feedback or signed-device trust; those four findings sta
 Roster soft-delete findings already pass and are not suppressed. No authentication,
 retention, replication, production purge-protection or scan-gate behavior is changed.
 These template changes reach Azure only through a separately owner-approved deployment.
+
+## Applying infra from GitHub (`.github/workflows/infra-deploy.yml`)
+
+For the stamp that exists, infra changes no longer need a person (owner ruling, Dec 13, 2026). A push to `main` that
+changes `infra/main.bicep`, `infra/modules/` or `infra/regions/` applies them to **staging**. **Production** is a run by
+hand with `production: true`: `production-preview` shows its what-if, and `production` applies it once the owner
+approves the `infra-production` environment. That apply includes the shared resources but not the staging app
+(`deployStaging` false); staging's own run follows it. A shared change (environment, workspace, registry) fails a
+staging-only run and goes through production's. Each apply takes turns with relay.yml's rollouts of its app
+(`relay-staging`, `relay-production`). Both run `infra/ci-apply.sh`, which, like `deploy.ps1`:
+* re-states each app's running image and version (relay.yml rolls images);
+* adopts production's environment and workspace;
+* runs a what-if first.
+
+It fails before applying when anything outside the target's own resources would change, or anything would be deleted.
+For staging, those are staging's app, identity, vault, stores and certificates. Production adds its own and the shared
+environment, workspace, registry and Application Insights. The what-if is never printed; only each change's type and
+resource id go to the run's summary. The workflow signs in with OIDC as `id-agent-bridge-infra-deploy`, which has:
+* Contributor on the resource group;
+* role assignment limited to the relay identities' data and pull roles.
+
+It passes no deployer, operator or alert address, so those assignments and production's monitoring stay as the last
+`deploy.ps1` left them. Still by hand with `deploy.ps1`:
+* a new stamp;
+* Key Vault keys;
+* a custom domain whose certificate isn't bound yet (the workflow stops and says so);
+* the alert address;
+* the deployer and operator role assignments.
 
 ## Building a stamp
 
@@ -263,7 +320,7 @@ and PWA already installed) keep working with no re-pairing. Do not put a redirec
 The relay's Content-Security-Policy follows the request's Host, so it needs no change. DNS for
 `relay.slipgates.com` (DNS-only CNAME to the app, `asuid.relay` TXT) is done; `slipgates.com` has no CAA records.
 
-Rollout, staging first, production on the owner's approval, by someone with Azure access:
+Infrastructure rollout, staging first, production by a person with Azure access:
 
 1. `./infra/deploy.ps1 -WhatIf -Production -ProductionImage <running digest> -ProductionVersion <running sha>` and read the diff (production is only included with `-Production`): only the new hostname is added;
    `relay.bad-duck.com`'s binding is unchanged.
@@ -425,23 +482,21 @@ Staging has its own keys in `kv-abrelay-stg-wus2`; rotating them affects only th
 
 ## Who approves a production deploy
 
-The owner decided on Nov 23, typing to Chief: "Deploying never needs me". Production deploys, for example the `production`
-environment approval for `relay.yml`, no longer need the owner. This supersedes any per-deploy owner approval elsewhere on
-this page. The conditions, in Chief's wording as recorded in fleet `docs/owner-decisions.md` (Nov 23):
+The `production` required reviewer was removed per the owner's Dec 1, 2026 10:51 PT decision.
+Image deploys follow staging smoke on `main` on the train or a dispatch (owner, Dec 12), superseding Nov 23's SRE approval, not Quality's merge gates.
+Production smoke/recovery share one serialized job; manual `workflow_dispatch` rollback needs no approval.
 
-> SRE approves them through the per-command danswett route, after the normal gates (the change is merged on main through
-> Quality, the staging deploy and smoke test are green, only the newest run is approved, a health check follows, the runbook
-> rollback is used if the deploy is bad, and SRE reports to Chief).
-
-Where the environment's required reviewer is danswett, the owner answered "OK: SRE approves via my account".
-
-> It does NOT cover turning on enforce flags, kill switches, repository settings or variables, or credentials.
+No enforce-flag, kill-switch, repository-setting, variable or credential changes are authorized; `infra/deploy.ps1` remains person-only, never CI.
 
 ## Rollback
 
-- **A bad build:** run `relay.yml` (Actions, *Relay deploy*, *Run workflow* on `main`) with
-  `rollback_to=<digest>`, the `sha256:…` the production job's summary gives under "roll back"
-  for the image it replaced, and approve the `production` environment as for any deploy.
+- **Failed production smoke:** automatically restore the validated pre-rollout latest-ready digest; RelaySmoke checks its restored version
+  and enabled `relay.slipgates.com`. The run stays failed. Inspect errors/summary; failed rollback/recovery smoke needs SRE.
+  No recursive rollback, timed bake or device-reconnection monitoring ([issue 577](https://github.com/danswett/agent-bridge/issues/577)).
+- **A bad build found later, or a manual recovery:** run `relay.yml` (Actions, *Relay deploy*, *Run workflow* on `main`) with
+  `rollback_to=<digest>`, the `sha256:…` from the pre-rollout validation's "Rollback target"
+  summary. This is the previously ready image; the roll script's "before"/"roll back" summary
+  reflects the app template, which can instead name a failed candidate. No environment approval is required.
   `infra/rollback-target.sh` accepts only a digest that a revision of the production app has
   run, and takes the commit that revision ran as the version the smoke test expects; anything
   else is refused before production is touched. To see what production has run:
@@ -451,7 +506,7 @@ Where the environment's required reviewer is danswett, the owner answered "OK: S
   a tag such as `agent-bridge-relay:<old sha>` can be pushed again by anything that runs as
   staging, a same-repository pull request's build included. Rolling back by a commit's tag
   would then carry that image to production while the approver saw only a familiar SHA. A
-  digest is the image's bytes, and only production's own approved jobs create production
+  digest is the image's bytes, and only production's own deployment jobs create production
   revisions, so neither a re-pushed tag nor an image only staging pushed qualifies.
 
   Limits: Container Apps keeps up to 100 inactive revisions, so only images production ran
@@ -566,6 +621,12 @@ Azure Storage on URLs the relay signs; no blob byte passes through a relay node.
 
   Until then the accepted risk is account-owner tampering; record the lock on #731.
 
+  Once locked, ARM refuses even an identical PUT of the policy (`ContainerImmutabilityPolicyFailure`), so
+  that app's config sets `feedbackRetentionLocked: true` and the deploy leaves the policy alone; production
+  does (#7446). Production's create-only feedback assignment also predates the template's name for it, and ARM
+  refuses a second one (`RoleAssignmentExists`): its config sets `feedbackAccessName` to the existing
+  assignment's name, so the deploy updates that one rather than adding another.
+
 Staging has its account (`abblobstgwus2`, applied with `./infra/deploy.ps1` on 2026-10-29,
 which also registered `Microsoft.Storage` in the subscription). Production gets
 `abblobprodwus2` the first time infra is applied with `-Production` after this change, as
@@ -625,10 +686,56 @@ Production needs a person, as any infra change does; the steps after the merge:
 3. **Production infra** (approved): `./infra/deploy.ps1 -WhatIf -Production -ProductionImage <running digest> -ProductionVersion <sha>`,
    then the same without `-WhatIf`. It re-states the image already running, so this step only
    adds the account, the role and the variables (a new revision of the same image).
-4. **Production image** (approved): the `relay.yml` production job, as for any build.
+4. **Production image** (after staging smoke, on the next train or a dispatch): the `relay.yml` production job, as for any build.
 
 Until step 3, production runs the new image with the roster in memory, which is correct, only
 forgetful across restarts.
+
+### Role seats (roleSeatsV1, #6866)
+
+Off until an app sets `roleSeats: true` in `regions/westus2.bicepparam` (it needs
+`rosterStorageName`). Then `roster-store.bicep` adds, in the same account:
+
+* A table service with no CORS and one table, `roleseats`: a row per seat and a fence row per
+  account, partitioned by an HMAC of the account id under a key derived from the token key. The
+  relay never creates or deletes the table.
+* For the app's user-assigned identity: **Storage Table Data Contributor on that table only**.
+* Environment for the app: `Relay__RoleSeats__Enabled=true`, `Relay__RoleSeats__TableEndpoint`,
+  `Relay__RoleSeats__TableName`, `Relay__RoleSeats__ManagedIdentityClientId`. No key or secret.
+  With them the relay advertises `roleSeatsV1` and answers seat messages, so hosts can open, claim
+  and renew seats.
+
+Turn it on as for the roster: staging first (the merge applies it through `infra-deploy.yml`, whose what-if shows only the
+table service, the table, the one role assignment and the four variables), then production with a person's approval. The
+role assignment can take a few minutes; until then seat messages answer `unavailable`.
+`roleSendV1` also needs `Relay__Messages__*`, which stays off until hosts take delivery of
+queued messages. When it is turned on, the store-and-forward policy is required, or the relay
+refuses to start ([design](design/relay-store-and-forward.md), #7847). The production values,
+approved by the owner (Dec 16): `Relay__Messages__MessageTtl=7.00:00:00`,
+`Relay__Messages__ReceiptRetention=7.00:00:00` and
+`Relay__Messages__RequestBindingLifetime=30.00:00:00`. A sender must never retry a request id
+older than 30 days: past it the id is free, and a retry would be a new message.
+
+### Review records and the GitHub webhook (reviewRecordsV1, dark)
+
+Off until an app sets `reviewRecords: true` (it needs `roleSeats: true`: the account kill is the
+seat fence; [design/review-records.md](design/review-records.md)). Then `roster-store.bicep` adds
+the `reviewrecords` table beside `roleseats`, with **Storage Table Data Contributor on that table
+only** for the app's identity, and the app gets `Relay__ReviewRecords__Enabled=true`,
+`__TableEndpoint`, `__TableName` and `__ManagedIdentityClientId`. No key or secret. Staging sets it
+(`westus2.bicepparam`); production waits for its `roleSeats` (#7306).
+
+`githubWebhook: true` (needs `reviewRecords`) wires the vault secret `github-webhook-secret` to
+`Relay__GitHubWebhook__Secret` by Key Vault reference, so `POST /v1/github/webhook` verifies
+deliveries. The SRE generates `github-webhook-secret` in the app's vault with its existing
+provisioning tools, the value never printed, logged, written to a file or put on a command line.
+Set the flag only after the secret exists (it stays unset until then, as a missing reference
+stops the revision from starting). The owner enters the same value in the GitHub App's webhook
+secret once, when admitting the App; nobody else handles it.
+`githubWebhookInstallations` sets `Relay__GitHubWebhook__Installations`
+(`installationId:owner/name=accountId` entries separated by `;`, ids only); unset, every delivery
+is acknowledged and dropped. Staging first, then production with a person's approval, as for the
+seats; rollback is unsetting the flags and redeploying (the table can stay).
 
 ### Host-gone state (#970, proposed; not built)
 
@@ -669,9 +776,8 @@ in #805's lifecycle store, never in this roster blob's v1 schema:
   sends every device 1012, and stops within 20 s, inside the 30 s termination grace period.
 - **Reconnects:** every client (host, Windows app, PWA) waits a uniformly random time
   between 0 and min(30 s, 1 s · 2^n) before retry n, so devices closed together don't retry
-  together (#578). After a 1012 the first retry is spread over 0-5 s; a close reason of
-  `restarting;spread=N` widens that to N seconds (clamped to 1-60) without a client release.
-  The relay sends plain `restarting` today. `ReconnectBackoff.cs` and `pwa/js/backoff.js`.
+  together (#578). A 1012 gets the same schedule, so the first retry comes at once, within a
+  second (owner, Dec 12: one replica, no drain). `ReconnectBackoff.cs` and `pwa/js/backoff.js`.
 - **Limits:** 64 KiB frames (`Wire.MaxFrame`), 4 KiB control messages, 200 frames/s per
   socket, 32 devices per account, 30 pushes/min per account, 60 sign-in calls/min and 120
   new sockets/min per client address, 16 KiB request bodies, 10,000 sockets per replica.

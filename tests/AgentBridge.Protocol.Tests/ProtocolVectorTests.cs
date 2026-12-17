@@ -83,6 +83,38 @@ public class ProtocolVectorTests
     }
 
     [Fact]
+    public void Screen_proof_vectors_round_trip_through_the_roster_reader()
+    {
+        foreach (var (_, _, _, vector) in All("valid").Where(v => v.Record == nameof(RosterScreenProof)))
+        {
+            var json = JsonSerializer.SerializeToElement(vector["json"]);
+            var proof = RosterScreenProof.Read(json);
+            Assert.NotNull(proof);
+            Assert.Equal(vector["json"]!.Deserialize<RosterScreenProof>(ProtocolJson.Options), proof);
+            Assert.Equal(proof, RosterScreenProof.Read(JsonSerializer.SerializeToElement(proof, ProtocolJson.Options)));
+        }
+        foreach (var (_, _, _, vector) in All("refused").Where(v => v.Record == nameof(RosterScreenProof)))
+        {
+            Assert.Throws<InvalidDataException>(() => RosterScreenProof.Read(JsonSerializer.SerializeToElement(vector["json"])));
+        }
+    }
+
+    [Fact]
+    public void Session_health_vectors_round_trip_through_the_roster_reader()
+    {
+        foreach (var (_, _, _, vector) in All("valid").Where(v => v.Record == nameof(RosterSessionHealth)))
+        {
+            var health = RosterSessionHealth.Read(JsonSerializer.SerializeToElement(vector["json"]));
+            Assert.Equal(vector["json"]!.Deserialize<RosterSessionHealth>(ProtocolJson.Options), health);
+            Assert.Equal(health, RosterSessionHealth.Read(JsonSerializer.SerializeToElement(health, ProtocolJson.Options)));
+        }
+        foreach (var (_, _, _, vector) in All("refused").Where(v => v.Record == nameof(RosterSessionHealth)))
+        {
+            Assert.Throws<InvalidDataException>(() => RosterSessionHealth.Read(JsonSerializer.SerializeToElement(vector["json"])));
+        }
+    }
+
+    [Fact]
     public void Every_record_the_protocol_defines_has_valid_vectors()
     {
         var covered = Names.SelectMany(f => VectorFiles.Read(f)["records"]!.AsObject()
@@ -94,6 +126,17 @@ public class ProtocolVectorTests
 
         var missing = records.Where(r => !covered.Contains(r)).ToList();
         Assert.True(missing.Count == 0, $"no valid vectors for {string.Join(", ", missing)}: add them to {ProtocolVectors.Generator}");
+    }
+
+    [Theory]
+    [InlineData(nameof(ShowWindowRequest))]
+    [InlineData(nameof(ShowWindowResult))]
+    public void Show_window_records_have_valid_and_refused_vectors(string record)
+    {
+        var entry = VectorFiles.Read("sessions.json")["records"]![record];
+        Assert.NotNull(entry);
+        Assert.NotEmpty(entry["valid"]!.AsArray());
+        Assert.NotEmpty(entry["refused"]!.AsArray());
     }
 
     [Fact]

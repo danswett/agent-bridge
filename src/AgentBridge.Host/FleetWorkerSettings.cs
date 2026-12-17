@@ -28,6 +28,7 @@ internal static class FleetWorkerSettings
         var path = Path.Combine(folder, HostSettings.FileName);
         try
         {
+            using var held = change is not null ? HostConfigFile.Lock(folder) : null;
             var text = File.ReadAllText(path);
             var (settings, problem) = HostSettings.Parse(text, path);
             if (problem is not null || settings.LaunchProblems.Count != 0)
@@ -56,11 +57,7 @@ internal static class FleetWorkerSettings
                 if (target is null) { entries[index] = target = new JsonObject { ["path"] = entry!.GetValue<string>() }; }
                 target["fleetWorkers"] = next;
                 var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                try
-                {
-                    File.WriteAllText(temp, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
-                    File.Move(temp, path, overwrite: true);
-                }
+                try { DurableText.Replace(temp, path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true })); }
                 finally { File.Delete(temp); }
                 log($"local pipe: {Op} changed workspace {index} from {current} to {next} by the local app");
                 current = next;

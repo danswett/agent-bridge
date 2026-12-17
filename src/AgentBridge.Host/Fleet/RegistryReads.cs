@@ -1,7 +1,9 @@
+using System.Runtime.CompilerServices;
+
 namespace AgentBridge.Host.Fleet;
 
-// Whether the caller of the current fleet read needs one that starts after its request (the send-time name fence
-// asks with `fresh: true`; docs/design/fleet-session-registry.md "One registry read for every local caller").
+// Whether the captured local view must match the latest stream and presence snapshots.
+// `fresh: true` refuses publication lag; it requests no new relay observation (docs/design/local-fleet-registry.md).
 // Flows with the async call, and is restored when the op returns.
 static class RegistryReads
 {
@@ -12,8 +14,19 @@ static class RegistryReads
     {
         var before = fresh.Value;
         fresh.Value = requested;
-        return new Restore(before);
+        return new Restore(() => fresh.Value = before);
     }
 
-    sealed class Restore(bool before) : IDisposable { public void Dispose() => fresh.Value = before; }
+    // Pin the first signed-in account before any connection gap; backoff retries cannot switch accounts.
+    static readonly AsyncLocal<StrongBox<string?>?> account = new();
+    public static StrongBox<string?>? LookupAccount => account.Value;
+
+    public static IDisposable PinAccount()
+    {
+        var before = account.Value;
+        account.Value = new();
+        return new Restore(() => account.Value = before);
+    }
+
+    sealed class Restore(Action undo) : IDisposable { public void Dispose() => undo(); }
 }

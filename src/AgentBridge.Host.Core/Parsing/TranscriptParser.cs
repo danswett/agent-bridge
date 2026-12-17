@@ -11,7 +11,30 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
 
     protected TimeProvider Time { get; } = time;
 
-    public virtual void Reset() => S.Reset();
+    TranscriptRecord? _record;
+    string? _mainText;
+    bool _completePrefix = true;
+    internal event Action<MainTextPublication>? MainTextPublished;
+
+    public virtual void Reset()
+    {
+        S.Reset();
+        _record = null;
+        _completePrefix = true;
+    }
+
+    void ILineSink.Record(TranscriptRecord record) => _record = record;
+
+    void ILineSink.ProvenanceLost() => LoseProvenance();
+
+    void LoseProvenance()
+    {
+        _completePrefix = false;
+        _record = null;
+        S.MainText = null;
+    }
+
+    protected void PublishMainText(string text) => _mainText = text;
 
     // Skimmed lines are outside the parsed window: only a few cheap facts are taken
     // from them (the first prompt, counts), and only lines a byte search says can carry
@@ -21,16 +44,18 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     // and Count checks the parsed type anyway.
     public void Skim(ReadOnlyMemory<byte> line)
     {
+        LoseProvenance();
         // Every turn mark (TurnMarks) is a skim marker, so a line that may start a turn is parsed.
         if (!SkimWants(line.Span)) { return; }
         using var doc = TryParse(line);
         if (doc is { RootElement.ValueKind: JsonValueKind.Object } d)
         {
             _line = line;
+            _lineAt = Json.Time(d.RootElement, "timestamp");
             try { Count(d.RootElement); }
             // A backstop: text that still can't be read costs this record, never the session.
             catch (InvalidOperationException) { Unreadable(line.Span); }
-            finally { _line = default; }
+            finally { _line = default; _lineAt = null; }
         }
         else { Unreadable(line.Span); }
     }
@@ -38,10 +63,16 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     // The line being read, for the id of a turn its record starts (TurnIds): history gives the
     // turn the same id from the same bytes.
     ReadOnlyMemory<byte> _line;
+    // And its own time, for when that turn started.
+    DateTimeOffset? _lineAt;
 
     // The id of the turn the record being read starts, for activity.turn.
     protected string? RecordId => _line.IsEmpty ? null : Conversation.TurnIds.Of(_line.Span);
-    protected void TurnStarts() => S.TurnId = RecordId;
+    protected void TurnStarts()
+    {
+        S.TurnId = RecordId;
+        S.TurnStartedAt = S.TurnId is null ? null : _lineAt;
+    }
 
     // What a record that may start a turn carries (Conversation.TurnMarks); null for an agent
     // without history.
@@ -56,17 +87,18 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         if (MayStartTurn(line)) { UnreadableTurn(); }
     }
 
-    protected virtual void UnreadableTurn() => S.TurnId = null;
+    protected virtual void UnreadableTurn() => (S.TurnId, S.TurnStartedAt) = (null, null);
 
     // A line longer than the tail reads, of which only its start was seen: as history decides
     // (HistoryReader.Examine), by that start alone.
-    void ILineSink.Dropped(ReadOnlySpan<byte> head) => Unreadable(head);
+    void ILineSink.Dropped(ReadOnlySpan<byte> head) { LoseProvenance(); Unreadable(head); }
 
     void ILineSink.Skipped()
     {
+        LoseProvenance();
         // The latest turn may have begun in the bytes never read: its id is not known, and the
         // last one the skim saw is not it.
-        S.TurnId = null;
+        (S.TurnId, S.TurnStartedAt) = (null, null);
         Skipped();
     }
 
@@ -81,9 +113,11 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
 
     public void Parse(ReadOnlyMemory<byte> line)
     {
+        _mainText = null;
         using var doc = TryParse(line);
         if (doc is not { RootElement.ValueKind: JsonValueKind.Object } d)
         {
+            LoseProvenance();
             Unreadable(line.Span);
             return;
         }
@@ -93,15 +127,27 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         // usage records and model internals are a fifth of a Copilot transcript, and
         // counting them sent an upsert for every one.
         _line = line;
+        _lineAt = at;
         bool visible;
         try { visible = Apply(d.RootElement, at); }
         catch (InvalidOperationException)
         {
+            _mainText = null;
+            LoseProvenance();
             Unreadable(line.Span);
             visible = true;
         }
-        finally { _line = default; }
+        finally { _line = default; _lineAt = null; }
         S.Observe(at, before, visible);
+        if (_mainText is { } text)
+        {
+            var record = _record is { } r ? r with { CompletePrefix = r.CompletePrefix && _completePrefix } : null;
+            var publication = new MainTextPublication(text, record);
+            S.MainText = publication;
+            MainTextPublished?.Invoke(publication);
+        }
+        _record = null;
+        _mainText = null;
     }
 
     // Whatever the skim took as still going may have ended in the bytes never read.

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
@@ -113,14 +114,20 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
 
     private protected LaunchService Launcher(LaunchConfig config, TimeSpan? wait = null, IWorktreeUsage? usage = null, Func<DateTime>? now = null, SessionTransfers? transfers = null, ISessionFetcher? fetcher = null, AttachmentStore? attachments = null, TimeSpan? readyWait = null, IAgentHaBridgeProbe? gate = null, TimeSpan? trustConfirm = null, TimeSpan? follow = null, IntakeState.AgentHomes? homes = null, ILaunchCredentials? credentials = null, ILaunchAccount? account = null, IDiagnosticsJournal? journal = null,
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
-        string? statusFolder = null, TimeSpan? rememberFor = null)
+        string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null,
+        Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null, Func<bool>? headlessOn = null, Func<bool>? agentsOn = null,
+        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<string, bool>? agentExcludedWorkspace = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
-        return new(discovery ?? source, gate ?? probe, screens, starter,         locator, new AgencyCatalog(agency, log: logged.Enqueue), new LaunchServiceOptions
+        return new(discovery ?? source, gate ?? probe, screens, starterOverride ?? starter, locator, new AgencyCatalog(agencyRunner ?? agency, log: logged.Enqueue), new LaunchServiceOptions
         {
             MachineName = machineName,
-            Time = clock,
+            CoordinatorRoles = coordinatorRoles is null ? null : () => coordinatorRoles,
+            AgentExcludedWorkspace = agentExcludedWorkspace,
+            AgentLaunchOn = agentLaunchCheck ?? (agentLaunchOn is null ? null : () => agentLaunchOn.Value),
+            AgentsOn = agentsOn,
+            Time = time ?? clock,
             CopilotHome = homes?.Copilot ?? f.CopilotHome,
             ClaudeHome = homes?.Claude ?? f.ClaudeHome,
             ClaudeConfigDirExplicit = homes?.ClaudeConfigDirExplicit,
@@ -137,7 +144,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             TrustFollowFor = follow ?? TimeSpan.FromMinutes(30),
             ExitGrace = TimeSpan.FromMilliseconds(100),
             // The fixture's folders are under temp, which is a system folder to a real launch.
-            IsSystemDirectory = _ => false,
+            IsSystemDirectory = systemDirectory ?? (_ => false),
             WorktreeUsage = usage,
             LocalNow = now ?? (() => DateTime.Now),
             Transfers = fetcher ?? transfers,
@@ -148,6 +155,14 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             Journal = journal,
             AgentWorktreeCheck = agentWorktreeCheck,
             AgentWorktreeRefusalAudit = agentWorktreeRefusalAudit,
+            FleetAdmission = () => new AgentBridge.Host.Delivery.Launch.FleetLimits(8, 6), // the host's defaults (#2770)
+            InboxReadAtLaunch = inboxRead,
+            HostProfile = hostProfile ?? "default",
+            RecordOwner = recordOwner,
+            Headless = headless,
+            HeadlessOn = headlessOn,
+            InputOwnership = inputOwnership,
+            CurrentWorkspaces = currentWorkspaces,
         }, log: Log, attachments: attachments, credentials: credentials, account: account);
     }
 
@@ -169,7 +184,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         return response.GetProperty("result");
     }
 
-    private protected sealed record Outcome(string Outcome_, string? Reason, string? Session, JsonElement Launched);
+    private protected sealed record Outcome(string Outcome_, string? Reason, string? Session, JsonElement Launched, string? Code = null);
 
     private protected static async Task<Outcome> LaunchAsync(SecureChannel ch, object? settings = null, string? request = null)
     {
@@ -177,7 +192,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         data["request"] = request ?? Guid.NewGuid().ToString();
         var r = await RequestAsync(ch, LaunchProtocol.Launch, data);
         string? S(string name) => r.TryGetProperty(name, out var v) ? v.GetString() : null;
-        return new Outcome(S("outcome")!, S("reason"), S("session"), r.TryGetProperty("launched", out var l) ? l.Clone() : default);
+        return new Outcome(S("outcome")!, S("reason"), S("session"), r.TryGetProperty("launched", out var l) ? l.Clone() : default, S("code"));
     }
 
     private protected static async Task<string[]> CapabilitiesAsync(SecureChannel ch) =>
@@ -187,6 +202,26 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
 [Trait("Category", "Network")]
 public sealed partial class LaunchFlowTests : LaunchFlowFixture
 {
+    [Fact]
+    public async Task A_stalled_console_handshake_does_not_hold_discovery_or_existing_session_state()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        var launcher = Launcher(Config(), wait: TimeSpan.FromMilliseconds(100));
+        starter.BeforeStart = () =>
+        {
+            Assert.True(Task.Run(() =>
+            {
+                Assert.Empty(launcher.LaunchedProcesses());
+                Assert.Empty(launcher.PendingCopilotLaunches());
+                Assert.Empty(launcher.PendingCodexLaunches());
+                Assert.Null(launcher.HeldForReply("existing"));
+            }).Wait(Patience));
+        };
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "claude", Workspace = "App" }, "phone");
+        Assert.NotEqual(LaunchOutcome.Failed, result.Outcome);
+        Assert.Single(starter.Specs);
+    }
+
     [Theory]
     [InlineData("copilot")]
     [InlineData("agency")]
@@ -219,7 +254,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     sealed class RecordedCredentials : ILaunchCredentials
     {
         public readonly List<string> Calls = [];
-        public string? Prepare(string session, string launchId) { Calls.Add($"prepare {session} {launchId}"); return "tok-" + launchId; }
+        public string? Prepare(string session, string launchId, int depth) { Calls.Add($"prepare {session} {launchId}"); return "tok-" + launchId; }
         public void Bind(string launchId, int processId, DateTimeOffset startedAt) => Calls.Add($"bind {launchId} {processId}");
         public void Abandon(string launchId) => Calls.Add($"abandon {launchId}");
     }
@@ -349,6 +384,18 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     }
 
     [Fact]
+    public async Task A_worker_for_any_role_keeps_the_slipgates_messaging_server_so_it_can_send_and_reply()
+    {
+        OwnerMcp("alpha", "slipgates");
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App", Role = "default" };
+
+        await Launcher(Config(c => c with { WorkerMcp = new Dictionary<string, IReadOnlyList<string>> { ["default"] = [] } })).LaunchAsync(request, "phone");
+
+        var args = Assert.Single(starter.Specs).Arguments;
+        Assert.Equal(["alpha"], Denied(args));
+    }
+
+    [Fact]
     public async Task A_launch_without_a_role_keeps_the_owner_s_MCP_servers()
     {
         OwnerMcp("alpha");
@@ -408,6 +455,28 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
 
         Assert.Empty(account.Asked);
         Assert.DoesNotContain("COPILOT_GITHUB_TOKEN", Assert.Single(starter.Specs).Environment!.Keys);
+    }
+
+    // Owner P0, Dec 13 19:33: a profile is not an account. Agency wraps the Copilot CLI, so it is checked against and handed the
+    // same configured account as copilot, whatever profile is chosen, and a wrong account refuses it too.
+    [Fact]
+    public async Task An_Agency_launch_gets_the_configured_Copilot_account_whatever_its_profile()
+    {
+        locator.Installed["agency"] = @"C:\fake\agency.exe";
+        agency.Profiles = "Profiles:\n  fleet-base\n    MCPs: none\n";
+        var account = new FakeAccount(LaunchAccount.Allowed("fake-pat-1518"));
+
+        var result = await Launcher(Config(c => c with { CopilotAccount = "octo-pat" }), account: account).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "agency", Workspace = "App", Profile = "fleet-base" }, "phone");
+
+        Assert.NotEqual(LaunchOutcome.Refused, result.Outcome);
+
+        Assert.Equal(["octo-pat"], account.Asked);
+        Assert.Equal("fake-pat-1518", Assert.Single(starter.Specs).Environment!["COPILOT_GITHUB_TOKEN"]);
+
+        var wrong = new FakeAccount(LaunchAccount.Refuse("COPILOT_GITHUB_TOKEN belongs to someone-else"));
+        var refused = await Launcher(Config(), account: wrong).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "agency", Workspace = "App" }, "phone");
+        Assert.Equal(LaunchOutcome.Refused, refused.Outcome);
+        Assert.Single(starter.Specs);
     }
 
     [Fact]
@@ -572,6 +641,36 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.NotNull(source.Get(o.Session!));
         Assert.Equal(("copilot", "API", api, "ask"), (o.Launched.GetProperty("agent").GetString(), o.Launched.GetProperty("workspace").GetString(), o.Launched.GetProperty("cwd").GetString(), o.Launched.GetProperty("permissions").GetString()));
         Assert.Empty(screens.Typed);
+    }
+
+    // 2026-12-10: Copilot started in ~/repos listed every repository's AGENTS.md and CLAUDE.md, and
+    // with about 2,200 of them every turn of every new session failed for want of context.
+    [Fact]
+    public async Task A_copilot_session_launched_into_a_folder_of_repositories_starts_in_an_empty_folder_inside_it_and_resumes_there()
+    {
+        Directory.CreateDirectory(Path.Combine(api, "one", ".git"));
+        Directory.CreateDirectory(Path.Combine(app, ".git"));
+        Directory.CreateDirectory(Path.Combine(app, "vendored", ".git"));
+        var ch = await OpenAsync();
+
+        var o = await LaunchAsync(ch, new { agent = "copilot", workspace = "API", prompt = "hello" });
+
+        var start = Path.Combine(api, ".agent-bridge-workspace");
+        Assert.Equal(("started", start), (o.Outcome_, starter.Specs[0].WorkingDirectory));
+        Assert.Equal(("API", start), (o.Launched.GetProperty("workspace").GetString(), o.Launched.GetProperty("cwd").GetString()));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(start));
+        // A workspace that is itself a repository starts in itself, whatever it holds.
+        Assert.Equal("started", (await LaunchAsync(ch, new { agent = "copilot", workspace = "App", prompt = "hello" })).Outcome_);
+        Assert.Equal(app, starter.Specs[1].WorkingDirectory);
+
+        const string Id = "77777777-7777-4777-8777-777777777777";
+        Resumable(Id, start, "Started in the start folder");
+        Serve(Config());
+        var resumable = (await RequestAsync(ch, LaunchProtocol.Options, new { })).GetProperty("resumable").EnumerateArray()
+            .Single(r => r.GetProperty("id").GetString() == Id);
+        Assert.Equal("API", resumable.GetProperty("workspace").GetString());
+        Assert.Equal("started", (await LaunchAsync(ch, new { resume = Id })).Outcome_);
+        Assert.Equal(start, starter.Specs[2].WorkingDirectory);
     }
 
     // #780: the host's restore record keeps what a launch started a session with, so restoring it
@@ -815,6 +914,119 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Empty(screens.Typed);
     }
 
+    // Session c77c98a8 (Dec 12): a Copilot window first seen ready only after ReadyWait was still drawing its start, and a reply typed at
+    // that moment was cut partway by the next redraw and left in the box, holding every later message. Replies to such a launch wait
+    // LateReadySettle after it shows ready; nothing is typed meanwhile.
+    [Fact]
+    public async Task A_reply_waits_for_a_Copilot_window_seen_ready_late_to_settle()
+    {
+        screens.Rows = null;
+        var launcher = Launcher(Config(), readyWait: TimeSpan.FromMilliseconds(50));
+        var o = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture");
+        Assert.Equal(LaunchOutcome.Unconfirmed, o.Outcome);
+        var id = o.Session!;
+        await WaitWhileClockRunsAsync(() => Task.FromResult(logged.Any(l => l.Contains("but its window was not seen ready within", StringComparison.Ordinal))));
+        screens.Rows = CopilotReady;
+        await WaitWhileClockRunsAsync(() => Task.FromResult(logged.Any(l => l.Contains($"registered as session {id[..8]} after", StringComparison.Ordinal))));
+        clock.Freeze();
+
+        Assert.Equal(FirstReplyWords.StillStarting("Copilot", false), launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(9));
+        Assert.NotNull(launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Null(launcher.HeldForReply(id));
+        Assert.Empty(screens.Typed);
+    }
+
+    // Session c1ed40b3 (Dec 12): a Copilot window never seen ready released its hold the moment its first turn showed in the
+    // transcript, and the reply typed into that turn was never recorded. With no question seen, that release settles too.
+    [Fact]
+    public async Task A_reply_waits_to_settle_when_a_never_seen_ready_Copilot_first_shows_a_turn()
+    {
+        screens.Rows = null;
+        var launcher = Launcher(Config(), readyWait: TimeSpan.FromMilliseconds(50));
+        var o = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture");
+        Assert.Equal(LaunchOutcome.Unconfirmed, o.Outcome);
+        var id = o.Session!;
+        await WaitWhileClockRunsAsync(() => Task.FromResult(logged.Any(l => l.Contains("but its window was not seen ready within", StringComparison.Ordinal))));
+        Fixture.Append(Path.Combine(f.CopilotHome, "session-state", id, "events.jsonl"),
+            Copilot.User("the launch prompt", 1).Replace(Copilot.At(1), DateTimeOffset.UtcNow.ToString("O")), Copilot.TurnStart(2));
+        await source.RefreshAsync();
+        clock.Freeze();
+
+        Assert.Equal(FirstReplyWords.StillStarting("Copilot", false), launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(9));
+        Assert.NotNull(launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Null(launcher.HeldForReply(id));
+        Assert.Empty(screens.Typed);
+    }
+
+    // #7036 review P1: every overlapping look while the first turn releases the hold (pending removed, status published) still
+    // finds it held: the settle replaces the pending hold in the same lock, and a look that loses the release reads it again.
+    [Fact]
+    public async Task An_overlapping_look_never_finds_a_never_seen_ready_launch_unheld_while_its_first_turn_releases_it()
+    {
+        screens.Rows = null;
+        var peek = new PeekClock(clock);
+        var launcher = Launcher(Config(), readyWait: TimeSpan.FromMilliseconds(50), time: peek);
+        var o = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture");
+        var id = o.Session!;
+        await WaitWhileClockRunsAsync(() => Task.FromResult(logged.Any(l => l.Contains("but its window was not seen ready within", StringComparison.Ordinal))));
+        Fixture.Append(Path.Combine(f.CopilotHome, "session-state", id, "events.jsonl"),
+            Copilot.User("the launch prompt", 1).Replace(Copilot.At(1), DateTimeOffset.UtcNow.ToString("O")), Copilot.TurnStart(2));
+        await source.RefreshAsync();
+        clock.Freeze();
+        List<string?> seen = [];
+        peek.Arm(() => seen.Add(launcher.HeldForReply(id)));
+        var released = launcher.HeldForReply(id);
+        peek.Arm(null);
+        Assert.NotEmpty(seen);
+        Assert.All(seen.Append(released), hold => Assert.Equal(FirstReplyWords.StillStarting("Copilot", false), hold));
+        Assert.Empty(screens.Typed);
+    }
+
+    // #7036 review P2: the same settle once following has ended unready (neverReady); a startup question's contrast is
+    // A_reply_stays_held_after_following_ends_unready_until_a_turn_runs_at_the_machine, which still releases at once.
+    [Fact]
+    public async Task A_never_seen_ready_launch_settles_when_its_first_turn_shows_after_following_ended()
+    {
+        screens.Rows = null;
+        var launcher = Launcher(Config(), readyWait: TimeSpan.FromMilliseconds(50), follow: TimeSpan.FromSeconds(1));
+        var id = (await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture")).Session!;
+        await WaitWhileClockRunsAsync(() => Task.FromResult(logged.Any(l => l.Contains("wait for its own transcript activity", StringComparison.Ordinal))));
+        Assert.Equal(FirstReplyWords.NotSeenReady("Copilot"), launcher.HeldForReply(id));
+        Fixture.Append(Path.Combine(f.CopilotHome, "session-state", id, "events.jsonl"),
+            Copilot.User("the launch prompt", 1).Replace(Copilot.At(1), DateTimeOffset.UtcNow.ToString("O")), Copilot.TurnStart(2));
+        await source.RefreshAsync();
+        clock.Freeze();
+        Assert.Equal(FirstReplyWords.StillStarting("Copilot", false), launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(9));
+        Assert.NotNull(launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Null(launcher.HeldForReply(id));
+        Assert.Empty(screens.Typed);
+    }
+
+    // Runs Look, not nested, each time the launch service reads the time on the arming thread (never the follower's): a
+    // deterministic overlapping caller at every step of the release.
+    sealed class PeekClock(TimeProvider inner) : TimeProvider
+    {
+        Action? look;
+        int thread;
+        bool looking;
+        public void Arm(Action? action) { (look, thread) = (action, Environment.CurrentManagedThreadId); }
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (look is { } l && Environment.CurrentManagedThreadId == thread && !looking) { looking = true; try { l(); } finally { looking = false; } }
+            return inner.GetUtcNow();
+        }
+        public override long GetTimestamp() => inner.GetTimestamp();
+        public override long TimestampFrequency => inner.TimestampFrequency;
+        public override TimeZoneInfo LocalTimeZone => inner.LocalTimeZone;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) => inner.CreateTimer(callback, state, dueTime, period);
+    }
+
     // A launch answered Unconfirmed (its window at folder trust) whose window is then seen ready while it
     // is still followed says so, once, for the restore record to count and show it restored then (#780).
     [Fact]
@@ -931,32 +1143,6 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Equal("started", o.Outcome_);
         Assert.Equal(("claude-opus-5.5", "low", "long_context"), (o.Launched.GetProperty("model").GetString(), o.Launched.GetProperty("effort").GetString(), o.Launched.GetProperty("context").GetString()));
         Assert.Equal(["--session-id", o.Session!, "--banner", "--model", "claude-opus-5.5", "--reasoning-effort", "low", "--context", "long_context"], starter.Specs[0].Arguments);
-    }
-
-    [Fact]
-    public async Task Launch_options_answer_without_waiting_for_a_slow_sessions_scan_and_the_finished_scan_shows_on_the_next_ask()
-    {
-        locator.Installed["agency"] = @"C:\fake\agency.exe";
-        using var release = new ManualResetEventSlim();
-        agency.OnSessions = () => release.Wait(TimeSpan.FromSeconds(15));
-        var ch = await OpenAsync();
-
-        var first = await RequestAsync(ch, LaunchProtocol.Options, new { });
-
-        Assert.True(first.GetProperty("resumablePending").GetBoolean());
-        Assert.Equal("agency", first.GetProperty("agents")[0].GetProperty("id").GetString());
-        Assert.Contains(logged, l => l.StartsWith("launch.options: lookup ") && l.Contains("scan still running"));
-
-        release.Set();
-        JsonElement later = default;
-        for (var i = 0; i < 100; i++)
-        {
-            later = await RequestAsync(ch, LaunchProtocol.Options, new { });
-            if (!later.TryGetProperty("resumablePending", out _)) { break; }
-            await Task.Delay(100);
-        }
-        Assert.False(later.TryGetProperty("resumablePending", out _));
-        Assert.Contains(logged, l => l.StartsWith("launch.options: sessions scan found 0 in "));
     }
 
     [Fact]
@@ -1088,15 +1274,135 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     [Fact]
     public async Task A_Copilot_that_registers_but_whose_window_is_never_seen_ready_is_unconfirmed_and_still_named()
     {
+        var quietTime = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        await using var polling = new PollClock(frozen: true, activityTime: quietTime);
+        polling.Run();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        starter.Registers = false;
+        screens.Reading = () => { reading.TrySetResult(); return release.Task; };
         screens.Rows = null;
-        Serve(Config(), readyWait: TimeSpan.FromMilliseconds(300));
+        var launcher = Launcher(Config(), readyWait: TimeSpan.FromMilliseconds(300), time: polling);
+        launcher.SessionStarted += (_, _) => registered.TrySetResult();
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"), launcher: launcher).HandleAsync;
         var ch = await OpenAsync();
 
-        var o = await LaunchAsync(ch, new { workspace = "App" });
+        Outcome o;
+        try
+        {
+            var launch = LaunchAsync(ch, new { workspace = "App" });
+            await reading.Task.WaitAsync(Patience);
+            Assert.False(launch.IsCompleted);
+            starter.Register(Assert.Single(starter.Specs));
+            await source.RefreshAsync();
+            release.TrySetResult();
+            await registered.Task.WaitAsync(Patience);
+
+            // Discovery and the first registered poll must finish before a quiet window can
+            // expire the registration budget; the clock's quiet time is not wall time.
+            quietTime.Advance(TimeSpan.FromMilliseconds(201));
+            o = await launch.WaitAsync(Patience);
+        }
+        finally { release.TrySetResult(); }
 
         Assert.Equal(("unconfirmed", "Copilot started in App, but its window was not seen ready, so whether it is waiting on a question there is not known; check its window"), Pair(o));
+        Assert.Equal("target-not-ready", o.Code);
         Assert.Equal(starter.Specs[0].Arguments[1], o.Session);
         Assert.Empty(screens.Typed);
+    }
+
+    [Fact]
+    public async Task Unconfirmed_launch_logs_exact_counters()
+    {
+        screens.Unreadable = _ => screens.Reads == 4;
+        var line = await UnconfirmedLogAsync([["working"], ["working"], ["working"], null, null]);
+
+        Assert.Equal("launch unconfirmed: reads=5 unreadable=2 lastReadAgeMs=15000 everReady=False footer=False inputBox=False", line);
+    }
+
+    [Fact]
+    public async Task Unconfirmed_launch_without_a_readable_screen_logs_an_invariant_age()
+    {
+        var previous = CultureInfo.CurrentCulture;
+        var culture = (CultureInfo)CultureInfo.InvariantCulture.Clone();
+        culture.NumberFormat.NegativeSign = "\u2212";
+        try
+        {
+            CultureInfo.CurrentCulture = culture;
+            var line = await UnconfirmedLogAsync([null, null, null, null]);
+
+            Assert.Equal("launch unconfirmed: reads=4 unreadable=4 lastReadAgeMs=-1 everReady=False footer=False inputBox=False", line);
+        }
+        finally { CultureInfo.CurrentCulture = previous; }
+    }
+
+    [Fact]
+    public async Task The_log_distinguishes_a_footer_seen_on_a_later_row()
+    {
+        var line = await UnconfirmedLogAsync([["", "", "", "", "", "", "", "  footer / commands "], null, null, null, null]);
+
+        Assert.Equal("launch unconfirmed: reads=5 unreadable=4 lastReadAgeMs=20000 everReady=True footer=True inputBox=False", line);
+    }
+
+    [Fact]
+    public async Task The_log_distinguishes_an_input_box_seen_on_later_adjacent_rows()
+    {
+        var line = await UnconfirmedLogAsync([["", "", "", "", "", "", "", "  \u257B", "  \u2503"], null, null, null, null]);
+
+        Assert.EndsWith("everReady=True footer=False inputBox=True", line);
+    }
+
+    [Fact]
+    public async Task Ready_seen_then_lost_logs_everReady_true()
+    {
+        var line = await UnconfirmedLogAsync([CopilotReady, ["\u257B", "not adjacent", "\u2503"], null, null, null]);
+
+        Assert.EndsWith("everReady=True footer=False inputBox=False", line);
+    }
+
+    [Fact]
+    public async Task The_log_line_contains_no_screen_text()
+    {
+        const string sentinel = "private-screen-sentinel-6239";
+        await UnconfirmedLogAsync([[sentinel], [sentinel], [sentinel], null, null]);
+
+        Assert.DoesNotContain(logged, line => line.Contains(sentinel, StringComparison.Ordinal));
+    }
+
+    async Task<string> UnconfirmedLogAsync(IReadOnlyList<string>?[] frames)
+    {
+        var time = new LaunchLogClock();
+        screens.Screen = () => new ConsoleScreen(frames.ElementAtOrDefault(screens.Reads - 1), null);
+        var launcher = Launcher(Config(), wait: TimeSpan.FromMinutes(1), readyWait: TimeSpan.FromSeconds(20),
+            follow: TimeSpan.FromSeconds(20), time: time);
+        var launch = launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Workspace = "App" }, "phone");
+
+        for (var i = 0; i < 4; i++) { await time.TickAsync(); }
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await launch.WaitAsync(Patience)).Outcome);
+        await WaitForLogAsync("stopped watching");
+        Assert.Empty(screens.Typed);
+        return Assert.Single(logged, line => line.StartsWith("launch unconfirmed:", StringComparison.Ordinal));
+    }
+
+    sealed class LaunchLogClock : TimeProvider
+    {
+        readonly Microsoft.Extensions.Time.Testing.FakeTimeProvider time = new(DateTimeOffset.UtcNow);
+        readonly SemaphoreSlim polls = new(0);
+
+        public override DateTimeOffset GetUtcNow() => time.GetUtcNow();
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = time.CreateTimer(callback, state, dueTime, period);
+            if (dueTime == TimeSpan.FromMilliseconds(25)) { polls.Release(); }
+            return timer;
+        }
+
+        public async Task TickAsync()
+        {
+            Assert.True(await polls.WaitAsync(Patience), "the launch never armed its next poll");
+            time.Advance(TimeSpan.FromSeconds(5));
+        }
     }
 
     // #780: registered is started, as far as the restore record goes, whether or not its window is
@@ -1130,6 +1436,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var o = await LaunchAsync(ch, new { workspace = "App" });
 
         Assert.Equal(("unconfirmed", "Copilot started in App, but its window was not seen ready, so whether it is waiting on a question there is not known; check its window"), Pair(o));
+        Assert.Equal("target-not-ready", o.Code);
     }
 
     [Fact]
@@ -1200,6 +1507,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var o = await LaunchAsync(ch, new { prompt = "go" });
         Assert.Equal("unconfirmed", o.Outcome_);
         Assert.Contains("had not appeared after 0 s", o.Reason);
+        Assert.Equal("target-not-registered", o.Code);
         Assert.Equal(starter.Specs[0].Arguments[1], o.Session);
     }
 
@@ -1220,6 +1528,102 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         // Live now: not on the list, and not resumed on top of itself.
         Assert.Equal(("refused", "that session is already running; two agents on one session would corrupt it"), Pair(await LaunchAsync(ch, new { resume = Id })));
         Assert.Single(starter.Specs);
+    }
+
+    // Owner (Dec 15, Phase 1): an agent's ungranted fleet launch reopens a stored session in its own folder, as a person's resume does (no fresh
+    // worktree is asked for); one that is live is refused, saying so.
+    [Fact]
+    public async Task An_agents_fleet_launch_resumes_a_stored_session_in_place_and_never_a_live_one()
+    {
+        const string Id = "57575757-5757-4575-8575-575757575757";
+        Resumable(Id, app, "Ship the release");
+        var launcher = Launcher(Config());
+        LaunchRequest Resume() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" };
+        var started = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Started, Id), (started.Outcome, started.Session));
+        Assert.Equal((app, Id), (starter.Specs[0].WorkingDirectory, starter.Specs[0].Arguments[1]));
+        var again = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Refused, "that session is already running; two agents on one session would corrupt it"), (again.Outcome, again.Reason));
+        Assert.Single(starter.Specs);
+    }
+
+    // Self-review (Dec 15): an agent's resume still honours the person's agent workspace exclusions, for the workspace its folder is in.
+    [Fact]
+    public async Task An_agents_resume_into_a_workspace_excluded_for_agents_is_refused_scope()
+    {
+        const string Id = "58585858-5858-4585-8585-585858585858";
+        Resumable(Id, app, "Ship the release");
+        var launcher = Launcher(Config(), agentExcludedWorkspace: _ => true);
+        var refused = await launcher.LaunchWorkerAuditedAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" },
+            "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Refused, "scope"), (refused.Outcome, refused.Reason));
+        Assert.Empty(starter.Specs);
+    }
+
+    // Self-review (Dec 15): a resume names no workspace, so its folder's approval is asked again at dispatch; one removed while it waited starts nothing.
+    [Fact]
+    public async Task An_agents_resume_whose_workspace_is_removed_before_dispatch_is_refused()
+    {
+        const string Id = "59595959-5959-4595-8595-595959595959";
+        Resumable(Id, app, "Ship the release");
+        var workspaces = Config().Workspaces;
+        var removed = false;
+        var launcher = Launcher(Config(), currentWorkspaces: () => removed ? [] : workspaces);
+        var refused = await launcher.LaunchWorkerAuditedAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" },
+            "agent:worker", _ => _ => { }, () => { removed = true; return null; });
+        Assert.Equal((LaunchOutcome.Refused, "workspace"), (refused.Outcome, refused.Reason));
+        Assert.Empty(starter.Specs);
+    }
+
+    // Self-review (Dec 15): an agent's resume is audited (intent before start, terminal on registration) and fails closed as its new launch does.
+    [Fact]
+    public async Task An_agents_resume_is_audited_and_an_unwritable_audit_starts_nothing()
+    {
+        const string Id = "60606060-6060-4606-8606-606060606060";
+        Resumable(Id, app, "Ship the release");
+        var launcher = Launcher(Config());
+        LaunchRequest Resume() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" };
+        var refused = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => null, () => null);
+        Assert.Equal((LaunchOutcome.Refused, "the launch audit could not be written durably"), (refused.Outcome, refused.Reason));
+        Assert.Empty(starter.Specs);
+        var intents = 0;
+        var started = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => { intents++; return _ => { }; }, () => null);
+        Assert.Equal((LaunchOutcome.Started, 1), (started.Outcome, intents));
+    }
+
+    // Self-review (Dec 15): a fleet worker an agent resumes in place stays a fleet worker (its earlier records superseded); a session a person
+    // ever launched keeps that history and is never taken over.
+    [Theory]
+    [InlineData("fleet", true)]
+    [InlineData(null, false)]
+    public async Task An_agents_resume_of_a_fleet_worker_keeps_it_a_fleet_worker_and_never_takes_over_a_persons(string? earlier, bool fleetWorker)
+    {
+        Resumable(FleetId, app, "A builder");
+        Earlier(earlier);
+        var launcher = Launcher(Config());
+        var started = await launcher.LaunchWorkerAuditedAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = FleetId, Permissions = "ask" },
+            "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Started, FleetId), (started.Outcome, started.Session));
+        Assert.Equal(fleetWorker, launcher.IsFleetWorker(FleetId, source.ProcessOf(FleetId)));
+    }
+
+    [Fact]
+    public async Task An_inbox_owned_session_is_not_resumed_into_a_console()
+    {
+        // inbox-contract §9: its keeper may still hold it; a console agent on the same transcript would be a second writer.
+        const string Id = "56565656-5656-4565-8565-565656565656";
+        Resumable(Id, app, "Ship the release");
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"),
+            launcher: Launcher(Config(), inputOwnership: new OwnedByInbox(Id))).HandleAsync;
+        var ch = await OpenAsync();
+
+        Assert.Equal(("refused", IInputOwnership.ConsoleRetired), Pair(await LaunchAsync(ch, new { resume = Id, prompt = "carry on" })));
+        Assert.Empty(starter.Specs);
+    }
+
+    sealed class OwnedByInbox(string id) : IInputOwnership
+    {
+        public bool InboxOwns(string sessionId) => sessionId == id;
     }
 
     [Fact]
@@ -1246,6 +1650,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Serve(Config(c => c with { Workspaces = [new("API", api, true)] }));
         var refused = await LaunchAsync(ch, new { prompt = "go" });
         Assert.StartsWith("Launch refused: requested isolation failed. Cannot establish the repository for isolation", refused.Reason);
+        Assert.Equal("workspace", refused.Code);
         Assert.Single(starter.Specs);
     }
 
@@ -1544,35 +1949,6 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Contains("an unrecognised codex process (pid 970)", o.Reason);
         Assert.Empty(starter.Specs);
     }
-
-    [Fact]
-    public async Task A_session_found_and_its_hold_cleared_while_the_options_are_gathered_is_not_offered_for_resume()
-    {
-        const string Id = "99999999-9999-4999-8999-999999999999";
-        Resumable(Id, app, "Ship it");
-        locator.Installed["agency"] = @"C:\fake\agency.exe";
-        // A Copilot nothing accounts for yet: that very session, about to be seen.
-        f.Processes.Run(AgentKind.Copilot, 950, "copilot", DateTimeOffset.UtcNow);
-        await source.RefreshAsync();
-        Assert.NotNull(source.Held);
-        agency.OnSessions = () =>
-        {
-            File.WriteAllText(Path.Combine(f.CopilotHome, "session-state", Id, "inuse.950.lock"), "");
-            source.RefreshAsync().GetAwaiter().GetResult();
-        };
-        var ch = await OpenAsync();
-
-        var options = await RequestAsync(ch, LaunchProtocol.Options, new { });
-        for (var i = 0; i < 100 && options.TryGetProperty("resumablePending", out _); i++)
-        {
-            await Task.Delay(50);
-            options = await RequestAsync(ch, LaunchProtocol.Options, new { });
-        }
-
-        Assert.Null(source.Held);
-        Assert.Equal(Id, Assert.Single(source.Snapshot()).Id);
-        Assert.DoesNotContain(options.GetProperty("resumable").EnumerateArray(), r => r.GetProperty("id").GetString() == Id);
-    }
 }
 
 public abstract partial class LaunchFlowFixture
@@ -1688,10 +2064,11 @@ public abstract partial class LaunchFlowFixture
         public readonly List<KeyPlan> Plans = [];
         public int Reads;
         public readonly List<(int Process, DateTimeOffset Created, int Columns)> Sizes = [];
+        public Func<Task<ConsoleWidth>>? Size;
         public Task<ConsoleWidth> SizeForLaunchAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default)
         {
             lock (Sizes) { Sizes.Add((processId, createdAt, columns)); }
-            return Task.FromResult(new ConsoleWidth(columns, null, false));
+            return Size?.Invoke() ?? Task.FromResult(new ConsoleWidth(columns, null, false));
         }
         // What the agent does with keys that reached it (a folder-trust answer).
         public Action<KeyPlan>? OnTyped;
@@ -1723,11 +2100,13 @@ public abstract partial class LaunchFlowFixture
 
         // A window that cannot be read: one whose process has gone.
         public Func<int, bool>? Unreadable;
+        public Func<ConsoleScreen>? Screen;
 
         public async Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
         {
             Interlocked.Increment(ref Reads);
             if (Unreadable?.Invoke(processId) == true) { throw new IOException($"no console for pid {processId}"); }
+            if (Screen is { } screen) { return screen(); }
             // The window as it is when the read begins, returned once the read is done.
             var rows = Rows ?? [];
             if (Reading is { } reading) { await reading(); }
@@ -1742,8 +2121,9 @@ public abstract partial class LaunchFlowFixture
     {
         public readonly Dictionary<string, string> Installed = [];
         public string? PathEnvironment;
+        public Action? Finding;
 
-        public string? Find(Launcher launcher, AgentConfig config) => Installed.GetValueOrDefault(launcher.Id);
+        public string? Find(Launcher launcher, AgentConfig config) { Finding?.Invoke(); return Installed.GetValueOrDefault(launcher.Id); }
         public string? ChildPath() => PathEnvironment;
     }
 
@@ -1768,11 +2148,14 @@ public abstract partial class LaunchFlowFixture
     {
         public readonly List<StartSpec> Specs = [];
         public string? Unavailable_;
+        public Func<string>? ConsoleRuntime;
         public volatile bool Registers = true;
         public bool ExitsAtOnce;
         // Starting the agent fails with this.
         public Exception? Throws;
         public Action? BeforeStart;
+        public Action<StartSpec>? Connecting;
+        public Action<Started>? AfterStart;
         // The launcher hands its session to a process of its own (its pid + 3000) and exits.
         public bool HandsOn;
         public readonly string CodexId = "66666666-6666-4666-8666-666666666666";
@@ -1783,7 +2166,15 @@ public abstract partial class LaunchFlowFixture
 
         public string? Unavailable() => Unavailable_;
 
-        public string? CommandLine(StartSpec spec, out string? problem) => WindowsCommandLine.For(spec.Executable, spec.Arguments, out problem)?.CommandLine;
+        public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "fixture-pipe", false, out problem, ConsoleRuntime is null ? null : new SessionJobCaps(), ConsoleRuntime)?.Console.CommandLine;
+
+        public async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
+        {
+            Connecting?.Invoke(spec);
+            creation?.Wait();
+            try { if (await spec.LapsedAsync(CancellationToken.None) is { } lapsed) { throw new StartLapsedException(lapsed); } var started = Start(spec); register(started); return started; }
+            finally { creation?.Release(); }
+        }
 
         public Started Start(StartSpec spec)
         {
@@ -1792,7 +2183,9 @@ public abstract partial class LaunchFlowFixture
             int pid;
             lock (Specs) { Specs.Add(spec); pid = ++next; Pids.Add(pid); if (!ExitsAtOnce) { running.Add(pid); } if (HandsOn) { running.Add(pid + 3000); } }
             if (Registers) { Register(spec, HandsOn ? pid + 3000 : pid); }
-            return new Started(pid, DateTimeOffset.UtcNow);
+            var started = new Started(pid, DateTimeOffset.UtcNow);
+            AfterStart?.Invoke(started);
+            return started;
         }
 
         public bool Running(Started started)
@@ -1842,7 +2235,7 @@ public abstract partial class LaunchFlowFixture
             f.Processes.Run(AgentKind.Codex, pid, "codex", DateTimeOffset.UtcNow);
         }
 
-        void Register(StartSpec spec, int pid)
+        public void Register(StartSpec spec, int pid)
         {
             if (spec.Executable.EndsWith("codex.cmd", StringComparison.Ordinal))
             {

@@ -28,6 +28,16 @@ public sealed partial class SessionRow : UserControl
     // Loaded and Unloaded can come in either order when a control is moved, so Unloaded counts only
     // once the control is no longer loaded.
     bool attached;
+    bool listVisible;
+    internal bool ListVisible
+    {
+        get => listVisible;
+        set { listVisible = value; SyncQueueVisibility(); }
+    }
+    void SyncQueueVisibility()
+    {
+        if (Card is { } card) { card.Queue.SetRailVisible(this, attached && listVisible); }
+    }
 
     public SessionRow()
     {
@@ -47,12 +57,21 @@ public sealed partial class SessionRow : UserControl
     public static FontWeight Weight(bool unread) => unread ? FontWeights.SemiBold : FontWeights.Normal;
     public static string Separator(string? place) => string.IsNullOrEmpty(place) ? "" : " · ";
     // This face's tabular figures widen hyphens too; only runs with counts need them (#903).
-    public static FontNumeralAlignment StatusFigures(string? status) => status?.Any(char.IsDigit) == true
+    public static FontNumeralAlignment StatusFigures(string? status) => HasDigit(status)
         ? FontNumeralAlignment.Tabular : FontNumeralAlignment.Proportional;
+
+    // A loop, not Any: this runs for every row on each upsert, on the UI thread (#6831).
+    static bool HasDigit(string? status)
+    {
+        foreach (var c in status ?? "") { if (char.IsDigit(c)) { return true; } }
+        return false;
+    }
+
     public static string WordsState(StatusTone tone) => $"Words{tone}";
 
     void OnCard(SessionCardViewModel? old, SessionCardViewModel? card)
     {
+        if (attached && old is not null) { old.Queue.SetRailVisible(this, false); }
         if (attached && old is not null) { old.PropertyChanged -= OnCardChanged; }
         if (card is not null)
         {
@@ -60,6 +79,7 @@ public sealed partial class SessionRow : UserControl
             AutomationProperties.SetAutomationId(this, $"Row:{card.Id}");
         }
         if (!attached) { return; }
+        SyncQueueVisibility();
         Bindings.Update();
         Settle();
         NameRow();
@@ -102,6 +122,7 @@ public sealed partial class SessionRow : UserControl
         if (attached) { return; }
         attached = true;
         if (Card is { } c) { c.PropertyChanged += OnCardChanged; }
+        SyncQueueVisibility();
         Bindings.Update();
         Settle();
         NameRow();
@@ -114,6 +135,7 @@ public sealed partial class SessionRow : UserControl
     {
         if (!attached) { return; }
         attached = false;
+        SyncQueueVisibility();
         if (Card is { } c) { c.PropertyChanged -= OnCardChanged; }
         Bindings.StopTracking();
     }
@@ -181,7 +203,7 @@ public sealed partial class SessionRow : UserControl
     void TakeFocus()
     {
         if (parked || !attached || Card is not { WantsRowFocus: true } c) { return; }
-        DispatcherQueue.TryEnqueue(() =>
+        DispatcherQueue.TryEnqueue(UiCallbacks.Guarded(() =>
         {
             if (parked || !attached || !c.WantsRowFocus || Card != c || !IsLoaded || ListOf(this) is not { } list) { return; }
             list.UpdateLayout();
@@ -190,7 +212,7 @@ public sealed partial class SessionRow : UserControl
             if (!ReferenceEquals(item.Content, c) || !item.Focus(FocusState.Keyboard)) { return; }
             c.WantsRowFocus = false;
             item.StartBringIntoView();
-        });
+        }));
     }
 
     static ListViewBase? ListOf(DependencyObject node)
@@ -212,20 +234,123 @@ public sealed partial class SessionRow : UserControl
         MoveDownItem.IsEnabled = row?.CanMoveDown == true;
         PinItem.Text = Card?.Pinned == true ? "Unpin" : "Pin";
         PinItem.IsEnabled = row is not null;
+        FillGroupMenu(row);
+    }
+
+    async void OnRename(object sender, RoutedEventArgs e)
+    {
+        if (Card is not { } card) { return; }
+        var box = new TextBox { Text = card.Title, AcceptsReturn = false, MaxLength = 120 };
+        var initialTitle = box.Text;
+        AutomationProperties.SetName(box, "Session title");
+        box.SelectAll();
+        var note = new TextBlock { Text = "Up to 120 characters. Leave blank to use the original title.", TextWrapping = TextWrapping.Wrap };
+        AutomationProperties.SetLiveSetting(note, AutomationLiveSetting.Polite);
+        var reset = new Button { Content = "Reset to original", Visibility = card.HasDisplayTitle ? Visibility.Visible : Visibility.Collapsed };
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, Title = "Rename session", PrimaryButtonText = "Save", CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            Content = new StackPanel { Spacing = 8, Children = { box, note, reset } },
+        };
+        var pending = false;
+        async Task Save(string title, string? unchangedTitle = null)
+        {
+            if (pending) { return; }
+            pending = true;
+            box.IsEnabled = reset.IsEnabled = dialog.IsPrimaryButtonEnabled = false;
+            try
+            {
+                note.Text = await card.RenameAsync(title, unchangedTitle);
+                if (note.Text.Length == 0) { dialog.Hide(); }
+                else { FrameworkElementAutomationPeer.CreatePeerForElement(note)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged); }
+            }
+            finally { pending = false; box.IsEnabled = reset.IsEnabled = dialog.IsPrimaryButtonEnabled = true; }
+        }
+        dialog.PrimaryButtonClick += async (_, args) => { args.Cancel = true; await Save(box.Text, initialTitle); };
+        reset.Click += async (_, _) => await Save("");
+        await dialog.ShowAsync();
+    }
+
+    // Move to group: each group with its count, the row's own checked, then New group... (G5b).
+    void FillGroupMenu(RowActions? row)
+    {
+        GroupItem.Items.Clear();
+        GroupItem.IsEnabled = row is not null;
+        RemoveFromGroupItem.Visibility = row?.CanRemoveFromGroup == true ? Visibility.Visible : Visibility.Collapsed;
+        if (row is null) { return; }
+        foreach (var g in row.GroupChoices)
+        {
+            var item = new ToggleMenuFlyoutItem { Text = $"{g.Name} ({g.Count})", IsChecked = g.Current, Tag = g.Id };
+            AutomationProperties.SetAutomationId(item, "MoveToGroup." + g.Id);
+            AutomationProperties.SetName(item, $"{g.Name}, {g.Count} {(g.Count == 1 ? "session" : "sessions")}" + (g.Current ? ", current group" : ""));
+            item.Click += OnMoveToGroup;
+            GroupItem.Items.Add(item);
+        }
+        if (GroupItem.Items.Count > 0) { GroupItem.Items.Add(new MenuFlyoutSeparator()); }
+        var add = new MenuFlyoutItem { Text = "New group..." };
+        AutomationProperties.SetAutomationId(add, "NewGroup");
+        AutomationProperties.SetName(add, "New group");
+        add.Click += OnNewGroup;
+        GroupItem.Items.Add(add);
+    }
+
+    // The row keeps focus after a group change, as after a move: it may be redrawn in another group.
+    void OnMoveToGroup(object sender, RoutedEventArgs e)
+    {
+        if (Card is not { Row: { } row } c || sender is not ToggleMenuFlyoutItem { Tag: string id } item) { return; }
+        if (row.GroupChoices.FirstOrDefault(choice => choice.Id == id) is not { } g || g.Current) { item.IsChecked = true; return; }
+        c.WantsRowFocus = true;
+        // Folded away into a collapsed group, its header takes focus and says so.
+        if (row.MoveToGroup(id)) { Say($"Moved to {g.Name}"); }
+    }
+
+    void OnRemoveFromGroup(object sender, RoutedEventArgs e)
+    {
+        if (Card is not { Row: { } row } c || !row.CanRemoveFromGroup) { return; }
+        c.WantsRowFocus = true;
+        row.RemoveFromGroup();
+        Say("Removed from group");
+    }
+
+    // Asks for a name; Create stays off while the name is empty, a duplicate or over the limit, and says why.
+    async void OnNewGroup(object sender, RoutedEventArgs e)
+    {
+        if (Card is not { Row: { } row } c) { return; }
+        var box = new TextBox { PlaceholderText = "Group name", AcceptsReturn = false };
+        AutomationProperties.SetName(box, "Group name");
+        var note = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, Title = "New group", PrimaryButtonText = "Create", CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary, IsPrimaryButtonEnabled = false,
+            Content = new StackPanel { Spacing = 8, Children = { box, note } },
+        };
+        void Validate()
+        {
+            var problem = row.NewGroupProblem(box.Text);
+            note.Text = problem ?? "";
+            dialog.IsPrimaryButtonEnabled = problem is null;
+        }
+        box.TextChanged += (_, _) => Validate();
+        Validate();
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || row.NewGroupProblem(box.Text) is not null) { return; }
+        c.WantsRowFocus = true;
+        row.NewGroup(box.Text);
+        Say($"Moved to new group {box.Text.Trim()}");
     }
 
     void OnMoveUp(object sender, RoutedEventArgs e) => MoveBy(-1);
     void OnMoveDown(object sender, RoutedEventArgs e) => MoveBy(1);
 
-    // Alt+Up and Alt+Down on the list item (SessionsPage), and the menu: within the row's group (#164).
+    // Alt+Up and Alt+Down on the list item (SessionsPage), and the menu: within or across groups (#1617).
     internal void MoveBy(int delta)
     {
         if (Card is not { Row: { } row } c) { return; }
         var from = Place();
         c.WantsRowFocus = true;
-        if (!(delta < 0 ? row.MoveUp() : row.MoveDown())) { c.WantsRowFocus = false; return; }
+        if (!(delta < 0 ? row.MoveUp(Say) : row.MoveDown(Say))) { c.WantsRowFocus = false; return; }
         SlideFrom(c, from);
-        Say(delta < 0 ? "Moved up" : "Moved down");
     }
 
     // Where this row's glyph sits in its list's panel, which scrolling does not move: the glyph,
@@ -252,8 +377,7 @@ public sealed partial class SessionRow : UserControl
         if (Card is not { Row: { } row } c) { return; }
         c.WantsRowFocus = true;
         var pinning = !c.Pinned;
-        row.TogglePin();
-        Say(pinning ? "Pinned" : "Unpinned");
+        if (row.TogglePin()) { Say(pinning ? "Pinned" : "Unpinned"); }
     }
 
     // What a move did, said to a screen reader, as the PWA's live region does.

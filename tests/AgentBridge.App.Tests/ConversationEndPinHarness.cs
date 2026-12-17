@@ -49,8 +49,17 @@ namespace Microsoft.UI.Xaml
         public string Text { get; set; } = "";
         public object? Content { get; set; }
         public Visibility Visibility { get; set; }
-        public Action? Layout { get; init; }
+        public Action? Layout { get; set; }
         public void UpdateLayout() => Layout?.Invoke();
+    }
+}
+
+namespace AgentBridge.App
+{
+    // The app's guard for timer ticks (UiCallbacks.Ticks): in the harness, the tick itself.
+    static class UiCallbacks
+    {
+        public static EventHandler<object> Ticks(EventHandler<object> tick) => tick;
     }
 }
 
@@ -63,6 +72,9 @@ namespace Microsoft.UI.Dispatching
         readonly Queue<Action> pending = [];
         public bool TryEnqueue(Action action) { pending.Enqueue(action); return true; }
         public bool TryEnqueue(DispatcherQueuePriority priority, Action action) => TryEnqueue(action);
+        // The app's guarded posts (UiCallbacks): the harness runs them as posted.
+        public bool TryEnqueueGuarded(Action action) => TryEnqueue(action);
+        public bool TryEnqueueGuarded(DispatcherQueuePriority priority, Action action) => TryEnqueue(action);
         public List<DispatcherQueueTimer> Timers { get; } = [];
         public DispatcherQueueTimer CreateTimer() { var timer = new DispatcherQueueTimer(); Timers.Add(timer); return timer; }
         public void Drain() { while (pending.TryDequeue(out var action)) { action(); } }
@@ -231,7 +243,8 @@ namespace AgentBridge.App
         public void ProgrammaticBringForProbe(Microsoft.UI.Xaml.UIElement target, double alignment) => ScrollProgrammatically(() => Scroller.Bring(target, alignment));
         public void AnchorForProbe(double to) => Anchoring(Scroller, to);
         public void TakeAnchorForProbe(double top) { anchor = new(0, top); anchorAt = Scroller.VerticalOffset; anchorHeld = false; }
-        public void LaidOutForProbe() => KeepAnchoredBlock();
+        public void LaidOutForProbe(bool widthChanged = false) => KeepAnchoredBlock(widthChanged);
+        public bool TryWidthAnchorForProbe() => KeepAnchoredBlock(widthChanged: true);
         public double BlockTopForProbe { set => ConversationList.BlockTop = value; }
         public void DrainForProbe() => DispatcherQueue.Drain();
         public Microsoft.UI.Dispatching.DispatcherQueueTimer DispatcherTimersForProbe => DispatcherQueue.Timers[^1];
@@ -276,6 +289,8 @@ namespace AgentBridge.App
             public Protocol.Session Session { get; set; } = Make.Session(Id);
             public string? LiveTurn => Session.Activity.Turn;
             public bool ResponseTruncated => Session.Activity.ResponseTruncated == true;
+            public string? MachineNameOf(string id) => null;
+            public int MachineNames => 0;
         }
         sealed record ProbeRow(string Key);
         sealed class ProbeList : Microsoft.UI.Xaml.FrameworkElement

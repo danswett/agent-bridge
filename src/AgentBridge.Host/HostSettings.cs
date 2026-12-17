@@ -47,11 +47,12 @@ namespace AgentBridge.Host;
 //
 // agentMessaging (#728): the temporary AP5-lite mode (AgentMessagingSettings). remote "own-account"
 // (the default for an absent key, owner decision Nov 19, 2026) or "off"; allowAllTargets false (the default) or true, with allow-all sessions
-// also requiring an exact id in allowAllTargetSessions; allowAllLaunchedTargets separately grants live host launches; laneDelivery (default false) is the owner-gated lane delivery flag. Invalid values and unreadable files fail closed. Read afresh by
+// also requiring an exact id in allowAllTargetSessions; allowAllLaunchedTargets separately grants live host launches; laneDelivery (true when absent, #6160) is the lane delivery flag. Invalid values, unknown keys, a misspelt section name and unreadable files fail closed. Read afresh by
 // CurrentAgentMessaging: no restart needed.
 //
 // agents (#1295): the agents policy (AgentPolicy, docs/host-config.md). Absent means agents are off;
-// a section that cannot be read denies everything and is said; a bad key takes its narrowest value.
+// a section that cannot be read turns that policy off and is said. Agent.send and non-fleet Home Assistant launches
+// carry on; HA fleet launches require readable policy. A bad key takes its default.
 //
 // sessions.restoreOnStart: whether sessions a reboot or a crash took are kept offered to resume,
 // and later (#780) resumed, idle, when the host starts again (docs/host-launch.md). On when absent.
@@ -79,7 +80,8 @@ public sealed record HostSettings(bool RemoteApproval)
     public const string FileName = "config.json";
     public const int Version = 1;
 
-    public static readonly HostSettings Default = new(RemoteApproval: true);
+    // No config.json: Phase 1's agents default too (agents and launch on, owner Dec 13).
+    public static readonly HostSettings Default = new(RemoteApproval: true) { Agents = AgentPolicy.Default };
 
     public LaunchConfig Launch { get; init; } = LaunchConfig.Default;
 
@@ -111,12 +113,23 @@ public sealed record HostSettings(bool RemoteApproval)
 
     public IReadOnlyList<string> AgentMessagingProblems { get; init; } = [];
 
+    // messageDelivery.mailbox (#5865): all when absent (#6344), but an unreadable file may have said off,
+    // so Off uses Closed rather than Default.
+    public MessageDeliverySettings MessageDelivery { get; init; } = MessageDeliverySettings.Default;
+
+    public IReadOnlyList<string> MessageDeliveryProblems { get; init; } = [];
+
     // The AP5-lite settings as config.json says now, for a caller that must not need a restart:
     // read afresh on each call, and off for anything that cannot be read with confidence.
-    public static AgentMessagingSettings CurrentAgentMessaging(string folder) => Load(folder).Settings.AgentMessaging;
+    public static AgentMessagingSettings CurrentAgentMessaging(string folder)
+    {
+        var (settings, problem) = Load(folder);
+        return settings.AgentMessaging with { RestrictionsOff = problem is null && settings.AgentsProblems.Count == 0 && !settings.Agents.Restrictions };
+    }
 
     // What agents may do on this machine (#1295, design/agent-principals.md 5.1): off unless
-    // turned on here, and off for everything whenever the section or the file cannot be read.
+    // turned on here, and off whenever the section or the file cannot be read, for what reads it: a broken section stops
+    // neither agent.send nor non-fleet Home Assistant launches; HA fleet launches require readable policy.
     // Changed only at the machine; agent launch policy reads it afresh before each check.
     public AgentPolicy Agents { get; init; } = AgentPolicy.Off;
 
@@ -129,13 +142,23 @@ public sealed record HostSettings(bool RemoteApproval)
         return (settings.Agents, problem ?? (settings.AgentsProblems.Count == 0 ? null : string.Join("; ", settings.AgentsProblems)));
     }
 
+    // Phase 1 (#6382): true only when the agents section reads cleanly and agents.restrictions is not "on". Any problem keeps them on.
+    public static bool RestrictionsOff(string folder) => CurrentAgentMessaging(folder).RestrictionsOff;
+
     // Every problem a section reported, for the log, config show, and config set's check.
-    public IEnumerable<string> SectionProblems => LaunchProblems.Concat(HomeAssistantProblems).Concat(UsageProblems).Concat(DevBoxProblems).Concat(AgentMessagingProblems).Concat(AgentsProblems).Concat(PermissionProblems).Concat(SecurityProblems);
+    public IEnumerable<string> SectionProblems => LaunchProblems.Concat(HomeAssistantProblems).Concat(UsageProblems).Concat(DevBoxProblems).Concat(AgentMessagingProblems).Concat(AgentsProblems).Concat(PermissionProblems).Concat(SecurityProblems).Concat(MessageDeliveryProblems);
 
     public bool Push { get; init; } = true;
+    public bool SessionWatch { get; init; } = true;
     public bool FleetShare { get; init; } = true;
+    public bool FleetRosterSnapshot { get; init; }
     public string FleetLaunchRule { get; init; } = "on";
     public bool LoadEnabled { get; init; } = true;
+    // mcp.shim (#7455): true registers every agent's MCP server as the shim (McpShimStage); otherwise the host itself. Off unless exactly
+    // true: the shim ships off until it is proven on a fleet machine (Eng's release gate for #7559), and pre-releases reach outside testers.
+    public bool McpShim { get; init; }
+    // relayMessages.enabled (#5671, X2): composes the relay message sender route, lane and socket. Off unless exactly true.
+    public bool RelayMessages { get; init; }
     public string LoadStatus => $"relay load sharing is {(LoadEnabled ? "on" : "off")} (load.enabled); machine totals and per-session numbers only";
 
     public bool ReadOnly { get; init; }
@@ -149,6 +172,8 @@ public sealed record HostSettings(bool RemoteApproval)
     public bool RestoreOnStart { get; init; } = true;
     // permissions.phoneSignIn: off unless set true.
     public bool PhoneSignIn { get; init; }
+    // replies.clearAndSend (#804): ReplyClear.Confirm or .Off. Off unless it is exactly confirm.
+    public string ClearAndSend { get; init; } = AgentBridge.Protocol.ReplyClear.Off;
     // permissions.escapedApproval: EscapedApproval.Confirm or .Machine.
     public string EscapedApproval { get; init; } = AgentBridge.Protocol.EscapedApproval.Confirm;
 
@@ -169,10 +194,10 @@ public sealed record HostSettings(bool RemoteApproval)
     // anyway would read a setting meant as off as on.
     static HostSettings Off => Default with
     {
-        RemoteApproval = false, Launch = LaunchConfig.Default with { Enabled = false }, Push = false, FleetShare = false, FleetLaunchRule = "off", LoadEnabled = false, ReadOnly = true,
+        RemoteApproval = false, Launch = LaunchConfig.Default with { Enabled = false }, Agents = AgentPolicy.Off, Push = false, SessionWatch = false, FleetShare = false, FleetLaunchRule = "off", LoadEnabled = false, ReadOnly = true,
         Usage = UsageSettings.Default with { Publish = false }, TrustedPeers = true, RemoteManage = false, RestoreOnStart = false, RestoreKept = true,
         EscapedApproval = AgentBridge.Protocol.EscapedApproval.Machine, EscapedApprovalDevices = [],
-        AgentMessaging = AgentMessagingSettings.Closed,
+        AgentMessaging = AgentMessagingSettings.Closed, MessageDelivery = MessageDeliverySettings.Closed,
     };
 
     public static (HostSettings Settings, string? Problem) Load(string folder)
@@ -212,9 +237,10 @@ public sealed record HostSettings(bool RemoteApproval)
             var (homeAssistant, homeAssistantProblems) = HaSettings.Read(root.TryGetProperty("homeAssistant", out var h) ? h : null);
             var (usage, usageProblems) = UsageSettings.Read(root.TryGetProperty("usage", out var u) ? u : null);
             var (devBox, devBoxProblems) = DevBoxSettings.Read(root.TryGetProperty("devBox", out var d) ? d : null);
-            var (agentMessaging, agentMessagingProblems) = AgentMessagingSettings.Read(root.TryGetProperty("agentMessaging", out var am) ? am : null);
+            var (agentMessaging, agentMessagingProblems) = AgentMessagingSettings.ReadRoot(root);
             var (agents, agentsProblems) = AgentPolicy.Read(root.TryGetProperty("agents", out var ag) ? ag : null);
             var (security, securityProblems) = SecuritySettings.Read(root.TryGetProperty("security", out var sec) ? sec : null);
+            var (messageDelivery, messageDeliveryProblems) = MessageDeliverySettings.Read(root.TryGetProperty("messageDelivery", out var md) ? md : null);
             var settings = Default with
             {
                 Reaper = SessionReaperSettings.Read(root),
@@ -233,6 +259,8 @@ public sealed record HostSettings(bool RemoteApproval)
                 DevBoxProblems = devBoxProblems.Count == 0 ? [] : devBoxProblems,
                 Security = security,
                 SecurityProblems = securityProblems.Count == 0 ? [] : securityProblems,
+                MessageDelivery = messageDelivery,
+                MessageDeliveryProblems = messageDeliveryProblems.Count == 0 ? [] : messageDeliveryProblems,
             };
             if (root.TryGetProperty("load", out var load) && load.ValueKind != JsonValueKind.Null)
             {
@@ -246,6 +274,22 @@ public sealed record HostSettings(bool RemoteApproval)
                             JsonValueKind.True => true,
                             JsonValueKind.False => false,
                             _ => throw new JsonException("load.enabled is not true or false"),
+                        },
+                    };
+                }
+            }
+            if (root.TryGetProperty("mcp", out var mcp) && mcp.ValueKind != JsonValueKind.Null)
+            {
+                if (mcp.ValueKind != JsonValueKind.Object) { throw new JsonException("mcp is not an object"); }
+                if (mcp.TryGetProperty("shim", out var shim) && shim.ValueKind != JsonValueKind.Null)
+                {
+                    settings = settings with
+                    {
+                        McpShim = shim.ValueKind switch
+                        {
+                            JsonValueKind.True => true,
+                            JsonValueKind.False => false,
+                            _ => throw new JsonException("mcp.shim is not true or false"),
                         },
                     };
                 }
@@ -282,6 +326,18 @@ public sealed record HostSettings(bool RemoteApproval)
                     };
                 }
             }
+            if (root.TryGetProperty("sessionWatch", out var sessionWatch) && sessionWatch.ValueKind != JsonValueKind.Null)
+            {
+                if (sessionWatch.ValueKind != JsonValueKind.Object) { throw new JsonException("sessionWatch is not an object"); }
+                if (sessionWatch.TryGetProperty("enabled", out var watchEnabled) && watchEnabled.ValueKind != JsonValueKind.Null)
+                {
+                    settings = settings with { SessionWatch = watchEnabled.ValueKind switch
+                    {
+                        JsonValueKind.True => true, JsonValueKind.False => false,
+                        _ => throw new JsonException("sessionWatch.enabled is not true or false"),
+                    } };
+                }
+            }
             if (root.TryGetProperty("sessions", out var sessions) && sessions.ValueKind != JsonValueKind.Null)
             {
                 if (sessions.ValueKind != JsonValueKind.Object) { throw new JsonException("sessions is not an object"); }
@@ -301,6 +357,14 @@ public sealed record HostSettings(bool RemoteApproval)
             if (root.TryGetProperty("fleet", out var fleet))
             {
                 if (fleet.ValueKind != JsonValueKind.Object) { throw new JsonException("fleet is not an object"); }
+                if (fleet.TryGetProperty("rosterSnapshot", out var snapshot))
+                {
+                    settings = settings with { FleetRosterSnapshot = snapshot.ValueKind switch
+                    {
+                        JsonValueKind.True => true, JsonValueKind.False => false,
+                        _ => throw new JsonException("fleet.rosterSnapshot is not true or false"),
+                    } };
+                }
                 if (fleet.TryGetProperty("share", out var share))
                 {
                     settings = settings with { FleetShare = share.ValueKind switch
@@ -309,6 +373,16 @@ public sealed record HostSettings(bool RemoteApproval)
                         _ => throw new JsonException("fleet.share is not true or false"),
                     } };
                 }
+            }
+            if (root.TryGetProperty("replies", out var replies) && replies.ValueKind == JsonValueKind.Object && replies.TryGetProperty("clearAndSend", out var clear))
+            {
+                // Read in the direction that does least: anything but the exact word confirm is off.
+                settings = settings with { ClearAndSend = clear.ValueKind == JsonValueKind.String && clear.GetString() == AgentBridge.Protocol.ReplyClear.Confirm ? AgentBridge.Protocol.ReplyClear.Confirm : AgentBridge.Protocol.ReplyClear.Off };
+            }
+            if (root.TryGetProperty("relayMessages", out var relayMessages) && relayMessages.ValueKind == JsonValueKind.Object
+                && relayMessages.TryGetProperty("enabled", out var relayOn))
+            {
+                settings = settings with { RelayMessages = relayOn.ValueKind == JsonValueKind.True };
             }
             if (!root.TryGetProperty("permissions", out var permissions)) { return (settings, null); }
             if (permissions.ValueKind != JsonValueKind.Object) { throw new JsonException("permissions is not an object"); }

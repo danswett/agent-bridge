@@ -10,9 +10,13 @@ namespace AgentBridge.Host.Delivery.Launch;
 // file does not run at all, so Agency's profiles and sessions would quietly go missing.
 public sealed class BatchFileRunner(ICommandRunner inner, IReadOnlyDictionary<string, string>? environment = null) : ICommandRunner
 {
-    public async Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default)
+    public Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default) =>
+        RunAsync(program, arguments, "", timeout, cancellationToken);
+
+    public async Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, string workingDirectory, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
-        if (!OperatingSystem.IsWindows() || !WindowsCommandLine.IsBatch(program)) { return await inner.RunAsync(program, arguments, timeout, cancellationToken); }
+        if (!OperatingSystem.IsWindows() || !WindowsCommandLine.IsBatch(program))
+        { return workingDirectory.Length == 0 ? await inner.RunAsync(program, arguments, timeout, cancellationToken) : await inner.RunAsync(program, arguments, workingDirectory, timeout, cancellationToken); }
         if (WindowsCommandLine.For(program, arguments, out _) is not { } line) { return new CommandResult(false, false, -1, ""); }
         // .NET writes the program back in quotes ahead of Arguments, as the line begins.
         var prefix = $"\"{line.Application}\" ";
@@ -24,6 +28,7 @@ public sealed class BatchFileRunner(ICommandRunner inner, IReadOnlyDictionary<st
             RedirectStandardInput = true,
             UseShellExecute = false,
             CreateNoWindow = true,
+            WorkingDirectory = workingDirectory,
         };
         if (environment is not null)
         {

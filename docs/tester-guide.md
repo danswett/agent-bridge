@@ -4,6 +4,11 @@ This draft walks you from a Windows install to a session on your phone.
 It is not a launch announcement. Beta invitations remain on hold; use this guide
 only within an explicitly invited or approved test.
 
+Setup capabilities here describe [main at 30cfbfd64](https://github.com/danswett/agent-bridge/commit/30cfbfd64c9fdd0673c7ba78ba43a04fffc6237c),
+not a cleared invitation build. Final invitation instructions await setup and release clearance.
+If the controls below are missing, report your installed app version and the first blocked step.
+No fleet checkout or Home Assistant setup is part of this tester path.
+
 ## What Slipgates is
 
 Slipgates lets you follow your AI coding sessions across your PCs and phone.
@@ -27,20 +32,70 @@ Keep a recoverable copy of important work while trying the beta.
    To check, open Windows **Settings > System > About > System type**.
    Older releases may have filenames beginning `AgentBridgeApp`; use the file
    linked for that release and your architecture.
-3. Run the installer. The beta installer is currently unsigned. Windows may show
-   **Windows protected your PC**. If you downloaded the expected file from the
-   download page and want to continue, choose **More info > Run anyway**.
-   If your organization blocks it or you cannot verify the download, stop and
-   ask for help; do not change Windows or organizational security settings.
-4. Open Slipgates. In **Settings > Agents on this machine**, check your coding
-   tools and use **Set up** or **Repair** where offered.
+3. For an approved test, run the agreed installer. Signing is implemented but
+   documented as off on this main snapshot; unsigned releases are legacy, not
+   invitation-ready. Signing and clean-install acceptance must be resolved before
+   invitations. Windows may show **Windows protected your PC**, even for a newly
+   signed publisher. If Windows or your organization blocks it, or you cannot verify
+   the download, stop and ask for help; do not change security settings.
+4. Open Slipgates and go to **Settings > Get started / Agents on this machine**.
 
-Slipgates does not install your coding CLI, sign you in to it or trust a project
-folder for you. Complete those steps yourself at the PC. An agent session cannot
-approve host setup or trust on your behalf.
+## Set up your agents at the PC
+
+These are your actions, not instructions for an agent session to run.
+
+1. Choose **Check agents again**. Use an installed supported CLI, or choose
+   **Install CLI** for missing Copilot CLI, Claude Code or Codex and review the
+   confirmation. This uses `winget` community packages and can require administrator
+   approval for runtime dependencies. Existing CLIs are not upgraded and a missing
+   package manager is not installed automatically. Follow the row's guidance for
+   missing App Installer or a custom executable/home. Agency is organization-managed.
+2. Choose **Sign in / Switch account** where offered, then **Open sign-in**.
+   Slipgates opens the CLI's own terminal/browser flow; finish or cancel it yourself.
+   Opening or closing that window proves neither sign-in nor provider entitlement.
+   Agency sign-in is organization-managed. Your Slipgates GitHub identity is separate.
+3. Choose **Set up** or **Repair** for hooks where offered and confirm the changes.
+   Restart the host when requested and start **new** agent sessions; old sessions
+   retain their previous hooks. Answer hook-trust prompts yourself, including Codex's.
+   Foreign/unreadable hooks, custom homes or read-only legacy setup can block this
+   step; preserve unrelated configuration and do not bypass refusals.
+4. Approve a bridge launch folder. There is not yet an in-app folder picker in this
+   snapshot. In a terminal you opened yourself, replace the example with your project:
+
+   ```powershell
+   & "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe" workspace add 'C:\path\to\project' --label Project
+   ```
+
+   Restart the host from Settings as requested. This is separate from CLI folder
+   trust, hook trust and permission mode; an agent cannot make those decisions for
+   you. Remote folder-trust answering is off by default and needs separate
+   person/device opt-in.
+
+## Check that the selected agent works
+
+1. In Settings' verification section, choose **Load launch choices**, then select
+   **Agent to test**, an **Approved workspace**, and an Agency profile if applicable.
+2. Choose **Run new test session...** and read the confirmation before **Open test session**.
+   This is a real provider request and may consume paid usage. Its harmless prompt asks
+   for a unique reply without tools, file access or delegation. Complete any sign-in,
+   hook-trust or folder-trust prompts yourself in the test window.
+3. Choose **Recheck test status**. Check the report for the new launch/session/process,
+   the main agent's unique reply and a fresh hook from that same session and process.
+   A successful install, sign-in window or generic **Ready** row alone is not this test.
+4. A pass covers only the chosen agent and workspace, not other agents or the phone/relay.
+   Repeat deliberately for each agent you intend to use. Evidence is current-host-run
+   only, expires after ten minutes, and becomes stale when the verified process is no
+   longer current or discovery/host availability changes. Blocked, failed, cancelled
+   and stale checks are not success.
+
+**Stop observing** does not stop or undo the launch; check its window and close it
+yourself if no longer needed. If a reply is lost, recheck status before starting another
+test. The current **Get started** checklist can settle after evidence from any connected
+agent; it is not an all-selected-features Finish gate or a complete resumable wizard.
 
 When an update is available, the app offers **Restart to update**. Choose a time
-that works for you rather than interrupting work to try the latest build.
+that works for you, read the interruption warning, then check the version and that
+the host is back online.
 
 ## Connect your phone
 
@@ -53,6 +108,10 @@ that works for you rather than interrupting work to try the latest build.
    that it appears on the phone.
 4. Try answering a harmless question. Check the original session at the PC to
    confirm it received your answer.
+5. If you choose notifications, install the phone web app and allow its device/browser
+   permissions. Check a harmless notification and approval away from home. If you defer
+   phone setup, label the result **local-only**, not remote-ready; the local agent test
+   does not verify this path.
 
 Keep sign-in codes private. If the PC or session does not appear, check that both
 devices are online and signed in to the same account. Report the first step that
@@ -64,7 +123,8 @@ does and does not carry over.
 
 ## Known issues
 
-- The Windows installer is unsigned and may trigger SmartScreen, as above.
+- Signing is documented as off; unsigned builds are not invitation-ready.
+  Signing alone does not establish SmartScreen reputation.
 - Use the Arm installer on Windows on Arm; the x64 installer there is not a
   tested configuration.
 - This tester path covers Windows and the phone web app, not native Apple apps.

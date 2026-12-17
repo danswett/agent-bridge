@@ -44,6 +44,18 @@ const visibility = (page, visible) => page.evaluate((visible) => {
   document.dispatchEvent(new Event('visibilitychange'));
 }, visible);
 
+// Moves a paused fake clock on in whole steps until the page's state is what is wanted, then asserts on that state. The number of steps is fixed, so a slow runner can't end it early: expect.poll gave up after 5000 real ms,
+// having stepped the clock only a few times (#4572). The steps (1 s in all) stay inside every sign-in timer (the ticker's 5 s, a held code's 10 s).
+async function runClockUntil(page, read, wanted, { step = 10, steps = 100 } = {}) {
+  let seen;
+  for (let n = 0; n < steps; n++) {
+    await page.clock.runFor(step);
+    seen = await page.evaluate(read);
+    if (seen === wanted) { return; }
+  }
+  expect(seen).toBe(wanted);
+}
+
 test('hidden banners stop ticking, catch up once, and still receive sign-in completion', async ({ page }) => {
   await page.clock.install();
   await openDemo(page);
@@ -432,18 +444,19 @@ for (const attempt of ['retry', 'start']) {
     await signIn(page).click();
     const retry = sheet(page).getByRole('button', { name: 'Try again to sign in to Copilot on DEV-VM1' });
     await expect(retry).toBeVisible();
+    // Freeze before sending the cancel, not after its response happens to arrive.
+    await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000);
     // Hold the real cancel response until the capability change has reached the client.
     await page.evaluate(() => {
       const client = window.agentBridgeDemo.hosts.route('demo').client;
       const request = client.request.bind(client);
       const released = new Promise((resolve) => { window.__releaseSignInCancel = resolve; });
-      window.__signInCancelReplyHeld = new Promise((ready) => {
-        client.request = async (...args) => {
-          const result = await request(...args);
-          if (args[0] === 'signin.cancel') { ready(); await released; }
-          return result;
-        };
-      });
+      window.__signInCancelReplyHeld = false;
+      client.request = async (...args) => {
+        const result = await request(...args);
+        if (args[0] === 'signin.cancel') { window.__signInCancelReplyHeld = true; await released; }
+        return result;
+      };
     });
     if (attempt === 'retry') { await retry.click(); }
     else {
@@ -452,16 +465,19 @@ for (const attempt of ['retry', 'start']) {
       await signIn(page).click();
     }
     await expect(sheet(page).locator('.sign-in-starting')).toBeVisible();
-    await page.evaluate(() => window.__signInCancelReplyHeld);
-    await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000);
-    await page.evaluate(() => {
-      const h = window.agentBridgeDemo.host;
-      h.frame({ ev: 'signin.code', seq: h.seq + 1, data: { flow: 'late-flow', agent: 'copilot', userCode: 'LATE-CODE', verificationUri: 'https://github.com/login/device', expiresAt: new Date(Date.now() + 600000).toISOString() } });
-    });
     await expect.poll(async () => {
       await page.clock.runFor(1);
-      return page.evaluate(() => window.agentBridgeDemo.signInCodesHeld);
-    }).toBe(1);
+      return page.evaluate(() => window.__signInCancelReplyHeld);
+    }).toBe(true);
+    await page.evaluate(() => {
+      const h = window.agentBridgeDemo.host;
+      const data = { flow: 'late-flow', agent: 'copilot', userCode: 'LATE-CODE', verificationUri: 'https://github.com/login/device', expiresAt: new Date(Date.now() + 600000).toISOString() };
+      // Other channels need not have this subscription's sequence number.
+      for (const t of h.transports) {
+        if (t.subscribed) { t.deliver({ ev: 'signin.code', seq: ++t.seq, data }); }
+      }
+    });
+    await runClockUntil(page, () => window.agentBridgeDemo.signInCodesHeld, 1);
     await visibility(page, false);
     // The host stops offering this device sign-in while the cancel finishes.
     await page.evaluate(() => {
@@ -469,10 +485,7 @@ for (const attempt of ['retry', 'start']) {
       const s = d.host.get('signin-1');
       d.upsert({ ...s, attention: { ...s.attention, signIn: 'unknown', since: new Date().toISOString() } });
     });
-    await expect.poll(async () => {
-      await page.clock.runFor(1);
-      return page.evaluate(() => window.agentBridgeDemo.hosts.link('demo').store.get('signin-1').attention.signIn);
-    }).toBeNull();
+    await runClockUntil(page, () => window.agentBridgeDemo.hosts.link('demo').store.get('signin-1').attention.signIn, null);
     await page.evaluate(() => window.__releaseSignInCancel());
     await expect(sheet(page)).toBeHidden();
     expect(await page.evaluate(() => window.agentBridgeDemo.signInCodesHeld)).toBe(0);

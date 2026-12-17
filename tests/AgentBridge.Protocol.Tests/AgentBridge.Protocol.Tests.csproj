@@ -15,6 +15,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\..\tools\AgentBridge.Quality\PayloadSizeReport.cs" Link="PayloadSizeReport.cs" />
     <ProjectReference Include="..\..\src\AgentBridge.Protocol\AgentBridge.Protocol.csproj" />
     <None Include="..\..\docs\protocol\examples\*.json" Link="examples\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\docs\protocol\v1-sessions.md" Link="spec\v1-sessions.md" CopyToOutputDirectory="PreserveNewest" />

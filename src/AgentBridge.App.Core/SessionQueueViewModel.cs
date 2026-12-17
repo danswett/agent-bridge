@@ -1,0 +1,127 @@
+using System.Globalization;
+using System.Text.Json;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
+
+namespace AgentBridge.App.Core;
+
+public sealed record QueueMessageRow(string Sender, string QueuedTime, string Metadata, string Preview)
+{
+    // The host marks the owner's own messages; every other sender is the envelope's display text only.
+    public string SenderLabel { get; init; } = "Sender (unverified)";
+
+    public static QueueMessageRow From(PendingMessage message) => new(message.Sender,
+        $"Queued {message.QueuedAt.ToLocalTime().ToString("G", CultureInfo.CurrentCulture)}",
+        $"Age at snapshot: {message.AgeSeconds} seconds \u00b7 {message.Priority} \u00b7 {message.SizeBytes} bytes",
+        message.Preview.Split(['\r', '\n'], 2)[0])
+    { SenderLabel = message.Owner == true ? "Owner (verified by this host)" : "Sender (unverified)" };
+}
+
+public sealed class SessionQueueViewModel(
+    Func<Task<SessionQueue?>> fetch, Func<bool>? current = null, Func<long>? connection = null,
+    IUiDispatcher? dispatcher = null) : Observable, IDisposable
+{
+    readonly IUiDispatcher ui = dispatcher ?? InlineDispatcher.Instance;
+    bool attempted, disposed;
+    readonly HashSet<object> railOwners = new(ReferenceEqualityComparer.Instance);
+    Task? pending;
+    long? snapshotConnection;
+    SessionQueue? snapshot;
+    IReadOnlyList<QueueMessageRow> messages = [];
+    public IReadOnlyList<QueueMessageRow> Messages => messages;
+    public bool ShowBadge => !disposed && (current?.Invoke() ?? true) && snapshotConnection == Version && snapshot is { Available: true, Count: > 0 };
+    public string Badge => ShowBadge ? snapshot!.Count.ToString(CultureInfo.CurrentCulture) : "";
+    public string BadgeLabel => ShowBadge ? Words.Plural(snapshot!.Count, "queued message", "queued messages") : "";
+    string note = "Queue not loaded.";
+    public string Note => note;
+    long Version => connection?.Invoke() ?? 0;
+    bool Current => !disposed && (current?.Invoke() ?? true);
+    public bool RailVisible
+    {
+        get => railOwners.Count > 0;
+        set => SetRailVisible(this, value);
+    }
+
+    public void SetRailVisible(object owner, bool visible)
+    {
+        if (visible) { railOwners.Add(owner); _ = EnsureLoadedAsync(); }
+        else { railOwners.Remove(owner); }
+    }
+
+    public Task EnsureLoadedAsync() => attempted ? pending ?? Task.CompletedTask : RefreshAsync();
+
+    public Task RefreshAsync()
+    {
+        if (disposed) { return Task.CompletedTask; }
+        if (!Current) { RefreshAvailability(); return Task.CompletedTask; }
+        if (pending is { IsCompleted: false }) { return pending; }
+        attempted = true;
+        return pending = LoadAsync(Version);
+    }
+
+    async Task LoadAsync(long version)
+    {
+        SessionQueue? result = null;
+        string? failure = null;
+        try { result = await fetch().ConfigureAwait(false); }
+        catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or OperationCanceledException or ObjectDisposedException or JsonException)
+        { failure = "Couldn't load the queue. Refresh to retry."; }
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ui.Post(() =>
+        {
+            try
+            {
+                if (!disposed)
+                {
+                    snapshot = Current && Version == version && failure is null ? result : null;
+                    snapshotConnection = Version;
+                    attempted = Current && Version == version;
+                    messages = snapshot is { Available: true } s ? s.Messages.Select(QueueMessageRow.From).ToArray() : [];
+                    note = !Current || Version != version ? "Queue unavailable: the connection changed."
+                        : failure ?? (snapshot is null ? "Queue not supported by this host."
+                        : !snapshot.Available ? "Queue unavailable on this host."
+                        : snapshot.Truncated ? $"{snapshot.Count} queued messages. Some entries were omitted."
+                        : snapshot.Count == 0 ? "No queued messages in the host lane."
+                        : Words.Plural(snapshot.Count, "queued message", "queued messages"));
+                    pending = null;
+                    RefreshAvailability();
+                    RaiseAll();
+                }
+                done.SetResult();
+            }
+            catch (Exception e) { done.SetException(e); }
+        });
+        await done.Task.ConfigureAwait(false);
+    }
+
+    const string Unavailable = "Queue unavailable: the session is not current or connected.";
+
+    public void RefreshAvailability()
+    {
+        // Reached from every list layout pass (SessionsPage.SyncQueueRows) while the session's host is away: a reset
+        // already made raises nothing, as each raise gave the inspector's queue list a new source to lay out, and
+        // that pass asked again, a layout cycle (0x802B0014) whenever a host left or reconnected. Each field is
+        // reset and compared in one place (Put, not short-circuited), so the reset and its test cannot drift apart.
+        if ((!Current || snapshotConnection != Version)
+            && (Put(ref snapshot, null) | Put(ref snapshotConnection, Version) | Put(ref messages, [])
+                | Put(ref attempted, false) | Put(ref note, Unavailable)))
+        {
+            RaiseAll();
+        }
+        if (RailVisible && Current && !attempted) { _ = RefreshAsync(); }
+    }
+
+    // Sets a field, saying whether it changed; raised once by the caller for them all.
+    static bool Put<T>(ref T field, T value)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value)) { return false; }
+        field = value;
+        return true;
+    }
+
+    public void Dispose()
+    {
+        disposed = true;
+        RefreshAvailability();
+    }
+}

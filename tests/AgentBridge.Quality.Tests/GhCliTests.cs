@@ -65,14 +65,15 @@ public sealed class GhCliTests
     }
 
     [Fact]
-    public void A_clean_5xx_that_is_not_a_cut_short_answer_is_asked_once_and_says_what_gh_said()
+    public void A_clean_5xx_that_is_not_a_cut_short_answer_is_bounded_to_three_attempts()
     {
         var script = new Script((1, "", "gh: Bad Gateway (HTTP 502)"));
 
-        var e = Assert.Throws<InvalidOperationException>(() => new GhCli(script.Exec).Rest("repos/o/r/actions/runs/1/jobs"));
+        var e = Assert.Throws<InvalidOperationException>(() => new GhCli(script.Exec, _ => { }).Rest("repos/o/r/actions/runs/1/jobs"));
 
-        Assert.Single(script.Calls);
+        Assert.Equal(3, script.Calls.Count);
         Assert.Contains("HTTP 502", e.Message, StringComparison.Ordinal);
+        Assert.Contains("after 3 attempts", e.Message, StringComparison.Ordinal);
     }
 
     [Fact]

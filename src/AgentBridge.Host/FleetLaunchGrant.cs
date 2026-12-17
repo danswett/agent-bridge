@@ -22,6 +22,22 @@ public sealed class FleetLaunchGrant(string profileFolder, ProfileDisk? disk = n
             ? null : "the active launch workspace or extra arguments no longer match current fleet approval";
     }
 
+    // An ungranted launch's dispatch (Phase 1, owner Dec 13 16:24): any approved workspace, plain or isolated, that the running launcher
+    // still has at the same path and with the same isolation. Fixed refusal codes only, so the sender shows the real one, never "policy".
+    public string? CheckUngrantedDispatch(LaunchConfig actual, LaunchRequest request)
+    {
+        if (request.Agent is null) { return "bad-argument"; }
+        var (settings, problem) = HostSettings.Load(profileFolder);
+        if (problem is not null || settings.SectionProblems.Any()) { return "policy"; }
+        // A resume (owner, Dec 15) names no workspace: the launch service holds its own folder to an approved one when it settles it.
+        if (request.Resume is not null) { return actual.Agent(request.Agent).ExtraArgs.Count == 0 ? null : "scope"; }
+        var approved = settings.Launch.Workspaces.SingleOrDefault(w => w.Label == request.Workspace);
+        var selected = actual.Workspaces.SingleOrDefault(w => w.Label == request.Workspace);
+        if (approved is null || selected is null || approved.Isolate != selected.Isolate || !Folders.Same(approved.Path, selected.Path))
+        { return "workspace"; }
+        return actual.Agent(request.Agent).ExtraArgs.Count == 0 ? null : "scope";
+    }
+
     public string? CheckGrant(AgentCredential script)
     {
         if (script.Kind != "script" || script.Scope != AgentProtocol.ScopeReadReply)
@@ -45,6 +61,7 @@ public sealed class FleetLaunchGrant(string profileFolder, ProfileDisk? disk = n
         if (LaunchProtocol.Check(request) is { } invalid) { return invalid; }
         var (settings, problem) = HostSettings.Load(profileFolder);
         if (problem is not null || settings.SectionProblems.Any()) { return "fleet launch settings cannot be read safely"; }
+        if (!settings.Agents.FleetLaunchEnabled) { return "fleet launch is off on this machine (agents.fleetLaunch.enabled in config.json, set by the owner)"; }
         var workspace = settings.Launch.Workspaces.SingleOrDefault(w => w.Label == request.Workspace);
         if (workspace is null) { return "fleet workspace is not listed on this machine"; }
         if (!settings.Agents.FleetWorkspaces.Contains(workspace.Label, StringComparer.Ordinal))

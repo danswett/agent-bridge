@@ -34,7 +34,7 @@ public sealed class ConversationEndPinTests
             if (input == "wheel") { view.Scroller.Wheel(); }
             else if (input == "bar") { view.Scroller.Press(new Microsoft.UI.Xaml.Controls.Primitives.ScrollBar { Parent = view.Scroller }); }
             else if (input == "navigation") { view.Scroller.Bring(new Microsoft.UI.Xaml.FrameworkElement()); }
-            else { view.FollowState.PointerOver(7); }
+            else { view.FollowState.TouchDown(7); }
             view.Moved(100);
         };
         view.ReplyForProbe();
@@ -71,41 +71,46 @@ public sealed class ConversationEndPinTests
     }
 
     [Theory, InlineData("hover"), InlineData("touch"), InlineData("press"), InlineData("pan")]
-    public void Native_anchoring_follows_a_pin_but_yields_to_each_real_hold_and_to_UIA_retreat(string hold)
+    public void The_pin_follows_under_hover_and_yields_to_real_holds_without_switching_native_anchoring(string hold)
     {
         var view = new SessionView();
         view.Moved(200);
         view.Follow();
-        Assert.Equal(Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepLastItemInView, view.NativeMode);
+        Assert.Equal(Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepItemsInView, view.NativeMode);
         if (hold == "hover") { view.FollowState.PointerOver(7); }
         else if (hold == "touch") { view.FollowState.TouchDown(7); }
         else if (hold == "press") { view.FollowState.Pressed(7); }
         else { view.FollowState.PanStarted(); }
+        view.Scroller.ScrollableHeight = 250;
         view.Follow();
         Assert.Equal(Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepItemsInView, view.NativeMode);
+        if (hold == "hover") { Assert.Equal(250, Assert.Single(view.Scroller.Targets)); }
+        else { Assert.Empty(view.Scroller.Targets); }
         if (hold == "hover") { view.FollowState.PointerLeft(7); }
         else if (hold == "touch") { view.FollowState.TouchUp(7); }
         else if (hold == "press") { view.FollowState.Released(7); }
         else { view.FollowState.PanEnded(); }
-        Assert.Equal(Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepLastItemInView, view.NativeMode);
-        view.Moved(150);
+        Assert.Equal(250, Assert.Single(view.Scroller.Targets));
+        Assert.Equal(Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepItemsInView, view.NativeMode);
+        view.Moved(250);
+        view.Moved(200);
         Assert.False(view.Pinned);
         Assert.Equal(Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepItemsInView, view.NativeMode);
     }
 
     [Fact]
-    public void Intermediate_layout_scrolling_is_not_reader_ownership_of_native_anchoring()
+    public void Intermediate_layout_scrolling_keeps_the_pin_without_enabling_native_end_anchoring()
     {
         var view = new SessionView();
         view.Moved(200);
         view.Scrolling();
         view.Follow();
         Assert.True(view.Pinned);
-        Assert.Equal(Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepLastItemInView, view.NativeMode);
+        Assert.Equal(Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepItemsInView, view.NativeMode);
     }
 
     [Fact]
-    public void Near_end_return_acquires_native_anchoring_before_bound_history_notifications()
+    public void Near_end_return_acquires_the_pin_without_switching_native_anchoring_before_history_notifications()
     {
         var view = new SessionView();
         view.PrepareHistoryForProbe();
@@ -115,11 +120,51 @@ public sealed class ConversationEndPinTests
         view.Moved(extent - 4);
         var observed = new List<bool>();
         view.ObserveHistoryForProbe(() => observed.Add(view.Pinned &&
-            view.NativeMode == Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepLastItemInView));
+            view.NativeMode == Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepItemsInView));
         view.AppendHistoryForProbe();
         view.DrainForProbe();
         Assert.NotEmpty(observed);
         Assert.All(observed, pinned => Assert.True(pinned));
+    }
+
+    [Fact]
+    public void A_width_change_restores_the_reading_block_after_native_layout_already_moved_the_offset()
+    {
+        var view = new SessionView();
+        view.ReleasePin();
+        view.TakeAnchorForProbe(-10);
+        view.Scroller.VerticalOffset = 130;
+        view.BlockTopForProbe = 20;
+        view.LaidOutForProbe(widthChanged: true);
+        Assert.Equal(160, Assert.Single(view.Scroller.Targets));
+    }
+
+    [Fact]
+    public void A_width_anchor_waits_for_an_inflight_correction_before_consuming_the_reflow()
+    {
+        var view = new SessionView();
+        view.ReleasePin();
+        view.TakeAnchorForProbe(-10);
+        view.AnchorForProbe(120);
+        view.Scroller.Targets.Clear();
+        view.BlockTopForProbe = 20;
+        Assert.False(view.TryWidthAnchorForProbe());
+        Assert.Empty(view.Scroller.Targets);
+        view.Moved(120);
+        Assert.True(view.TryWidthAnchorForProbe());
+        Assert.Equal(150, Assert.Single(view.Scroller.Targets));
+    }
+
+    [Theory, InlineData("pan"), InlineData("scroll"), InlineData("key")]
+    public void A_deferred_width_anchor_does_not_override_active_reader_navigation(string gesture)
+    {
+        var view = new SessionView();
+        view.ReleasePin();
+        view.TakeAnchorForProbe(-10);
+        view.BlockTopForProbe = 20;
+        view.GestureForProbe(gesture);
+        view.LaidOutForProbe(widthChanged: true);
+        Assert.Empty(view.Scroller.Targets);
     }
 
     [Theory, InlineData(1), InlineData(2), InlineData(3), InlineData(4), InlineData(5), InlineData(6), InlineData(7), InlineData(8), InlineData(11), InlineData(299)]
@@ -596,26 +641,37 @@ public sealed class ConversationEndPinTests
     }
 
     [Theory]
-    [InlineData("pointer")]
     [InlineData("touch")]
     [InlineData("cancel")]
     [InlineData("press")]
     public void A_held_conversation_defers_end_correction_until_the_hold_ends(string hold)
     {
         var view = new SessionView();
-        if (hold == "pointer") { view.FollowState.PointerOver(1); }
-        else if (hold == "press") { view.FollowState.Pressed(1); }
+        if (hold == "press") { view.FollowState.Pressed(1); }
         else { view.FollowState.TouchDown(1); }
         view.Follow();
         Assert.Empty(view.Scroller.Targets);
         view.Scroller.ScrollableHeight = 300;
         view.Follow();
         Assert.Empty(view.Scroller.Targets);
-        if (hold == "pointer") { view.FollowState.PointerLeft(1); }
-        else if (hold == "press") { view.FollowState.Released(1); }
+        if (hold == "press") { view.FollowState.Released(1); }
         else if (hold == "cancel") { view.FollowState.TouchCanceled(1); }
         else { view.FollowState.TouchUp(1); }
         Assert.Equal([300.0], view.Scroller.Targets);
+    }
+
+    // #4243: the owner's mouse rests over the transcript as a reply streams in; the pinned end is followed regardless.
+    [Fact]
+    public void A_pointer_over_the_conversation_does_not_hold_back_a_pinned_end()
+    {
+        var view = new SessionView();
+        view.FollowState.PointerOver(1);
+        view.Follow();
+        view.Scroller.Targets.Clear();
+        view.Scroller.ScrollableHeight = 300;
+        view.Follow();
+        Assert.Equal([300.0], view.Scroller.Targets);
+        Assert.True(view.Pinned);
     }
 
     [Fact]
@@ -636,10 +692,10 @@ public sealed class ConversationEndPinTests
     public void Ending_a_hold_does_not_repin_a_destination_chosen_while_held()
     {
         var view = new SessionView();
-        view.FollowState.PointerOver(1);
+        view.FollowState.TouchDown(1);
         view.Follow();
         view.Scroller.Bring(new Microsoft.UI.Xaml.UIElement { Parent = view.Scroller });
-        view.FollowState.PointerLeft(1);
+        view.FollowState.TouchUp(1);
         Assert.False(view.Pinned);
         Assert.Empty(view.Scroller.Targets);
     }
@@ -902,6 +958,97 @@ public sealed class ConversationEndPinTests
         var back = offsets.Zip(offsets.Skip(1), (a, b) => a - b).Max();
         Assert.True(back <= 0.5 && Math.Abs(offsets[^1] - extent) <= 0.5,
             $"offset after each notch: {string.Join(", ", offsets)} (end {extent}, worst move back {back})");
+    }
+
+    // #4243, the bounce the end re-pin does not reach: the view arrives at the end mid-gesture, before the gesture's final
+    // view change could re-pin it, so the wheel's release still stands when the last rows realise (a tall tool row over its
+    // estimate) and the list lands one viewport (about four notches) short of the new end. The undo of that move needed the
+    // pin the wheel had just released, and the pointer over the conversation holds the end, so nothing put the view back.
+    // The owner's wheel (stepped notches, the pointer over the transcript): three notches in one frame, then one at a time; the
+    // wheel's 250 ms start window lapsing before a notch's first view change (a busy UI thread); and a reply growing meanwhile.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void The_layout_landing_one_viewport_short_of_the_end_mid_gesture_is_undone_though_the_wheel_released_the_pin(bool lapseBeforeView, bool growing)
+    {
+        var view = new SessionView();
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.FollowState.PointerOver(7);
+        view.Scroller.Wheel(); view.Moved(47712, final: false); view.Moved(47424);
+        var (offset, end) = (47424.0, 48000.0);
+        view.Scroller.Wheel(-120); view.Scroller.Wheel(-120);
+        while (offset < end)
+        {
+            view.Scroller.Wheel(-120);
+            if (lapseBeforeView) { view.LapseWheelForProbe(); }
+            offset = Math.Min(offset + 144, end);
+            view.Moved(offset, final: false);
+            if (growing && end == 48000 && offset >= 47712) { end = view.Scroller.ScrollableHeight = 48100; view.ReplyForProbe(); view.DrainForProbe(); }
+        }
+        Assert.False(view.Pinned);
+        // Outside our own layout wrapper: the framework's measure, as the owner's machine runs it.
+        view.Scroller.ScrollableHeight = end + 112;
+        view.Moved(end + 112 - 600, final: false);
+        view.Scroller.Wheel(-120);
+        view.Moved(end + 112 - 600);
+        view.LapseWheelForProbe();
+        view.DrainForProbe();
+        view.Follow();
+        Assert.True(view.Scroller.Targets.Count > 0 && view.Scroller.Targets[^1] == end + 112, $"not put back at the end: {view.PinState()}");
+    }
+
+    // The same landing under a trackpad pan (DirectManipulation), which holds the view and released the pin when it began.
+    [Fact]
+    public void The_layout_landing_one_viewport_short_of_the_end_under_a_pan_is_undone_when_the_pan_ends()
+    {
+        var view = new SessionView();
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.FollowState.PointerOver(7);
+        view.FollowState.PanStarted();
+        view.ReleasePin();
+        view.GestureForProbe("pan");
+        foreach (var offset in new[] { 47500.0, 47800, 48000 }) { view.Moved(offset, final: false); }
+        view.Scroller.ScrollableHeight = 48112;
+        view.Moved(47512, final: false);
+        view.GestureForProbe("none");
+        view.FollowState.PanEnded();
+        view.Moved(47512);
+        view.DrainForProbe();
+        view.Follow();
+        Assert.True(view.Scroller.Targets.Count > 0 && view.Scroller.Targets[^1] == 48112, $"not put back at the end: {view.PinState()}");
+    }
+
+    // The person's own moves back from the end are never undone: a wheel up while a reply grows, a page back with the
+    // extent remeasured, and a wheel up after the layout's move had been undone.
+    [Theory]
+    [InlineData("wheel", 48100.0, 47856.0)]
+    [InlineData("page", 48112.0, 47400.0)]
+    [InlineData("up-after-landing", 48112.0, 47368.0)]
+    public void A_reader_moving_back_from_the_end_is_not_undone(string how, double extent, double to)
+    {
+        var view = new SessionView();
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.FollowState.PointerOver(7);
+        if (how == "up-after-landing")
+        {
+            view.Scroller.Wheel(); view.Moved(47712, final: false); view.Moved(48000, final: false);
+            view.Scroller.ScrollableHeight = extent; view.Moved(47512, final: false);
+            view.Scroller.Wheel(120);
+        }
+        else if (how == "wheel") { view.Scroller.Wheel(120); }
+        view.Scroller.ScrollableHeight = extent;
+        view.Moved(to, final: false);
+        view.Moved(to);
+        view.LapseWheelForProbe();
+        view.DrainForProbe();
+        view.Follow();
+        Assert.Empty(view.Scroller.Targets);
+        Assert.False(view.Pinned);
     }
 
     // A wheel event that raises no view change (another scroller took it, or a zero delta): its hold lapses by

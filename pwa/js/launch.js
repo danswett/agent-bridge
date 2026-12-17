@@ -17,8 +17,13 @@ export const ALLOW_ALL = 'allowAll';
 export const MAX_PROMPT = 16 * 1024;
 const MAX_NAME = 256;
 const MAX_ATTACHMENTS = 10;
+const MAX_COMMAND_BODY = 2048;
+const MAX_COMMAND_KEY = 96;
+const MAX_COMMAND_MAC = 64;
 const TUNING = /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,127}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// The host's fleet name rule (FleetNames.IsValidName): the host checks it, and duplicates, again.
+export const FLEET_NAME = /^[A-Za-z0-9 _.+()-]{1,64}$/;
 
 export const LaunchOutcomes = Object.freeze(['started', 'unconfirmed', 'busy', 'refused', 'failed']);
 // Something may have started: an outcome from a newer host is never read as refused.
@@ -27,10 +32,17 @@ export const readLaunchOutcome = (v) => (LaunchOutcomes.includes(v) ? v : 'uncon
 const utf8 = (s) => new TextEncoder().encode(s).length;
 const cut = (s) => { let out = ''; for (const ch of s) { if (utf8(out + ch) > 64) { break; } out += ch; } return out; };
 const isControl = (c) => /[\u0000-\u001f\u007f-\u009f]/.test(c);
+const commandPart = (s, max) => typeof s === 'string' && s.length > 0 && s.length <= max && !/[^A-Za-z0-9_-]/.test(s);
 
 // Null when the launch can be sent; otherwise why not, in the host's words.
 export function checkLaunch(l) {
+  if (l.fleetName != null && (l.resume != null || l.transfer != null)) { return 'fleetName is only for a new session'; }
   if (l.agent != null && !LAUNCHERS.includes(l.agent)) { return `unknown agent '${cut(l.agent)}'; this protocol launches ${LAUNCHERS.join(', ')}`; }
+  if (l.headless === true && (!['copilot', 'codex'].includes(l.agent) || l.resume != null || l.transfer != null || l.oneShot === true || (l.attachments?.length ?? 0) > 0)) {
+    return 'headless is only for an explicit new copilot or codex session, without oneShot or attachments';
+  }
+  // Plan mode is a headless Codex session's alone: only there does the host start the turns.
+  if (l.plan === true && (l.agent !== 'codex' || l.headless !== true)) { return 'plan is only for a headless codex session'; }
   for (const name of ['workspace', 'resume', 'profile', 'model', 'effort', 'context']) {
     const v = l[name];
     if (v == null) { continue; }
@@ -46,6 +58,11 @@ export function checkLaunch(l) {
   if (l.transfer != null) {
     if (l.resume != null) { return 'a transferred session is brought from another machine; name a session to resume or one to transfer, not both'; }
     if (l.workspace == null) { return 'a session from another machine has no folder here; name the workspace it opens in'; }
+    const t = l.transfer;
+    if (typeof t.from !== 'string' || t.from.length !== 32 || !/^[0-9a-f]{32}$/.test(t.from)) { return 'transfer.from must be the device id of the machine the session is on'; }
+    if (typeof t.session !== 'string' || !UUID.test(t.session)) { return 'transfer.session must be the UUID of a session on that machine'; }
+    if (t.command == null) { return 'transfer.command is missing: a transfer needs a command signed by the device asking for it'; }
+    if (!commandPart(t.command.body, MAX_COMMAND_BODY) || !commandPart(t.command.by, MAX_COMMAND_KEY) || !commandPart(t.command.mac, MAX_COMMAND_MAC)) { return 'the signed command is malformed'; }
   }
   if (l.workspace === '') { return 'the workspace is empty'; }
   if (l.permissions != null && l.permissions !== ASK && l.permissions !== ALLOW_ALL) { return `unknown permissions '${cut(l.permissions)}'; use '${ASK}' or '${ALLOW_ALL}'`; }
@@ -90,6 +107,9 @@ export function readLaunchOptions(raw) {
       defaults: { model: str(d.model), effort: str(d.effort), context: str(d.context), profile: str(d.profile) },
       attachments: x.attachments === true,
       needsPrompt: x.needsPrompt === true,
+      // The host would admit a headless launch of it now, and may be asked for Plan mode with one (v1-launch.md).
+      headless: x.headless === true,
+      plan: x.plan === true,
     };
   }).filter(Boolean);
   const workspaces = (Array.isArray(o.workspaces) ? o.workspaces : []).map((w) => {
@@ -115,6 +135,9 @@ export function readLaunchOptions(raw) {
       permissions: d.permissions === ALLOW_ALL ? ALLOW_ALL : ASK,
     },
     busy: str(o.busy),
+    // The host admits a headless Copilot launch now (agents.headless.copilot on): the form may offer its Headless tick. Null when it
+    // does not say, so agents[copilot].headless may; a stated false wins.
+    headless: typeof o.headless === 'boolean' ? o.headless : null,
     trust: (Array.isArray(o.trust) ? o.trust : []).map(readTrustQuestion).filter(Boolean),
   };
 }
@@ -170,6 +193,8 @@ export function readTrustQuestion(raw) {
     askedAt: str(q.askedAt),
     answerable: q.answerable === true,
     atMachine: str(q.atMachine),
+    // Set only once the machine stopped reading the window: when it last saw the question there.
+    ...(str(q.wasAskingAt) ? { wasAskingAt: q.wasAskingAt } : {}),
   };
 }
 

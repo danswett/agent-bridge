@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using AgentBridge.App.Core;
 using Microsoft.Extensions.Time.Testing;
 using Microsoft.Win32.SafeHandles;
@@ -36,13 +37,35 @@ public sealed class WindowsMiniDumpTests : IDisposable
     }
 
     [Fact]
-    public void A_dump_is_a_real_minidump_of_a_child_process_named_for_its_time_and_far_smaller_than_a_full_one()
+    public async Task A_dump_is_a_real_minidump_of_a_child_process_named_for_its_time_and_far_smaller_than_a_full_one()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        using var child = Process.Start(new ProcessStartInfo("cmd.exe", "/k") { RedirectStandardInput = true, UseShellExecute = false, CreateNoWindow = true })!;
+        using var child = Process.Start(new ProcessStartInfo("cmd.exe", "/d /q /k echo ready")
+        {
+            RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true,
+        })!;
         string? path;
-        try { path = new WindowsMiniDump(folder, time, freeBytes: () => 50L << 30, dump: (_, file) => WindowsMiniDump.Native(child, file)).Write(); }
-        finally { child.Kill(true); child.WaitForExit(); }
+        try
+        {
+            // Process.Start is not readiness: allow shell banners, but require the child's exact marker before capture.
+            using var readyDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            string? line;
+            do { line = await child.StandardOutput.ReadLineAsync(readyDeadline.Token); }
+            while (line is not null && line != "ready");
+            Assert.Equal("ready", line);
+            path = new WindowsMiniDump(folder, time, freeBytes: () => 50L << 30, dump: (_, file) =>
+            {
+                var written = WindowsMiniDump.Native(child, file);
+                var error = Marshal.GetLastWin32Error();
+                Assert.True(written, $"MiniDumpWriteDump failed for the ready child (Win32 error {error}).");
+                return written;
+            }).Write();
+        }
+        finally
+        {
+            if (!child.HasExited) { child.Kill(true); }
+            child.WaitForExit();
+        }
 
         Assert.NotNull(path);
         Assert.Equal(folder, Path.GetDirectoryName(path));

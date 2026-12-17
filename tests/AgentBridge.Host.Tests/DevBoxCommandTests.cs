@@ -6,7 +6,7 @@ using Xunit;
 // -DryRun. Dev Center is a fake that records every call; every name is made up.
 public sealed class DevBoxCommandTests : IDisposable
 {
-    static readonly DevBoxIdentity Box = new(new Uri("https://tenant-fake-dc.westus3.devcenter.azure.com"), "FakeProject", "fake-box");
+    static readonly DevBoxIdentity Box = new(new Uri("https://tenant-fake-dc.westus3.devcenter.azure.com"), "FakeProject", "fake-box", "fake-tenant", "fake-user");
     readonly string root = Path.Combine(Path.GetTempPath(), "abdbc-" + Guid.NewGuid().ToString("N")[..8]);
     readonly List<(HttpMethod Method, string Uri)> calls = [];
     readonly List<string> logged = [];
@@ -27,7 +27,7 @@ public sealed class DevBoxCommandTests : IDisposable
                 ? """{"value":[{"name":"idle-stopondisconnect","actionType":"Stop","next":{"scheduledTime":"2000-01-01T00:00:00Z"}}]}""" : ""));
         }
 
-        public Task<string> GetAsync(CancellationToken cancellationToken = default) => Task.FromResult("fake-token");
+        public Task<string> GetAsync(DevBoxIdentity identity, CancellationToken cancellationToken = default) => Task.FromResult("fake-token");
     }
 
     Task<int> Run(string verb, KeepAwakeOwner? agentHaBridge = null, bool keepAwake = false)

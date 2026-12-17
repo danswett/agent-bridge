@@ -205,12 +205,14 @@ public sealed class ScriptCallerTests : IDisposable
     [InlineData("session.reply")]
     [InlineData("session.stop")]
     [InlineData("session.rename")]
+    [InlineData("session.title")]
     [InlineData("session.history")]
     [InlineData("sessions.list")]
     [InlineData("load.get")]
     [InlineData("host.restart")]
     [InlineData("hello")]
     [InlineData("agent.hello")]
+    [InlineData("agent.receipt")]
     [InlineData("future.operation")]
     public async Task A_script_connection_never_falls_back_to_person_authority_even_after_expiry(string op)
     {
@@ -302,8 +304,10 @@ public sealed class ScriptCallerTests : IDisposable
         store.Accept(channel, newer.Credential);
         var roster = new Roster { Machines = [], OnRead = () => { if (expire) { clock.Now = Started.AddHours(1); } } };
         var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => new FleetList(store, roster, audit: new AgentAuditLog(root))
+            { LookupRetryDelay = (_, _) => Task.CompletedTask }
             .FindAsync(channel, JsonSerializer.SerializeToElement(new { sessionId = "agent_bridge_1234567890abcdef" })));
-        Assert.Contains(expire ? "credential is no longer live" : "agent_bridge_1234567890abcdef", refusal.Message);
+        if (expire) { Assert.Contains("credential is no longer live", refusal.Message); }
+        else { Assert.Equal("refused: coverageUnknown", refusal.Message); }
         Assert.Equal(expire ? 2 : 1, Store().Count);
     }
 
@@ -399,7 +403,7 @@ public sealed class ScriptCallerTests : IDisposable
             .SelectMany(File.ReadAllLines).Skip(1)
             .Select(line => JsonDocument.Parse(line).RootElement.Clone()).ToArray();
 
-    static IProtocolChannel Local(ProcessAncestry ancestry)
+    internal static IProtocolChannel Local(ProcessAncestry ancestry)
     {
         var constructor = typeof(LocalChannel).GetConstructors(System.Reflection.BindingFlags.Instance |
             System.Reflection.BindingFlags.NonPublic).Single(c => c.GetParameters().Length is 6 or 7);

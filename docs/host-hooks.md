@@ -22,7 +22,11 @@ Results stay visible, including incomplete setup; successful setup requests fres
 evidence. A scan failure remains a separate visible error without erasing the setup outcome.
 Neither action restarts the host, signs in to a CLI, approves a workspace, or accepts trust.
 Restart is explicitly requested after setup is attempted, conservatively including failures
-that might have changed part of the registration. Start new sessions after restarting.
+that might have changed part of the registration. A successful Codex-only Set up / Repair on a
+completed migration uses its existing intake and does not newly require a host restart;
+any earlier pending restart remains pending. Remove connection and failed or interrupted
+setup keep the conservative restart requirement. Start new sessions after setup (and after
+restarting when requested).
 Older hosts disable setup until updated; non-Windows hosts do not advertise this capability.
 
 Run these commands from a terminal you opened yourself, not inside an agent session (#67).
@@ -66,9 +70,20 @@ migration lock), `intake.json` and the migrated runtime stay as migrate wrote th
 runtime or pointer is made. Copilot and Claude still refuse there (migrate re-pointed them), as do a
 retained `agent-ha-bridge` or `copilot-ha-bridge` marketplace, another profile's marker, an
 unreadable Codex home or marketplace list and a hook path with a space. Remove connection
-reverses only this registration. An unmigrated profile with a legacy root still refuses. G5 still
+reverses only this registration. An unmigrated profile with a legacy root (`~\.agent-ha-bridge`)
+is judged by what the folder is (#3644). A **full installation** (it has `installation.json`) still
+refuses, and the app says to run `agent-bridge-host migrate --dry-run`, then `migrate`, in a terminal
+of the person's own. A folder nothing uses is **retired** by a real Set up press only: no process runs
+from it or names it, no session registration under `runtime\agent-bridge-claude` or `-codex` was written
+in the last 24 hours, and no Codex, Claude or Copilot config refers to it. Set up then renames it to
+`.agent-ha-bridge.legacy-<yyyyMMdd-HHmmss>` (UTC; never deletes it) after every other check passed, and
+records the rename in `<profile>\legacy-retired-<stamp>.json` with the exact rename-back command.
+Anything else (a recent registration, a running process, a config that names it, a link, a file it
+cannot read) still refuses and the app names the folder and the reason. A dry run, the CLI install
+check and Remove never rename it. The host reads registration roots on each scan, so the rename
+needs no host restart of its own; Set up's usual restart is unchanged. G5 still
 checks the legacy daemon before intake or delivery. Fresh setup never writes the legacy
-home, changes a legacy task or starts a host automatically.
+home's contents, changes a legacy task or starts a host automatically.
 Every agent's preflight checks Claude bridge commands, excluding this profile's owned
 standalone commands. Every agent's setup and removal also check an existing Codex home
 using the profile's configured Codex CLI, refusing retained `agent-ha-bridge` or
@@ -236,6 +251,7 @@ holds every name; it is tested against files the Go hook writes and the daemon r
 | `agent-bridge-daemon.heartbeat` | The consumer: the daemon each pass, the host's intake at most every 30 s when idle | A hook spools only while this is younger than 60 s (`Test-BridgeDaemonAlive`). The daemon writes its pid; the host writes its own, so it can remove only its own when it stops |
 | `agent-bridge-spool\<name>.json` | Either hook | `{ "v": 1, "agent", "hook", "ancestors": [pids, nearest first], "receivedAt", "event": <stdin verbatim> }`, written as `<name>.json.tmp` and renamed so no reader sees half of one |
 | `agent-bridge-hook.log` (+ `.1`) | Either hook | One JSON line per run: `{ at, agent, hook, path, reason?, ms }`. `path` is `spool`, `fallback` (the Go hook ran its PowerShell) or `reply` (the fixed reply alone). Rotated at 1 MB, keeping one previous file. This product's hooks rotate one at a time, under `agent-bridge-hook.log.lock`, and only a log still full once they hold it: two that both saw it full would otherwise move the first's fresh log over the megabyte just rotated (the Go hook rotates unlocked, as it always has). This product's hook appends each line in one write through an append-only handle (`FILE_APPEND_DATA`, as the Go hook's `O_APPEND`), so two hooks finishing together never overwrite each other's line on Windows |
+| `agent-bridge-hook-failures\failure-<0-2>.json` | This product's hook | A run that failed unexpectedly (#742): `{ "v": 1, "version"?, "type" }`, the hook's release and the exception's type name only, written as `<name>.json.tmp` and moved into a free slot without replacing one, so at most three wait even when hooks fail at once. The host's intake journals each as `HookFailed` ([crash-reports.md](design/crash-reports.md)) and removes it; it touches only these slots, and nothing in a linked folder |
 
 `<name>` is the time in Unix nanoseconds (20 digits), the hook's pid and 8 random hex digits.
 Names sort in the order the events happened, which is the order they are handled. Events are

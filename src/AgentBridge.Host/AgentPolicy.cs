@@ -1,15 +1,17 @@
 using System.Text.Json;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
 // config.json's agents section (docs/host-config.md; design/agent-principals.md 5.1): what this
-// machine lets agents do, in both directions. It is changed only at the machine, so nothing here
-// is ever read from a wire request. Nothing consumes it yet (#720 slice 4 and the audit log do).
+// machine lets agents do, in both directions. It is changed at the machine, or by a person's signed manage.agents.set press while
+// restrictions are off (ManageAgents); nothing here is ever read from a wire request. Not every key is read yet: docs/host-config.md says which.
 //
-// Fail closed: an absent section is Off (agents are off, every grant off, the design's default
-// limits). A section, or a nested object, that is not what it should be is Off too, and said.
-// A single bad key falls back to that key's own safe default, which is always the narrowest
-// value, so an error never widens a grant. Limits can only be lowered: the design's number is
+// Phase 1 (owner, Dec 13): with agents.restrictions off, agents.enabled and agents.launch.enabled are on unless the person
+// states them false, and an absent section is Default (both on, every grant off, the design's default limits). Fail closed:
+// a section, or a nested object, that is not what it should be is Off, and said.
+// A single bad key falls back to that key's own default; docs/host-config.md says which cases are
+// not reported and which do not narrow. Limits can only be lowered: the design's number is
 // both the default and the ceiling. Invalid launch limits refuse launch rather than silently
 // using defaults; all four are required when launch is enabled. Unknown keys are said and ignored.
 public sealed record AgentPolicy
@@ -18,9 +20,24 @@ public sealed record AgentPolicy
     public const string ScopeNone = "none", ScopeRead = "read", ScopeReadReply = "read+reply", ScopeReadReplyLaunch = "read+reply+launch";
 
     public static readonly AgentPolicy Off = new();
+    public static readonly AgentPolicy Default = new() { Enabled = true, LaunchEnabled = true, HeadlessCopilot = true };
 
     public bool Enabled { get; init; }
     public bool LaunchEnabled { get; init; }
+    // The fleet launch route (launch:fleet script credentials). Off until the owner sets agents.fleetLaunch.enabled in config.json; never read from a wire request (#2770).
+    public bool FleetLaunchEnabled { get; init; }
+    // agents.endWhenIdle.enabled (#5650): the host ends a session launched with --end-when-idle once it is idle (EndWhenIdleService).
+    public bool EndWhenIdleEnabled { get; init; }
+    // Whether the person stated it: launched reviewers are ended when idle unless it is stated false (Chief S53 ruling, Dec 13).
+    public bool EndWhenIdleSet { get; init; }
+    // The host's idle end, for --end-when-idle and reviewer sessions alike: on unless the person states agents.endWhenIdle.enabled false
+    // (Chief S54, Dec 16: an opt-in left off on a target host silently kept every --end-when-idle headless session alive).
+    public bool IdleEndOn => !EndWhenIdleSet || EndWhenIdleEnabled;
+    // agents.headless.copilot (docs/design/session-adoption.md section 4): the person's switch that admits new headless
+    // Copilot launches and adoptions on this host. On unless stated false (owner, Dec 15: headless is the default); turning it
+    // off never strands an inbox-owned or adopting session.
+    public bool HeadlessCopilot { get; init; }
+    public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
     public string IssueLaunched { get; init; } = ScopeNone;
@@ -31,9 +48,17 @@ public sealed record AgentPolicy
     public AgentInboundPolicy InboundRemote { get; init; } = AgentInboundPolicy.Off;
     public IReadOnlyList<string> ExcludedSessions { get; init; } = [];
     public IReadOnlyList<string> ExcludedWorkspaces { get; init; } = [];
+    // A session is excluded by its id and nothing else: never by a title or a fleet name.
+    public bool Excludes(string session) => ExcludedSessions.Contains(session, StringComparer.OrdinalIgnoreCase);
     // The role names that count as coordinators for resume (#4318), set only by the person; empty means resume is off.
     public IReadOnlyList<string> ResumeRoles { get; init; } = [];
+    // agents.chiefRole (#6860): the coordinator role, set only by the person, whose sessions are the Chief; null means nobody is.
+    // It moves to FleetRoleAccountPolicy.ChiefRole when the account store ships.
+    public string? ChiefRole { get; init; }
     public AgentPolicyLimits Limits { get; init; } = AgentPolicyLimits.Default;
+    // agents.restrictions (#6382): Phase 1 defaults the policy gates (grants, allow-lists, pins, caller checks) off; "on" restores them.
+    // The own-account boundary and the kill switches never depend on it. A bad value is "on".
+    public bool Restrictions { get; init; }
 
     // "prefix" or "none"; the design forces the prefix for cross-account, so prefix is the default.
     public string Label { get; init; } = "prefix";
@@ -41,23 +66,54 @@ public sealed record AgentPolicy
     public static (AgentPolicy Policy, IReadOnlyList<string> Problems) Read(JsonElement? section)
     {
         var problems = new List<string>();
-        if (section is not { } s || s.ValueKind == JsonValueKind.Null) { return (Off, problems); }
+        if (section is not { } s) { return (Default, problems); }
+        // A stated null is not an absent section: it reads as off, as it always has.
+        if (s.ValueKind == JsonValueKind.Null) { return (Off, problems); }
         if (s.ValueKind != JsonValueKind.Object) { return Denied(problems, "agents is not an object"); }
         var policy = Off;
         JsonElement? launchLimits = null;
         var inboundLocal = AgentInboundPolicy.Off;
         var inboundRemote = AgentInboundPolicy.Off;
+        var headlessStated = false;
         foreach (var p in s.EnumerateObject())
         {
             switch (p.Name)
             {
                 case "enabled": policy = policy with { Enabled = Bool(p.Value, "agents.enabled", problems) }; break;
+                case "restrictions": policy = policy with { Restrictions = Choice(p.Value, "agents.restrictions", ["off", "on"], "on", problems) == "on" }; break;
+                case "fleetRoleLaunch":
+                    policy = policy with { FleetRoleLaunch = FleetRoleLaunchPolicy.Read(p.Value, problems) };
+                    break;
                 case "fleet":
                     if (!Object(p.Value, "agents.fleet", problems, out var fleet)) { return Denied(problems); }
                     foreach (var f in fleet.EnumerateObject())
                     {
                         if (f.Name == "workspaces") { policy = policy with { FleetWorkspaces = Strings(f.Value, "agents.fleet.workspaces", problems) ?? [] }; }
                         else { Unknown($"agents.fleet.{f.Name}", problems); }
+                    }
+                    break;
+                case "fleetLaunch":
+                    if (!Object(p.Value, "agents.fleetLaunch", problems, out var fleetLaunch)) { return Denied(problems); }
+                    foreach (var f in fleetLaunch.EnumerateObject())
+                    {
+                        if (f.Name == "enabled") { policy = policy with { FleetLaunchEnabled = Bool(f.Value, "agents.fleetLaunch.enabled", problems) }; }
+                        else { Unknown($"agents.fleetLaunch.{f.Name}", problems); }
+                    }
+                    break;
+                case "headless":
+                    if (!Object(p.Value, "agents.headless", problems, out var headless)) { return Denied(problems); }
+                    foreach (var h in headless.EnumerateObject())
+                    {
+                        if (h.Name == "copilot") { policy = policy with { HeadlessCopilot = Bool(h.Value, "agents.headless.copilot", problems) }; headlessStated = true; }
+                        else { Unknown($"agents.headless.{h.Name}", problems); }
+                    }
+                    break;
+                case "endWhenIdle":
+                    if (!Object(p.Value, "agents.endWhenIdle", problems, out var endWhenIdle)) { return Denied(problems); }
+                    foreach (var e in endWhenIdle.EnumerateObject())
+                    {
+                        if (e.Name == "enabled") { policy = policy with { EndWhenIdleEnabled = Bool(e.Value, "agents.endWhenIdle.enabled", problems), EndWhenIdleSet = true }; }
+                        else { Unknown($"agents.endWhenIdle.{e.Name}", problems); }
                     }
                     break;
                 case "launch":
@@ -109,8 +165,15 @@ public sealed record AgentPolicy
                             if (!Object(i.Value, "agents.inbound.exclude", problems, out var exclude)) { return Denied(problems); }
                             foreach (var e in exclude.EnumerateObject())
                             {
-                                if (e.Name == "sessions") { policy = policy with { ExcludedSessions = Strings(e.Value, "agents.inbound.exclude.sessions", problems) ?? [] }; }
-                                else if (e.Name == "workspaces") { policy = policy with { ExcludedWorkspaces = Strings(e.Value, "agents.inbound.exclude.workspaces", problems) ?? [] }; }
+                                if (e.Name == "sessions")
+                                {
+                                    // Anything but a session id may have been meant to keep a session out of reach and would match
+                                    // none, so the policy is off. The entry itself is not repeated into the log.
+                                    var ids = Strings(e.Value, "agents.inbound.exclude.sessions", problems, keep: int.MaxValue);
+                                    if (ids is null || !ids.All(FleetSessionId.IsCanonical)) { return Denied(problems, "agents.inbound.exclude.sessions holds session ids only (lowercase UUIDs, 8-4-4-4-12)"); }
+                                    policy = policy with { ExcludedSessions = ids };
+                                }
+                                else if (e.Name == "workspaces") { policy = policy with { ExcludedWorkspaces = Strings(e.Value, "agents.inbound.exclude.workspaces", problems, keep: int.MaxValue) ?? [] }; }
                                 else { Unknown($"agents.inbound.exclude.{e.Name}", problems); }
                             }
                         }
@@ -127,6 +190,10 @@ public sealed record AgentPolicy
                         else if (roles is not null) { problems.Add("agents.resume.roles: a role is letters, digits and hyphens, up to 64"); }
                     }
                     break;
+                case "chiefRole":
+                    if (p.Value.ValueKind == JsonValueKind.String && LaunchProtocol.IsRole(p.Value.GetString())) { policy = policy with { ChiefRole = p.Value.GetString() }; }
+                    else { problems.Add("agents.chiefRole is one coordinator role name (letters, digits and hyphens, up to 64); nobody is the Chief"); }
+                    break;
                 case "limits":
                     if (!Object(p.Value, "agents.limits", problems, out var limits)) { return Denied(problems); }
                     launchLimits = limits;
@@ -135,7 +202,18 @@ public sealed record AgentPolicy
                 default: Unknown($"agents.{p.Name}", problems); break;
             }
         }
-        var parsedLimits = AgentLaunchLimits.Read(launchLimits, policy.LaunchEnabled, problems);
+        // Phase 1: unstated switches are on while restrictions are off, and off when they are on; a stated value always stands.
+        var stated = s.TryGetProperty("launch", out var launchSection) && launchSection.ValueKind == JsonValueKind.Object && launchSection.TryGetProperty("enabled", out _);
+        if (!policy.Restrictions)
+        {
+            if (!s.TryGetProperty("enabled", out _)) { policy = policy with { Enabled = true }; }
+            if (!stated) { policy = policy with { LaunchEnabled = true }; }
+        }
+        // Headless is the default (owner, Dec 15): unstated, it follows agents.enabled, so a host with agents off
+        // never admits a headless session it did not state; a stated value always stands.
+        if (!headlessStated) { policy = policy with { HeadlessCopilot = policy.Enabled }; }
+        // Phase 1 (#6382): with restrictions off a missing limit is its built-in default; a stated bad value is still a problem.
+        var parsedLimits = AgentLaunchLimits.Read(launchLimits, policy.LaunchEnabled && policy.Restrictions, problems);
         return (policy with { InboundLocal = inboundLocal, InboundRemote = inboundRemote, Limits = policy.Limits with { Launch = parsedLimits } }, problems);
     }
 
@@ -228,7 +306,7 @@ public sealed record AgentPolicy
     static (AgentPolicy, IReadOnlyList<string>) Denied(List<string> problems, string? why = null)
     {
         if (why is not null) { problems.Add(why); }
-        problems.Add("agents: every agent command, inbound and outbound, is denied until it is fixed");
+        problems.Add("agents: the agents policy is off until this is fixed; agent.send and non-fleet Home Assistant launches carry on; HA fleet launches require readable policy");
         return (Off, problems);
     }
 
@@ -263,11 +341,13 @@ public sealed record AgentPolicy
         return fallback;
     }
 
-    static List<string>? Strings(JsonElement v, string path, List<string> problems)
+    // keep bounds a list that grants: a name past it grants nothing. An exclude list denies, so it is never cut:
+    // a dropped name there would be reachable, with nothing said.
+    static List<string>? Strings(JsonElement v, string path, List<string> problems, int keep = 64)
     {
         if (v.ValueKind == JsonValueKind.Array && v.EnumerateArray().All(e => e.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(e.GetString())))
         {
-            return v.EnumerateArray().Select(e => e.GetString()!).Distinct().Take(64).ToList();
+            return v.EnumerateArray().Select(e => e.GetString()!).Distinct().Take(keep).ToList();
         }
         problems.Add($"{path} is not a list of names, so it is empty");
         return null;
@@ -322,7 +402,7 @@ public sealed record AgentPolicyLimits
                 case "perPairPerMinute": result = result with { PerPairPerMinute = AgentPolicy.Int(p.Value, path, 1, d.PerPairPerMinute, d.PerPairPerMinute, problems) }; break;
                 case "perTargetPerMinute": result = result with { PerTargetPerMinute = AgentPolicy.Int(p.Value, path, 1, d.PerTargetPerMinute, d.PerTargetPerMinute, problems) }; break;
                 case "launchesPerOriginPerHour" or "launchesPerMachinePerHour" or "launchAttemptsPerOriginPerHour"
-                    or "liveAgentLaunched" or "agentLaunchedIdleHours": break;
+                    or "liveAgentLaunched" or "agentLaunchedIdleHours" or "fleetPerHour" or "liveFleetWorkers" or "raise": break;
                 default: problems.Add($"{path} is not a setting; ignored"); break;
             }
         }

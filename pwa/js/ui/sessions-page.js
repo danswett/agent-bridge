@@ -27,6 +27,7 @@ import { AttachmentLimits } from '../attachments.js';
 import { maxPlain } from '../blobs.js';
 import { UNSUPPORTED_SESSIONS } from '../brand.js';
 import { SessionOrder, SORTS, SORT_LABELS, YOUR_ORDER_NAME } from '../session-order.js';
+import { countLine, countSessions } from '../session-count.js';
 import { NeedsYouLane } from './needs-you-view.js';
 import { SignInBanners } from './sign-in-view.js';
 import { AppBadge } from '../needs-you.js';
@@ -40,6 +41,7 @@ import { HistoryStore } from '../history-store.js';
 import { RowMenu } from './row-menu.js';
 import { phoneMedia } from '../phone-viewport.js';
 import { LoadFeed } from '../load-feed.js';
+import { INBOX } from '../inbox.js';
 import { glyph } from './glyph.js';
 import { whileVisible } from './ticker.js';
 
@@ -265,6 +267,7 @@ export class SessionsPage {
         return client ? client.getSubagent(id, agent) : Promise.reject(new Error('not connected'));
       },
       machine: (hostId) => ({ name: hosts.nameOf(hostId) ?? 'another machine', show: this.#several() }),
+      machineNameOf: (id) => hosts.nameOf(id),
       answering: (hostId) => this.answering(hostId),
       order: this.order,
       shows: (hostId) => hosts.shows(hostId),
@@ -536,6 +539,27 @@ export class SessionsPage {
     if (!link) { return null; }
     return {
       service: this.answers, replies: this.replies, stops: this.stops, hostId,
+      setTitle: (id, title) => {
+        const route = this.hosts.route(hostId);
+        if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
+        return route.client.setTitle(id, title);
+      },
+      showWindow: (id) => {
+        const route = this.hosts.route(hostId);
+        if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
+        return route.client.request('session.window.show', { id }, { timeoutMs: 15000 });
+      },
+      clearInput: (id, confirm) => {
+        const route = this.hosts.route(hostId);
+        if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
+        return route.client.request('session.input.clear', confirm ? { id, confirm } : { id }, { timeoutMs: 15000 });
+      },
+      // #5868's person verbs for one session's inbox (#5891), offered with inbox.person.
+      inbox: (verb, session) => {
+        const route = this.hosts.route(hostId);
+        if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
+        return route.client.request(INBOX.op, { verb, session }, { timeoutMs: 15000 });
+      },
       capabilities: link.capabilities, readOnly: link.machine?.readOnly ?? null,
       stale: this.hosts.staleOf(hostId),
       largeAttachments: () => largeLimit(link.capabilities, this.relayMax()),
@@ -783,7 +807,7 @@ export class SessionsPage {
     const was = body.dataset.sessionOpen;
     body.dataset.sessionOpen = this.#open && this.view?.selected ? 'true' : 'false';
     body.dataset.inspector = this.#inspectorHidden ? 'hidden' : 'shown';
-    this.dividers?.refresh();
+    this.dividers?.apply();
     const none = this.$('no-session');
     if (none) { none.hidden = !!this.view?.selected; }
     // Push and pop (ui.md §5.3): on a phone the screen that comes covers the other at once, and
@@ -1005,12 +1029,13 @@ export class SessionsPage {
   #drawCount(n) {
     const { hosts, $ } = this;
     const several = this.#several();
-    const machines = new Set(several ? hosts.sessions.list().map((e) => e.hostId) : []).size;
     // One machine shown: named here, since the machine tabs may be gone and the rows don't say
     // which machine they are on, yet it is the one answers and replies go to.
     const ids = hosts.shownIds();
     const one = !several && ids.length === 1 ? hosts.nameOf(ids[0]) : null;
-    $('session-count').textContent = !n ? '' : several ? `${n} live on ${plural(machines, 'machine', 'machines')}` : one ? `${n} live on ${one}` : `${n} live`;
+    // Live sessions only, as the fleet roster lists them (#4547): rows kept for a machine that is
+    // offline or not confirmed stay in the list, read as stale, and are counted apart.
+    $('session-count').textContent = countLine(countSessions(hosts.sessions.list(), (id) => hosts.staleOf(id)), { several, one });
     const links = hosts.links();
     const synced = (l) => l.phase === 'open' && l.client?.synced !== false;
     // Only once every machine shown has said what it has, or that it can't: an empty list is

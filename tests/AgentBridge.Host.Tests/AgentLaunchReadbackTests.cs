@@ -95,13 +95,15 @@ public sealed class AgentLaunchReadbackTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
-    [Fact]
-    public async Task The_options_readback_lists_only_offered_agents_models_and_workspace_labels_without_paths()
+    [Theory]
+    [InlineData("claude")]
+    [InlineData("copilot")]
+    public async Task The_options_readback_lists_only_offered_agents_models_and_workspace_labels_without_paths(string agentId)
     {
         File.WriteAllText(Path.Combine(f.Root, HostSettings.FileName), """
-            {"agents":{"enabled":true,"inbound":{"local":{"launch":{
-              "workspaces":["App"],"permissions":"ask","agents":["claude"]}}}}}
-            """);
+            {"agents":{"enabled":true,"restrictions":"on","inbound":{"local":{"launch":{
+              "workspaces":["App"],"permissions":"ask","agents":["AGENT"]}}}}}
+            """.Replace("AGENT", agentId));
         locator.Installed["claude"] = @"C:\fake\claude.exe";
         var launcher = Launcher(Config(c => c with { Workspaces = [new("App", app, true), new("API", api, true)] }));
         var (handle, _, channel) = Pipe(launcher);
@@ -109,7 +111,8 @@ public sealed class AgentLaunchReadbackTests : LaunchFlowFixture
         var options = JsonSerializer.SerializeToElement(await handle(channel, LaunchProtocol.Options, Body(new LaunchRequest { Request = "unused" })), ProtocolJson.Options);
 
         var agent = Assert.Single(options.GetProperty("agents").EnumerateArray());
-        Assert.Equal("claude", agent.GetProperty("id").GetString());
+        Assert.Equal(agentId, agent.GetProperty("id").GetString());
+        Assert.False(agent.TryGetProperty("oneShot", out _));
         Assert.NotEmpty(agent.GetProperty("models").EnumerateArray());
         Assert.Equal("App", Assert.Single(options.GetProperty("workspaces").EnumerateArray()).GetProperty("label").GetString());
         Assert.DoesNotContain("path", options.GetRawText(), StringComparison.OrdinalIgnoreCase);
@@ -119,20 +122,43 @@ public sealed class AgentLaunchReadbackTests : LaunchFlowFixture
         Assert.DoesNotContain("allowAll", options.GetRawText());
     }
 
+    // #6382: with agents.restrictions off (the default) and no inbound allow-list, an ungranted launch may name any offered agent and
+    // any approved workspace the person has not excluded, plain ones too since the owner's Dec 13 16:24 ruling, so the options offer
+    // exactly those, still as labels without paths.
     [Fact]
-    public async Task A_replayed_busy_launch_hides_the_startup_question_and_never_answers_it()
+    public async Task With_restrictions_off_and_no_allow_list_the_options_offer_what_an_ungranted_launch_may_name()
+    {
+        File.WriteAllText(Path.Combine(f.Root, HostSettings.FileName), """{"agents":{"enabled":true,"inbound":{"exclude":{"workspaces":["API"]}}}}""");
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        var launcher = Launcher(Config(c => c with { Workspaces = [new("App", app, true), new("API", api, true), new("Open", f.Root, false)] }));
+        var (handle, _, channel) = Pipe(launcher);
+
+        var options = JsonSerializer.SerializeToElement(await handle(channel, LaunchProtocol.Options, Body(new LaunchRequest { Request = "unused" })), ProtocolJson.Options);
+
+        Assert.Equal((await launcher.OptionsAsync()).Agents.Select(a => a.Id), options.GetProperty("agents").EnumerateArray().Select(a => a.GetProperty("id").GetString()));
+        Assert.Contains("claude", options.GetProperty("agents").EnumerateArray().Select(a => a.GetProperty("id").GetString()));
+        Assert.Equal(["App", "Open"], options.GetProperty("workspaces").EnumerateArray().Select(w => w.GetProperty("label").GetString()));
+        Assert.DoesNotContain(f.Root, options.GetRawText());
+    }
+
+    [Fact]
+    public async Task A_replayed_launch_that_waited_behind_a_startup_question_hides_it_and_never_answers_it()
     {
         screens.Rows = ["Confirm folder trust", app, "Do you trust the files in this folder?",
             "\u276f 1. Yes", "  2. Yes, and remember this folder for future sessions", "  3. No (Esc)"];
-        var launcher = Launcher(Config());
+        var launcher = Launcher(Config(c => c with { QueueWait = TimeSpan.FromSeconds(1) }));
         await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Workspace = "App" }, "person-device");
         var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Workspace = "App" };
-        Assert.Equal(LaunchOutcome.Busy, (await launcher.LaunchAsync(request, Principal)).Outcome);
+        // #5551: an agent's launch waits behind the question rather than being told busy, and at its deadline fails queue-timeout.
+        var waiting = launcher.LaunchAsync(request, Principal);
+        await WaitForLogAsync($"launch {request.Request![..8]}: waiting to start");
+        clock.Advance(TimeSpan.FromSeconds(2));
+        Assert.Equal(LaunchOutcome.Failed, (await waiting.WaitAsync(Patience)).Outcome);
         var (handle, _, channel) = Pipe(launcher);
 
         var repeat = await Replay(handle, channel, request);
 
-        Assert.Equal(LaunchOutcome.Busy, repeat.Outcome);
+        Assert.Equal(LaunchOutcome.Failed, repeat.Outcome);
         Assert.Null(repeat.Trust);
         Assert.DoesNotContain(app, repeat.Reason);
         Assert.DoesNotContain("Copilot", repeat.Reason);

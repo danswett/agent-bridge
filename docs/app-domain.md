@@ -20,7 +20,7 @@ Without #1071 the variable is ignored and the new address would show the spikes'
 1. **Relay first.** Deploy the relay with `https://app.slipgates.com` in `allowedOrigins`
    (`infra/regions/westus2.bicepparam`, see `docs/relay-deploy.md`): staging, then production. Both
    origins stay allowed, so the current app keeps working.
-2. **Check the relay is ready:** `pwsh infra/smoke-app-domain.ps1 -RelayOnly`. It asks only whether
+2. **Check the relay is ready:** `dotnet run --project tools/AgentBridge.Quality -- smoke-app-domain --relay-only`. It asks only whether
    the relay's CORS answer allows `https://app.slipgates.com`, which works before the address
    exists. It fails until step 1 is live in production.
 3. **In one sitting:**
@@ -29,9 +29,10 @@ Without #1071 the variable is ignored and the new address would show the spikes'
      issued, enforce HTTPS.
    - Repository variable `PAGES_APP_AT_ROOT` = `true`, then run the Pages workflow (Actions, Pages,
      Run workflow). Without it the site would keep the PWA at `/app/`.
-4. **Smoke**: `pwsh infra/smoke-app-domain.ps1`. It checks the page, manifest and service worker
+4. **Smoke**: `dotnet run --project tools/AgentBridge.Quality -- smoke-app-domain`. It checks the page, manifest and service worker
    (and their types), the relay's CORS answer for the new origin, the spikes, and the `/app/`
-   redirect.
+   redirect. Override the defaults with `--origin URL` (including an old site's path) and
+   `--relay URL`; checks print `ok`/`FAIL` in order and exit 1 if any fail. No PowerShell is used.
 5. **Install and sign in** on a real phone and a desktop (see below) before announcing the address.
 
 ### Rollback
@@ -170,7 +171,7 @@ targets are limited to the worker's own scope.
   scope, notification entry). A headless browser does not do this.
 - Signing in, pairing, the relay connection, WebSocket and blob traffic, and a real push, from the
   new address. These need a signed-in person and were not attempted.
-- The relay's CORS answer for `https://app.slipgates.com` (`pwsh infra/smoke-app-domain.ps1`
+- The relay's CORS answer for `https://app.slipgates.com` (`dotnet run --project tools/AgentBridge.Quality -- smoke-app-domain`
   sends a request to the relay, so it was not run here). #1117 records that the script passed
   when the address went live.
 - How the old address behaves: not requested from here. The redirect from

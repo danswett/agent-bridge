@@ -51,6 +51,10 @@ public sealed class UsageProbes
     // kept until its process ends, not only until the host stops waiting for it.
     public Func<string, IDisposable?> Lease { get; init; } = _ => new NoLease();
 
+    // The file behind a lease key, for a launcher whose custodian takes the lease over (#6729); null:
+    // the lease stays with this process until the probe ends.
+    public Func<string, string>? LeaseFile { get; init; }
+
     internal IDisposable? TryLease(AgentKind agent, string home)
     {
         try { return Lease(LeaseKey(agent, home)); }
@@ -127,7 +131,14 @@ public sealed class UsageProbes
 // inherits. Stdio keeps standard input and output open for the caller (Codex's JSON lines);
 // otherwise standard input is closed at once and output is collected, at most a few KiB.
 public sealed record ProbeCommand(string Program, IReadOnlyList<string> Arguments, string WorkingDirectory,
-    IReadOnlyDictionary<string, string?> Environment, bool Stdio = false);
+    IReadOnlyDictionary<string, string?> Environment, bool Stdio = false, ProbeCustody? Custody = null);
+
+// A probe whose input and lease must outlive this process (#6729): an update ends the host, and with
+// it the input a standalone app-server would take as the end mid-refresh, and the lease another host
+// would then take beside a Codex still running. A launcher with a custodian lets go of Handed just
+// before the custodian takes LeaseFile over; the custodian starts nothing unless it wins the lease,
+// and keeps the probe's input open for Ceiling if the host goes first.
+public sealed record ProbeCustody(string LeaseFile, IDisposable Handed, TimeSpan Ceiling);
 
 // A started probe. There is deliberately no way to kill one here: Claude Code ends a refresh with
 // a compare-and-swap write, and a probe ended between the token response and that write loses the

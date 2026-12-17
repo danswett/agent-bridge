@@ -1,0 +1,5 @@
+{"Order":100,"Args":["--help"],"Code":0,"Text":"no environment inspection","Usage":[
+  "  trx-sanitize --input FILE --out FILE [--private-name NAME ...]",
+  "      Rebuilds one TRX from allowlisted fields into a new file, never overwriting.",
+  "      Private names are explicit inputs; no environment inspection or publication."
+]}

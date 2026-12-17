@@ -82,6 +82,9 @@ public sealed class AppUpdateViewModel : Observable
     readonly Func<Func<string, Task<bool>>?, Task<string?>> restart;
     readonly Func<string?> updating;
     readonly Func<(string? App, string? Host)> versions;
+    readonly Action<string>? refused;
+    readonly Func<bool> waiting;
+    readonly Action? cancel;
     string? problem;
     bool restarting;
 
@@ -94,15 +97,18 @@ public sealed class AppUpdateViewModel : Observable
     // versions: the app's release and its host's (AutoUpdater.Versions), for the skew note, which only
     // shows while no release is ready.
     public AppUpdateViewModel(Func<string?> ready, Func<Func<string, Task<bool>>?, Task<string?>> restart, Func<string?>? updating = null,
-        Func<(string? App, string? Host)>? versions = null)
+        Func<(string? App, string? Host)>? versions = null, Action<string>? refused = null, Func<bool>? waiting = null, Action? cancel = null)
     {
         this.ready = ready;
         this.restart = restart;
         this.updating = updating ?? (() => null);
         this.versions = versions ?? (() => (null, null));
+        this.refused = refused;
+        this.waiting = waiting ?? (() => false);
+        this.cancel = cancel;
     }
 
-    public static AppUpdateViewModel For(AutoUpdater auto) => new(() => auto.Ready, auto.RestartToUpdateAsync, () => auto.Updating, () => auto.Versions);
+    public static AppUpdateViewModel For(AutoUpdater auto) => new(() => auto.Ready, auto.RestartToUpdateAsync, () => auto.Updating, () => auto.Versions, auto.LogManualRefusal, () => auto.WaitingForDelivery, auto.CancelDeliveryWait);
 
     // The Updating screen (#1167): the window's content while the release is handed to Velopack,
     // only where the window was open when the install began. Its words are the screen's whole say:
@@ -144,11 +150,12 @@ public sealed class AppUpdateViewModel : Observable
     // Said only when nothing else is: one banner at a time, a ready release's first (its press is the same).
     string? Skew => Version is null ? SkewNote.For(versions().App, versions().Host) : null;
     public bool Shown => restarting || Version is not null || problem is not null || couldNot is not null || Skew is not null;
-    public bool CanRestart => !restarting && Version is not null;
+    public bool CanRestart => waiting() || (!restarting && Version is not null);
     // The button stays while a restart is being checked, so it keeps keyboard focus, and the
     // confirmation dialog has it to return to (ui.md §9.1 A4); RestartAsync ignores a second press.
     public bool Offered => restarting || Version is not null;
-    public string Message => restarting ? "Restarting to update\u2026"
+    public string Message => waiting() ? "Waiting for delivery to finish before retrying the update. You can cancel this restart."
+        : restarting ? "Restarting to update\u2026"
         : problem is { } p ? DidNotInstall(p, Version is not null)
         : couldNot is { } c ? c
         : Version is { } v ? Ready(v)
@@ -158,18 +165,25 @@ public sealed class AppUpdateViewModel : Observable
     // progress ring and says so to a screen reader, ignores presses, and keeps focus.
     public bool Restarting => restarting;
     public bool Failed => !restarting && (problem is not null || couldNot is not null);
-    public string ActionLabel => Failed && Version is not null ? "Try again" : "Restart to update";
-    public string ActionStatus => restarting ? "Restarting\u2026" : "";
+    public string ActionLabel => waiting() ? "Cancel restart" : Failed && Version is not null ? "Try again" : "Restart to update";
+    public string ActionStatus => waiting() ? "Waiting for delivery" : restarting ? "Restarting\u2026" : "";
 
     // The bar's words, and Settings' (ui.md §8: what it is and the next step, nothing to explain).
     public static string Ready(string version) => $"Version {version} is ready. Restart to update.";
 
-    // An install that failed, in one sentence: a known profile blocker includes its name and PID;
-    // other reasons stay a kind, never a path or an error's own text. While the release is still
-    // ready the bar's button, Try again, is the next step; otherwise the background download that
-    // offers it again (Creative on #719, 6675195544).
-    public static string DidNotInstall(string why, bool again) =>
-        $"The update didn't install because {Reason(why)}{(again ? "" : $"; {Product.Name} offers it again once it is downloaded")}.";
+    // Keep the summary, but show the exact refusal too (#2869): a generic error alone left a
+    // person's press impossible to diagnose. This is the machine's authenticated update UI.
+    public static string DidNotInstall(string why, bool again)
+    {
+        var reason = Reason(why);
+        var said = $"The update didn't install because {reason}{(again ? "" : $"; {Product.Name} offers it again once it is downloaded")}."
+            + (reason == why ? "" : $" Details: {why}");
+        // Another process in the package stops only the legacy install, which replaces current; a slot install does not.
+        return why.Contains(InPackage, StringComparison.Ordinal) ? $"{said.TrimEnd('.')}. {SlotInstallsHint}" : said;
+    }
+
+    const string InPackage = "runs from this installation";
+    public const string SlotInstallsHint = "Turn on Install updates beside running sessions in Settings to update without stopping it.";
 
     // What kind of reason the updater gave, as the person is told it.
     public static string Reason(string why) => why switch
@@ -219,7 +233,13 @@ public sealed class AppUpdateViewModel : Observable
         // takes it (RestartToUpdateAsync adopts it), so Settings' press must reach the updater even
         // with no version here; the banner's button shows only with one (Engineering's
         // Claude-family review of #719, 6677216492).
-        if (restarting) { return "an update is already being installed"; }
+        if (restarting)
+        {
+            if (waiting()) { cancel?.Invoke(); return AutoUpdater.NotNow; }
+            const string busy = "an update is already being installed";
+            refused?.Invoke(busy);
+            return busy;
+        }
         restarting = true;
         problem = null;
         couldNot = null;

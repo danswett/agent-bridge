@@ -15,13 +15,13 @@ namespace AgentBridge.Host.Core;
 // locks, renames or deletes anything, and never lists agent-ha-bridge's hook spool.
 public sealed class SessionSource : ISessionSource, IRestoreMarks
 {
-    const int MaxSessions = 250;
     static readonly TimeSpan TranscriptSearchCache = TimeSpan.FromSeconds(30);
     static readonly TimeSpan WakeDebounce = TimeSpan.FromMilliseconds(50);
     static readonly TimeSpan IdleRecovery = TimeSpan.FromSeconds(15);
     static readonly TimeSpan ActiveAfterEvent = TimeSpan.FromSeconds(30);
 
     readonly SessionSourceOptions _options;
+    readonly AssistantMessageJournal? _assistantJournal;
     readonly string? _hostId;
     readonly IProcessInspector _processes;
     readonly TimeProvider _time;
@@ -52,6 +52,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     readonly Task _dispatch;
     Task? _loop;
     long _revision;
+    long _stopSafetyGeneration;
+    bool _stopSafetyReady;
     volatile bool _discoverRequested;
     // Monotonic discovery and activity timestamps, under _gate.
     long? _lastDiscovery;
@@ -64,6 +66,22 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // so each is said once (#437).
     readonly HashSet<(string Path, DateTimeOffset? Written)> _pidlessExcused = [];
     readonly HashSet<(string Path, DateTimeOffset? Written, int Pid)> _pidlessHeldSaid = [];
+    // The process each such registration was bound to (BindToLaunches), by session id. Its hook goes on
+    // writing the file with no process after the launch has stopped being followed, so the binding
+    // is kept for as long as that process (pid and start) runs. Only on the pass, under _pass.
+    readonly Dictionary<string, (int Pid, DateTimeOffset? Started)> _pidlessBound = new(StringComparer.Ordinal);
+    // Why each launch still being followed has bound no registration, by launch and reason, so each is said once.
+    readonly HashSet<(int Pid, DateTimeOffset? Started, string Reason)> _launchUnbound = [];
+
+    // The Codex launches this host is still following, which a Codex registration that names no
+    // process may be the session of (#3644). Null where nothing launches (a read-only command).
+    public Func<IReadOnlyList<PendingCodexLaunch>>? PendingCodexLaunches { get; set; }
+    public Func<IReadOnlyList<PendingCopilotLaunch>>? PendingCopilotLaunches { get; set; }
+    public Func<string, QueueDeferral?>? QueueDeferral { get; set; }
+    public Func<string, (string? Text, DateTimeOffset At)?>? DisplayTitle { get; set; }
+    // The host's fleet name for a session: its title while the agent itself names it nothing (a headless
+    // session's ACP Copilot takes no --name), so it reads as its fleet name and not its first prompt.
+    public Func<string, string?>? FleetTitle { get; set; }
     // The most a Codex nothing accounts for keeps a registration naming no process held, from when
     // it was written: a backstop where what launched what cannot be read (macOS), so nothing
     // that only looks like a session holds discovery for good.
@@ -74,6 +92,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // read there (for that pass only), and what was last written to it.
     bool _restored;
     List<DiscoveredSession>? _remembered;
+    // The shells an earlier run judged older than the stale limit, by session, as the state file says: handed to each session's
+    // tracker when it is first made, so a restart does not start their watch again (#4571).
+    Dictionary<string, List<KeyValuePair<string, DateTimeOffset>>>? _agedMemory;
     readonly HashSet<string> _omitted = new(StringComparer.Ordinal); // overflowed; saved with its guard, which holds even undated
     string? _saved;
     string? _saveProblem;
@@ -95,6 +116,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // What the transcript says, before the ending override; what SetEndingAsync shows
         // again when a stop fails.
         public Session Full = null!;
+        public bool TranscriptRead;
+        public bool TranscriptComplete;
         // When the ending override last changed, which a client sees, so UpdatedAt never
         // goes back behind it.
         public DateTimeOffset? Touched;
@@ -108,6 +131,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public long? Pending;
         // What the last commit was made from: Commit made again from the same is the same.
         public Session? CommittedFull;
+        public QueueDeferral? CommittedDeferral;
+        public (string? Text, DateTimeOffset At)? CommittedTitle;
+        public string? CommittedFleetTitle;
         public (DateTimeOffset? Touched, DateTimeOffset? Ending, DriverKind? Driver, string? Principal, bool AgentsPrompt, string? AgentLabel, SessionRestored? Restored, DateTimeOffset? Boundary, bool Prompted, SessionStatus Turn, bool PhoneSignIn, bool Attempted) CommittedWith;
         // The turns whose prompt the host showed as an agent's (#489), newest last, as many as
         // history serves: the transcript does not mark them, and history shows them as live did.
@@ -127,6 +153,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         Func<Session, bool>? answerAttempted = null, string? hostId = null)
     {
         _options = options;
+        if (options.AssistantMessageJournalFile is { } journal) { _assistantJournal = new(journal, Log, time); }
         _hostId = hostId;
         _processes = processes ?? new SystemProcessInspector();
         _time = time ?? TimeProvider.System;
@@ -144,6 +171,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     void Log(string message) => _options.Log?.Invoke(message);
 
     public DiscoveryHeld? Held { get { lock (_gate) { return _held; } } }
+    // When the current hold began, whatever its reasons since; null while none is held (the roster's discoveryHeld).
+    public DateTimeOffset? HeldSince { get { lock (_gate) { return _heldSince; } } }
+    DateTimeOffset? _heldSince;
 
     // The current user's sessions on the real machine, with default roots.
     public static SessionSource ForCurrentUser() => new(SessionSourceOptions.ForCurrentUser());
@@ -191,7 +221,26 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
 
     public Session? GetForStop(string id)
     {
-        lock (_gate) { return _entries.TryGetValue(id, out var e) ? e.Full : null; }
+        Session? full;
+        lock (_gate) { full = _entries.TryGetValue(id, out var e) ? e.Full : null; }
+        // Read the lane live, outside the source lock; clearing it must fence recovery immediately.
+        return full is null ? null : full with { QueueDeferral = QueueDeferral?.Invoke(id) };
+    }
+
+    public long? StopSafetyGeneration
+    {
+        get { lock (_gate) { return _stopSafetyReady && _stopSafetyGeneration % 2 == 0 ? _stopSafetyGeneration : null; } }
+    }
+
+    public SessionStopSafetySnapshot? CaptureStopSafety()
+    {
+        lock (_gate)
+        {
+            if (!_stopSafetyReady || _stopSafetyGeneration % 2 != 0) { return null; }
+            return new(_stopSafetyGeneration, _held, [.. Sorted().Select(e =>
+                new SessionStopSafety(e.Full, e.Tracker.Discovered is { ProcessId: { } pid } d
+                    ? new SessionProcess(pid, d.ProcessStartedAt) : null, e.TranscriptRead, e.TranscriptComplete))]);
+        }
     }
 
     public void AnswerAttemptsChanged() => Wake(activity: true);
@@ -243,6 +292,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             return _entries.TryGetValue(id, out var e) && e.Tracker.Discovered is { ProcessId: { } pid } d ? new SessionProcess(pid, d.ProcessStartedAt) : null;
         }
     }
+
+    public string? OtherHolder(string id, ISet<SessionProcess> console) =>
+        CopilotDiscovery.OtherHolder(_options.CopilotHome, id, _processes.Observe(AgentKind.Copilot), console);
 
     public SessionFiles? Files(string id)
     {
@@ -422,10 +474,22 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
 
     void Pass(bool discover)
     {
+        // Tracker.Update mutates discovery before it commits the session, outside _gate.
+        // Fence the entire pass, including changes to rows already acquired by a reader.
+        lock (_gate) { _stopSafetyGeneration++; _stopSafetyReady = false; }
+        try
+        {
+            PassCore(discover);
+            lock (_gate) { _stopSafetyReady = true; }
+        }
+        finally { lock (_gate) { _stopSafetyGeneration++; } }
+    }
+
+    void PassCore(bool discover)
+    {
         List<DiscoveredSession> found;
         var release = false;
         DiscoveryHeld? held = null;
-        var overflow = new List<AgentKind>();
         var replaced = new HashSet<string>(StringComparer.Ordinal);
         if (discover)
         {
@@ -465,25 +529,14 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 // first, a reader saw it neither listed nor held, and a resume started a second CLI on its transcript.
                 replaced.UnionWith(gone.Where(live.Contains));
                 gone.RemoveAll(replaced.Contains);
-                // Admissions before row changes: readers and launch skip _pass, so an omitted live session already holds.
-                var listed = _entries.Keys.Except(gone).ToHashSet(StringComparer.Ordinal);
-                var slots = MaxSessions - listed.Count;
                 var admitted = new List<DiscoveredSession>();
                 foreach (var candidate in found.DistinctBy(f => f.Id))
                 {
-                    if (!listed.Contains(candidate.Id))
-                    {
-                        // An omitted process stays a resume guard while it runs, across passes and restarts (Save).
-                        if (slots == 0 && _hostId is not null) { (_remembered ??= []).RemoveAll(s => s.Id == candidate.Id); _remembered.Add(candidate); _omitted.Add(candidate.Id); }
-                        if (slots == 0) { overflow.Add(candidate.Agent); continue; }
-                        slots--;
-                    }
                     admitted.Add(candidate);
                 }
                 found = admitted;
             }
             held = HeldBy(observed);
-            if (overflow.Count > 0) { held = WithUnread(held, overflow, $"the {MaxSessions}-session roster limit was reached"); }
             // A hold that begins is said at once. One that ends, or lets an agent go, waits until
             // the sessions this pass found are listed: a session the hold kept unseen (its
             // registration unreadable until now) is otherwise neither listed nor held for a
@@ -506,7 +559,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         {
             Entry? entry;
             lock (_gate) { entry = replaced.Contains(discovered.Id) ? null : _entries.GetValueOrDefault(discovered.Id); }
-            var tracker = entry?.Tracker ?? new SessionTracker(discovered, _options, _time, _hostId);
+            var tracker = entry?.Tracker ?? NewTracker(discovered);
+            if (entry is not null) { entry.TranscriptRead = false; }
             // A restored session's boundary, before the transcript is read: what the interrupted run
             // left asking is set aside before the status and its times are worked out (#780).
             lock (_gate)
@@ -529,11 +583,35 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             {
                 if (_restoreMarks.TryGetValue(discovered.Id, out var read) && tracker.QuestionsFrom == read.Given.At) { read.Interrupted = tracker.InterruptedQuestions; }
             }
-            Commit(entry ?? new Entry(tracker), full);
+            entry ??= new Entry(tracker);
+            entry.TranscriptRead = tracker.TranscriptRead;
+            entry.TranscriptComplete = tracker.TranscriptComplete;
+            Commit(entry, full);
         }
         if (unread.Count > 0) { (held, release) = (WithUnread(held, unread), true); }
         if (release) { SetHeld(held); }
         if (discover) { Save(); }
+    }
+
+    SessionTracker NewTracker(DiscoveredSession discovered)
+    {
+        var tracker = new SessionTracker(discovered, _options, _time, _hostId, assistantJournal: _assistantJournal);
+        if (_agedMemory?.GetValueOrDefault(discovered.Id) is { } aged) { tracker.RestoreAgedShells(aged); }
+        return tracker;
+    }
+
+    // What the state file says an earlier run judged: capped and checked, since it is read back from disk. A list that is not
+    // one, or an entry that is not whole, is skipped.
+    static List<KeyValuePair<string, DateTimeOffset>> ReadAged(JsonElement list)
+    {
+        var aged = new List<KeyValuePair<string, DateTimeOffset>>();
+        foreach (var item in list.EnumerateArray())
+        {
+            if (aged.Count >= Parsing.BackgroundWork.KeepAged) { break; }
+            if (item.ValueKind != JsonValueKind.Object || Json.Str(item, "shell") is not { Length: > 0 and <= Parsing.BackgroundWork.MaxAgedId } shell || Json.Time(item, "mark") is not { } mark) { continue; }
+            aged.Add(new(shell, mark));
+        }
+        return aged;
     }
 
     static DiscoveryHeld WithUnread(DiscoveryHeld? held, List<AgentKind> unread, string? reason = null)
@@ -586,13 +664,36 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
 
         {
             var observed = _processes.Observe(AgentKind.Copilot);
+            // Read after observing: an identity-less reservation hides a suspended startup.
+            var starting = PendingCopilotLaunches?.Invoke() ?? [];
+            var preparing = observed.Processes.Where(p => starting.Any(l => l.ProcessId == 0 && l.SessionId == CommandLine.CopilotSessionId(p.CommandLine)
+                && p.StartedAt >= l.StartedAt && _time.GetUtcNow() < l.Until)).Select(p => p.Id).ToHashSet();
             var holds = new List<string>();
-            var sessions = CopilotDiscovery.Find(_options.CopilotHome, observed.Processes, holds, observed.Unidentified);
+            var relaunchWrappers = new HashSet<int>();
+            var sessions = CopilotDiscovery.Find(_options.CopilotHome, observed.Processes.Where(p => !preparing.Contains(p.Id)).ToList(), holds, observed.Unidentified,
+                observed.CopilotRelaunchOf, relaunchWrappers);
             var accounted = sessions.Where(s => s.ProcessId is not null).Select(s => s.ProcessId!.Value).ToHashSet();
+            // #7432: a CLI's self-relaunch wrapper is its session's once the child it waits on is accounted for (a chain of them, each in turn).
+            for (var more = true; more;)
+            {
+                more = false;
+                foreach (var (child, wrapper) in observed.CopilotRelaunchOf)
+                {
+                    if (relaunchWrappers.Contains(wrapper) && accounted.Contains(child) && accounted.Add(wrapper)) { more = true; }
+                }
+            }
+            accounted.UnionWith(preparing);
             // Scout's embedded `copilot --headless` is nobody's session and never will be.
             accounted.UnionWith(observed.Processes.Where(p => CommandLine.IsEmbedded(p.CommandLine)).Select(p => p.Id));
             // Nor is one that only prints information or runs a management command (#3933 option c).
             accounted.UnionWith(observed.Processes.Where(p => CommandLine.IsNonSessionInvocation(AgentKind.Copilot, p.CommandLine)).Select(p => p.Id));
+            foreach (var process in observed.Processes)
+            {
+                var root = observed.CopilotLauncherOf.GetValueOrDefault(process.Id) ?? process;
+                if (root.StartedAt is { } born && starting.Any(l => l.ProcessId == root.Id && l.StartedAt == born
+                    && _time.GetUtcNow() < l.Until && !sessions.Any(s => s.Id == l.SessionId)))
+                { accounted.Add(process.Id); }
+            }
             Account(AgentKind.Copilot, observed, accounted, previous, holds);
             result.Add(new(AgentKind.Copilot, sessions, holds, observed));
         }
@@ -651,10 +752,17 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             // agent-ha-bridge's registration, where there is one, carries what its hooks saw
             // (status, the approval marker) and wins unless a successor is proven. One CLI owns one
             // session. A terminal a thread lock binds to a session is accounted for by it.
-            var locked = CodexLockDiscovery.Find(_options.CodexHome, observed.Processes, _processes.FileHolders, _codexLockHolders, findTranscript, _time.GetUtcNow(), holds)
+            var locked = CodexLockDiscovery.Find(_options.CodexHome, observed.Processes, _processes.FileHolders, _codexLockHolders, findTranscript, _time.GetUtcNow(), holds, _processes.CodexHelperAncestors)
                 .Where(AdmitNative).ToList();
             accounted.UnionWith(locked.Where(s => s.ProcessId is not null).Select(s => s.ProcessId!.Value));
             sessions = [.. sessions, .. locked];
+        }
+        if (pidless is not null)
+        {
+            // After the thread locks: a session they already list, and every terminal they account for, are not this launch's.
+            var bound = BindToLaunches(observed, accounted, pidless, findTranscript, ids);
+            foreach (var s in bound) { ids.Add(s.Id); pids.Add(s.ProcessId); }
+            sessions = [.. sessions, .. bound];
         }
         if (claudeSessions)
         {
@@ -668,6 +776,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             accounted.UnionWith(observed.Processes.Where(p => CommandLine.IsCodexAppServer(p.CommandLine)).Select(p => p.Id));
             HoldForPidless(observed, accounted, pidless!, holds);
         }
+        // Nor is what the classifier takes for a listed parent's search (Claude only; see Classify).
+        accounted.UnionWith(observed.SearchHelpers);
         // The host's own usage probe is nobody's session (#200), and nor is the `claude auth status`
         // it asks before one, though only when this host started it: a person's own run of it holds
         // as any Claude process does.
@@ -678,6 +788,128 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
         Account(agent, observed, accounted, previous, holds);
         return new(agent, sessions, holds, observed, ended);
+    }
+
+    // A Codex registration that names no process (0.172's hooks do not say which Codex ran them, and
+    // one waiting on its hooks-trust question fires them earlier still, #437) is the session of a
+    // Codex this host launched when that launch alone fits it: the launch's process runs, started when
+    // the launch says, is no server; the registration was written no earlier than the launch started
+    // (a second of slack, as for a registration's own process) and for the folder it was started in;
+    // and no other launch fits the registration, nor other registration the launch. Otherwise it is
+    // left to HoldForPidless, which only holds or carries on and could never list it: a Codex launched
+    // here never appeared (#3644). The binding is kept while that process runs, since the launch stops
+    // being followed once it has confirmed and the hook goes on writing the file with no process.
+    // Bound registrations leave `pidless`; their sessions carry the registration (status, approvals).
+    List<DiscoveredSession> BindToLaunches(AgentProcessObservation observed, HashSet<int> accounted, List<Registration> pidless, Func<string, string?> findTranscript, HashSet<string> listed)
+    {
+        var bound = new List<DiscoveredSession>();
+        // The same session registered under both roots: the one written last.
+        var newest = pidless.GroupBy(r => r.SessionId, StringComparer.Ordinal)
+            .Select(g => g.OrderByDescending(r => Written(r) ?? DateTimeOffset.MinValue).First()).ToList();
+        foreach (var gone in _pidlessBound.Keys.Where(k => newest.All(r => r.SessionId != k)).ToList()) { _pidlessBound.Remove(gone); }
+        if (newest.Count == 0) { return bound; }
+
+        var running = observed.Processes.GroupBy(p => p.Id).ToDictionary(g => g.Key, g => g.First());
+        var taken = new HashSet<int>();
+        void Bind(Registration r, AgentProcess process)
+        {
+            taken.Add(process.Id);
+            accounted.Add(process.Id);
+            pidless.RemoveAll(x => x.SessionId == r.SessionId);
+            var transcript = string.IsNullOrWhiteSpace(r.TranscriptPath) ? findTranscript(r.SessionId) : r.TranscriptPath;
+            bound.Add(new DiscoveredSession(r.SessionId, AgentKind.Codex, transcript, null, process.Id, r, process.StartedAt));
+        }
+
+        // A host that has just started: what it listed when it last ran, if that process (pid and start) still runs
+        // as a terminal with a readable command line and start: a server or an unreadable one is refused, but a same-user state file can still name another running interactive Codex.
+        foreach (var s in _remembered ?? [])
+        {
+            if (s.Agent == AgentKind.Codex && s.ProcessId is { } pid && s.ProcessStartedAt is not null && newest.Any(r => r.SessionId == s.Id)
+                && running.TryGetValue(pid, out var known) && known.StartedAt is not null && CodexLockDiscovery.IsTerminal(known.CommandLine)) { _pidlessBound.TryAdd(s.Id, (pid, s.ProcessStartedAt)); }
+        }
+        var unbound = new List<Registration>();
+        foreach (var r in newest)
+        {
+            // Never re-point a session already listed, with its true process.
+            if (listed.Contains(r.SessionId)) { _pidlessBound.Remove(r.SessionId); continue; }
+            if (_pidlessBound.TryGetValue(r.SessionId, out var was))
+            {
+                if (running.TryGetValue(was.Pid, out var process) && SameProcess(new AgentProcess(was.Pid, was.Started, null), process) && !taken.Contains(was.Pid) && !accounted.Contains(was.Pid)) { Bind(r, process); continue; }
+                _pidlessBound.Remove(r.SessionId);
+            }
+            unbound.Add(r);
+        }
+
+        var launches = PendingCodexLaunches?.Invoke() ?? [];
+        _launchUnbound.RemoveWhere(k => !launches.Any(l => l.ProcessId == k.Pid && l.StartedAt == k.Started));
+        var fits = new List<(Registration R, PendingCodexLaunch L, AgentProcess P)>();
+        foreach (var l in launches)
+        {
+            if (UnboundLaunch(l, running, accounted, taken) is { } why) { Unbound(l, why); continue; }
+            var process = running[l.ProcessId];
+            var launchStart = l.StartedAt!.Value;
+            // The reason of the registration that came closest to fitting: each check below is a step further.
+            string? closest = null;
+            var fitted = false;
+            foreach (var r in unbound)
+            {
+                if (Written(r) is not { } at || at < launchStart - TimeSpan.FromSeconds(1)) { closest ??= $"registration {r.SessionId} was not written after the launch started"; continue; }
+                if (!SameFolder(l.Folder, r.WorkingDirectory)) { closest = $"registration {r.SessionId} is for folder '{r.WorkingDirectory}', not '{l.Folder}'"; continue; }
+                // Nothing authenticates the registration, so the launch's process must be the only Codex that could have written it.
+                if (observed.Processes.FirstOrDefault(o => o.Id != process.Id && ExcludedWriter(observed, accounted, o, at) is null) is { } rival)
+                {
+                    closest = $"codex process {rival.Id} could also have written registration {r.SessionId}";
+                    continue;
+                }
+                fits.Add((r, l, process));
+                fitted = true;
+            }
+            if (!fitted && closest is not null) { Unbound(l, closest); }
+        }
+        foreach (var (r, l, process) in fits)
+        {
+            if (fits.Count(x => x.R.SessionId == r.SessionId) != 1 || fits.Count(x => x.L.ProcessId == l.ProcessId) != 1)
+            {
+                Unbound(l, $"registration {r.SessionId} fits more than one launch, or the launch more than one registration");
+                continue;
+            }
+            _pidlessBound[r.SessionId] = (process.Id, process.StartedAt);
+            Log($"codex registration {r.SessionId} names no process: bound to codex process {process.Id}, which this host launched in {l.Folder}");
+            Bind(r, process);
+        }
+        return bound;
+    }
+
+    // Why a launch cannot be bound whatever registration is waiting: the first of what it needs that it lacks.
+    static string? UnboundLaunch(PendingCodexLaunch l, Dictionary<int, AgentProcess> running, HashSet<int> accounted, HashSet<int> taken)
+    {
+        if (l.StartedAt is not { } launchStart || string.IsNullOrWhiteSpace(l.Folder)) { return "the launch records no start time or folder"; }
+        if (!running.TryGetValue(l.ProcessId, out var process)) { return "it is not among the running codex processes (exited, or its image is not one the host lists)"; }
+        if (process.StartedAt is not { } processStart) { return "its process start time cannot be read"; }
+        if ((processStart - launchStart).Duration() > TimeSpan.FromSeconds(2)) { return $"the process started {(processStart - launchStart).TotalSeconds:0.#} s from the launch, over the 2 s allowed (another process has its pid)"; }
+        if (accounted.Contains(process.Id) || taken.Contains(process.Id)) { return "another session already accounts for its process"; }
+        if (!string.IsNullOrEmpty(process.CommandLine) && !CodexLockDiscovery.IsTerminal(process.CommandLine)) { return "its command line is not an interactive terminal's"; }
+        return null;
+    }
+
+    void Unbound(PendingCodexLaunch l, string why)
+    {
+        if (_launchUnbound.Add((l.ProcessId, l.StartedAt, why))) { Log($"codex launch {l.ProcessId} in {l.Folder} is not bound to a registration: {why}"); }
+    }
+
+    // The same folder as a launch was asked for and Codex's hook recorded: Windows paths differ in
+    // case, separators, the extended-length prefix and a trailing separator, and only a launch on
+    // Windows is ever bound.
+    static bool SameFolder(string? launched, string? registered)
+    {
+        static string Plain(string? path)
+        {
+            var p = (path ?? "").Trim().Replace('/', '\\');
+            if (p.StartsWith(@"\\?\", StringComparison.Ordinal)) { p = p[4..]; }
+            return p.Length > 3 ? p.TrimEnd('\\') : p;
+        }
+        var a = Plain(launched);
+        return a.Length > 0 && string.Equals(a, Plain(registered), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
     }
 
     // A Codex registration naming no process: its hooks fired before they could tell which Codex
@@ -711,9 +943,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             // Unlisted, the processes' own hold says so.
             if (!observed.Listed || written is not { } at || now - at < Unaccounted.Grace) { holds.Add(Reason); continue; }
             var waited = now - at;
-            var writer = observed.Processes.Where(p => !accounted.Contains(p.Id) && !observed.Launchers.Contains(p.Id)
-                    && (string.IsNullOrEmpty(p.CommandLine) || CodexLockDiscovery.IsInteractive(p.CommandLine))
-                    && (p.StartedAt is not { } started || started <= at + TimeSpan.FromSeconds(1)))
+            var writer = observed.Processes.Where(p => ExcludedWriter(observed, accounted, p, at) is null)
                 .OrderBy(p => p.Id).FirstOrDefault();
             if (writer is not null && waited < PidlessWriterLimit)
             {
@@ -727,12 +957,30 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             if (_pidlessExcused.Add((r.Path, written)))
             {
                 Log(writer is null
-                    ? $"carrying on without codex registration {r.SessionId}: it names no process, was written {(int)waited.TotalMinutes} min ago, and no running codex could have written it"
+                    ? $"carrying on without codex registration {r.SessionId}: it names no process, was written {(int)waited.TotalMinutes} min ago, and no running codex could have written it ({Excluded(observed, accounted, at)})"
                     : $"carrying on without codex registration {r.SessionId}: it names no process, and codex process {writer.Id}, which could have written it, has held it the most it may, {(int)PidlessWriterLimit.TotalMinutes} min");
             }
         }
         _pidlessExcused.IntersectWith(current);
         _pidlessHeldSaid.RemoveWhere(k => !current.Contains((k.Path, k.Written)));
+    }
+
+    // Why a Codex could not have written a registration naming no process, or null when it could: something accounts for it, it is
+    // the launcher of an interactive Codex below it, it started over a second after the write, or it is no terminal (interactive by
+    // its subcommand, or its command line unread).
+    static string? ExcludedWriter(AgentProcessObservation observed, HashSet<int> accounted, AgentProcess p, DateTimeOffset at) =>
+        accounted.Contains(p.Id) ? "accounted for by a session or as a server"
+        : observed.Launchers.Contains(p.Id) ? "a launcher of an interactive codex below it"
+        : p.StartedAt is { } started && started > at + TimeSpan.FromSeconds(1) ? "started after the write"
+        : !string.IsNullOrEmpty(p.CommandLine) && !CodexLockDiscovery.IsInteractive(p.CommandLine) ? "not interactive (a server or a subcommand)"
+        : null;
+
+    // What the log says when every running Codex is excluded: each pid and why, the first few only.
+    static string Excluded(AgentProcessObservation observed, HashSet<int> accounted, DateTimeOffset at)
+    {
+        if (observed.Processes.Count == 0) { return "no codex process is running"; }
+        var each = observed.Processes.OrderBy(p => p.Id).Select(p => $"pid {p.Id}: {ExcludedWriter(observed, accounted, p, at)}").ToList();
+        return string.Join("; ", each.Take(6)) + (each.Count > 6 ? $"; and {each.Count - 6} more" : "");
     }
 
     // When it was last written: its own Updated (the hook writes it on this machine, by this
@@ -800,6 +1048,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         lock (_gate)
         {
             if (Same(_held, held)) { return; }
+            _heldSince = held is null ? null : _held is null ? now : _heldSince ?? now;
             _held = held;
             foreach (var s in _subscribers) { s.Channel.Writer.TryWrite(new SessionEvent(Events.DiscoveryChanged, new DiscoveryChanged(held))); }
         }
@@ -832,7 +1081,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 // Only a process that can be told from a later one given its pid: a session is
                 // never put back on a stranger.
                 if (s.ProcessId is not { } pid || s.ProcessStartedAt is not { } started || pids.Contains((s.Agent, pid))) { continue; }
-                if (!running.Any(p => p.Id == pid && p.StartedAt is { } at && (at - started).Duration() <= TimeSpan.FromSeconds(1))) { continue; }
+                if (!running.Any(p => p.Id == pid && p.StartedAt is { } at && (at - started).Duration() <= TimeSpan.FromSeconds(1)
+                    && (s.Agent != AgentKind.Codex || CodexLockDiscovery.IsTerminal(p.CommandLine)))) { continue; }
                 restored.Add(Located(s));
                 ids.Add(s.Id);
                 pids.Add((s.Agent, pid));
@@ -865,12 +1115,14 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             using var doc = JsonDocument.Parse(stream);
             if (Json.Arr(doc.RootElement, "sessions") is not { } list) { return []; }
             var sessions = new List<DiscoveredSession>();
+            _agedMemory = null;
             foreach (var e in list.EnumerateArray())
             {
                 var id = Json.Str(e, "id");
                 if (string.IsNullOrWhiteSpace(id) || RegistrationDiscovery.SafeKey(id) != id) { continue; }
                 var agent = Json.Str(e, "agent") switch { "copilot" => AgentKind.Copilot, "claude" => AgentKind.Claude, "codex" => AgentKind.Codex, _ => (AgentKind?)null };
                 if (agent is null) { continue; }
+                if (Json.Arr(e, "agedShells") is { } aged && ReadAged(aged) is { Count: > 0 } kept) { (_agedMemory ??= new(StringComparer.Ordinal))[id] = kept; }
                 sessions.Add(new DiscoveredSession(id, agent.Value, null, null, Json.Int(e, "pid"), ProcessStartedAt: Json.Time(e, "processStartedAt")));
                 if (_hostId is not null && Json.Bool(e, "omitted") == true) { _omitted.Add(id); }
             }
@@ -891,8 +1143,16 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     {
         if (_options.StateFile is not { } path) { return; }
         List<DiscoveredSession> sessions;
-        lock (_gate) { sessions = [.. _entries.Values.Select(e => e.Tracker.Discovered)
-            .Concat(_hostId is null ? [] : _remembered ?? []).DistinctBy(d => d.Id).OrderBy(d => d.Id, StringComparer.Ordinal)]; }
+        Dictionary<string, List<KeyValuePair<string, DateTimeOffset>>> aged;
+        lock (_gate)
+        {
+            sessions = [.. _entries.Values.Select(e => e.Tracker.Discovered)
+                .Concat(_hostId is null ? [] : _remembered ?? []).DistinctBy(d => d.Id).OrderBy(d => d.Id, StringComparer.Ordinal)];
+            // The newest kept: what the next start reads is capped, and an old mark is the one least likely to matter.
+            aged = _entries.Values.Where(e => e.Tracker.AgedShells.Count > 0).ToDictionary(e => e.Tracker.Discovered.Id,
+                e => e.Tracker.AgedShells.Where(p => p.Key.Length <= Parsing.BackgroundWork.MaxAgedId).OrderByDescending(p => p.Value).ThenBy(p => p.Key, StringComparer.Ordinal)
+                    .Take(Parsing.BackgroundWork.KeepAged).ToList(), StringComparer.Ordinal);
+        }
         var buffer = new ArrayBufferWriter<byte>();
         using (var w = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = true }))
         {
@@ -906,6 +1166,18 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 if (d.ProcessId is { } pid) { w.WriteNumber("pid", pid); }
                 if (d.ProcessStartedAt is { } started) { w.WriteString("processStartedAt", started.ToString("o", CultureInfo.InvariantCulture)); }
                 if (_omitted.Contains(d.Id)) { w.WriteBoolean("omitted", true); }
+                if (aged.TryGetValue(d.Id, out var shells) && shells.Count > 0)
+                {
+                    w.WriteStartArray("agedShells");
+                    foreach (var (shell, mark) in shells)
+                    {
+                        w.WriteStartObject();
+                        w.WriteString("shell", shell);
+                        w.WriteString("mark", mark.ToString("o", CultureInfo.InvariantCulture));
+                        w.WriteEndObject();
+                    }
+                    w.WriteEndArray();
+                }
                 w.WriteEndObject();
             }
             w.WriteEndArray();
@@ -994,6 +1266,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // A press armed a session's driver: shown at once, as the ending override is, and dated, since
     // it is something a client shows.
     void OnDriverChanged(string id) => _ = RecommitDriverAsync(id);
+    public Task DisplayTitleChangedAsync(string id) => RecommitDriverAsync(id);
 
     public async Task SetSignInRecoveryAsync(string id, DateTimeOffset errorAt, string generation, RecoveryState state, bool begin = false, CancellationToken cancellationToken = default)
     {
@@ -1180,6 +1453,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var phoneSignIn = full.Attention is { Kind: AttentionKind.SignInNeeded, SignIn: null } failing
             && _options.PhoneSignIn.Contains(failing.Agent ?? full.Agent) && PhoneSignInPinned();
         var attempted = _answerAttempted?.Invoke(full) == true;
+        var deferral = QueueDeferral?.Invoke(full.Id);
+        var title = DisplayTitle?.Invoke(full.Id);
+        var fleetTitle = full.NamedTitle is null ? FleetTitle?.Invoke(full.Id) : null;
         var inputs = (entry.Touched, endingSince, driver.Kind, driver.Principal, agentsPrompt, agentLabel, restored, boundary, prompted, turn, phoneSignIn, attempted);
         // The tracker hands back the very session it built last when nothing it reads changed.
         // Fitting and serialising it again (about 37 MB/min, #608) found the same JSON every time.
@@ -1187,7 +1463,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // Pending), and the clearing of one gone stale, is decided below and nowhere else, often
         // with the same session and the same time (#634 review, H2). It is held only while a
         // sign-in is under way.
-        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith)
+        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle)
         {
             lock (_gate)
             {
@@ -1196,6 +1472,10 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
         var shown = entry.Touched is { } touched && touched > full.UpdatedAt ? full with { UpdatedAt = touched } : full;
         shown = shown with { StartedAt = null };
+        if (fleetTitle is not null) { shown = shown with { Title = fleetTitle }; }
+        entry.CommittedFleetTitle = fleetTitle;
+        if (title is { } display) { shown = shown with { DisplayTitle = display.Text, UpdatedAt = display.At > shown.UpdatedAt ? display.At : shown.UpdatedAt }; }
+        entry.CommittedTitle = title;
         lock (_gate)
         {
             if (_recovery.TryGetValue(full.Id, out var recovery))
@@ -1248,12 +1528,17 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
         Commits++;
         entry.CommittedFull = full;
+        entry.CommittedDeferral = deferral;
         entry.CommittedWith = inputs;
         // Last, from the session as clients are shown it, the ending override included (#913).
         // classSince carries over from what was last sent while the tier is unchanged (an episode).
         var tier = NotificationClasses.Of(shown, crashed);
         shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         var guardForm = SessionBudget.Fit(shown);
+        // A parked lane is delivery evidence, not proof that the session failed (#6566).
+        shown = shown with { QueueDeferral = deferral };
+        tier = NotificationClasses.Of(shown, crashed);
+        shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         if (attempted && shown.Question is { } question)
         {
             shown = shown with { Question = question with { AnswerAtMachine = true } };
@@ -1268,6 +1553,15 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             entry.GuardForm = guardForm;
             if (json == entry.Json && _entries.ContainsKey(full.Id))
             {
+                // A host-only member (never sent) can change with nothing a client sees: the model answering in a tool-only
+                // message moves AnsweredAt, the durable-error recovery observation (#6398). Kept current, with no revision.
+                // So can the title a person gave it (NamedTitle, which the fleet roster publishes) when the shown title does not move.
+                if (entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.NamedTitle != shown.NamedTitle)
+                {
+                    entry.GetForm = getForm;
+                    entry.ListForm = listForm;
+                    entry.Unbudgeted = shown;
+                }
                 if (unbudgetedJson == entry.UnbudgetedJson) { return; }
                 // Only what Fit trimmed changed: no client is sent anything new, so no revision and
                 // no upsert (each up to 40 KiB, a byte-identical repeat; found in review). Kept for
@@ -1444,6 +1738,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         foreach (var s in subscribers) { s.Dispose(); }
         _changes.Writer.TryComplete();
         await _dispatch.ConfigureAwait(false);
+        _assistantJournal?.Dispose();
         _stop.Dispose();
         _pass.Dispose();
     }

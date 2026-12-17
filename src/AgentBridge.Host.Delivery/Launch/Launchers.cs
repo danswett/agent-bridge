@@ -129,7 +129,7 @@ public static class Launchers
     // Model, effort and context are already validated against what the agent offers; empty
     // means pass nothing. The prompt is already flattened to one line (LaunchProtocol.Flatten).
     public static IReadOnlyList<string> Arguments(Launcher launcher, string sessionId, bool resume, string model, string effort, string context,
-        bool allowAll, IReadOnlyList<string> extras, string profile, string prompt)
+        bool allowAll, IReadOnlyList<string> extras, string profile, string prompt, bool oneShot = false, string name = "")
     {
         var args = new List<string>();
         var extra = extras.Where(e => !string.IsNullOrWhiteSpace(e)).ToList();
@@ -160,6 +160,9 @@ public static class Launchers
                 return args;
             default:
                 var copilot = new List<string> { "--banner" };
+                // A fleet launch's name is the new session's title (workspace.yaml name, user_named), so its card never shows an auto
+                // title; a resume keeps the title it has. One token, so a valid name starting with "-" is never read as an option.
+                if (!resume && name.Length > 0 && !name.Any(char.IsControl)) { copilot.Add("--name=" + name); }
                 if (model.Length > 0) { copilot.AddRange(["--model", model]); }
                 if (effort.Length > 0) { copilot.AddRange(["--reasoning-effort", effort]); }
                 if (context.Length > 0) { copilot.AddRange(["--context", context]); }
@@ -169,7 +172,8 @@ public static class Launchers
                 // flags already cover everything.
                 if (allowAll) { copilot.Add("--allow-all"); }
                 copilot.AddRange(extra);
-                if (prompt.Length > 0) { copilot.AddRange(["-i", prompt]); }
+                if (oneShot) { copilot.Add("--no-ask-user"); }
+                if (prompt.Length > 0) { copilot.AddRange([oneShot ? "-p" : "-i", prompt]); }
                 if (launcher.Id == "agency")
                 {
                     args.Add("copilot");

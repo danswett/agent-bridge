@@ -8,7 +8,7 @@ using AgentBridge.Transport;
 
 namespace AgentBridge.Host;
 
-// Live observe integration is a separate slice. The disk pin is created only by HostRosterPinWriter
+// The disk pin is created only by HostRosterPinWriter
 // from a person's genesis and never created or advanced by a relay snapshot. While none is held the
 // reader looks for it again (a stat) on each verify, so a pin written while serving takes effect
 // without a restart; once held it is never re-read or replaced.
@@ -30,6 +30,7 @@ public sealed partial class HostRosterReader
     }
 
     public RosterVerifier? Verified { get; private set; }
+    public event Action? Changed;
 
     internal bool HasPin()
     {
@@ -44,14 +45,16 @@ public sealed partial class HostRosterReader
     public RosterCheck Update(RelayRoster? relay, string account)
     {
         // Also the verifier's own lock, which the fleet reader takes to read its serving hosts.
+        RosterCheck check;
         lock (sync)
         lock (Verified ?? sync)
         {
             RefreshPin();
-            var check = UpdateCore(relay, account);
+            check = UpdateCore(relay, account);
             pinReadbackFailed = (pin is not null || problem is not null) && check.Outcome != "verified";
-            return check;
         }
+        Changed?.Invoke();
+        return check;
     }
 
     // Call under sync. Only an absent pin is looked for again; an unreadable one stays refused.
@@ -84,15 +87,18 @@ public sealed partial class HostRosterReader
         if (account != pin.Account || relay.Generation != pin.Generation) { return Failure("pin-mismatch"); }
 
         // Validate independently before offering anything to the retained, probation-bearing reader.
-        var (check, candidate) = HostRoster.Read(relay, account, clock, new RosterVerifier(account, pin.Generation, clock));
-        if (candidate is null || candidate.Graph.Count == 0 || !candidate.Graph[0].Hash.AsSpan().SequenceEqual(pin.Genesis))
+        if (CommitFrontier(relay, out var result) is { } issue) { return Failure(issue); }
+        var committed = relay with { Entries = [.. result.Verifier!.Graph.Nodes.Where(n => result.Verifier.Holds(n.Hash)).Select(n => n.Entry.Canonical())] };
+        if (Verified is not null)
         {
-            return Failure("pin-mismatch");
+            // Fresh refusals already count evidence that the retained replay calls a duplicate.
+            var evidenceDuplicates = result.Verifier!.Graph.Nodes.Count(n => n.Evidence && Verified.Holds(n.Hash));
+            var check = HostRoster.Read(committed, account, clock, Verified).Check;
+            return check with { Entries = result.Check.Entries, Duplicate = check.Duplicate + result.Check.Duplicate - evidenceDuplicates,
+                Refused = result.Check.Refused, Unreadable = result.Check.Unreadable, Reasons = result.Check.Reasons };
         }
-        if (pin.Heads.Concat(Verified?.Heads ?? []).Any(h => !Descends(candidate, h))) { return Failure("head-regress"); }
-        if (Verified is not null) { return HostRoster.Read(relay, account, clock, Verified).Check; }
-        Verified = candidate;
-        return check;
+        Verified = HostRoster.Read(committed, account, clock).Verifier;
+        return result.Check;
     }
 
     static bool Descends(RosterVerifier verifier, byte[] head, IReadOnlyList<byte[]>? frontier = null) =>

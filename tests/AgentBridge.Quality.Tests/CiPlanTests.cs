@@ -5,14 +5,14 @@ public class CiPlanTests
     // ci.yml's wiring to the plan as the repository has it, cut down to two gated jobs.
     const string Wired = """
         concurrency:
-          group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && format('ci-main-{0}', github.sha) || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
+          group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
           cancel-in-progress: ${{ github.event_name == 'pull_request' }}
         jobs:
           plan:
             outputs:
               whole-ring: ${{ steps.whole-ring.outputs.whole-ring }}
               suites: ${{ steps.select.outputs.suites }}
-              product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && (github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
+              product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
               product: ${{ steps.select.outputs.product }}
               ha-integration: ${{ steps.select.outputs.ha-integration }}
               app: ${{ steps.select.outputs.app }}
@@ -60,23 +60,22 @@ public class CiPlanTests
 
     static IEnumerable<string> Check(string yaml) => CiPlan.Check(Fixture.Catalog(), yaml).Select(p => p.Message);
 
-    // Each push to main has its own group (ci-main-<sha>), never cancelled once running, and a re-run has a run-id
-    // group: none takes another's place and leaves its commit untested (#938's review).
+    // Every main push runs at once, never replaced or cancelled (owner P0, Dec 12: main pushes waited
+    // 18 minutes for the previous run); a pull request's newer push cancels its older run.
     [Theory]
-    [InlineData(" && github.run_attempt == '1'", "", false)]
-    [InlineData("github.run_attempt == '1'", "github.run_attempt != ''", false)]
-    [InlineData("format('ci-main-{0}', github.sha) ||", "format('ci-main-{0}', github.run_id) ||", false)]
-    [InlineData("format('ci-main-{0}', github.sha) ||", "'ci-main' ||", false)]
+    [InlineData("|| github.run_id)", "|| 'ci-main')", false)]
+    [InlineData("|| github.run_id)", "|| github.sha)", false)]
+    [InlineData("format('{0}-{1}', github.workflow,", "github.event_name == 'push' && 'ci-main' || format('{0}-{1}', github.workflow,", false)]
     [InlineData("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", "cancel-in-progress: true", false)]
     [InlineData("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", "cancel-in-progress: false", false)]
     [InlineData("concurrency:", "x-concurrency:", false)]
-    [InlineData("'1' && format('ci-main-{0}', github.sha)", "'1'   &&  format('ci-main-{0}', github.sha)", true)]
-    public void Ci_concurrency_keeps_reruns_out_of_ci_main_and_never_cancels_its_runs(string from, string to, bool fine)
+    [InlineData("format('{0}-{1}', github.workflow,", "format('{0}-{1}',   github.workflow,", true)]
+    public void Ci_concurrency_gives_every_main_push_its_own_run_and_never_cancels_it(string from, string to, bool fine)
     {
         Assert.Contains(from, Wired, StringComparison.Ordinal);
         var problems = Check(Wired.Replace(from, to, StringComparison.Ordinal));
         string[] expected = fine ? [] : [
-            "ci.yml's concurrency isn't group ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && format('ci-main-{0}', github.sha) || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}"
+            "ci.yml's concurrency isn't group ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}"
             + " with cancel-in-progress ${{ github.event_name == 'pull_request' }}"];
 
         Assert.Equal(expected, problems);
@@ -223,7 +222,7 @@ public class CiPlanTests
     [Fact]
     public void A_check_job_missing_from_the_gate_is_reported_whether_or_not_it_reads_the_plan()
     {
-        const string Problem = " isn't in quality-gate's needs, so its result wouldn't count (only attest, publish, publish-gate, relay-image-sarif, sign may stay out)";
+        const string Problem = " isn't in quality-gate's needs, so its result wouldn't count (only attest, publish, publish-gate, relay-image-sarif, ring-drift, sign may stay out)";
 
         Assert.Equal(["ci.yml job ha-integration" + Problem], Check(Wired.Replace("needs: [plan, product, ha-integration, app]", "needs: [plan, product, app]")));
         Assert.Equal(["ci.yml job lint" + Problem], Check(Wired.Replace("  quality-gate:", "  lint:\n    runs-on: ubuntu-latest\n  quality-gate:")));
@@ -263,18 +262,23 @@ public class CiPlanTests
     static string WithAppStep(string needs, string run) => Wired.ReplaceLineEndings("\n").Replace("      app: ${{ needs.app.result }}\n",
         "      app: ${{ steps.app.outputs.result }}\n    steps:\n      - id: app\n        env:\n          NEEDS: " + needs + "\n        run: " + run + "\n");
 
+    // ci.yml's app step, as YAML: pwsh, which main's Windows pool and a hosted Ubuntu runner both have.
+    const string AppRun = "'\"result=$((ConvertFrom-Json $env:NEEDS -AsHashtable).app.result ?? ''null'')\" | Add-Content $env:GITHUB_OUTPUT'";
+
     [Fact]
     public void The_waiver_adjusted_app_output_is_accepted_when_its_step_reads_the_apps_result_from_the_waiver_needs()
     {
-        Assert.Empty(Check(WithAppStep("${{ steps.waiver.outputs.needs || toJSON(needs) }}", "echo \"result=$(echo \"$NEEDS\" | jq -r '.app.result')\" >> \"$GITHUB_OUTPUT\"")));
+        Assert.Empty(Check(WithAppStep("${{ steps.waiver.outputs.needs || toJSON(needs) }}", AppRun)));
     }
 
     [Theory]
-    [InlineData("${{ toJSON(needs) }}", "echo \"result=$(echo \"$NEEDS\" | jq -r '.app.result')\" >> \"$GITHUB_OUTPUT\"")]
+    [InlineData("${{ toJSON(needs) }}", AppRun)]
     [InlineData("${{ steps.waiver.outputs.needs || toJSON(needs) }}", "echo \"result=success\" >> \"$GITHUB_OUTPUT\"")]
-    [InlineData("${{ steps.waiver.outputs.needs || toJSON(needs) }}", "echo \"result=$(echo \"$NEEDS\" | jq -r '.light.result')\" >> \"$GITHUB_OUTPUT\"")]
-    // A shell comment in the run script that merely mentions the expression is not the command (YAML comments never reach the scalar).
-    [InlineData("${{ steps.waiver.outputs.needs || toJSON(needs) }}", "|\n          # jq -r '.app.result'\n          echo \"result=success\" >> \"$GITHUB_OUTPUT\"")]
+    [InlineData("${{ steps.waiver.outputs.needs || toJSON(needs) }}", "'\"result=$((ConvertFrom-Json $env:NEEDS -AsHashtable).light.result ?? ''null'')\" | Add-Content $env:GITHUB_OUTPUT'")]
+    // The jq form the gate had before: jq isn't on main's Windows pool, where quality-gate runs for a push to main.
+    [InlineData("${{ steps.waiver.outputs.needs || toJSON(needs) }}", "echo \"result=$(echo \"$NEEDS\" | jq -r '.app.result')\" >> \"$GITHUB_OUTPUT\"")]
+    // A comment in the run script that merely mentions the expression is not the command (YAML comments never reach the scalar).
+    [InlineData("${{ steps.waiver.outputs.needs || toJSON(needs) }}", "|\n          # (ConvertFrom-Json $env:NEEDS -AsHashtable).app.result\n          \"result=success\" | Add-Content $env:GITHUB_OUTPUT")]
     public void The_waiver_adjusted_app_output_is_reported_when_its_step_does_not_compute_the_apps_result_from_the_waiver_needs(string needs, string run)
     {
         Assert.Equal([AppStepProblem], Check(WithAppStep(needs, run)));
@@ -380,14 +384,14 @@ public class CiPlanTests
     }
 
     [Fact]
-    public void Products_runners_are_pinned_so_main_and_the_whole_ring_get_every_os()
+    public void Products_runners_are_pinned_so_only_the_schedule_and_a_run_by_hand_get_every_os()
     {
-        const string Expected = "${{ steps.whole-ring.outputs.whole-ring == 'true' && (github.event_name == 'pull_request' && '[\"ubuntu-latest\",\"windows-latest\"]' || '[\"ubuntu-latest\",\"windows-latest\",\"windows-11-arm\"]') || steps.select.outputs.product-os }}";
+        const string Expected = "${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push') && '[\"ubuntu-latest\",\"windows-latest\"]' || '[\"ubuntu-latest\",\"windows-latest\",\"windows-11-arm\"]') || steps.select.outputs.product-os }}";
         Assert.Equal([$"ci.yml plan's output product-os isn't {Expected}"],
             Check(Wired.Replace("|| '[\"ubuntu-latest\",\"windows-latest\",\"windows-11-arm\"]')", "|| '[\"ubuntu-latest\"]')")));
-        // Only a pull request's whole ring leaves windows-11-arm out; main's keeps it.
-        Assert.Equal([$"ci.yml plan's output product-os isn't {Expected}"],
-            Check(Wired.Replace("github.event_name == 'pull_request' && '[\"ubuntu-latest\",\"windows-latest\"]' ||", "")));
+        // A pull request's and a main push's whole ring leave windows-11-arm to the schedule (#6331 R2).
+        foreach (var keep in new[] { " || github.event_name == 'push'", "github.event_name == 'pull_request' || " })
+            Assert.Equal([$"ci.yml plan's output product-os isn't {Expected}"], Check(Wired.Replace(keep, "")));
         // And with Linux alone, the Windows step could never run.
         Assert.Equal(["ci.yml job product's strategy.matrix.os isn't ${{ fromJSON(needs.plan.outputs.product-os) }}", StepProblem],
             Check(Wired.Replace("os: ${{ fromJSON(needs.plan.outputs.product-os) }}", "os: [ubuntu-latest]")));
@@ -441,6 +445,12 @@ public class CiPlanTests
         new[] { "app (win-arm64)", "ha-integration" },
         new[] { "ci.yml job app runs post-merge leg app (win-arm64) on pull requests",
             "ci.yml job app leaves app (win-x86) to main, but the catalog doesn't make it post-merge" })]
+    // A release-train push leaves the post-merge legs to the release dispatch unless the installers run (design §3.10): still the tier shape.
+    [InlineData("github.event_name != 'pull_request' && ',", "github.event_name != 'pull_request' && !(github.event_name == 'push' && vars.AB_CI_RELEASE_TRAIN == 'true' && needs.plan.outputs.app-installer != 'true') && ',",
+        new[] { "app (win-arm64)", "ha-integration" }, new string[0])]
+    [InlineData("github.event_name != 'pull_request' && ',", "github.event_name != 'pull_request' && !(github.event_name == 'push' && vars.AB_CI_RELEASE_TRAIN == 'true') && ',",
+        new[] { "app (win-arm64)", "ha-integration" },
+        new[] { "ci.yml job app has post-merge legs in the catalog, but which legs pull requests run can't be told: give its matrix include the tier shape" })]
     [InlineData("github.event_name != 'pull_request' && ',", "github.event_name == 'push' && ',", new[] { "app (win-arm64)", "ha-integration" },
         new[] { "ci.yml job app has post-merge legs in the catalog, but which legs pull requests run can't be told: give its matrix include the tier shape" })]
     public void Pull_requests_skip_exactly_the_catalog_post_merge_jobs_and_legs(string from, string to, string[] tierJobs, string[] expected)
@@ -455,22 +465,142 @@ public class CiPlanTests
     }
 
     [Fact]
-    public void The_quality_gate_allows_unselected_packages_but_keeps_other_whole_ring_jobs_required()
+    public void Main_only_scheduling_does_not_make_main_green_jobs_exempt()
     {
-        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var catalog = Catalog.Parse(Fixture.CatalogYaml.Replace("where: ci.yml ha-integration",
+            "where: ci.yml ha-integration, app\n    schedule_after_merge: [ha-integration, app (win-arm64)]", StringComparison.Ordinal));
+        Assert.Empty(catalog.PostMergeJobs());
+        Assert.Empty(CiPlan.Check(catalog, TierWired));
+    }
+
+    // The gate's own steps from ci.yml (by name or id), run as GitHub runs a pwsh step: the hosted Ubuntu gate and main's Windows pool run the same script.
+    static string GateStep(string name)
+    {
         var stream = new YamlDotNet.RepresentationModel.YamlStream();
-        stream.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
         var jobs = (YamlDotNet.RepresentationModel.YamlMappingNode)((YamlDotNet.RepresentationModel.YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
-        var gate = (YamlDotNet.RepresentationModel.YamlMappingNode)jobs["quality-gate"];
-        var steps = (YamlDotNet.RepresentationModel.YamlSequenceNode)gate["steps"];
-        // The waiver's steps come first; the check is the one that reads the needs.
-        var check = steps.Children.Cast<YamlDotNet.RepresentationModel.YamlMappingNode>()
-            .Single(step => step.Children.ContainsKey("run") && step["run"].ToString().Contains(".key == \"plan\" or ($all", StringComparison.Ordinal));
-        Assert.Contains(".key == \"plan\" or ($all and .key != \"app\" and .key != \"app-installer\") or $plan[.key] == \"true\"",
-            check["run"].ToString(), StringComparison.Ordinal);
-        // A pull request skips post-merge jobs, so its gate doesn't count them as selected (#3209).
-        foreach (var part in new[] { "jq -r --arg off \"$PR_OFF\" '", "($off | split(\" \")) as $off", "| select(.key | IN($off[]) | not)" })
-            Assert.Contains(part, check["run"].ToString(), StringComparison.Ordinal);
+        var step = ((YamlDotNet.RepresentationModel.YamlSequenceNode)((YamlDotNet.RepresentationModel.YamlMappingNode)jobs["quality-gate"])["steps"]).Children
+            .Cast<YamlDotNet.RepresentationModel.YamlMappingNode>().Single(s => new[] { "name", "id" }.Any(k => s.Children.TryGetValue(k, out var n) && n.ToString() == name));
+        Assert.Equal("pwsh", step["shell"].ToString());
+        return step["run"].ToString();
+    }
+
+    // Jobs as "job=result;...", the plan's outputs as "key=value;...".
+    static string GateNeeds(string jobs, string plan) => System.Text.Json.JsonSerializer.Serialize(
+        jobs.Split(';').Select(j => j.Split('=')).ToDictionary(j => j[0], j => (object)new Dictionary<string, object>
+        {
+            ["result"] = j[1],
+            ["outputs"] = j[0] == "plan" ? plan.Split(';', StringSplitOptions.RemoveEmptyEntries).Select(o => o.Split('=')).ToDictionary(o => o[0], o => o[1]) : new Dictionary<string, string>(),
+        }));
+
+    static (int Exit, string Log, string Output) RunGateStep(string name, string needs, string prOff = "", string stubs = "", Dictionary<string, string>? env = null)
+    {
+        var folder = Fixture.ScratchFolder();
+        try
+        {
+            var script = Path.Combine(folder, "step.ps1");
+            File.WriteAllText(script, "$ErrorActionPreference = 'stop'\n" + stubs + "\n" + GateStep(name) + "\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) { exit $LASTEXITCODE }\n");
+            var start = new System.Diagnostics.ProcessStartInfo("pwsh", ["-NoProfile", "-NonInteractive", "-File", script])
+            { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+            start.Environment["NEEDS"] = needs;
+            start.Environment["PR_OFF"] = prOff;
+            start.Environment["RUNNER_TEMP"] = folder;
+            start.Environment["GITHUB_OUTPUT"] = Path.Combine(folder, "output");
+            start.Environment["GITHUB_STEP_SUMMARY"] = Path.Combine(folder, "summary");
+            start.Environment["REPO"] = "owner/repo";
+            start.Environment["RUN_ID"] = "42";
+            foreach (var (key, value) in env ?? []) start.Environment[key] = value;
+            using var process = System.Diagnostics.Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
+            var log = process.StandardOutput.ReadToEndAsync();
+            var error = process.StandardError.ReadToEndAsync();
+            process.WaitForExit();
+            var output = Path.Combine(folder, "output");
+            return (process.ExitCode, log.Result + error.Result, File.Exists(output) ? File.ReadAllText(output) : "");
+        }
+        finally { Fixture.Delete(folder); }
+    }
+
+    const string Every = "plan=success;runner-pool=success;product=success;product-complete=success;light-node=success";
+    const string Planned = "whole-ring=false;product=true;light-node=true";
+
+    [Theory]
+    [Trait("Category", "Process")]
+    [InlineData(Every, Planned, "", "")]
+    [InlineData("plan=success;runner-pool=success;product=success;product-complete=success;light-node=skipped", "whole-ring=false;product=true;light-node=false", "", "")]
+    [InlineData("plan=success;runner-pool=success;product=failure;product-complete=success;light-node=cancelled", Planned, "", "failed or cancelled: product, light-node")]
+    [InlineData("plan=failure;runner-pool=success;product=skipped;product-complete=success;light-node=skipped", "", "", "failed or cancelled: plan")]
+    [InlineData(Every, "whole-ring=false;product=true", "", "the plan gave no true or false for: light-node")]
+    [InlineData(Every, "whole-ring=yes;product=true;light-node=true", "", "the plan gave no true or false for: whole-ring")]
+    [InlineData("plan=success;runner-pool=success;product=success;product-complete=success;light-node=skipped", Planned, "", "selected but did not succeed: light-node (skipped)")]
+    // Only runner-pool's own if skips it (static main-push admission, #7498); its failure still fails.
+    [InlineData("plan=success;runner-pool=skipped;product=success;product-complete=success;light-node=success", Planned, "", "")]
+    [InlineData("plan=success;runner-pool=skipped;product=success;product-complete=success;light-node=success", "whole-ring=true;product=true;light-node=true", "", "")]
+    [InlineData("plan=success;runner-pool=failure;product=success;product-complete=success;light-node=success", Planned, "", "failed or cancelled: runner-pool")]
+    [InlineData("plan=success;runner-pool=success;product=success;product-complete=skipped;light-node=success", Planned, "", "selected but did not succeed: product-complete (skipped)")]
+    // The whole ring selects every job but unselected packaging.
+    [InlineData("plan=success;runner-pool=success;product=success;product-complete=success;light-node=skipped", "whole-ring=true;product=false;light-node=false", "", "selected but did not succeed: light-node (skipped)")]
+    [InlineData("plan=success;app-pack=skipped;app=skipped;app-installer=skipped", "whole-ring=true;app-pack=false;app=false;app-installer=false", "", "")]
+    // A pull request skips post-merge jobs, so its gate doesn't count them as selected (#3209).
+    [InlineData("plan=success;app-installer=skipped", "whole-ring=false;app-installer=true", "app-installer", "")]
+    [InlineData("plan=success;app-installer=skipped", "whole-ring=false;app-installer=true", "", "selected but did not succeed: app-installer (skipped)")]
+    public void The_quality_gate_passes_only_when_every_selected_job_succeeded(string jobs, string plan, string prOff, string error)
+    {
+        var (exit, log, _) = RunGateStep("Every job the plan selected passed, and none failed", GateNeeds(jobs, plan), prOff);
+
+        Assert.True((exit == 0) == (error.Length == 0), log);
+        if (error.Length > 0) Assert.Contains("::error title=quality-gate::" + error, log, StringComparison.Ordinal);
+        Assert.Contains(jobs.Split(';')[0].Replace("=", ": ", StringComparison.Ordinal), log, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [Trait("Category", "Process")]
+    [InlineData("plan=success;app=failure", "result=failure")]
+    [InlineData("plan=success;app=success", "result=success")]
+    [InlineData("plan=success", "result=null")]
+    public void The_app_step_reads_the_apps_result(string jobs, string expected)
+    {
+        var (exit, log, output) = RunGateStep("app", GateNeeds(jobs, "whole-ring=true"));
+
+        Assert.True(exit == 0, log);
+        Assert.Equal(expected, output.TrimEnd());
+    }
+
+    const string WaiverStubs = """
+        function Start-Sleep {}
+        function gh { if ($env:STUB_GH_FAIL) { $global:LASTEXITCODE = 1; return }; $global:LASTEXITCODE = 0; '[{"total_count":0,' ; '"jobs":[]}]' }
+        function dotnet { [IO.File]::WriteAllText($args[[array]::IndexOf($args, '--out') + 1], $env:STUB_WAIVED); $global:LASTEXITCODE = 0 }
+        """;
+
+    [Fact]
+    [Trait("Category", "Process")]
+    public void The_waiver_step_marks_only_the_waived_jobs_successful_and_keeps_every_output()
+    {
+        var needs = GateNeeds("plan=success;product=failure;light-node=failure", "whole-ring=false;product-os=[\"ubuntu-latest\"]");
+        var (exit, log, output) = RunGateStep("waiver", needs, stubs: WaiverStubs, env: new() { ["STUB_WAIVED"] = "[\"product\"]" });
+
+        Assert.True(exit == 0, log);
+        Assert.Contains("::warning title=quality-gate win-arm64 waiver::Run 42; waived job ids: [\"product\"]. Raw failed jobs remain red.", log, StringComparison.Ordinal);
+        Assert.StartsWith("needs=", output, StringComparison.Ordinal);
+        using var effective = System.Text.Json.JsonDocument.Parse(output.TrimEnd()["needs=".Length..]);
+        Assert.Equal(["plan", "product", "light-node"], effective.RootElement.EnumerateObject().Select(p => p.Name));
+        Assert.Equal("success", effective.RootElement.GetProperty("product").GetProperty("result").GetString());
+        Assert.Equal("failure", effective.RootElement.GetProperty("light-node").GetProperty("result").GetString());
+        Assert.Equal("[\"ubuntu-latest\"]", effective.RootElement.GetProperty("plan").GetProperty("outputs").GetProperty("product-os").GetString());
+    }
+
+    [Theory]
+    [Trait("Category", "Process")]
+    [InlineData("1", "[\"product\"]", "::warning title=quality-gate::the jobs API failed 3 times, so no win-arm64 failure is waived")]
+    [InlineData("", "[]", "")]
+    public void The_waiver_step_waives_nothing_when_the_jobs_cannot_be_read_or_none_qualify(string ghFails, string waived, string warning)
+    {
+        var (exit, log, output) = RunGateStep("waiver", GateNeeds("plan=success;product=failure", "whole-ring=false"),
+            stubs: WaiverStubs, env: new() { ["STUB_GH_FAIL"] = ghFails, ["STUB_WAIVED"] = waived });
+
+        Assert.True(exit == 0, log);
+        Assert.Equal("", output);
+        Assert.Contains(warning, log, StringComparison.Ordinal);
+        Assert.DoesNotContain("waived job ids", log, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -502,6 +632,23 @@ public class CiPlanTests
         Assert.Empty(problems.Select(p => p.Message));
     }
 
+    // The coalesce job reads the plan's list of runs, not a selection, so it is held to its own shape instead.
+    [Theory]
+    [InlineData("    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.coalesce != ''", "    if: needs.plan.outputs.coalesce != ''")]
+    [InlineData("    needs: plan\n    if: github.event_name == 'push'", "    needs: [plan, product]\n    if: github.event_name == 'push'")]
+    [InlineData("    timeout-minutes: 3\n    continue-on-error: true\n", "    timeout-minutes: 3\n")]
+    public void The_coalesce_job_that_strays_from_its_shape_is_reported(string from, string to)
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var text = File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml")).Replace("\r\n", "\n", StringComparison.Ordinal);
+        Assert.Equal(1, text.Split(from).Length - 1);
+
+        var problems = CiPlan.Check(Catalog.Load(Path.Combine(root, "quality", "catalog.yml")), text.Replace(from, to, StringComparison.Ordinal));
+
+        Assert.Equal(["ci.yml coalesce must need exactly [plan], run only if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.coalesce != '', and continue on error"],
+            problems.Select(p => p.Message));
+    }
+
     [Theory]
     [InlineData("app")]
     [InlineData("app-installer")]
@@ -512,7 +659,8 @@ public class CiPlanTests
         stream.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
         var jobs = (YamlDotNet.RepresentationModel.YamlMappingNode)((YamlDotNet.RepresentationModel.YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
         var steps = (YamlDotNet.RepresentationModel.YamlSequenceNode)((YamlDotNet.RepresentationModel.YamlMappingNode)jobs[job])["steps"];
-        var prep = (YamlDotNet.RepresentationModel.YamlMappingNode)steps.Children[1];
+        // app holds the per-job state step (a reused ab-ci machine, CachePolicy) between checkout and the foreground step (#4104).
+        var prep = (YamlDotNet.RepresentationModel.YamlMappingNode)steps.Children[job == "app" ? 2 : 1];
         Assert.Equal("./.github/actions/arm64-foreground", prep["uses"].ToString());
         Assert.Equal("matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'", prep["if"].ToString());
         Assert.False(prep.Children.ContainsKey("continue-on-error"));
@@ -559,13 +707,14 @@ public class CiPlanTests
         stream.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
         var workflow = (YamlDotNet.RepresentationModel.YamlMappingNode)stream.Documents[0].RootNode;
         var jobs = (YamlDotNet.RepresentationModel.YamlMappingNode)workflow["jobs"];
-        var gate = (YamlDotNet.RepresentationModel.YamlMappingNode)jobs["quality-gate"];
-        var needs = (YamlDotNet.RepresentationModel.YamlSequenceNode)gate["needs"];
-        Assert.Equal(new[] { "plan", "product", "ha-integration", "app",
-            "app-installer", "light", "pwa-ui", "pwa-e2e" }.Order(), needs.Children.Select(n => n.ToString()).Order());
+        var needs = new[] { "quality-gate", "app-gate" }
+            .SelectMany(id => ((YamlDotNet.RepresentationModel.YamlSequenceNode)((YamlDotNet.RepresentationModel.YamlMappingNode)jobs[id])["needs"])
+                .Children.Select(n => n.ToString())).Distinct();
+        Assert.Equal(new[] { "plan", "runner-pool", "product", "product-complete", "ha-integration", "app",
+            "app-pack", "app-installer", "light-node", "light-dotnet", "light-pwa" }.Order(), needs.Order());
         var installer = (YamlDotNet.RepresentationModel.YamlMappingNode)jobs["app-installer"];
         var installerNeeds = Assert.IsType<YamlDotNet.RepresentationModel.YamlSequenceNode>(installer["needs"]);
-        Assert.Equal(new[] { "plan", "app" },
+        Assert.Equal(new[] { "plan", "app-pack" },
             installerNeeds.Children.Select(n => n.ToString()));
         Assert.StartsWith("!cancelled() && github.event_name != 'pull_request' && (", installer["if"].ToString(), StringComparison.Ordinal);
         var strategy = (YamlDotNet.RepresentationModel.YamlMappingNode)installer["strategy"];

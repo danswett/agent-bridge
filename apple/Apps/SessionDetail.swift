@@ -31,7 +31,11 @@ struct SessionDetail: View {
         Form {
             if let question = session.question {
                 Section(session.waitingOn == nil ? "Main agent asks" : session.statusText) {
-                    BridgeMarkdown(question["message"]?.string ?? "This session is waiting for an answer.")
+                    if question["kind"]?.string == "approval" {
+                        ApprovalMessage(question["message"]?.string ?? "")
+                    } else {
+                        BridgeMarkdown(question["message"]?.string ?? "This session is waiting for an answer.")
+                    }
                     Label(canAnswer ? "Use Answer to respond" : "Answer at the machine", systemImage: canAnswer ? "questionmark.bubble" : "desktopcomputer")
                         .font(.callout).foregroundStyle(.secondary)
                     if let readOnlyReason {
@@ -42,7 +46,11 @@ struct SessionDetail: View {
                     }
                 }
             }
-            if let message = session.activity?["userMessage"]?.string, !message.isEmpty {
+            if let prompt = SessionPresentation.agentPrompt(session: session) {
+                Section("Sent by an agent") {
+                    DisclosureGroup(prompt.label) { Text(prompt.text) }
+                }
+            } else if let message = session.activity?["userMessage"]?.string, !message.isEmpty {
                 Section("You") { Text(message) }
             }
             if session.response?.isEmpty == false || session.responseTruncated {

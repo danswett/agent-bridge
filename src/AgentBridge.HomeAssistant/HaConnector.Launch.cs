@@ -47,10 +47,11 @@ public sealed partial class HaConnector
     DateTimeOffset launchDefaultsRetry;
     bool launchPressBaselined;
     string? launchPressHandled;
-    bool launchBusy;
+    LaunchHolder? launchHolder;
+    bool launchBusy => launchHolder is not null;
     bool launchOutcomesRestored;
-    // The request whose launch is under way, if an agent's.
-    string? launchInFlight;
+    // Busy ownership may expire before a dispatched request's outcome is settled.
+    readonly HashSet<string> launchesUnsettled = new(StringComparer.Ordinal);
     // The press whose launch request could not be read, said once.
     string? launchPayloadUnreadable;
     int launchTouched;
@@ -67,7 +68,12 @@ public sealed partial class HaConnector
     // Sessions an agent's press launched, to show as the agent's from the moment they appear.
     readonly Dictionary<string, (DateTimeOffset At, string? Prompt, bool Resumed, string? Principal)> launchedByAgent = new(StringComparer.Ordinal);
 
-    sealed record LaunchDone(LaunchRequest Request, string? RequestId, string Pressed, string Driver, string? Principal, JsonObject? Launched, Consumed? Prompt, LaunchResult Result);
+    sealed record LaunchHolder(string RequestId, string Agent, string Folder, long At)
+    {
+        public bool CompletionGraceUsed;
+    }
+
+    sealed record LaunchDone(LaunchHolder Holder, LaunchRequest Request, string? RequestId, string Pressed, string Driver, string? Principal, JsonObject? Launched, Consumed? Prompt, LaunchResult Result);
 
     // What a card launch took its prompt from: the box as it read, and the payload's at stamp.
     sealed record Consumed(string? Box, string? PayloadAt);
@@ -94,6 +100,7 @@ public sealed partial class HaConnector
     async Task LaunchAsync(DateTimeOffset now, CancellationToken ct)
     {
         if (!launchServing) { return; }
+        ExpireLaunchHolder();
         var agentMoved = Interlocked.Exchange(ref launchAgentTouched, 0) == 1;
         if (launchOptions is null || agentMoved || now - launchOptionsAt >= options.LaunchRefresh)
         {
@@ -166,15 +173,23 @@ public sealed partial class HaConnector
 
     HaContract.LaunchCard Card(LaunchOptions offered, LaunchAgent? selected)
     {
-        // The host's list is the daemon's already: newest first, cut to newSession.resumeCount,
-        // and each title the label Get-BridgeResumableSessions gives it (LaunchService), so it
-        // is offered as it is.
+        // The host's list is the daemon's already: newest first, cut to newSession.resumeCount.
+        // A title does not identify a session, so every label here ends with its own session's id
+        // start (some of the host's already do). Two sessions that still come out alike are not
+        // offered.
         var resumable = new List<string>();
+        var alike = new HashSet<string>(StringComparer.Ordinal);
         resumeByLabel = new(StringComparer.Ordinal);
         foreach (var r in offered.Resumable)
         {
-            if (r.Title.Length > 0 && resumeByLabel.TryAdd(r.Title, (r.Id, r.Launcher))) { resumable.Add(r.Title); }
+            if (r.Title.Length == 0) { continue; }
+            var suffix = $" ({r.Id[..Math.Min(8, r.Id.Length)]})";
+            var label = r.Title.EndsWith(suffix, StringComparison.Ordinal) ? r.Title : r.Title + suffix;
+            if (resumeByLabel.TryAdd(label, (r.Id, r.Launcher))) { resumable.Add(label); }
+            else if (resumeByLabel[label].Id != r.Id) { alike.Add(label); }
         }
+        resumable.RemoveAll(alike.Contains);
+        foreach (var label in alike) { resumeByLabel.Remove(label); }
         return new HaContract.LaunchCard
         {
             Workspaces = [.. offered.Workspaces.Select(w => w.Label)],
@@ -199,6 +214,9 @@ public sealed partial class HaConnector
 
     static LaunchAgent? DefaultAgent(LaunchOptions offered) =>
         offered.Agents.FirstOrDefault(a => a.Id == offered.Defaults.Agent) ?? offered.Agents.FirstOrDefault();
+
+    // A refused workspace is named by what the machine offers, never by the rejected value: it may itself be a path (#1901, #841).
+    static string UnknownWorkspace(LaunchOptions offered) => $"Unknown workspace - this machine has {string.Join(", ", offered.Workspaces.Select(w => w.Label))}";
 
     static string AgentLabel(LaunchOptions offered, string id) => offered.Agents.FirstOrDefault(a => a.Id == id)?.Label ?? id;
 
@@ -264,9 +282,10 @@ public sealed partial class HaConnector
             return;
         }
         if (!press.Present || press.Value == launchPressHandled) { return; }
-        // The prompt payload first, and read for certain: unreadable is not "no request", which
-        // would launch an agent's press with the card's settings (Allow all, say, for a request
-        // that asked to be asked). The press waits for the next pass instead.
+        // The prompt payload first: a read that throws is not "no request", which would launch an
+        // agent's press with the card's settings (Allow all, say, for a request that asked to be
+        // asked), so the press waits for the next pass. A sensor that answers as missing or
+        // unavailable does not wait: an agent's press is refused below.
         HaState? payload;
         try { payload = await ha.GetStateAsync(LaunchEntity("sensor", "new_prompt_payload"), ct); }
         catch (Exception e) when (e is not (OperationCanceledException or AgentHaBridgeRunning))
@@ -314,7 +333,15 @@ public sealed partial class HaConnector
             }
             if (launchBusy)
             {
-                log("Home Assistant connector: Launch pressed while a launch is still starting; nothing more launched");
+                LogLaunchHolder("busy", launchHolder!);
+                return;
+            }
+            // An agent's request may ask for less than the card allows, so its press launches from
+            // the card only when the payload was read and holds no request that went unused.
+            if (driver == "agent" && (read.Kind == "stale" ? StaleRequest : PayloadWasRead(payload) ? null : UnreadRequest) is { } closed)
+            {
+                log($"Home Assistant connector: an agent's Launch press refused: {closed}");
+                await LaunchNoteAsync(closed, ct);
                 return;
             }
             await LaunchFromCardAsync(pressed, payloadSkip ? null : payload, driver, principal, now, ct);
@@ -333,7 +360,7 @@ public sealed partial class HaConnector
             if (launchRequestsHandled.Count > 50) { launchRequestsHandled.RemoveAt(50); }
         }
         launchConsumedPress = pressedAt;
-        log($"Home Assistant connector: launch request {id} received ({(read.Settings!.Count > 0 ? string.Join(", ", read.Settings.OrderBy(k => k.Key, StringComparer.Ordinal).Select(k => $"{k.Key}={k.Value}")) : "machine defaults")}; prompt of {read.Text.Length} chars)");
+        log($"Home Assistant connector: launch request {id} received ({(read.Settings!.Count > 0 ? string.Join(", ", read.Settings.OrderBy(k => k.Key, StringComparer.Ordinal).Select(k => k.Key == "workspace" ? "workspace=(named)" : $"{k.Key}={k.Value}")) : "machine defaults")}; prompt of {read.Text.Length} chars)");
         var refusal = read.Problem;
         if (refusal.Length == 0 && time.GetUtcNow() - pressedAt > TimeSpan.FromMinutes(5))
         {
@@ -341,6 +368,7 @@ public sealed partial class HaConnector
         }
         if (refusal.Length == 0 && launchBusy)
         {
+            LogLaunchHolder("busy", launchHolder!);
             refusal = "Busy: another launch on this machine is still starting, so nothing was launched. Try again in a moment.";
             await OutcomeAsync(id, "busy", refusal, ct: ct);
             return;
@@ -371,6 +399,17 @@ public sealed partial class HaConnector
         }
         Dispatch(request, id, pressed, driver, principal, launched, null);
     }
+
+    const string UnreadRequest = "Launch refused: this machine could not read the launch request, so nothing was started. Publish it again and press Launch.";
+    const string StaleRequest = "Launch refused: the launch request was not published just before this press, so nothing was started. Publish it again and press Launch.";
+
+    // Positively read: the sensor answered with its attributes, and is neither unavailable nor
+    // empty. A cleared slot then passes; a request on a payload with no stamp (state unknown) does not.
+    static bool PayloadWasRead(HaState? payload) =>
+        payload is { State: not ("" or "unavailable"), Attributes.ValueKind: JsonValueKind.Object }
+        && (payload.State != "unknown" || (!Holds(payload.Attributes, "request") && !Holds(payload.Attributes, "settings")));
+
+    static bool Holds(JsonElement attributes, string name) => attributes.TryGetProperty(name, out var v) && v.ValueKind != JsonValueKind.Null;
 
     const string RecordUnusable = "Launch refused: this machine's record of launch requests (launch-requests.json) can't be used, so no request with an id is launched; see the host's log.";
 
@@ -414,7 +453,8 @@ public sealed partial class HaConnector
         }
         else
         {
-            await OutcomeAsync(id, "busy", "Busy: too many launch requests are waiting on this machine, so nothing was launched. Try again in a moment.", record: false, ct: ct);
+            log($"Home Assistant connector: launch request {id} refused, its id was used already and its outcome is no longer kept");
+            await OutcomeAsync(id, "refused", $"Launch refused: the id {id} was used already and its outcome is no longer kept, so it is not launched again.", record: false, ct: ct);
         }
         return true;
     }
@@ -473,7 +513,8 @@ public sealed partial class HaConnector
     async Task LaunchFromCardAsync(string pressed, HaState? payload, string driver, string? principal, DateTimeOffset now, CancellationToken ct)
     {
         var offered = launchOptions!;
-        var agentName = (await StateOrNullAsync(LaunchEntity("select", "new_agent"), ct))?.State;
+        var agentName = await CardChoiceAsync("agent", ct);
+        if (agentName is null) { return; }
         if (Stale(agentName)) { agentName = DefaultAgent(offered)?.Label; }
         var agent = AgentNamed(offered, agentName);
         if (agent is null && offered.Agents.Count > 0)
@@ -484,7 +525,8 @@ public sealed partial class HaConnector
 
         string? resume = null;
         string? resumeLabel = null;
-        var resumeState = (await StateOrNullAsync(LaunchEntity("select", "new_resume"), ct))?.State;
+        var resumeState = await CardChoiceAsync("resume", ct);
+        if (resumeState is null) { return; }
         if (!Stale(resumeState) && resumeState != HaContract.NewSessionOption)
         {
             if (!resumeByLabel.TryGetValue(resumeState!, out var chosen))
@@ -500,22 +542,25 @@ public sealed partial class HaConnector
         string? workspace = null;
         if (resume is null)
         {
-            workspace = (await StateOrNullAsync(LaunchEntity("select", "new_workspace"), ct))?.State;
+            workspace = await CardChoiceAsync("workspace", ct);
+            if (workspace is null) { return; }
             if (Stale(workspace)) { workspace = offered.Defaults.Workspace; }
             if (offered.Workspaces.Count > 0 && !offered.Workspaces.Any(w => w.Label == workspace))
             {
-                await LaunchNoteAsync($"Unknown workspace '{workspace}'", ct);
+                await LaunchNoteAsync(UnknownWorkspace(offered), ct);
                 return;
             }
         }
 
-        var (prompt, box) = await CardPromptAsync(payload, ct);
+        if (await CardPromptAsync(payload, ct) is not { } words) { return; }
+        var (prompt, box) = words;
 
         string? profile = null;
         var profiles = Agency(offered)?.Profiles ?? [];
         if (agent?.Id == "agency" && profiles.Count > 0)
         {
-            profile = (await StateOrNullAsync(LaunchEntity("select", "new_profile"), ct))?.State;
+            profile = await CardChoiceAsync("profile", ct);
+            if (profile is null) { return; }
             if (Stale(profile)) { profile = Agency(offered)?.Defaults?.Profile ?? profiles[0]; }
             if (!profiles.Contains(profile!, StringComparer.Ordinal))
             {
@@ -529,15 +574,17 @@ public sealed partial class HaConnector
         var tuning = new Dictionary<string, string?>(StringComparer.Ordinal);
         foreach (var (axis, _, _) in HaContract.TuningAxes)
         {
-            var value = (await StateOrNullAsync(LaunchEntity("select", $"new_{axis}"), ct))?.State;
+            var value = await CardChoiceAsync(axis, ct);
+            if (value is null) { return; }
             var offeredValues = agent is null ? [] : axis switch { "model" => agent.Models, "effort" => agent.Efforts, _ => agent.Contexts };
-            tuning[axis] = value == HaContract.TuningDefault ? "" : value is not null && offeredValues.Contains(value, StringComparer.Ordinal) ? value : null;
+            tuning[axis] = value == HaContract.TuningDefault ? "" : offeredValues.Contains(value, StringComparer.Ordinal) ? value : null;
         }
 
-        // Only the exact Allow all allows all (Test-BridgePermissionAllowsAll); unreadable is the
-        // machine's own setting.
-        var permissionState = (await StateOrNullAsync(LaunchEntity("select", "new_permissions"), ct))?.State;
-        string? permissions = Stale(permissionState) ? null : permissionState!.Trim() == HaContract.PermissionAllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask;
+        // Only the exact Allow all allows all (Test-BridgePermissionAllowsAll). A selector holding
+        // no value asks: the machine's own setting may allow all.
+        var permissionState = await CardChoiceAsync("permissions", ct);
+        if (permissionState is null) { return; }
+        var permissions = permissionState.Trim() == HaContract.PermissionAllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask;
 
         var request = new LaunchRequest
         {
@@ -557,11 +604,39 @@ public sealed partial class HaConnector
         Dispatch(request, null, pressed, driver, principal, launched, prompt.Length > 0 ? new Consumed(box, PayloadStamp(payload)) : null);
     }
 
-    // Get-DaemonLaunchPrompt: the payload's whole prompt when it has one, else the box's; and
-    // what the box held, so only that is cleared once the launch is done with it.
-    async Task<(string Prompt, string? Box)> CardPromptAsync(HaState? payload, CancellationToken ct)
+    // What a card selector holds for a press. A read that fails or times out, or an entity missing
+    // or unavailable, is not an unset selector: the press is refused, said on the note, and null.
+    // So is a resume selector holding no value: it does not say a new session was chosen.
+    async Task<string?> CardChoiceAsync(string key, CancellationToken ct)
     {
-        var typed = (await StateOrNullAsync(LaunchEntity("text", "new_prompt"), ct))?.State;
+        string? state = null;
+        // The client's own time limit ends a read as a cancellation; only the connector's stop is one.
+        try { state = (await ha.GetStateAsync(LaunchEntity("select", $"new_{key}"), ct))?.State; }
+        catch (Exception e) when (e is not AgentHaBridgeRunning && !ct.IsCancellationRequested) { }
+        if (state is not (null or "" or "unavailable") && !(key == "resume" && state == "unknown")) { return state; }
+        var refusal = $"Launch refused: the card's {key} selector could not be read, so nothing was started. Press Launch again.";
+        log($"Home Assistant connector: {refusal}");
+        await LaunchNoteAsync(refusal, ct);
+        return null;
+    }
+
+    // Get-DaemonLaunchPrompt: the payload's whole prompt when it has one, else the box's; and
+    // what the box held, so only that is cleared once the launch is done with it. Null when the
+    // box's read ran out of time: the press is refused, said on the note.
+    async Task<(string Prompt, string? Box)?> CardPromptAsync(HaState? payload, CancellationToken ct)
+    {
+        string? typed = null;
+        try { typed = (await ha.GetStateAsync(LaunchEntity("text", "new_prompt"), ct))?.State; }
+        // The client's two time limits: a cancellation when no answer came, a TimeoutException
+        // when the answer stalled. Only the connector's stop is a cancellation of its own.
+        catch (Exception e) when (e is TimeoutException or OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            const string refusal = "Launch refused: the card's prompt box could not be read in time, so nothing was started. Press Launch again.";
+            log($"Home Assistant connector: {refusal}");
+            await LaunchNoteAsync(refusal, ct);
+            return null;
+        }
+        catch (Exception e) when (e is not (OperationCanceledException or AgentHaBridgeRunning)) { }
         if (payload is not null && !Stale(payload.State) && payload.Attributes is { ValueKind: JsonValueKind.Object } a
             && a.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(t.GetString()))
         {
@@ -595,7 +670,8 @@ public sealed partial class HaConnector
             {
                 foreach (var pair in settings.EnumerateObject())
                 {
-                    if (!LaunchSettings.Contains(pair.Name, StringComparer.Ordinal))
+                    // sessionRole (#4745) is the host's own setting, so the daemon's recorded list and words stay as they are.
+                    if (!LaunchSettings.Contains(pair.Name, StringComparer.Ordinal) && pair.Name != "sessionRole")
                     {
                         problem = $"Launch refused: unknown setting '{pair.Name}' - a launch takes {string.Join(", ", LaunchSettings)}.";
                         break;
@@ -641,10 +717,13 @@ public sealed partial class HaConnector
         if (wantedResume.Length > 0)
         {
             if (Get("workspace").Length > 0) { return (null, null, "A resumed session reopens in its own folder - name a workspace or a session to resume, not both"); }
-            // As PowerShell's -eq compares them: a label or an id in any case, the offered one sent on.
-            var match = resumeByLabel.FirstOrDefault(r => string.Equals(r.Key, wantedResume, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(r.Value.Id, wantedResume, StringComparison.OrdinalIgnoreCase));
-            if (match.Key is null) { return (null, null, $"No resumable session '{wantedResume}' on this machine - it is not on its resume list"); }
+            // A full id, or the label that ends with its start, in any case; never a title alone,
+            // and never the first of several.
+            var matches = resumeByLabel.Where(r => string.Equals(r.Key, wantedResume, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(r.Value.Id, wantedResume, StringComparison.OrdinalIgnoreCase)).Take(2).ToList();
+            if (matches.Count == 0) { return (null, null, $"No resumable session '{wantedResume}' on this machine - it is not on its resume list"); }
+            if (matches.Count > 1) { return (null, null, $"'{wantedResume}' names more than one session on this machine, so none was resumed"); }
+            var match = matches[0];
             resumeLabel = match.Key;
             var theirs = offered.Agents.FirstOrDefault(x => x.Id == match.Value.Launcher);
             if (agentName.Length > 0 && agent?.Id != match.Value.Launcher)
@@ -664,7 +743,7 @@ public sealed partial class HaConnector
             var known = offered.Workspaces.FirstOrDefault(w => string.Equals(w.Label, wantedWorkspace, StringComparison.OrdinalIgnoreCase));
             if (known is null)
             {
-                return (null, null, $"Unknown workspace '{wantedWorkspace}' - this machine has {string.Join(", ", offered.Workspaces.Select(w => w.Label))}");
+                return (null, null, UnknownWorkspace(offered));
             }
             workspace = known.Label;
         }
@@ -726,6 +805,7 @@ public sealed partial class HaConnector
             Effort = tuning["effort"],
             Context = tuning["context"],
             Permissions = permissions,
+            SessionRole = Get("sessionRole") is { Length: > 0 } sessionRole ? sessionRole : null,
             Prompt = read.Text.Length > 0 ? read.Text : null,
         };
         return (request, Launched(offered, request, resumeLabel), null);
@@ -761,9 +841,17 @@ public sealed partial class HaConnector
     // The launch, beside the passes: the host follows it to registration, up to a minute.
     void Dispatch(LaunchRequest request, string? requestId, string pressed, string driver, string? principal, JsonObject? launched, Consumed? prompt)
     {
-        launchBusy = true;
-        launchInFlight = requestId;
-        if (requestId is not null) { launcher!.PublishStatus?.Invoke(requestId, request, new LaunchResult(LaunchOutcome.Unconfirmed)); }
+        var folder = request.Resume is { } resume
+            ? launchOptions?.Resumable.FirstOrDefault(r => r.Id == resume)?.Workspace ?? "(resumed folder)"
+            : launched?["workspace"]?.GetValue<string>();
+        var holder = new LaunchHolder(requestId ?? request.Request, request.Agent ?? launchOptions?.Defaults.Agent ?? "default",
+            LaunchProtocol.Flatten(folder), time.GetTimestamp());
+        launchHolder = holder;
+        if (requestId is not null)
+        {
+            launchesUnsettled.Add(requestId);
+            PublishLaunchStatus(requestId, request, new LaunchResult(LaunchOutcome.Unconfirmed));
+        }
         var cancel = replyStop.Token;
         log($"Home Assistant connector: launch {request.Request[..8]} handed to the host ({request.Agent ?? "default agent"}{(request.Resume is null ? $" in {request.Workspace ?? "the default workspace"}" : ", resuming")})");
         Track(Task.Run(async () =>
@@ -772,10 +860,40 @@ public sealed partial class HaConnector
             try { result = await launcher!.Launch(request, cancel); }
             catch (OperationCanceledException) when (cancel.IsCancellationRequested) { result = new LaunchResult(LaunchOutcome.Unconfirmed, "the host stopped while the launch was starting; check the machine"); }
             catch (Exception e) { result = new LaunchResult(LaunchOutcome.Failed, $"Launch failed: {e.GetType().Name}"); }
-            if (requestId is not null) { launcher!.PublishStatus?.Invoke(requestId, request, result); }
-            launchesDone.Enqueue(new LaunchDone(request, requestId, pressed, driver, principal, launched, prompt, result));
+            if (requestId is not null) { PublishLaunchStatus(requestId, request, result); }
+            launchesDone.Enqueue(new LaunchDone(holder, request, requestId, pressed, driver, principal, launched, prompt, result));
         }, CancellationToken.None));
     }
+
+    void PublishLaunchStatus(string id, LaunchRequest request, LaunchResult result)
+    {
+        try { launcher!.PublishStatus?.Invoke(id, request, result); }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            log($"Home Assistant connector: launch status publication failed for {id}: {e.GetType().Name}");
+        }
+    }
+
+    void ExpireLaunchHolder()
+    {
+        if (launchHolder is not { } held || time.GetElapsedTime(held.At) < options.LaunchHolderTimeout) { return; }
+        // Give a queued completion one publication pass, not unbounded grace if that pass fails.
+        if (!held.CompletionGraceUsed && launchesDone.Any(d => ReferenceEquals(d.Holder, held)))
+        {
+            held.CompletionGraceUsed = true;
+            return;
+        }
+        launchHolder = null;
+        LogLaunchHolder("expired", held);
+    }
+
+    void LogLaunchHolder(string reason, LaunchHolder held) =>
+        log(FormattableString.Invariant($"Home Assistant connector: launch holder {reason} request={held.RequestId} agent={held.Agent} folder={held.Folder} ageSeconds={time.GetElapsedTime(held.At).TotalSeconds:0.#}"));
+
+    // The card's note and the request's published outcome note for a finished launch: only the reason reaches
+    // Home Assistant, never the result's code. Started: the note goes, as it does once the daemon sees the session register.
+    public static string LaunchNote(LaunchResult result) => result.Outcome == LaunchOutcome.Started ? ""
+        : result.Reason ?? (result.Outcome == LaunchOutcome.Failed ? "Launch failed." : "Launch refused.");
 
     // What came of each launch: the card's note and the request's outcome.
     async Task LaunchesDoneAsync(DateTimeOffset now, CancellationToken ct)
@@ -807,9 +925,10 @@ public sealed partial class HaConnector
                     ["resumed"] = with.Resume is not null,
                 };
             }
-            // Started: the note goes, as it does once the daemon sees the session register.
-            var note = result.Outcome == LaunchOutcome.Started ? "" : result.Reason ?? (outcome == "failed" ? "Launch failed." : "Launch refused.");
-            await LaunchNoteAsync(note, ct, strict: true);
+            var note = LaunchNote(result);
+            done.Holder.CompletionGraceUsed = true;
+            // A late result still gets its own outcome, not the next holder's card note or turn.
+            if (launchHolder is null || ReferenceEquals(launchHolder, done.Holder)) { await LaunchNoteAsync(note, ct, strict: true); }
             if (done.RequestId is { } id)
             {
                 await OutcomeAsync(id, outcome, note, session: result.Session ?? "", launched: launched, ct: ct);
@@ -824,8 +943,8 @@ public sealed partial class HaConnector
                 if (done.Driver == "agent" && result.Session is { Length: > 0 } session) { ArmLaunchedDriver(session, now, done.Request, done.Principal); }
             }
             launchesDone.TryDequeue(out _);
-            launchBusy = false;
-            launchInFlight = null;
+            if (done.RequestId is { } settled) { launchesUnsettled.Remove(settled); }
+            if (ReferenceEquals(launchHolder, done.Holder)) { launchHolder = null; }
             log($"Home Assistant connector: launch {done.Request.Request[..8]} {outcome}{(result.Session is { } sid ? $" as {sid[..Math.Min(8, sid.Length)]}" : "")}{(note.Length > 0 ? $": {note}" : "")}");
         }
     }
@@ -909,7 +1028,7 @@ public sealed partial class HaConnector
     }
 
     // Without the host's record, the latest five, as the daemon keeps. With it, every outcome of
-    // the last 15 minutes (the record's retention) and of any request not finished, newest first,
+    // the last 24 hours (the record's retention) and of any request not finished, newest first,
     // up to what the sensor's attributes can carry (HaContract.LaunchOutcomesPublished).
     void TrimOutcomes()
     {
@@ -934,7 +1053,7 @@ public sealed partial class HaConnector
     // agent-ha-bridge had it meanwhile), taken back before any press is: the requests they name
     // were served, so a payload that could not be cleared is not served again, and the history
     // agents read goes on rather than starting over or being overwritten with an older one. One
-    // left at starting, other than this connector's own launch still under way, was cut off;
+    // left at starting, other than this connector's own unsettled launches, was cut off;
     // whether it started is not known, so it is said to be unconfirmed rather than launched
     // again. False while the record cannot be read.
     async Task<bool> RestoreOutcomesAsync(CancellationToken ct)
@@ -956,7 +1075,7 @@ public sealed partial class HaConnector
         {
             if (JsonNode.Parse(item.GetRawText()) is not JsonObject o || o["request"] is not JsonValue v0 || !v0.TryGetValue<string>(out var id)) { continue; }
             if (store?.Get(id) is not null) { shown.TryAdd(id, o); continue; }
-            if (o["outcome"] is JsonValue v && v.TryGetValue<string>(out var outcome) && outcome == "starting" && id != launchInFlight)
+            if (o["outcome"] is JsonValue v && v.TryGetValue<string>(out var outcome) && outcome == "starting" && !launchesUnsettled.Contains(id))
             {
                 o["outcome"] = "unconfirmed";
                 o["note"] = RestartedNote;
@@ -967,9 +1086,9 @@ public sealed partial class HaConnector
         }
         foreach (var held in store?.All() ?? [])
         {
-            // Queued or launching, and not this connector's launch under way: cut off, so said to
+            // Queued or launching, and not this connector's unsettled launch: cut off, so said to
             // be unconfirmed rather than started (again).
-            if (!held.Finished && held.Id != launchInFlight) { Record(held.Id, "unconfirmed", ""); }
+            if (!held.Finished && !launchesUnsettled.Contains(held.Id)) { Record(held.Id, "unconfirmed", ""); }
             launchOutcomes.Add(Told(store!.Get(held.Id) ?? held, shown.GetValueOrDefault(held.Id)));
         }
         if (store is not null)

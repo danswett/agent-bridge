@@ -11,7 +11,7 @@ using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
-public sealed class FleetFindTests : IDisposable
+public sealed partial class FleetFindTests : IDisposable
 {
     readonly string root = Path.Combine(Path.GetTempPath(), "abfind-" + Guid.NewGuid().ToString("N")[..8]);
     static readonly DateTimeOffset Started = new(2026, 11, 7, 12, 0, 0, TimeSpan.Zero);
@@ -20,14 +20,23 @@ public sealed class FleetFindTests : IDisposable
     const string Uuid = "12345678-90ab-cdef-1111-111111111111";
     readonly AgentCredentials store;
     readonly List<string> audited = [];
+    readonly Xunit.Abstractions.ITestOutputHelper output;
 
-    public FleetFindTests()
+    public FleetFindTests(Xunit.Abstractions.ITestOutputHelper output)
     {
+        this.output = output;
         Directory.CreateDirectory(root);
         store = new AgentCredentials(root, "machine1");
     }
 
     public void Dispose() { try { Directory.Delete(root, true); } catch (IOException) { } }
+
+    sealed class Mutable : IScopedFleetRoster
+    {
+        public FleetMachine[] Machines = [];
+        public Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<FleetMachine>>(Machines);
+        public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct) => Task.FromResult(new FleetRosterSnapshot("account-a", Machines));
+    }
 
     sealed class Roster(params FleetMachine[] machines) : IScopedFleetRoster
     {
@@ -64,12 +73,22 @@ public sealed class FleetFindTests : IDisposable
         return chan;
     }
 
-    FleetList Op(params FleetMachine[] machines) => new(store, new Roster(machines), audit: new AgentAuditLog(root)) { AuditFleetList = audited.Add };
+    FleetList Op(params FleetMachine[] machines) => new(store, new Roster(machines), audit: new AgentAuditLog(root))
+    { AuditFleetList = audited.Add, LookupRetryDelay = (_, _) => Task.CompletedTask, LogLookup = _ => { } };
 
     static FleetMachine M(string id, bool online, string? name, bool truncated = false, bool verified = false) =>
-        new(id, online, name is null ? [] : [new FleetSession(Node, name, "working", Started, "s-" + id)], truncated, verified);
+        new(id, online, name is null ? [] : [new FleetSession(Node, name, "working", Started, "s-" + id)], truncated, verified, HasRegistryRecord: true);
 
     static JsonElement Body(object o) => JsonSerializer.SerializeToElement(o);
+
+    static async Task AttachAsync(RelayFleetRoster reader, RelayClient client)
+    {
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Changed() { if (client.RegistrySnapshot is not null) { ready.TrySetResult(); } }
+        client.RegistryChanged += Changed;
+        try { client.StartRegistryStream(); Changed(); await ready.Task.WaitAsync(TimeSpan.FromSeconds(10)); reader.Attach(client); }
+        finally { client.RegistryChanged -= Changed; }
+    }
 
     async Task<JsonElement> Find(FleetList op, object data) =>
         JsonSerializer.SerializeToElement(await op.FindAsync(Hello(AgentProtocol.ScopeRead), Body(data)), Web);
@@ -78,12 +97,13 @@ public sealed class FleetFindTests : IDisposable
     {
         public Action? Reading;
         public Func<Task>? BeforeRead;
+        public Func<Func<object>, object>? Completion;
         public Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => Task.FromResult(reader.Read([frame]));
         public async Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct)
         {
             if (BeforeRead is not null) { await BeforeRead(); }
             Reading?.Invoke();
-            return new FleetRosterSnapshot(account, reader.Read([frame]));
+            return new FleetRosterSnapshot(account, reader.Read([frame])) { Completion = Completion };
         }
     }
 
@@ -133,6 +153,24 @@ public sealed class FleetFindTests : IDisposable
         Assert.False(FleetSessionMatch.Matches(renamed with { Evidence = SessionEvidence.Read(Body(new { stale = true })) }, id));
     }
 
+    // Battery B10 (#7704): one log line per answer; the same lookup answered the same way again says nothing.
+    [Fact]
+    public async Task A_repeated_identical_lookup_logs_once_and_a_changed_answer_logs_again()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var lines = new List<string>();
+        var session = new FleetSession(Node, "Session", "idle", Started, SessionId: Uuid);
+        var machine = M("a", true, null, verified: true) with { Sessions = [session] };
+        var roster = new Mutable { Machines = [machine] };
+        var op = new FleetList(store, roster, audit: new AgentAuditLog(root)) { AuditFleetList = audited.Add, LookupRetryDelay = (_, _) => Task.CompletedTask, LogLookup = lines.Add };
+        for (var i = 0; i < 3; i++) { await Find(op, new { sessionId = Uuid }); }
+        Assert.Equal(["fleet.find outcome=found"], lines);
+        roster.Machines = [machine with { Sessions = [] }];
+        await Find(op, new { sessionId = Uuid });
+        await Find(op, new { sessionId = Uuid });
+        Assert.Equal(["fleet.find outcome=found", "fleet.find outcome=notFound"], lines);
+    }
+
     [Theory]
     [InlineData(Node)]
     [InlineData("1234567890abcdef")]
@@ -145,12 +183,10 @@ public sealed class FleetFindTests : IDisposable
         var machine = M("a", true, null, verified: true) with { Sessions = [renamed, successor] };
         var result = await Find(Op(machine), new { sessionId = id });
         Assert.Equal(Node, result.GetProperty("session").GetProperty("node").GetString());
-        foreach (var rows in new[] { new[] { successor }, new[] { renamed with { Evidence = SessionEvidence.Read(Body(new { stale = true })) }, successor } })
-        {
-            var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(machine with { Sessions = rows }), new { sessionId = id }));
-            Assert.Contains("refused:", refusal.Message);
-            Assert.Contains(id, refusal.Message);
-        }
+        Assert.Equal("notFound", (await Find(Op(machine with { Sessions = [successor] }), new { sessionId = id })).GetProperty("result").GetString());
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(machine with
+        { Sessions = [renamed with { Evidence = SessionEvidence.Read(Body(new { stale = true })) }, successor] }), new { sessionId = id }));
+        Assert.Equal("refused: targetUnreachable", refusal.Message);
     }
 
     [Theory]
@@ -162,9 +198,13 @@ public sealed class FleetFindTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var machine = M("a", true, null, verified: true) with { Sessions = [new(Node, "Old name", "idle", Started, SessionId: Uuid)] };
-        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(machine), new { sessionId = id }));
-        Assert.Contains("refused:", refusal.Message);
-        Assert.Contains(JsonSerializer.Serialize(id.Length > 64 ? id[..63] + "..." : id), refusal.Message);
+        if (FleetSessionMatch.IsId(id)) { Assert.Equal("notFound", (await Find(Op(machine), new { sessionId = id })).GetProperty("result").GetString()); }
+        else
+        {
+            var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(machine), new { sessionId = id }));
+            Assert.Contains("refused:", refusal.Message);
+            Assert.Contains(JsonSerializer.Serialize(id.Length > 64 ? id[..63] + "..." : id), refusal.Message);
+        }
         await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(machine), new { sessionId = Node, name = "Old name" }));
         await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(machine), new { sessionId = Node, machineName = "a" }));
     }
@@ -177,7 +217,7 @@ public sealed class FleetFindTests : IDisposable
         var renamed = M(device, true, "SG Quality", verified: true) with { Name = "Renamed" };
         var successor = M(new string('b', 32), true, "SG Quality", verified: true) with { Name = device };
         Assert.Equal(device, (await Find(Op(renamed, successor), new { sessionId = Node, machine = device })).GetProperty("session").GetProperty("machine").GetString());
-        Assert.Contains(Node, (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(successor), new { sessionId = Node, machine = device }))).Message);
+        Assert.Equal("refused: coverageUnknown", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(successor), new { sessionId = Node, machine = device }))).Message);
     }
 
     [Theory, InlineData(Node), InlineData("1234567890abcdef"), InlineData(Uuid)]
@@ -185,7 +225,7 @@ public sealed class FleetFindTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var live = M("a", true, null) with { MessagingTrust = LiteFleetRoster.Trust,
-            Sessions = [new(Node, "Renamed", "idle", Started, SessionId: Uuid),
+            Sessions = [new(Node, "Renamed", "errored", Started, SessionId: Uuid),
                 new("agent_bridge_fedcba0987654321", "Old name", "idle", Started)] };
         using var output = new StringWriter();
         using var error = new StringWriter();
@@ -227,15 +267,16 @@ public sealed class FleetFindTests : IDisposable
     [InlineData("shell", false, "found")]
     [InlineData("ended", false, "notFound")]
     [InlineData("dead", false, "notFound")]
-    [InlineData("idle", true, "notFound")]
+    [InlineData("idle", true, "targetUnreachable")]
     public async Task Only_active_nonstale_rows_qualify(string state, bool stale, string expected)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var row = new FleetSession(Node, "SG Lead", state, Started, Evidence: SessionEvidence.Read(Body(new { stale })));
-        if (expected == "notFound")
-        { await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(M("a", true, null, verified: true) with { Sessions = [row] }), new { sessionId = Node })); return; }
+        if (expected == "targetUnreachable")
+        { Assert.Equal("refused: targetUnreachable", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(M("a", true, null, verified: true) with { Sessions = [row] }), new { sessionId = Node }))).Message); return; }
         var result = await Find(Op(M("a", true, null, verified: true) with { Sessions = [row] }), new { sessionId = Node });
         Assert.Equal(expected, result.GetProperty("result").GetString());
+        if (expected == "notFound") { return; }
         var ended = row with { State = "ended" };
         if (expected == "found")
         { Assert.Equal("found", (await Find(Op(M("a", true, null, verified: true) with { Sessions = [ended, row] }), new { sessionId = Node })).GetProperty("result").GetString()); }
@@ -258,10 +299,14 @@ public sealed class FleetFindTests : IDisposable
         { frames = new FrameRoster(new RelayFleetRoster(), Body(new { machine = "a", online = true,
             lastSeen = failure == "lastSeen" ? "invalid" : Started.ToString("O"),
             record = new { sessions = new[] { new { node = Node, name = "SG Lead", state = "idle", since = failure == "since" ? "invalid" : Started.ToString("O") } } } })); }
-        var op = new FleetList(store, frames, audit: new AgentAuditLog(root));
+        var op = new FleetList(store, frames, audit: new AgentAuditLog(root)) { LookupRetryDelay = (_, _) => Task.CompletedTask };
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, new { sessionId = Node }));
-        Assert.Contains("fleet.find registry-get:", error.Message);
-        Assert.Contains(failure == "503" ? "503" : failure is "since" or "lastSeen" ? "format" : "key", error.Message, StringComparison.OrdinalIgnoreCase);
+        if (failure == "503") { Assert.Equal("refused: lookupUnavailable", error.Message); }
+        else
+        {
+            Assert.Contains("fleet.find registry-get:", error.Message);
+            Assert.Contains(failure is "since" or "lastSeen" ? "format" : "key", error.Message, StringComparison.OrdinalIgnoreCase);
+        }
         Assert.DoesNotContain("notFound", error.Message);
     }
 
@@ -281,23 +326,25 @@ public sealed class FleetFindTests : IDisposable
     }
 
     [Theory, InlineData(true), InlineData(false)]
-    public async Task A_same_account_connection_switch_after_the_final_lease_sample_refuses_find_and_list(bool find)
+    public async Task A_same_account_connection_switch_after_the_final_lease_sample_reads_again_from_the_new_connection(bool find)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var checks = 0;
+        var reads = 0;
         var gate = new object();
         var link = new LiteLink();
         string? IdentityAccount()
         {
-            if (++checks == 3) { Assert.True(Monitor.IsEntered(gate)); link.Connection = new(); }
+            if (++checks == 4) { Assert.True(Monitor.IsEntered(gate)); link.Connection = new(); }
             return "account-a";
         }
-        var own = LiteRoster(new FrameRoster(new RelayFleetRoster(), LiteFrame()), new LiteKill(root), link, IdentityAccount, gate);
+        var own = LiteRoster(new FrameRoster(new RelayFleetRoster(), LiteFrame()) { Reading = () => reads++ }, new LiteKill(root), link, IdentityAccount, gate);
         var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own);
-        var pending = find ? op.FindAsync(Hello(AgentProtocol.ScopeRead), Body(new { sessionId = Node }))
-            : op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body(new { }));
-        Assert.Contains("refused: notSameAccount", (await Assert.ThrowsAsync<InvalidOperationException>(() => pending)).Message);
-        Assert.Equal(3, checks);
+        var result = JsonSerializer.SerializeToElement(await (find ? op.FindAsync(Hello(AgentProtocol.ScopeRead), Body(new { sessionId = Node }))
+            : op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body(new { }))), Web);
+        if (find) { Assert.Equal("found", result.GetProperty("result").GetString()); }
+        Assert.Equal(2, reads);
+        Assert.True(checks > 4);
     }
 
     [Theory]
@@ -356,16 +403,18 @@ public sealed class FleetFindTests : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task Replacing_the_connection_with_the_same_account_during_the_registry_read_refuses_find_and_list(bool find)
+    public async Task Replacing_the_same_account_connection_during_every_registry_read_refuses_find_and_list_after_one_retry(bool find)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var link = new LiteLink();
-        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame()) { Reading = () => link.Connection = new() };
+        var reads = 0;
+        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame()) { Reading = () => { reads++; link.Connection = new(); } };
         var own = LiteRoster(frames, new LiteKill(root), link);
         var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own);
         var pending = find ? op.FindAsync(Hello(AgentProtocol.ScopeRead), Body(new { sessionId = Node }))
             : op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body(new { }));
-        Assert.Contains("refused: notSameAccount", (await Assert.ThrowsAsync<InvalidOperationException>(() => pending)).Message);
+        Assert.Contains("refused: notConnected", (await Assert.ThrowsAsync<InvalidOperationException>(() => pending)).Message);
+        Assert.Equal(2, reads);
     }
 
     [Theory]
@@ -450,11 +499,12 @@ public sealed class FleetFindTests : IDisposable
         if (state == "absent-host") { link.Presence = []; }
         if (state == "non-host") { link.Presence = [new("a", "host-a", "phone", Started)]; }
         var own = LiteRoster(frames, new LiteKill(root), link);
-        var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own);
+        var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own)
+        { LookupRetryDelay = (_, _) => Task.CompletedTask };
         if (state is "absent-host" or "non-host")
         {
             var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, new { sessionId = Node }));
-            Assert.Contains(Node, refusal.Message);
+            Assert.Equal("refused: targetUnreachable", refusal.Message);
             Assert.Null(Assert.Single((await own.ReadScopedAsync(default)).Machines).MessagingTrust);
         }
         else
@@ -561,6 +611,97 @@ public sealed class FleetFindTests : IDisposable
     }
 
     [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(false, "builder", false)]
+    [InlineData(true, "builder", true)]
+    [InlineData(true, "reviewer", true)]
+    [InlineData(true, "lead", true)]
+    [InlineData(true, "helper", true)]
+    [InlineData(true, "boss", false)]
+    public async Task Display_metadata_crosses_the_native_registry_wire_without_weakening_content_or_live_row_gates(bool advertised, string role, bool shown)
+    {
+        await using var relay = await TestRelay.StartAsync();
+        await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "publisher", "host");
+        Assert.Contains(DisplayRoles.RelayCapability, host.Relay.Capabilities);
+        var source = new FleetPublisherTests.Source { Sessions = [FleetPublisherTests.NewSession(1)] };
+        var publication = new FleetPublication(source, host.Id, share: true, name: _ => "Build api-fix",
+            displayRole: (_, _) => role);
+        var disconnected = new TaskCompletionSource();
+        await publication.RunAsync(async (record, ct) =>
+        {
+            await host.Relay.RegistryPutAsync(record, ct);
+            disconnected.SetResult();
+        }, disconnected.Task, relaySupportsDisplayRole: advertised).WaitAsync(TimeSpan.FromSeconds(10));
+        var machine = Assert.Single(RelayFleetRoster.Parse(await host.Relay.RegistryGetAsync()));
+        Assert.Equal(shown ? role : null, Assert.Single(machine.Sessions).DisplayRole);
+        if (!OperatingSystem.IsWindows()) { return; }
+        var op = Op(machine);
+        foreach (var content in new[] { false, true })
+        {
+            var reply = JsonSerializer.SerializeToElement(await op.HandleAsync(Hello(AgentProtocol.ScopeRead),
+                Body(new { include = content ? "content" : null, page = new { } })), Web);
+            var row = Assert.Single(reply.GetProperty("sessions").EnumerateArray());
+            Assert.Equal(content, row.TryGetProperty("name", out _));
+            Assert.Equal(shown, row.TryGetProperty("displayRole", out _));
+            Assert.False(row.TryGetProperty("sessionRole", out _));
+        }
+        var offline = JsonSerializer.SerializeToElement(await Op(machine with { Online = false }).HandleAsync(
+            Hello(AgentProtocol.ScopeRead), Body(new { include = "content" })), Web);
+        Assert.False(offline.GetProperty("sessions")[0].TryGetProperty("displayRole", out _));
+    }
+
+    [Theory]
+    [InlineData("\"boss\"")]
+    [InlineData("null")]
+    [InlineData("42")]
+    [InlineData("{}")]
+    public void Invalid_display_role_wire_values_are_refused_not_trimmed(string raw)
+    {
+        var record = JsonDocument.Parse($$"""{"v":1,"machine":"fixture","epoch":"0123456789abcdef","seq":1,"at":"2026-12-01T00:00:00Z","truncated":false,"sessions":[{"id":"0123456789abcdef","node":"agent_bridge_0123456789abcdef","state":"idle","since":"2026-12-01T00:00:00Z","displayRole":{{raw}}}]}""").RootElement;
+        Assert.Equal("bad-record", RosterFields.Check(record, "fixture", out _, out _, out _));
+    }
+
+    // #4745: as sessionId, sessionRole goes only to a relay that advertised it, and the relay takes only the known words.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_session_role_goes_only_to_a_relay_that_advertised_it_and_the_relay_takes_only_known_words(bool advertised)
+    {
+        var source = new FleetPublisherTests.Source { Sessions = [FleetPublisherTests.NewSession(1) with { Id = Uuid }] };
+        var publication = new FleetPublication(source, "fixture", share: true, sessionRole: (id, _) => id == Uuid ? SessionRoles.OneShot : null);
+        JsonElement sent = default;
+        var disconnected = new TaskCompletionSource();
+        await publication.RunAsync((record, _) => { sent = record; disconnected.TrySetResult(); return Task.CompletedTask; },
+            disconnected.Task, relaySupportsSessionRole: advertised).WaitAsync(TimeSpan.FromSeconds(10));
+        var row = Assert.Single(sent.GetProperty("sessions").EnumerateArray());
+        Assert.Equal(advertised, row.TryGetProperty("sessionRole", out var role));
+        Assert.Equal(advertised ? "one-shot" : null, advertised ? role.GetString() : null);
+        Assert.Null(RosterFields.Check(sent, "fixture", out _, out _, out _));
+        if (!advertised) { return; }
+        var forged = JsonDocument.Parse(sent.GetRawText().Replace("\"one-shot\"", "\"boss\"")).RootElement;
+        Assert.NotNull(RosterFields.Check(forged, "fixture", out _, out _, out _));
+    }
+
+    [Theory]
+    [InlineData(true, false, true, "one-shot", "one-shot", "verified")]
+    [InlineData(false, true, true, "lead", "lead", "untrusted")]            // this account's own, still unverified
+    [InlineData(false, false, true, "one-shot", "one-shot", "untrusted")]
+    [InlineData(true, false, false, "one-shot", null, null)]                // offline: a cached row says no role
+    [InlineData(true, false, true, "boss", null, null)]
+    public async Task A_session_role_is_read_from_a_live_row_and_marked_untrusted_unless_verified(bool verified, bool own, bool online, string sent, string? shown, string? trust)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }   // fleet.list and fleet.find refuse elsewhere
+        var machine = Assert.Single(RelayFleetRoster.Parse([Body(new { machine = "a", online,
+            record = new { sessions = new[] { new { node = Node, state = "idle", since = Started, sessionRole = sent } } } })]));
+        var op = Op(machine with { Verified = verified, MessagingTrust = own ? LiteFleetRoster.Trust : null });
+        var listed = JsonSerializer.SerializeToElement(await op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body(new { })), Web);
+        Assert.Equal((shown, trust), Role(Assert.Single(listed.GetProperty("sessions").EnumerateArray())));
+        if (online && (verified || own)) { Assert.Equal((shown, trust), Role((await Find(op, new { sessionId = Node })).GetProperty("session"))); }
+        static (string?, string?) Role(JsonElement row) => (Text(row, "sessionRole"), Text(row, "sessionRoleTrust"));
+        static string? Text(JsonElement row, string name) => row.TryGetProperty(name, out var value) ? value.GetString() : null;
+    }
+
+    [Theory]
     [InlineData("""{"t":"ready","device":"d","account":"1","login":"x"}""", false)]
     [InlineData("""{"t":"ready","capabilities":["rosterSessionId"]}""", true)]
     [InlineData("""{"t":"ready","capabilities":["futureThing","rosterSessionId",7,null]}""", true)]
@@ -577,6 +718,7 @@ public sealed class FleetFindTests : IDisposable
         await using var relay = await TestRelay.StartAsync();
         var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "host", "host");
         Assert.Contains(FleetSessionId.RelayCapability, host.Relay.Capabilities);
+        Assert.Contains(SessionRoles.RelayCapability, host.Relay.Capabilities);
     }
 
     [Theory]
@@ -649,10 +791,11 @@ public sealed class FleetFindTests : IDisposable
                 sessions = new[] { new { id = hex, node = "agent_bridge_" + hex, name = "SG Quality", state = "idle", since = Started } },
             })));
         }
-        var op = new FleetList(store, new RegistryRoster(registry, "account-a"), audit: new AgentAuditLog(root));
+        var op = new FleetList(store, new RegistryRoster(registry, "account-a"), audit: new AgentAuditLog(root))
+        { LookupRetryDelay = (_, _) => Task.CompletedTask };
         var query = new { sessionId = "agent_bridge_aaaaaaaaaaaaaaaa", account = "account-b", fleetScope = "account-b" };
         if (!ownMatch)
-        { Assert.Contains(query.sessionId, (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, query))).Message); return; }
+        { Assert.Equal("refused: coverageUnknown", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, query))).Message); return; }
         var result = await Find(op, query);
         Assert.Equal(expected, result.GetProperty("result").GetString());
         Assert.Equal("account-a", result.GetProperty("fleetScope").GetString());
@@ -669,7 +812,7 @@ public sealed class FleetFindTests : IDisposable
         await using var app = await relay.ConnectAsync(relay.TokenFor(1, "own"), "own-app", "app");
         await using var foreign = await relay.ConnectAsync(relay.TokenFor(2, "other"), "foreign-host", "host");
         var roster = new RelayFleetRoster();
-        roster.Attach(own.Relay);
+        await AttachAsync(roster, own.Relay);
         var op = new FleetList(store, roster, audit: new AgentAuditLog(root));
         var reply = JsonSerializer.SerializeToElement(await op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body(new { })), Web);
         Assert.Empty(reply.GetProperty("sessions").EnumerateArray());
@@ -716,7 +859,7 @@ public sealed class FleetFindTests : IDisposable
             Assert.Equal(Started.AddSeconds(20), metadata.LastSeen);
         }
         var roster = new RelayFleetRoster();
-        roster.Attach(own.Relay);
+        await AttachAsync(roster, own.Relay);
         var chan = script ? new Chan() : Hello(AgentProtocol.ScopeRead);
         if (script) { store.Accept(chan, store.MintScript("roster-reader").Credential); }
         var op = new FleetList(store, roster, audit: new AgentAuditLog(root));
@@ -727,13 +870,17 @@ public sealed class FleetFindTests : IDisposable
         Assert.Equal(own.Id, machine.GetProperty("machine").GetString());
         Assert.Equal("own-host", machine.GetProperty("machineName").GetString());
         Assert.Equal(Started, machine.GetProperty("lastSeen").GetDateTimeOffset());
+        var counts = machine.GetProperty("sessionsByState");
+        Assert.Equal(["ending", "errored", "idle", "unknown", "waiting", "working"], counts.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
+        Assert.Equal(1, counts.GetProperty("unknown").GetInt32());
+        Assert.Equal(1, counts.EnumerateObject().Sum(p => p.Value.GetInt32()));
         Assert.Equal(own.Id, Assert.Single(reply.GetProperty("sessions").EnumerateArray()).GetProperty("machine").GetString());
         Assert.DoesNotContain(other.Id, reply.GetRawText());
         Assert.DoesNotContain("other-host", reply.GetRawText());
         Assert.NotEqual(own.Relay.AccountId, other.Relay.AccountId);
         Assert.Equal(["machines", "sessions"], reply.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
         Assert.All(reply.GetProperty("machines").EnumerateArray(), m =>
-            Assert.Equal(["complete", "lastSeen", "machine", "machineName", "state"], m.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal)));
+            Assert.Equal(["complete", "lastSeen", "machine", "machineName", "sessionsByState", "state"], m.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal)));
         Assert.All(reply.GetProperty("sessions").EnumerateArray(), s =>
             Assert.Equal(["machine", "machineName", "machineOnline", "node", "secondsInState", "since", "state"],
                 s.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal)));
@@ -756,7 +903,7 @@ public sealed class FleetFindTests : IDisposable
         await Wait.UntilAsync(() => own.Relay.Known?.Any(k => k.Id == leaving.Id) == true, "the disconnected machine is known");
         var metadata = Assert.Single(own.Relay.Known!, k => k.Id == leaving.Id);
         var roster = new RelayFleetRoster();
-        roster.Attach(own.Relay);
+        await AttachAsync(roster, own.Relay);
         var snapshot = await roster.ReadScopedAsync(default);
         Assert.Equal(own.Relay.AccountId, snapshot.FleetScope);
         var gone = Assert.Single(snapshot.Machines, m => m.Id == leaving.Id);
@@ -806,10 +953,11 @@ public sealed class FleetFindTests : IDisposable
             sessions = new[] { new { id = hex, node = "agent_bridge_" + hex, name = "SG Other", state = "idle", since = Started } },
         }));
         var roster = new RelayFleetRoster();
-        roster.Attach(own.Relay);
-        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(new FleetList(store, roster, audit: new AgentAuditLog(root)),
+        await AttachAsync(roster, own.Relay);
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(new FleetList(store, roster, audit: new AgentAuditLog(root))
+            { LookupRetryDelay = (_, _) => Task.CompletedTask },
             new { sessionId = "agent_bridge_" + hex, fleetScope = other.Relay.AccountId, account = other.Relay.AccountId }));
-        Assert.Contains("agent_bridge_" + hex, refusal.Message);
+        Assert.Equal("refused: coverageUnknown", refusal.Message);
         Assert.NotEqual(own.Relay.AccountId, other.Relay.AccountId);
         Assert.DoesNotContain(other.Relay.AccountId, refusal.Message);
     }
@@ -853,7 +1001,7 @@ public sealed class FleetFindTests : IDisposable
         Assert.Equal("unverified", r.GetProperty("result").GetString());
         Assert.DoesNotContain("node", r.GetRawText());
         Assert.Equal("unverified", (await Find(op, new { sessionId = Node, machine = impostor })).GetProperty("result").GetString());
-        Assert.Contains(Node, (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, new { sessionId = Node, machine = orig }))).Message);
+        Assert.Equal("refused: targetUnreachable", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, new { sessionId = Node, machine = orig }))).Message);
         Assert.Equal([AgentProtocol.Principal("machine1", "sess-1")], audited.Distinct());
     }
 
@@ -880,7 +1028,7 @@ public sealed class FleetFindTests : IDisposable
             Sessions = [new(Node, "SG Quality", "idle", Started), new(Node, "SG Quality", "working", Started)],
         }), new { sessionId = Node });
         Assert.Equal("ambiguous", sameMachine.GetProperty("result").GetString());
-        await Assert.ThrowsAsync<InvalidOperationException>(() => Find(one, new { sessionId = "agent_bridge_fedcba0987654321" }));
+        Assert.Equal("notFound", (await Find(one, new { sessionId = "agent_bridge_fedcba0987654321" })).GetProperty("result").GetString());
         foreach (var r in new[] { named, pinned, amb, sameMachine, withOffline })
         {
             Assert.Equal("account-a", r.GetProperty("fleetScope").GetString());
@@ -891,15 +1039,17 @@ public sealed class FleetFindTests : IDisposable
     }
 
     [Fact]
-    public async Task A_truncated_live_machine_makes_the_answer_incomplete_even_with_a_verified_match()
+    public async Task A_truncated_live_machine_does_not_block_a_known_verified_id_elsewhere()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var device = new string('a', 32);
         var op = Op(M(device, true, "SG Quality", verified: true), M("b", true, null, truncated: true));
         var r = await Find(op, new { sessionId = Node });
-        Assert.Equal("incomplete", r.GetProperty("result").GetString());
-        Assert.Equal("b", r.GetProperty("machines")[0].GetString());
+        Assert.Equal("found", r.GetProperty("result").GetString());
+        Assert.Equal(device, r.GetProperty("session").GetProperty("machine").GetString());
         Assert.Equal("found", (await Find(op, new { sessionId = Node, machine = device })).GetProperty("result").GetString());
+        Assert.Equal("notFound", (await Find(op,
+            new { sessionId = "agent_bridge_fedcba0987654321", machine = device })).GetProperty("result").GetString());
     }
 
     [Fact]

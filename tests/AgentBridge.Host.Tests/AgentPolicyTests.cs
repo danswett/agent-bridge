@@ -5,11 +5,25 @@ public sealed class AgentPolicyTests
 {
     static HostSettings Parse(string json) => HostSettings.Parse(json, "config.json").Settings;
 
+    // Phase 1 (owner, Dec 13): a stated switch always stands; with restrictions on, an unstated one is off.
+    [Theory]
+    [InlineData("""{ "version": 1, "agents": { "chiefRole": "chief" } }""", true, true)]
+    [InlineData("""{ "version": 1, "agents": { "enabled": false } }""", false, true)]
+    [InlineData("""{ "version": 1, "agents": { "launch": { "enabled": false } } }""", true, false)]
+    [InlineData("""{ "version": 1, "agents": { "restrictions": "on" } }""", false, false)]
+    public void Unstated_agent_switches_are_on_in_phase_1_and_a_persons_stated_value_stands(string json, bool enabled, bool launch)
+    {
+        var s = Parse(json);
+        Assert.Equal((enabled, launch), (s.Agents.Enabled, s.Agents.LaunchEnabled));
+    }
+
+    // Phase 1 (owner, Dec 13): no agents section, or no config at all, is agents and launch on; every grant stays off.
     [Fact]
-    public void An_absent_agents_section_turns_agents_off_with_the_default_limits()
+    public void An_absent_agents_section_turns_agents_and_launch_on_with_every_grant_off_and_the_default_limits()
     {
         var s = Parse("""{ "version": 1 }""");
-        Assert.False(s.Agents.Enabled);
+        Assert.True(s.Agents.Enabled && s.Agents.LaunchEnabled);
+        Assert.Equal(AgentPolicy.Default, HostSettings.Load(Path.Combine(Path.GetTempPath(), "ab-none-" + Guid.NewGuid().ToString("N"))).Item1.Agents);
         Assert.Equal(AgentInboundPolicy.Off, s.Agents.InboundLocal);
         Assert.Equal(AgentInboundPolicy.Off, s.Agents.InboundRemote);
         Assert.False(s.Agents.OutboundRemote);
@@ -18,6 +32,24 @@ public sealed class AgentPolicyTests
         Assert.Equal(AgentPolicyLimits.Default, s.Agents.Limits);
         Assert.Equal((3, 20, 60, 6, 12, 3, 10), (s.Agents.Limits.MaxDepth, s.Agents.Limits.ConversationMessages, s.Agents.Limits.ConversationMinutes, s.Agents.Limits.PerPairPerMinute, s.Agents.Limits.PerTargetPerMinute, s.Agents.Limits.LaunchesPerOriginPerHour, s.Agents.Limits.LaunchesPerMachinePerHour));
         Assert.Empty(s.AgentsProblems);
+    }
+
+    [Theory]
+    [InlineData("""{ "version": 1 }""", true)]
+    [InlineData("""{ "agents": { "restrictions": "off" } }""", true)]
+    [InlineData("""{ "agents": { "restrictions": "on" } }""", false)]
+    [InlineData("""{ "agents": { "restrictions": "maybe" } }""", false)]
+    [InlineData("""{ "agents": { "credentialDays": 0 } }""", false)]
+    public void Restrictions_default_off_and_any_agents_problem_keeps_them_on(string json, bool off)
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, HostSettings.FileName), json);
+            Assert.Equal(off, HostSettings.RestrictionsOff(folder));
+            Assert.Equal(off, HostSettings.CurrentAgentMessaging(folder).RestrictionsOff);
+        }
+        finally { Directory.Delete(folder, true); }
     }
 
     [Fact]
@@ -31,7 +63,7 @@ public sealed class AgentPolicyTests
             "local": { "read": "any", "reply": "forced-ask", "gate": "quiet", "allowAllTargets": { "workspaces": "same" },
                        "launch": { "workspaces": "approved", "permissions": "ask", "agents": ["copilot"], "profiles": [] } },
             "remote": { "fromMachines": "any", "read": "agent-launched", "coordinationGroups": { "maxHours": 8, "perMemberPerDay": 100, "perGroupPerMinute": 5 } },
-            "exclude": { "sessions": ["s1"], "workspaces": ["private"] } },
+            "exclude": { "sessions": ["11111111-2222-3333-4444-555555555555"], "workspaces": ["private"] } },
           "limits": { "maxDepth": 2, "perPairPerMinute": 4 }, "label": "none" } }
         """);
         var a = s.Agents;
@@ -48,6 +80,22 @@ public sealed class AgentPolicyTests
         Assert.Equal(["private"], a.ExcludedWorkspaces);
         Assert.Equal((2, 4, 20), (a.Limits.MaxDepth, a.Limits.PerPairPerMinute, a.Limits.ConversationMessages));
         Assert.Equal("none", a.Label);
+    }
+
+    // #6860: agents.chiefRole is one person-set coordinator role name; absent or invalid, nobody is the Chief.
+    [Fact]
+    public void The_chief_role_is_one_valid_role_name_or_nobody()
+    {
+        Assert.Null(Parse("""{ "agents": { "enabled": true } }""").Agents.ChiefRole);
+        var set = Parse("""{ "agents": { "enabled": true, "chiefRole": "chief" } }""");
+        Assert.Empty(set.AgentsProblems);
+        Assert.Equal("chief", set.Agents.ChiefRole);
+        foreach (var bad in new[] { "\"a b\"", "\"\"", "[\"chief\"]", "1", "null", "\"" + new string('a', 65) + "\"" })
+        {
+            var s = Parse("{ \"agents\": { \"enabled\": true, \"chiefRole\": " + bad + " } }");
+            Assert.NotEmpty(s.AgentsProblems);
+            Assert.Null(s.Agents.ChiefRole);
+        }
     }
 
     [Fact]
@@ -151,5 +199,45 @@ public sealed class AgentPolicyTests
     {
         var s = Parse("{\"agents\":{\"inbound\":{\"local\":{\"launch\":{\"workspaces\":\"approved\",\"permissions\":\"ask\",\"allowAllLaunch\":" + value + "}}}}}");
         Assert.Equal(expected, s.Agents.InboundLocal.Launch?.AllowAllLaunch ?? false);
+    }
+    // #2770: fleet launch limits (the dispatcher's route) are owner-set in config.json only, default 8 an hour and 6 live, raisable to a hard ceiling of 60.
+    [Fact]
+    public void The_fleet_limits_default_to_8_an_hour_and_6_live_and_the_route_is_off()
+    {
+        var s = Parse("""{ "agents": { "enabled": true } }""");
+        Assert.Equal((8, 6), (s.Agents.Limits.Launch.FleetPerHour, s.Agents.Limits.Launch.LiveFleetWorkers));
+        Assert.False(s.Agents.FleetLaunchEnabled);
+        Assert.Empty(s.AgentsProblems);
+    }
+
+    [Fact]
+    public void The_owner_can_raise_the_fleet_limits_and_a_value_above_60_is_clamped_to_60()
+    {
+        var s = Parse("""{ "agents": { "enabled": true, "fleetLaunch": { "enabled": true }, "limits": { "fleetPerHour": 20, "liveFleetWorkers": 70 } } }""");
+        Assert.True(s.Agents.FleetLaunchEnabled);
+        Assert.Equal((20, 60), (s.Agents.Limits.Launch.FleetPerHour, s.Agents.Limits.Launch.LiveFleetWorkers));
+        // A clamp is not a problem: a problem turns the whole agents policy, and so the route, off.
+        Assert.Empty(s.AgentsProblems);
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-3")]
+    [InlineData("2.5")]
+    [InlineData("\"many\"")]
+    [InlineData("null")]
+    public void A_fleet_limit_that_is_not_a_whole_number_from_1_is_the_default_never_unlimited(string value)
+    {
+        var s = Parse("{ \"agents\": { \"limits\": { \"fleetPerHour\": " + value + ", \"liveFleetWorkers\": " + value + " } } }");
+        Assert.Equal((8, 6), (s.Agents.Limits.Launch.FleetPerHour, s.Agents.Limits.Launch.LiveFleetWorkers));
+        Assert.Empty(s.AgentsProblems);
+    }
+
+    [Fact]
+    public void An_unknown_fleetLaunch_key_is_said_and_ignored_and_the_route_stays_off()
+    {
+        var s = Parse("""{ "agents": { "fleetLaunch": { "enabled": "yes", "maxInFlight": 60 } } }""");
+        Assert.False(s.Agents.FleetLaunchEnabled);
+        Assert.Contains(s.AgentsProblems, p => p.Contains("fleetLaunch"));
     }
 }

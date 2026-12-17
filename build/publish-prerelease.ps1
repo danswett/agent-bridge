@@ -12,9 +12,9 @@
 # higher version over it (#4104). A dry run needs no -MainHead. -MainRepo is no longer read; it is
 # accepted so CI's call stays valid until ci.yml stops passing it.
 #
-# Releases are spaced (owner decision, release-spacing.ps1): a run publishes only once the newest
+# Releases are spaced (owner decision, native release-spacing): a run publishes only once the newest
 # published release is 15 minutes old. A run inside that, or one that can't read the releases'
-# times, publishes nothing and says deferred=true; never dropped, publish-pending.ps1 re-runs it
+# times, publishes nothing and says deferred=true; never dropped, the native publish-pending command re-runs it
 # once the window opens. -SkipSpacing -SkipSpacingReason <why> is the critical-fix override, CI's
 # critical-release dispatch, used only by Quality on an owner or Chief call; every other check holds.
 #
@@ -22,7 +22,8 @@
 # x64's `win`, the channel every copy installed before Arm64 builds reads, and Arm64's
 # `win-arm64` (build/app-channels.ps1). A release carries both, so publishing needs both.
 #
-# Needs gh and vpk 1.2.161, and GH_TOKEN with contents: write unless -DryRun.
+# Needs gh and vpk 1.2.161, and GH_TOKEN with contents: write unless -DryRun. Publishing also
+# needs tools/AgentBridge.Quality built in Release for the offline release-spacing command.
 #
 # -RequireSignature -SignerEku <identity EKU> (CI's APP_SIGNING, docs/app-windows.md, Signing):
 # every folder must carry the pinned publisher's timestamped signatures before anything else, and
@@ -56,7 +57,6 @@ if (-not $DryRun -and $MainHead -cnotmatch '^[0-9a-f]{40}$') {
 $SkipSpacingReason = ($SkipSpacingReason -replace '\p{C}+', ' ').Trim()
 if ($SkipSpacing -and -not $SkipSpacingReason) { throw '-SkipSpacing needs -SkipSpacingReason: why this critical fix may not wait' }
 . (Join-Path $PSScriptRoot 'app-channels.ps1')
-. (Join-Path $PSScriptRoot 'release-spacing.ps1')
 if ($RequireSignature) {
     . (Join-Path $PSScriptRoot 'app-signing.ps1')
     Assert-AppSignerEku $SignerEku
@@ -249,19 +249,32 @@ if ($publishing -and -not $DryRun -and $MainHead -cne $Commit) {
 $spacingNote = $null
 if ($publishing -and -not $DryRun) {
     $why = $null
-    try { $newest = Get-NewestRelease $releases ([DateTimeOffset](Get-Date)) }
-    catch { $why = "$($_.Exception.Message), so the release spacing can't be checked" }
-    if (-not $why -and $newest -and $newest.Age -lt $ReleaseSpacing) {
-        $why = "$($newest.Tag) was published $('{0:N1}' -f $newest.Age.TotalMinutes) minutes ago, under the owner's 15-minute release spacing"
+    $spacingInput = $null
+    try {
+        $spacingInput = [IO.Path]::GetTempFileName()
+        ConvertTo-Json -InputObject @($releases) -Depth 4 -Compress | Set-Content -LiteralPath $spacingInput -Encoding utf8NoBOM
+        $quality = Join-Path $PSScriptRoot '..' 'tools' 'AgentBridge.Quality' 'bin' 'Release' 'net10.0' 'agent-bridge-quality.dll'
+        $spacingJson = & dotnet $quality release-spacing --releases $spacingInput --now ([DateTimeOffset](Get-Date)).ToString('o')
+        $spacingExit = $LASTEXITCODE
+        if ($spacingExit -notin 0, 1) { throw "native release-spacing failed ($spacingExit): $($spacingJson -join ' ')" }
+        $spacing = ($spacingJson -join "`n") | ConvertFrom-Json
+        $decision = if ($spacingExit -eq 1) { 'hold' } else { 'clear' }
+        if ($spacing.scope -cne 'spacing-only' -or $spacing.spacingDecision -cne $decision) { throw 'native release-spacing returned an inconsistent decision' }
+        if ($spacingExit -eq 1) {
+            $newest = $spacing.newestRelease
+            $why = "$($newest.tag) was published $('{0:N1}' -f ($newest.ageSeconds / 60)) minutes ago, under the owner's 15-minute release spacing"
+        }
     }
+    catch { $why = "$($_.Exception.Message), so the release spacing can't be checked" }
+    finally { if ($spacingInput) { Remove-Item -LiteralPath $spacingInput } }
     if ($why -and $SkipSpacing) {
         $by = if ($env:GITHUB_ACTOR) { " by $env:GITHUB_ACTOR" } else { '' }
         Write-Plan -Warn "publishing $tag as a critical fix: $why (-SkipSpacing$by`: $SkipSpacingReason)"
         $spacingNote = "Published as a critical fix inside the 15-minute release spacing (manual override$by): $SkipSpacingReason"
     } elseif ($why) {
-        # Never dropped: publish-pending.ps1 re-runs this publish once the newest release is 15
+        # Never dropped: the native publish-pending command re-runs this publish once the newest release is 15
         # minutes old, unless a later run of main's has published first.
-        Write-Plan -Warn "$tag waits: $why; publish-pending.ps1 re-runs this publish once it may go out"
+        Write-Plan -Warn "$tag waits: $why; the native publish-pending command re-runs this publish once it may go out"
         $publishing = $false
         if ($env:GITHUB_OUTPUT) { Add-Content -Path $env:GITHUB_OUTPUT -Value 'deferred=true' }
     }

@@ -1,4 +1,5 @@
 using Xunit;
+using YamlDotNet.RepresentationModel;
 
 namespace AgentBridge.Quality.Tests;
 
@@ -56,6 +57,19 @@ public sealed class CiCachePolicyTests
 
     static string Composite(string steps) => "name: x\nruns:\n  using: composite\n  steps:\n" + steps.Replace("\n      ", "\n    ", StringComparison.Ordinal).Replace("      - ", "    - ", StringComparison.Ordinal);
 
+    static string Planning(string? command = null)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
+        var root = (YamlMappingNode)stream.Documents[0].RootNode;
+        var plan = (YamlMappingNode)((YamlMappingNode)root["jobs"])["plan"];
+        root.Children[new YamlScalarNode("jobs")] = new YamlMappingNode { { "plan", plan } };
+        if (command is not null) ((YamlSequenceNode)plan["steps"]).Add(new YamlMappingNode { { "run", command } });
+        using var writer = new StringWriter();
+        stream.Save(writer, false);
+        return writer.ToString();
+    }
+
     // #3831 on the fixed resolver (B421): a job is held to the reused-machine rules whenever its runner may be anything but
     // a known hosted label, including a part of the pool's label set or a label built from pieces.
     [Theory]
@@ -73,6 +87,30 @@ public sealed class CiCachePolicyTests
     public void A_matrix_the_fixed_resolver_reads_as_the_pool_is_held_to_the_reused_machine_rules(string strategy)
         => Assert.Contains(Check(Ci("product", Checkout, "${{ matrix.os }}", strategy)), v => v.Contains("reused ab-ci machine", StringComparison.Ordinal));
 
+    // R4zzB842 P3: a job that takes keys through a YAML merge key may take its runner that way: held to the reused-machine rules.
+    [Fact]
+    public void A_job_with_a_merge_key_is_held_to_the_reused_machine_rules()
+        => Assert.Contains(Check("x-base: &base { runs-on: windows-latest }\n" + System.Text.RegularExpressions.Regex.Replace(Ci("product", Checkout), @"runs-on: windows-latest(?=\r?\n)", "<<: *base")),
+            v => v.Contains("reused ab-ci machine", StringComparison.Ordinal));
+    // R8b P2 (#4104): GitHub reads an action's owner and repository in any case, so every spelling is the same action.
+    [Theory]
+    [InlineData("product", "Actions/Cache@v4", "saves on every event")]
+    [InlineData("product", "BUILDJET/CACHE@v4", "saves on every event")]
+    [InlineData("product", "Actions/Cache/Save@v4", "saves a cache on more than a push to main")]
+    [InlineData("app", "Actions/Cache/Restore@v4", "ships, so it restores from the package feeds")]
+    public void A_cache_action_in_any_case_is_the_same_action(string job, string uses, string problem)
+        => Assert.Contains(Check(Ci(job, Cache(uses))), v => v.Contains(problem, StringComparison.Ordinal));
+
+    [Fact]
+    public void Setup_docker_checkout_and_the_reused_machine_cache_rule_read_any_case()
+    {
+        Assert.Contains(Check(Ci("product", "      - uses: Actions/Setup-Node@v4\n        with:\n          cache: npm\n")), v => v.Contains("saves on every event", StringComparison.Ordinal));
+        Assert.Contains(Check(Ci("product", "      - uses: Docker/Build-Push-Action@v6\n        with:\n          cache-to: type=gha\n")), v => v.Contains("more than a push to main", StringComparison.Ordinal));
+        var dirty = "      - uses: Actions/Checkout@v4\n        with:\n          clean: false\n" + PerJob + "\n" + Shutdown;
+        Assert.Contains(Check(Ci("product", dirty, "[windows, x64]")), v => v.Contains("starts from a clean workspace", StringComparison.Ordinal));
+        var outside = string.Join("\n", Checkout, PerJob, Cache("Actions/Cache/Restore@v4"), Shutdown);
+        Assert.Contains(Check(Ci("product", outside, "[windows, x64]")), v => v.Contains("caches only from", StringComparison.Ordinal));
+    }
     // B221 P1-1: local composite actions are read and held to the same rules, with the two documented exceptions.
     [Fact]
     public void A_local_composite_action_is_followed_and_held_to_the_same_rules()
@@ -142,6 +180,85 @@ public sealed class CiCachePolicyTests
     public void The_build_server_shutdown_is_the_last_step()
         => Assert.NotEmpty(Check(Ci("product", PerJob + "\n" + Shutdown + "\n      - run: echo after\n", Guarded)));
 
+    [Fact]
+    public void Planning_can_disable_build_servers_without_stopping_colocated_jobs()
+    {
+        var yaml = Planning();
+        Assert.Empty(Check(yaml));
+        foreach (var command in new[] { "run --project tools/AgentBridge.QualityBootstrap -c Release", "build tools/AgentBridge.Quality -c Release --nologo -v q" })
+            Assert.Contains(Check(yaml.Replace(command + " --disable-build-servers", command, StringComparison.Ordinal)),
+                problem => problem.Contains("build servers", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("shell: pwsh", "shell: dotnet run {0}")]
+    [InlineData("name: CI", "defaults: { run: { shell: 'dotnet run {0}' } }\nname: CI")]
+    [InlineData("  plan:", "  plan:\n    defaults: { run: { shell: 'dotnet run {0}' } }")]
+    public void Planning_scripts_cannot_change_shells(string before, string after)
+        => Assert.Contains(Check(Planning().Replace(before, after, StringComparison.Ordinal)), problem => problem.Contains("build servers", StringComparison.Ordinal));
+
+    [Theory]
+    [InlineData("dotnet.exe build x")]
+    [InlineData("DOTNET BUILD x")]
+    [InlineData("DoTnEt TeSt x")]
+    [InlineData("./dotnet build x")]
+    [InlineData(@".\dotnet.exe build x")]
+    [InlineData("& dotnet.exe build x")]
+    [InlineData("& './dotnet' build x")]
+    [InlineData("& \"C:\\Program Files\\dotnet\\dotnet.exe\" build x")]
+    [InlineData("dotnet --diagnostics build x")]
+    [InlineData("dotnet -d build x")]
+    [InlineData("dotnet `\nbuild x")]
+    [InlineData("dotnet \\\nbuild x")]
+    [InlineData("dotnet`\nbuild x")]
+    [InlineData("dotnet\\\nbuild x")]
+    [InlineData("dotnet @buildArgs")]
+    [InlineData("dotnet build @args --disable-build-servers")]
+    [InlineData("dotnet run @args --disable-build-servers -- config")]
+    [InlineData("dotnet $cmd")]
+    [InlineData("dotnet $tool plan")]
+    [InlineData("$d = 'dotnet'\n& $d build x")]
+    [InlineData("& $env:SDK build x")]
+    [InlineData("d=dotnet\n\"$d\" build x")]
+    [InlineData("dotnet workload restore")]
+    [InlineData("dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll plan; dotnet @buildArgs")]
+    public void Every_planning_build_must_be_recognized_even_beside_a_flagged_command(string command)
+    {
+        Assert.Contains(Check(Planning(command)), problem => problem.Contains("build servers", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("dotnet build x # --disable-build-servers")]
+    [InlineData("dotnet build x > --disable-build-servers")]
+    [InlineData("dotnet build x >> --disable-build-servers")]
+    [InlineData("dotnet build x 2> --disable-build-servers")]
+    [InlineData("dotnet build x < --disable-build-servers")]
+    [InlineData("dotnet run --project x -- --disable-build-servers")]
+    [InlineData("dotnet build x; echo --disable-build-servers")]
+    [InlineData("dotnet msbuild x --disable-build-servers")]
+    [InlineData("dotnet run --project x --disable-build-servers -- config; dotnet build y")]
+    [InlineData("dotnet run --project x --disable-build-servers -- config && dotnet build y")]
+    [InlineData("dotnet run --project x --disable-build-servers -- config | dotnet build y")]
+    [InlineData("dotnet run --project x --disable-build-servers -- $(dotnet build y)")]
+    [InlineData("dotnet run --project x --disable-build-servers -- `dotnet build y`")]
+    [InlineData("dotnet run --project x --disable-build-servers -- ${{ inputs.command }}")]
+    [InlineData("dotnet run --project x --disable-build-servers -- $cfg.Invoke()")]
+    [InlineData("dotnet run --project x --disable-build-servers -- config <(dotnet build y)")]
+    [InlineData("dotnet run --project x --disable-build-servers -- config >(dotnet build y)")]
+    public void A_comment_application_argument_or_another_command_cannot_disable_build_servers(string command)
+    {
+        Assert.Contains(Check(Planning(command)), problem => problem.Contains("build servers", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Only_artifact_uploads_may_follow_build_server_shutdown()
+    {
+        var upload = "\n      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n";
+        Assert.Empty(Check(Ci("product", PerJob + "\n" + Shutdown + upload, Guarded)));
+        Assert.NotEmpty(Check(Ci("product", PerJob + upload, Guarded)));
+        Assert.NotEmpty(Check(Ci("product", PerJob + "\n" + Shutdown + "\n      - uses: actions/setup-dotnet@v5\n" + upload, Guarded)));
+    }
+
     // B221 P1-2: a runner that doesn't resolve to hosted labels may be ab-ci, so the per-job rules apply.
     [Fact]
     public void A_runner_read_from_an_unresolved_matrix_gets_the_ab_ci_rules()
@@ -168,6 +285,7 @@ public sealed class CiCachePolicyTests
         => Assert.Single(Check(Ci("product", Cache("actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", condition: MainPush))));
 
     [Theory]
+    [InlineData("app-pack")]
     [InlineData("app")]
     [InlineData("app-installer")]
     [InlineData("sign")]

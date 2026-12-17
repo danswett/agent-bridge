@@ -75,7 +75,7 @@ public sealed class MessagingScopeTests
     {
         Assert.True(Read("""{"scope":"same-person","laneDelivery":true}""").Settings.LaneDelivery);
         Assert.True(Read("""{"scope":"same-person","allowAllTargets":true}""").Settings.AllowAllTargets);
-        Assert.False(Read("""{"laneDelivery":true}""").Settings.LaneDelivery);
+        Assert.False(Read("""{"allowAllTargets":true}""").Settings.AllowAllTargets);
         Assert.False(Read("""{"scope":"off","laneDelivery":true}""").Settings.LaneDelivery);
         Assert.False(Read("""{"remote":"own-account","scope":"off","allowAllTargets":true}""").Settings.AllowAllTargets);
         Assert.True(Read("""{"scope":"same-person"}""").Settings.RemoteSet);
@@ -162,7 +162,7 @@ public sealed class MessagingScopeTests
             var start = new System.Diagnostics.ProcessStartInfo("dotnet") { RedirectStandardError = true, RedirectStandardOutput = true, UseShellExecute = false };
             start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.dll"));
             foreach (var arg in new[] { "config", verb, key, value }.Where(a => a.Length > 0)) { start.ArgumentList.Add(arg); }
-            start.Environment["LOCALAPPDATA"] = local;
+            HostProcessIsolation.Isolate(start, local); // LOCALAPPDATA is no isolation: the host ignores it on Windows (#4520)
             start.Environment[AgentBridge.Local.AgentAncestry.SessionVariable] = "agent-session-1";
             using var process = System.Diagnostics.Process.Start(start)!;
             var error = await process.StandardError.ReadToEndAsync();

@@ -56,7 +56,9 @@ const ROSTER_STATE = 'roster-state.json';
 // The roster's vetoes, person commands and attestations: test/unit/roster-commands.test.mjs replays them.
 const ROSTER_COMMANDS = 'roster-commands.json';
 const ROLE_CLAIM = 'role-claim.json'; // A role claim's bytes, not records: RoleClaimVectorTests.cs replays them (C# only for now).
-const files = readdirSync(folder).filter((f) => f.endsWith('.json') && f !== SIGNED && f !== PATCHES && f !== NOISE && f !== ENVELOPE && f !== FLEET_SIGNING && f !== ROSTER && f !== ROSTER_STATE && f !== ROSTER_COMMANDS && f !== ROLE_CLAIM).sort().map((f) => [f, load(f)]);
+const ORDER_RECORDS = 'order-records.json'; // The sealed order record's plaintext, not records: order-record.test.mjs replays it.
+const ACCOUNT_KEY = 'account-key.json'; // Cryptographic reference bytes: account-key.test.mjs replays them.
+const files = readdirSync(folder).filter((f) => f.endsWith('.json') && f !== SIGNED && f !== PATCHES && f !== NOISE && f !== ENVELOPE && f !== FLEET_SIGNING && f !== ROSTER && f !== ROSTER_STATE && f !== ROSTER_COMMANDS && f !== ROLE_CLAIM && f !== ORDER_RECORDS && f !== ACCOUNT_KEY).sort().map((f) => [f, load(f)]);
 const records = new Map(files.flatMap(([file, json]) => Object.entries(json.records).map(([name, r]) => [name, { ...r, file, contexts: json.contexts }])));
 const known = new Map(files.flatMap(([, json]) => json.knownDifferences).filter((d) => d.differs === 'pwa').map((d) => [`${d.vector}:${d.step}`, d]));
 
@@ -166,7 +168,7 @@ const READS = {
   MachineLoadCpu: { read: (j) => loadReaders.readMachineLoadCpu(j), exact: true },
   MachineLoadMemory: { read: (j) => loadReaders.readMachineLoadMemory(j), exact: true },
   UnattributedLoad: { read: (j) => loadReaders.readUnattributedLoad(j), exact: true },
-  MachineInfo: { read: (j) => readHello({ protocol: 1, machine: j, capabilities: [] }).machine, unread: ['role'] },
+  MachineInfo: { read: (j) => readHello({ protocol: 1, machine: j, capabilities: [] }).machine, unread: ['role', 'fleetFlags'] },
   HelloResult: { read: readHello },
   ToolCall: { read: readTool },
   Option: { read: (j) => readQuestion({ fields: [{ name: 'f', type: 'choice', options: [j] }] }).fields[0].options[0] ?? null },
@@ -183,6 +185,7 @@ const READS = {
   Subagent: { read: readSubagent },
   // attention (#800) is read from the PWA's own slice of it on; until then the status beside it is shown.
   Session: { read: readSession, unread: ['attention', 'transcript_bytes', 'transcript_bytes_unavailable', 'transcript_observation'] },
+  QueueDeferral: { read: (j) => readSession({ id: SESSION_ID, queueDeferral: j }).queueDeferral },
   DiscoveryHeld: { read: readDiscoveryHeld },
   // As listAll pages through it: the cursor it reads is the one it sends for the next page.
   SessionList: {
@@ -297,6 +300,7 @@ const READS = {
   DiagnosticsReadiness: { read: inSnapshot('readiness') },
   DiagnosticsAgent: { read: (j) => inSnapshot('readiness')({ checkedAt: null, omitted: 0, missing: null, agents: [j] })?.agents[0] ?? null },
   DiagnosticsJournalPart: { read: inSnapshot('journal'), unread: ['entries'] },
+  DiagnosticsRoster: { read: inSnapshot('roster') },
 };
 
 // Records the PWA sends that it checks first, mirroring the host's check word for word.
@@ -451,6 +455,16 @@ const BUILDS = {
 
 // Records the PWA neither reads nor builds through a function these tests can call, and why.
 const NOT_REPLAYED = {
+  RosterFieldObservedAt: 'host registry observation stamps are not projected by the PWA yet',
+  RosterScreenProof: 'host registry screen proof is not projected by the PWA yet (#5793)',
+  RosterSessionHealth: 'registry health fields use the signed registry schema, not a standalone PWA record reader',
+  HealthObservation: 'signed registry health is not projected by the PWA yet',
+  MachineHealth: 'signed registry health is not projected by the PWA yet',
+  LaneDeliveryStop: 'signed registry health is not projected by the PWA yet',
+  HeldSince: 'signed registry health is not projected by the PWA yet',
+  HealthBand: 'signed registry health is not projected by the PWA yet',
+  PendingMessage: 'opt-in queue metadata; the PWA queue view is deferred (#4891)',
+  SessionQueue: 'opt-in session.get queue result; the PWA does not request it yet (#4891)',
   MachineLoadFigures: 'the local pipe\'s load.get reply, for launch admission; the PWA only talks to the relay and never receives it',
   SubscribeResult: 'the PWA waits for sessions.synced and uses nothing of this result',
   SubscribeSince: 'built only within SubscribeRequest, from what the store holds',
@@ -458,6 +472,8 @@ const NOT_REPLAYED = {
   PushKeys: 'part of PushSubscribeRequest',
   PushNotify: 'part of PushSubscribeRequest; PushRegistrar builds it from the Settings filters and the pinned set (test/unit/push.test.mjs)',
   PushUnsubscribeRequest: 'PushRegistrar sends the browser\'s own endpoint, from a private method',
+  ThumbnailRequest: 'the PWA does not fetch sent-image thumbnails yet (#8052 slice 4)',
+  ThumbnailResult: 'the PWA does not fetch sent-image thumbnails yet (#8052 slice 4)',
   PushSubscribeResult: 'the PWA does not read push.subscribe\'s result',
   PushUnsubscribeResult: 'the PWA does not read push.unsubscribe\'s result',
   PushListResult: 'the PWA does not call push.list',
@@ -466,6 +482,9 @@ const NOT_REPLAYED = {
   BlobRef: 'written by the blob-store path of uploadAttachment, which needs a relay',
   ResumableIncomplete: 'read only within LaunchOptions, and not yet by the PWA (#95 S3)',
   LaunchDefaults: 'read only within LaunchOptions, where it must name an agent and a workspace offered',
+  FleetLaunchOffer: 'host registry metadata for native fleet options; the PWA does not read it',
+  FleetLaunchAgent: 'part of native fleet launch offers, not PWA launch.options',
+  FleetLaunchWorkspace: 'part of native fleet launch offers, not PWA launch.options',
   TrustAnswerRequest: 'built in ui/launch-view.js; its command is replayed in signed-command.json',
   LaunchTransfer: 'built in ui/launch-view.js; its command is replayed in signed-command.json',
   SignedCommand: 'replayed by signing signed-command.json\'s commands again',
@@ -483,12 +502,16 @@ const NOT_REPLAYED = {
   ManageRepairArgs: 'the PWA does not manage machines yet (#801)',
   ManageConfigArgs: 'held until the signed roster (#55)',
   ManageHaTokenRequest: 'held until the signed roster (#55)',
+  RemoteConfigChange: 'local parsed config-change helper; no receiver or PWA controls are enabled (#4834)',
+  RemoteConfigUndo: 'local parsed config-undo helper; no receiver or PWA controls are enabled (#4834)',
   ManageRestarts: 'the PWA does not manage machines yet (#801)',
   ManagePending: 'the PWA does not manage machines yet (#801)',
   ManageLast: 'the PWA does not manage machines yet (#801)',
   ManageState: 'the PWA does not manage machines yet (#801)',
   ManageResult: 'the PWA does not manage machines yet (#801)',
   Attention: 'read within Session once the PWA shows attention (#800); until then Session leaves it unread',
+  AgentFailure: 'contract-only attention metadata, not populated or read by the PWA yet (#2127)',
+  AutoRecovery: 'contract-only attention metadata, not populated or read by the PWA yet (#2127)',
   TranscriptObservation: 'metadata for coordinator census, not displayed by the PWA (#2739)',
   // The PWA shows what a reboot took once Design's spec lands (#780, client slice); until then
   // it ignores machine.restore and reads a restored push as a question (title and body only).
@@ -497,7 +520,9 @@ const NOT_REPLAYED = {
   SessionRestored: 'no host sends a session\'s restored yet, and the PWA does not read it (#780)',
 
   AgentHelloRequest: 'agent.hello is local pipe only; no PWA or relay channel serves it (#720)',
+  AgentHelloPending: 'agent.hello is local pipe only; no PWA or relay channel serves it (#720)',
   AgentHelloResult: 'agent.hello is local pipe only; no PWA or relay channel serves it (#720)',
+  AgentRenewResult: 'agent.renew is local pipe only; no PWA or relay channel serves it (#4287)',
   AgentAdoptRequest: 'agent.adopt is local pipe only; no PWA or relay channel serves it (#721)',
   AgentAdoptResult: 'agent.adopt is local pipe only; no PWA or relay channel serves it (#721)',
   AgentRevokeRequest: 'agent.adopt is local pipe only; no PWA or relay channel serves it (#721)',
@@ -505,6 +530,10 @@ const NOT_REPLAYED = {
   AgentCredentialResult: 'agent.adopt is local pipe only; no PWA or relay channel serves it (#721)',
   SamePcPinRequest: 'host.roster.pin is same-PC app/local pipe only; no PWA or relay channel serves it (#3450)',
   SamePcPinResult: 'host.roster.pin is same-PC app/local pipe only; no PWA or relay channel serves it (#3450)',
+  ShowWindowRequest: 'the PWA does not send session.window.show yet (#5058)',
+  ShowWindowResult: 'the PWA does not read session.window.show results yet (#5058)',
+  ClearInputRequest: 'sent as a plain { id, confirm? } object by sessions-page clearInput; no typed writer yet (owner P0, Dec 14)',
+  ClearInputResult: 'read by ClearInput by outcome only, an unknown one shown as not cleared (clear-input.test.mjs)',
 
   JournalEntry: 'read by readEntry into what Review shows, not as sent; test/unit/diagnostics.test.mjs replays it',
   JournalStage: 'part of JournalEntry, read by readEntry',
@@ -518,8 +547,20 @@ const NOT_REPLAYED = {
   ClearedComposer: 'a guarded clear\'s host-only escrow: no producer or PWA presentation yet (#804)',
   ComposerInput: 'what a refused reply shows of a full Copilot box: no PWA presentation yet (#804 slice 3)',
   DeliverySender: 'local authenticated sender helper, never accepted from the reply wire (#2568)',
+  ContextWindowUse: 'host-only measurement; signed roster metadata is replayed by fleet-registry-reader.test.mjs (#5723)',
   DeliveryHeader: 'local envelope metadata; the PWA has no delivery parser yet (#2568)',
   DeliveryEntry: 'local parser result; the PWA has no delivery parser yet (#2568)',
+  RelayMessageCorrelation: 'local bound-operation helper; no PWA typed relay client yet (#5566)',
+  RelayMessageReceipt: 'abstract local result; its concrete replay carrier is test-only (#5566)',
+  RelayMessageQueued: 'local typed relay result; no PWA typed relay client yet (#5566)',
+  RelayMessageAtHost: 'local typed relay result; no PWA typed relay client yet (#5566)',
+  RelayMessageAtSession: 'local typed relay result; no PWA typed relay client yet (#5566)',
+  RelayMessageFailed: 'local typed relay result; no PWA typed relay client yet (#5566)',
+  RelayMessageUnknown: 'local typed relay result; no PWA typed relay client yet (#5566)',
+  RelayMessageExpiredRetention: 'local typed relay result; no PWA typed relay client yet (#5566)',
+  RelayMessageUnavailable: 'local typed relay result; no PWA typed relay client yet (#5566)',
+  RelayMessageRefused: 'local typed relay result; no PWA typed relay client yet (#5566)',
+  FleetFlagsRead: 'each host\'s fleet flags read, shown in the Windows app only; the PWA view is a follow-up (#6873)',
 };
 
 // ---- the replay ----

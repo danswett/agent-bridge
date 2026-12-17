@@ -365,6 +365,123 @@ public class BackgroundTests
         Assert.Equal(new Background { Shells = 1 }, aged.BackgroundUnaged);
     }
 
+    // Claude's TaskStop kills a background command and writes no task-notification for it, so only its result says it is gone (#1396: finished
+    // sessions read SHELL on Home Assistant for hours). A stop counts only when it succeeded: a task_type of local_bash, a task_id, a result.
+    static string TaskStopResult(string toolId, int s, string? taskId, string taskType = "local_bash", bool error = false, bool withResult = true)
+    {
+        var result = System.Text.Json.Nodes.JsonNode.Parse(Claude.ToolResult(toolId, s, error))!.AsObject();
+        if (withResult)
+        {
+            result["toolUseResult"] = new System.Text.Json.Nodes.JsonObject
+            { ["message"] = "Successfully stopped task", ["task_id"] = taskId, ["task_type"] = taskType, ["command"] = "sleep 99999" };
+        }
+        return result.ToJsonString();
+    }
+
+    static string BackgroundStart(string toolId, int s, string shell)
+    {
+        var started = System.Text.Json.Nodes.JsonNode.Parse(Claude.ToolResult(toolId, s))!.AsObject();
+        started["toolUseResult"] = new System.Text.Json.Nodes.JsonObject { ["backgroundTaskId"] = shell };
+        return started.ToJsonString();
+    }
+
+    static string BackgroundCall(string toolId, int s) =>
+        Claude.Assistant(s, "tool_use", Claude.ToolUse(toolId, "Bash", new System.Text.Json.Nodes.JsonObject { ["command"] = "sleep 99999", ["run_in_background"] = true }));
+
+    async Task<(Fixture F, AgentBridge.Host.Core.SessionSource Source, string Transcript)> ClaudeWithShells(string id, params string[] shells)
+    {
+        var f = new Fixture();
+        var transcript = f.ClaudeTranscript(id);
+        f.ClaudeRegistration(id, 900, transcript);
+        f.Processes.Run(AgentKind.Claude, 900);
+        Fixture.Append(transcript, Claude.User("go", 1));
+        var n = 2;
+        foreach (var shell in shells) { Fixture.Append(transcript, BackgroundCall("b" + shell, n++), BackgroundStart("b" + shell, n++, shell)); }
+        var source = f.Source();
+        await source.RefreshAsync();
+        return (f, source, transcript);
+    }
+
+    [Fact]
+    public async Task A_successful_TaskStop_of_a_Claude_background_command_ends_it_so_the_session_is_no_longer_waiting_on_it()
+    {
+        const string ClaudeId = "c1a0de00-0000-4000-8000-000000000041";
+        var (f, source, transcript) = await ClaudeWithShells(ClaudeId, "bg1");
+        using var _ = f;
+        await using var __ = source;
+        Assert.Equal(new Background { Shells = 1 }, source.Get(ClaudeId)!.Activity.Background);
+
+        Fixture.Append(transcript, TaskStopResult("stop1", 10, "bg1"));
+        await source.RefreshAsync();
+
+        var s = source.Get(ClaudeId)!;
+        Assert.Null(s.Activity.Background);
+        Assert.Null(s.BackgroundUnaged);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_TaskStop_fixture_ends_a_shell_on_initial_and_incremental_reads(bool incremental)
+    {
+        const string ClaudeId = "c1a0de00-0000-4000-8000-000000000044";
+        using var f = new Fixture();
+        var transcript = f.ClaudeTranscript(ClaudeId);
+        f.ClaudeRegistration(ClaudeId, 900, transcript);
+        f.Processes.Run(AgentKind.Claude, 900);
+        var lines = File.ReadAllLines(Path.Combine(AppContext.BaseDirectory, "fixtures", "claude", "taskstop-local-bash.jsonl"));
+        await using var source = f.Source();
+        if (incremental)
+        {
+            Fixture.Append(transcript, lines[..3]);
+            await source.RefreshAsync();
+            Assert.Equal(new Background { Shells = 1 }, source.Get(ClaudeId)!.Activity.Background);
+        }
+        Fixture.Append(transcript, incremental ? lines[3..] : lines);
+        await source.RefreshAsync();
+
+        var session = source.Get(ClaudeId)!;
+        Assert.Equal(SessionStatus.Idle, session.Status);
+        Assert.Null(session.Activity.Background);
+        Assert.Null(session.BackgroundUnaged);
+    }
+
+    [Theory]
+    [InlineData("unknown", "local_bash", false, true)]
+    [InlineData("bg1", "local_agent", false, true)]
+    [InlineData("bg1", "", false, true)]
+    [InlineData("bg1", "local_bash", true, false)]
+    [InlineData("bg1", "local_bash", true, true)]
+    [InlineData("", "local_bash", false, true)]
+    [InlineData(null, "local_bash", false, true)]
+    public async Task A_stop_that_is_not_a_successful_local_bash_stop_of_a_known_command_changes_nothing(string? taskId, string taskType, bool error, bool withResult)
+    {
+        const string ClaudeId = "c1a0de00-0000-4000-8000-000000000042";
+        var (f, source, transcript) = await ClaudeWithShells(ClaudeId, "bg1");
+        using var _ = f;
+        await using var __ = source;
+
+        Fixture.Append(transcript, TaskStopResult("stop1", 10, taskId, taskType, error, withResult));
+        await source.RefreshAsync();
+
+        Assert.Equal(new Background { Shells = 1 }, source.Get(ClaudeId)!.Activity.Background);
+    }
+
+    [Fact]
+    public async Task Stopping_one_command_twice_ends_only_that_command_and_leaves_the_others_counted()
+    {
+        const string ClaudeId = "c1a0de00-0000-4000-8000-000000000043";
+        var (f, source, transcript) = await ClaudeWithShells(ClaudeId, "bg1", "bg2");
+        using var _ = f;
+        await using var __ = source;
+        Assert.Equal(new Background { Shells = 2 }, source.Get(ClaudeId)!.Activity.Background);
+
+        Fixture.Append(transcript, TaskStopResult("stop1", 20, "bg1"), TaskStopResult("stop2", 21, "bg1"));
+        await source.RefreshAsync();
+
+        Assert.Equal(new Background { Shells = 1 }, source.Get(ClaudeId)!.Activity.Background);
+    }
+
     [Fact]
     public async Task A_stale_shell_leaves_the_shown_background_but_the_unaged_count_keeps_it_for_an_agent_End()
     {
@@ -459,6 +576,101 @@ public class BackgroundTests
             Copilot.Event("session.resume", new { resumeTime = Copilot.At(61) }, 61), Copilot.ToolResult("c2", "<command started in background with shellId: mine>", 70)]);
         f.Processes.Run(AgentKind.Copilot, 200, startedAt: Fixture.T0.AddSeconds(60));
         await using var source = f.Source();
+
+        await source.RefreshAsync();
+
+        Assert.Equal(new Background { Shells = 1 }, source.Get(Id)!.Activity.Background);
+    }
+
+    // #4571: a host's own clock decides when a shell is old, and that clock started again with the host, so an update
+    // restart made every old shell that never reported back count for another full limit (ghost "shell" sessions).
+    const string Started = "<command started in background with shellId: ci>";
+    const string StillRunning = "<command with shellId: ci is still running after 30 seconds. The command is still running. You will be automatically notified when it completes.>";
+    static string StatePath(Fixture f) => Path.Combine(f.Root, "profile", "sessions-listed.json");
+
+    [Fact]
+    public async Task A_shell_that_aged_out_stays_aged_after_a_host_restart_instead_of_counting_for_another_limit()
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using (var before = f.Source(stateFile: StatePath(f)))
+        {
+            Fixture.Append(events, [Copilot.ToolResult("c1", Started, 8)]);
+            await before.RefreshAsync();
+            Assert.Equal(new Background { Shells = 1 }, before.Get(Id)!.Activity.Background);
+            f.Time.Advance(Limits.BackgroundShellStale + TimeSpan.FromMinutes(10));
+            await before.RefreshAsync();
+            Assert.Null(before.Get(Id)!.Activity.Background);
+        }
+
+        // The host restarts: a new source with no memory, the same transcript, process and clock.
+        await using var after = f.Source(stateFile: StatePath(f));
+        await after.RefreshAsync();
+
+        Assert.Null(after.Get(Id)!.Activity.Background);
+        Assert.Equal(SessionStatus.Idle, after.Get(Id)!.Status);
+    }
+
+    [Fact]
+    public async Task A_shell_not_yet_aged_before_a_restart_still_counts_until_the_new_host_has_watched_the_limit_itself()
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using (var before = f.Source(stateFile: StatePath(f)))
+        {
+            Fixture.Append(events, [Copilot.ToolResult("c1", Started, 8)]);
+            await before.RefreshAsync();
+            f.Time.Advance(Limits.BackgroundShellStale - TimeSpan.FromMinutes(10));
+            await before.RefreshAsync();
+            Assert.Equal(new Background { Shells = 1 }, before.Get(Id)!.Activity.Background);
+        }
+
+        await using var after = f.Source(stateFile: StatePath(f));
+        await after.RefreshAsync();
+        Assert.Equal(new Background { Shells = 1 }, after.Get(Id)!.Activity.Background);
+
+        // The wall clock says the limit has passed, but this host has watched only twenty minutes of it: still counted, as before.
+        f.Time.Advance(TimeSpan.FromMinutes(20));
+        await after.RefreshAsync();
+        Assert.Equal(new Background { Shells = 1 }, after.Get(Id)!.Activity.Background);
+    }
+
+    [Fact]
+    public async Task A_shell_that_aged_out_counts_again_after_a_restart_when_its_command_says_it_is_still_running()
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using (var before = f.Source(stateFile: StatePath(f)))
+        {
+            Fixture.Append(events, [Copilot.ToolResult("c1", Started, 8)]);
+            await before.RefreshAsync();
+            f.Time.Advance(Limits.BackgroundShellStale + TimeSpan.FromMinutes(10));
+            await before.RefreshAsync();
+            Assert.Null(before.Get(Id)!.Activity.Background);
+        }
+
+        // Now is hour 5 and ten minutes of the fixture's clock (it started at hour 1).
+        Fixture.Append(events, [Copilot.ToolResult("c2", StillRunning, 5 * 3600 + 590)]);
+        await using var after = f.Source(stateFile: StatePath(f));
+        await after.RefreshAsync();
+
+        Assert.Equal(new Background { Shells = 1 }, after.Get(Id)!.Activity.Background);
+    }
+
+    [Fact]
+    public async Task A_state_file_with_a_malformed_aged_shell_list_is_ignored_and_the_shell_counts_as_before()
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        Fixture.Append(events, [Copilot.ToolResult("c1", Started, 8)]);
+        f.Time.Advance(Limits.BackgroundShellStale + TimeSpan.FromMinutes(10));
+        Directory.CreateDirectory(Path.GetDirectoryName(StatePath(f))!);
+        File.WriteAllText(StatePath(f), "{\"sessions\":[{\"id\":\"" + Id + "\",\"agent\":\"copilot\",\"agedShells\":\"nope\"},{\"id\":\"" + Id + "x\",\"agent\":\"copilot\",\"agedShells\":[{\"shell\":7,\"mark\":\"not a time\"}]}]}");
+        await using var source = f.Source(stateFile: StatePath(f));
 
         await source.RefreshAsync();
 

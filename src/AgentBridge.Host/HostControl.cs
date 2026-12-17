@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AgentBridge.Host.Lite;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -24,6 +25,10 @@ public sealed class HostControlOptions
     public Func<RelayAccount?> Credential { get; init; } = () => null;
     // The device id the app beside this host gives when it reads the relay account (#801).
     public Action<string?>? LocalAppDevice { get; init; }
+    // host.crashes (#742): the host's newest crash records, closed fields only (HostCrashes). Null where there is no journal.
+    public Func<IReadOnlyList<JsonElement>>? Crashes { get; init; }
+    // host.roster.stats: RosterStats as read now; null where this host keeps none.
+    public Func<object?>? RosterStats { get; init; }
     // Who can sign an agent in here from their device (#972), given the app's device id: read-only,
     // for the app's Settings. Null where nothing says.
     public Func<string?, SignInDevices>? SignInDevices { get; init; }
@@ -37,8 +42,14 @@ public sealed class HostControlOptions
     // Keeps a finished sign-in (the profile's account and relay) and starts using it.
     public required Action<SignInResult, Uri> SignedIn { get; init; }
     public required Action Stop { get; init; }
+    public Action? AbandonUsageProbes { get; init; }
+    public Action? PrepareReplacement { get; init; }
     public Func<Task<IDisposable?>>? PrepareStop { get; init; }
+    // An update's stop (PlannedReplacement): the same fence, waiting longer (HostStopRequest.ReplacementFence).
+    public Func<CancellationToken, Task<IDisposable?>>? PrepareUpdateStop { get; init; }
     public required Action Restart { get; init; }
+    // The same restart, for a host.restart that says a person asked for it (#1964); Restart where nothing is given.
+    public Action? RestartAsked { get; init; }
     // host.probes.hold: holds the usage probes whose process goes with the host, and says why the
     // host should not be stopped yet, or null when it may be (#238).
     public Func<string?> HoldProbes { get; init; } = () => null;
@@ -64,6 +75,9 @@ public sealed class HostControlOptions
     public Func<string?>? ReadOnlyNow { get; init; }
     // HostStatus.Disk: what ProfileDisk says of the profile's disk; null when fine.
     public Func<string?> Disk { get; init; } = () => null;
+    public Func<string?> PathWarning { get; init; } = () => null;
+    public Func<string?> SenderCustody { get; init; } = () => null;
+    public Func<string?> InboxStore { get; init; } = () => null;
     public AgentReadinessService? Agents { get; init; }
     public AgentSetupService? AgentSetup { get; init; }
     public AgentInstallService? AgentInstall { get; init; }
@@ -90,14 +104,51 @@ public sealed class HostControl
     // Deliberately not in HostStatus: that is the app's local-pipe contract.
     public DepartureStatus Departure => options.Lifecycle?.Departure ?? DepartureStatus.None;
     readonly HostControlOptions options;
+    internal object RoleLaunchSettings(JsonElement data, Action authorizeChange)
+    {
+        lock (settingsGate) { return FleetRoleLaunchSettings.Handle(options.Folder, data, log, authorizeChange); }
+    }
+
     internal object WorkspaceFleetWorkers(JsonElement data)
     {
         lock (settingsGate) { return FleetWorkerSettings.Handle(options.Folder, data, log); }
     }
 
+    // host.agents.switches: the same parse, catalog binding and write as manage.agents.set (ManageAgents), for the local app.
+    internal object AgentSwitches(JsonElement data, Action authorizeChange)
+    {
+        if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any(p => p.Name is not ("args" or "roles")))
+        { throw new InvalidOperationException("refused: host.agents.switches takes { args, roles? }"); }
+        var (change, reason, detail) = ManageAgents.Parse(data.TryGetProperty("args", out var args) ? args : null);
+        if (change is { } parsed) { (change, reason, detail) = ManageAgents.Bind(parsed, data); }
+        lock (settingsGate)
+        {
+            if (change is null) { return new { outcome = "refused", reason, detail }; }
+            authorizeChange();
+            var (outcome, refused, said) = ManageAgents.Apply(options.Folder, change);
+            log($"local pipe: {HostOps.AgentSwitches} by the local app: {outcome.ToString().ToLowerInvariant()}{(refused is null ? "" : $": {refused}")}: {said}");
+            return new { outcome = outcome.ToString().ToLowerInvariant(), reason = refused, detail = said };
+        }
+    }
+
+    internal object FleetRoles(JsonElement data, Action authorizeChange)
+    {
+        lock (settingsGate) { return FleetRoleCatalogSettings.Handle(options.Folder, data, log, authorizeChange); }
+    }
+
     internal object WorkspaceAdd(JsonElement data)
     {
         lock (settingsGate) { return WorkspaceAddOp.Handle(options.Folder, data, log); }
+    }
+
+    internal object WorkspaceList()
+    {
+        lock (settingsGate) { return WorkspaceRemoveOp.List(options.Folder, log); }
+    }
+
+    internal object WorkspaceRemove(JsonElement data)
+    {
+        lock (settingsGate) { return WorkspaceRemoveOp.Handle(options.Folder, data, log); }
     }
 
     readonly Action<string> log;
@@ -194,9 +245,13 @@ public sealed class HostControl
             UpdateAsks = options.Updates?.Asks is { Count: > 0 } asks ? asks : null,
             ReadOnly = fresh && options.ReadOnlyNow is { } afresh ? afresh() : options.ReadOnly(),
             Disk = options.Disk(),
+            PathWarning = options.PathWarning(),
+            SenderCustody = options.SenderCustody(),
+            InboxStore = options.InboxStore(),
             DevBox = options.DevBox(),
             Agents = options.Agents?.Snapshot,
             AgentInstallation = options.AgentInstall?.Snapshot,
+            McpRegistration = options.AgentSetup?.McpRegistration,
             SignInDevices = options.SignInDevices?.Invoke(Volatile.Read(ref appDevice)),
             AgentVerifications = options.AgentVerification?.Snapshot,
         };
@@ -205,14 +260,20 @@ public sealed class HostControl
     HostSettingsView Configured()
     {
         var (settings, _) = HostSettings.Load(options.Folder);
-        return Settings(settings, HostConfigFile.ReadName(options.Folder));
+        return Settings(settings, HostConfigFile.ReadName(options.Folder), options.Folder);
     }
 
-    bool NeedsRestart(HostSettingsView now) => now != (Volatile.Read(ref running) with { FleetLaunchRule = now.FleetLaunchRule });
+    bool NeedsRestart(HostSettingsView now) => now != (Volatile.Read(ref running) with { FleetLaunchRule = now.FleetLaunchRule, AgentMessagingScope = now.AgentMessagingScope, AgentMessagingOffBy = now.AgentMessagingOffBy });
 
-    public static HostSettingsView Settings(HostSettings settings, string? name) =>
-        new(settings.RemoteApproval, name, settings.Launch.RemoteFolderTrust, settings.Launch.RemoteFolderTrustDevices is { Count: > 0 } d ? d : null, settings.DevBox.KeepAwake,
-            settings.EscapedApproval, settings.EscapedApprovalDevices, settings.PhoneSignIn, settings.FleetShare, settings.FleetLaunchRule);
+    // The messaging scope is the effective one: a recorded kill (the epoch file) with no agentMessaging.remote own-account keeps messaging
+    // dead whatever the config says, so it is reported off with the reason, never as on (the folder is only unknown in the running copy at start).
+    public static HostSettingsView Settings(HostSettings settings, string? name, string? folder = null)
+    {
+        var killed = folder is not null && settings.AgentMessaging.RemoteEnabled && !LiteKill.IsOn(folder, settings.AgentMessaging);
+        return new(settings.RemoteApproval, name, settings.Launch.RemoteFolderTrust, settings.Launch.RemoteFolderTrustDevices is { Count: > 0 } d ? d : null, settings.DevBox.KeepAwake,
+            settings.EscapedApproval, settings.EscapedApprovalDevices, settings.PhoneSignIn, settings.FleetShare, settings.FleetLaunchRule,
+            killed ? "off" : settings.AgentMessaging.Scope, killed ? "kill" : null);
+    }
 
     // The relay loop reports each change of its connection here.
     public void SetRelay(RelayState state, string? detail = null)
@@ -267,24 +328,63 @@ public sealed class HostControl
                 return RelayAccount();
             case HostOps.Stop:
                 log("stopping: asked by the app");
-                var prepared = options.PrepareStop is { } prepare ? await prepare() : null;
-                if (options.PrepareStop is not null && prepared is null)
+                var abandonProbes = Read<HostStopRequest>(data)?.AbandonUsageProbes == true;
+                var replacement = Read<HostStopRequest>(data)?.PlannedReplacement == true;
+                IDisposable? prepared;
+                if (replacement && options.PrepareUpdateStop is { } updateStop)
                 {
-                    throw new InvalidOperationException("a delivery or typing is still in progress; the host was not stopped, try again later");
+                    // An update's stop waits longer (HostStopRequest.ReplacementFence); if the app that asked
+                    // goes meanwhile, nothing will install or restore, so the fence is given back and the host stays up.
+                    using var gone = new CancellationTokenSource();
+                    _ = channel.Closed.ContinueWith(_ => { try { gone.Cancel(); } catch (ObjectDisposedException) { } }, TaskScheduler.Default);
+                    try { prepared = await updateStop(gone.Token); }
+                    catch (OperationCanceledException) when (gone.IsCancellationRequested)
+                    {
+                        log("not stopping for the update: the app that asked went before deliveries here finished");
+                        throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
+                    }
+                    if (prepared is null) { throw new InvalidOperationException(HostStopRequest.DeliveryBusy); }
+                    if (gone.IsCancellationRequested || channel.Closed.IsCompleted)
+                    {
+                        prepared.Dispose();
+                        log("not stopping for the update: the app that asked went before deliveries here finished");
+                        throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
+                    }
+                }
+                else
+                {
+                    prepared = options.PrepareStop is { } prepare ? await prepare() : null;
+                    if (options.PrepareStop is not null && prepared is null)
+                    {
+                        throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
+                    }
                 }
                 // Accepted: the host stops once this is answered, or even if the answer cannot be sent (RunsIfUnsent, #4134), so the stop lease taken above
                 // is never given back here: a Stop the client did not hear is still a Stop.
-                return new ChannelReply(new { stopping = true }, _ => { options.Stop(); return Task.CompletedTask; }, RunsIfUnsent: true);
+                return new ChannelReply(new { stopping = true }, _ =>
+                {
+                    if (abandonProbes) { options.AbandonUsageProbes?.Invoke(); }
+                    if (replacement) { options.PrepareReplacement?.Invoke(); }
+                    options.Stop(); return Task.CompletedTask;
+                }, RunsIfUnsent: true);
             case HostOps.Restart:
                 log("restarting: asked by the app");
-                return new ChannelReply(new { restarting = true }, _ => { options.Restart(); return Task.CompletedTask; }, RunsIfUnsent: true);
+                // The updater, migrate and rollback send no "asked", so no cause is recorded for their restarts (#1964).
+                var leave = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("asked", out var asked) && asked.ValueKind == JsonValueKind.True
+                    && options.RestartAsked is { } byPerson ? byPerson : options.Restart;
+                return new ChannelReply(new { restarting = true }, _ => { leave(); return Task.CompletedTask; }, RunsIfUnsent: true);
             case HostOps.UpdateReport when options.Updates is not null:
                 return options.Updates.Report(channel, Read<UpdateReport>(data) ?? throw new ArgumentException($"{HostOps.UpdateReport} needs the updater's state"));
             case HostOps.UpdateDepart when options.Updates is not null:
-                return await options.Updates.DepartForAppAsync(Read<UpdateDepartRequest>(data)?.Request
-                    ?? throw new ArgumentException($"{HostOps.UpdateDepart} needs the press's request"));
+                return Read<UpdateDepartRequest>(data) is { Request: { } departing } depart
+                    ? await options.Updates.DepartForAppAsync(departing, depart.KeepRunning)
+                    : throw new ArgumentException($"{HostOps.UpdateDepart} needs the press's request");
             case HostOps.ProbeHold:
                 return options.HoldProbes() is { } why ? new ProbeHoldResult(true, why) : new ProbeHoldResult(false);
+            case HostOps.RosterStats:
+                return options.RosterStats?.Invoke() ?? throw new InvalidOperationException("this host keeps no roster stats yet");
+            case HostOps.Crashes:
+                return new HostCrashesResult(options.Crashes?.Invoke() ?? []);
             case HostOps.EnrollDescribe when options.EnrollDescribe is not null:
                 var (descriptor, refusal) = options.EnrollDescribe();
                 return new { device = descriptor is null ? (JsonElement?)null : JsonSerializer.Deserialize<JsonElement>(descriptor), refusal };
@@ -327,6 +427,19 @@ public sealed class HostControl
 
     SettingsResult SettingsLocked(SettingsRequest request, List<string>? devices)
     {
+        if (request.RegisterMcp && (options.AgentSetup is null || (request.AgentMessagingScope ?? Configured().AgentMessagingScope) != "same-person"))
+            throw new InvalidOperationException("MCP setup requires a current host and agent messaging turned on.");
+        // The scope asked for is the one in force (a kill counts): nothing is written and nothing is logged for it.
+        if (request.AgentMessagingScope is { } sameScope && Configured().AgentMessagingScope == sameScope)
+        {
+            if (sameScope == "off") { options.AgentSetup?.MessagingMcp(false, ownedOnly: true); }
+            request = request with { AgentMessagingScope = null };
+            if (request == new SettingsRequest() && devices is null)
+            {
+                var unchanged = Configured();
+                return new SettingsResult(unchanged, NeedsRestart(unchanged));
+            }
+        }
         // Made from a list that is no longer the one saved: nothing is changed, and the caller
         // reads the list again and makes its change from that.
         if (devices is not null && request.RemoteFolderTrustDevicesWas is { } was && Configured() is var before
@@ -339,15 +452,22 @@ public sealed class HostControl
         // read back as asked: a file the host rejects for another setting reads as all defaults,
         // keep-awake off, so the reply would say off while the service ran, and the next start
         // would turn it off with nothing said. Refused instead, the file as it was.
-        Action<string, string>? check = request.DevBoxKeepAwake is not null || request.FleetLaunchRule is not null ? (path, text) =>
+        Action<string, string>? check = request.DevBoxKeepAwake is not null || request.FleetLaunchRule is not null || request.AgentMessagingScope is not null ? (path, text) =>
         {
             var (saved, problem) = HostSettings.Parse(text, path);
-            var setting = request.DevBoxKeepAwake is not null ? "Dev Box keep-awake" : "Fleet launch name rule";
+            var setting = request.DevBoxKeepAwake is not null ? "Dev Box keep-awake" : request.AgentMessagingScope is not null ? "Agent messaging scope" : "Fleet launch name rule";
             if (problem is not null) { throw new InvalidOperationException($"{setting} was not changed: {problem}; fix config.json first"); }
             if (request.DevBoxKeepAwake is { } want && saved.DevBox.KeepAwake != want) { throw new InvalidOperationException($"Dev Box keep-awake was not changed: {path} would not read back as {(want ? "on" : "off")}; fix its devBox section first"); }
             if (request.FleetLaunchRule is { } rule && saved.FleetLaunchRule != rule) { throw new InvalidOperationException($"Fleet launch name rule was not changed: {path} would not read back as {rule}"); }
+            if (request.AgentMessagingScope == "same-person" && saved.AgentMessaging.RemoteEnabled && !LiteKill.IsOn(options.Folder, saved.AgentMessaging)) { throw new InvalidOperationException("Agent messaging scope was not changed: a kill is recorded and agentMessaging.remote is not own-account, so messaging would stay off; only a person at the machine sets it"); }
+            if (request.AgentMessagingScope is { } scope && saved.AgentMessaging.Scope != scope) { throw new InvalidOperationException($"Agent messaging scope was not changed: {path} would not read back as {scope}; a turned-off agentMessaging.remote (a kill), or an unknown agentMessaging key or misspelt section, keeps it off until a person at the machine fixes that"); }
         } : null;
-        HostConfigFile.Patch(options.Folder, request.RemoteApproval, request.Name, request.RemoteFolderTrust, devices, request.DevBoxKeepAwake, check, request.PhoneSignIn, request.FleetLaunchRule);
+        try { HostConfigFile.Patch(options.Folder, request.RemoteApproval, request.Name, request.RemoteFolderTrust, devices, request.DevBoxKeepAwake, check, request.PhoneSignIn, request.FleetLaunchRule, request.AgentMessagingScope); }
+        catch (Exception e) when (request.AgentMessagingScope is not null && e is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            log($"agent messaging scope not changed by the app: {e.Message}");
+            throw;
+        }
         // Answering folder-trust questions from devices applies at once, so it can be allowed
         // while a question waits; the rest when the host restarts.
         if (request.RemoteFolderTrust is { } trust && options.ApplyRemoteFolderTrust is { } apply)
@@ -367,11 +487,24 @@ public sealed class HostControl
             keep(keepAwake);
             lock (gate) { running = running with { DevBoxKeepAwake = keepAwake }; }
         }
+        // MCP failure must not leave the live host using permissions already revoked in config.
+        AgentMcpRegistrationNotice? mcp = null;
+        if (request.AgentMessagingScope is not null || request.RegisterMcp)
+        {
+            try { mcp = options.AgentSetup?.MessagingMcp(Configured().AgentMessagingScope == "same-person", ownedOnly: !request.RegisterMcp); }
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+            {
+                Changed();
+                log($"agent messaging scope saved but MCP setup failed: {e.Message}");
+                throw new InvalidOperationException($"Messaging scope was saved, but MCP setup failed: {e.Message}", e);
+            }
+        }
         log($"settings changed by the app{(request.RemoteApproval is { } r ? $": remote approval {(r ? "on" : "off")}" : "")}{(request.RemoteFolderTrust is { } t ? $"; folder trust from devices {(t ? "on" : "off")}" : "")}{(devices is not null ? $"; devices approved for folder trust: {(devices.Count == 0 ? "none" : string.Join(", ", devices.Select(d => d[..8])))}" : "")}{(request.DevBoxKeepAwake is { } k ? $"; Dev Box keep-awake {(k ? "on" : "off")}" : "")}{(request.PhoneSignIn is { } p ? $"; sign-in from devices {(p ? "on" : "off")} at the next start" : "")}{(request.Name is not null ? "; machine name changed" : "")}");
         if (request.FleetLaunchRule is { } launchRule) { log($"fleet name launch rule changed by the app: {launchRule}"); }
+        if (request.AgentMessagingScope is { } messagingScope) { log($"agent messaging scope changed by the app: {messagingScope}"); }
         var now = Configured();
         Changed();
-        return new SettingsResult(now, NeedsRestart(now));
+        return new SettingsResult(now, NeedsRestart(now), McpRegistration: mcp);
     }
 
     // Only ever with the relay that issued the account, so the app never sends the token

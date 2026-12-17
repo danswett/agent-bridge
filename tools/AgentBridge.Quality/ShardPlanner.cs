@@ -27,8 +27,18 @@ internal sealed record ShardPlan(IReadOnlyList<IReadOnlyList<string>> Shards)
 
 internal static class ShardPlanner
 {
+    // Both reading and generating a plan must reject excessive counts before allocating per-shard state.
+    public const int MostShards = 64;
+
     // What the filter language reads as syntax. A class name holding one is refused: a quietly misread term would drop its tests.
     static readonly char[] FilterSyntax = ['(', ')', '&', '|', '=', '!', '~', '\\'];
+
+    /// <summary>Refuses a class name the filter language would misread (it would drop that class's tests quietly).</summary>
+    public static void RefuseUnfilterable(string name)
+    {
+        if (name.Length == 0 || name.IndexOfAny(FilterSyntax) >= 0 || name.Any(char.IsWhiteSpace))
+            throw new ArgumentException($"Test class name '{name}' cannot be a filter term.", nameof(name));
+    }
 
     /// <summary>
     /// A pure function of the discovered classes and their recorded seconds, so every shard job computes the same plan. A class with no recorded
@@ -37,12 +47,9 @@ internal static class ShardPlanner
     public static ShardPlan Plan(IEnumerable<string> classes, IReadOnlyDictionary<string, double> seconds, int shards)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(shards, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(shards, MostShards);
         var names = classes.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
-        foreach (var name in names)
-        {
-            if (name.Length == 0 || name.IndexOfAny(FilterSyntax) >= 0 || name.Any(char.IsWhiteSpace))
-                throw new ArgumentException($"Test class name '{name}' cannot be a filter term.", nameof(classes));
-        }
+        foreach (var name in names) { RefuseUnfilterable(name); }
 
         var known = names.Where(n => seconds.TryGetValue(n, out var s) && double.IsFinite(s) && s > 0).Select(n => seconds[n]).Order().ToList();
         var fallback = known.Count == 0 ? 1.0 : known[known.Count / 2];

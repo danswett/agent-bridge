@@ -17,15 +17,26 @@ param name string
 @description('Principal id of the relay app\'s managed identity.')
 param relayPrincipalId string
 
+@description('Create the role seat table (roleSeatsV1) and give the relay read and write on it alone.')
+param roleSeats bool = false
+
+@description('Create the review record table (reviewRecordsV1) and give the relay read and write on it alone.')
+param reviewRecords bool = false
+
 @description('Tags for every resource.')
 param tags object
 
 var container = 'roster'
 var devicesContainer = 'devices'
+var seatTable = 'roleseats'
+var reviewTable = 'reviewrecords'
+var tablesOn = roleSeats || reviewRecords
 
 var roles = {
   // Read, write and delete blobs: given on the one container only.
   blobDataContributor: 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
+  // Read, write and delete entities: given on the seat table only.
+  tableDataContributor: '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3'
 }
 
 resource account 'Microsoft.Storage/storageAccounts@2023-05-01' = {
@@ -85,6 +96,8 @@ resource devices 'Microsoft.Storage/storageAccounts/blobServices/containers@2023
 // hosts has connected for half a year is ever old enough to go: its list of offline machines
 // goes with it, and comes back as they connect. Also what clears a smoke test's throwaway
 // accounts. Lifecycle runs once a day.
+// Only machine rosters (roster/v1/) and hourly stats (roster/stats/) are matched: the account
+// records (records/...) must never age out, as reads do not refresh a blob's age.
 resource lifecycle 'Microsoft.Storage/storageAccounts/managementPolicies@2023-05-01' = {
   parent: account
   name: 'default'
@@ -96,7 +109,7 @@ resource lifecycle 'Microsoft.Storage/storageAccounts/managementPolicies@2023-05
           enabled: true
           type: 'Lifecycle'
           definition: {
-            filters: { blobTypes: ['blockBlob'], prefixMatch: ['roster/'] }
+            filters: { blobTypes: ['blockBlob'], prefixMatch: ['roster/v1/', 'roster/stats/'] }
             actions: { baseBlob: { delete: { daysAfterModificationGreaterThan: 180 } } }
           }
         }
@@ -125,5 +138,50 @@ resource devicesAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
+// Role seats (src/AgentBridge.Relay/TableRoleSeatStore.cs): one small row per seat plus a fence row per account, under a
+// partition that is an HMAC of the account id, rewritten in entity-group transactions. The relay never creates the table.
+resource tableService 'Microsoft.Storage/storageAccounts/tableServices@2023-05-01' = if (tablesOn) {
+  parent: account
+  name: 'default'
+  properties: {
+    cors: { corsRules: [] }
+  }
+}
+
+resource seats 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-05-01' = if (roleSeats) {
+  parent: tableService
+  name: seatTable
+}
+
+resource seatsAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (roleSeats) {
+  name: guid(seats.id, relayPrincipalId, roles.tableDataContributor)
+  scope: seats
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.tableDataContributor)
+    principalId: relayPrincipalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// Review records (src/AgentBridge.Relay/TableReviewRecordStore.cs): a row per repository, pull request, head and family, plus
+// webhook delivery and review-needed rows, under the same HMAC partition and fence as the seats. The relay never creates it.
+resource reviews 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-05-01' = if (reviewRecords) {
+  parent: tableService
+  name: reviewTable
+}
+
+resource reviewsAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (reviewRecords) {
+  name: guid(reviews.id, relayPrincipalId, roles.tableDataContributor)
+  scope: reviews
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.tableDataContributor)
+    principalId: relayPrincipalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
 output accountUrl string = account.properties.primaryEndpoints.blob
 output container string = container
+output tableEndpoint string = tablesOn ? account.properties.primaryEndpoints.table : ''
+output seatTable string = roleSeats ? seatTable : ''
+output reviewTable string = reviewRecords ? reviewTable : ''
