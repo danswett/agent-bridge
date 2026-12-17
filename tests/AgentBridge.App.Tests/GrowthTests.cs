@@ -14,14 +14,16 @@ using Xunit;
 // the smaller size, which comes first, on unoptimized code that calls Step instead of inlining it,
 // until tier 1 arrives about 100 ms later. That inflated the smaller time and pulled a quadratic
 // control down to 6.1× on a Linux runner (#710), when about 16× is expected, against a limit of 8×.
-// Five pairs, the sizes timed in turn and the median pair taken (Growth.Measure), absorb the pauses
-// and the slow stretches a busy runner adds to some of them (#872).
+// The sizes timed in turn and the median pair taken (Growth.Measure) absorb the pauses and the slow
+// stretches a busy runner adds to some of them (#872). Nine pairs, not five: on a shared runner on
+// Dec 15 five read a quadratic control as 7.8× (73 ms, then 570 ms at 4×) against the limit of 8×,
+// with about 16× expected; a median of nine needs five slow pairs to move.
 [Collection(nameof(GrowthTests))]
 public sealed class GrowthTests
 {
     static double sink;
 
-    const int Runs = 5;
+    const int Runs = 9;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static double Step(double x, int i) => Math.Sqrt(x + i);

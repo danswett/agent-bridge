@@ -35,7 +35,9 @@ public static class AuditCommands
             ["yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz", "yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'"],
             CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out parsed);
 
-    internal static int Read(IReadOnlyList<string> args, string profileRoot, TextWriter output, TextWriter error, Action<Row>? receive, Action<string>? fault = null, bool alreadyLocked = false, Action<long, bool>? boundary = null, AuditLockTiming? lockTiming = null)
+    // The folder is read from a snapshot taken under the shared lock (a caller's, or one taken here), and the lock is released
+    // before any hashing or parsing, so a slow read never holds the lock a writer waits two seconds for (Eng audit-cost slice B).
+    internal static int Read(IReadOnlyList<string> args, string profileRoot, TextWriter output, TextWriter error, Action<Row>? receive, Action<string>? fault = null, bool alreadyLocked = false, Action<long, bool>? boundary = null, AuditLockTiming? lockTiming = null, AuditSnapshot? snapshot = null)
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 1; i < args.Count; i += 2)
@@ -59,17 +61,23 @@ public static class AuditCommands
             // Directory.Exists also returns false for access failures: only genuinely missing data is empty.
             try { if ((File.GetAttributes(folder) & FileAttributes.Directory) == 0) { throw new IOException(); } }
             catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return 0; }
-            var anchored = AgentAuditLog.HasHeads(folder);
-            using var auditLock = !alreadyLocked && (anchored || File.Exists(folder + ".lock")) ? AgentAuditLog.Lock(folder, read: true, timing: lockTiming) : null;
-            anchored = AgentAuditLog.HasHeads(folder);
-            if (File.Exists(Path.Combine(folder, "compaction.pending")))
+            var anchored = snapshot is null && AgentAuditLog.HasHeads(folder);
+            using var owned = snapshot is null ? AuditSnapshot.Capture(folder,
+                !alreadyLocked && (anchored || File.Exists(folder + ".lock")) ? true : null, lockTiming) : null;
+            var seen = snapshot ?? owned!;
+            anchored = seen.Exists("agents.head") || seen.Exists("launches.head");
+            if (seen.Exists("compaction.pending"))
             { error.WriteLine("audit: compaction is pending; report incomplete."); return 1; }
             foreach (var launch in anchored ? new[] { false, true } : Array.Empty<bool>())
             {
-                var status = AgentAuditLog.Continuity(Path.Combine(profileRoot, profile), launch, error.WriteLine);
+                var status = AgentAuditLog.Within(seen, () => AgentAuditLog.Continuity(Path.Combine(profileRoot, profile), launch, error.WriteLine));
                 if (status != "none") { fault?.Invoke(status); error.WriteLine($"audit: {status}; report incomplete."); }
             }
-            if (anchored) { boundary?.Invoke(AgentAuditLog.RetainedThrough(folder), AgentAuditLog.Adopted(folder)); }
+            if (anchored)
+            {
+                var (floor, adopted) = AgentAuditLog.Within(seen, () => (AgentAuditLog.RetainedThrough(folder), AgentAuditLog.Adopted(folder)));
+                boundary?.Invoke(floor, adopted);
+            }
             void Emit(Parsed line)
             {
                 if (line.Error is { } text) { error.WriteLine(text); return; }
@@ -87,11 +95,9 @@ public static class AuditCommands
             ImmutableDictionary<string, Prefix> known;
             lock (Prefixes) { known = Prefixes.GetValueOrDefault(key) ?? ImmutableDictionary<string, Prefix>.Empty; }
             var kept = ImmutableDictionary.CreateBuilder<string, Prefix>(StringComparer.Ordinal);
-            var files = Directory.GetFiles(folder, "*.jsonl");
-            foreach (var file in files.Where(IsDaily).Order(StringComparer.Ordinal))
+            foreach (var name in seen.Days.Where(IsDaily).Order(StringComparer.Ordinal))
             {
-                var name = Path.GetFileName(file);
-                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var stream = seen.Open(name);
                 var length = stream.Length;
                 var terminated = true;
                 if (length > 0) { stream.Seek(-1, SeekOrigin.End); terminated = stream.ReadByte() == '\n'; stream.Position = 0; }
@@ -165,7 +171,7 @@ public static class AuditCommands
     }
 
     // A file that ends in LF, read from its remembered prefix when that still hashes the same. Null: read it whole.
-    static Prefix? Extend(FileStream stream, long length, Prefix? held, string name)
+    static Prefix? Extend(Stream stream, long length, Prefix? held, string name)
     {
         try
         {

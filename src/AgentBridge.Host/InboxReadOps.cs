@@ -15,6 +15,7 @@ public sealed class InboxReadOps
 
     internal InboxReadOps(MailboxReader reader) : this(() => reader) { }
     internal InboxReadOps(Func<MailboxReader?> reader) => this.reader = reader;
+    internal MailboxReader? Reader => reader();
     internal InboxReadOps(Func<MailboxReader?> reader, InboxReaderAdverts adverts) : this(reader)
     {
         ReadBy = adverts.Read;

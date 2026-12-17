@@ -25,7 +25,8 @@ public sealed class AuditIncrementalReadTests(ITestOutputHelper output) : IDispo
 
     // Valid chained days written directly (an fsync per row would take minutes), each stream with the head an append leaves.
     // Every day has launch intent+terminal pairs in launches-*, and padding plus one gated stop pair in agents-*.
-    long Seed(int days, int pairsPerDay, int padPerDay, int pad = 600)
+    long Seed(int days, int pairsPerDay, int padPerDay, int pad = 600) => Seed(Audit, today, days, pairsPerDay, padPerDay, pad);
+    internal static long Seed(string Audit, DateTimeOffset today, int days, int pairsPerDay, int padPerDay, int pad = 600)
     {
         Directory.CreateDirectory(Audit);
         File.WriteAllBytes(Audit + ".lock", []);

@@ -1,4 +1,4 @@
-using AgentBridge.App.Core;
+﻿using AgentBridge.App.Core;
 using AgentBridge.App.Core.Feedback;
 using AgentBridge.FeedbackEnvelope;
 using Microsoft.Extensions.Time.Testing;
@@ -97,6 +97,20 @@ public sealed class RecoveryReportStoreTests : IDisposable
         await sender.SendAsync(retry, default);
         Assert.Single(uplink.Uploaded);
         Assert.False(Store().HasReports);
+    }
+
+    [Fact]
+    public async Task A_declined_report_is_discarded_so_no_later_launch_offers_it()
+    {
+        var store = Store();
+        Capture(store);
+        var bundle = await Read(store);
+        Assert.False(store.Discard(new FeedbackBundle(bundle.CanonicalBytes.ToArray(), new byte[16], bundle.CreatedAt, [])));
+        Assert.True(Store().HasReports);
+        Assert.True(store.Discard(bundle));
+        Assert.False(Store().HasReports);
+        Assert.Empty(Directory.GetFiles(Queue, "*.pending"));
+        Assert.False(store.Discard(bundle));
     }
 
     [Fact]

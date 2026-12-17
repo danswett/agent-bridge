@@ -7,16 +7,13 @@ namespace AgentBridge.Quality.Tests;
 public class MachineNameScanTests
 {
     // The shapes the fleet's machine names take (a numbered VM, also inside an underscore slug,
-    // or the owner's name as a prefix), so that no name itself is written here.
-    static readonly Regex MachineName = new(@"(?<![a-z0-9])vm[1-9]\d*(?![a-z0-9])|\bdswett-[a-z0-9]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    // or the owner's name as a prefix), shared with the plan's machine-name-scan.
+    static readonly Regex MachineName = MachineNameScan.RepoNames;
 
-    // Areas a later #2643 slice still has to clean. The list only shrinks: an entry with nothing
-    // left in it fails until it is removed. docs/design/ also names a machine the shapes above
+    // Areas a later #2643 slice still has to clean (MachineNameScan.NotYetCleaned). The list only shrinks: an entry
+    // with nothing left in it fails until it is removed. docs/design/ also names a machine the shapes above
     // can't catch, so it is cleaned with design/.
-    static readonly string[] NotYetCleaned =
-    [
-        "design/", "docs/design/", "pwa/", "tools/ha-contract/",
-    ];
+    static readonly string[] NotYetCleaned = MachineNameScan.NotYetCleaned;
 
     [Fact]
     public void Repo_scan_finds_no_machine_names_outside_fixtures()

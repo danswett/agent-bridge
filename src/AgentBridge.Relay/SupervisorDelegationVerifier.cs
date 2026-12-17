@@ -35,7 +35,8 @@ public static class SupervisorDelegationVerifier
 
     public static void VerifyPossession(SupervisorDelegation delegation, ReadOnlySpan<byte> challenge, byte[]? proof)
     {
-        if (challenge.Length != ChallengeBytes || proof is not { Length: > 0 and <= 72 } || P256.ReadDer(proof) is null)
+        if (delegation?.Supervisor is not { Length: 65 } || !P256.IsPoint(delegation.Supervisor) ||
+            challenge.Length != ChallengeBytes || proof is not { Length: > 0 and <= 72 } || P256.ReadDer(proof) is null)
         { throw new SupervisorDelegationException("possession"); }
         var bytes = delegation.PossessionBytes(challenge);
         if (!Checked(() => P256.Verify(delegation.Supervisor, bytes, proof)))
