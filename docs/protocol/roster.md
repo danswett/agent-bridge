@@ -503,15 +503,15 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   Optional `hostChannel` (`release` or `dev`, the host's build) and `hostArch` (`x64`, `arm64` or `x86`, its process
   architecture) are `{value, observedAt}` beside `hostVersion`, on every heartbeat (owner, Dec 15: the fleet view shows each
   machine's version, channel and architecture from the roster only). They require `rosterHostBuildV1` in `ready`; other values
-  or extra fields reject the record. A reader from before them drops the whole health block, so hosts read them now and publish
-  them only once `MachineHealth.PublishHostBuild` is turned on in a later release, after every host reads them. `fleet.list`
+  or extra fields reject the record. A reader from before them drops the whole health block, so hosts read them from v0.1.14320
+  and publish them (`MachineHealth.PublishHostBuild`) only in a release after every host reads them. `fleet.list`
   carries them in `health`, and its text line appends `<channel>/<arch>` after `minimum=` when the roster has either.
   Optional `viewOnly` (`{value, observedAt}`) says why the host takes no answers, replies or launches from other devices, as
   one fixed code: `config` (`readOnly` in its config), `config-problem` (its config could not be read) or
   `agent-ha-bridge` (agent-ha-bridge runs beside it), as its hello's `readOnly`; absent when it does. Optional
   `discoveryHeld` (`{value: "held", since, observedAt}`) says its session discovery has been held since `since`, never why
-  (the host's reasons name processes). Both are for the Fleet page; they require `rosterHostStateV1` and are published dark
-  (`MachineHealth.PublishHostState`) until every host reads them, like `hostChannel`.
+  (the host's reasons name processes). Both are for the Fleet page; they require `rosterHostStateV1` and are published
+  (`MachineHealth.PublishHostState`) like `hostChannel`.
   Optional `rosterStats` (`{value, observedAt}`) is the host's own roster performance as a band word only: `ok`,
   `degraded` or `poor` (owner, Dec 15). The figures behind it (read misses, latency percentiles, staleness) never ride the
   roster; they go over E2E only. A band change wakes a publication; its observation time does not. It requires
@@ -521,7 +521,7 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   `unavailable`, always `not-measured` when stale or unavailable; `measuredAt` is when it was sampled, absent only when
   unavailable. Never a figure: CPU, memory and the heaviest sessions stay on the end-to-end load channel
   ([v1-machine-load.md](v1-machine-load.md); owner, Dec 15). Absent while the host's load sharing (`load.enabled`) is off.
-  It requires `rosterLoadBandV1` and is published dark (`MachineHealth.PublishLoadBand`), like `viewOnly`.
+  It requires `rosterLoadBandV1` and is published (`MachineHealth.PublishLoadBand`) like `viewOnly`; hosts read it from v0.1.14553.
   The publisher reserves signature room before signing once, retaining health inside
   its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,
