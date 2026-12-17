@@ -229,6 +229,173 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Empty(starts);
     }
 
+    ObserverRecovery.Journal Journal => JsonSerializer.Deserialize<ObserverRecovery.Journal>(File.ReadAllBytes(Path.Combine(root, ObserverRecovery.FailuresFile)))!;
+
+    [Fact]
+    public void A_failure_is_accounted_once_per_generation()
+    {
+        var actions = Actions;
+
+        actions.Account(Record);
+        actions.Account(Record);
+        actions.Account(Record with { Generation = 5 });
+
+        Assert.False(Journal.HistoryLost);
+        Assert.Equal([new ObserverRecovery.Failure("0.2.0", 3, T), new ObserverRecovery.Failure("0.2.0", 5, T)], Journal.Failures);
+    }
+
+    // Earlier failures that cannot be read are not forgotten: the new journal says they were lost, and the bytes are kept.
+    [Theory]
+    [InlineData("{damaged")]
+    [InlineData("null")]
+    [InlineData("{}")]
+    [InlineData("""{"HistoryLost":false,"Failures":null}""")]
+    [InlineData("""{"HistoryLost":false,"Failures":[null]}""")]
+    [InlineData("""{"Failures":[]}""")]
+    [InlineData("""{"HistoryLost":false,"Failures":[{"Generation":2}]}""")]
+    public void A_damaged_journal_is_kept_aside_and_its_loss_recorded(string damaged)
+    {
+        var actions = Actions;
+        actions.Account(Record with { Generation = 2 });
+        File.WriteAllText(Path.Combine(root, ObserverRecovery.FailuresFile), damaged);
+
+        actions.Account(Record);
+
+        Assert.True(Journal.HistoryLost);
+        Assert.Equal([new ObserverRecovery.Failure("0.2.0", 3, T)], Journal.Failures);
+        Assert.Single(Directory.GetFiles(root, "switch-failures.damaged-*.json"));
+    }
+
+    // A crash after the damaged journal was set aside, before the new one: the loss is still recorded.
+    [Fact]
+    public void A_loss_survives_a_crash_between_setting_aside_and_replacing()
+    {
+        File.WriteAllText(Path.Combine(root, "switch-failures.damaged-1.json"), "{damaged");
+
+        Actions.Account(Record);
+
+        Assert.True(Journal.HistoryLost);
+    }
+
+    // The update's own watchdog and observer run the root image: they are no root alias, so the previous pair is started
+    // once, while they stay alive.
+    [Fact]
+    public void The_updates_own_processes_on_the_root_image_do_not_hold_the_start()
+    {
+        table[7] = [new(7, T, Path.Combine(root, Exe("agent-bridge-hostw")))];
+        table[8] = [new(8, T.AddMinutes(1), Path.Combine(root, Exe("agent-bridge-hostw")))];
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (_, _) => true, starts.Add, control: (pid, started) => (pid, started) == (7, T.UtcTicks) || (pid, started) == (8, T.AddMinutes(1).UtcTicks))
+        { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Single(starts);
+    }
+
+    // A launcher under a root-image parent whose start cannot be read, or under a parent whose image cannot be told, may
+    // sit under an alias still running: the stop is not proven, and the launcher is not orphaned behind it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_launcher_whose_alias_cannot_be_told_keeps_the_stop_unproven(bool rootImage)
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        table[301] = [table[301][0], new(1, null, rootImage ? Path.Combine(root, Exe("agent-bridge-hostw")) : "agent-bridge-hostw")];
+
+        Assert.False(Actions.StopFailedPair(Record));
+        Assert.DoesNotContain("end 301", acts);
+        Assert.DoesNotContain("end 300", acts);
+    }
+
+    // A loss set aside stays recorded: a main record without the member, or one saying nothing was lost, never clears it.
+    [Theory]
+    [InlineData("""{"Generation":3,"Processes":[]}""")]
+    [InlineData("""{"Generation":3,"Processes":[],"EvidenceLost":false}""")]
+    public void A_recorded_loss_is_never_cleared_by_the_main_record(string main)
+    {
+        File.WriteAllText(Path.Combine(root, "switch-failed-pair.damaged-g3-1.json"), "{damaged");
+        File.WriteAllText(Path.Combine(root, ObserverRecovery.FailedPairFile), main);
+
+        Assert.False(Actions.StopFailedPair(Record));
+        Assert.False(Actions.StopFailedPair(Record));
+    }
+
+    // Recovery's start never outlives the transaction's deadline: one passed while the census ran starts nothing and
+    // leaves this switch's marker standing.
+    [Fact]
+    public void Past_the_deadline_nothing_is_cleared_or_started()
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, LegacySwitch.MarkerText(3));
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T.AddSeconds(59));
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (_, _) => true, starts.Add, control: (_, _) => { time.Advance(TimeSpan.FromSeconds(2)); return true; }) { Time = time }.Actions;
+        table[7] = [new(7, T, Path.Combine(root, Exe("agent-bridge-hostw")))];
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Empty(starts);
+        Assert.True(File.Exists(marker));
+    }
+
+    // A legacy pair that outlived the switch's deadline is the previous pair still running: this switch's marker is
+    // cleared all the same (left standing it would stop its restarts and refuse the next switch); a person's stays.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void The_switchs_own_marker_is_cleared_when_the_previous_pair_already_runs(bool ours)
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, ours ? LegacySwitch.MarkerText(3) : "stopped by a person");
+        Pair(100, 101, "current");
+
+        Assert.True(Actions.StartPreviousPair(Record));
+        Assert.Equal(!ours, File.Exists(marker));
+        Assert.Empty(starts);
+    }
+
+    // The doubt is not forgotten by a retry whose census cannot be read: the kept launcher is still not ended.
+    [Fact]
+    public void A_retry_with_an_unreadable_census_still_ends_no_launcher()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        table[301] = [table[301][0], new(1, null, Path.Combine(root, Exe("agent-bridge-hostw")))];
+        var actions = Actions;
+        Assert.False(actions.StopFailedPair(Record));
+        table[999] = [new(999, T, null)];
+
+        Assert.False(actions.StopFailedPair(Record));
+        Assert.DoesNotContain("end 301", acts);
+        Assert.DoesNotContain("end 300", acts);
+    }
+
+    // Stops begun near the deadline: none is begun past it (here each end takes five seconds), so recovery terminalizes on
+    // time instead of ending processes after its budget.
+    [Fact]
+    public void No_stop_is_begun_past_the_deadline()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T.AddSeconds(59));
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => { acts.Add($"end {pid}"); table.Remove(pid); aliasUp = aliasUp && pid != 1; time.Advance(TimeSpan.FromSeconds(5)); return true; }, starts.Add,
+            (pid, _) => table.ContainsKey(pid) || (pid == 1 && aliasUp)) { Time = time }.Actions;
+
+        Assert.False(actions.StopFailedPair(Record));
+        Assert.Equal(["end 1"], acts);
+    }
+
+    // A launcher named in another case is still one on Windows: its root alias is ended first and proven gone.
+    [Fact]
+    public void A_launcher_image_in_another_case_is_still_a_launcher_on_windows()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Pair(300, 301, Next.Slot.RelativePath);
+        table[301] = [new(301, T.AddMinutes(1), Path.Combine(root, Next.Slot.RelativePath, "AGENT-BRIDGE-HOSTW.EXE")), table[301][1]];
+        table[300] = [table[300][0], table[301][0]];
+
+        Assert.True(Actions.StopFailedPair(Record));
+        Assert.Equal(["end 1", "end 301", "end 300"], acts);
+    }
+
     // The real end: only the exact process (pid and start) is ended; another start under the pid is left alone.
     [Fact]
     public void The_real_end_ends_only_the_exact_process()
