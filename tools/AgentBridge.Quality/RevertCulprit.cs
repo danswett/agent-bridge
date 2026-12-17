@@ -5,7 +5,9 @@ namespace AgentBridge.Quality;
 // Missing evidence is a request, never evidence of absence. Callers perform effects separately.
 static class RevertCulprit
 {
-    internal enum Step { Done, MainIssues, Comments, Quarantines, HeadPull, RevertPulls, CulpritIssues, Commits, Pulls, Issue, Revert }
+    internal enum Step { Done, MainIssues, Comments, Quarantines, HeadPull, RevertPulls, CulpritIssues, Commits, Pulls, BatchPulls, Suites, PullFiles, Issue, Revert }
+    // The merge queue's max_entries_to_merge (docs/design/merge-queue.md §3.1).
+    internal const int BatchLimit = 5;
     internal sealed record Run(long Id, int Attempt, string? Conclusion, DateTimeOffset At, string Sha);
     internal sealed record Issue(int Number, string Author, string Body, string Title = "");
     internal sealed record Pull(int Number, bool Merged, string Base, string Sha, string Url = "");
@@ -19,6 +21,10 @@ static class RevertCulprit
         public IReadOnlyList<Issue>? CulpritIssues { get; init; }
         public IReadOnlyList<int>? CommitParentCounts { get; init; }
         public IReadOnlyList<Pull>? Pulls { get; init; }
+        public IReadOnlyList<string>? CommitShas { get; init; }
+        public IReadOnlyList<IReadOnlyList<Pull>>? BatchPulls { get; init; }
+        public IReadOnlyList<Suite>? Suites { get; init; }
+        public IReadOnlyDictionary<int, IReadOnlyList<string>>? PullFiles { get; init; }
     }
     internal sealed record Result(Step Step, string? Reason = null)
     {
@@ -28,6 +34,8 @@ static class RevertCulprit
         public double RedMinutes { get; init; }
         public IReadOnlyList<string> Tests { get; init; } = [];
         public Pull? Culprit { get; init; }
+        public string? CulpritSha { get; init; }
+        public string? CulpritParent { get; init; }
     }
     static readonly StringComparer Insensitive = StringComparer.InvariantCultureIgnoreCase;
     static readonly StringComparer Sensitive = StringComparer.InvariantCulture;
@@ -99,12 +107,44 @@ static class RevertCulprit
         if (common.Length == 0) return Next(Step.Issue, "no failing test has failed in every red run since the first");
         if (evidence.CommitParentCounts is null) return Next(Step.Commits);
         var commits = evidence.CommitParentCounts;
+        if (commits.Count is > 1 and <= BatchLimit && commits.All(c => c == 1) && evidence.CommitShas?.Count == commits.Count)
+            return Batch(result, evidence, Next);
         if (commits.Count != 1 || commits[0] != 1)
             return Next(Step.Issue, $"{commits.Count} commits (or a merge commit) landed between the last green run and the first red run");
         if (evidence.Pulls is null) return Next(Step.Pulls);
         var pulls = evidence.Pulls.Where(p => p.Merged && Insensitive.Equals(p.Base, "main") && Insensitive.Equals(p.Sha, first.Sha)).ToArray();
-        return pulls.Length == 1 ? Next(Step.Revert) with { Culprit = pulls[0] } :
+        return pulls.Length == 1 ? Next(Step.Revert) with { Culprit = pulls[0], CulpritSha = first.Sha, CulpritParent = runs[greenIndex].Sha } :
             Next(Step.Issue, $"the culprit commit has {pulls.Length} merged pull requests");
+    }
+
+    // A merge-queue batch lands several squash commits in one push: name the one member whose files the failing suites own.
+    static Result Batch(Result result, Evidence evidence, Func<Step, string?, Result> next)
+    {
+        var shas = evidence.CommitShas!;
+        if (evidence.BatchPulls is null) return next(Step.BatchPulls, null);
+        var members = new List<Pull>();
+        for (var i = 0; i < shas.Count; i++)
+        {
+            var found = evidence.BatchPulls[i].Where(p => p.Merged && Insensitive.Equals(p.Base, "main") && Insensitive.Equals(p.Sha, shas[i])).ToArray();
+            if (found.Length != 1) return next(Step.Issue, $"batch commit {shas[i][..Math.Min(12, shas[i].Length)]} has {found.Length} merged pull requests");
+            members.Add(found[0]);
+        }
+        if (evidence.Suites is null) return next(Step.Suites, null);
+        var failing = evidence.Suites.Where(s => Regex.Matches(s.Command ?? "", @"FullyQualifiedName~([^|""&)\s]+)").Any(m =>
+            result.Tests.Any(t => t.Contains(m.Groups[1].Value, StringComparison.OrdinalIgnoreCase)))).ToArray();
+        var owned = failing.SelectMany(s => s.Triggers).Select(t => new Glob(t, ignoreCase: true)).ToArray();
+        if (evidence.PullFiles is null) return next(Step.PullFiles, null);
+        var matches = members.Select((p, i) => (Pull: p, Index: i)).Where(m =>
+            evidence.PullFiles.GetValueOrDefault(m.Pull.Number, []).Any(f => owned.Any(g => g.IsMatch(f)))).ToArray();
+        if (matches.Length == 1)
+        {
+            var index = matches[0].Index;
+            return next(Step.Revert, null) with { Culprit = matches[0].Pull, CulpritSha = shas[index], CulpritParent = index == 0 ? result.Green!.Sha : shas[index - 1] };
+        }
+        static string List(IEnumerable<Pull> pulls) => string.Join(", ", pulls.Select(p => $"#{p.Number}"));
+        var batch = $"a merge-queue batch of {members.Count} pull requests ({List(members)}) landed between the last green run and the first red run";
+        return next(Step.Issue, failing.Length == 0 ? $"{batch}, and no catalog suite's test filter names a failing test" :
+            $"{batch}, and {(matches.Length == 0 ? "none" : List(matches.Select(m => m.Pull)))} changed files owned by the failing suites ({string.Join(", ", failing.Select(s => s.Id))})");
     }
 
     static bool Quarantined(string test, IEnumerable<Issue> issues)

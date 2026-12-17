@@ -2,8 +2,9 @@
 
 Status: Proposed, Dec 17 2026. Owner order, Dec 17 05:10 PT: "GitHub merge queue for main: batch approved PRs,
 main CI once per batch; keep merge-rule and quality-gate required; auto-arm feeds the queue; stacks land by their
-top." Target: **five-minute merges** (enqueue to merged, p50). This note is design only. Each slice below changes a
-workflow or the merge gate, so it is sensitive and needs two distinct-family receipts (`quality/README.md:825-833`).
+top." Target: **five-minute merges** (enqueue to merged, p50). Slices 1-5 are built (§6); the ruleset rule is not
+applied yet. Each slice below changes a workflow or the merge gate, so it is sensitive and needs two distinct-family
+receipts (`quality/README.md:825-833`).
 **[decision]** marks a choice still open; §9 records the owner's decisions (Dec 17 07:02 PT) and what remains open.
 
 Builds on [validation rings](validation-rings-and-release-train.md) (R0 is the merge gate, R1 `full.yml` runs
@@ -197,19 +198,27 @@ Slice 3 as built (`auto-arm.yml`, `ArmCheckCommand.cs`, `quality/auto-arm-snapsh
   (`MergeRule.StackBase`), on its own diff, and no other non-main base. The auto-arm sweep reads every open PR (up to
   100) and keeps base `main` or queued ones, so a stack is still judged from any member through `stacks?`.
 - **Live-only.** `mergeQueue` null with no rule; the App token accepted by enqueue and dequeue; the stacks
-  `?pull_request=` filter and shape. Batch culprits (§3.6) did not fit: slice 3b (ownership intersection) and 3c
-  (prefix R0 dispatch).
+  `?pull_request=` filter and shape. Batch culprits (§3.6) did not fit; slice 5 builds the ownership
+  intersection.
 
 ### 3.6 When the batch turns main red
 
 `RevertCulprit.cs:98-107` refuses to name a culprit when more than one commit landed between green and red. With
-batches that becomes the normal case. Slice 3 teaches it a batch:
+batches that becomes the normal case. Slice 5 teaches it a batch:
 
 - Within one batch push, read each squash commit's PR. If exactly one PR's changed files intersect the failing
   suite's ownership (`quality/catalog.yml`), that PR is the culprit.
 - Otherwise dispatch R0 on each prefix of the batch, at most 5, and name the first red one.
 - Batch size 5 bounds the dispatch. A main red also stops every PR's `merge-rule` (`main_green`), and so stops the
   queue, exactly as today.
+
+**Slice 5 as built.** When 2 to 5 non-merge commits sit between the last green SHA and the first red one,
+`RevertCulprit.Evaluate` maps each commit to its one merged main PR, takes the suites whose `FullyQualifiedName~`
+filter names a failing test, and matches each PR's files (`pulls/{n}/files`) against those suites' triggers. One
+match is reverted exactly as a single culprit, its own parent checked; zero or several open the usual issue listing
+the batch and the matching PRs, and nothing is reverted. One commit is unchanged; more than 5, or a merge commit, is
+the old issue. Deferred: prefix R0 dispatch (it needs write effects and did not fit); suites without a test filter
+own nothing.
 
 ### 3.7 Measures (every Chief tick, one line)
 
@@ -267,13 +276,13 @@ Chief tick runs it.
    "Slice 2 as built").
 3. **Auto-arm enqueue and stack top.** `act()` enqueue (with a queue, an enqueue error never falls back to a direct
    merge, §3.4), dequeue on disarm, `arm-check` stack mode, and the snapshot query fields. Built (§3.5, "Slice 3 as
-   built"). Revert-culprit batches (§3.6) did not fit: 3b names the one batch PR whose files meet the failing suite's
-   ownership; 3c dispatches R0 on prefixes.
+   built"). Revert-culprit batches (§3.6) moved to slice 5.
 4. **Report, stack coverage and switch-on.** `merge-queue-report`, merge-rule for stack members, and the ruleset
    JSON for the owner. Built (§3.1, §3.5, §3.7). Status stays Proposed until the owner applies the rule.
    Switch-on order: slices 1-4 merged and green; owner adds the rule; first enqueue watched by the lane (see §8);
    the report runs from the next Chief tick on.
-5. **Batch-aware revert-culprit** (§3.6, the old 3b and 3c): ownership intersection, then R0 on prefixes.
+5. **Batch-aware revert-culprit** (§3.6): ownership intersection. Built (§3.6, "Slice 5 as built"); R0 on
+   prefixes is a follow-up.
 
 ## 7. What changes for people
 

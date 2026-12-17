@@ -42,7 +42,7 @@ static class RevertCulpritCommand
     }
 
     internal static string Execute(string repository, int minutes, DateTimeOffset now,
-        Func<string[], string> gh, Func<string[], (int Code, string Text)> git, Action<string> push, string? token)
+        Func<string[], string> gh, Func<string[], (int Code, string Text)> git, Action<string> push, string? token, string? root = null)
     {
         if (!Regex.IsMatch(repository, @"^[\w.-]+/[\w.-]+$")) throw new ArgumentException("Give owner/repository.");
         JsonElement Read(params string[] args)
@@ -55,6 +55,10 @@ static class RevertCulpritCommand
             i.GetProperty("body").GetString() ?? "", i.TryGetProperty("title", out var t) ? t.GetString() ?? "" : "")).ToArray();
         Issue[] List(string kind, string label, string state, string limit, string fields) =>
             Issues(Read(kind, "list", "--repo", repository, "--state", state, "--label", label, "--limit", limit, "--json", fields));
+        Pull[] PullsOf(string commit) => Read("api", $"repos/{repository}/commits/{commit}/pulls").EnumerateArray().Select(p =>
+            new Pull(p.GetProperty("number").GetInt32(), !string.IsNullOrEmpty(p.GetProperty("merged_at").GetString()),
+                p.GetProperty("base").GetProperty("ref").GetString()!, p.GetProperty("merge_commit_sha").GetString() ?? "",
+                p.GetProperty("html_url").GetString()!)).ToArray();
         string GitChecked(params string[] args)
         {
             var result = git(args);
@@ -87,14 +91,17 @@ static class RevertCulpritCommand
                 case Step.RevertPulls: evidence = evidence with { RevertPulls = List("pr", "revert-culprit", "all", "100", "body,author") }; break;
                 case Step.CulpritIssues: evidence = evidence with { CulpritIssues = List("issue", "revert-culprit", "all", "100", "number,body,author") }; break;
                 case Step.Commits:
-                    evidence = evidence with { CommitParentCounts = Read("api", $"repos/{repository}/compare/{verdict.Green!.Sha}...{sha}")
-                        .GetProperty("commits").EnumerateArray().Select(c => c.GetProperty("parents").GetArrayLength()).ToArray() };
+                    var compared = Read("api", $"repos/{repository}/compare/{verdict.Green!.Sha}...{sha}").GetProperty("commits").EnumerateArray().ToArray();
+                    evidence = evidence with { CommitParentCounts = compared.Select(c => c.GetProperty("parents").GetArrayLength()).ToArray(),
+                        CommitShas = compared.Select(c => c.TryGetProperty("sha", out var s) ? s.GetString() ?? "" : "").ToArray() };
                     break;
-                case Step.Pulls:
-                    evidence = evidence with { Pulls = Read("api", $"repos/{repository}/commits/{sha}/pulls").EnumerateArray().Select(p =>
-                        new Pull(p.GetProperty("number").GetInt32(), !string.IsNullOrEmpty(p.GetProperty("merged_at").GetString()),
-                            p.GetProperty("base").GetProperty("ref").GetString()!, p.GetProperty("merge_commit_sha").GetString() ?? "",
-                            p.GetProperty("html_url").GetString()!)).ToArray() };
+                case Step.Pulls: evidence = evidence with { Pulls = PullsOf(sha) }; break;
+                case Step.BatchPulls: evidence = evidence with { BatchPulls = evidence.CommitShas!.Select(PullsOf).ToArray() }; break;
+                case Step.Suites: evidence = evidence with { Suites = Catalog.Load(Path.Combine(root ?? Directory.GetCurrentDirectory(), "quality", "catalog.yml")).Suites }; break;
+                case Step.PullFiles:
+                    evidence = evidence with { PullFiles = evidence.BatchPulls!.SelectMany(p => p).Select(p => p.Number).Distinct().ToDictionary(n => n, n =>
+                        (IReadOnlyList<string>)Read("api", "--paginate", "--slurp", $"repos/{repository}/pulls/{n}/files?per_page=100").EnumerateArray()
+                            .SelectMany(page => page.EnumerateArray()).Select(f => f.GetProperty("filename").GetString()!).ToArray()) };
                     break;
                 default: goto Effect;
             }
@@ -116,8 +123,8 @@ static class RevertCulpritCommand
                     throw new InvalidOperationException($"origin fetch and push URLs must both name github.com/{repository}; nothing was changed.");
             }
             GitChecked("fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main");
-            var parent = git(["rev-parse", "--verify", "--quiet", red + "^1"]);
-            if (parent.Code != 0 || !StringComparer.InvariantCultureIgnoreCase.Equals(parent.Text.Trim(), verdict.Green!.Sha))
+            var parent = git(["rev-parse", "--verify", "--quiet", verdict.CulpritSha + "^1"]);
+            if (parent.Code != 0 || !StringComparer.InvariantCultureIgnoreCase.Equals(parent.Text.Trim(), verdict.CulpritParent))
                 why = "the culprit's parent is not in the local history, so the checkout holds too little of main to revert it";
             else if (git(["ls-remote", "--exit-code", "--heads", "origin", branch]).Code == 0)
                 why = $"branch {branch} exists without a pull request";
@@ -125,7 +132,7 @@ static class RevertCulpritCommand
         if (why is null)
         {
             GitChecked("switch", "--quiet", "-C", branch, "origin/main");
-            if (git(["-c", "user.name=github-actions[bot]", "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com", "revert", "--no-edit", red]).Code != 0)
+            if (git(["-c", "user.name=github-actions[bot]", "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com", "revert", "--no-edit", verdict.CulpritSha!]).Code != 0)
             {
                 why = "the revert does not apply cleanly to main";
                 git(["revert", "--abort"]);
@@ -141,7 +148,7 @@ static class RevertCulpritCommand
         if (why is null)
         {
             var pr = verdict.Culprit!;
-            var body = $"Reverts {pr.Url} (commit {shortSha}), the single culprit of main red: {mainRed}\n\n" +
+            var body = $"Reverts {pr.Url} (commit {verdict.CulpritSha![..12]}), the single culprit of main red: {mainRed}\n\n" +
                 FormattableString.Invariant($"Main has been red for {Math.Floor(verdict.RedMinutes)} minutes with these failed tests:\n{tests}\n\n") +
                 "Opened by quality/revert-culprit.ps1, which never arms or merges it; Quality gates and lands it.\n\n" +
                 "Builder: quality/revert-culprit.ps1 (F5 guardian C4, #3211)\nAuthor-model: none (deterministic script)";

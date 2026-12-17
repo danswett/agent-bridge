@@ -54,7 +54,9 @@ public class RevertCulpritCommandTests
         internal bool NoGreen, GreenMain, HeadExists, Conflict, PushFails, Leftover, ParentMissing;
         internal int Minutes = 20, Commits = 1, Pulls = 1;
         internal string? Token = "offline-placeholder";
-        internal string Test = "A.B.C.Method", RedSha = Red;
+        internal string Test = "A.B.C.Method", RedSha = Red, Parent = Green;
+        internal string[] Batch = [Red];
+        internal Dictionary<int, string[]> Files = [];
         internal string FetchUrl = "https://github.com/o/r.git", PushUrl = "https://github.com/o/r.git";
         internal readonly List<string[]> Calls = [], GitCalls = [];
         internal readonly List<string> Effects = [];
@@ -65,7 +67,7 @@ public class RevertCulpritCommandTests
                 Assert.Equal(Branch, branch);
                 Effects.Add("push");
                 if (PushFails) throw new InvalidOperationException("masked ***");
-            }, Token);
+            }, Token, ChangedFiles.RepoRoot(AppContext.BaseDirectory));
         object Item(string body) => new { number = 9, body, title = "", author = new { login = "app/github-actions" } };
         string Gh(string[] args)
         {
@@ -83,9 +85,11 @@ public class RevertCulpritCommandTests
                     answer = new { workflow_runs = runs };
                 }
                 else if (args[1] == $"repos/o/r/compare/{Green}...{Red}")
-                    answer = new { commits = Enumerable.Range(0, Commits).Select(_ => new { parents = new[] { new { sha = Green } } }) };
-                else if (args[1] == $"repos/o/r/commits/{Red}/pulls")
-                    answer = Enumerable.Range(0, Pulls).Select(n => new { number = 42 + n, merged_at = "2026-11-09", @base = new { @ref = "main" }, merge_commit_sha = Red, html_url = "https://github.com/o/r/pull/42" });
+                    answer = new { commits = Enumerable.Range(0, Commits).Select(i => new { sha = Batch[Math.Min(i, Batch.Length - 1)], parents = new[] { new { sha = Green } } }) };
+                else if (Array.FindIndex(Batch, b => args[1] == $"repos/o/r/commits/{b}/pulls") is var i and >= 0)
+                    answer = Enumerable.Range(0, Pulls).Select(n => new { number = 42 + n - Batch.Length + 1 + i, merged_at = "2026-11-09", @base = new { @ref = "main" }, merge_commit_sha = Batch[i], html_url = "https://github.com/o/r/pull/42" });
+                else if (args is [_, "--paginate", "--slurp", var files] && Files.Keys.FirstOrDefault(k => files == $"repos/o/r/pulls/{k}/files?per_page=100") is var n and > 0)
+                    answer = new[] { Files[n].Select(f => new { filename = f }) };
                 else throw new InvalidOperationException("Unexpected API read.");
             }
             else if (args[1] == "list")
@@ -118,7 +122,7 @@ public class RevertCulpritCommandTests
             {
                 "remote" => (0, args.Contains("--push") ? PushUrl : FetchUrl),
                 "fetch" or "switch" => (0, ""),
-                "rev-parse" => ParentMissing ? (1, "") : (0, Green + "\n"),
+                "rev-parse" => ParentMissing ? (1, "") : (0, Parent + "\n"),
                 "ls-remote" => (Leftover ? 0 : 128, ""),
                 "-c" => (Conflict ? 1 : 0, ""),
                 "revert" when args[1] == "--abort" => (1, ""),
@@ -232,13 +236,13 @@ public class RevertCulpritCommandTests
     [InlineData("conflict", "the revert does not apply cleanly to main")]
     [InlineData("push", "the revert branch could not be pushed (masked ***)")]
     [InlineData("green", "no green main run precedes the red spell")]
-    [InlineData("commits", "2 commits (or a merge commit) landed between the last green run and the first red run")]
+    [InlineData("commits", "6 commits (or a merge commit) landed between the last green run and the first red run")]
     [InlineData("pulls", "the culprit commit has 0 merged pull requests")]
     public void Refusals_open_one_exact_issue_and_block_a_later_revert(string failure, string why)
     {
         var s = new Scenario { ParentMissing = failure == "parent", Leftover = failure == "leftover",
             Conflict = failure == "conflict", PushFails = failure == "push", NoGreen = failure == "green",
-            Commits = failure == "commits" ? 2 : 1, Pulls = failure == "pulls" ? 0 : 1 };
+            Commits = failure == "commits" ? 6 : 1, Pulls = failure == "pulls" ? 0 : 1 };
         Assert.Equal("opened an issue: " + why, s.Tick());
         Assert.Equal(failure == "push" ? new[] { "label", "push", "issue" } : ["label", "issue"], s.Effects);
         Assert.Equal("Main red: no single culprit to revert (bbbbbbbbbbbb)", s.Title);
@@ -251,5 +255,26 @@ public class RevertCulpritCommandTests
         s.Token = null;
         Assert.Equal("culprit issue already exists", s.Tick());
         Assert.Equal(effects, s.Effects.Count);
+    }
+
+    [Fact]
+    public void A_batch_reverts_only_the_member_the_failing_suite_owns_and_otherwise_lists_the_candidates()
+    {
+        const string C = "cccccccccccccccccccccccccccccccccccccccc", D = "dddddddddddddddddddddddddddddddddddddddd";
+        Scenario Batch(params string[][] files) => new()
+        {
+            Commits = 3, Batch = [C, D, Red], Parent = C, Test = "AgentBridge.Quality.Tests.RevertCulpritTests.Case",
+            Files = files.Select((f, i) => (40 + i, f)).ToDictionary(p => p.Item1, p => p.Item2)
+        };
+        var s = Batch(["unowned/a.txt"], ["tools/AgentBridge.Quality/RevertCulprit.cs"], ["unowned/b.txt"]);
+        Assert.Equal("opened a revert PR for #41", s.Tick());
+        Assert.Contains(s.GitCalls, c => string.Join(' ', c) == $"rev-parse --verify --quiet {D}^1");
+        Assert.EndsWith($"revert --no-edit {D}", string.Join(' ', s.GitCalls.Last()));
+        Assert.StartsWith("Reverts https://github.com/o/r/pull/42 (commit dddddddddddd)", s.Body);
+        Assert.Equal("Revert #41: culprit of main red", s.Title);
+        s = Batch(["tools/AgentBridge.Quality/GitPush.cs"], ["tools/AgentBridge.Quality/RevertCulprit.cs"], ["unowned/b.txt"]);
+        Assert.StartsWith("opened an issue: a merge-queue batch of 3 pull requests (#40, #41, #42) landed between the last green run and the first red run, and #40, #41 changed files owned by the failing suites (", s.Tick());
+        Assert.DoesNotContain(s.GitCalls, c => c.Contains("revert") || c.Contains("--no-edit"));
+        Assert.Equal(new[] { "label", "issue" }, s.Effects);
     }
 }

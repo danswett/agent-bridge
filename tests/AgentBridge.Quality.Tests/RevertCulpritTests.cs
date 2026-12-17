@@ -208,6 +208,47 @@ public class RevertCulpritTests
     public void Only_one_nonmerge_nonroot_commit_reaches_pull_evidence(int[] parents) =>
         Assert.Contains("commits (or a merge commit)", Eval(Complete with { CommitParentCounts = parents, Pulls = null }).Reason);
 
+    static readonly string[] Batch = [new('c', 40), new('d', 40), Red];
+    static Evidence BatchEvidence(params string[][] files) => Complete with
+    {
+        CommitParentCounts = [1, 1, 1],
+        CommitShas = Batch,
+        Pulls = null,
+        BatchPulls = Batch.Select((sha, i) => (IReadOnlyList<Pull>)[new(40 + i, true, "main", sha)]).ToArray(),
+        Suites = [new() { Id = "product", Triggers = ["src/**"], Command = "dotnet test --filter \"FullyQualifiedName~A.B|FullyQualifiedName~Other\"" },
+            new() { Id = "docs", Triggers = ["docs/**"], Command = "dotnet test --filter FullyQualifiedName~Docs" }],
+        PullFiles = files.Select((f, i) => (40 + i, (IReadOnlyList<string>)f)).ToDictionary(p => p.Item1, p => p.Item2)
+    };
+
+    [Fact]
+    public void A_batch_names_the_one_member_whose_files_the_failing_suites_own()
+    {
+        var e = BatchEvidence(["docs/a.md"], ["SRC/X.cs", "docs/b.md"], ["quality/c.yml"]);
+        Is(Step.BatchPulls, Eval(e with { BatchPulls = null }));
+        Is(Step.Suites, Eval(e with { Suites = null }));
+        Is(Step.PullFiles, Eval(e with { PullFiles = null }));
+        var result = Eval(e);
+        Is(Step.Revert, result);
+        Assert.Equal((41, Batch[1], Batch[0]), (result.Culprit!.Number, result.CulpritSha, result.CulpritParent));
+        result = Eval(BatchEvidence(["src/x.cs"], [], []));
+        Assert.Equal((40, Batch[0], Green), (result.Culprit!.Number, result.CulpritSha, result.CulpritParent));
+        Assert.Equal((42, Red, Green), (Eval().Culprit!.Number, Eval().CulpritSha, Eval().CulpritParent));
+    }
+
+    [Fact]
+    public void An_ambiguous_batch_reverts_nothing_and_lists_the_candidates()
+    {
+        const string batch = "a merge-queue batch of 3 pull requests (#40, #41, #42) landed between the last green run and the first red run";
+        Is(Step.Issue, Eval(BatchEvidence(["docs/a.md"], [], ["quality/c.yml"])), $"{batch}, and none changed files owned by the failing suites (product)");
+        Is(Step.Issue, Eval(BatchEvidence(["src/a.cs"], [], ["src/b.cs"])), $"{batch}, and #40, #42 changed files owned by the failing suites (product)");
+        Is(Step.Issue, Eval(BatchEvidence(["src/a.cs"], [], []) with { MainIssues = [Entry(test: "Z.Unowned")] }),
+            $"{batch}, and no catalog suite's test filter names a failing test");
+        var e = BatchEvidence(["src/a.cs"], [], []);
+        Is(Step.Issue, Eval(e with { BatchPulls = [e.BatchPulls![0], [], e.BatchPulls[2]] }), $"batch commit {Batch[1][..12]} has 0 merged pull requests");
+        Assert.Contains("6 commits (or a merge commit)", Eval(e with { CommitParentCounts = [1, 1, 1, 1, 1, 1], CommitShas = [.. Batch, .. Batch] }).Reason);
+        Assert.Contains("3 commits (or a merge commit)", Eval(e with { CommitParentCounts = [1, 2, 1] }).Reason);
+    }
+
     [Fact]
     public void Only_one_matching_merged_main_pull_proves_the_culprit()
     {

@@ -2373,7 +2373,10 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   the current attempt of every red run since the spell's first (a run with no entry leaves the culprit unknown),
   and exactly one commit, from exactly one merged PR, separates the last
   green run from that first red run, it pushes a revert to its own `revert-culprit/<sha>` branch (never main)
-  and opens one PR linking the `main-red` issue and the culprit PR. Otherwise, including a revert that conflicts
+  and opens one PR linking the `main-red` issue and the culprit PR. A merge-queue batch (2 to 5 squash commits, each from
+  one merged PR) reverts only the one PR whose changed files match the triggers of the catalog suites whose
+  `FullyQualifiedName~` filter names a failing test; zero or several matches open the issue listing the candidates
+  ([merge-queue.md](../docs/design/merge-queue.md) §3.6). Otherwise, including a revert that conflicts
   or a leftover branch with no PR, it opens one `revert-culprit` issue. Both carry the `revert-culprit` label; once
   either exists for that culprit or `main-red` issue, later runs do nothing. It refuses to revert from a shallow history. It never arms or merges: Quality gates the revert like
   any PR. It runs in a GitHub Actions job, so no machine owns it; its state is the branch, PR and issue on GitHub.
