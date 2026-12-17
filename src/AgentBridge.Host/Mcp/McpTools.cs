@@ -181,7 +181,7 @@ public static class McpTools
         if (tooLong is not null) { throw new McpToolException(tooLong, McpFailure.Refused); }
         var machine = (string?)options["machine"];
         // Owner (Dec 14): headless as fleet launch --headless. Its ACP runtime applies only the model, so effort or context (given or from a role)
-        // is refused here with the CLI's words; the host checks the rest (copilot, a plain workspace, agents.headless.copilot).
+        // is refused here with the CLI's words; the host checks the rest (copilot or codex, a plain workspace, that agent's switch).
         var headless = options["headless"] is JsonValue hv && hv.TryGetValue<bool>(out var on) && on;
         var (effort, context) = role is null ? ((string?)options["effort"], (string?)options["context"]) : (role.Effort, role.Context);
         if (headless && (effort is not null || context is not null))

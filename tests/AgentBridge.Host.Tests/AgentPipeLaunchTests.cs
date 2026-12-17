@@ -2502,6 +2502,33 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(0, launcher.Launches);
     }
 
+    // Review of #8093: a peer from before headless Codex refuses the launch bad-argument before it has read a request id, and the
+    // sender reported that unconfirmed. Only that answer to that launch is a refusal; no other empty-id answer becomes one.
+    [Theory]
+    [InlineData("codex", "bad-argument", "refused")]
+    [InlineData("codex", "kill-switch", "unconfirmed")]
+    [InlineData("codex", "policy", "unconfirmed")]
+    [InlineData("codex", "started", "unconfirmed")]
+    [InlineData("codex", "session", "unconfirmed")]
+    [InlineData("copilot", "bad-argument", "unconfirmed")]
+    [InlineData("claude", "bad-argument", "unconfirmed")]
+    public async Task Only_a_peers_bad_argument_to_a_headless_Codex_launch_it_could_not_read_is_a_terminal_refusal(string agent, string answer, string outcome)
+    {
+        using var key = P256KeyPair.Generate();
+        var unread = FleetGrantLaunch.Receipt(null, new(answer == "started" ? LaunchOutcome.Started : LaunchOutcome.Refused)
+            { Session = answer == "session" ? Guid.NewGuid().ToString("D") : null }, null, answer is "started" or "session" ? "bad-argument" : answer);
+        var s = OpenSender(key, serve: _ => Task.FromResult(JsonSerializer.SerializeToElement(unread, ProtocolJson.Options)));
+        var input = SenderInput(s.Grant) with { Grant = Guid.Empty, Agent = agent, Model = null, Effort = null, Context = null,
+            Permissions = "allowAll", Headless = agent == "claude" ? null : true };
+
+        var receipt = await s.Sender.SendAsync(s.Caller, input, CancellationToken.None);
+
+        Assert.Equal((outcome == "refused" ? LaunchOutcome.Refused : LaunchOutcome.Unconfirmed, outcome == "refused" ? "bad-argument" : null, input.Request),
+            (receipt.Result.Outcome, receipt.Reason, receipt.Request));
+        Assert.Equal(1, s.Link.Calls);
+        Assert.Equal(0, launcher.Launches);
+    }
+
     [Theory]
     [InlineData("valid", 0)]
     [InlineData("mixed-case", 0)]

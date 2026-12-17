@@ -195,6 +195,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             if (input.WatchUntil is not null && (!credentials.IsLive(caller) || link.Account != account))
             { return Refuse("policy"); }
             var receipt = FleetLaunchCommands.ReadReceipt(reply);
+            if (Unread(receipt, input)) { return (FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, "bad-argument"), (account, source, device)); }
             // The peer's receipt is rebuilt from fixed fields only (outcome, canonical session id, permissions, counters, a fixed reason code): no free-text
             // reason, no peer cwd or trust question is passed through. Anything that does not fit is not a result this host can show.
             return Normalize(receipt, input) is { } peer ? (peer, (account, source, device)) : Unconfirmed("invalid-receipt");
@@ -306,6 +307,15 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         finally { watching.Cancel(); await watcher; }
         return (reply, flight.IsCancellationRequested || !Holds());
     }
+
+    // Review of #8093: a peer from before headless Codex cannot read the launch, so it refuses `bad-argument` before it has read a
+    // request id (FleetRemoteLaunch.ReceiveAsync), and the empty id, matching nothing, was reported `unconfirmed` though that peer
+    // started nothing. Exactly that answer to a headless Codex launch is the terminal refusal it is, and the caller can act on it.
+    // Every other answer with an empty id (the peer's kill switch, its policy or rate-cap refusal, a bad-argument to any other
+    // launch, anything carrying a session, counters or permissions) is still not a result for this request: unconfirmed, as before.
+    internal static bool Unread(FleetLaunchReceipt? r, FleetLaunchInput input) =>
+        input is { Headless: true, Agent: "codex" } && r is { Reason: "bad-argument", Registered: false, Generation: 0, Permissions: null, Usage: null, Caps: null,
+            Result: { Outcome: LaunchOutcome.Refused, Session: null } } && r.Request == Guid.Empty && r.Grant == Guid.Empty;
 
     static FleetLaunchReceipt? Normalize(FleetLaunchReceipt? r, FleetLaunchInput input)
     {

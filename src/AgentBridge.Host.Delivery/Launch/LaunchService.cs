@@ -1057,6 +1057,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (ReplyPathNotReady() is { } replyPath) { return Refused(replyPath); }
             if (LaunchProtocol.Check(request) is { } invalid) { return Refused(invalid); }
             if (request.Headless == true && options.Headless is not { Composed: true }) { return Refused("headless launch is not available on this host"); }
+            if (request.Headless == true && request.Agent == "codex")
+            {
+                // Review of #8093: the switch was read only once the launch was settled, so a host with it off had already logged
+                // the request's settings (its model name) below. Said here first; HeadlessAsync holds the same line again.
+                if (options.HeadlessCodexOn?.Invoke() != true) { return Refused("agents.headless.codex is off on this host"); }
+                // Review of #8078: effort and context were checked against what Codex offers and then went nowhere, since a keeper
+                // gives Codex's thread only the model. The CLI and the MCP tool already refuse them for headless; a launch from
+                // anywhere else that states one is refused by name rather than started without it. "" asks for the agent's own.
+                if (request.Effort is { Length: > 0 } || request.Context is { Length: > 0 })
+                { return Refused("a headless Codex session takes no effort or context yet (its keeper gives Codex only the model); drop them"); }
+            }
             // Only a person's launch gives a session a coordinator role: a new coordinator needs the owner (Nov 23 decision, item 2).
             if (request.CoordinatorRole is not null && (fleet || peer.StartsWith("agent:", StringComparison.Ordinal)))
             { return Refused("a coordinator role is for a person's launch, not an agent's or a script's"); }

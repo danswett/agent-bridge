@@ -48,6 +48,9 @@ public static partial class LaunchProtocol
             || launch.Attachments is { Count: > 0 }))
         { return "headless is only for an explicit new copilot or codex session, without oneShot or attachments"; }
         // Plan mode is a headless Codex session's alone (X4): only there does the host start the turns, so only there can it ask for it.
+        // An explicit false is the field left out, for any agent, as it is for headless and oneShot here: it asks for nothing, so
+        // there is nothing to refuse, and no host starts anything differently for it (review of #8067, which asked whether
+        // `plan: false` with another agent should be refused). The fleet's own parser is stricter and takes only true.
         if (launch.Plan == true && (launch.Agent != "codex" || launch.Headless != true)) { return "plan is only for a headless codex session"; }
         foreach (var (name, value) in new[] { ("workspace", launch.Workspace), ("resume", launch.Resume), ("profile", launch.Profile), ("model", launch.Model), ("effort", launch.Effort), ("context", launch.Context) })
         {

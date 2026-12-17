@@ -70,8 +70,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [Theory]
     [InlineData("isolated")]
     [InlineData("agency")]
-    // X4 (K3a): the protocol now lets a headless Codex launch, with or without Plan mode, through its own check. Until the host's
-    // route takes Codex (K3d) the host still refuses it here, and nothing starts.
+    // X4 (K3a): the protocol lets a headless Codex launch, with or without Plan mode, through its own check. The route takes Codex
+    // since K3d, so what refuses it here is its switch, off unless stated (review of #8078: this comment still said "until K3d").
     [InlineData("codex")]
     [InlineData("codex-plan")]
     public async Task The_pilot_takes_only_a_new_copilot_session_in_a_plain_workspace(string which)
@@ -146,6 +146,40 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Contains(why, result.Reason);
         Assert.Empty(taken.Seen);
         Assert.Empty(starter.Specs);
+    }
+
+    // Review of #8078: a keeper gives Codex's thread only the model, so an effort or context on a headless Codex launch was
+    // checked and then silently not applied. It is refused by name; Copilot's headless launch is as it was.
+    [Theory]
+    [InlineData("codex", "high", null, false)]
+    [InlineData("codex", null, "1m", false)]
+    [InlineData("codex", "", "", true)]
+    [InlineData("copilot", "high", "1m", true)]
+    public async Task A_headless_Codex_launch_that_states_an_effort_or_a_context_is_refused_by_name_before_anything_is_prepared(string agent, string? effort, string? context, bool taken)
+    {
+        locator.Installed["codex"] = @"C:\fake\codex.exe";
+        var headless = new Taken();
+        var config = Config(c => c with { Agents = new Dictionary<string, AgentConfig> { [agent] = new() { Efforts = ["high"], Contexts = ["1m"] } } });
+        var request = (agent == "codex" ? CodexRequest() : Request() with { Permissions = LaunchProtocol.AllowAll }) with { Effort = effort, Context = context };
+        var result = await Launcher(config, headless: headless, headlessOn: () => true, headlessCodexOn: () => true, account: new Account(LaunchAccount.Allowed("fake-pat-headless")))
+            .LaunchAsync(request, "phone");
+
+        Assert.Equal(taken ? 1 : 0, headless.Seen.Count);
+        if (!taken) { Assert.Equal((LaunchOutcome.Refused, "a headless Codex session takes no effort or context yet (its keeper gives Codex only the model); drop them"), (result.Outcome, result.Reason)); }
+        Assert.Empty(starter.Specs);
+    }
+
+    // Review of #8093: with the switch off the launch was refused only once it was settled, after its settings (the model's name
+    // among them) had gone to the host's log.
+    [Fact]
+    public async Task With_its_switch_off_a_headless_Codex_launch_is_refused_before_its_settings_are_logged()
+    {
+        locator.Installed["codex"] = @"C:\fake\codex.exe";
+        var result = await Launcher(Config(), headless: new Taken(), headlessOn: () => true, headlessCodexOn: () => false)
+            .LaunchAsync(CodexRequest() with { Model = "auto" }, "phone");
+
+        Assert.Equal((LaunchOutcome.Refused, "agents.headless.codex is off on this host"), (result.Outcome, result.Reason));
+        Assert.DoesNotContain(logged, l => l.Contains("model=", StringComparison.Ordinal));
     }
 
     [Fact]

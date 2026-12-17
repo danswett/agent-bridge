@@ -40,6 +40,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     readonly Func<int, ProcessAncestry> ancestry;
     // Every keeper this host started, by launch: the process its session must run under (Owns).
     readonly ConcurrentDictionary<Guid, KeeperProcess> keepers = new();
+    // The launches whose keeper this host spawned to run Codex (one byte each, for the host's life): what Details requires of the host.
+    readonly ConcurrentDictionary<Guid, byte> codexSpawns = new();
     readonly Func<DateTimeOffset> clock;
     readonly Action<string> log;
     readonly Lock gate = new();
@@ -184,8 +186,18 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // What a registered keeper is told (none of it secret), known after a host restart so a keeper that outlived it registers again.
     // The codex path is named only when it is one a keeper can run (CodexRunnable): never a shim, never a guess. And only while the
     // person's switch is on: off, Codex is not looked for and a keeper is told nothing of it (review of #8072).
-    public KeeperHostDetails? Details() =>
-        account() is { Length: > 0 } signedIn && copilot() is { Length: > 0 } cli ? new(signedIn, root, cli, codexEnabled() ? CodexRunnable(codex()) : null) : null;
+    // request: the launch whose keeper asks. Only the admitted keeper's own runtime is required (reviews of #8072 and #8078: this
+    // asked for a Copilot CLI whatever the keeper ran, so a host with Codex and no Copilot refused its own Codex keeper `unavailable`
+    // and the launch ended unconfirmed). A Codex keeper is one this host spawned as Codex (codexSpawns); any other, and one this
+    // host's life does not know (a registration replayed after a restart), is held to Copilot's CLI exactly as before.
+    public KeeperHostDetails? Details(Guid? request = null)
+    {
+        if (account() is not { Length: > 0 } signedIn) { return null; }
+        var cli = copilot() is { Length: > 0 } found ? found : null;
+        var runnable = codexEnabled() ? CodexRunnable(codex()) : null;
+        var forCodex = request is { } asked && codexSpawns.ContainsKey(asked);
+        return cli is null && !(forCodex && runnable is not null) ? null : new(signedIn, root, cli, runnable);
+    }
 
     // The Codex executable, when it is one: a full path to something that is not a script shim.
     internal static string? CodexRunnable(string? path) =>
@@ -348,6 +360,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             throw new InvalidOperationException("the launch's slot proof is no longer fresh");
         }
         KeeperProcess keeper;
+        // Before the keeper exists, so its registration, however soon, is already known as a Codex keeper's (Details).
+        if (arguments.Agent == KeeperArguments.Codex) { codexSpawns[request] = 0; }
         try { keeper = startKeeper(start, arguments.ToArguments()); }
         catch (Exception e) when (e is not OutOfMemoryException)
         {

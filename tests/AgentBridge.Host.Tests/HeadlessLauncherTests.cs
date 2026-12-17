@@ -126,6 +126,32 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Null(none.Details()?.Codex);
     }
 
+    // Reviews of #8072 and #8078: Details asked for a Copilot CLI whatever the keeper ran, so a host with Codex and no Copilot
+    // refused its own Codex keeper `unavailable`. Only the registering keeper's own runtime is required.
+    [Fact]
+    public void A_host_with_Codex_and_no_Copilot_serves_its_own_Codex_keeper_and_still_refuses_a_Copilot_keeper()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Watch(new(() => on, Store, () => account, root, () => null,
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, codex: () => codexPath, codexEnabled: () => codexOn)
+        { CommitWait = TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        var (codex, copilot) = (Guid.NewGuid(), Guid.NewGuid());
+        _ = headless.LaunchAsync(CodexStart(codex), CancellationToken.None);
+        _ = headless.LaunchAsync(Start(copilot), CancellationToken.None);
+        Assert.Equal(2, spawned.Count);
+
+        Assert.Equal(new KeeperHostDetails("acct", root, null, @"C:\fake\codex.exe"), headless.Details(codex));
+        // A Copilot keeper, and a request this host never spawned as Codex, need the CLI exactly as they always did.
+        Assert.Null(headless.Details(copilot));
+        Assert.Null(headless.Details(Guid.NewGuid()));
+        Assert.Null(headless.Details());
+        // A Codex this host cannot run, or the person's switch turned off since: nothing is named, so there is nothing to tell.
+        codexPath = @"C:\fake\codex.cmd";
+        Assert.Null(headless.Details(codex));
+        (codexPath, codexOn) = (@"C:\fake\codex.exe", false);
+        Assert.Null(headless.Details(codex));
+    }
+
     // The kept spawn record names no agent and a keeper cannot resume a Codex thread yet: a Codex spawn is not kept, so it is
     // never resumed as Copilot after an app update.
     [Fact]

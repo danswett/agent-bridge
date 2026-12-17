@@ -55,7 +55,7 @@ public static class KeeperCommand
                 try { await connected.HelloAsync(c); return connected; }
                 catch { await connected.DisposeAsync(); throw; }
             },
-            async (again, c) => ReadAck(await again.CallAsync(KeeperRegisterOp.Op, Registration(), ct: c)).Refused, error.WriteLine);
+            async (again, c) => ReadAck(await again.CallAsync(KeeperRegisterOp.Op, Registration(), ct: c), launch.Agent).Refused, error.WriteLine);
         using var linked = new CancellationTokenSource();
         await link.ConnectAsync(default);
         KeeperHostDetails? host = null;
@@ -67,7 +67,7 @@ public static class KeeperCommand
                 a => Runtime(a, host!),
                 async (request, nonce, _, ct) =>
                 {
-                    (host, var refused) = ReadAck(await link.Current.CallAsync(KeeperRegisterOp.Op, Registration(), ct: ct));
+                    (host, var refused) = ReadAck(await link.Current.CallAsync(KeeperRegisterOp.Op, Registration(), ct: ct), launch.Agent);
                     return refused;
                 },
                 async (info, ct) =>
@@ -141,20 +141,26 @@ public static class KeeperCommand
 
     // The runtime this launch runs, from what the host's ack named. A Codex launch on a host that named no codex starts nothing.
     internal const string NoCodex = "keeper:host-named-no-codex";
+    internal const string NoCopilot = "keeper:host-named-no-copilot";
     internal static System.Diagnostics.ProcessStartInfo Runtime(KeeperArguments launch, KeeperHostDetails host) =>
-        launch.Agent != KeeperArguments.Codex ? AcpRuntime.Copilot(host.Copilot, launch.WorkingDirectory, launch.Model)
+        launch.Agent != KeeperArguments.Codex ? AcpRuntime.Copilot(host.Copilot ?? throw new InvalidOperationException(NoCopilot), launch.WorkingDirectory, launch.Model)
         : host.Codex is { } codex ? AcpRuntime.Codex(codex, launch.WorkingDirectory)
         : throw new InvalidOperationException(NoCodex);
 
     // The registration's answer: the host's details on registered, otherwise the refusal reason (null details). The codex path is
     // there only on a host that serves Codex keepers; one that is there and is not a full path is a bad ack, never ignored.
-    internal static (KeeperHostDetails? Host, string? Refused) ReadAck(JsonElement reply)
+    // agent: this keeper's own runtime. An ack naming no copilot is a bad ack to a Copilot keeper, as it always was; a Codex keeper
+    // takes one that names either runtime, since a host with Codex and no Copilot has no CLI to name (reviews of #8072 and #8078).
+    // Whether the codex it needs was named is Runtime's to say (NoCodex).
+    internal static (KeeperHostDetails? Host, string? Refused) ReadAck(JsonElement reply, string agent = KeeperArguments.Copilot)
     {
         if (Refusal(reply, "registered") is { } refused) { return (null, refused); }
-        var codex = reply.TryGetProperty("codex", out var named) ? named.ValueKind == JsonValueKind.String && named.GetString() is { Length: > 0 } path && Path.IsPathFullyQualified(path) ? path : "" : null;
-        return codex != "" && Text(reply, "account") is { Length: > 0 } account
+        string? Named(string name) => !reply.TryGetProperty(name, out var named) ? null
+            : named.ValueKind == JsonValueKind.String && named.GetString() is { Length: > 0 } path && Path.IsPathFullyQualified(path) ? path : "";
+        var (copilot, codex) = (Named("copilot"), Named("codex"));
+        return codex != "" && copilot != "" && (copilot ?? (agent == KeeperArguments.Codex ? codex : null)) is not null
+            && Text(reply, "account") is { Length: > 0 } account
             && Text(reply, "store") is { Length: > 0 } store && Path.IsPathFullyQualified(store)
-            && Text(reply, "copilot") is { Length: > 0 } copilot && Path.IsPathFullyQualified(copilot)
             ? (new KeeperHostDetails(account, store, copilot, codex), null) : (null, "bad-ack");
     }
 

@@ -9,8 +9,10 @@ using AgentBridge.Transport;
 
 namespace AgentBridge.Host;
 
+// Headless: the launch asks for a headless session (review of #8093). Null is not written (ProtocolJson), so every other query is
+// as it was on the wire; a host from before the field does not read it, and answers as it always did.
 public sealed record FleetPlacementQuery(string Workspace, string Agent, string? Model, string? Effort, string? Context,
-    string? LaunchProfile = null, string? Permissions = null, bool Ungranted = false);
+    string? LaunchProfile = null, string? Permissions = null, bool Ungranted = false, bool? Headless = null);
 
 public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials credentials, ILiteMode mode,
     AgentAuditLog audit, LaunchRequestStore? requests, Func<FleetPlacementQuery, CancellationToken, Task<FleetPlacementCandidate>> local,
@@ -32,6 +34,10 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
     {
         var agent = offered.Agents.SingleOrDefault(a => a.Id == query.Agent);
         return available && offered.Busy is null && agent is not null
+            // Review of #8093: placement dropped the headless requirement, so `--target auto` could choose a host whose
+            // agents.headless.codex is off (or whose Codex is a shim), which then refused the launch. A host is a candidate for a
+            // headless Codex launch only while it offers one (agents[].headless). Copilot's headless placement is as it was.
+            && (query.Headless != true || query.Agent != "codex" || agent.Headless == true)
             && (query.Permissions is null or "ask" || query.Permissions == "allowAll" && inbound?.AllowAllLaunch == true)
             && (query.Agent == "agency"
                 ? (agent.Profiles ?? []).Any(p => inbound?.Profiles.Contains(p) == true && (query.LaunchProfile is null || query.LaunchProfile == p))
@@ -158,7 +164,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             if (string.IsNullOrWhiteSpace(account) || !Wire.IsDeviceId(self) || roster is null)
             { return Refuse("target-offline"); }
             var query = new FleetPlacementQuery(input.Workspace, input.Agent, input.Model, input.Effort, input.Context,
-                input.LaunchProfile, input.Permissions, FleetGrantLaunch.Ungranted(input));
+                input.LaunchProfile, input.Permissions, FleetGrantLaunch.Ungranted(input), input.Headless == true ? true : null);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30), time);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, shutdown.Token);
             async Task<Dictionary<string, FleetHostBuild>?> ReadBuilds()

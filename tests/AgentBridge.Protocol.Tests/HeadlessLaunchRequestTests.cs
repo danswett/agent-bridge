@@ -63,6 +63,19 @@ public sealed class HeadlessLaunchRequestTests
     public void Plan_mode_is_only_for_a_headless_codex_session(LaunchRequest request) =>
         Assert.Equal("plan is only for a headless codex session", LaunchProtocol.Check(request));
 
+    // Review of #8067: `plan: false` with an agent that is not Codex is accepted, and that is meant. In this check an explicit
+    // false is the field left out (as for headless and oneShot): it asks for nothing, so there is nothing to refuse.
+    [Fact]
+    public void An_explicit_false_for_plan_is_the_field_left_out_whatever_the_agent()
+    {
+        foreach (var request in new[] { Headless(), Headless() with { Agent = "codex", Headless = null }, Headless() with { Agent = "claude", Headless = null },
+            Headless() with { Agent = null, Headless = false } })
+        {
+            Assert.Null(LaunchProtocol.Check(request));
+            Assert.Null(LaunchProtocol.Check(request with { Plan = false }));
+        }
+    }
+
     [Fact]
     public void An_agent_says_whether_it_offers_headless_and_plan_and_says_nothing_when_it_does_not()
     {

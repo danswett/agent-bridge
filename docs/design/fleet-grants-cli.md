@@ -162,9 +162,14 @@ and its input is inbox-owned
 ([session-adoption.md section 4](session-adoption.md)). It needs the all-zero grant,
 `--agent copilot` or `--agent codex`, and no `--isolated`; otherwise, or as `"headless": false` or given
 twice, it refuses `bad-argument` (exit 2) before contacting the host. The host still
-refuses it unless `agents.headless.copilot` is on and its headless path is composed,
+refuses it unless that agent's own switch is on (`agents.headless.copilot`, or
+`agents.headless.codex`, off unless stated) and its headless path is composed,
 the workspace is a plain approved one, and no worker `role` (launch.workerMcp) or
-agent scope is asked for. A remote (`--target`) headless launch runs its source's
+agent scope is asked for. `--target auto` places a headless Codex launch only on a host
+that offers one (`agents[].headless` in its launch options); a host from before that
+answers as if it did, and then refuses the launch. A peer too old to read a headless
+Codex launch refuses it `bad-argument`, which is reported as that refusal (exit 2), not
+as unconfirmed. A remote (`--target`) headless launch runs its source's
 signed slot proof once before anything is prepared or started, as a console launch does,
 and asks it again just before the keeper is spawned: refused or stale, nothing starts.
 The first prompt of an agent's headless launch keeps the launching agent's origin. `--role` picks
