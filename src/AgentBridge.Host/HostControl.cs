@@ -26,6 +26,10 @@ public sealed class HostControlOptions
     public Func<RelayAccount?> Credential { get; init; } = () => null;
     // The device id the app beside this host gives when it reads the relay account (#801).
     public Action<string?>? LocalAppDevice { get; init; }
+    // host.crashes (#742): the host's newest crash records, closed fields only (HostCrashes). Null where there is no journal.
+    public Func<IReadOnlyList<JsonElement>>? Crashes { get; init; }
+    // host.roster.stats: RosterStats as read now; null where this host keeps none.
+    public Func<object?>? RosterStats { get; init; }
     // Who can sign an agent in here from their device (#972), given the app's device id: read-only,
     // for the app's Settings. Null where nothing says.
     public Func<string?, SignInDevices>? SignInDevices { get; init; }
@@ -42,6 +46,8 @@ public sealed class HostControlOptions
     public Action? AbandonUsageProbes { get; init; }
     public Action? PrepareReplacement { get; init; }
     public Func<Task<IDisposable?>>? PrepareStop { get; init; }
+    // An update's stop (PlannedReplacement): the same fence, waiting longer (HostStopRequest.ReplacementFence).
+    public Func<CancellationToken, Task<IDisposable?>>? PrepareUpdateStop { get; init; }
     public required Action Restart { get; init; }
     // The same restart, for a host.restart that says a person asked for it (#1964); Restart where nothing is given.
     public Action? RestartAsked { get; init; }
@@ -72,6 +78,7 @@ public sealed class HostControlOptions
     public Func<string?> Disk { get; init; } = () => null;
     public Func<string?> PathWarning { get; init; } = () => null;
     public Func<string?> SenderCustody { get; init; } = () => null;
+    public Func<string?> InboxStore { get; init; } = () => null;
     public AgentReadinessService? Agents { get; init; }
     public AgentSetupService? AgentSetup { get; init; }
     public AgentInstallService? AgentInstall { get; init; }
@@ -106,6 +113,23 @@ public sealed class HostControl
     internal object WorkspaceFleetWorkers(JsonElement data)
     {
         lock (settingsGate) { return FleetWorkerSettings.Handle(options.Folder, data, log); }
+    }
+
+    // host.agents.switches: the same parse, catalog binding and write as manage.agents.set (ManageAgents), for the local app.
+    internal object AgentSwitches(JsonElement data, Action authorizeChange)
+    {
+        if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any(p => p.Name is not ("args" or "roles")))
+        { throw new InvalidOperationException("refused: host.agents.switches takes { args, roles? }"); }
+        var (change, reason, detail) = ManageAgents.Parse(data.TryGetProperty("args", out var args) ? args : null);
+        if (change is { } parsed) { (change, reason, detail) = ManageAgents.Bind(parsed, data); }
+        lock (settingsGate)
+        {
+            if (change is null) { return new { outcome = "refused", reason, detail }; }
+            authorizeChange();
+            var (outcome, refused, said) = ManageAgents.Apply(options.Folder, change);
+            log($"local pipe: {HostOps.AgentSwitches} by the local app: {outcome.ToString().ToLowerInvariant()}{(refused is null ? "" : $": {refused}")}: {said}");
+            return new { outcome = outcome.ToString().ToLowerInvariant(), reason = refused, detail = said };
+        }
     }
 
     internal object FleetRoles(JsonElement data, Action authorizeChange)
@@ -224,6 +248,7 @@ public sealed class HostControl
             Disk = options.Disk(),
             PathWarning = options.PathWarning(),
             SenderCustody = options.SenderCustody(),
+            InboxStore = options.InboxStore(),
             DevBox = options.DevBox(),
             Agents = options.Agents?.Snapshot,
             AgentInstallation = options.AgentInstall?.Snapshot,
@@ -341,10 +366,34 @@ public sealed class HostControl
                 log("stopping: asked by the app");
                 var abandonProbes = Read<HostStopRequest>(data)?.AbandonUsageProbes == true;
                 var replacement = Read<HostStopRequest>(data)?.PlannedReplacement == true;
-                var prepared = options.PrepareStop is { } prepare ? await prepare() : null;
-                if (options.PrepareStop is not null && prepared is null)
+                IDisposable? prepared;
+                if (replacement && options.PrepareUpdateStop is { } updateStop)
                 {
-                    throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
+                    // An update's stop waits longer (HostStopRequest.ReplacementFence); if the app that asked
+                    // goes meanwhile, nothing will install or restore, so the fence is given back and the host stays up.
+                    using var gone = new CancellationTokenSource();
+                    _ = channel.Closed.ContinueWith(_ => { try { gone.Cancel(); } catch (ObjectDisposedException) { } }, TaskScheduler.Default);
+                    try { prepared = await updateStop(gone.Token); }
+                    catch (OperationCanceledException) when (gone.IsCancellationRequested)
+                    {
+                        log("not stopping for the update: the app that asked went before deliveries here finished");
+                        throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
+                    }
+                    if (prepared is null) { throw new InvalidOperationException(HostStopRequest.DeliveryBusy); }
+                    if (gone.IsCancellationRequested || channel.Closed.IsCompleted)
+                    {
+                        prepared.Dispose();
+                        log("not stopping for the update: the app that asked went before deliveries here finished");
+                        throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
+                    }
+                }
+                else
+                {
+                    prepared = options.PrepareStop is { } prepare ? await prepare() : null;
+                    if (options.PrepareStop is not null && prepared is null)
+                    {
+                        throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
+                    }
                 }
                 // Accepted: the host stops once this is answered, or even if the answer cannot be sent (RunsIfUnsent, #4134), so the stop lease taken above
                 // is never given back here: a Stop the client did not hear is still a Stop.
@@ -363,10 +412,15 @@ public sealed class HostControl
             case HostOps.UpdateReport when options.Updates is not null:
                 return options.Updates.Report(channel, Read<UpdateReport>(data) ?? throw new ArgumentException($"{HostOps.UpdateReport} needs the updater's state"));
             case HostOps.UpdateDepart when options.Updates is not null:
-                return await options.Updates.DepartForAppAsync(Read<UpdateDepartRequest>(data)?.Request
-                    ?? throw new ArgumentException($"{HostOps.UpdateDepart} needs the press's request"));
+                return Read<UpdateDepartRequest>(data) is { Request: { } departing } depart
+                    ? await options.Updates.DepartForAppAsync(departing, depart.KeepRunning)
+                    : throw new ArgumentException($"{HostOps.UpdateDepart} needs the press's request");
             case HostOps.ProbeHold:
                 return options.HoldProbes() is { } why ? new ProbeHoldResult(true, why) : new ProbeHoldResult(false);
+            case HostOps.RosterStats:
+                return options.RosterStats?.Invoke() ?? throw new InvalidOperationException("this host keeps no roster stats yet");
+            case HostOps.Crashes:
+                return new HostCrashesResult(options.Crashes?.Invoke() ?? []);
             case HostOps.EnrollDescribe when options.EnrollDescribe is not null:
                 var (descriptor, refusal) = options.EnrollDescribe();
                 return new { device = descriptor is null ? (JsonElement?)null : JsonSerializer.Deserialize<JsonElement>(descriptor), refusal };

@@ -45,7 +45,7 @@ internal sealed partial class DeliveryLaneScheduler
                 var h = item.Header;
                 messages.Add(new(h.Id, Limits.KeepStart(h.From, 192)!, h.At,
                     Math.Max(0, (long)(now - h.At).TotalSeconds), h.Priority, Encoding.UTF8.GetByteCount(item.Body), item.Preview)
-                    { Text = request is null ? null : item.Body });
+                    { Text = request is null ? null : item.Body, Owner = item.Sender == DeliveryClass.Owner ? true : null });
                 // Escaped JSON can cost more than the per-field UTF-8 limits.
                 if (ProtocolJson.ByteCount(Result()) > 8 * 1024)
                 {
@@ -63,13 +63,18 @@ internal sealed partial class DeliveryLaneScheduler
     {
         lock (sync)
         {
-            return Head(session) is not null || parked.ContainsKey(session) || Watching(session) ||
+            return Head(session) is not null && Probing(session) is not { Owed: false } || parked.ContainsKey(session) || Watching(session) ||
                 Mailbox?.Owed(session) is not null && Mailbox.WakeAt(session) is null || RingParked(session) is not null ||
                 Mailbox?.Endable(session) == true && TargetFailure?.Invoke(session) is not null;
         }
     }
 
-    internal DateTimeOffset? WakeAt(string session) => Mailbox?.WakeAt(session);
+    internal DateTimeOffset? WakeAt(string session)
+    {
+        DateTimeOffset? probe;
+        lock (sync) { probe = ProbeWake(session); }
+        return new[] { Mailbox?.WakeAt(session), probe }.Min();
+    }
 
     // #5968 F3: a doorbell whose Enter was refused or unconfirmed, or recovered unknown after a restart, stays parked and observed
     // (never re-typed) until that ring settles or retires; a ring merely awaiting its sighting is not pending work. Under sync.

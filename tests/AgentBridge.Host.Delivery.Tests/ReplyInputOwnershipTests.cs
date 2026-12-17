@@ -89,4 +89,24 @@ public sealed class ReplyInputOwnershipTests : IDisposable
         Assert.Equal(result, await replies.ReplyAsync(request)); // asked again, the gate answers again: nothing remembered from the console path
         Assert.Equal(0, injector.Calls);
     }
+
+    [Fact]
+    public async Task An_inbox_owned_sessions_reply_goes_whole_to_the_inbox_route_and_nothing_is_typed()
+    {
+        var session = Guid.NewGuid().ToString();
+        f.CopilotSession(session, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var routed = new List<(ReplyRequest, string?)>();
+        var injector = new Untouched();
+        var replies = new ReplyService(new DeliveryGate(), source, f.Processes, new NoBridge(), new NoGuard(), injector,
+            new ReplyOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, PreRead = false, InputOwnership = new Owners(session),
+                InboxReply = (r, peer, _) => { routed.Add((r, peer)); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); } });
+        var request = new ReplyRequest { Id = session, Request = Guid.NewGuid().ToString(), Text = "hello" };
+
+        Assert.Equal(AnswerOutcome.Delivered, (await replies.ReplyAsync(request, "phone")).Outcome);
+        Assert.Equal((request, "phone"), Assert.Single(routed));
+        Assert.Equal(0, injector.Calls);
+    }
 }

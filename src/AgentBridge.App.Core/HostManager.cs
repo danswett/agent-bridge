@@ -44,6 +44,8 @@ public interface ILogonTasks
     bool ObserveRunning(string name) => Exists(name) && IsRunning(name);
     // Ends the task's running instance, if any.
     void Stop(string name);
+    // Whether the task would run at sign-in: false when there is no such task or a person disabled it.
+    bool IsEnabled(string name) => Exists(name);
 }
 
 // Starting and ending processes, behind an interface for the same reason.
@@ -256,6 +258,107 @@ public sealed partial class HostManager
     public bool HostInstalled => File.Exists(layout.HostExe) && File.Exists(LauncherPath);
     public bool StartsAtSignIn => tasks.Exists(TaskName);
 
+    // Registered and not disabled in Task Scheduler.
+    public bool TaskEnabled => tasks.IsEnabled(TaskName);
+
+    // D3c (update-coordinator.md): before a slot install hands over, every profile's logon task that is on and enabled is
+    // registered again through the root alias, so each host keeps starting from the active slot after the switch. None is
+    // run, stopped or turned on; one a person disabled is left as it is. Nothing happens until the root alias exists.
+    public int RouteSignInThroughStableEntry()
+    {
+        if (!OperatingSystem.IsWindows() || SlotEntry.StablePath(layout.AppFolder, "agent-bridge-hostw.exe") is null) { return 0; }
+        var routed = 0;
+        foreach (var owner in ProfileManagers())
+        {
+            if (owner.TaskEnabled) { owner.SetStartAtSignIn(true); routed++; }
+        }
+        return routed;
+    }
+
+    // This profile's manager, then one for each other profile on the machine.
+    IEnumerable<HostManager> ProfileManagers()
+    {
+        foreach (var profile in OtherProfiles().Select(Path.GetFileName).Prepend(layout.Profile).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!AgentBridge.Transport.Identity.IsValidProfile(profile)) { continue; }
+            yield return string.Equals(profile, layout.Profile, StringComparison.OrdinalIgnoreCase) ? this
+                : new HostManager(layout with { Profile = profile! }, tasks, processes, userId: userId, userSid: userSid);
+        }
+    }
+
+    // #7820 (S3): slot activation turned off cleanly, only by a person (SlotActivation's guard), and refused while an
+    // update transaction is recorded. The setting goes off first, so no slot install begins. Then the pointer is removed
+    // as the recovery's legacy rollback removes it (its generation kept as the high-water mark), so the root aliases that
+    // the logon tasks and the Run entry already go through resolve legacy current again, which a legacy install replaces.
+    // The bootstrap ledger and the aliases stay for a later activation: a native install is no longer refused for the
+    // ledger alone (SlotLayout.RefusesNativeApply). Last, each profile's running host is restarted through the root alias
+    // onto current. Returns how many were restarted and, for each that was not, why: those move at their next restart.
+    public async Task<(int Restarted, IReadOnlyList<string> NotRestarted)> DeactivateSlotsAsync(Func<string?>? guard = null, CancellationToken ct = default)
+    {
+        SwitchSlots(false, guard, root =>
+        {
+            var pointer = new SlotPointer(root);
+            if (pointer.Generation() is { } generation) { pointer.RestoreLegacy(generation, Math.Max(generation, pointer.HighWater() ?? 0) + 1); }
+        });
+        Log("slots turned off: the stable entry runs legacy current again");
+        var restarted = 0;
+        var notRestarted = new List<string>();
+        foreach (var owner in ProfileManagers())
+        {
+            try
+            {
+                // AnswersAsync, not IsRunningAsync: a host that refuses this app's connection is running and reported.
+                if (!await owner.AnswersAsync(ct)) { continue; }
+                await owner.RestartAsync(ct);
+                restarted++;
+            }
+            catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException))
+            {
+                notRestarted.Add($"{owner.layout.Profile}: {e.Message}");
+                Log($"slots turned off: the {owner.layout.Profile} host was not restarted onto current ({e.Message})");
+            }
+        }
+        return (restarted, notRestarted);
+    }
+
+    // The person-facing switch turning slot installs on (C6): the same person-only guard, install lock and update-record
+    // refusals as turning them off. It restarts nothing: the next update installs into a new slot beside the running hosts
+    // and headless sessions, which keep running and move at their next start. Already on, it is set again.
+    public Task ActivateSlotsAsync(Func<string?>? guard = null, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        SwitchSlots(true, guard, _ => { });
+        Log("slots turned on: the next update installs beside running hosts and sessions");
+        return Task.CompletedTask;
+    }
+
+    // Resolves the install root (beside current or slots\<version>) and, holding its install lock (as SlotMigration.Activate
+    // and the native installs hold it, so no slot is published meanwhile) with no update recorded, sets the activation.
+    void SwitchSlots(bool on, Func<string?>? guard, Action<string> after)
+    {
+        var verb = on ? "on" : "off";
+        var root = SlotEntry.RootForPayload(layout.AppFolder) ?? throw new HostRefusedException("this copy of the app is not an installation that uses slots");
+        var packages = Path.Combine(root, "packages");
+        SlotPreparation.NoLinks(packages);
+        Directory.CreateDirectory(packages);
+        var gate = Path.Combine(packages, ".velopack_lock");
+        SlotPreparation.NoLinks(gate);
+        FileStream held;
+        try { held = new FileStream(gate, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch (IOException e) { throw new HostRefusedException($"an install is under way; turn slots {verb} once it is done ({e.Message})"); }
+        using (held)
+        {
+            // A record that cannot be read is an update in an unknown state: refused as one under way.
+            try { if (new UpdateTransaction(root).Read() is not null) { throw new HostRefusedException($"an update is under way; turn slots {verb} once it is done"); } }
+            catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException)
+            { throw new HostRefusedException($"the update record cannot be read, so an update may be under way ({e.Message})"); }
+            if (SlotActivation.Set(root, on, guard) is { } refused) { throw new HostRefusedException($"slots are turned {verb} only by a person ({refused})"); }
+            after(root);
+        }
+    }
+
+    // Whether this installation installs updates into slots; false where the app is not an installation.
+    public bool SlotsOn => SlotEntry.RootForPayload(layout.AppFolder) is { } root && SlotActivation.IsOn(root);
     // The unattended-start switch (#1624). Null where it is not offered, which refuses like a laptop.
     public IUnattendedStart? Unattended { get; init; }
     // Why this machine cannot start unattended (a laptop), or null; the default asks Windows.
@@ -438,7 +541,7 @@ public sealed partial class HostManager
     async Task StartNowAsync(CancellationToken ct, string? recoveryMarker = null, InstallOwnership? ownership = null)
     {
         // Whatever starts it now, a stop asked for earlier is over (#106).
-        string? restore = null;
+        string? restore = null, apps = null;
         if (ownership is { Stopped: false } reserved)
         {
             WithStopMarkerLock(() =>
@@ -451,10 +554,11 @@ public sealed partial class HostManager
         else if (recoveryMarker is { } marker) { CheckRecoveryStop(marker, clear: true); }
         else
         {
-            restore = ReadParticipants();
+            (restore, apps) = (ReadParticipants(), ReadApps());
             ClearStopped();
         }
         await RestoreParticipantsAsync(restore, ct);
+        RestoreApps(apps);
         if (await IsRunningAsync(ct)) { return; }
         if (!HostInstalled) { throw new InvalidOperationException($"the host is not beside the app ({layout.HostExe})"); }
         if (tasks.Exists(TaskName)) { await RunTaskAsync(ct); return; }
@@ -711,16 +815,19 @@ public sealed partial class HostManager
         public readonly Dictionary<string, (string Folder, int Pid, DateTimeOffset? Started)> Left = new(StringComparer.OrdinalIgnoreCase);
         public Task? Restoring;
         public string? Participants => Joined.Count == 0 ? null : string.Join(',', Joined.Keys);
+        // Their apps asked to quit (#7004), under Left's lock: started again as their hosts are.
+        public readonly SortedSet<string> AppsQuit = new(StringComparer.OrdinalIgnoreCase);
+        public string? Apps => AppsQuit.Count == 0 ? null : string.Join(',', AppsQuit);
     }
     UpdateRecovery? updateRecovery;
-    bool installing;
+    bool installing, slotApplying;
     bool restoreUpdateHost;
     bool quitting;
     // Quitting gives up an update's waits for usage probes (never the probes), so Quit can start
     // a host already stopped for the update within its own short wait.
     readonly CancellationTokenSource quit = new();
 
-    public bool UpdateUnderWay { get { lock (updating) { return updateStop is not null; } } }
+    public bool UpdateUnderWay { get { lock (updating) { return slotApplying || updateStop is not null; } } }
 
     // Stops the host, then applies an update, which ends this process into the new version, whose
     // start brings the host back. Should applying throw, or the app begin quitting meanwhile, the
@@ -748,9 +855,27 @@ public sealed partial class HostManager
             InstallationProbeOwnership.Profile(layout.DataRoot, layout.AppFolder, pid, processes.StartedAt(pid), Log) is not null);
     }
 
-    // Updates may abandon usage probes so they cannot starve the install; ordinary Stop still waits.
-    public async Task StopAndApplyAsync(Action begin, Action apply, Func<CancellationToken, string?>? preflight = null, bool waitForFiles = true, InstallationFiles.Budget? fileBudget = null, bool abandonUsageProbes = false)
+    // D3c (C3): a slot install replaces nothing the hosts run from, so none is stopped and no installation file is waited
+    // for; it is still one install at a time, never alongside a legacy one that owns the installation, nor while quitting.
+    void ApplyKeepingHosts(Action begin, Action apply)
     {
+        lock (updating)
+        {
+            if (quitting) { throw new OperationCanceledException("the app is quitting"); }
+            if (installing) { throw new UpdateUnderWayException(); }
+            WithStopMarkerLock(() => { if (File.Exists(InstallOwnershipPath)) { throw new UpdateUnderWayException(); } begin(); }, operation: "updated");
+            installing = slotApplying = true;
+        }
+        // Reserved above; applied outside the lock, so status reads, Quit and a competing install are answered meanwhile.
+        try { apply(); }
+        finally { lock (updating) { installing = slotApplying = false; } }
+    }
+
+    // Updates may abandon usage probes so they cannot starve the install; ordinary Stop still waits.
+    public async Task StopAndApplyAsync(Action begin, Action apply, Func<CancellationToken, string?>? preflight = null, bool waitForFiles = true, InstallationFiles.Budget? fileBudget = null, bool abandonUsageProbes = false,
+        bool keepsHostRunning = false)
+    {
+        if (keepsHostRunning) { ApplyKeepingHosts(begin, apply); return; }
         fileBudget ??= new InstallationFiles.Budget(Time);
         if (waitForFiles) { await WaitForInstallationFilesAsync(preflight, fileBudget: fileBudget); }
         await CheckInstallationFilesAsync(preflight, fileBudget);
@@ -919,6 +1044,10 @@ public sealed partial class HostManager
     string? stoppedMarker;
     bool stopPossiblyAccepted;
     (int Pid, DateTimeOffset? Started)? stoppingHost;
+    // Every stop begun, refused or not: what a start owed from an earlier stop checks, so a later stop (a person's, in
+    // Settings) is never undone by it (#7819).
+    int stops;
+    public int Stops => Volatile.Read(ref stops);
 
     // hold: gives up the wait for the probes only, before anything is stopped. host: the host this
     // profile ran when an update began (its pid, and when it started), which must not outlive a stop
@@ -932,6 +1061,7 @@ public sealed partial class HostManager
         lock (lifecycle)
         {
             (starts, startsCancel) = (startsCancel, new CancellationTokenSource());
+            Interlocked.Increment(ref stops);
             generation = startsCancel.Token;
             if (recovery is not null) { recovery.Stopped = new(recovery.Ownership is { Stopped: true } owner ? owner.Id : recovery.Stopped?.Marker, recovery.Stopped?.Host, generation); }
             waiting = CancellationTokenSource.CreateLinkedTokenSource(ct, hold);
@@ -1069,7 +1199,7 @@ public sealed partial class HostManager
             MarkStopped();
             try
             {
-                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null, replacement), timeout: TimeSpan.FromSeconds(25), ct: ct);
+                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null, replacement), timeout: replacement ? HostStopRequest.ReplacementCall : TimeSpan.FromSeconds(25), ct: ct);
                 (stopPossiblyAccepted, stoppingHost) = (true, stopping);
             }
             catch (HostErrorException e) { throw new HostRefusedException(e.Message); }
@@ -1508,6 +1638,16 @@ public sealed class WindowsLogonTasks : ILogonTasks
         try { Call(task!, "Stop", 0); }
         finally { Release(task); }
         return true;
+    });
+
+    // IRegisteredTask.Enabled: a person can disable the task in Task Scheduler. A task that is gone is not enabled.
+    public bool IsEnabled(string name) => Use(folder =>
+    {
+        object? task;
+        try { task = Call(folder, "GetTask", name); }
+        catch (Exception e) when (e is COMException or FileNotFoundException) { return false; }
+        try { return Convert.ToBoolean(Invoke(task!, "Enabled", System.Reflection.BindingFlags.GetProperty, []), System.Globalization.CultureInfo.InvariantCulture); }
+        finally { Release(task); }
     });
 
     // IRegisteredTask.State: TASK_STATE_RUNNING while any instance of it runs.

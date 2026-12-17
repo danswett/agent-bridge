@@ -12,7 +12,7 @@ using Xunit;
 
 namespace AgentBridge.Host.Tests;
 
-public sealed class AgentLiteDeliveryTests
+public sealed partial class AgentLiteDeliveryTests
 {
     [Fact]
     public async Task Parked_display_does_not_revoke_Lite_admission_current_or_restored_current_fences()
@@ -149,14 +149,17 @@ public sealed class AgentLiteDeliveryTests
         {
             Plans.Add(plan);
             OnInject?.Invoke(plan);
-            return Task.FromResult(new InjectionResult(InjectionStatus.Typed, ""));
+            return Hung(new InjectionResult(InjectionStatus.Typed, ""), ct);
         }
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken ct = default)
         {
             OnReadScreen?.Invoke();
             if (Interlocked.Increment(ref reads) == 2) { ReplyScreenRead.TrySetResult(); }
-            return Task.FromResult(new ConsoleScreen(ComposerScreen ?? (Rows == EmptyBox ? RoomyEmptyBox : Rows), null));
+            return Hung(new ConsoleScreen(ComposerScreen ?? (Rows == EmptyBox ? RoomyEmptyBox : Rows), null), ct);
         }
+        // Hang: the injector's One held by someone else; reads and keys wait until it opens.
+        public TaskCompletionSource? Hang;
+        async Task<T> Hung<T>(T result, CancellationToken ct) { if (Hang is { } hang) { await hang.Task.WaitAsync(ct); } return result; }
     }
     static VerifiedEnvelope Envelope(string text, string request = Req, string target = Target, string sender = "SENDER", string session = "sess-9")
     {
@@ -1025,6 +1028,8 @@ public sealed class AgentLiteDeliveryTests
         Assert.False(result.Typed);
         Assert.True(result.Outcome is null or LiteKind.Refused);
         Assert.Equal("laneStopped", result.Code);
+        Assert.Null(result.Outcome);
+        Assert.False(result.MayHaveTyped);
         Assert.Equal(before, writes);
         Assert.Equal(built ? 2 : 0, opens);
         Assert.Empty(f.Typed);
@@ -1054,7 +1059,8 @@ public sealed class AgentLiteDeliveryTests
             openQueue: () => { queueOpens++; throw new InvalidDataException("no queue"); });
         await using var pump = new DeliveryDispatchPump(lane, f, f.Log.Add);
         var deliver = f.Build(composition: lane);
-        Assert.Equal(LiteCodes.Busy, (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Code);
+        var journalRefused = await deliver.DeliverAsync(Envelope("hi"), "hi", default);
+        Assert.Equal((LiteCodes.Busy, (LiteKind?)null), (journalRefused.Code, journalRefused.Outcome));
         pump.BeginStop(); f.Asking = true; f.Log.Clear();
         var refused = await deliver.DeliverAsync(Envelope("hi", Guid.NewGuid().ToString("D")), "hi", default);
         Assert.False(refused.Typed);
@@ -1371,7 +1377,7 @@ public sealed class AgentLiteDeliveryTests
             Assert.Equal(LiteKind.Refused, answer.Outcome);
             Assert.DoesNotContain("dropped id=", answer.Code);
         });
-        Assert.Contains("UUID belongs", sent.Code);
+        Assert.All([replayed, sent], answer => Assert.Equal("requestReused", answer.Code)); // canonical, so a receipt lookup can carry it
         Assert.Empty(f.Typed);
     }
     sealed class LaneRig : IDisposable
@@ -1381,7 +1387,7 @@ public sealed class AgentLiteDeliveryTests
         public readonly DeliveryLaneScheduler Lane;
         public readonly LiteDeliver Deliver;
         public bool FailWrite;
-        public LaneRig(Fixture f, IEnumerable<DeliveryJournalRecord>? replay = null)
+        public LaneRig(Fixture f, IEnumerable<DeliveryJournalRecord>? replay = null, Func<DeliveryJournal, MailboxDelivery>? mailbox = null)
         {
             Journal = new(new byte[32], bytes =>
             {
@@ -1393,6 +1399,7 @@ public sealed class AgentLiteDeliveryTests
             {
                 Adapter = _ => f.Agent,
                 BatchDispatch = true,
+                Mailbox = mailbox?.Invoke(Journal),
                 Dispatch = (request, _) =>
                 {
                     if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
@@ -1448,6 +1455,64 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal("tooLargeToVerify", (await r.Send(big)).Code);
         Assert.Equal(LaneResult.Waiting, await r.Lane.DeliverNextAsync(Target));
         Assert.Empty(f.Typed);
+    }
+
+    // Owner P0, messages never time out: mail the mailbox files is acked queued and durable without a composer read. On Dec 14 that
+    // read waited on the injector's One behind typing passes (gate allowed to queued up to 21 s); here the One never opens.
+    // A store full only of read mail, which Offer's trim frees, files it unread too. A typed offer (mailbox off) still reads the composer for its fit, and waits for it.
+    [Theory]
+    [InlineData(MessageDeliverySettings.All, false)]
+    [InlineData(MessageDeliverySettings.All, true)]
+    [InlineData(MessageDeliverySettings.Off, false)]
+    public async Task Filed_mail_is_acked_durable_while_the_injector_is_held_and_a_typed_offer_still_reads_the_composer(string mode, bool retained)
+    {
+        var hang = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var f = new Fixture { Hang = hang }; f.Launch(LaunchProtocol.Ask);
+        var read = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously); var reads = 0;
+        f.OnReadScreen = () => { reads++; read.TrySetResult(); };
+        var doors = new Doors(); var readers = new ProvenReaderGate(doors);
+        doors.Advertise(new(Target, f.ProcessId, f.ProcessAt.UtcTicks));
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lite-ack-" + Guid.NewGuid().ToString("N"));
+        var blobs = new Dictionary<Guid, DeliveryQueueItem>(); MailboxStore? kept = null;
+        var prior = new DeliveryQueueItem(Guid.NewGuid(), Target, Target, new("peer"), new string('x', 4096), "acct", new(f.ProcessId, f.ProcessAt), f.Clock.GetUtcNow());
+        try
+        {
+            using var r = new LaneRig(f, mailbox: j =>
+            {
+                var store = new MailboxStore(folder, j, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i, blobs.ContainsKey, id => blobs.Remove(id),
+                    () => 2L << 30, _ => { }, f.Clock, retained ? new MailboxCaps(MailboxStore.Charge(prior), 0, 0) : null);
+                kept = store;
+                return new MailboxDelivery(() => mode, _ => AgentKind.Copilot, _ => false, readers, store,
+                    new DoorbellRinger(store, j, new NoKeys(), f.Clock, _ => { }, new DeliveryGate(f.Clock)), j, _ => 1, _ => null, _ => new HashSet<Guid>());
+            });
+            if (retained) { Assert.Equal(MailboxAdmission.Queued, kept!.Accept(prior, "agent", "normal")); kept.Commit(Target, [new(prior.Request, "read")]); }
+            var send = r.Send();
+            var bound = Task.Delay(TimeSpan.FromSeconds(5));
+            if (mode == MessageDeliverySettings.Off)
+            {
+                Assert.Same(read.Task, await Task.WhenAny(read.Task, bound));
+                Assert.False(send.IsCompleted);
+                hang.TrySetResult();
+                Assert.Equal((LiteKind.Pending, 1), ((await send).Outcome, reads));
+                return;
+            }
+            Assert.Same(send, await Task.WhenAny(send, bound));
+            var acked = await send;
+            Assert.Equal((LiteKind.Queued, true, 0), (acked.Outcome, acked.Durable, reads));
+            Assert.True(r.Journal.MailboxOwns(Guid.Parse(Req)));
+            Assert.False(blobs.ContainsKey(prior.Request)); // a retained read blob is trimmed by Offer to make room
+        }
+        finally { hang.TrySetResult(); if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+    sealed class Doors : IInboxReaderAdverts
+    {
+        public event Action<InboxReaderAdvert>? Advertised; public event Action<DoorbellTarget>? Closed { add { } remove { } }
+        public void Advertise(DoorbellTarget t) => Advertised?.Invoke(new(t, ProvenReaderGate.Capability, ["read"]));
+    }
+    sealed class NoKeys : IDoorbellComposer
+    {
+        public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) => throw new InvalidOperationException("rang");
+        public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter) => false;
     }
 
     // A window that shrank since the last delivery is read afresh and refuses at send time; one widened again delivers, never refused from an old size.
@@ -1581,6 +1646,44 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal(handedOff ? LiteKind.Unconfirmed : LiteKind.Refused, result.Outcome);
         await restarted.Lane.DeliverNextAsync(Target);
         Assert.Equal(handedOff ? 1 : 0, f.Typed.Count);
+    }
+
+    sealed class ReceiptMode : ILiteMode
+    {
+        public bool On => true; public long KillEpoch => 0;
+        public void TurnOff(string why) => throw new InvalidOperationException(why);
+        public void RaiseEpoch(long epoch) => throw new InvalidOperationException("unexpected kill");
+    }
+    [Theory, InlineData("rate"), InlineData("busy"), InlineData("queueHeld")]
+    public async Task A_refused_reoffer_after_receiver_restart_cannot_certify_a_delivered_or_queued_request_refused(string refusal)
+    {
+        var f = new Fixture { Account = new string('a', 32) }; f.Launch(LaunchProtocol.Ask);
+        using var r = new LaneRig(f);
+        if (refusal == "queueHeld") { f.Agent = AgentKind.Claude; f.Rows = ClaudeBox; f.Status = SessionStatus.Working; f.BusyQueue = true; f.Stage = ReplyStage.Queued; }
+        var deliver = refusal == "rate" ? r.Deliver : f.Build();
+        byte[] stat = new byte[32]; var peer = AgentBridge.Transport.Wire.DeviceId(stat);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256); var q = key.ExportParameters(false).Q;
+        var sender = new LiteSender(f.Account, peer, AgentBridge.Roster.Codec.Base64Url(SHA256.HashData(stat)), "sess-9",
+            AgentBridge.Roster.Codec.Base64Url(new byte[12]), AgentBridge.Roster.Codec.Base64Url(new byte[16]), "copilot", "agent-bridge");
+        var target = new LiteTarget("22222222222222222222222222222222", Target, AgentBridge.Roster.Codec.Base64Url(new byte[12]));
+        JsonElement Request(string id, bool probe = false) => JsonSerializer.SerializeToElement(new
+        {
+            envelope = AgentBridge.Roster.Codec.Base64Url(probe ? LiteProfile.SealReceipt(sender, target, id, f.Clock.GetUtcNow().ToUnixTimeSeconds(), new EcdsaEnvelopeSigner(key)) :
+                LiteProfile.Seal(sender, target, id, Encoding.UTF8.GetBytes("hi"), f.Clock.GetUtcNow().ToUnixTimeSeconds(), new EcdsaEnvelopeSigner(key))),
+            text = probe ? "" : "hi", signPoint = AgentBridge.Roster.Codec.Base64Url([0x04, .. q.X!, .. q.Y!])
+        });
+        var channel = new LiteChannel(peer, "host", stat, target.Machine, f.Account, true); var receiver = new LiteReceiver(new ReceiptMode(), deliver, f.Clock);
+        Assert.Equal(refusal == "rate" ? "pending" : refusal == "queueHeld" ? "queued" : "delivered", (await receiver.ReceiveAsync(channel, Request(Req), default)).Status);
+        if (refusal == "rate") { Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target)); }
+        else if (refusal == "busy") { f.Status = SessionStatus.Working; }
+        receiver = new LiteReceiver(new ReceiptMode(), deliver, f.Clock);
+        if (refusal == "rate")
+        { for (var i = 0; i < RateCap.PerMinute; i++) { Assert.Equal("pending", (await receiver.ReceiveAsync(channel, Request(Guid.NewGuid().ToString("D")), default)).Status); } }
+        var refused = await receiver.ReceiveAsync(channel, Request(Req), default);
+        Assert.Equal(("refused", refusal), (refused.Status, refused.Code));
+        var receipt = await receiver.ReceiveAsync(channel, Request(Req, probe: true), default);
+        Assert.Equal(("receipt", "unconfirmed", EnvelopeBody.HashOf(Encoding.UTF8.GetBytes("hi"))), (receipt.Status, receipt.Code, receipt.DataSha256));
+        Assert.Single(f.Typed);
     }
 
     [Fact]
@@ -2562,7 +2665,8 @@ public sealed class AgentLiteDeliveryTests
     [Fact]
     public async Task A_composer_with_words_in_it_is_refused_and_nothing_is_typed()
     {
-        var f = new Fixture { Rows = [.. EmptyBox.Take(3), "\u2503 half a thought", .. EmptyBox.Skip(4)] }; f.Launch(LaunchProtocol.Ask);
+        // With words in it the footer lists "@ files" in place of the commands (1.0.128, seen live).
+        var f = new Fixture { Rows = [.. EmptyBox.Take(3), "\u2503 half a thought", EmptyBox[4], " \u2190 open sidebar \u00B7 Interactive \u00B7 Allow All \u00B7 @ files \u00B7 # issues"] }; f.Launch(LaunchProtocol.Ask);
         Assert.Equal(new LiteDelivery(false, "composerNotEmpty"), await Send(f));
         Assert.Empty(f.Typed);
     }
@@ -2688,7 +2792,7 @@ public sealed class AgentLiteDeliveryTests
     public async Task A_replier_that_does_not_deliver_is_reported_with_its_own_refusal_code(AnswerOutcome outcome, ReplyRefusal refusal, string code)
     {
         var f = new Fixture { Outcome = outcome, Refusal = refusal }; f.Launch(LaunchProtocol.Ask);
-        Assert.Equal(new LiteDelivery(false, code), await Send(f));
+        Assert.Equal(new LiteDelivery(false, code) { MayHaveTyped = true }, await Send(f)); // the fixture's keys go, so this refusal may have typed (#3891)
         if (code == LiteCodes.Busy)
         { Assert.Contains(f.Log, l => l.EndsWith("cause=" + (refusal == ReplyRefusal.Asking ? "Question" : "State"), StringComparison.Ordinal)); }
     }

@@ -17,7 +17,7 @@ public sealed partial class MoveStripView : UserControl
     {
         InitializeComponent();
         Visibility = Visibility.Collapsed;
-        clock.Tick += (_, _) => Move?.Tick(DateTimeOffset.UtcNow - stepSince);
+        clock.Tick += UiCallbacks.TimerTicks((_, _) => Move?.Tick(DateTimeOffset.UtcNow - stepSince));
         Unloaded += (_, _) => clock.Stop();
     }
 

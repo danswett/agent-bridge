@@ -234,6 +234,51 @@ whenever its relay advertises `rosterDurableErrorV1`** (Eng flip, #6398); reader
 and without the capability the old path is unchanged. With the widened stamps also on, readers synthesize their decisions
 (`sessionsByState`) from them.
 
+### Execution identity (roster cut 7, dark)
+
+Relays advertise `rosterExecutionIdentityV1` (#6122; design/roster-contract.md "Exact fields"). Only on that connection, and
+only once a host floor is confirmed (it is passed as off today, since hosts before it refuse shard rows with members their
+catalog lacks), does a host add optional session `agentKind` (`copilot`, `claude`, `codex` or `unknown`) and `hostVersion`
+(the host's version as machine health reads it), and for a Copilot execution `cliVersion`: its transcript's `session.start`
+`copilotVersion`, only when that start belongs to this execution (it began no earlier than two minutes before the process
+did; a resumed session's start is an earlier process's, so it publishes none), read once per session and process binding and
+again a minute after an unknown result. Other agents publish no `cliVersion` yet. A version is printable ASCII of at most 64 characters; anything else is left out, never guessed, and an unknown kind or
+a malformed version rejects the record.
+
+### Draft-held lanes
+
+Relays advertise `rosterLaneHoldV1`. Only on that connection does a host add optional session
+`laneHold: { kind: "draft", since }` while messages wait on a lane whose input box has read non-empty for 2 minutes
+(`since` is when that reading began); it clears when the box reads empty, and a parked lane (delivery deferral
+`lane-parked`) carries none. Where the row also carries the lane error (a non-parked draft reads `composer-unverified`),
+both describe the same draft. `kind` is closed and the object has exactly those two members; anything else rejects the record.
+It is display only: it never grants or refuses delivery, and it is never stamped in `fieldObservedAt` (older readers refuse
+a stamp outside their catalog). `fleet list --json` carries it on the row, and the text
+output adds a trailing `held: input box not empty` column. Host readers other than the dark shard reader ignore a member
+they lack, so it publishes live; the shard flip's reader floor must include this member.
+
+### Latest tool call
+
+Relays advertise `rosterLastToolV1`. Only on that connection does a host add optional session
+`lastTool: { kind, state, startedAt, endedAt? }` from the session's latest tool call (roster cut 14, #5728). `kind` is a
+closed category of the tool's name (`shell`, `read`, `edit`, `search`, `web`, `agent`, `other`), never its arguments or
+summary; `state` is `running`, `done` or `failed`; `endedAt` is present only on a finished call whose end the host saw, and
+never before `startedAt`. Anything else rejects the record. No tool seen is absent, which readers treat as unknown. It is
+evidence only and grants nothing, and like `laneHold` it is never stamped in `fieldObservedAt`. `fleet list --json` carries it
+on the row. Host readers other than the dark shard reader ignore a member they lack, so it publishes live; the shard flip's
+reader floor must include this member.
+
+### Latest turn
+
+Relays advertise `rosterTurnV1`. Only on that connection does a host add optional session
+`turn: { id, startedAt, running }` for the session's latest turn (roster cut 14, #5728). `id` is `activity.turn`, the
+16-character id of the record that started it ([v1-history.md](v1-history.md)), never its text; `startedAt` is that record's
+own time; `running` is whether the session is working. A turn whose id or start the host cannot read is absent, which readers
+treat as unknown. The object has exactly those three members; anything else rejects the record. It is evidence only and grants
+nothing, and like `laneHold` it is never stamped in `fieldObservedAt`. `fleet list --json` carries it on the row. Host readers
+other than the dark shard reader ignore a member they lack, so it publishes live; the shard flip's reader floor must include
+this member.
+
 ### Screen and composer proof
 
 Relays advertise `rosterScreenProofV1`. Only on that connection does a host add
@@ -303,9 +348,9 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   optimization and load measurement remain follow-ups; this does not activate the cut-3 shard carrier.
   The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
   24 KiB frame budgets; it accepts signed `page:0,pages:1`, but not multi-page sets or larger frames.
-  The PWA does not read the registry today (`FleetRegistryReader` is not wired to any read), so #6394 dropped its
-  `registry.pages` slice. A future PWA registry reader must be page-aware first: send `registry.pages`, assemble sets and
-  verify each page's signature. Until then it is served companions, never pages.
+  The PWA's connection now subscribes to the registry (`pwa/js/connection.js`, #7658) without `registry.pages`, so it is
+  served companions, never pages; #6394 dropped its `registry.pages` slice. To read pages, it must first become
+  page-aware: send `registry.pages`, assemble sets and verify each page's signature.
   **Shard companion (`registryShardsV1`).** The same rule covers the shard carrier ([roster-views.md](roster-views.md)):
   a host puts each shard revision's signed legacy companion (as above: same `epoch,seq,at`, `truncated: true`, at most
   16 KiB and 64 rows) just before its shard set. Where no shard view is held the companion commits as an ordinary
@@ -455,6 +500,28 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   It refreshes on the existing heartbeat and uses the same signature/age checks. `fleet.list`
   appends `Dev Box may hibernate` to machine `attention` without replacing a lane warning.
   Success clears it; a busy pass or diagnostic dry run does not. No account or diagnostic text is sent.
+  Optional `hostChannel` (`release` or `dev`, the host's build) and `hostArch` (`x64`, `arm64` or `x86`, its process
+  architecture) are `{value, observedAt}` beside `hostVersion`, on every heartbeat (owner, Dec 15: the fleet view shows each
+  machine's version, channel and architecture from the roster only). They require `rosterHostBuildV1` in `ready`; other values
+  or extra fields reject the record. A reader from before them drops the whole health block, so hosts read them now and publish
+  them only once `MachineHealth.PublishHostBuild` is turned on in a later release, after every host reads them. `fleet.list`
+  carries them in `health`, and its text line appends `<channel>/<arch>` after `minimum=` when the roster has either.
+  Optional `viewOnly` (`{value, observedAt}`) says why the host takes no answers, replies or launches from other devices, as
+  one fixed code: `config` (`readOnly` in its config), `config-problem` (its config could not be read) or
+  `agent-ha-bridge` (agent-ha-bridge runs beside it), as its hello's `readOnly`; absent when it does. Optional
+  `discoveryHeld` (`{value: "held", since, observedAt}`) says its session discovery has been held since `since`, never why
+  (the host's reasons name processes). Both are for the Fleet page; they require `rosterHostStateV1` and are published dark
+  (`MachineHealth.PublishHostState`) until every host reads them, like `hostChannel`.
+  Optional `rosterStats` (`{value, observedAt}`) is the host's own roster performance as a band word only: `ok`,
+  `degraded` or `poor` (owner, Dec 15). The figures behind it (read misses, latency percentiles, staleness) never ride the
+  roster; they go over E2E only. A band change wakes a publication; its observation time does not. It requires
+  `rosterStatsV1` and is published dark (`MachineHealth.PublishRosterStats`) until every host reads it, like `hostChannel`.
+  Optional `load` (`{value, state, measuredAt?, observedAt}`) is the host's health band ([ui.md](../design/ui.md) §6.6.1):
+  `value` is `healthy`, `tight`, `full` or `not-measured`; `state` is the load reading's `fresh`, `partial`, `stale` or
+  `unavailable`, always `not-measured` when stale or unavailable; `measuredAt` is when it was sampled, absent only when
+  unavailable. Never a figure: CPU, memory and the heaviest sessions stay on the end-to-end load channel
+  ([v1-machine-load.md](v1-machine-load.md); owner, Dec 15). Absent while the host's load sharing (`load.enabled`) is off.
+  It requires `rosterLoadBandV1` and is published dark (`MachineHealth.PublishLoadBand`), like `viewOnly`.
   The publisher reserves signature room before signing once, retaining health inside
   its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,
@@ -527,8 +594,8 @@ then coalesces source-observed changes, removals, discovery clear and committed 
 changes within a fixed 75 ms window (failed saves do not wake publication),
 with a 20-second unchanged-content heartbeat. Pending failed-put backoff is retained across
 reconnects before that first publication; retries wake at their deadline even if the source is quiet.
-A discovery hold still publishes and heartbeats: held agents' rows are omitted and the record is
-marked `truncated` without `total`, so readers treat it as partial, never as absence; `fleet.share=false` explicitly
+A discovery hold still publishes and heartbeats: held agents' rows stay published (their sessions are still read each pass,
+so an exact-ID find of one is found during the hold) and the record is marked `truncated` without `total`, so readers treat it as partial, never as absence; `fleet.share=false` explicitly
 publishes an empty list. Invalid session IDs are skipped and counted in `host.status`.
 Failed puts back off to 30 seconds and report closed diagnostics codes, never session content.
 On legacy truncation, `total` counts usable IDs; it stays absent during a discovery hold. Skipped-invalid-ID counts remain separate in host status.

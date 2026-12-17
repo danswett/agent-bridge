@@ -22,11 +22,12 @@ public sealed class HostUpdateRestartTests : IDisposable
     static readonly AgentCredential Caller = new("cred-1", "agent-a1", "launch", 1, DateTimeOffset.UnixEpoch, "s", 0, [], DateTimeOffset.UnixEpoch, DateTimeOffset.MaxValue);
     readonly string folder = Path.Combine(Path.GetTempPath(), "ab-host-restart-" + Guid.NewGuid().ToString("N"));
     readonly P256KeyPair target = P256KeyPair.Generate();
+    readonly System.Security.Cryptography.ECDsa signKey = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
     string Target => Wire.DeviceId(target.Public);
 
     public void Dispose()
     {
-        target.Dispose();
+        target.Dispose(); signKey.Dispose();
         if (Directory.Exists(folder)) { Directory.Delete(folder, recursive: true); }
     }
 
@@ -64,7 +65,9 @@ public sealed class HostUpdateRestartTests : IDisposable
         public Task<IReadOnlyList<RelayLaneMessage>> PullAsync(CancellationToken cancellation) =>
             Task.FromResult<IReadOnlyList<RelayLaneMessage>>([.. held.Values.Where(m => !acked.Contains(m.Binding.Request)).Select(m =>
                 new RelayLaneMessage(m.Binding.Request, m.Binding.TargetSession, new DeliverySender(m.Binding.SenderPrincipal),
-                    System.Text.Encoding.UTF8.GetString(DurableMessageCapsule.Open(m.Capsule, m.Binding, targetKey)), () => true))]);
+                    Text(DurableMessageCapsule.Open(m.Capsule, m.Binding, targetKey)), () => true))]);
+        // The capsule plaintext is O1 evidence: version, envelope length, envelope, then the text.
+        static string Text(byte[] p) { var n = (p[1] << 8) | p[2]; return System.Text.Encoding.UTF8.GetString(p, 3 + n, p.Length - 3 - n); }
         public Task AckAsync(Guid request, CancellationToken cancellation) { acked.Add(request); return Task.CompletedTask; }
     }
 
@@ -115,7 +118,7 @@ public sealed class HostUpdateRestartTests : IDisposable
         var request = Guid.NewGuid();
         var input = new LiteSendInput(Target, Session, "hello across the update", Request: request.ToString("D"));
         using var outbox = new RelayMessageOutbox(folder, Assert.Fail);
-        var sender = new AgentLiteSender(new Mode(), new NoLink(), _ => true, () => null, OwnStatic, ackTimeout: TimeSpan.FromSeconds(5))
+        var sender = new AgentLiteSender(new Mode(), new NoLink(), _ => true, () => (new EcdsaEnvelopeSigner(signKey), []), OwnStatic, ackTimeout: TimeSpan.FromSeconds(5))
         { Relay = new RelayMessageSender(outbox, _ => (target.Public, 1), relay, watchEvery: TimeSpan.FromMilliseconds(20)) };
         List<LiteOutcome> window = [];
         // FAKE outbox retry driver: re-sends every request the real outbox still holds; the broken one mints a new id.

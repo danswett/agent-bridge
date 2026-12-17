@@ -6,6 +6,7 @@ using AgentBridge.Host.Core.Intake;
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Tests;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -50,11 +51,14 @@ public sealed class LocalApiTests : IAsyncLifetime
     string? haRefused;
     Func<Uri, Action<string, string>, CancellationToken, Task<SignInResult>> signIn = (_, _, _) => Task.FromException<SignInResult>(new InvalidOperationException("no relay in these tests"));
     (SignInResult Account, Uri Relay)? saved;
+    object? rosterStats;
     RelayAccount? credential;
     string? probesFinishing;
+    IReadOnlyList<JsonElement> crashes = [];
     int probeHolds;
     int probesAbandoned;
     Func<Task<IDisposable?>> prepareStop = () => Task.FromResult<IDisposable?>(new CancellationTokenSource());
+    Func<CancellationToken, Task<IDisposable?>>? prepareUpdateStop;
 
     public LocalApiTests()
     {
@@ -72,7 +76,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         await source.RefreshAsync();
         var machine = new MachineInfo("host-id", "Test host", "windows", "0.1.0");
         updates = new UpdateService("0.1.0");
-        service = new SessionService(source, machine, replies: intentReplies, push: new PushNotifier(source, machine, PushStore.Load(null, "acct"))) { Updates = updates };
+        service = new SessionService(source, machine, replies: intentReplies, push: new PushNotifier(source, machine, PushStore.Load(null, "acct"))) { Updates = updates, Thumbnails = new AttachmentThumbnails(Path.Combine(profile, "staged"), new FakeThumbnailCodec()) };
         var roots = f.Options();
         readiness = new AgentReadinessService(profile, new IntakeState.AgentHomes(roots.CopilotHome, roots.ClaudeHome, roots.CodexHome),
             LaunchConfig.Default, new MissingAgents(), new NoCommands(), () => null);
@@ -106,14 +110,17 @@ public sealed class LocalApiTests : IAsyncLifetime
             HomeAssistant = () => Volatile.Read(ref haRefused),
             Relay = () => new Uri("https://relay.example/"),
             Credential = () => credential,
+            RosterStats = () => rosterStats,
             SignIn = (relay, show, ct) => signIn(relay, show, ct),
             SignedIn = (account, relay) => saved = (account, relay),
             Stop = () => Interlocked.Increment(ref stops),
             AbandonUsageProbes = () => Interlocked.Increment(ref probesAbandoned),
             PrepareReplacement = () => Interlocked.Increment(ref replacementsPrepared),
             PrepareStop = () => prepareStop(),
+            PrepareUpdateStop = ct => prepareUpdateStop is { } update ? update(ct) : prepareStop(),
             Restart = () => Interlocked.Increment(ref restarts),
             HoldProbes = () => { Interlocked.Increment(ref probeHolds); return probesFinishing; },
+            Crashes = () => crashes,
         }, m => { lock (logged) { logged.Add(m); } });
         authorization = new RemoteAuthorization(false, new TrustedPeerStore(profile, hostKey.Public, () => "acct"));
         server = LocalServer.Start(LocalEndpoint.For(profile), LocalApi.Handler(service, control, callers, m => { lock (logged) { logged.Add(m); } }, authorization));
@@ -1139,6 +1146,19 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Null(saved);
     }
 
+    // Owner, Dec 15: roster stats are counts and fixed codes, so an agent session or the CLI may read them; other host ops stay the app's.
+    [Fact]
+    public async Task Any_local_caller_reads_the_roster_stats()
+    {
+        callers.Current = new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture agent"));
+        var ch = await ConnectAsync();
+        var none = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.RosterStats));
+        Assert.Equal("this host keeps no roster stats yet", none.Message);
+        rosterStats = new { reads = new { total = 3 } };
+        await ch.CallAsync(HostOps.RosterStats);
+        await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Crashes));
+    }
+
     [Fact]
     public async Task The_app_reads_the_relay_account_so_it_can_reach_the_other_machines_without_signing_in_again()
     {
@@ -1239,6 +1259,72 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.NotNull(next);
     }
 
+    [Fact]
+    public async Task An_update_stop_holds_new_deliveries_and_waits_out_one_a_planned_stop_would_refuse_for()
+    {
+        var gate = new DeliveryGate();
+        var delivery = gate.TryEnterDelivery();
+        Assert.NotNull(delivery);
+        prepareStop = () => gate.PrepareStopAsync(TimeSpan.FromMilliseconds(50));
+        prepareUpdateStop = ct => gate.PrepareStopAsync(Patience, ct);
+        var ch = await ConnectAsync();
+
+        var stopping = ch.CallAsync(HostOps.Stop, new { abandonUsageProbes = true, plannedReplacement = true });
+        await HostWait.UntilAsync(() => { var probe = gate.TryEnterDelivery(); probe?.Dispose(); return probe is null; }, "the update's stop to hold new deliveries", Patience);
+        await Task.Delay(TimeSpan.FromMilliseconds(200));
+        Assert.False(stopping.IsCompleted, "the update's stop waits past a planned stop's bound for the delivery in flight");
+        delivery.Dispose();
+
+        Assert.True((await stopping).GetProperty("stopping").GetBoolean());
+        await HostWait.UntilAsync(() => Volatile.Read(ref stops) == 1, "the update's stop once the delivery finished", Patience);
+    }
+
+    [Fact]
+    public async Task An_update_stop_whose_app_goes_while_it_waits_leaves_the_host_up_and_deliveries_open()
+    {
+        var gate = new DeliveryGate();
+        var delivery = gate.TryEnterDelivery();
+        Assert.NotNull(delivery);
+        prepareUpdateStop = ct => gate.PrepareStopAsync(TimeSpan.FromMinutes(5), ct);
+        var ch = await ConnectAsync();
+
+        var asked = ch.RequestAsync(HostOps.Stop, new { abandonUsageProbes = true, plannedReplacement = true });
+        await HostWait.UntilAsync(() => { var probe = gate.TryEnterDelivery(); probe?.Dispose(); return probe is null; }, "the update's stop to hold new deliveries", Patience);
+        await ch.DisposeAsync();
+        try { await asked; } catch (IOException) { }
+
+        await HostWait.UntilAsync(() => { var probe = gate.TryEnterDelivery(); probe?.Dispose(); return probe is not null; }, "deliveries to open again once the app went", Patience);
+        delivery.Dispose();
+        await Task.Delay(TimeSpan.FromMilliseconds(200));
+        Assert.Equal(0, Volatile.Read(ref stops));
+    }
+
+    [Fact]
+    public async Task An_update_stop_granted_only_after_its_app_went_is_given_back()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lease = new CancellationTokenSource();
+        prepareUpdateStop = async _ => { entered.TrySetResult(); await release.Task; return lease; };
+        var ch = await ConnectAsync();
+
+        var asked = ch.RequestAsync(HostOps.Stop, new { abandonUsageProbes = true, plannedReplacement = true });
+        await entered.Task.WaitAsync(Patience);
+        await ch.DisposeAsync();
+        try { await asked; } catch (IOException) { }
+        await Task.Delay(TimeSpan.FromMilliseconds(200));
+        release.SetResult();
+
+        await HostWait.UntilAsync(() => lease.IsCancellationRequested || IsDisposed(lease), "the late lease to be given back", Patience);
+        Assert.Equal(0, Volatile.Read(ref stops));
+    }
+
+    static bool IsDisposed(CancellationTokenSource source)
+    {
+        try { _ = source.Token; return false; }
+        catch (ObjectDisposedException) { return true; }
+    }
+
     // ---- §6.3 invariant 13: no agent session stops or restarts its host ----
 
     [Fact]
@@ -1259,7 +1345,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         var hello = await ch.HelloAsync();
         Assert.DoesNotContain(HostOps.Capability, hello.Capabilities);
         Assert.DoesNotContain(Capabilities.SessionsAnswer, hello.Capabilities);
-        foreach (var op in new[] { HostOps.Restart, HostOps.Stop, HostOps.Settings, HostOps.SignIn, HostOps.SignInCancel, HostOps.RelayAccount, HostOps.ProbeHold })
+        foreach (var op in new[] { HostOps.Restart, HostOps.Stop, HostOps.Settings, HostOps.SignIn, HostOps.SignInCancel, HostOps.RelayAccount, HostOps.ProbeHold, HostOps.Crashes })
         {
             var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(op, new { }));
             Assert.Equal($"refused: this connection is from pid {Environment.ProcessId}, inside the copilot session 77777777 (pid {parent.Id}); stopping, restarting, signing in, changing settings and reading the relay account are for the person, from the {Product.App}", refused.Message);
@@ -1278,6 +1364,19 @@ public sealed class LocalApiTests : IAsyncLifetime
         await source.RefreshAsync();
         Assert.True((await ch.CallAsync(HostOps.Restart)).GetProperty("restarting").GetBoolean());
         await HostWait.UntilAsync(() => Volatile.Read(ref restarts) == 1, "the app's restart", Patience);
+    }
+
+    // #742: the app beside the host reads its crash records; an agent session cannot (above).
+    [Fact]
+    public async Task The_app_reads_the_hosts_crash_records()
+    {
+        var ch = await ConnectAsync();
+        await ch.HelloAsync();
+        crashes = [JsonSerializer.Deserialize<JsonElement>("""{"schema":1,"seq":4}""")];
+
+        var read = await ch.CallAsync<HostCrashesResult>(HostOps.Crashes);
+
+        Assert.Equal(4, Assert.Single(read.Records).GetProperty("seq").GetInt32());
     }
 
     [Fact]
@@ -1343,14 +1442,21 @@ public sealed class LocalApiTests : IAsyncLifetime
             Assert.True((await reader.CallAsync<HistoryResult>(HistoryProtocol.Op, new { id = "gone" })).Missing);
             var malformed = await Assert.ThrowsAsync<HostErrorException>(() => reader.CallAsync(HistoryProtocol.Op, new { id = Id, limit = 51 }));
             Assert.Equal($"limit must be 1 to {HistoryLimits.MaxTurns}", malformed.Message);
+            Assert.Contains(ThumbnailProtocol.Capability, (await reader.HelloAsync()).Capabilities);
+            var unnamed = await reader.CallAsync<ThumbnailResult>(ThumbnailProtocol.Op, new { session = Id, @ref = "@" + Path.Combine(profile, "staged", new string('a', 32) + "-x.png") });
+            Assert.Equal(ThumbnailProtocol.NotFound, unnamed.Outcome);
         }
 
         callers.Current = new FixedCallerGuard(new Caller(CallerKind.Agent, "pid 4242, inside the copilot session 77777777"));
         var agent = await ConnectAsync();
         Assert.DoesNotContain(HistoryProtocol.Capability, (await agent.HelloAsync()).Capabilities);
+        Assert.DoesNotContain(ThumbnailProtocol.Capability, (await agent.HelloAsync()).Capabilities);
         var refused = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(HistoryProtocol.Op, new { id = Id }));
         Assert.Equal("refused: this connection is from pid 4242, inside the copilot session 77777777; reading a session's history is for the person, from the app or a phone", refused.Message);
         lock (logged) { Assert.Contains("local pipe: refused session.history from pid 4242, inside the copilot session 77777777", logged); }
+        // A sent image is part of the history, for the same readers.
+        var thumbnail = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(ThumbnailProtocol.Op, new { session = Id, @ref = "@x" }));
+        Assert.EndsWith("reading a session's history is for the person, from the app or a phone", thumbnail.Message);
     }
 
     // #1190: a device that says it is in use holds back the person's pushes, so an agent on the pipe

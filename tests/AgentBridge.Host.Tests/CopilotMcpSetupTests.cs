@@ -65,6 +65,105 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.Equal(original, File.ReadAllBytes(Config));
     }
 
+    [AgentBridge.Transport.Tests.WindowsFact("the MCP shim is registered only on Windows")]
+    public async Task An_installed_hosts_start_moves_its_owned_direct_registration_to_the_shim_copy()
+    {
+        File.WriteAllText(Path.Combine(Profile, "config.json"), """{"mcp":{"shim":true}}""");
+        Assert.True((await Install()).Completed);
+        var (installed, install) = Installed();
+
+        installed.RefreshMcpPointer();
+        Assert.NotNull(installed.MessagingMcp(true, ownedOnly: true));
+
+        AssertShimEntry(install);
+        Assert.Null(installed.McpShimProblem);
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("the MCP shim is registered only on Windows")]
+    public async Task Mcp_shim_false_moves_the_owned_registration_back_to_the_host_and_keeps_the_pointer()
+    {
+        File.WriteAllText(Path.Combine(Profile, "config.json"), """{"mcp":{"shim":true}}""");
+        Assert.True((await Install()).Completed);
+        var (installed, install) = Installed();
+        installed.RefreshMcpPointer();
+        Assert.NotNull(installed.MessagingMcp(true, ownedOnly: true));
+        AssertShimEntry(install);
+        var pointer = Path.Combine(Profile, "runtime", "mcp", "host.json");
+        File.Delete(pointer);
+        File.WriteAllText(Path.Combine(Profile, "config.json"), """{"mcp":{"shim":false}}""");
+        (installed, _) = Installed();
+        var logged = new List<string>();
+        installed.McpLog = logged.Add;
+
+        installed.RefreshMcpPointer();
+        Assert.NotNull(installed.MessagingMcp(true, ownedOnly: true));
+
+        var entry = JsonNode.Parse(File.ReadAllText(Config))!["mcpServers"]!["slipgates"]!;
+        Assert.Equal(Path.Combine(install, "current", "agent-bridge-host.exe"), (string?)entry["command"]);
+        Assert.Equal(["mcp"], entry["args"]!.AsArray().Select(a => (string?)a));
+        Assert.StartsWith("[mcp-shim-direct] ", installed.McpShimProblem);
+        Assert.Equal([installed.McpShimProblem!], logged);
+        Assert.True(File.Exists(pointer));
+
+        File.WriteAllText(Path.Combine(Profile, "config.json"), """{"mcp":{"shim":true}}""");
+        Assert.NotNull(installed.MessagingMcp(true, ownedOnly: true));
+        AssertShimEntry(install);
+        Assert.Null(installed.McpShimProblem);
+    }
+
+    // Release gate (#7559): with mcp.shim unset, an installed host registers itself, never the shim, and says why with the fixed code.
+    [AgentBridge.Transport.Tests.WindowsFact("the MCP shim is registered only on Windows")]
+    public async Task With_mcp_shim_unset_an_installed_host_registers_itself_not_the_shim()
+    {
+        Assert.True((await Install()).Completed);
+        var (installed, install) = Installed();
+        var logged = new List<string>();
+        installed.McpLog = logged.Add;
+
+        installed.RefreshMcpPointer();
+        Assert.NotNull(installed.MessagingMcp(true, ownedOnly: true));
+
+        var entry = JsonNode.Parse(File.ReadAllText(Config))!["mcpServers"]!["slipgates"]!;
+        Assert.Equal(Path.Combine(install, "current", "agent-bridge-host.exe"), (string?)entry["command"]);
+        Assert.Equal(["mcp"], entry["args"]!.AsArray().Select(a => (string?)a));
+        Assert.StartsWith("[mcp-shim-direct] ", installed.McpShimProblem);
+        Assert.Contains(logged, l => l.StartsWith("[mcp-shim-direct] ", StringComparison.Ordinal));
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("the MCP shim is registered only on Windows")]
+    public void Installed_setup_adopts_an_unowned_direct_registration_as_it_did_before_the_shim()
+    {
+        File.WriteAllText(Path.Combine(Profile, "config.json"), """{"mcp":{"shim":true}}""");
+        var (installed, install) = Installed();
+        var host = Path.Combine(root, "AgentBridgeApp", "current", "agent-bridge-host.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(Config)!);
+        File.WriteAllText(Config, """{"mcpServers":{"slipgates":{"type":"local","command":""" + JsonSerializer.Serialize(host) + ""","args":["mcp"],"tools":["*"]}}}""");
+
+        Assert.NotNull(installed.MessagingMcp(true));
+
+        AssertShimEntry(install);
+    }
+
+    (StandaloneHooks Hooks, string Install) Installed()
+    {
+        var install = Path.Combine(root, "AgentBridgeApp");
+        var current = Path.Combine(install, "current");
+        Directory.CreateDirectory(current);
+        File.WriteAllText(Path.Combine(install, "Update.exe"), "fixture");
+        foreach (var name in new[] { "agent-bridge-host.exe", "agent-bridge-host.dll", "agent-bridge-mcp.exe", "agent-bridge-host-hook.exe" })
+        { File.WriteAllText(Path.Combine(current, name), "fixture " + name); }
+        return (new StandaloneHooks(Profile, new(Path.GetDirectoryName(Config)!, Path.Combine(root, "claude"), Path.Combine(root, "codex")),
+            Path.Combine(current, "agent-bridge-host-hook.exe"), Path.Combine(root, "legacy"), () => readOnly, new Locator(), new Runner()), install);
+    }
+
+    void AssertShimEntry(string install)
+    {
+        var entry = JsonNode.Parse(File.ReadAllText(Config))!["mcpServers"]!["slipgates"]!;
+        var mcp = Path.Combine(Profile, "runtime", "mcp");
+        Assert.StartsWith(mcp + Path.DirectorySeparatorChar, (string?)entry["command"]);
+        Assert.Equal(["--pointer", Path.Combine(mcp, "host.json"), "--install", install], entry["args"]!.AsArray().Select(a => (string?)a));
+    }
+
     [Fact]
     public async Task Hooks_only_remote_repair_does_not_opt_in_or_reuse_an_old_notice()
     {
@@ -253,5 +352,158 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.Equal("same-person", on.Settings.AgentMessagingScope);
         Assert.NotNull(on.McpRegistration);
         Assert.True(File.Exists(Config));
+    }
+
+    string Ownership => Path.Combine(Path.GetDirectoryName(Config)!, "agent-bridge-mcp.json");
+    JsonNode? Slipgates() => JsonNode.Parse(File.ReadAllText(Config), documentOptions: new() { CommentHandling = JsonCommentHandling.Skip })!["mcpServers"]!["slipgates"];
+
+    [Fact]
+    public async Task Serve_start_registers_slipgates_once_messaging_is_on_and_Copilot_is_set_up()
+    {
+        PersonalConfig();
+        Assert.Null(setup.AutoRegisterMcp());
+        Assert.Null(Slipgates());
+        Assert.True((await Install(false)).Completed);
+        Assert.Null(Slipgates());
+
+        var line = setup.AutoRegisterMcp();
+
+        Assert.StartsWith($"[{StandaloneHooks.AutoMcpCode}] slipgates registered", line);
+        Assert.Equal(Source, (string?)Slipgates()!["command"]);
+        Assert.Contains("personal", File.ReadAllText(Config));
+        Assert.NotNull(setup.McpRegistration);
+        Assert.Null(setup.AutoRegisterMcp());
+    }
+
+    [Fact]
+    public async Task Serve_start_does_not_register_while_messaging_is_off_or_the_host_is_read_only()
+    {
+        PersonalConfig();
+        var original = File.ReadAllBytes(Config);
+        Assert.True((await Install(false)).Completed);
+        readOnly = "fixture read-only";
+        Assert.Null(setup.AutoRegisterMcp());
+        readOnly = null;
+        new AgentBridge.Host.Lite.LiteKill(Profile).Kill();
+        Assert.Null(setup.AutoRegisterMcp());
+        Assert.Equal(original, File.ReadAllBytes(Config));
+    }
+
+    [Theory]
+    [InlineData("{\"profile\":\"a\",\"profile\":\"b\",\"setupCompleted\":true}")]
+    [InlineData("{\"profile\":\"C:\\\\bad\\u0000\",\"setupCompleted\":true}")]
+    public void A_setup_record_that_cannot_be_validated_skips_registration_without_failing_serve(string record)
+    {
+        PersonalConfig();
+        var original = File.ReadAllBytes(Config);
+        File.WriteAllText(Path.Combine(Path.GetDirectoryName(Config)!, "agent-bridge-owner.json"), record);
+        Assert.Null(setup.AutoRegisterMcp());
+        Assert.Equal(original, File.ReadAllBytes(Config));
+    }
+
+    [Fact]
+    public async Task Serve_start_never_writes_over_a_foreign_slipgates_entry()
+    {
+        Assert.True((await Install(false)).Completed);
+        File.WriteAllText(Config, """{"mcpServers":{"slipgates":{"type":"local","command":"C:\\someone-else.exe","args":["mcp"],"tools":["*"]}}}""");
+        var original = File.ReadAllBytes(Config);
+
+        var line = setup.AutoRegisterMcp();
+
+        Assert.StartsWith($"[{StandaloneHooks.AutoMcpCode}] not registered: ", line);
+        Assert.Equal(original, File.ReadAllBytes(Config));
+        Assert.False(File.Exists(Ownership));
+    }
+
+    [Fact]
+    public async Task An_entry_the_person_removed_is_not_added_again_until_they_turn_messaging_on_themselves()
+    {
+        PersonalConfig();
+        Assert.True((await Install(false)).Completed);
+        Assert.NotNull(setup.AutoRegisterMcp());
+        PersonalConfig();
+        var removed = File.ReadAllBytes(Config);
+
+        Assert.Contains("not added again", setup.AutoRegisterMcp());
+        Assert.False(File.Exists(Ownership));
+        Assert.Contains("removed slipgates earlier", setup.AutoRegisterMcp());
+        Assert.Equal(removed, File.ReadAllBytes(Config));
+
+        Assert.NotNull(setup.MessagingMcp(true));
+        Assert.NotNull(Slipgates());
+        Assert.Null(setup.AutoRegisterMcp());
+    }
+
+    [Fact]
+    public async Task An_entry_removed_by_hand_stays_out_after_messaging_goes_off_and_on_again()
+    {
+        PersonalConfig();
+        Assert.True((await Install(false)).Completed);
+        Assert.NotNull(setup.AutoRegisterMcp());
+        PersonalConfig();
+        var control = Control();
+
+        await Scope(control, "off");
+        Assert.False(File.Exists(Ownership));
+        await Scope(control, "same-person");
+
+        Assert.Contains("removed slipgates earlier", setup.AutoRegisterMcp());
+        Assert.Null(Slipgates());
+    }
+
+    [Fact]
+    public async Task A_removal_from_a_config_with_a_byte_order_mark_is_still_the_persons_choice()
+    {
+        PersonalConfig();
+        Assert.True((await Install(false)).Completed);
+        Assert.NotNull(setup.AutoRegisterMcp());
+        PersonalConfig();
+        File.WriteAllBytes(Config, [0xef, 0xbb, 0xbf, .. File.ReadAllBytes(Config)]);
+
+        await Scope(Control(), "off");
+
+        Assert.True(File.Exists(Path.Combine(Profile, "mcp-optout.json")));
+    }
+
+    [Fact]
+    public async Task Another_profiles_ownership_record_never_writes_this_profiles_opt_out()
+    {
+        PersonalConfig();
+        Assert.True((await Install(false)).Completed);
+        File.WriteAllText(Ownership, JsonSerializer.Serialize(new { Profile = Path.Combine(root, "profiles", "other"), Entry = new { }, CreatedFile = false, CreatedMap = false }));
+
+        var line = setup.AutoRegisterMcp();
+
+        Assert.Null(line);
+        Assert.False(File.Exists(Path.Combine(Profile, "mcp-optout.json")));
+        Assert.Null(Slipgates());
+    }
+
+    [Fact]
+    public async Task A_malformed_mcpServers_map_is_not_read_as_a_removal()
+    {
+        Assert.True((await Install(false)).Completed);
+        Assert.NotNull(setup.AutoRegisterMcp());
+        File.WriteAllText(Config, """{"mcpServers":[]}""");
+
+        Assert.Null(setup.AutoRegisterMcp());
+        Assert.False(File.Exists(Path.Combine(Profile, "mcp-optout.json")));
+        Assert.True(File.Exists(Ownership));
+    }
+
+    [Fact]
+    public async Task Removing_Copilots_setup_keeps_slipgates_out_of_a_later_setup_without_the_MCP_tick()
+    {
+        PersonalConfig();
+        Assert.True((await Install()).Completed);
+        Assert.True((await setup.ApplyAsync(new("copilot", "remove"))).Completed);
+        Assert.True((await Install(false)).Completed);
+
+        Assert.Contains("removed slipgates earlier", setup.AutoRegisterMcp());
+        Assert.Null(Slipgates());
+
+        Assert.True((await Install()).Completed);
+        Assert.NotNull(Slipgates());
+        Assert.Null(setup.AutoRegisterMcp());
     }
 }

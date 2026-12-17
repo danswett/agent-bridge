@@ -22,6 +22,22 @@ public sealed class SessionsGateTests : IDisposable
         return cmd.ExecuteScalar();
     }
 
+    // #7788: ownership read by path, read-only, for a store Open refuses (another account's, or a schema it cannot take): it answers the row
+    // and writes nothing, a store from before the gate owns nothing, and a store that is not there throws (the caller fails closed).
+    [Fact]
+    public void A_store_is_read_for_a_sessions_row_by_path_read_only_without_opening_it()
+    {
+        using (var s = Open()) { Assert.Null(s.SetOwner("s1", InputOwner.Legacy, InputOwner.Inbox)); }
+        var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
+        Sql("PRAGMA user_version=99");
+        var written = File.GetLastWriteTimeUtc(file);
+        Assert.Equal((true, false), (InboxStore.HasSessionRow(file, "s1"), InboxStore.HasSessionRow(file, "s2")));
+        Assert.Equal((99L, written), ((long)Sql("PRAGMA user_version")!, File.GetLastWriteTimeUtc(file)));
+        Sql("PRAGMA user_version=4");
+        Assert.False(InboxStore.HasSessionRow(file, "s1"));
+        Assert.Throws<FileNotFoundException>(() => InboxStore.HasSessionRow(Path.Combine(root, "missing.db"), "s1"));
+    }
+
     [Fact]
     public void A_session_without_a_record_is_legacy_and_ownership_moves_only_from_what_was_read_and_survives_a_restart()
     {
@@ -70,6 +86,6 @@ public sealed class SessionsGateTests : IDisposable
             Assert.Equal((4L, 0L), ((long)Sql("PRAGMA user_version")!, (long)Sql("SELECT count(*) FROM sqlite_schema WHERE name = 'sessions'")!));
         }
         using var migrated = Open(limits);
-        Assert.Equal(((object)5L, InputOwner.Legacy), (migrated.Pragma("user_version"), migrated.OwnerOf("any")));
+        Assert.Equal(((object)6L, InputOwner.Legacy), (migrated.Pragma("user_version"), migrated.OwnerOf("any")));
     }
 }

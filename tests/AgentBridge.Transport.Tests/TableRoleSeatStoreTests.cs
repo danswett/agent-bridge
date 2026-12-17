@@ -69,7 +69,7 @@ public sealed class TableRoleSeatStoreTests
         table.Now -= TimeSpan.FromSeconds(30);
         Assert.Null((await store.ActiveHolderAsync(Account, SeatId(20))).Holder);
         Assert.Equal("stale", (await store.RenewAsync(Account, SeatId(20), 1, A, ActA)).Error);
-        Assert.Null((await store.KillAsync(Account, 1)).Error);
+        Assert.Null((await store.KillAsync(Account, "host-a", 1)).Error);
         Assert.Null((await store.UnkillAsync(Account)).Error);
         Assert.All((await store.ReadAsync(Account)).Seats!, s => Assert.Equal((2, null), (s.HolderEpoch, s.Holder)));
         await store.ReadAsync(Account);
@@ -117,17 +117,53 @@ public sealed class TableRoleSeatStoreTests
     {
         await Open();
         Assert.Null((await store.ClaimAsync(Account, Seat, 0, A, ActA, "host-a")).Error);
-        Assert.Null((await store.KillAsync(Account, 5)).Error);
+        Assert.Null((await store.KillAsync(Account, "host-a", 5)).Error);
         Assert.Null((await store.ActiveHolderAsync(Account, Seat)).Holder);
         Assert.Equal("killed", (await store.ClaimAsync(Account, Seat, 2, B, ActB, "host-b")).Error);
         Assert.Null((await store.UnkillAsync(Account)).Error);
         Assert.Null((await store.ClaimAsync(Account, Seat, 2, B, ActB, "host-b")).Error);
-        // A delayed retry of kill epoch 5 is a no-op; only a newer epoch kills again.
-        Assert.Null((await store.KillAsync(Account, 5)).Error);
+        // A delayed retry of host-a's kill epoch 5 is a no-op; only a newer epoch from host-a kills again.
+        Assert.Null((await store.KillAsync(Account, "host-a", 5)).Error);
         Assert.Equal(B, (await store.ActiveHolderAsync(Account, Seat)).Holder!.HolderSessionId);
-        Assert.Null((await store.KillAsync(Account, 6)).Error);
+        Assert.Null((await store.KillAsync(Account, "host-a", 6)).Error);
         Assert.Null((await store.ActiveHolderAsync(Account, Seat)).Holder);
         Assert.Equal(4, Assert.Single((await store.ReadAsync(Account)).Seats!).HolderEpoch);
+    }
+
+    // Kill epochs are host-local (LiteKill: that host's clock or its last epoch + 1), so another host's lower epoch is a new
+    // kill, not an old retry: it applies after an unkill, while each host's own retries stay no-ops.
+    [Fact]
+    public async Task Kill_epochs_are_ordered_per_host_so_a_new_kill_from_a_slower_clock_still_applies()
+    {
+        await Open();
+        Assert.Null((await store.KillAsync(Account, "host-a", 100)).Error);
+        Assert.Null((await store.UnkillAsync(Account)).Error);
+        Assert.Null((await store.ClaimAsync(Account, Seat, 0, B, ActB, "host-b")).Error);
+        Assert.Null((await store.KillAsync(Account, "host-b", 70)).Error);
+        Assert.Null((await store.ActiveHolderAsync(Account, Seat)).Holder);
+        Assert.Equal("killed", (await store.ClaimAsync(Account, Seat, 2, B, ActB, "host-b")).Error);
+        Assert.Null((await store.UnkillAsync(Account)).Error);
+        Assert.Null((await store.KillAsync(Account, "host-b", 70)).Error);
+        Assert.Null((await store.KillAsync(Account, "host-a", 100)).Error);
+        Assert.Null((await store.ClaimAsync(Account, Seat, 2, B, ActB, "host-b")).Error);
+        Assert.Equal("bad-request", (await store.KillAsync(Account, "", 1)).Error);
+    }
+
+    // Kill state that cannot be read is never taken as no kills (which would let an old kill apply again after an unkill).
+    [Theory]
+    [InlineData("""{"host-a":-1}""")]
+    [InlineData("")]
+    [InlineData("not json")]
+    [InlineData(5L)]
+    [InlineData(null)]
+    public async Task An_unreadable_kill_record_answers_unavailable(object? stored)
+    {
+        await Open();
+        Assert.Null((await store.KillAsync(Account, "host-a", 5)).Error);
+        var fence = table.Rows.Single(r => r.Key.Row == RoleSeatFence.FenceRow).Value;
+        if (stored is null) { fence.Remove("killEpochs"); } else { fence["killEpochs"] = stored; }
+        Assert.Equal("unavailable", (await store.KillAsync(Account, "host-a", 5)).Error);
+        Assert.Equal("unavailable", (await store.ReadAsync(Account)).Error);
     }
 
     [Fact]

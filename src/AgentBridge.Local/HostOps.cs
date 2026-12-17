@@ -40,6 +40,9 @@ public static class HostOps
     public const string WorkspaceRemove = "host.workspace.remove";
     // The person reads or replaces the role catalog, fleet.roles (#6862 N8b). Person-only, like the workspace ops.
     public const string FleetRoles = "host.fleet.roles";
+    // Phase 1 (#6382): the agent switches and role catalog on this machine, from the person in the local app (as manage.agents.set
+    // from another device): data { args, roles? }, args as that press's signed args.
+    public const string AgentSwitches = "host.agents.switches";
 
     public const string Status = "host.status";
     // Answers with the status, then sends a host.status event whenever it changes.
@@ -64,6 +67,12 @@ public static class HostOps
     // running or in its grace. Ordinary Stop waits until none is before stopping the host. For the app
     // alone, like every management op. An older host answers "unknown op": it runs no such probe.
     public const string ProbeHold = "host.probes.hold";
+    // The host's own newest crash records (#742), for the app to offer on its next launch. For the app alone, like every
+    // host.* op that is not a read; an older host answers "unknown op", and the app offers nothing.
+    public const string Crashes = "host.crashes";
+    // Roster performance and reliability counters (RosterStats; `agent-bridge-host roster stats`): counts, fixed codes and
+    // latencies only, so any local caller may read them.
+    public const string RosterStats = "host.roster.stats";
     // Update now's departure (#1159, docs/protocol/v1-update.md, Going, step 3): the app, its
     // download checked and its probe hold over, asks the host to leave for the press it carries.
     // The host takes #805's quiet lease as purpose Update, compares what is busy with what the
@@ -87,22 +96,34 @@ public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool Plann
     // The host's refusal while a delivery or typing outlasts its stop fence: the app's updater
     // keeps the install it was carrying and tries again, rather than failing it (#6493).
     public const string DeliveryBusy = "a delivery or typing is still in progress; the host was not stopped, try again later";
+
+    // An update's stop holds new deliveries at once and waits this long for those already admitted
+    // to finish typing and confirming (a Lite confirmation alone may take 60 s), rather than refusing
+    // after a planned stop's 15 s; ReplacementCall is how long the app waits for the host's answer.
+    public static readonly TimeSpan ReplacementFence = TimeSpan.FromSeconds(90);
+    public static readonly TimeSpan ReplacementCall = ReplacementFence + TimeSpan.FromSeconds(25);
 }
 
-// host.update.depart's request: the press (an Update now's request) the app is carrying.
-public sealed record UpdateDepartRequest(string Request);
+// host.update.depart's request: the press (an Update now's request) the app is carrying. KeepRunning (D3c, a slot install,
+// sent only while the activation setting is on): the same checks and lease as a departure, but nothing is announced,
+// committed or stopped; omitted when false, so the legacy request is unchanged.
+public sealed record UpdateDepartRequest(string Request, [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)] bool KeepRunning = false);
 
 // host.update.depart's answer: Committed (the host is fenced until it exits; Transition names the
 // departure), Waiting (Code is the waiting code: turn-running, question-waiting or unknown) or
-// Refused (Code says why, as UpdateCommandResult.Code). An unknown outcome reads as Refused.
+// Refused (Code says why, as UpdateCommandResult.Code), or Cleared (KeepRunning only: every check passed, the lease is let
+// go, nothing departed; the app installs without stopping the host). An unknown outcome reads as Refused.
 [UnknownAs(Refused)]
-public enum UpdateDepartOutcome { Committed, Waiting, Refused }
+public enum UpdateDepartOutcome { Committed, Waiting, Refused, Cleared }
 
 public sealed record UpdateDepartResult(UpdateDepartOutcome Outcome, string? Code = null, string? Transition = null);
 
 // host.probes.hold's answer. Busy: a probe whose process goes with the host is running or in its
 // grace; Why says which, for the app's log.
 public sealed record ProbeHoldResult(bool Busy, string? Why = null);
+
+// host.crashes' answer: each record exactly as JournalCodec writes it (closed fields, no text), newest first.
+public sealed record HostCrashesResult(IReadOnlyList<System.Text.Json.JsonElement> Records);
 
 // A device's press of Check or Install, waiting for this machine's app: carried in the host's
 // status, which the app follows, until the app says it has taken it (UpdateReport.Taken). By:
@@ -233,6 +254,8 @@ public sealed record HostStatus
     public string? PathWarning { get; init; }
     // Cross-machine sends held in the sender outbox (#6809): "Sender outbox: N held (X MB), M unreadable"; absent when empty or on older hosts.
     public string? SenderCustody { get; init; }
+    // An inbox store the host cannot open or read for input ownership (#7788); absent when every store reads, and on older hosts.
+    public string? InboxStore { get; init; }
     // The Dev Box keep-awake, absent when this machine is not a Dev Box.
     public DevBoxStatus? DevBox { get; init; }
     // Read-only setup evidence; absent on older hosts and until the first scan completes.

@@ -82,9 +82,10 @@ if ($PackOnly) {
     $hostFlags = @('--self-contained')
     if ($Release) { $hostFlags += '-p:AgentBridgeRelease=true' }
     Publish 'src/AgentBridge.Host/AgentBridge.Host.csproj' $hostFlags
-    Publish 'src/AgentBridge.HostLauncher/AgentBridge.HostLauncher.csproj' @('--self-contained')
+    Publish 'src/AgentBridge.HostLauncher/AgentBridge.HostLauncher.csproj' @('--self-contained', '-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true')
     Publish 'src/AgentBridge.Injector/AgentBridge.Injector.csproj' @()
     Publish 'src/AgentBridge.Hook/AgentBridge.Hook.csproj' @()
+    Publish 'src/AgentBridge.McpShim/AgentBridge.McpShim.csproj' @()
     Publish 'src/AgentBridge.App/AgentBridge.App.csproj' @()
 
     $commit = & git -C $root rev-parse HEAD
@@ -94,7 +95,7 @@ if ($PackOnly) {
 
 # The .pri carries the compiled XAML: without it the installed app fails at startup with
 # nothing but 0xC000027B (spike S3), while the build output runs fine.
-$required = 'AgentBridge.exe', 'AgentBridge.pri', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', $AppIconFile, $AppLogoFile
+$required = 'AgentBridge.exe', 'AgentBridge.pri', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', 'agent-bridge-mcp.exe', $AppIconFile, $AppLogoFile
 # The bundled fonts and their licences (Design/DesignKeys.cs FontFiles): the app names each font
 # by its file, so one left out would quietly fall back.
 $keys = Get-Content (Join-Path $root 'src' 'AgentBridge.App' 'Design' 'DesignKeys.cs') -Raw

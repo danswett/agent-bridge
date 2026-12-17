@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
 
@@ -33,12 +34,20 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // A probe (a route lookup, not an offer) asks the store without trimming it (#6335 review).
     internal Choice Choose(DeliveryQueueItem item, bool probe = false)
     {
-        var incarnation = new DoorbellTarget(item.Target, item.Process.Id, item.Process.StartedAt?.UtcTicks ?? 0);
-        var setting = mode(); var kind = agent(item.Target);
-        var route = MailboxRouting.Decide(setting, kind, Fleet(item.Target, setting, kind), Health, readers, incarnation, new(0, 1, 1, 1, item.Target)).Route;
+        var (route, incarnation, setting) = Decide(item);
         var sender = MailboxSenderClass.Name(MailboxSenderClass.Of(item.Sender));
         var code = route == MessageRoute.Refused || setting == MessageDeliverySettings.Off ? null : probe ? store.Fits(item, sender) : store.Shared(item, sender);
         return new(code is null ? route : MessageRoute.Refused, incarnation, code);
+    }
+
+    // The route alone, before the shared store's check: a store that refuses refuses the offer, and one that trims files it, either way unsized.
+    internal MessageRoute Route(DeliveryQueueItem item) => Decide(item).Route;
+
+    (MessageRoute Route, DoorbellTarget Incarnation, string Setting) Decide(DeliveryQueueItem item)
+    {
+        var incarnation = new DoorbellTarget(item.Target, item.Process.Id, item.Process.StartedAt?.UtcTicks ?? 0);
+        var setting = mode(); var kind = agent(item.Target);
+        return (MailboxRouting.Decide(setting, kind, Fleet(item.Target, setting, kind), Health, readers, incarnation, new(0, 1, 1, 1, item.Target)).Route, incarnation, setting);
     }
 
     // A ring whose keys are unconfirmed fences every typed handoff into that composer until it settles.
@@ -67,6 +76,33 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     readonly ConcurrentDictionary<string, (string Ring, DateTimeOffset Since)> clearSince = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, (string Ring, string Reason)> parkedBlockers = new(StringComparer.Ordinal);
 
+    // Mailbox-default PR2 (section 5): the live bound incarnation of a session the setting covers, on a healthy mailbox, with no proven reader.
+    internal DoorbellTarget? Unproven(string session)
+    {
+        if (Current?.Invoke(session) is not { } target || Health != MailboxHealth.Healthy || readers.Proven(target)) { return null; }
+        var setting = mode(); var kind = agent(session);
+        return MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Probe(session) is not null ? target : null;
+    }
+
+    // Landed: the probe was submitted, or its Enter may have landed. Left: its text may sit in the box without its Enter, so it stays
+    // owed and is submitted as the composer's own text next. Unfit: a fresh read shows it cannot fit this console. Cleared: a recovery
+    // cleared the composer's own probe words from the box. `fresh` false only submits or clears such a leftover probe. Each key also
+    // needs it still the session's.
+    internal enum ProbeKeys { None, Landed, Left, Unfit, Cleared }
+
+    internal ProbeKeys Probe(DoorbellTarget target, Func<bool> paste, Func<bool> enter, bool fresh = true)
+    {
+        bool Live() => Current?.Invoke(target.Session) == target;
+        if (Doorbell.Probe(target.Session) is not { } text) { return ProbeKeys.Unfit; }
+        return ringer.Probe(target.Session, text, () => paste() && Live(), () => enter() && Live(), fresh) switch
+        {
+            DoorbellKeys.Submitted or DoorbellKeys.Uncertain => ProbeKeys.Landed,
+            DoorbellKeys.Interrupted => ProbeKeys.Left,
+            DoorbellKeys.Cleared => ProbeKeys.Cleared,
+            _ => fresh && ringer.ProbeFits(target.Session, text) == false ? ProbeKeys.Unfit : ProbeKeys.None,
+        };
+    }
+
     // Called under dispatch admission and the scheduler's settings fence, before typed expiry or reservation.
     // True defers this pass after a TTL batch; the move must wait for another journal millisecond. The store's own
     // refusal decides it, not a fresh clock read, so a clock tick during expiry persistence cannot let typed expiry run.
@@ -92,7 +128,13 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         // A replacement incarnation is positive evidence the rung one ended: retire it without keys or its evidence.
         if (current is not null && current != rung)
         { clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _); return ringer.Check(rung, new(true, idle, empty, null, Time.GetUtcNow())); }
-        if (current is null && !ended) { clearSince.TryRemove(session, out _); return Parked("binding-unknown"); } // #6191: unknown breaks the window
+        // #6191: unknown breaks the window. Chief S54: but it holds the ring no longer than the park bound.
+        if (current is null && !ended)
+        {
+            clearSince.TryRemove(session, out _);
+            if (ringer.Unbound(rung) is var unbound and not "doorbell-parked") { parkedBlockers.TryRemove(session, out _); return unbound; }
+            return Parked("binding-unknown");
+        }
         var (target, seen) = (rung, Seen?.Invoke(rung));
         if (seen is { Text: { } text } s && ringer.Sighted(target, text, s.Position))
         { clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _); return "ring-settled"; }

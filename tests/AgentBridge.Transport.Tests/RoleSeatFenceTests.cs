@@ -26,12 +26,12 @@ public sealed class RoleSeatFenceTests
         var second = await fence.RunAsync("account-a", ["S~"], s =>
         {
             Assert.NotNull(s.Fence.ETag);
-            return new Decision<string>("two", [Put(s, "S~1", "b")], s.Fence with { Generation = s.Fence.Generation + 1, Killed = true, KillEpoch = 7 });
+            return new Decision<string>("two", [Put(s, "S~1", "b")], s.Fence with { Generation = s.Fence.Generation + 1, Killed = true, KillEpochs = s.Fence.KillEpochs.SetItem("host-a", 7) });
         });
         Assert.Equal(Status.Committed, second.Status);
         var read = await fence.RunAsync("account-a", ["S~"], s => new Decision<(Fence, string?)>((s.Fence, s.Rows["S~1"].GetString("value")), []));
         Assert.Equal(Status.ReadOnly, read.Status);
-        Assert.Equal((1L, true, 7L, "b"), (read.Result.Item1.Generation, read.Result.Item1.Killed, read.Result.Item1.KillEpoch, read.Result.Item2));
+        Assert.Equal((1L, true, 7L, "b"), (read.Result.Item1.Generation, read.Result.Item1.Killed, read.Result.Item1.KillEpochs["host-a"], read.Result.Item2));
     }
 
     [Fact]
@@ -80,6 +80,28 @@ public sealed class RoleSeatFenceTests
         Assert.Equal(table.Now, seen);
         table.Lost = true;
         Assert.Equal(Status.Unknown, (await fence.RunAsync("account-a", ["S~"], s => new Decision<int>(0, [Put(s, "S~1", "x")]))).Status);
+    }
+
+    // Azure.Core reports a network timeout as an OperationCanceledException nobody asked for (Eng, Dec 14; NATIVE R6). Once the
+    // transaction may have been sent it is unknown, before that unavailable; the seat and review stores answer it as such.
+    [Fact]
+    public async Task A_network_timeout_cancellation_is_unknown_once_sent_and_unavailable_before()
+    {
+        var fence = Fence();
+        table.BeforeSubmit = () => throw new TaskCanceledException("network timeout");
+        Assert.Equal(Status.Unknown, (await fence.RunAsync("account-a", ["S~"], s => new Decision<int>(0, [Put(s, "S~1", "x")]))).Status);
+
+        table.BeforeQuery = () => throw new TaskCanceledException("network timeout");
+        Assert.Equal(Status.Unavailable, (await fence.RunAsync("account-a", ["S~"], s => new Decision<int>(0, [Put(s, "S~1", "x")]))).Status);
+        table.BeforeQuery = null;
+
+        // The caller's own cancellation is not an outage: it still propagates.
+        using var cancelled = new CancellationTokenSource();
+        table.BeforeSubmit = () => { cancelled.Cancel(); throw new OperationCanceledException(cancelled.Token); };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fence.RunAsync("account-a", ["S~"], s => new Decision<int>(0, [Put(s, "S~1", "x")]), cancelled.Token));
+
+        table.BeforeSubmit = () => throw new TaskCanceledException("network timeout");
+        Assert.Equal("unknown", (await new TableRoleSeatStore(fence).OpenAsync("account-a", "11111111-1111-4111-8111-111111111111", "builder")).Error);
     }
 
     [Fact]
