@@ -31,6 +31,18 @@ type appConfig = {
   blobStorageName: string?
   @description('Storage account for this app\'s machine roster (modules/roster-store.bicep): globally unique, 3-24 lowercase letters and digits. Unset: the relay keeps the roster in memory, and a restart forgets every offline machine.')
   rosterStorageName: string?
+  @description('Serve role seats (roleSeatsV1) from a roleseats table in this app\'s roster storage account (needs rosterStorageName). Unset or false: no table, and the relay neither advertises nor answers seat messages.')
+  roleSeats: bool?
+  @description('Keep durable review records (reviewRecordsV1, docs/design/review-records.md) in a reviewrecords table in the roster storage account (needs roleSeats: the account kill is the seat fence). Unset or false: no table, and the relay neither advertises nor answers review messages.')
+  reviewRecords: bool?
+  @description('The vault holds github-webhook-secret (generated there by the SRE): the relay verifies GitHub App webhook deliveries with it (POST /v1/github/webhook; needs reviewRecords). Set only after the secret exists, or the revision cannot start.')
+  githubWebhook: bool?
+  @description('Relay:GitHubWebhook:Installations, "installationId:owner/name=accountId" entries separated by ";" (ids, no secret). Unset: every delivery is acknowledged and dropped.')
+  githubWebhookInstallations: string?
   @description('Name of a user-assigned identity that may only READ this app\'s feedback container (Storage Blob Data Reader, no condition). Unset: none. Staging only for now; docs/relay-deploy.md says how the inbox gets a token as it.')
   feedbackReaderIdentityName: string?
+  @description('True once this app\'s feedback retention policy is locked: the deploy no longer PUTs it (a locked policy refuses even an identical one). Unset: false, the template creates and keeps the policy (#7446).')
+  feedbackRetentionLocked: bool?
+  @description('Name of an existing assignment of the relay\'s create-only feedback role, to adopt instead of the template\'s computed name (#7446). Unset: the computed name.')
+  feedbackAccessName: string?
 }

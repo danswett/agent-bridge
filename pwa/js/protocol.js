@@ -8,7 +8,7 @@
 
 import { readAttention, readMachineSignIn } from './auth-state.js';
 import { marksExact } from './escaped.js';
-import { fieldAnswerReason, resultAnswerReason } from './answers.js';
+import { fieldAnswerReason, resultAnswerReason, INVISIBLE } from './answers.js';
 
 export const PROTOCOL_VERSION = 1;
 
@@ -21,6 +21,7 @@ export const Ops = Object.freeze({
   sessionAnswer: 'session.answer',
   sessionReply: 'session.reply',
   sessionStop: 'session.stop',
+  sessionTitle: 'session.title',
   sessionHistory: 'session.history',
   pushSubscribe: 'push.subscribe',
   pushUnsubscribe: 'push.unsubscribe',
@@ -46,7 +47,7 @@ export const Outcomes = Object.freeze(['delivered', 'unconfirmed', 'stale', 'bus
 const tolerant = (known, fallback) => (v) => (known.includes(v) ? v : fallback);
 export const readAgent = tolerant(['copilot', 'claude', 'codex'], 'unknown');
 // ending: the host is ending the session (session.stop).
-export const readStatus = tolerant(['working', 'waiting', 'idle', 'ending'], 'idle');
+export const readStatus = tolerant(['working', 'waiting', 'idle', 'ending', 'errored'], 'idle');
 export const readToolStatus = tolerant(['running', 'done', 'failed'], 'done');
 export const readQuestionKind = tolerant(['form', 'approval'], 'form');
 export const readFieldType = tolerant(['choice', 'multi', 'boolean', 'text', 'number'], 'text');
@@ -75,15 +76,45 @@ export const readStopOutcome = tolerant(StopOutcomes, 'failed');
 // Absent and null mean the same thing, so anything of the wrong type is treated as absent.
 const str = (v) => (typeof v === 'string' ? v : null);
 const optionId = (v) => (typeof v === 'string' && v.length > 0 && v.length <= 64 ? v : null);
+const displayTitle = (v) => (typeof v === 'string' && v.length > 0 && v.length <= 120
+  && [...v].some((c) => !INVISIBLE.test(c)) && [...v].every((c) => c === ' ' || !INVISIBLE.test(c)) ? v : null);
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const obj = (v) => (v !== null && typeof v === 'object' && !Array.isArray(v) ? v : null);
 
 export const NO_TIME = '0001-01-01T00:00:00.000Z';
 
+export function displayName(s) { return s.displayTitle || s.title || 'Untitled session'; }
+
+export function readTitleResult(raw) {
+  const r = obj(raw);
+  if (!r || !str(r.id) || (r.displayTitle !== null && !displayTitle(r.displayTitle))) { return null; }
+  return { id: r.id, displayTitle: r.displayTitle };
+}
+
+// What a conversation shows of a prompt (owner P1, Dec 12): its words, without the delivery headers the host types before each
+// message, as DeliveryEnvelope.ForDisplay does on Windows, case for case. Only a header the host could have written, its time
+// included, is dropped, and a header carried defused inside the words ("(ab:from=") too; one later in the text starts a new
+// paragraph, as a batch's messages are. Display only: nothing here attributes or verifies.
+// .NET's whitespace (char.IsWhiteSpace), not JavaScript's \s: U+0085 is one, U+FEFF is not, as ForDisplay reads them.
+const NET_SPACE = '\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000';
+const NET_TRIM = new RegExp(`^[${NET_SPACE}]+|[${NET_SPACE}]+$`, 'g');
+const DELIVERY_HEADER = new RegExp(String.raw`[${NET_SPACE}]*[[(]ab:from=(?:system|(?:owner|agent):[A-Za-z0-9%._~-]+(?: \([A-Za-z0-9 ._-]{1,48}\))?)\|id=[A-Za-z0-9_.-]+\|seq=[uq][1-9][0-9]*\|at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}\|pri=(?:urgent|normal|fyi)\|n=[0-9]+\] ?`, 'g');
+export function forDisplay(text) {
+  if (typeof text !== 'string' || !text.includes('ab:from=')) { return text; }
+  let shown = '';
+  let position = 0;
+  for (const m of text.matchAll(DELIVERY_HEADER)) {
+    shown += text.slice(position, m.index);
+    if (shown.length > 0 && !shown.endsWith('\n\n')) { shown += '\n\n'; }
+    position = m.index + m[0].length;
+  }
+  return position === 0 ? text : (shown + text.slice(position)).replace(NET_TRIM, '');
+}
+
 export function readPrompt(raw) {
   const p = obj(raw);
   if (!p || (p.from !== undefined && p.from !== null && typeof p.from !== 'string')) { return null; }
-  return { text: str(p.text) ?? '', truncated: p.truncated === true, from: readUserMessageFrom(p.from), label: str(p.label) };
+  return { text: forDisplay(str(p.text) ?? ''), truncated: p.truncated === true, from: readUserMessageFrom(p.from), label: str(p.label) };
 }
 
 // Shared by history pages and activity.notice without a protocol/history module cycle.
@@ -266,7 +297,7 @@ export function readActivity(raw) {
     reasoning: str(a.reasoning),
     currentTool: readTool(a.currentTool),
     history: Array.isArray(a.history) ? a.history.map(readTool).filter(Boolean) : null,
-    userMessage: str(a.userMessage),
+    userMessage: forDisplay(str(a.userMessage)),
     // Who sent it (person, schedule, agent or other), and a short label of the host's, such as
     // a schedule's number: an agent's text, shown only through prompt-origin.js (#489).
     userMessageFrom: readUserMessageFrom(a.userMessageFrom),
@@ -309,6 +340,7 @@ export function readSession(raw) {
     ...(s.finished == null ? {} : { finished: readSessionEvidence(s.finished, 'value', (v) => typeof v === 'boolean' ? v : null) }),
     agent: readAgent(s.agent),
     title: str(s.title),
+    displayTitle: displayTitle(s.displayTitle),
     cwd: str(s.cwd),
     repository: str(s.repository),
     branch: str(s.branch),
@@ -336,6 +368,8 @@ export function readSession(raw) {
     queueDeferral: obj(s.queueDeferral) ? {
       reason: str(s.queueDeferral.reason),
       draftBlocked: s.queueDeferral.draftBlocked === true,
+      laneError: ['composer-unverified', 'foreign-draft'].includes(s.queueDeferral.laneError) ? s.queueDeferral.laneError : null,
+      pendingCount: num(s.queueDeferral.pendingCount),
       since: str(s.queueDeferral.since),
       oldestPendingAt: str(s.queueDeferral.oldestPendingAt),
       oldestAgeSeconds: num(s.queueDeferral.oldestAgeSeconds),
@@ -396,6 +430,7 @@ export function readReplyAttachmentBinding(raw) {
 
 export function readReplyResult(raw) {
   const result = readAnswerResult(raw);
+  if (raw?.outcome === 'queued') { result.outcome = 'queued'; result.stage = null; }
   const bindings = Array.isArray(raw?.attachments) ? raw.attachments.map(readReplyAttachmentBinding) : null;
   return { ...result, ...(bindings && bindings.every(Boolean) ? { attachments: bindings } : {}) };
 }

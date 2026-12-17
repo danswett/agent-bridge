@@ -191,6 +191,17 @@ public sealed class AgentLimitsTests
     }
 
     [Fact]
+    public void A_pair_only_limiter_keeps_no_target_window_however_many_callers_share_a_target()
+    {
+        var limits = new AgentLimits(() => now, messagesPerPairPerMinute: 6, messagesPerTargetPerMinute: null);
+        for (var i = 0; i < 20; i++) { Assert.True(limits.CheckMessage($"o{i}", "t").Allowed); }
+        for (var i = 0; i < 6; i++) { Assert.True(limits.CheckMessage("a", "u").Allowed); }
+
+        Assert.False(limits.CheckMessage("a", "u").Allowed);
+        Assert.Equal(0, limits.TrackedTargets);
+    }
+
+    [Fact]
     public void A_clock_stepped_back_never_holds_a_window_for_longer_than_one_span()
     {
         var limits = Make();

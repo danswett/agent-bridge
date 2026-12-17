@@ -46,6 +46,8 @@ internal sealed class DeliveryTimeline
     readonly Lock gate = new();
     readonly List<DeliveryWatch> watches = [];
     public Func<Action<AnswerOutcome>?>? AuditPrepare { get; set; }
+    // Set before Settled, for an outcome whose own line was not logged (a long stale run's): its timings are not either.
+    public bool Quiet { get; set; }
     Action<AnswerOutcome>? auditTerminal;
     DeliveryWatch? sender;
     long? checkedAt, turn, injectStart, injectEnd, typed, recorded, confirmed, settled, sent;
@@ -123,6 +125,13 @@ internal sealed class DeliveryTimeline
     // Now, in ms after the request was received.
     public long Elapsed() => Now();
 
+    public DateTimeOffset ReceivedUtc => startUtc;
+
+    public (long? Slot, long? Typed, long? Confirmed) AttemptStages()
+    {
+        lock (gate) { return (turn, typed, confirmed); }
+    }
+
     // For a reply's confirmation line (#1025): when every key had gone, whether the session was
     // working then, and the agent's time on its record, each in ms after receipt.
     public (long? Typed, bool Working, long? Recorded) Stages()
@@ -182,6 +191,7 @@ internal sealed class DeliveryTimeline
         {
             if (written) { return; }
             written = true;
+            if (Quiet) { return; }
             var parts = new List<string>();
             void Add(string name, long? ms) { if (ms is { } v) { parts.Add(FormattableString.Invariant($"{name} {v}")); } }
             Add("checked", checkedAt);

@@ -534,11 +534,21 @@ body[data-signed-in="false"] .content { padding-bottom: max(var(--ab-space-6), v
 .machine-update-line > span:last-child { min-width: 0; }
 .machine-update-line > .glyph { flex-shrink: 0; align-self: start; margin-top: 2px; }
 .machine-diagnose-hint { margin: 0; }
+/* Agents on every host (Phase 1, #6382): the switches, the Chief's role and one button, then each machine's answer. */
+.agent-switches { margin-top: var(--ab-space-4); display: grid; gap: var(--ab-space-2); max-width: 640px; }
+.agent-switches-title { margin: 0; }
+.agent-switches-form { display: grid; gap: var(--ab-space-2); justify-items: start; }
+.agent-switches-boxes { display: grid; gap: var(--ab-space-1); }
+.agent-switch-role { min-width: 12em; }
+.agent-switch-roles { width: 100%; box-sizing: border-box; }
+.agent-switches-error { margin: 0; color: var(--ab-danger-text); }
+.agent-switches-results { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--ab-space-1); }
+.agent-switches-row { overflow-wrap: anywhere; }
 .machine-actions { display: flex; flex-wrap: wrap; gap: var(--ab-space-2); margin-top: var(--ab-space-2); }
 .machine-update-actions { align-items: center; }
 .machine-update > .machine-actions:first-child, .machine-more > .machine-actions:first-child { margin-top: 0; }
 .machine-error { margin: 0; color: var(--ab-danger-text); font-size: var(--type-meta); line-height: var(--type-meta-line); }
-.machine > .machine-error { padding: var(--ab-space-2) var(--ab-space-3) var(--ab-space-3) calc(var(--ab-space-3) + 20px + var(--ab-space-3)); }
+.machine > .machine-error, .machine-tile > .machine-error { padding: var(--ab-space-2) var(--ab-space-3) var(--ab-space-3) calc(var(--ab-space-3) + 20px + var(--ab-space-3)); }
 .machine-forget.armed { color: var(--ab-danger-text); border-color: currentColor; }
 /* Check for updates, for every machine at once: the same button, in the same column. */
 .machine-updates { list-style: none; padding: var(--ab-space-1) 0 0 calc(1px + var(--ab-space-3) + 20px + var(--ab-space-3)); }
@@ -548,8 +558,10 @@ body[data-signed-in="false"] .content { padding-bottom: max(var(--ab-space-6), v
 
 /* The tile (#1147): the same sections in the same order on every width. */
 .machine-summary { margin: 0 0 var(--ab-space-3); color: var(--ab-text2); font-size: var(--type-meta); line-height: var(--type-meta-line); }
-.machine-tile { display: grid; gap: var(--ab-space-2); padding: 0 var(--ab-space-3) var(--ab-space-3) calc(var(--ab-space-3) + 20px + var(--ab-space-3)); }
-.machine-tile > p, .tile-actions-note, .tile-health { margin: 0; font-size: var(--type-meta); line-height: var(--type-meta-line); color: var(--ab-text2); }
+/* The Header is the tile's first section; the others sit in its text column. */
+.machine-tile { border-radius: inherit; }
+.tile-body { display: grid; gap: var(--ab-space-2); padding: 0 var(--ab-space-3) var(--ab-space-3) calc(var(--ab-space-3) + 20px + var(--ab-space-3)); }
+.tile-body > p, .tile-actions-note, .tile-health { margin: 0; font-size: var(--type-meta); line-height: var(--type-meta-line); color: var(--ab-text2); }
 .tile-measured { min-height: var(--type-meta-line); }
 .tile-health-icon { margin-inline-end: var(--ab-space-2); }
 .tile-label { font-weight: 400; color: var(--ab-text2); }
@@ -562,6 +574,12 @@ body[data-signed-in="false"] .content { padding-bottom: max(var(--ab-space-6), v
 .tile-running-toggle[aria-expanded="true"] .icon { transform: rotate(90deg); }
 .tile-running-list { list-style: none; margin: 0 0 var(--ab-space-2); padding: 0; overflow-wrap: anywhere; font-size: var(--type-meta); line-height: var(--type-meta-line); }
 .tile-running-list > li + li { margin-block-start: var(--ab-space-2); }
+.tile-running-row { display: grid; min-width: 0; }
+.tile-running-head { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: var(--ab-space-2); color: var(--ab-text); }
+.tile-running-title { min-width: 0; }
+.tile-running-state, .tile-running-detail { color: var(--ab-text2); }
+.tile-running-state.needs { color: var(--ab-text); font-weight: 600; }
+.tile-running-all { margin-block-end: var(--ab-space-2); }
 .tile-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--ab-space-2); }
 .tile-actions-note { grid-column: 1 / -1; }
 .tile-actions .button { min-width: 0; min-height: var(--tap); padding: var(--ab-space-2); white-space: normal; }
@@ -1000,8 +1018,8 @@ html[data-touch-only-keys]:not([data-keyboard-seen]) .row-menu-key { display: no
 }
 
 /* ---- a session's row (ui.md §6.1) ----
-   Two lines: the glyph on line 1, the title, at most two facts under it, and the age or the new
-   activity dot at the trailing edge. A grid item is min-width:auto, so a long unbroken title or
+   The glyph on line 1, the title, status and location under it, an optional queued-work line,
+   and the age or new activity dot at the trailing edge. A grid item is min-width:auto, so a long unbroken title or
    path would otherwise make the row wider than the screen. */
 .session { position: relative; min-width: 0; border-radius: var(--ab-radius-control); }
 .row-main {
@@ -1017,7 +1035,7 @@ html[data-touch-only-keys]:not([data-keyboard-seen]) .row-menu-key { display: no
 .row-title { min-width: 0; font-size: var(--type-row); line-height: var(--type-row-line); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session.unread .row-title { font-weight: 600; }
 /* Line 2: one line, cut short at its end; a separator never starts it. */
-.row-facts {
+.row-facts, .row-queue {
   min-width: 0; color: var(--ab-text2); font-size: var(--type-meta); line-height: var(--type-meta-line);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
@@ -1426,6 +1444,14 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
   border: 0; background: none; color: var(--ab-text); font: inherit; font-size: var(--type-meta); line-height: var(--type-meta-line); cursor: pointer;
 }
 @media (pointer: coarse) and (not (any-pointer: fine)) { .prompt-toggle { min-height: var(--tap); } }
+/* Automatic turn headers share one line; only their prompt folds, never the reply beneath it. */
+.prompt-origin:is([data-from="schedule"], [data-from="notification"]) {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--ab-space-2); align-items: center;
+}
+.prompt-origin:is([data-from="schedule"], [data-from="notification"]) > .prompt-label { grid-column: 1; grid-row: 1; min-width: 0; }
+.prompt-origin:is([data-from="schedule"], [data-from="notification"]) > .prompt-toggle { grid-column: 2; grid-row: 1; margin-top: 0; }
+.prompt-origin:is([data-from="schedule"], [data-from="notification"]) > .prompt-preview { grid-column: 1 / -1; grid-row: 2; }
+.prompt-origin:is([data-from="schedule"], [data-from="notification"]) > .prompt-full { grid-column: 1 / -1; grid-row: 3; min-width: 0; }
 /* Disclosure (ui.md §5.3): the chevron turns, and what opens settles in a nudge down while its space
    opens at once; closing is at once. The tokens are 0 under reduced motion, so it is instant. */
 .prompt-chevron { color: var(--ab-text2); transition: transform var(--ab-motion-disclosure-exit-duration) var(--ab-motion-disclosure-exit-ease); }
@@ -1614,8 +1640,9 @@ summary {
 .md-copy-buffer { position: fixed; top: 0; left: -9999px; width: 1px; height: 1px; padding: 0; border: 0; font-size: 16px; }
 .md blockquote { border-left: 3px solid var(--ab-stroke2); padding-left: 10px; color: var(--ab-text2); margin-left: 0; }
 .md hr { border: 0; border-top: 1px solid var(--ab-stroke2); }
-.md-table { overflow-x: auto; }
-.md table { border-collapse: collapse; font-size: .9rem; }
+.md-table { max-width: 100%; overflow-x: auto; }
+.md-table:focus-visible:not([data-focus-quiet]) { outline: 2px solid var(--ab-bridge); outline-offset: -2px; }
+.md table { width: max-content; border-collapse: collapse; font-size: .9rem; }
 .md th, .md td { border: 1px solid var(--ab-stroke2); padding: 4px 8px; text-align: left; vertical-align: top; }
 .md .al-c { text-align: center; }
 .md .al-r { text-align: right; }

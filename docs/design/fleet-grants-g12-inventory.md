@@ -114,7 +114,8 @@ These stay. A deletion PR that touches one is wrong.
 - **Person gates.** Every phone and person-device approval, the roster and signer gates, and
   person-required confirmations. No row removes or bypasses one.
 - **Messaging.** `reply-session.ps1`, its HA fallback, lookup scripts and the outbox are
-  separate umbrella slices (fleet-grants.md, "Do not remove `reply-session`...").
+  separate umbrella slices (fleet-grants.md, "Do not remove `reply-session`..."). The native host has
+  no sender outbox to replace the outbox scripts ([native-outbox-status.md](native-outbox-status.md)).
 - **MCP `get_launch_options`.** `mcp/src/server.mjs` maps it to the host's own
   `sessions.launch` operation, not an HA entity. It stays; a deletion PR verifies this
   before touching `mcp/`.

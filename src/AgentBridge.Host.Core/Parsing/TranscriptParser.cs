@@ -51,10 +51,11 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         if (doc is { RootElement.ValueKind: JsonValueKind.Object } d)
         {
             _line = line;
+            _lineAt = Json.Time(d.RootElement, "timestamp");
             try { Count(d.RootElement); }
             // A backstop: text that still can't be read costs this record, never the session.
             catch (InvalidOperationException) { Unreadable(line.Span); }
-            finally { _line = default; }
+            finally { _line = default; _lineAt = null; }
         }
         else { Unreadable(line.Span); }
     }
@@ -62,10 +63,16 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     // The line being read, for the id of a turn its record starts (TurnIds): history gives the
     // turn the same id from the same bytes.
     ReadOnlyMemory<byte> _line;
+    // And its own time, for when that turn started.
+    DateTimeOffset? _lineAt;
 
     // The id of the turn the record being read starts, for activity.turn.
     protected string? RecordId => _line.IsEmpty ? null : Conversation.TurnIds.Of(_line.Span);
-    protected void TurnStarts() => S.TurnId = RecordId;
+    protected void TurnStarts()
+    {
+        S.TurnId = RecordId;
+        S.TurnStartedAt = S.TurnId is null ? null : _lineAt;
+    }
 
     // What a record that may start a turn carries (Conversation.TurnMarks); null for an agent
     // without history.
@@ -80,7 +87,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         if (MayStartTurn(line)) { UnreadableTurn(); }
     }
 
-    protected virtual void UnreadableTurn() => S.TurnId = null;
+    protected virtual void UnreadableTurn() => (S.TurnId, S.TurnStartedAt) = (null, null);
 
     // A line longer than the tail reads, of which only its start was seen: as history decides
     // (HistoryReader.Examine), by that start alone.
@@ -91,7 +98,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         LoseProvenance();
         // The latest turn may have begun in the bytes never read: its id is not known, and the
         // last one the skim saw is not it.
-        S.TurnId = null;
+        (S.TurnId, S.TurnStartedAt) = (null, null);
         Skipped();
     }
 
@@ -120,6 +127,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         // usage records and model internals are a fifth of a Copilot transcript, and
         // counting them sent an upsert for every one.
         _line = line;
+        _lineAt = at;
         bool visible;
         try { visible = Apply(d.RootElement, at); }
         catch (InvalidOperationException)
@@ -129,7 +137,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
             Unreadable(line.Span);
             visible = true;
         }
-        finally { _line = default; }
+        finally { _line = default; _lineAt = null; }
         S.Observe(at, before, visible);
         if (_mainText is { } text)
         {

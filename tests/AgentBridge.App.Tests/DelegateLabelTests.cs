@@ -176,6 +176,41 @@ public class DelegateLabelTests
         Assert.EndsWith("😀…", emoji, StringComparison.Ordinal);
     }
 
+    // #6831: the app hung on the UI thread renaming the same delegates for every status property an
+    // upsert redrew. A name shown again is the label worked out the first time, and reads the same.
+    [Theory]
+    [InlineData(null, "Delegate 3a91c0de")]
+    [InlineData("", "Delegate 3a91c0de")]
+    [InlineData("   ", "Delegate 3a91c0de")]
+    [InlineData("Read logs", "Read logs")]
+    [InlineData("  Read \u2800 logs ", "Read logs")]
+    [InlineData("main agent", "Delegate “main agent”")]
+    [InlineData("MAIN AGENT", "Delegate “MAIN AGENT”")]
+    [InlineData("Maintain agents list", "Maintain agents list")]
+    public void A_name_shown_again_is_the_label_worked_out_the_first_time(string? name, string shown)
+    {
+        var first = DelegateLabel.For(name, Id);
+        Assert.Equal(shown, first);
+        Assert.Same(first, DelegateLabel.For(name, Id));
+    }
+
+    [Fact]
+    public void A_name_under_another_id_or_in_another_case_and_names_past_what_is_kept_each_get_their_own_label()
+    {
+        Assert.Equal("Delegate 3a91c0de", DelegateLabel.For(null, Id));
+        Assert.Equal("Delegate other", DelegateLabel.For(null, "other"));
+        Assert.Equal("Delegate “MAIN agent”", DelegateLabel.For("MAIN agent", Id));
+        Assert.Equal("Delegate “Main agent”", DelegateLabel.For("Main agent", Id));
+        for (var round = 0; round < 2; round++)
+        {
+            for (var i = 0; i < 1000; i++)
+            {
+                Assert.Equal($"Task {i}", DelegateLabel.For($"Task {i}", Id));
+                Assert.Equal($"Delegate “Main agent {i}”", DelegateLabel.For($"Main agent {i}", Id));
+            }
+        }
+    }
+
     [Theory]
     [InlineData(Id, Id)]
     [InlineData("agent-1", "agent-1")]

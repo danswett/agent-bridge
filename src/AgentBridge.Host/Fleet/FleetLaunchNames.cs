@@ -30,6 +30,7 @@ public sealed class FleetLaunchNames
         this.log = log;
         this.launcher = launcher;
         config = Path.Combine(folder, HostSettings.FileName);
+        launcher.RequestObserved += Bind;
         launcher.RequestRegistered += Bind;
         launcher.RequestFailed += key => { lock (gate) { pending.Remove(key); } };
     }
@@ -44,7 +45,9 @@ public sealed class FleetLaunchNames
         var claim = new Claim(name, peer, source.Snapshot().Select(s => s.Id).ToHashSet(StringComparer.Ordinal));
         lock (gate)
         {
-            if (pending.Values.Any(c => c.Name == name) || source.Snapshot().Any(s => names.Get(s.Id) == name))
+            // A live session published under a title a person gave it holds that name too.
+            if (pending.Values.Any(c => c.Name == name) || names.Find(source, name).Count > 0
+                || source.Snapshot().Any(s => FleetNames.Published(names.Get(s.Id), s.NamedTitle) == name))
             {
                 return new(LaunchOutcome.Refused, "fleetName is already held by a live or starting session");
             }
@@ -63,7 +66,7 @@ public sealed class FleetLaunchNames
             {
                 log("fleet name launch: account registry unreadable; checking local live names only");
             }
-            if (machines.Any(m => m.Online && m.Sessions.Any(s => s.Name == name)))
+            if (machines.Any(m => m.Online && FleetSessionIndex.FindName(m.Sessions, name).Any(s => s.Name == name)))
             {
                 return new(LaunchOutcome.Refused, "fleetName is already held by a live account session");
             }

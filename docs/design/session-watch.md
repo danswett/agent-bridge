@@ -5,7 +5,7 @@ Part of the fleet-tools-into-Slipgates work (#1232, #1238). Cites
 (rule 5: "anything on a timer is a candidate to be run by the host"; security section: closed refusal codes, role limits in the host) and
 [fleet-tools-migration-plan.md](https://github.com/danswett/slipgates-fleet/blob/main/docs/fleet-tools-migration-plan.md)
 (no HA fallback, one opt-in flag per tool, a cutover step, no tokens in moved tools).
-**Status: design only.** No code, setting or script changes with this note.
+**Status: S1 (R1 only) runs in the host.** When `sessionWatch.enabled` and push are on, a 60-second loop notifies the person about prompts waiting at least 5 minutes, with the existing dedupe and episode caps. It reads the roster only. R2-R5, owner-agent delivery, the owner record and the remaining persistence/cutover work below are not activated by S1.
 
 The later [session supervisor proposal](session-supervisor.md) places this
 notification-only work alongside role lifecycle policies, with the dry-run
@@ -42,6 +42,25 @@ The session id is known only at `SessionStarted`, so S1b plumbs the principal fr
 removed 7 days after the session ends. A script or person launcher (the dispatcher, the app) leaves no agent owner: person only.
 If the record is missing (hand-started session, older launch, unreadable file) the session has **no owner**: R2 and R3 do not fire for it,
 and R1, R4 and R5 go to the person only. The watch never guesses an owner.
+`OwnerRecordStore` supplies the bounded, device-key-MAC reader/writer and explicit
+`Ended`/`Prune` retention operations. `LaunchServiceOptions.RecordOwner` receives the
+authenticated principal and process-start time once registration identifies the session,
+before `SessionStarted` listeners run. Phase 1 has no grant admission: the stored grant
+id is nullable and is never inferred from request content. Resuming the same session
+id replaces its previous agent owner, launch time and grant, clearing any previous
+end time. A resume without an authenticated agent launcher (person, script or
+host-internal restore/recovery) removes the previous owner record instead: the new
+run never inherits old ownership or an old end time.
+`Read` and `Ended` require the actual process-start timestamp from trusted discovery,
+not a timestamp copied from the owner file. They accept only that exact incarnation,
+so a failed clear/replacement cannot make a previous run authoritative, even after
+reopening the store. A caller without that trusted timestamp has no owner to use.
+The writer uses discovery's session-process start when available (including handoffs),
+otherwise the starter's timestamp; reads never relax the equality check.
+This slice does not wire the new store, end observations or pruning in `Program.cs`, replace the legacy
+`LaunchOwnerLog`, or enable owner-directed notices.
+An observation without an owner record discards R3 tracking, even while the session is live. Restoring the record alone does not
+re-arm R3: the watch must see the session live with an owner again. Any live observation ends its previous missing episode.
 
 ## The five rules
 
@@ -91,6 +110,9 @@ no agent's grant.
 existing `NoticeKind` in the `NeedsYou` notification class with watch text instead of a new wire enum (`Protocol/Push.cs`, a sensitive path);
 S2 names the exact kind and class pair, and old clients need no change. The existing question notice (2 s) and 15 min reminder stay;
 R1 adds the "waiting 5+ min" escalation and replaces neither. Person notices are on by default.
+The R1 outbox retains each session id, question id and `StatusSince`. Before each send (including reconnects, rate-limit waits and retries),
+it re-reads discovery and rebuilds the digest with only the same, still-waiting prompt episodes. An empty digest or held discovery is
+dropped, even if subsequent watch passes were quiet. The separate "Session watch stopped" notice is not tied to a prompt.
 
 **Owner agent:** `AgentLiteSender` needs a live session or script credential, and a receiver refuses a launcher it did not launch
 (`notReplyTarget`). So there is **no new "host principal" kind** (that would change the signed envelope, a protocol and owner

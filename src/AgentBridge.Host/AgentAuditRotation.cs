@@ -52,6 +52,7 @@ public sealed partial class AgentAuditLog
                 if (File.Exists(Path.Combine(profile, Fleet.Grants.GrantStore.FileName)) || !complete || retained > 0
                     || rows.Any(r => r.Action.StartsWith("grant.", StringComparison.OrdinalIgnoreCase)) || !HasHeads(folder) && rows.Any(r => r.Gate is not null))
                 { return "grant history cannot be proved absent; rotating could hide it"; }
+                if (Streams.Any(launch => Files(folder, launch).SelectMany(File.ReadLines).Any(raw => BatchRow(JsonSerializer.Deserialize<JsonElement>(raw, Json))))) { return "batch replay history cannot be retired before its rebind is implemented"; }
                 if (rows.LastOrDefault(row => row.Action == "fleet.role.accounting") is { } binding
                     && (binding.Gate is not null || binding.Target is not { Length: 64 } digest || !digest.All(char.IsAsciiHexDigit)))
                 { return "the role accounting binding is invalid"; }
@@ -72,6 +73,7 @@ public sealed partial class AgentAuditLog
         { log($"agent audit rotation resume refused: {e.GetType().Name}"); return false; } }
     void Resume(string folder, P256KeyPair? key = null)
     {
+        FinishCompaction(folder);
         if (!File.Exists(JournalFile(folder))) { return; }
         var record = JsonSerializer.Deserialize<RotationRecord>(File.ReadAllBytes(JournalFile(folder)), Strict);
         if ((key ?? DeviceKey) is not { } k || Verified(k, record) is not { } r) { throw new IOException("a pending audit rotation cannot be verified"); }
@@ -156,7 +158,7 @@ public sealed partial class AgentAuditLog
     }
     static string? FirstLine(string file)
     {
-        using var input = File.OpenRead(file);
+        using var input = OpenRead(file);
         var buffer = new byte[16384];
         var n = input.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
         var end = Array.IndexOf(buffer, (byte)'\n', 0, n);

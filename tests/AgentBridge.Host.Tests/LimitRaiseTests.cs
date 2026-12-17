@@ -182,7 +182,7 @@ public sealed class LimitRaiseTests : IDisposable
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
         var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
         // At the start of a line, so a call that is commented out does not count.
-        Assert.Matches(@"(?m)^\s*_ = LimitRaise\.WatchAsync\(identity\.Folder, LimitRaise\.ReadEvery, TimeProvider\.System, agentAudit, Log, stop\.Token\);", program);
+        Assert.Matches(@"(?m)^\s*_ = LimitRaise\.WatchAsync\(identity\.Folder, LimitRaise\.ReadEvery, hostMeter\.Time\.For\(""LimitRaise""\), agentAudit, Log, stop\.Token\);", program);
         Assert.Matches(@"(?m)^\s*FleetAdmission = \(\) => serveFolder is null \? null : LimitRaise\.Admission\(serveFolder, DateTimeOffset\.UtcNow, audit\),", program);
         Assert.Equal(TimeSpan.FromMinutes(1), LimitRaise.ReadEvery);
     }

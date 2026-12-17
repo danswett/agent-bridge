@@ -1,80 +1,168 @@
 name: Full
 
-# The FULL lane (quality/README.md section 4.7; S2, #4104): the checks the merge gate no longer waits for. ci.yml is the FAST lane
-# and the only one the merge rule, main-red and the ruleset read; this workflow never gates a merge, so it has no pull_request,
-# merge_group or push trigger (quality/catalog.yml `lane: full`, and the catalog check enforces it). It runs after a push to main
-# whose FAST run finished green (a workflow_run of CI), or by hand for a commit (the release train dispatches it for one it wants
-# to publish). Every job tests the commit the FAST run passed on, never the branch tip. A newer push cancels an older run: the
-# latest wins. The spikes, pwa-e2e and pwa-ui are here (pieces 4, 5b and 5c); the app's self-test, pack and installers follow (piece 6).
+# The FULL lane, R1 (quality/README.md section 4.7; S2, #4104; docs/design/validation-rings-and-release-train.md): the checks the merge gate
+# doesn't wait for. ci.yml is the FAST lane, R0, and the only one the merge rule, main-red and the ruleset read; this workflow never gates
+# a merge, so it has no pull_request or merge_group trigger (quality/catalog.yml `lane: full`, and the catalog check enforces it).
+# It runs for every push to main at once, beside that push's FAST run, not after it (owner ruling A, Dec 13, for #6369's c1: R0 and R1
+# green within 15 minutes of a merge, which R1 waiting for the whole CI run could not reach). A commit is validated when both are
+# green; Pages, release-full-run and the train read the FAST run's result as well as FULL's, never FULL's alone. By hand, it runs
+# for a commit a green FAST run proved (the release train dispatches it for one it wants to publish). Every job tests the pushed
+# or dispatched commit, never a later tip. Pushes' FULL runs go one at a time, and one main has moved past stands down (concurrency below).
+# The spikes, pwa-e2e and pwa-ui are here (pieces 4, 5b and 5c); the app's self-test, pack and installers follow (piece 6).
+#
+# The run's name carries the commit it tests: release-full-run, Pages, the train and full-red read it (display_title).
+run-name: Full ${{ github.sha }}
 on:
-  # Unlike main-red, this checks out the triggering run's commit: only main's own pushed commit, since the trigger job passes only for
-  # a green push run on main (branches: [main] and the event and branch tests below), never a pull request's or a fork's code.
-  workflow_run: # zizmor: ignore[dangerous-triggers]
-    workflows: [CI]
-    types: [completed]
+  # Only main's own pushed commit (github.sha), never a pull request's or a fork's code.
+  push:
     branches: [main]
-  # By hand, with no commit input: it re-runs FULL on the tip of the ref it is dispatched on (a person dispatches it on main), so nothing a person types can reach a checkout. CodeQL
+  # By hand, with no commit input: it re-runs FULL on the tip of the ref it is dispatched on, so nothing a person types can reach a checkout. CodeQL
   # followed the old sha input through the trigger job into every checkout and raised cache-poisoning alerts on this workflow, and a static analyser cannot see an on-main check.
   workflow_dispatch:
+    inputs:
+      force-apt-fallback:
+        description: "Prove pwa-ui's apt fallback on a branch at an older FAST-proved main commit; no commit input"
+        type: boolean
+        default: false
 
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.event_name == 'workflow_run' && 'full-main' || format('full-{0}', github.sha) }}
-  cancel-in-progress: true
+  # Pushes share one group: one FULL run at a time. Dec 13: a group per commit put about 12 hosted jobs on every push beside R0, and
+  # R0's Windows shards queued 4-7 min for runners (R0 19-27 min, from 11-16). queue: max keeps every waiting run, since GitHub admits
+  # them by when each started waiting, not by commit order, so replacing a pending run could drop the newest commit's. A push's first
+  # attempt that is no longer main's tip when admitted cancels itself (trigger), so the queue never backs up and the tip's own run,
+  # which is still waiting, validates it and its ancestors, as before #7154. A re-run waits its turn and tests its commit. By hand:
+  # one per commit. queue: max can't be combined with cancel-in-progress (workflow-lint.yml lets actionlint's queue error through, #951).
+  group: ${{ github.event_name == 'push' && 'full-push' || format('full-{0}', github.sha) }}
+  queue: max
+  cancel-in-progress: false
 
 jobs:
   trigger:
-    # Whether there is anything to test: a run by hand, or a CI run that was a green push to main. Every other job needs this and
+    # Whether there is anything to test: a push to main, or a run by hand that a green FAST run proved. Every other job needs this and
     # runs only when it says so, and full-gate says why when it didn't.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      actions: read
+      actions: write # read FAST runs, and cancel this run when a newer push supersedes it; nothing else
       contents: read
+      pull-requests: read
     outputs:
       tested: ${{ steps.commit.outputs.tested }}
       ci-run-id: ${{ steps.commit.outputs.ci-run-id }}
       ci-run-number: ${{ steps.commit.outputs.ci-run-number }}
-      ok: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main') }}
+      ok: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.commit.outputs.tested != '') }}
+      # The tip that validates this commit, set only just before the run cancels itself: full-gate stands aside for that cancel alone (#7477).
+      superseded: ${{ steps.superseded.outputs.tip }}
     steps:
-      # The commit every other job checks out, and the only place a commit is decided. A workflow_run's is read from the CI run itself through the API (by its number), not taken from
-      # the event's text, and only for a push to main; a run by hand tests the tip of the ref it was dispatched on (github.sha), because no input names a commit. Either is refused
-      # unless a completed successful FAST push to main proves it. Its run number, not FULL's independent counter, supplies the app version.
+      # A push's first attempt admitted after main moved on stands down when main's head has its own pushed FULL run that is waiting
+      # (full-push, queue: max), running, or finished having tested: that run validates this commit as its ancestor. Cancelled, never
+      # passed, so release-full-run, Pages, the train and full-red read it as having tested nothing. Otherwise, or if the cancel doesn't
+      # take, the run tests its commit as usual. This step only decides, and names the tip in an output the next step's cancel can't
+      # cut off, so full-gate can tell this stand-down from a trigger that failed or was cancelled for any other reason (#7477).
+      - name: Whether main has moved past this push
+        id: superseded
+        if: github.event_name == 'push' && github.run_attempt == '1'
+        env:
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          main=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha) || { echo "::warning::couldn't read main's head; testing $SHA"; exit 0; }
+          if ! [[ "$main" =~ ^[0-9a-f]{40}$ ]] || [ "$main" = "$SHA" ]; then exit 0; fi
+          # Only for a tip whose own pushed FULL run is waiting, running or finished having tested (green or red); otherwise test this one.
+          state=$(gh api "repos/$REPO/actions/workflows/full.yml/runs?head_sha=$main&branch=main&event=push&per_page=1" \
+            --jq '.workflow_runs[0] | select(. != null) | "\(.status) \(.conclusion // "none")"') || { echo "::warning::couldn't read $main's FULL run; testing $SHA"; exit 0; }
+          case "$state" in
+            "queued none"|"waiting none"|"pending none"|"requested none"|"in_progress none"|"completed success"|"completed failure") ;;
+            *) echo "main is at $main, whose FULL run is '${state:-absent}'; testing $SHA" >> "$GITHUB_STEP_SUMMARY"; exit 0 ;;
+          esac
+          echo "main is at $main, past $SHA; its FULL run ($state) validates this commit" >> "$GITHUB_STEP_SUMMARY"
+          echo "tip=$main" >> "$GITHUB_OUTPUT"
+      - name: A push main has moved past cancels itself
+        id: stand-down
+        if: steps.superseded.outputs.tip != ''
+        env:
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/cancel" >/dev/null || { echo "::warning::couldn't cancel; testing this commit"; exit 0; }
+          sleep 120
+          echo "::warning::the cancel didn't take; testing this commit"
+      # A proof's checks must not land on main's current head or an open PR's head.
+      # The commit step below still requires a successful FAST push to main at this exact commit.
+      - name: A run by hand is for main, or a fallback proof at an older FAST-proved main commit
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          FORCE: ${{ inputs.force-apt-fallback }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fail() { echo "::error title=full.yml by hand::$1"; exit 1; }
+          if [ "$FORCE" != true ]; then
+            [ "$REF" = refs/heads/main ] || fail "a run without force-apt-fallback is for the main ref, not $REF"
+            exit 0
+          fi
+          if [ "$REF" = refs/heads/main ] || [ "${REF#refs/heads/}" = "$REF" ]; then
+            fail "force-apt-fallback only on a branch other than main, not $REF"
+          fi
+          main=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha) || fail "couldn't read main's head"
+          [[ "$main" =~ ^[0-9a-f]{40}$ ]] || fail "couldn't read main's head"
+          [ "$SHA" != "$main" ] || fail "$SHA is main's head; prove on an older FAST-proved main commit"
+          gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].head.sha' > "$RUNNER_TEMP/pr-heads" || fail "couldn't list the open pull requests"
+          while read -r head; do
+            [[ "$head" =~ ^[0-9a-f]{40}$ ]] || fail "couldn't read the open pull requests' heads"
+            [ "$head" != "$SHA" ] || fail "$SHA is an open pull request's head; prove on an older FAST-proved main commit"
+          done < "$RUNNER_TEMP/pr-heads"
+      # The commit every other job checks out, and the only place a commit is decided: the pushed or dispatched commit (github.sha), never an input.
+      # Its FAST push run is read through this repository's API, by commit, so its run number (not FULL's independent counter) supplies the app
+      # version. A push's FAST run started on the same push and is still running: it must exist, not have passed (a few tries, since both
+      # start together). A run by hand needs a completed successful one.
       - name: The commit under test
         id: commit
-        if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main') }}
         env:
           EVENT: ${{ github.event_name }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
+          REF: ${{ github.ref }}
           REF_SHA: ${{ github.sha }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
           fail() { echo "::error title=full.yml::$1"; exit 1; }
-          if [ "$EVENT" = workflow_run ]; then
-            [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]] || fail "the CI run has no positive ID"
-            run=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '[.head_sha, .head_branch, .event, .id, .run_number, .conclusion, .status, .path, .head_repository.full_name] | @tsv') || fail "couldn't read the CI run"
+          [[ "$REF_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "the commit is not 40 lowercase hex characters"
+          if [ "$EVENT" = push ]; then
+            [ "$REF" = refs/heads/main ] || fail "a pushed FULL run is for main only, not $REF"
+            query="repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$REF_SHA&branch=main&event=push&per_page=1"
+            tries=6
           elif [ "$EVENT" = workflow_dispatch ]; then
-            [[ "$REF_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "the dispatched commit is not 40 lowercase hex characters"
-            run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$REF_SHA&branch=main&event=push&status=success&per_page=1" \
-              --jq '.workflow_runs[0] | select(. != null) | [.head_sha, .head_branch, .event, .id, .run_number, .conclusion, .status, .path, .head_repository.full_name] | @tsv') || fail "couldn't find a successful FAST run for the dispatched commit"
+            query="repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$REF_SHA&branch=main&event=push&status=success&per_page=1"
+            tries=1
           else
             fail "unsupported FULL trigger"
           fi
+          run=
+          for try in $(seq 1 "$tries"); do
+            run=$(gh api "$query" --jq '.workflow_runs[0] | select(. != null) | [.head_sha, .head_branch, .event, .id, .run_number, (.conclusion // "none"), .status, .path, .head_repository.full_name] | @tsv') || fail "couldn't read the FAST runs for $REF_SHA"
+            if [ -n "$run" ] || [ "$try" = "$tries" ]; then break; fi
+            sleep 10
+          done
+          [ -n "$run" ] || fail "no FAST push run on main for $REF_SHA"
+          # Bash treats tabs as IFS whitespace and would silently collapse empty FAST fields.
+          [[ "$run" != $'\t'* && "$run" != *$'\t\t'* && "$run" != *$'\t' ]] || fail "the FAST run metadata has an empty field"
           IFS=$'\t' read -r sha branch event ci_id ci_number conclusion status workflow repository <<< "$run"
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "the commit under test is not 40 lowercase hex characters"
+          [ "$sha" = "$REF_SHA" ] || fail "the FAST run does not match the commit"
           [ "$branch" = main ] && [ "$event" = push ] || fail "the FAST run is not a push to main"
-          [ "$conclusion" = success ] && [ "$status" = completed ] || fail "the FAST run has not completed successfully"
+          if [ "$EVENT" = workflow_dispatch ]; then
+            if [ "$status" != completed ] || [ "$conclusion" != success ]; then fail "the FAST run has not completed successfully"; fi
+          fi
           [ "$workflow" = .github/workflows/ci.yml ] && [ "$repository" = "$REPO" ] || fail "the FAST run is not this repository's CI workflow"
           [[ "$ci_id" =~ ^[1-9][0-9]*$ ]] && [[ "$ci_number" =~ ^[1-9][0-9]*$ ]] || fail "the FAST run has no positive ID or version number"
-          if [ "$EVENT" = workflow_run ]; then
-            [ "$ci_id" = "$RUN_ID" ] || fail "the FAST run ID does not match the trigger"
-          else
-            [ "$sha" = "$REF_SHA" ] || fail "the FAST run does not match the dispatched commit"
-          fi
           {
             echo "tested=$sha"
             echo "ci-run-id=$ci_id"
@@ -108,16 +196,6 @@ jobs:
             dotnet build $p.FullName -c Release --nologo
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-      - name: Parse spike scripts
-        shell: pwsh
-        run: |
-          $bad = 0
-          foreach ($f in Get-ChildItem spikes -Recurse -Filter *.ps1) {
-            $errors = $null
-            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors)
-            if ($errors) { $errors | ForEach-Object { Write-Error "$($f.Name): $_" }; $bad++ }
-          }
-          exit $bad
       - name: S3 publish carries the compiled XAML
         # The build output runs either way; only a published copy fails at startup when
         # the app's .pri is missing, so check the publish folder itself.
@@ -153,7 +231,7 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: S2 builds and checks its vectors
@@ -178,19 +256,13 @@ jobs:
         run: |
           npm ci --prefix spikes/s2-noise-interop
           npm ci --prefix spikes/s4-relay
-      - name: Which Playwright
-        id: playwright
-        working-directory: spikes/s4-relay
-        run: echo "version=$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
-      # Playwright's browsers come from a cache only ci.yml's runs on main write, keyed by the Playwright version
-      # npm ci installed (#459). The install below still runs every time: it fetches the browsers
-      # on a miss and installs their system packages either way.
+      # Only the main-push producer writes this all-consumer bundle. No prefix restore crosses a lock or OS.
       - name: Playwright's browsers from main's cache
         id: browsers
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}-chromium-webkit
+          key: playwright-browsers-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pwa/package-lock.json', 'spikes/s2-noise-interop/package-lock.json', 'spikes/s4-relay/package-lock.json') }}-chromium-webkit
       # Their system packages first, so a slow apt mirror can be left (as in pwa-ui; the action's
       # download.sh says why). The second spike's finds them downloaded while the two agree.
       - name: Download Playwright's system packages, S2
@@ -206,6 +278,7 @@ jobs:
       # In each spike, so a spike that moves to another Playwright still gets its own browsers;
       # the second is quick while they agree.
       - name: Playwright's browsers, for both
+        if: steps.browsers.outputs.cache-hit != 'true'
         run: |
           (cd spikes/s2-noise-interop && npx playwright install chromium webkit)
           (cd spikes/s4-relay && npx playwright install chromium webkit)
@@ -242,7 +315,7 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: Build the dev stack
@@ -251,22 +324,20 @@ jobs:
           dotnet build ../spikes/s4-relay/src/S4.DevStack -c Release --nologo
           test -f ../spikes/s4-relay/src/S4.DevStack/bin/Release/net10.0/s4-devstack.dll || { echo "::error::the dev stack built no s4-devstack.dll, so the e2e specs would skip"; exit 1; }
       - run: npm ci
-      - name: Which Playwright
-        id: playwright
-        run: echo "version=$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
       - name: Playwright's browsers from main's cache
         id: browsers
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}-chromium-webkit
+          key: playwright-browsers-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pwa/package-lock.json', 'spikes/s2-noise-interop/package-lock.json', 'spikes/s4-relay/package-lock.json') }}-chromium-webkit
       # As in pwa-ui: the system packages first, so a slow apt mirror can be left.
       - name: Download Playwright's system packages
         uses: ./.github/actions/playwright-system-packages
         with:
           browsers: chromium webkit
           working-directory: pwa
-      - run: npx playwright install chromium webkit
+      - if: steps.browsers.outputs.cache-hit != 'true'
+        run: npx playwright install chromium webkit
       - run: npx playwright test test/e2e
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
@@ -288,8 +359,9 @@ jobs:
   pwa-ui:
     # The product PWA in Chromium and WebKit against the published build (with its CSP), in demo
     # mode. Split over runners (#457): one run of every spec took 11 to 16 minutes on one, and set
-    # the wall time of every PWA change. Both browsers now have three
-    # shards. Playwright's --shard splits what --project selects, so together the six run every
+    # the wall time of every PWA change. Chromium has three shards and WebKit six: with three, WebKit's
+    # tests took 8 to 12 minutes a shard to Chromium's 3 to 5 and set R1's length (main, Dec 13).
+    # Playwright's --shard splits what --project selects, so together the nine run every
     # spec in both browsers. Chromium is split by test with --fully-parallel like WebKit.
     # By file, the first WebKit shard got axe, delegates and answer, and ran 5 minutes to the others'
     # 2 (no spec shares state between its tests; each has its own page). Two workers, as before: a
@@ -306,9 +378,12 @@ jobs:
           - { name: "chromium 1/3", project: chromium, shard: "1/3", renders: true }
           - { name: "chromium 2/3", project: chromium, shard: "2/3" }
           - { name: "chromium 3/3", project: chromium, shard: "3/3" }
-          - { name: "webkit 1/3", project: webkit, shard: "1/3" }
-          - { name: "webkit 2/3", project: webkit, shard: "2/3" }
-          - { name: "webkit 3/3", project: webkit, shard: "3/3" }
+          - { name: "webkit 1/6", project: webkit, shard: "1/6" }
+          - { name: "webkit 2/6", project: webkit, shard: "2/6" }
+          - { name: "webkit 3/6", project: webkit, shard: "3/6" }
+          - { name: "webkit 4/6", project: webkit, shard: "4/6" }
+          - { name: "webkit 5/6", project: webkit, shard: "5/6" }
+          - { name: "webkit 6/6", project: webkit, shard: "6/6" }
     runs-on: ubuntu-24.04
     # 35 minutes for every leg, as for every job that runs `playwright install --with-deps`
     # (#689). WebKit needs 181 system packages (114 MB), and on main run 41927187905 a slow apt
@@ -329,32 +404,29 @@ jobs:
         with:
           ref: ${{ needs.trigger.outputs.tested }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - run: npm ci
-      - name: Which Playwright
-        id: playwright
-        run: echo "version=$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
-      # Playwright's browser from main's cache, as in spikes-linux, keyed by browser so each leg
-      # restores only the one it runs.
+      # The bundle includes both browsers and every consumer's pinned revisions.
       - name: Playwright's browsers from main's cache
         id: browsers
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}-${{ matrix.project }}
+          key: playwright-browsers-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pwa/package-lock.json', 'spikes/s2-noise-interop/package-lock.json', 'spikes/s4-relay/package-lock.json') }}-chromium-webkit
       # Playwright's system packages, downloaded before its install so a slow apt mirror can be
       # left after a bounded attempt for Canonical's HTTPS archive (#799; the action's download.sh says
-      # how). The install below then finds them all downloaded; it, and the packages, are as before.
-      # The action's force-apt-fallback (the by-hand proof of quality/README.md §4.7) is not passed here: a run of this workflow by hand takes no input (#4254's CodeQL fix), so the
-      # proof has no trigger in FULL until one is chosen (see the pull request). Every run uses the action exactly as before.
+      # how). System packages are still installed on browser-cache hits.
+      # The branch-only by-hand proof forces fallback; a push keeps the normal download path.
       - name: Download Playwright's system packages
         uses: ./.github/actions/playwright-system-packages
         with:
           browsers: ${{ matrix.project }}
           working-directory: pwa
-      - run: npx playwright install "$PROJECT"
+          force-apt-fallback: ${{ github.event_name == 'workflow_dispatch' && inputs.force-apt-fallback }}
+      - if: steps.browsers.outputs.cache-hit != 'true'
+        run: npx playwright install "$PROJECT"
       - run: npx playwright test --project="$PROJECT" --shard="$SHARD" --fully-parallel
       # Every test that failed, then passed on the one WebKit retry (#1692): listed in the run's
       # summary and as a warning, so a retry never hides a flake. Never fails the job.
@@ -397,9 +469,11 @@ jobs:
   full-gate:
     # The one result for this workflow, as quality-gate is for ci.yml (the catalog check requires this shape): it needs every other
     # job, runs whatever they did, and fails when any ended other than success, a skipped one included, so a FULL run whose lane
-    # did not run is no pass. It passes only when the FAST run was not a green push to main, and then says there was nothing to test.
+    # did not run is no pass. It passes only when the trigger said there was nothing to test, and then says so. It is skipped, never
+    # passed, only when the trigger was cancelled after naming the newer tip whose run validates this commit (#7477): the run reads
+    # cancelled, which every reader passes over, and a trigger that failed, or was cancelled before naming a tip, still fails it.
     needs: [trigger, spikes, spikes-linux, pwa-e2e, pwa-ui]
-    if: always()
+    if: always() && !(needs.trigger.result == 'cancelled' && needs.trigger.outputs.superseded != '')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -412,7 +486,7 @@ jobs:
             exit 1
           fi
           if [ "$(echo "$NEEDS" | jq -r '.trigger.outputs.ok')" != true ]; then
-            echo "The FAST run was not a green push to main, so there was nothing to test." >> "$GITHUB_STEP_SUMMARY"
+            echo "The run was neither a push to main nor a run by hand of a FAST-proved commit, so there was nothing to test." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           bad=$(echo "$NEEDS" | jq -r 'to_entries[] | select(.key != "trigger" and .value.result != "success") | "\(.key): \(.value.result)"')

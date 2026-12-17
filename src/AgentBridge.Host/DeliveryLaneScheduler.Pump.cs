@@ -45,7 +45,7 @@ internal sealed partial class DeliveryLaneScheduler
                 var h = item.Header;
                 messages.Add(new(h.Id, Limits.KeepStart(h.From, 192)!, h.At,
                     Math.Max(0, (long)(now - h.At).TotalSeconds), h.Priority, Encoding.UTF8.GetByteCount(item.Body), item.Preview)
-                    { Text = request is null ? null : item.Body });
+                    { Text = request is null ? null : item.Body, Owner = item.Sender == DeliveryClass.Owner ? true : null });
                 // Escaped JSON can cost more than the per-field UTF-8 limits.
                 if (ProtocolJson.ByteCount(Result()) > 8 * 1024)
                 {
@@ -57,9 +57,63 @@ internal sealed partial class DeliveryLaneScheduler
         }
     }
 
+    // #5979 F4: unchanged unread mail waiting for its reminder is not pending work, so a wake then does not refresh the console;
+    // the pump's WakeAt timer returns when it is due.
     internal bool HasPending(string session)
     {
-        lock (sync) { return Head(session) is not null; }
+        lock (sync)
+        {
+            return Head(session) is not null && Probing(session) is not { Owed: false } || parked.ContainsKey(session) || Watching(session) ||
+                Mailbox?.Owed(session) is not null && Mailbox.WakeAt(session) is null || RingParked(session) is not null ||
+                Mailbox?.Endable(session) == true && TargetFailure?.Invoke(session) is not null;
+        }
+    }
+
+    internal DateTimeOffset? WakeAt(string session)
+    {
+        DateTimeOffset? probe;
+        lock (sync) { probe = ProbeWake(session); }
+        return new[] { Mailbox?.WakeAt(session), probe }.Min();
+    }
+
+    // #5968 F3: a doorbell whose Enter was refused or unconfirmed, or recovered unknown after a restart, stays parked and observed
+    // (never re-typed) until that ring settles or retires; a ring merely awaiting its sighting is not pending work. Under sync.
+    // Since is the ringer's park time, not this first read's: a late first look must not understate the stall.
+    readonly Dictionary<string, ((string Id, DateTimeOffset Since, string Blocker) Ring, QueueDeferral Deferral)> ringParked = new(StringComparer.Ordinal);
+    QueueDeferral? RingParked(string session)
+    {
+        if (dispatching.Contains(session) || Mailbox?.ParkedRing(session) is not { } ring) { ringParked.Remove(session); return null; }
+        if (ringParked.TryGetValue(session, out var known) && known.Ring == ring) { return known.Deferral; }
+        // The fleet wire admits only LaneErrors' closed reasons; the local Reason keeps the precise cause.
+        ringParked[session] = (ring, new("doorbell-parked", ring.Since, ring.Since, 0, false) { LaneError = "composer-unverified", Blocker = ring.Blocker });
+        return ringParked[session].Deferral;
+    }
+
+    // #6191: with no mailbox open, dispatch still stops at a journaled pending ring before any readiness verdict, and nothing can
+    // settle it; diagnostics name it from its record time. Status only: pending work and wakes stay as they were. Under sync.
+    QueueDeferral? RingDeferral(string session) => RingParked(session) ??
+        (Mailbox is null && journal.Rings(session).FirstOrDefault(r => r.Pending) is { } pending
+            ? new("doorbell-parked", pending.At, pending.At, 0, false) { LaneError = "composer-unverified",
+                Blocker = journal.Uncertain ? "journal-uncertain" : journal.RingsDamaged ? "journal-damaged" : "mailbox-unavailable" } : null);
+
+    // #5865: the doorbell's safe point, under the same fences as a typed handoff: typed items first, then only an idle,
+    // positively empty composer of the same live target. Claims the session's dispatch slot for the ring.
+    DoorbellTarget? RingReady(string session, MailboxDelivery mail, bool admitted)
+    {
+        lock (sync)
+        {
+            using var snapshot = BeginFence?.Invoke();
+            // #5968 F2: a failed revoked-mail drop inside Authorized latches the scheduler and the shared gate, as a ring's would.
+            try
+            {
+                if (!admitted || uncertain || gate.HasUncertainWorker || dispatching.Contains(session) || Head(session) is not null || parked.ContainsKey(session) ||
+                    mail.Owed(session) is not { } target || TargetFailure?.Invoke(session) is not null || Adapter(session) != AgentKind.Copilot ||
+                    screen(session) is not { Idle: true, Empty: true } || !mail.Authorized(session)) { return null; }
+                dispatching.Add(session);
+                return target;
+            }
+            finally { LatchJournalUncertainty(); }
+        }
     }
 
     // True once a journal write failed or a handoff is unconfirmed: nothing more is admitted or dispatched.

@@ -185,6 +185,16 @@ public sealed class MachineDiagnosisViewModel : Observable
     // sent as null is refused here rather than read as a snapshot that throws when shown.
     static bool Whole(DiagnosticsSnapshot s) => s.Readiness.Agents.All(a => a is not null);
 
+    // One line, as the PWA's (pwa/js/diagnostics.js); counts are since the host started.
+    internal static string RosterLine(DiagnosticsRoster r)
+    {
+        static string Ms(long? v) => v is { } n ? $"p95 {Math.Max(0, n)}ms" : "p95 -";
+        static string N(long? v) => v is { } n ? $"{Math.Max(0, n)}" : "-";
+        return $"roster: since {At(r.Since)}; reads {N(r.Reads)} ({N(r.ReadMisses)} missed, {Ms(r.ReadP95Ms)}); "
+            + $"fleet.list {N(r.ListCalls)} ({N(r.ListFailed)} failed, {N(r.ListSlow)} slow, {Ms(r.ListP95Ms)}); fleet.find {N(r.FindCalls)} ({Ms(r.FindP95Ms)}); "
+            + $"refused {N(r.Refused)}; published {N(r.Published)} ({Ms(r.PublishP95Ms)}); "
+            + $"machines {N(r.Machines)} ({N(r.Online)} online); stale max {(r.StaleMaxS is { } s ? $"{Math.Max(0, s)}s" : "-")}";
+    }
     // The plain text shown for review and copied after it, as the PWA's (pwa/js/diagnostics.js):
     // times in Pacific, as everything this project shows; the wire keeps them in UTC.
     internal static string Format(DiagnosticsSnapshot d, string name)
@@ -198,6 +208,11 @@ public sealed class MachineDiagnosisViewModel : Observable
             $"read-only: {(d.Holds.ReadOnlyMissing is { } om ? Unavailable(om) : d.Holds.ReadOnly is { } ro ? Code(ro) : Unavailable(null))}",
             $"discovery held: {(d.Holds.DiscoveryMissing is { } dm ? Unavailable(dm) : Held(d.Holds.DiscoveryHeld))}",
         };
+        if (d.Host.PathState is { } path)
+        {
+            lines.Add(path == DiagnosticsPathState.Overflow ? "PATH overflow: check Windows Environment Variables for stale .dotnet\\tools entries; restart the host after repair."
+                : path == DiagnosticsPathState.Clear ? "PATH: clear at host startup" : "PATH check unavailable");
+        }
         var agents = d.Readiness.Agents.Take(DiagnosticsProtocol.MaxAgents).ToList();
         var more = Math.Max(0, d.Readiness.Omitted) + d.Readiness.Agents.Count - agents.Count;
         lines.Add($"readiness: {(d.Readiness.Missing is { } am ? Unavailable(am) : $"checked {(d.Readiness.CheckedAt is { } ca ? At(ca) : Unavailable(null))}")}{(more > 0 ? $", {more} more not shown" : "")}");
@@ -206,6 +221,7 @@ public sealed class MachineDiagnosisViewModel : Observable
             lines.Add($"  {Code(a.Id)} {Version(a.Version, a.VersionMissing)}: installation {Code(a.Installation)}, versionCheck {Code(a.VersionCheck)}, hooks {Code(a.Hooks)}, "
                 + $"authentication {Code(a.Authentication)}, activation {Code(a.Activation)}{(a.LastHookHandledAt is { } h ? $", last hook {At(h)}" : "")}");
         }
+        if (d.Roster is { } roster) { lines.Add(RosterLine(roster)); }
         var j = d.Journal;
         if (j.Missing is { } jm)
         {

@@ -26,6 +26,18 @@ public static class WindowsCommandLine
     // Null with a reason when the line cannot be represented or is too long for it.
     public static (string Application, string CommandLine)? For(string file, IReadOnlyList<string> arguments, out string? problem)
     {
+        var line = Build(file, arguments, out problem);
+        if (line is null && !file.Contains('\0') && IsBatch(file) &&
+            Path.GetFileNameWithoutExtension(file).Equals("copilot", StringComparison.OrdinalIgnoreCase) &&
+            arguments.Count >= 2 && arguments[^2] is "-i" or "-p")
+        {
+            problem = $"Copilot resolved to a {Path.GetExtension(file).ToLowerInvariant()} launcher; prompt length {arguments[^1].Length} characters: {problem}";
+        }
+        return line;
+    }
+
+    static (string Application, string CommandLine)? Build(string file, IReadOnlyList<string> arguments, out string? problem)
+    {
         problem = null;
         // CreateProcessW's NUL-terminated strings would silently drop the rest, including later arguments.
         if (file.Contains('\0')) { problem = "the executable path contains NUL, which would truncate the launch"; return null; }

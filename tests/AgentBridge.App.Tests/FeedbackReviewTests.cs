@@ -42,7 +42,139 @@ public sealed class FeedbackReviewTests
         var sender = new FakeSender();
         var send = new FeedbackSendViewModel(sender);
         var source = new Source();
-        return (new FeedbackReviewViewModel(source, send, "s1", "Build fix", source), send, source, sender);
+        return (new FeedbackReviewViewModel(source, send, "s1", "Build fix", source) { NoteSettle = TimeSpan.Zero }, send, source, sender);
+    }
+
+    [Fact]
+    public async Task Typing_a_note_gathers_once_it_settles_not_per_keystroke()
+    {
+        var source = new Source();
+        var vm = new FeedbackReviewViewModel(source, new FeedbackSendViewModel(new FakeSender()), "s1", "Build fix", source) { NoteSettle = TimeSpan.FromMilliseconds(200) };
+        vm.Start();
+        foreach (var typed in new[] { "T", "Te", "Tes", "Test", "Testing feedbac" }) { vm.Note = typed; }
+        Assert.Single(source.Calls);
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (source.Calls.Count < 2 && DateTime.UtcNow < deadline) { await Task.Delay(20); }
+        await Task.Delay(400);
+        Assert.Equal(2, source.Calls.Count);
+        Assert.Equal("Testing feedbac", source.Calls[1].Request.Note);
+    }
+
+    [Fact]
+    public async Task Recovery_reviews_the_previous_run_without_optional_content_and_sends_it_once_with_no_click()
+    {
+        var sender = new FakeSender();
+        var send = new FeedbackSendViewModel(sender);
+        var source = new Source();
+        var previous = new PreviousRun(true, "1.2.3", DateTimeOffset.UnixEpoch);
+        var vm = new FeedbackReviewViewModel(source, send, "s1", "Build fix", source, recovery: previous);
+        vm.Start();
+        var request = Assert.Single(source.Calls).Request;
+        Assert.Same(previous, Assert.IsType<FeedbackRecovery>(request.Recovery).Run);
+        Assert.True(vm.RowsExpanded);
+        Assert.False(vm.HasSession);
+        Assert.Null(request.SessionTurnsFor);
+        Assert.Empty(request.Note);
+        Assert.Null(request.ScreenshotPng);
+        await Finish(source.Calls[0].Done, t => t.SetResult(new FeedbackGatherResult.Ready(Bundle("Previous app run"))));
+        Assert.Equal("Previous app run", Assert.Single(vm.Rows).Label);
+        Assert.Single(sender.Sent);
+        Assert.Equal(FeedbackSendState.Sent, send.State);
+        await send.SendAsync();
+        await send.RetryAsync();
+        Assert.Single(sender.Sent);
+    }
+
+    [Fact]
+    public async Task With_automatic_crash_reports_off_recovery_waits_for_send_and_closing_unsent_declines_it()
+    {
+        foreach (var press in new[] { false, true })
+        {
+            var sender = new FakeSender();
+            var send = new FeedbackSendViewModel(sender);
+            var source = new Source();
+            var declined = new List<FeedbackBundle>();
+            var vm = new FeedbackReviewViewModel(source, send, ui: source, recovery: new PreviousRun(true), autoSend: false, declined: declined.Add);
+            vm.Start();
+            var bundle = Bundle("Previous app run");
+            await Finish(source.Calls[0].Done, t => t.SetResult(new FeedbackGatherResult.Ready(bundle)));
+            Assert.Empty(sender.Sent);
+            Assert.Equal(FeedbackSendState.Ready, send.State);
+            Assert.True(send.CanSend);
+            if (press) { await send.SendAsync(); Assert.Same(bundle, Assert.Single(sender.Sent)); }
+            vm.Close();
+            Assert.Equal(press ? [] : [bundle], declined);
+        }
+    }
+
+    [Fact]
+    public async Task Closing_an_automatic_recovery_report_never_declines_it()
+    {
+        var sender = new FakeSender { Hold = new() };
+        var send = new FeedbackSendViewModel(sender);
+        var source = new Source();
+        var declined = new List<FeedbackBundle>();
+        var vm = new FeedbackReviewViewModel(source, send, ui: source, recovery: new PreviousRun(true), declined: declined.Add);
+        vm.Start();
+        await Finish(source.Calls[0].Done, t => t.SetResult(new FeedbackGatherResult.Ready(Bundle("Previous app run"))));
+        vm.Close();
+        Assert.Empty(declined);
+        sender.Hold.TrySetResult(new FeedbackSendResult.Sent(DateTimeOffset.UnixEpoch));
+    }
+
+    [Fact]
+    public async Task Closing_recovery_during_its_automatic_upload_lets_the_upload_finish()
+    {
+        var sender = new FakeSender { Hold = new() };
+        var send = new FeedbackSendViewModel(sender);
+        var source = new Source();
+        var vm = new FeedbackReviewViewModel(source, send, ui: source, recovery: new PreviousRun(true));
+        vm.Start();
+        await Finish(source.Calls[0].Done, t => t.SetResult(new FeedbackGatherResult.Ready(Bundle("Previous app run"))));
+        Assert.Equal(FeedbackSendState.Sending, send.State);
+        var sent = Assert.Single(sender.Sent);
+        vm.Close();
+        Assert.False(send.IsClosed);
+        Assert.True(sender.Hold.TrySetResult(new FeedbackSendResult.Sent(DateTimeOffset.UnixEpoch)));
+        Assert.Same(sent, Assert.Single(sender.Sent));
+    }
+
+    [Fact]
+    public async Task Dismissing_recovery_sends_nothing_and_a_late_gather_cannot_restore_the_preview()
+    {
+        var sender = new FakeSender();
+        var send = new FeedbackSendViewModel(sender);
+        var source = new Source();
+        var vm = new FeedbackReviewViewModel(source, send, ui: source, recovery: new PreviousRun(true));
+        vm.Start();
+        vm.Close();
+        await Finish(source.Calls[0].Done, t => t.SetResult(new FeedbackGatherResult.Ready(Bundle("Previous app run"))));
+        await send.SendAsync();
+        Assert.Empty(sender.Sent);
+        Assert.Empty(vm.PreviewText);
+        Assert.False(send.CanSend);
+    }
+
+    [Fact]
+    public void Recovery_cannot_fall_back_to_free_text_even_if_optional_fields_are_changed()
+    {
+        var source = new Source();
+        var vm = new FeedbackReviewViewModel(source, new FeedbackSendViewModel(new FakeSender()),
+            "s1", "Build fix", source, recovery: new PreviousRun(true));
+        vm.Start();
+        vm.Note = "private note";
+        vm.ScreenshotPng = [1, 2, 3];
+        vm.IncludeSessionTurns = true;
+        vm.IncludeAdditional = true;
+        Assert.All(source.Calls, call =>
+        {
+            Assert.False(call.Request.IncludeAdditional);
+            Assert.NotNull(call.Request.Recovery);
+            Assert.Empty(call.Request.Note);
+            Assert.Null(call.Request.ScreenshotPng);
+            Assert.Null(call.Request.SessionTurnsFor);
+        });
+        vm.Close();
     }
 
     [Fact]
@@ -95,10 +227,13 @@ public sealed class FeedbackReviewTests
         vm.Start();
         vm.IncludeSessionTurns = true;
         vm.Note = "it broke";
-        Assert.Equal(3, source.Calls.Count);
+        vm.IncludeAdditional = true;
+        Assert.Equal(4, source.Calls.Count);
+        Assert.False(source.Calls[0].Request.IncludeAdditional);
         Assert.Equal("s1", source.Calls[1].Request.SessionTurnsFor);
         Assert.Equal("it broke", source.Calls[2].Request.Note);
         Assert.Equal("s1", source.Calls[2].Request.SessionTurnsFor);
+        Assert.True(source.Calls[3].Request.IncludeAdditional);
     }
 
     [Fact]

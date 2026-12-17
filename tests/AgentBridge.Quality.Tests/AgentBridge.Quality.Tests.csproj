@@ -17,11 +17,13 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <None Update="CiSpeedGolden\*.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\AgentBridge.FakeGit\AgentBridge.FakeGit.csproj" />
     <ProjectReference Include="..\..\tools\AgentBridge.Quality\AgentBridge.Quality.csproj" />
+    <ProjectReference Include="..\..\tools\AgentBridge.QualityBootstrap\AgentBridge.QualityBootstrap.csproj" />
   </ItemGroup>
 
 </Project>

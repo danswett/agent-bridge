@@ -63,7 +63,11 @@ public sealed partial class SessionView : UserControl
         ConversationList.SizeChanged += (_, e) =>
         {
             HookConversation();
-            if (e.PreviousSize.Width != e.NewSize.Width) { KeepAnchor(); }
+            if (e.PreviousSize.Width != e.NewSize.Width)
+            {
+                conversationWidthChanged = true;
+                OnConversationLaidOut(ConversationList, e);
+            }
         };
         AddHandler(LosingFocusEvent, new Windows.Foundation.TypedEventHandler<UIElement, LosingFocusEventArgs>(OnLeavingBlock), true);
         AddHandler(GettingFocusEvent, new Windows.Foundation.TypedEventHandler<UIElement, GettingFocusEventArgs>(OnReachingBlock), true);
@@ -433,7 +437,7 @@ public sealed partial class SessionView : UserControl
         // Only a scroll focus made for this same request stands in for this one: focus left in the
         // question from before (a toast reopening the session) scrolls nothing by itself.
         questionScrolled = false;
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
             if (Card != card || QuestionCard.Visibility != Visibility.Visible || questionScrolled) { return; }
             QuestionCard.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = smooth });
@@ -453,7 +457,7 @@ public sealed partial class SessionView : UserControl
     void FollowQuestion()
     {
         if (!Ready || !follow.Follows || layout?.ViewingConversation != true || Card is not { } card) { return; }
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
             // Asked again: a scroll of the person's own since (a wheel, a key) has the last word.
             // Follows changes only as the view moves, never as the question is laid out above it.
@@ -494,7 +498,7 @@ public sealed partial class SessionView : UserControl
     void ShowTab()
     {
         if (layout is null) { return; }
-        var want = layout.ShownTab switch { SessionTab.Delegates => DelegatesTab, SessionTab.Tools => ToolsTab, _ => ConversationTab };
+        var want = layout.ShownTab switch { SessionTab.Delegates => DelegatesTab, SessionTab.Tools => ToolsTab, SessionTab.Queue => QueueTab, _ => ConversationTab };
         if (Tabs.SelectedItem == want) { return; }
         // Not the person's choice: the tab they picked stays picked, to come back to when the session
         // or the width has it again.
@@ -568,7 +572,7 @@ public sealed partial class SessionView : UserControl
         if (!ReferenceEquals(focused, EventsToggle) && !ReferenceEquals(focused, EventsWorking)) { return; }
         var d = c.Delegates;
         if (d.HasFold && (d.HasFoldLink || ReferenceEquals(focused, EventsToggle))) { return; }
-        DispatcherQueue.TryEnqueue(() =>
+        DispatcherQueue.TryEnqueueGuarded(() =>
         {
             if (d.HasFold) { EventsToggle.Focus(FocusState.Programmatic); }
             else { FocusFirstDelegate(10); }
@@ -713,6 +717,7 @@ public sealed partial class SessionView : UserControl
     async void OnPaste(object sender, TextControlPasteEventArgs e)
     {
         if (Card?.Reply is not { ShowAttach: true } reply) { return; }
+        using var ingesting = reply.Ingesting();
         try
         {
             var clip = Clipboard.GetContent();
@@ -738,6 +743,7 @@ public sealed partial class SessionView : UserControl
     async void OnAttach(object sender, RoutedEventArgs e)
     {
         if (Card?.Reply is not { } reply) { return; }
+        using var ingesting = reply.Ingesting();
         try
         {
             var picker = new FileOpenPicker();
@@ -858,12 +864,12 @@ public sealed partial class SessionView : UserControl
     {
         var timer = DispatcherQueue.CreateTimer();
         timer.IsRepeating = false;
-        timer.Tick += (t, _) =>
+        timer.Tick += UiCallbacks.Ticks((t, _) =>
         {
             var left = guard.Remaining(DateTimeOffset.UtcNow);
             if (left > TimeSpan.Zero) { t.Interval = left; t.Start(); return; }
             if (questionView is not null) { questionView.IsHitTestVisible = true; }
-        };
+        });
         return timer;
     }
 }

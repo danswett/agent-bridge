@@ -26,6 +26,8 @@ public sealed record CopilotInputBox(IReadOnlyList<ScreenRow> Rows, string Conte
 {
     public bool Empty => Content.Length == 0;
     public int ViewportHeight { get; init; }
+    // What an empty box drew under the idle footer: the CLI's own hint, which typed words must replace before an Enter.
+    public string Hint { get; init; } = "";
 }
 
 // What the screen shows of the one input box it holds, whatever is in it, for a caller that
@@ -41,7 +43,8 @@ public sealed record CopilotInputBox(IReadOnlyList<ScreenRow> Rows, string Conte
 //   * Complete: its top edge is on screen, so Content is all of it. Only a rail box can be
 //     seen cut off (its '┃' rows running from the top of the window); the plain box's lines
 //     with its first rule and glyph row scrolled away cannot be told from output, and are not
-//     a box at all.
+//     a box at all. Text over the CLI's line cap scrolls inside a box still drawn whole, so a
+//     handoff is kept under it (Fit, #6110).
 //   * Vim: the vim mode the main box's footer shows ("-- INSERT --", "-- NORMAL --"); None
 //     when it shows neither, or the box is not the main one. A running turn's row in a window
 //     under 80 columns leaves the label out, so it reads None there too.
@@ -91,8 +94,8 @@ public static partial class CopilotInputBoxReader
         var shell = glyph == ShellGlyph || box.Content == ShellPlaceholder || (main && Shell(rows[below]));
         var vim = !main ? CopilotVimMode.None : Has(rows[below], VimNormal) ? CopilotVimMode.Normal : Has(rows[below], VimInsert) ? CopilotVimMode.Insert : CopilotVimMode.None;
         var state = new CopilotInputBoxState(box.Rows, box.Content, box.Rows.Count - (complete ? 2 : 1), shell, main, complete, vim, working,
-            main && working && BackgroundWaitChecks(below).All(check => check.Passes(rows)),
-            main && working && BackgroundOnlyChecks(below).All(check => check.Passes(rows)));
+            main && working && BackgroundWaitChecks(below, !box.Empty).All(check => check.Passes(rows)),
+            main && working && BackgroundOnlyChecks(below, !box.Empty).All(check => check.Passes(rows)));
         // A box cut off at the top was never one the host could find.
         if (!complete) { return (null, NotFound, false, state); }
         if (!main)
@@ -108,7 +111,11 @@ public static partial class CopilotInputBoxReader
         {
             return (null, "Copilot's input box at the machine is in shell mode, where a reply would run as a shell command; leave shell mode there (Esc) first, or reply at the machine", true, state);
         }
-        if (!box.Empty)
+        // An idle footer lists the commands only while the box is empty (`rDo`; 1.0.128 draws "@ files" for words or a single space,
+        // seen live), so text drawn under it is the CLI's own hint, not words (an idle 1.0.127 box read 72 minutes as a draft, Dec 16).
+        // The keys still hold the box's rows as drawn, and an Enter after them needs the hint's words gone (HintGone).
+        var hint = !box.Empty && !working && Has(footer, "/ commands");
+        if (!box.Empty && !hint)
         {
             return (null, AgentBridge.Protocol.ReplyReasons.Draft(box.Content, Shown(box.Content)), true, state);
         }
@@ -126,7 +133,7 @@ public static partial class CopilotInputBoxReader
         {
             return (null, "Couldn't check Copilot's input box at the machine, so nothing was typed; reply at the machine", false, state);
         }
-        return (box with { ViewportHeight = rows.Count }, null, true, state);
+        return (box with { Content = hint ? "" : box.Content, Hint = hint ? box.Content : "", ViewportHeight = rows.Count }, null, true, state);
     }
 
     // What is in the box, as a person is shown it: hidden characters escaped (ShownText.Reveal),
@@ -159,31 +166,67 @@ public static partial class CopilotInputBoxReader
     [
         "open sidebar", "/ commands", "? help", "@ files", "# issues", "esc exit shell mode", VimNormal, VimInsert,
         "Interactive", "interactive", "Shell", "shell", "Plan", "plan", "Autopilot", "autopilot",
-        "esc interrupt", "esc stop agents", "esc edit prompt", "esc again to", "ctrl+c interrupt", "ctrl+c stop agents", " enqueue",
+        "esc interrupt", "esc stop agents", "esc edit prompt", "esc again to", "ctrl+c interrupt", "ctrl+c stop agents", "ctrl+c clear input", " enqueue",
     ];
 
     // A running turn's own hints (`LMe`), as TurnHints reads them. Under 80 columns that row
     // leaves out the vim and mode labels, so a turn that starts after the box was read would
     // hide them from the footer checks: in a narrow window both of a reply's sends refuse it
     // (Trust's #843 re-review).
-    public static readonly IReadOnlyList<string> TurnSigns = ["esc interrupt", "esc stop agents", "esc edit prompt", "esc again to", "ctrl+c interrupt", "ctrl+c stop agents", " enqueue"];
+    public static readonly IReadOnlyList<string> TurnSigns = ["esc interrupt", "esc stop agents", "esc edit prompt", "esc again to", "ctrl+c interrupt", "ctrl+c stop agents", "ctrl+c clear input", " enqueue"];
 
     // A turn's intent may say "waiting" while it generates. Require the CLI's stop-agents control too.
-    public static ScreenRowCheck[] BackgroundWaitChecks(int footer) =>
+    public static ScreenRowCheck[] BackgroundWaitChecks(int footer, bool held = false) =>
     [
         new(footer, ScreenCheck.WithAny, ["Waiting for background agents", "Waiting for background commands"]),
-        .. BackgroundOnlyChecks(footer),
+        .. BackgroundOnlyChecks(footer, held),
     ];
 
-    public static ScreenRowCheck[] BackgroundOnlyChecks(int footer) =>
+    // With text in the box (held), CLI 1.0.114-1.0.121 draws the same control as "ctrl+c clear input", with the enqueue
+    // hint while it is processing (#4791). Either form is only drawn when no turn runs: an active turn's "interrupt" wins.
+    public static ScreenRowCheck[] BackgroundOnlyChecks(int footer, bool held = false) =>
     [
-        new(footer, ScreenCheck.WithAny, ["esc stop agents", "ctrl+c stop agents"]),
-        new(footer, ScreenCheck.WithNone, ["interrupt", "esc edit prompt", "esc again to", " enqueue"]),
+        new(footer, ScreenCheck.WithAny, held ? ["esc stop agents", "ctrl+c stop agents", "ctrl+c clear input"] : ["esc stop agents", "ctrl+c stop agents"]),
+        new(footer, ScreenCheck.WithNone, held ? ["interrupt", "esc edit prompt", "esc again to"] : ["interrupt", "esc edit prompt", "esc again to", " enqueue"]),
     ];
 
     // Whether the window is under 80 columns (`V5.compact`), measured by the box's own bottom
     // edge, which spans the frame.
     public static bool Narrow(CopilotInputBox box) => box.Rows[^1].Text.TrimEnd().Length < CompactWidth;
+
+    // Before an Enter into a box read empty under its hint: the rows that drew the hint no longer hold its words, so a box the
+    // footer misread with words in it sends nothing. A reply holding the hint's words is refused too, never sent with them.
+    public static ScreenRowCheck[] HintGone(CopilotInputBox box) => box.Hint.Length == 0 ? [] :
+        [.. box.Rows.Skip(1).SkipLast(1).Select(r => new ScreenRowCheck(r.Row, ScreenCheck.WithNone, [.. box.Hint.Split('\n').Select(l => l.Trim(' ')).Where(l => l.Length > 0)]))];
+
+    // What a handoff may type and still read back (#6110): Copilot CLI 1.0.122 shows at most max(3, (height - 4) / 2) input
+    // lines (`Ne`) and scrolls the rest out of a box still drawn whole, each line wrapped after its last space that fits, with
+    // a cell kept for the cursor (`DUe`). Sized short: a narrower row, two cells for anything not ASCII, a word moved whole.
+    // Null when the box's size cannot be read.
+    public static Func<string, bool>? Fit(CopilotInputBox box)
+    {
+        // CLI 1.0.127's plain box (no '╻' top edge) cuts one cell short of the framed width, seen live.
+        var framed = box.Rows[0].Text.TrimStart(' ').StartsWith('\u257B');
+        var (columns, height) = (box.Rows[^1].Text.TrimEnd().Length - (framed ? 4 : 5), box.ViewportHeight);
+        // Never more lines than the window can show between the box's two edges and its footer (#6110).
+        var lines = Math.Min(Math.Max(3, (height - 4) / 2), height - 3);
+        return columns <= 0 || lines <= 0 ? null : text => text.Split('\n').Sum(line => Wrapped(line + " ", columns)) <= lines;
+    }
+
+    internal static int Wrapped(string line, int columns)
+    {
+        int rows = 1, used = 0, word = 0;
+        foreach (var c in line)
+        {
+            var cells = c < 0x80 ? 1 : 2;
+            // A space that does not fit is the break itself: the next row starts empty.
+            if (used + cells > columns && c == ' ') { rows++; used = word = 0; continue; }
+            if (used + cells > columns) { rows++; used = word < used && word + cells <= columns ? word : 0; }
+            used += cells;
+            word = c == ' ' ? 0 : word + cells;
+        }
+        return rows;
+    }
 
     // What the box's first text row starts with, leading spaces aside, when its text starts with
     // '!' (the frame-off box's shell glyph, or a '!' the CLI has not yet taken as shell mode).
@@ -204,7 +247,7 @@ public static partial class CopilotInputBoxReader
     // a second-step hint. Keep both in the reader and the checks held up to each key.
     static bool Working(string row) => TurnHints().IsMatch(row);
 
-    [System.Text.RegularExpressions.GeneratedRegex(@"\b(?:esc (?:esc )?(?:interrupt|stop agents|edit prompt|again to \S)|ctrl\+c (?:interrupt|stop agents))|\S \benqueue\b")]
+    [System.Text.RegularExpressions.GeneratedRegex(@"\b(?:esc (?:esc )?(?:interrupt|stop agents|edit prompt|again to \S)|ctrl\+c (?:interrupt|stop agents|clear input))|\S \benqueue\b")]
     private static partial System.Text.RegularExpressions.Regex TurnHints();
 
     // What the footer under the prompt's box may carry (1.0.105's `oDo`): the sidebar hint, the
@@ -212,6 +255,16 @@ public static partial class CopilotInputBoxReader
     // the file and issue hints shown while the box holds text. A row with none of them is not
     // the footer.
     static bool IsFooter(string row) => Parts(row).Any(part => FooterParts.Contains(part));
+
+    // #6307: why a box the screen shows did not read as Copilot's own, as a closed code for the host log, never screen text.
+    public static string Unanchored(IReadOnlyList<string> rows, CopilotInputBoxState state)
+    {
+        if (!state.Complete) { return "cutOff"; }
+        var below = state.Rows[^1].Row + 1;
+        return below >= rows.Count ? "noFooterRow" : rows[below].Trim(' ').Length == 0 ? "blankFooter"
+            : !Working(rows[below]) && !IsFooter(rows[below]) ? "notFooter"
+            : rows.Skip(below + 1).Any(r => r.Trim(' ').Length > 0) ? "rowsBelow" : "anchored";
+    }
 
     static readonly HashSet<string> FooterParts = new(StringComparer.Ordinal)
     {

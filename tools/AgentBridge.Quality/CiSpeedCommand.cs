@@ -7,33 +7,59 @@ namespace AgentBridge.Quality;
 static class CiSpeedCommand
 {
     const string Usage = """
-          ci-speed --runs-file FILE --jobs-file FILE [--runs N] [--gate-pattern REGEX]
-              Offline JSON CI timing report; missing jobs remain unread. No GitHub reads or writes.
+          ci-speed (--repo OWNER/REPO | --runs-file FILE --jobs-file FILE)
+                   [--runs N] [--gate-pattern REGEX]
+                   [--format json|summary] [--csv FILE] [--days-csv FILE]
+              Read-only main CI timings through gh or offline snapshots; JSON, summary and CSV.
         """;
 
     [QualityCommand("ci-speed", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output)
+        => Run(args, output, path => GhCli.Instance.RestHeaders(path, null, TimeSpan.FromSeconds(30)));
+
+    internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<string, string> readApi)
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < args.Count; i++)
         {
             var name = args[i];
-            if (name is not ("--runs-file" or "--jobs-file" or "--runs" or "--gate-pattern")
+            if (name is not ("--repo" or "--runs-file" or "--jobs-file" or "--runs" or "--gate-pattern"
+                or "--format" or "--csv" or "--days-csv")
                 || ++i == args.Count || args[i].StartsWith("--", StringComparison.Ordinal)
                 || string.IsNullOrWhiteSpace(args[i]) || !options.TryAdd(name, args[i]))
                 throw new ArgumentException("Expected unique ci-speed options with values.");
         }
         string Need(string name) => options.GetValueOrDefault(name)
             ?? throw new ArgumentException("--runs-file and --jobs-file are required.");
-        var runsFile = Need("--runs-file");
-        var jobsFile = Need("--jobs-file");
+        var online = options.TryGetValue("--repo", out var repo);
+        if (online && (options.ContainsKey("--runs-file") || options.ContainsKey("--jobs-file")))
+            throw new ArgumentException("--repo cannot be combined with snapshots.");
+        if (online && (!Regex.IsMatch(repo!, @"\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+\z",
+                RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1))
+            || repo!.Split('/').Any(part => part is "." or "..")))
+            throw new ArgumentException("--repo must be OWNER/REPO.");
+        var runsFile = online ? null : Need("--runs-file");
+        var jobsFile = online ? null : Need("--jobs-file");
+        var format = options.GetValueOrDefault("--format") ?? "json";
+        if (format is not ("json" or "summary"))
+            throw new ArgumentException("--format must be json or summary.");
+        var paths = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        if (!online) { paths.Add(Path.GetFullPath(runsFile!)); paths.Add(Path.GetFullPath(jobsFile!)); }
+        foreach (var name in new[] { "--csv", "--days-csv" })
+            if (options.TryGetValue(name, out var path) && !paths.Add(Path.GetFullPath(path)))
+                throw new ArgumentException("CSV paths must differ from snapshots and each other.");
         if (!int.TryParse(options.GetValueOrDefault("--runs") ?? "100", NumberStyles.None,
                 CultureInfo.InvariantCulture, out var count) || count <= 0)
             throw new ArgumentException("--runs must be a positive integer.");
+        if (online && count > 1000) throw new ArgumentException("Online --runs must be at most 1000.");
+        var pattern = options.GetValueOrDefault("--gate-pattern") ?? @"^(product|quality-gate)( \(|$)";
+        _ = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
         try
         {
-            using var runDocument = JsonDocument.Parse(ReadSnapshot(runsFile), new JsonDocumentOptions { AllowDuplicateProperties = false });
-            using var jobDocument = JsonDocument.Parse(ReadSnapshot(jobsFile), new JsonDocumentOptions { AllowDuplicateProperties = false });
+            var snapshots = online ? CiSpeedCollection.Read(repo!, count, readApi)
+                : (Runs: ReadSnapshot(runsFile!), Jobs: ReadSnapshot(jobsFile!));
+            using var runDocument = JsonDocument.Parse(snapshots.Runs, new JsonDocumentOptions { AllowDuplicateProperties = false });
+            using var jobDocument = JsonDocument.Parse(snapshots.Jobs, new JsonDocumentOptions { AllowDuplicateProperties = false });
             var root = runDocument.RootElement;
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("workflow_runs", out var array)
                 || array.ValueKind != JsonValueKind.Array || jobDocument.RootElement.ValueKind != JsonValueKind.Object)
@@ -53,31 +79,49 @@ static class CiSpeedCommand
                 if (value.ValueKind != JsonValueKind.Array) throw new FormatException("Each known jobs entry must be an array.");
                 jobs[id] = value.EnumerateArray().Select(ReadJob).ToArray();
             }
-            var result = CiSpeed.Evaluate(runs, jobs, count,
-                options.GetValueOrDefault("--gate-pattern") ?? @"^(product|quality-gate)( \(|$)");
+            var result = CiSpeed.Evaluate(runs, jobs, count, pattern);
+            CiSpeedOutput.WriteCsv(result, options.GetValueOrDefault("--csv"), options.GetValueOrDefault("--days-csv"));
+            if (format == "summary")
+            {
+                output.WriteLine(CiSpeedOutput.Summary(result, pattern));
+                return 0;
+            }
             output.WriteLine(JsonSerializer.Serialize(new
             {
-                result.SampledRuns, result.Cancelled, result.Running, result.Unread,
-                result.Success, result.Red, result.Other, result.Reruns, result.RedPercent,
-                result.Rows, result.Days, result.GateNames, result.GateFromCreated,
-                result.GateFromStarted, result.Full, result.Queue
+                result.SampledRuns,
+                result.Cancelled,
+                result.Running,
+                result.Unread,
+                result.Success,
+                result.Red,
+                result.Other,
+                result.Reruns,
+                result.RedPercent,
+                result.Rows,
+                result.Days,
+                result.GateNames,
+                result.GateFromCreated,
+                result.GateFromStarted,
+                result.Full,
+                result.Queue
             }, new JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
             return 0;
         }
         catch (JsonException e) { throw new FormatException("Invalid CI-speed snapshot JSON.", e); }
         catch (RegexMatchTimeoutException e) { throw new ArgumentException("--gate-pattern exceeded its match timeout.", e); }
+        catch (TimeoutException e) { throw new InvalidOperationException("CI-speed GitHub read timed out.", e); }
     }
 
-    static string ReadSnapshot(string path)
+    internal static string ReadSnapshot(string path, string kind = "CI-speed")
     {
         try { return File.ReadAllText(path); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            throw new IOException($"Cannot read CI-speed snapshot '{path}': {e.Message}", e);
+            throw new IOException($"Cannot read {kind} snapshot '{path}': {e.Message}", e);
         }
     }
 
-    static CiSpeed.Run ReadRun(JsonElement run)
+    internal static CiSpeed.Run ReadRun(JsonElement run)
     {
         if (run.ValueKind != JsonValueKind.Object || !run.TryGetProperty("id", out var id)
             || id.ValueKind != JsonValueKind.Number || !id.TryGetInt64(out var number) || number <= 0)
@@ -102,7 +146,7 @@ static class CiSpeedCommand
         => new(Text(job, "name", required: true)!, Clock(job, "created_at"),
             Clock(job, "started_at"), Clock(job, "completed_at"));
 
-    static string? Text(JsonElement item, string field, bool required = false)
+    internal static string? Text(JsonElement item, string field, bool required = false)
     {
         if (item.ValueKind != JsonValueKind.Object) throw new FormatException("Snapshot entries must be objects.");
         if (!item.TryGetProperty(field, out var value) || value.ValueKind == JsonValueKind.Null)
@@ -112,7 +156,7 @@ static class CiSpeedCommand
         return value.GetString();
     }
 
-    static DateTimeOffset? Clock(JsonElement item, string field, bool required = false)
+    internal static DateTimeOffset? Clock(JsonElement item, string field, bool required = false)
     {
         var text = Text(item, field, required);
         if (text is null) return null;
