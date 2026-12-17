@@ -150,6 +150,27 @@ public sealed class CiRunnerRoutingTests
                 ["vars.AB_CI_MAIN_PUSH_LINUX_SHARDS"] = linux, ["needs.plan.outputs.main-spill"] = spill,
             }));
 
+    // Dec 16: a burst's shards took all six ab-ci-main runners while seven plans queued 8-33 min. With AB_CI_MAIN_SHARD_LABEL and
+    // the static list, a main push's Windows shards also need ab-ci-main-shard, which SRE leaves off at least one ab-ci-main runner.
+    // Without the static list (runner-pool's admission counts every ab-ci-main runner), a spill, or on a pull request, nothing changes.
+    [Theory]
+    [InlineData("push", "true", "7,5,6,8", "true", 7, "", "ab-ci-main-shard")]
+    [InlineData("push", "true", "7,5,6,8", "", 7, "", "ab-ci-main-shard")]
+    [InlineData("push", "true", "7,5,6,8", "true", 9, "", "windows-latest")]
+    [InlineData("push", "", "7,5,6,8", "true", 7, "", "ab-ci-main")]
+    [InlineData("push", "false", "7,5,6,8", "true", 7, "", "ab-ci-main")]
+    [InlineData("push", "true", "", "", 7, "", "ab-ci-main")]
+    [InlineData("push", "true", "7,5,6,8", "true", 7, "true", "windows-latest")]
+    [InlineData("pull_request", "true", "7,5,6,8", "true", 8, "", "ab-ci-pr")]
+    public void A_main_push_with_the_shard_label_leaves_unlabelled_main_runners_to_plan(
+        string eventName, string label, string windows, string pools, int shard, string spill, string expected)
+        => Assert.Equal(expected, ProductRoute(eventName, shard, "true", "true", false, "windows-latest", pools, eventName == "pull_request", "[]",
+            extra: new()
+            {
+                ["github.ref"] = eventName == "push" ? "refs/heads/main" : "refs/pull/1/merge", ["vars.AB_CI_MAIN_PUSH_SHARDS"] = windows,
+                ["vars.AB_CI_MAIN_SHARD_LABEL"] = label, ["needs.plan.outputs.main-spill"] = spill,
+            }));
+
     [Theory]
     [InlineData("push", "true", "ubuntu-latest")]
     [InlineData("push", "", "ab-ci-main")]
@@ -402,6 +423,7 @@ public sealed class CiRunnerRoutingTests
             .Replace("'[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-linux\"]'", "'ab-ci-linux'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-release\"]'", "'ab-ci-release-linux'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]'", "'ab-ci'", StringComparison.Ordinal)
+            .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\",\"ab-ci-main-shard\"]'", "'ab-ci-main-shard'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]'", "'ab-ci-main'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'", "'ab-ci-pr'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci-release\"]'", "'ab-ci-release'", StringComparison.Ordinal)
@@ -473,6 +495,7 @@ public sealed class CiRunnerRoutingTests
     [Theory]
     [InlineData("[self-hosted, windows, x64, ab-ci]")]
     [InlineData("ab-ci")]
+    [InlineData("ab-ci-main-shard")]
     [InlineData("${{ vars.AB_CI_SELF_HOSTED == 'true' && 'ab-ci' || 'windows-latest' }}")]
     public void A_self_hosted_job_without_the_guard_is_a_violation_that_names_the_job(string runsOn)
     {

@@ -135,7 +135,13 @@ There is no idle snapshot and no per-VM cap: a listed shard queues for its pool 
 Windows list to fewer than the `ab-ci-main` runners online (leave one for the next push's `plan`) and lead with shard 7,
 the self-hosted NuGet cache writer. The list bounds Windows admission only while `AB_CI_RUNNER_POOLS` is `true`;
 without it every main-push Windows shard goes to `ab-ci-main` as before, and the variable only drops the hosted check.
-Pull requests and other events are unchanged. `AB_CI_MAIN_PUSH_SHARDS` unset or empty is the one kill switch: `runner-pool`
+Pull requests and other events are unchanged. With the repository variable `AB_CI_MAIN_SHARD_LABEL` also `true`, those
+Windows shards need one more label, `ab-ci-main-shard`, which SRE adds to all but at least one `ab-ci-main` runner (the
+same labels API as below). A runner without it is left to `plan`, `product-complete` and `quality-gate`, so a burst's shards
+can't hold every runner while plans queue behind them (Dec 16: six of six ran shards while seven plans queued 8-33 minutes,
+and `main-spill` decides only once a plan runs). Size the list to fewer than the labelled runners online. With no runner
+labelled, the listed shards wait: clear the variable. It has no effect without the Windows list, because `runner-pool`'s
+admission counts every `ab-ci-main` runner. `AB_CI_MAIN_PUSH_SHARDS` unset or empty is the one kill switch: `runner-pool`
 runs and admits from inventory as above, and the Linux list is ignored. A value that names no shard admits no Windows
 shard, so they run hosted; `quality-gate` accepts the skipped `runner-pool`, whole ring or not.
 
