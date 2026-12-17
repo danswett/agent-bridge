@@ -603,6 +603,8 @@ public sealed partial class MainViewModel : Observable
                 Hook(card);
                 RefreshLabels();
                 fresh = live;
+                // A session new here may have taken a role's seat from the one before it.
+                if (m.Host.Sessions.Complete) { fleet?.ReadSeatsSoon(); }
             }
             if (known) { if (!Unmoved(m, card!, was!)) { RearrangeSoon(); } }
             else
@@ -635,6 +637,7 @@ public sealed partial class MainViewModel : Observable
         Sessions.Remove(card);
         Order.Ended(m.Key, card.Session);
         Rearrange();
+        fleet?.ReadSeatsSoon();
         m.Toasts?.Remove(id);
         RefreshLabels();
         SyncNeedsYou();
@@ -660,6 +663,7 @@ public sealed partial class MainViewModel : Observable
         focusOpens.RemoveWhere(p => p.Machine == m.Key && !byId.ContainsKey(CardKey(p.Machine, p.Session)) && !launchOpens.Contains(p));
         Order.Synced(m.Key, owner.Where(p => p.Value == m).Select(p => p.Key.Id).ToHashSet(StringComparer.Ordinal));
         Rearrange();
+        fleet?.ReadSeatsSoon();
         RestoreSelection(m);
         RefreshLabels();
         Restale(m);
