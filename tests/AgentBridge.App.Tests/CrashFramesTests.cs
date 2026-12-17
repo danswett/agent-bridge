@@ -32,6 +32,22 @@ public sealed class CrashFramesTests : IDisposable
         Assert.DoesNotContain(".cs", text, StringComparison.OrdinalIgnoreCase);
     }
 
+    // #5847: reading the frames happens while the crash is recorded, so a failure there keeps what was read and
+    // never throws; the crash's type and code are then still written.
+    [Fact]
+    public void Frames_that_fail_to_read_keep_those_read_so_far_and_do_not_throw()
+    {
+        var ours = typeof(RunMarker).GetMethod(nameof(RunMarker.Start))!;
+        static IEnumerable<System.Reflection.MethodBase?> Failing(System.Reflection.MethodBase first)
+        {
+            yield return first;
+            throw new InvalidOperationException("frames unreadable");
+        }
+
+        Assert.Equal(["AgentBridge.App.Core.RunMarker.Start"], CrashFrames.Of(new InvalidOperationException(), _ => Failing(ours)));
+        Assert.Empty(CrashFrames.Of(new InvalidOperationException(), _ => throw new InvalidOperationException("no trace")));
+    }
+
     [Fact]
     public void A_crash_is_named_by_the_apps_own_methods_and_nothing_of_its_message_arguments_paths_or_other_code()
     {

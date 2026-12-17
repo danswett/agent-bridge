@@ -34,27 +34,36 @@ public static partial class CrashFrames
     public static void Trust(Assembly app) => JournalIdentifiers.Trust(app);
 
     // The frames of the exception and then of the exceptions inside it, outermost first, at most Max.
-    public static IReadOnlyList<string> Of(Exception? error)
+    public static IReadOnlyList<string> Of(Exception? error) =>
+        Of(error, item => new StackTrace(item, fNeedFileInfo: false).GetFrames().Select(frame => frame.GetMethod()));
+
+    // Never throws: RunMarker.RecordCrash reads this while it records the crash, so a failure here keeps the frames
+    // read so far, and the crash's type and code are still recorded (#5847).
+    internal static IReadOnlyList<string> Of(Exception? error, Func<Exception, IEnumerable<MethodBase?>> methodsOf)
     {
         var frames = new List<string>();
         if (error is null) { return frames; }
-        List<Exception> errors = [error];
-        for (var index = 0; index < errors.Count; index++)
+        try
         {
-            if (errors[index] is AggregateException aggregate) { errors.AddRange(aggregate.InnerExceptions.Take(MaxErrors - errors.Count)); }
-            else if (errors[index].InnerException is { } inner && errors.Count < MaxErrors) { errors.Add(inner); }
-        }
-        foreach (var item in errors)
-        {
-            foreach (var frame in new StackTrace(item, fNeedFileInfo: false).GetFrames())
+            List<Exception> errors = [error];
+            for (var index = 0; index < errors.Count; index++)
             {
-                var name = JournalIdentifiers.FrameOf(frame.GetMethod()) is { } ours && IsName($"{ours.Type}.{ours.Method}")
-                    ? $"{ours.Type}.{ours.Method}" : External;
-                if (name == External && frames.Count > 0 && frames[^1] == External) { continue; }
-                if (frames.Count == Max) { return frames; }
-                frames.Add(name);
+                if (errors[index] is AggregateException aggregate) { errors.AddRange(aggregate.InnerExceptions.Take(MaxErrors - errors.Count)); }
+                else if (errors[index].InnerException is { } inner && errors.Count < MaxErrors) { errors.Add(inner); }
+            }
+            foreach (var item in errors)
+            {
+                foreach (var method in methodsOf(item))
+                {
+                    var name = JournalIdentifiers.FrameOf(method) is { } ours && IsName($"{ours.Type}.{ours.Method}")
+                        ? $"{ours.Type}.{ours.Method}" : External;
+                    if (name == External && frames.Count > 0 && frames[^1] == External) { continue; }
+                    if (frames.Count == Max) { return frames; }
+                    frames.Add(name);
+                }
             }
         }
+        catch (Exception) { }
         return frames;
     }
 
