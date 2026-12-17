@@ -62,7 +62,12 @@ public sealed class Identity
             storage = KeyStorage.File;
         }
         var accountFile = Path.Combine(folder, "account.json");
-        var account = File.Exists(accountFile) ? JsonSerializer.Deserialize<SignInResult>(File.ReadAllText(accountFile)) : null;
+        SignInResult? account;
+        // #7808: an account file cut short (it was written in place, so a crash or power loss mid-save left it empty or half
+        // there) threw here on every start, and the sign-in that would replace it loads the identity first. It reads as signed
+        // out, as ReloadAccount already takes it; the device key above is never treated so (#2673: a key is never replaced).
+        try { account = File.Exists(accountFile) ? JsonSerializer.Deserialize<SignInResult>(File.ReadAllText(accountFile)) : null; }
+        catch (JsonException) { account = null; }
         return new Identity(folder, key, storage, account);
     }
 
@@ -125,12 +130,26 @@ public sealed class Identity
     // Off Windows the file is created owner-only, rather than made and then narrowed, so
     // there is no moment at which another user can open it. %LOCALAPPDATA% is already the
     // user's own.
+    // #7808: written whole to a new file, flushed, then moved over the old one, so a crash or power loss mid-save leaves the
+    // file that was there, never half of the new one.
     static void WritePrivate(string path, string text)
     {
-        if (OperatingSystem.IsWindows()) { File.WriteAllText(path, text); return; }
-        const UnixFileMode ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-        using (var fs = new FileStream(path, new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write, UnixCreateMode = ownerOnly }))
-        using (var w = new StreamWriter(fs)) { w.Write(text); }
-        File.SetUnixFileMode(path, ownerOnly);
+        var temp = $"{path}.{Guid.NewGuid():N}.tmp";
+        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+        if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
+        try
+        {
+            using (var fs = new FileStream(temp, options))
+            {
+                fs.Write(new System.Text.UTF8Encoding(false).GetBytes(text));
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(temp, path, overwrite: true);
+        }
+        finally
+        {
+            try { File.Delete(temp); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
     }
 }

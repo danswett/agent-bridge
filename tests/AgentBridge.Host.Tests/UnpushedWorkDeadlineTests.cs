@@ -130,6 +130,73 @@ public sealed class UnpushedWorkDeadlineTests
         Assert.True(git.Disposed);
     }
 
+    // Only git's own "not a git repository" (exit 128) is a folder with no git work; any other failure, even with that exit code, is pending.
+    [Theory]
+    [InlineData(128, "fatal: not a git repository (or any of the parent directories): .git", false)]
+    [InlineData(128, "fatal: detected dubious ownership in repository at 'C:/x'", true)]
+    [InlineData(1, "fatal: not a git repository (or any of the parent directories): .git", true)]
+    [InlineData(128, "fatal: not a git repository: C:/gone/.git/worktrees/x", true)]
+    public void Only_a_folder_git_says_is_not_a_repository_is_clean(int exit, string error, bool pending)
+    {
+        var calls = 0;
+        // A folder outside this repository's checkout: with a .git above it, a failure is never "no repository".
+        var outside = Path.Combine(Path.GetTempPath(), "unpushed-none-" + Guid.NewGuid().ToString("N")[..8]);
+        // #7424 (#7564 P3): a machine whose temp folder sits under a .git (fail closed) answers pending even for git's "no repository".
+        pending |= GitEntryAbove(outside);
+        Assert.Equal(pending, UnpushedWork.Pending(outside, null, deadlineExpired: () => throw new Xunit.Sdk.XunitException("not a deadline"),
+            startGit: _ => { calls++; return new GitProcess { ExitCode = exit, Error = Task.FromResult(error) }; }, elapsed: () => TimeSpan.Zero));
+        Assert.Equal(1, calls);
+    }
+
+    // Self-review: the walk for a .git above the folder spends the same one deadline; past it, "no repository" is never believed.
+    [Fact]
+    public void A_no_repository_answer_past_the_deadline_is_pending()
+    {
+        var expired = false;
+        var elapsed = TimeSpan.Zero;
+        var outside = Path.Combine(Path.GetTempPath(), "unpushed-none-" + Guid.NewGuid().ToString("N")[..8]);
+        Assert.True(UnpushedWork.Pending(outside, null, TimeSpan.FromSeconds(5), () => expired = true,
+            startGit: _ => { elapsed = TimeSpan.FromSeconds(6); return new GitProcess { ExitCode = 128, Error = Task.FromResult("fatal: not a git repository (or any of the parent directories): .git") }; },
+            elapsed: () => elapsed));
+        Assert.True(expired || GitEntryAbove(outside));
+    }
+
+    static bool GitEntryAbove(string folder)
+    {
+        for (var dir = new DirectoryInfo(folder).Parent; dir is not null; dir = dir.Parent)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, ".git")) || Directory.Exists(Path.Combine(dir.FullName, ".git"))) { return true; }
+        }
+        return false;
+    }
+
+    // #7424 (#7564 P3): walks stalled past the deadline are left running, at most MaxWalks of them; past that the answer is pending at once,
+    // with no new walk, and a slot freed is used again.
+    [Fact]
+    public async Task At_most_MaxWalks_stalled_walks_are_left_running_and_past_that_the_answer_is_pending_at_once()
+    {
+        var walks = new UnpushedWork.WalkCount();
+        using var stalled = new ManualResetEventSlim();
+        var started = 0;
+        bool Stall(string _) { Interlocked.Increment(ref started); stalled.Wait(TimeSpan.FromSeconds(30)); return true; }
+        var expired = 0;
+        for (var i = 0; i < UnpushedWork.MaxWalks; i++)
+        {
+            Assert.False(UnpushedWork.NoGitEntryAbove("x", TimeSpan.FromMilliseconds(50), () => TimeSpan.Zero, () => expired++, walks, Stall));
+        }
+        Assert.Equal(UnpushedWork.MaxWalks, expired);
+
+        Assert.False(UnpushedWork.NoGitEntryAbove("x", TimeSpan.FromSeconds(30), () => TimeSpan.Zero, () => expired++, walks, Stall));
+        Assert.Equal(UnpushedWork.MaxWalks, expired);
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref started) == UnpushedWork.MaxWalks, TimeSpan.FromSeconds(10)));
+        await Task.Delay(100);
+        Assert.Equal(UnpushedWork.MaxWalks, Volatile.Read(ref started));
+
+        stalled.Set();
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref walks.Value) == 0, TimeSpan.FromSeconds(10)));
+        Assert.True(UnpushedWork.NoGitEntryAbove("x", TimeSpan.FromSeconds(30), () => TimeSpan.Zero, null, walks, _ => true));
+    }
+
     [Fact]
     public void A_failed_pipe_is_pending_and_cleans_up_git()
     {
