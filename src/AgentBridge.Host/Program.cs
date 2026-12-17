@@ -1258,6 +1258,7 @@ async Task<int> ServeAsync(HostHandover handover)
         verifiedHealth: fleetTrust.VerifiedRoster, checkpointPath: Path.Combine(identity.Folder, "fleet-reader-checkpoint.json")) { ReadMetrics = rosterReads };
     rosterStatsView = () => rosterStats.Read(rosterReads, liteRegistry.PublishedMachines);
     rosterBand = now => new(AgentBridge.Host.Fleet.RosterStats.Band(rosterStats.Read(rosterReads, liteRegistry.PublishedMachines)), now);
+    diagnostics.BindRoster(() => AgentBridge.Host.Fleet.RosterStats.Diagnostics(rosterStats.Read(rosterReads, liteRegistry.PublishedMachines)));
     // One fixed-key line every 10 minutes for the fleet telemetry collector (RosterStats.Line).
     _ = Task.Run(async () =>
     {
@@ -1322,7 +1323,11 @@ async Task<int> ServeAsync(HostHandover handover)
         if (stops is StopService fleetStopper)
         {
             fleetStop = new FleetStopCommands(identity.Folder, identity.Key, () => identity.Account?.AccountId,
-                Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper, log: Log);
+                Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper, log: Log)
+                { IsRemote = remoteLaunch.IsRemote, RemoteEnd = (caller, input) => remoteLaunch.SendEndAsync(caller, input with { ChiefOverride = null }, null, CancellationToken.None,
+                    () => HostSettings.RestrictionsOff(identity.Folder)) };
+            // Serve fleet.end from another host of this account, gated by the same lite kill as remote launch.
+            service.FleetRemoteEnd = new FleetRemoteEnd(fleetStop, new AgentBridge.Host.Fleet.Grants.GrantStore(identity.Folder, identity.Key, new(identity.Folder), new([], [], [], [], [], [], [], [])), liteMode);
             var idleEligible = EndWhenIdleService.Eligible(session => FleetStopCommands.EndWhenIdleRequest(grantRequests, session, (request, launched) => service.LaunchedBy(request, launched)),
                 service.LaunchedBy, () => source.Held is not null, Log);
             var endWhenIdle = new EndWhenIdleService(source, session =>
@@ -1331,7 +1336,7 @@ async Task<int> ServeAsync(HostHandover handover)
                     catch (InvalidOperationException) { return false; }
                 },
                 observed => FleetStopCommands.IdleEndVeto(identity.Folder, observed),
-                () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy: { Enabled: true, EndWhenIdleEnabled: true } },
+                IdleEndOn,
                 (request, dispatch) => fleetStopper.StopAuditedAsync(request, dispatch, principal: EndWhenIdleService.Principal, personConfirmation: false),
                 agentAudit, hostMeter.Time.For("EndWhenIdleService"), Log,
                 // As above: that agent launch request binds the current process (never a resume or a person's coordinator launch).
@@ -1344,7 +1349,8 @@ async Task<int> ServeAsync(HostHandover handover)
                     }
                     catch (InvalidOperationException) { return false; }
                 },
-                reviewersOn: () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy: var agents } && !(agents.EndWhenIdleSet && !agents.EndWhenIdleEnabled));
+                reviewersOn: IdleEndOn);
+            bool IdleEndOn() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.IdleEndOn: true };
             _ = endWhenIdle.RunAsync(stop.Token);
         }
         // Resume in place for a coordinator (#4318): the launch record decides who is a coordinator and what the session was.
@@ -1369,7 +1375,7 @@ async Task<int> ServeAsync(HostHandover handover)
             keeperRegister: new KeeperRegisterOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Registration,
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
-                committed: headless.Committed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))), meter: hostMeter)), Log); }
+                committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))), meter: hostMeter)), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);
