@@ -531,10 +531,20 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         updater.KeepsHostRunning = true;
         await StartOldHostAsync();
         processes.OnStart = () => throw new InvalidOperationException("the launch failed");
+        // As on a starved runner (#8229): the stopped host is still going after the failed start, and the manager's looks
+        // at it timed out until then, so a look after the failure finds it answering. The start is owed all the same.
+        var going = new TaskCompletionSource();
+        host.HoldStop = going;
+        managerConnect = ct => host.Sent(HostOps.Stop).Count == 1 && processes.Started.Count == 0
+            ? Task.FromException<LocalChannel>(new TimeoutException("the look timed out"))
+            : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
 
         await QuietTicksAsync();
-        await Wait.UntilAsync(() => processes.Started.Count == 1, "the first start", TimeSpan.FromSeconds(30));
+        Assert.Single(processes.Started);
         Assert.Single(host.Sent(HostOps.Stop));
+        going.SetResult();
+        await host.GoneAsync();
+        await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the stopped host seen gone", TimeSpan.FromSeconds(30));
 
         processes.OnStart = () => host.Start();
         if (stoppedSince) { await manager.StopAsync(); }
@@ -546,11 +556,11 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             Assert.Single(processes.Started);
             return;
         }
-        await Wait.UntilAsync(() => processes.Started.Count == 2, "the start tried again", TimeSpan.FromSeconds(30));
+        await Wait.UntilAsync(() => log.Any(l => l.Contains("is started again", StringComparison.Ordinal)), "the start tried again", TimeSpan.FromSeconds(30));
 
+        Assert.Equal(2, processes.Started.Count);
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.Empty(host.Sent(HostOps.Restart));
-        Assert.Contains(log, l => l.Contains("is started again", StringComparison.Ordinal));
     }
 
     // The slot switch still waits for the quiet moment: a turn running holds it.
