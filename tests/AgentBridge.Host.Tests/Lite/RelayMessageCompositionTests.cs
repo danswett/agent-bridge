@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Lite;
@@ -7,6 +8,7 @@ using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using AgentBridge.Transport.Tests;
 using Xunit;
+using Codec = AgentBridge.Roster.Codec;
 
 // X2 (#5671): relayMessages.enabled composes the host's relay message pieces, and nothing of them while it is off.
 public sealed class RelayMessageCompositionTests : IDisposable
@@ -410,5 +412,133 @@ public sealed class RelayMessageCompositionTests : IDisposable
         await composed.AttachAsync(socket, CancellationToken.None);
         var correlation = new RelayMessageCorrelation(Account, Wire.DeviceId(target.Public), Guid.NewGuid(), TargetSession);
         Assert.IsType<RelayMessageUnavailable>(await composed.LookupAsync(correlation, $"agent:{Self}/{SenderSession}", CancellationToken.None, TimeSpan.FromMilliseconds(200)));
+    }
+
+    // One host's signed-in relay socket joined in process to the relay's real message handlers: what the host's connection sends goes to
+    // the handlers, and what the handlers send to this peer comes back to the connection. Fake only: no network, no live session.
+    sealed class Joined : IRelayMessageSocket, AgentBridge.Relay.IRelayMessagePeer
+    {
+        readonly string device;
+        readonly CancellationTokenSource gone = new();
+        public readonly AgentBridge.Relay.RelayMessageHandlers Handlers;
+        public readonly List<JsonElement> Delivered = [];
+        public Joined(string device, AgentBridge.Relay.RelayMessageQueue queue)
+        {
+            this.device = device;
+            Handlers = new(queue, this, Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentBridge.Relay.RelayMessageHandlers>.Instance);
+        }
+        public string AccountId => RelayMessageCompositionTests.Account;
+        public string DeviceId => device;
+        public Task Completion { get; } = new TaskCompletionSource().Task;
+        public event Action<JsonElement>? MessageControl;
+        public Task SendMessageControlAsync(object control, CancellationToken ct)
+        {
+            var frame = JsonSerializer.SerializeToElement(control);
+            _ = Task.Run(() => Handlers.HandleAsync(frame));
+            return Task.CompletedTask;
+        }
+        string AgentBridge.Relay.IRelayMessagePeer.Account => RelayMessageCompositionTests.Account;
+        string AgentBridge.Relay.IRelayMessagePeer.Device => device;
+        string AgentBridge.Relay.IRelayMessagePeer.Kind => "host";
+        CancellationToken AgentBridge.Relay.IRelayMessagePeer.Disconnected => gone.Token;
+        Task<bool> AgentBridge.Relay.IRelayMessagePeer.ApprovedAsync(CancellationToken ct) => Task.FromResult(true);
+        Task AgentBridge.Relay.IRelayMessagePeer.SendAsync(object control, CancellationToken ct)
+        {
+            var frame = JsonSerializer.SerializeToElement(control);
+            if (frame.GetProperty("t").GetString() == "message-deliver") { lock (Delivered) { Delivered.Add(frame); } }
+            MessageControl?.Invoke(frame);
+            return Task.CompletedTask;
+        }
+        public ValueTask DisposeAsync() { gone.Cancel(); return default; }
+    }
+
+    // The sender host's receipt lookup as the relay admits it: the authenticated sender device and principal, never claimed ones.
+    sealed class Asking(string device, string principal) : AgentBridge.Relay.IRelayMessageReceiptPeer
+    {
+        public readonly List<JsonElement> Replies = [];
+        public string Account => RelayMessageCompositionTests.Account;
+        public string Device => device;
+        public string Kind => "host";
+        public string Principal => principal;
+        public CancellationToken Disconnected => CancellationToken.None;
+        public Task<bool> ApprovedAsync(CancellationToken ct) => Task.FromResult(true);
+        public Task SendAsync(object control, CancellationToken ct) { Replies.Add(JsonSerializer.SerializeToElement(control)); return Task.CompletedTask; }
+    }
+
+    // X4 (#5689, part): one fake-only run of relay store-and-forward through the real composition on both hosts and the relay's real
+    // handlers and queue. The target host is offline at the put, so the sender sees queued; the target then comes online, opens and verifies
+    // the capsule, the lane holds it once and the target acknowledges; the relay's receipt and a same-request retry then show the sender
+    // delivered-to-host, and a later reconciliation offers nothing again. The session outcome waits on S9/S10 (#5578, #5579).
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task A_message_to_an_offline_host_is_queued_then_held_at_that_host_once()
+    {
+        var senderFolder = Path.Combine(folder, "sender");
+        var targetFolder = Path.Combine(folder, "target");
+        Directory.CreateDirectory(senderFolder);
+        Directory.CreateDirectory(targetFolder);
+        var relay = new AgentBridge.Relay.RelayMessageQueue(new AgentBridge.Relay.MemoryRosterStore(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentBridge.Relay.RelayMessageQueue>.Instance);
+        var senderHost = Wire.DeviceId(sender.Public);
+        var targetHost = Wire.DeviceId(target.Public);
+        var principal = $"agent:{senderHost}/{SenderSession}";
+        var request = Guid.NewGuid();
+        var id = request.ToString("D");
+        var input = new LiteSendInput(targetHost, TargetSession, "hello across the relay", Request: id);
+        var from = new LiteSender(Account, senderHost, Codec.Base64Url(new byte[32]), SenderSession, Codec.Base64Url(new byte[12]),
+            Codec.Base64Url(new byte[16]), "agent", "agent-bridge", "agent", null);
+        var sealedCount = 0;
+        byte[] Seal(byte[] text, long issuedAt)
+        {
+            sealedCount++;
+            return LiteProfile.Seal(from, new LiteTarget(targetHost, TargetSession, Codec.Base64Url(new byte[12])), id, text, issuedAt,
+                new EcdsaEnvelopeSigner(signer));
+        }
+
+        await using var sending = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true },
+            new RelayMessageComposition.Parts(senderFolder, sender, () => Account, mode, _ => null, _ => { }) { ResolveKey = _ => (target.Public, 1) })!;
+        await using var senderSocket = new Joined(senderHost, relay);
+        await sending.AttachAsync(senderSocket, CancellationToken.None);
+
+        var first = await sending.Sender.SendAsync(Account, senderHost, SenderSession, input, id, Seal, () => true, () => true, CancellationToken.None);
+        Assert.Equal((LiteKind.Queued, (string?)null), (first.Kind, first.Code));
+        var asking = new Asking(senderHost, principal);
+        var receipts = new AgentBridge.Relay.RelayMessageReceiptHandler(relay, asking,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentBridge.Relay.RelayMessageReceiptHandler>.Instance);
+        async Task<string?> Receipt()
+        {
+            await receipts.HandleAsync(JsonSerializer.SerializeToElement(new { t = "message-receipt", request = id, host = targetHost }));
+            return asking.Replies[^1].GetProperty("state").GetString();
+        }
+        Assert.Equal("queued", await Receipt());
+        Assert.Empty(handoff.Offers);
+
+        // The target host comes online: its real composition subscribes, and the relay offers what it holds.
+        await using var receiving = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true },
+            new RelayMessageComposition.Parts(targetFolder, target, () => Account, mode, _ => new SessionProcess(42, DateTimeOffset.UnixEpoch), _ => { })
+            {
+                Handoff = handoff,
+                Peers = new Pinned(new LitePeer(senderHost, RelayMessageEvidenceTests.Point(signer), "s")),
+            })!;
+        await using var targetSocket = new Joined(targetHost, relay);
+        await receiving.AttachAsync(targetSocket, CancellationToken.None);
+        for (var i = 0; i < 200 && (handoff.Offers.Count == 0 || await Pending() != 0); i++) { await Task.Delay(25); }
+
+        var offer = Assert.Single(handoff.Offers);
+        Assert.Equal((request, TargetSession, "hello across the relay", principal), (offer.Request, offer.Target, offer.Body, offer.Sender.Id));
+        Assert.True(offer.Current());
+        Assert.Equal("delivered-to-host", await Receipt());
+
+        // The sender's retry of the same request puts the held capsule again, unsealed, and now sees the host leg.
+        var retry = await sending.Sender.SendAsync(Account, senderHost, SenderSession, input, id, Seal, () => true, () => true, CancellationToken.None);
+        Assert.Equal((LiteKind.Queued, "delivered-to-host"), (retry.Kind, retry.Code));
+        Assert.Equal(1, sealedCount);
+
+        // A later reconciliation has nothing left to offer: the lane saw the message once and the relay holds no copy.
+        await targetSocket.Handlers.ReconcileAsync();
+        Assert.Single(targetSocket.Delivered);
+        Assert.Single(handoff.Offers);
+        Assert.Equal(0, receiving.RoutingHeld);
+
+        async Task<int> Pending() => (await relay.PendingAsync(Account, targetHost)).Count;
     }
 }

@@ -1,0 +1,157 @@
+using System.Security.Cryptography;
+using System.Text;
+using Azure;
+using Azure.Data.Tables;
+using static AgentBridge.Relay.RoleSeatFence;
+
+namespace AgentBridge.Relay;
+
+// Durable review records (f-chain-native-retirement.md "Gap slices", S2; Eng ruling Dec 14): one record per (repository, pull
+// request, exact head, reader family), in the relay's OWN table under an account fence F of its own. A reader claims its record
+// by compare-and-swap with a lease (store time); only the live claim's holder renews, releases or writes the verdict; a verdict
+// is written once, at that exact head, then the record is final. The holder is the relay-derived reader principal, never a name
+// a caller supplies. A record is not a receipt: Quality's posted receipts stay the merge gate. Kill and admission are checked by
+// the caller's authorized callback inside every fenced attempt. Dark: nothing reaches it until its messages are wired.
+internal sealed class TableReviewRecordStore(RoleSeatFence fence)
+{
+    internal static readonly TimeSpan Lease = TimeSpan.FromMinutes(15);
+    // A write reads only its own head's records: at most MaxFamilies of them. Retention (pruning old heads) is a later slice.
+    internal const int MaxSummary = 4096, MaxFamilies = 8;
+    const string Prefix = "R~";
+    internal static readonly string[] Verdicts = ["CLEAN", "NOT CLEAN"];
+
+    internal sealed record Key(string Repository, int Pr, string Head, string Family);
+
+    // Holder: the live claim's principal and its lease end; Verdict, once written, makes the record final.
+    internal sealed record ReviewRecord(Key Key, long Revision, string? Holder, DateTimeOffset? LeaseEnds, string? ReaderSession, string? Model,
+        string? Verdict = null, string? Summary = null, string? Writer = null, DateTimeOffset? WrittenAt = null)
+    {
+        public bool Final => Verdict is not null;
+        public bool Claimed(DateTimeOffset now) => !Final && Holder is not null && now < LeaseEnds;
+    }
+
+    internal sealed record ReviewResult(string? Error, ReviewRecord? Record = null, IReadOnlyList<ReviewRecord>? Records = null, DateTimeOffset? At = null);
+
+    // A new claim, or the holder's renewal; another reader's live claim is held, a final record is final.
+    public Task<ReviewResult> ClaimAsync(string account, Key key, string holder, string readerSession, string model,
+        Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
+    {
+        if (Bad(account) || !Valid(key) || !Text(holder, 256) || !Text(readerSession, 128) || !Text(model, 128)) { return Refused("bad-request"); }
+        return Change(account, key, authorized, ct, (now, current) =>
+        {
+            if (current?.Final == true) { return new("final", current); }
+            if (current is not null && current.Claimed(now) && current.Holder != holder) { return new("held", current); }
+            return new(null, new ReviewRecord(key, (current?.Revision ?? 0) + 1, holder, now + Lease, readerSession, model));
+        });
+    }
+
+    public Task<ReviewResult> ReleaseAsync(string account, Key key, string holder, Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
+    {
+        if (Bad(account) || !Valid(key) || !Text(holder, 256)) { return Refused("bad-request"); }
+        return Change(account, key, authorized, ct, (now, current) => current is not null && current.Claimed(now) && current.Holder == holder
+            ? new(null, current with { Revision = current.Revision + 1, Holder = null, LeaseEnds = null }) : new("stale", current));
+    }
+
+    // The verdict, by the live claim's holder only, at that exact head; written once.
+    public Task<ReviewResult> WriteVerdictAsync(string account, Key key, string holder, string verdict, string? summary,
+        Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
+    {
+        if (Bad(account) || !Valid(key) || !Text(holder, 256) || !Verdicts.Contains(verdict) || summary is not null && !Summary(summary)) { return Refused("bad-request"); }
+        return Change(account, key, authorized, ct, (now, current) =>
+            current?.Final == true ? new("final", current)
+            : current is null || !current.Claimed(now) || current.Holder != holder ? new("stale", current)
+            : new(null, current with { Revision = current.Revision + 1, Holder = null, LeaseEnds = null, Verdict = verdict, Summary = summary, Writer = holder, WrittenAt = now }));
+    }
+
+    // Every family's record at one exact head, in family order: what CI's review-need read (S1) consumes.
+    public async Task<ReviewResult> ReadAsync(string account, string repository, int pr, string head, Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
+    {
+        if (Bad(account) || !Valid(new Key(repository, pr, head, "x"))) { return new("bad-request"); }
+        var prefix = HeadPrefix(repository, pr, head);
+        var (status, result) = await fence.RunAsync(account, [prefix], s =>
+        {
+            try
+            {
+                var records = s.Rows.Values.Select(Read).OrderBy(r => r.Key.Family, StringComparer.Ordinal).ToList();
+                return new Decision<ReviewResult>(new(null, Records: records, At: s.Now), [], ExpirySeen(s, records) ? s.Fence : null);
+            }
+            catch (Exception e) when (e is RequestFailedException or FormatException or InvalidOperationException) { return new Decision<ReviewResult>(new("unavailable"), []); }
+        }, ct, authorized);
+        return Map(status, result);
+    }
+
+    delegate ReviewResult Decide(DateTimeOffset now, ReviewRecord? current);
+
+    async Task<ReviewResult> Change(string account, Key key, Func<CancellationToken, Task<bool>>? authorized, CancellationToken ct, Decide decide)
+    {
+        var row = RowKey(key);
+        var (status, result) = await fence.RunAsync(account, [HeadPrefix(key.Repository, key.Pr, key.Head)], s =>
+        {
+            var records = new Dictionary<string, (ReviewRecord Record, ETag ETag)>(StringComparer.Ordinal);
+            try { foreach (var e in s.Rows.Values) { records[e.RowKey] = (Read(e), e.ETag); } }
+            catch (Exception e) when (e is RequestFailedException or FormatException or InvalidOperationException) { return new Decision<ReviewResult>(new("unavailable"), []); }
+            records.TryGetValue(row, out var current);
+            var answer = decide(s.Now, current.Record);
+            if (answer.Error is not null || answer.Record is not { } next)
+            { return new Decision<ReviewResult>(answer with { At = s.Now }, [], ExpirySeen(s, records.Values.Select(r => r.Record)) ? s.Fence : null); }
+            if (current.Record is null && records.Count >= MaxFamilies) { return new Decision<ReviewResult>(new("too-many"), []); }
+            TableTransactionAction write = current.Record is null ? new(TableTransactionActionType.Add, Entity(row, next))
+                : new(TableTransactionActionType.UpdateReplace, Entity(row, next), current.ETag);
+            return new Decision<ReviewResult>(answer with { At = s.Now }, [write]);
+        }, ct, authorized);
+        return Map(status, result);
+    }
+
+    // A lease seen expired for the first time is committed (F's SeenAt advances past it), even by a read or a refusal, so a later
+    // store response carrying an earlier time can never make that holder live again.
+    static bool ExpirySeen(Snapshot s, IEnumerable<ReviewRecord> records) =>
+        records.Any(r => r.LeaseEnds is { } ends && ends <= s.Now && s.Fence.SeenAt < ends);
+
+    static ReviewResult Map(Status status, ReviewResult? result) => status switch
+    {
+        Status.Committed or Status.ReadOnly => result!,
+        Status.Busy => new("busy"),
+        Status.NotAllowed => new("not-allowed"),
+        Status.Unknown => new("unknown"),
+        _ => new("unavailable"),
+    };
+
+    static Task<ReviewResult> Refused(string error) => Task.FromResult(new ReviewResult(error));
+
+    static bool Bad(string? account) => string.IsNullOrEmpty(account);
+
+    // owner/name as GitHub allows, a positive PR number, a full lowercase 40-hex head and a short lowercase family name.
+    internal static bool Valid(Key k) => k.Repository.Split('/') is [var owner, var name] && Name(owner) && Name(name) && k.Pr > 0
+        && k.Head is { Length: 40 } && k.Head.All(c => char.IsAsciiDigit(c) || c is >= 'a' and <= 'f')
+        && k.Family is { Length: > 0 and <= 32 } && k.Family.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c == '-');
+
+    static bool Name(string s) => s.Length is > 0 and <= 100 && s.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
+
+    static bool Text(string? s, int max) => s is { Length: > 0 } && s.Length <= max && s.All(c => c is > ' ' and < (char)127);
+
+    // At most 4 KB of plain text: no control characters other than line breaks and tabs.
+    static bool Summary(string s) => Encoding.UTF8.GetByteCount(s) <= MaxSummary && s.All(c => !char.IsControl(c) || c is '\n' or '\r' or '\t');
+
+    static string HeadPrefix(string repository, int pr, string head) =>
+        Prefix + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{repository.ToLowerInvariant()}#{pr}@{head}"))) + "~";
+
+    static string RowKey(Key k) => HeadPrefix(k.Repository, k.Pr, k.Head) + k.Family;
+
+    static TableEntity Entity(string row, ReviewRecord r) => new("", row)
+    {
+        ["repository"] = r.Key.Repository, ["pr"] = r.Key.Pr, ["head"] = r.Key.Head, ["family"] = r.Key.Family, ["revision"] = r.Revision,
+        ["holder"] = r.Holder, ["leaseEnds"] = r.LeaseEnds, ["readerSession"] = r.ReaderSession, ["model"] = r.Model,
+        ["verdict"] = r.Verdict, ["summary"] = r.Summary, ["writer"] = r.Writer, ["writtenAt"] = r.WrittenAt,
+    };
+
+    // A row this relay cannot read fails the operation (unavailable); it is never read as no record.
+    static ReviewRecord Read(TableEntity e)
+    {
+        var key = new Key(e.GetString("repository") ?? "", e.GetInt32("pr") ?? 0, e.GetString("head") ?? "", e.GetString("family") ?? "");
+        var r = new ReviewRecord(key, e.GetInt64("revision") ?? 0, e.GetString("holder"), e.GetDateTimeOffset("leaseEnds"), e.GetString("readerSession"),
+            e.GetString("model"), e.GetString("verdict"), e.GetString("summary"), e.GetString("writer"), e.GetDateTimeOffset("writtenAt"));
+        return Valid(key) && e.RowKey == RowKey(key) && r.Revision >= 1 && (r.Holder is null) == (r.LeaseEnds is null)
+            && (r.Verdict is null ? r.WrittenAt is null && r.Writer is null : Verdicts.Contains(r.Verdict) && r.WrittenAt is not null && r.Writer is not null && r.Holder is null)
+            ? r : throw new RequestFailedException("Unreadable review record.");
+    }
+}

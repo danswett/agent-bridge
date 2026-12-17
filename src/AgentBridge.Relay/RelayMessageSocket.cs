@@ -7,10 +7,10 @@ namespace AgentBridge.Relay;
 // The queue keeps no state outside the store and commits by CAS, so this second instance over the
 // ingress store behaves like another replica's.
 public sealed class RelayMessageSockets(RelayMessageIngress ingress, IRosterStore? store,
-    ILoggerFactory logs, TimeProvider time)
+    ILoggerFactory logs, TimeProvider time, RelayMessageOptions? policy = null)
 {
     readonly RelayMessageQueue? queue = store is null ? null :
-        new(store, logs.CreateLogger<RelayMessageQueue>(), time);
+        (policy ?? new()).Queue(store, logs.CreateLogger<RelayMessageQueue>(), time);
 
     public RelayMessageSocket Attach(IRelayMessagePeer peer)
     {

@@ -21,6 +21,8 @@ internal sealed class SessionState
     public string? UserMessageKey;
     // The id of the latest turn (activity.turn): of the record that started it, as history gives it.
     public string? TurnId;
+    // When that record was written: the turn's start (roster turn.startedAt, #5728). Null with the id, or when the record has no time.
+    public DateTimeOffset? TurnStartedAt;
     // The latest text, from whichever agent wrote it last, as older clients have it.
     public string? Response;
     // The turn the main agent's own latest reply was written in (activity.responseTurn): a new
@@ -145,7 +147,7 @@ internal sealed class SessionState
     public void Reset()
     {
         FirstUserMessage = null;
-        CustomTitle = null; AgentTitle = null; UserMessage = null; UserMessageFrom = null; UserMessageLabel = null; UserMessageKey = null; TurnId = null; ResponseTurn = null; Response = null; Reasoning = null; Model = null; Effort = null; Context = null;
+        CustomTitle = null; AgentTitle = null; UserMessage = null; UserMessageFrom = null; UserMessageLabel = null; UserMessageKey = null; TurnId = null; TurnStartedAt = null; ResponseTurn = null; Response = null; Reasoning = null; Model = null; Effort = null; Context = null;
         ResponseBy = null; ReasoningBy = null; OwnResponse = null; OwnResponseCut = false; OwnReasoning = null; OwnAt = null;
         Notice = null; ResponseId = null; ResponseRef = null;
         MainText = null;

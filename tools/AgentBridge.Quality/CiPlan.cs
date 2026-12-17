@@ -16,6 +16,9 @@ static partial class CiPlan
     const string Gate = "quality-gate";
     const string AppGate = "app-gate";
     static readonly string[] ShadowJobs = ["app-shards", "app-shards-join"];
+    // The merge-burst canceller (MainCoalesce): it reads the plan's list of earlier runs, not a selection, and checks nothing.
+    const string Coalesce = "coalesce";
+    const string CoalesceIf = "github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.coalesce != ''";
     const string PublishGate = "publish-gate";
     // The output the plan job sets, outside the selector, when the whole ring must run: it gates
     // nothing by its own name.
@@ -61,7 +64,7 @@ static partial class CiPlan
     const string AppStepNeeds = "${{ steps.waiver.outputs.needs || toJSON(needs) }}";
     // The step's whole command, compared exactly: a shell comment or another command in the script that
     // merely mentions the expression is not it (YAML comments never reach the parsed scalar).
-    const string AppStepRun = "echo \"result=$(echo \"$NEEDS\" | jq -r '.app.result')\" >> \"$GITHUB_OUTPUT\"";
+    const string AppStepRun = "\"result=$((ConvertFrom-Json $env:NEEDS -AsHashtable).app.result ?? 'null')\" | Add-Content $env:GITHUB_OUTPUT";
     const string ConcurrencyGroup =
         "${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}";
     const string CancelInProgress = "${{ github.event_name == 'pull_request' }}";
@@ -93,20 +96,23 @@ static partial class CiPlan
     // App and installer use their own plan outputs, on main too (#1910); manual whole-ring
     // plans still select both. Other jobs keep the selector-independent whole-ring bypass.
     // A job whose every leg the catalog makes post-merge skips pull requests (#3209).
-    static string GatedJobIf(string id, bool postMerge, bool usesPack)
+    static string GatedJobIf(string id, bool postMerge, bool usesPack, bool usesPool = false)
     {
         var selected = id is "app-pack" or "app" or "app-installer"
             ? $"needs.plan.outputs.{id} == 'true'"
             : $"needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.{id} == 'true'";
         // Consumers fail on unavailable input rather than inheriting the producer's implicit skip.
-        var guards = (id == "app-installer" || id == "app" && usesPack ? "!cancelled() && " : "") + (postMerge ? NotPullRequest + " && " : "");
+        var guards = (id == "app-installer" || id == "app" && usesPack ? "!cancelled() && " : "") + (postMerge ? NotPullRequest + " && " : "")
+            // A main push with AB_CI_MAIN_PUSH_SHARDS skips runner-pool on purpose (docs/design/ci-runners.md); a failed one still stops product.
+            + (usesPool ? "!cancelled() && needs.plan.result == 'success' && (needs.runner-pool.result == 'success' || needs.runner-pool.result == 'skipped') && " : "");
         return guards.Length == 0 ? selected : $"{guards}({selected})";
     }
 
     // Tiers (quality/README.md §4.9, #3209): a pull request runs only blocking legs, main both. A
     // job with some post-merge legs lists them in its matrix include only off pull requests.
     const string NotPullRequest = "github.event_name != 'pull_request'";
-    [GeneratedRegex(@"^\$\{\{ fromJSON\(format\('\[\{0\}\{1\}\]', '(?<blocking>[^']*)', github\.event_name != 'pull_request' && ',(?<post>[^']*)' \|\| ''\)\) \}\}$")]
+    // A push on the release train may also leave the post-merge legs to the release dispatch (docs/design/validation-rings-and-release-train.md §3.10).
+    [GeneratedRegex(@"^\$\{\{ fromJSON\(format\('\[\{0\}\{1\}\]', '(?<blocking>[^']*)', github\.event_name != 'pull_request'(?: && !\(github\.event_name == 'push' && vars\.AB_CI_RELEASE_TRAIN == 'true' && needs\.plan\.outputs\.app-installer != 'true'\))? && ',(?<post>[^']*)' \|\| ''\)\) \}\}$")]
     private static partial Regex TierInclude();
     [GeneratedRegex(@"\$\{\{ matrix\.([A-Za-z0-9_-]+) \}\}")]
     private static partial Regex MatrixName();
@@ -149,6 +155,9 @@ static partial class CiPlan
             if (jobs.TryGetValue(appGateId, out var releaseGate) && Needs(releaseGate).Contains(id))
                 Add($"ci.yml {appGateId} must not wait on shadow job {id}");
         }
+        if (jobs.TryGetValue(Coalesce, out var coalesce) && (!Needs(coalesce).SetEquals([Plan]) || Expression(Scalar(coalesce, "if") ?? "") != CoalesceIf
+            || Scalar(coalesce, "continue-on-error") != "true"))
+            Add($"ci.yml {Coalesce} must need exactly [plan], run only if: {CoalesceIf}, and continue on error");
 
         // Main replaces only the pending run; the running run and reruns finish (quality/README.md §4.7).
         if (Child(root, "concurrency") is not YamlMappingNode concurrency
@@ -192,13 +201,13 @@ static partial class CiPlan
         // shape, so the whole ring runs it whatever the plan says, and quality-gate can tell from
         // the job's own output whether it had to run.
         var gated = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (var (id, job) in jobs.Where(j => !ShadowJobs.Contains(j.Key)))
+        foreach (var (id, job) in jobs.Where(j => !ShadowJobs.Contains(j.Key) && j.Key != Coalesce))
         {
             var condition = Expression(Scalar(job, "if") ?? "");
             if (!ReadsPlan().IsMatch(condition))
                 continue;
             gated.Add(id);
-            var expected = GatedJobIf(id, pullRequestOff.Contains(id), Needs(job).Contains("app-pack"));
+            var expected = GatedJobIf(id, pullRequestOff.Contains(id), Needs(job).Contains("app-pack"), Needs(job).Contains("runner-pool"));
             if (condition != expected)
                 Add($"ci.yml job {id} is gated on the plan, but its if: isn't exactly: {expected}");
         }
@@ -306,7 +315,7 @@ static partial class CiPlan
             // on main after the gate, stay out; a check placed
             // downstream of the gate (needs: quality-gate) could fail after it passed, so it's
             // reported too.
-            foreach (var (id, job) in jobs.Where(j => j.Key is not (Gate or Plan or AppGate) && !Delivery.Contains(j.Key) && !ShadowJobs.Contains(j.Key)
+            foreach (var (id, job) in jobs.Where(j => j.Key is not (Gate or Plan or AppGate) && !Delivery.Contains(j.Key) && !ShadowJobs.Contains(j.Key) && j.Key != Coalesce
                 && !(appGateId == AppGate && j.Key is "app-pack" or "app" or "app-installer")))
                 if (!gateNeeds.Contains(id))
                     Add($"ci.yml job {id} isn't in {Gate}'s needs, so its result wouldn't count (only {string.Join(", ", Delivery.Order(StringComparer.Ordinal))} may stay out)");
