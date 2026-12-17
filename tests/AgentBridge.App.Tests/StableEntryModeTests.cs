@@ -65,9 +65,9 @@ public sealed partial class SlotPreparationTests
     [InlineData("syntax")]
     [InlineData("bad-reference")]
     [InlineData("corrupt-slot")]
-    public async Task Invalid_pointer_reaches_the_stable_entry_failure_filter(string damage)
+    public async Task Invalid_pointer_with_no_usable_fallback_reaches_the_stable_entry_failure_filter(string damage)
     {
-        LegacyFile();
+        Directory.CreateDirectory(Root);
         File.WriteAllText(Path.Combine(Root, "Update.exe"), "fixture");
         if (damage is "bad-reference" or "corrupt-slot")
         {
@@ -76,7 +76,11 @@ public sealed partial class SlotPreparationTests
             if (damage == "bad-reference")
                 File.WriteAllText(PointerFile, File.ReadAllText(PointerFile)
                     .Replace(target.Package, "../outside.nupkg", StringComparison.Ordinal));
-            else { File.WriteAllText(Path.Combine(Root, target.Slot.RelativePath, "AgentBridge.exe"), "corrupt"); }
+            else
+            {
+                File.WriteAllText(Path.Combine(Root, target.Slot.RelativePath, "AgentBridge.exe"), "corrupt");
+                File.Delete(Path.Combine(Root, target.Package));
+            }
         }
         else
         {
@@ -89,8 +93,25 @@ public sealed partial class SlotPreparationTests
             _ => { started = true; return Task.FromResult(0); });
         Assert.False(started);
         Assert.Equal(1, code);
-        Assert.StartsWith("stable-entry failed: ", Assert.Single(logs));
-        Assert.Contains(damage == "syntax" ? "Json" : nameof(InvalidDataException), logs[0]);
+        Assert.StartsWith("stable-entry failed: ", logs[^1]);
+        Assert.Contains(damage switch { "syntax" => "Json", "corrupt-slot" => nameof(PackageMismatchException), _ => nameof(InvalidDataException) }, logs[^1]);
+    }
+
+    [Fact]
+    public async Task A_repaired_slot_starts_and_the_repair_is_logged()
+    {
+        Directory.CreateDirectory(Root);
+        File.WriteAllText(Path.Combine(Root, "Update.exe"), "fixture");
+        var target = PointerTarget("retained");
+        new SlotPointer(Root).Publish(target);
+        File.WriteAllText(Path.Combine(Root, target.Slot.RelativePath, "AgentBridge.exe"), "corrupt");
+        string? started = null;
+        var logs = new List<string>();
+        var code = await StableEntryMode.RunGuardedAsync(Path.Combine(Root, "AgentBridge.exe"), [], logs.Add,
+            info => { started = info.FileName; return Task.FromResult(0); });
+        Assert.Equal(0, code);
+        Assert.Equal(Path.Combine(Root, target.Slot.RelativePath, "AgentBridge.exe"), started);
+        Assert.StartsWith("stable-entry repair: ", Assert.Single(logs));
     }
 
     [Fact]
@@ -118,6 +139,21 @@ public sealed partial class SlotPreparationTests
             [(Path.Combine(Root, old.Slot.RelativePath, "agent-bridge-hostw.exe"), "1"),
              (Path.Combine(Root, next.Slot.RelativePath, "agent-bridge-hostw.exe"), "switch")],
             started);
+    }
+
+    [Fact]
+    public async Task A_root_started_for_a_switch_starts_its_first_slot_launcher_as_a_switch_too()
+    {
+        LegacyFile();
+        File.WriteAllText(Path.Combine(Root, "Update.exe"), "fixture");
+        new SlotPointer(Root).Publish(PointerTarget("next"));
+        string? mode = null;
+        Assert.Equal(0, await StableEntryMode.RunAsync(Path.Combine(Root, "agent-bridge-hostw.exe"), ["serve"], info =>
+        {
+            mode = info.Environment[AgentBridge.Local.HostLauncherContract.StableEntryVariable];
+            return Task.FromResult(0);
+        }, resumed: true));
+        Assert.Equal("switch", mode);
     }
 
     [Fact]

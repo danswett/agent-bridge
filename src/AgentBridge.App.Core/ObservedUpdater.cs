@@ -297,10 +297,17 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
         : error is OperationCanceledException cancelled && error.InnerException is not TimeoutException
         && (error is not TaskCanceledException || cancelled.CancellationToken.IsCancellationRequested);
 
-    public void ApplyAndRestart(string version, Action? handedOver = null)
+    public void ApplyAndRestart(string version, Action? handedOver = null) => Apply(version, handedOver, null);
+    public void ApplyAndRestart(string version, Action? handedOver, bool keepsHostRunning) => Apply(version, handedOver, keepsHostRunning);
+
+    void Apply(string version, Action? handedOver, bool? keepsHostRunning)
     {
         RefuseHalted(version);
-        try { inner.ApplyAndRestart(version, handedOver); }
+        try
+        {
+            if (keepsHostRunning is { } keep) { inner.ApplyAndRestart(version, handedOver, keep); }
+            else { inner.ApplyAndRestart(version, handedOver); }
+        }
         catch (Exception e) when (UpdatePackageTlsException.IsTls(e)) { throw new UpdatePackageTlsException("applying", e); }
     }
 

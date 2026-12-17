@@ -39,8 +39,8 @@ public static partial class PackageProcesses
             if (kind is null) { continue; }
             if (p.Image is not null && !p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase)
                 && !stable.Contains(Path.GetFullPath(p.Image), StringComparer.OrdinalIgnoreCase)) { continue; }
-            // The exact stdio MCP child is a stateless agent client, not a profile's serving host.
-            if (kind == "host" && NativeHostProcesses.IsMcpClient(p.Image, p.StartedAt, p.CommandLine)) { continue; }
+            // A CLI run (send, inbox, fleet, status, mcp, ...) is a client of a host, not a profile's serving host.
+            if (kind == "host" && NativeHostProcesses.IsClient(p.Image, p.StartedAt, p.CommandLine)) { continue; }
             // Its pipe, not whether this process may look at it, says whose host it is: the update
             // holds and then restores it as one of the installation's transaction.
             if (kind == "host" && p.StartedAt is { } at && proven.TryGetValue(p.Pid, out var by) && by.Started == at) { continue; }
@@ -56,6 +56,41 @@ public static partial class PackageProcesses
                 + (p.Image is null || p.StartedAt is null ? "runs and cannot be looked at" : "runs from this installation");
         }
         return null;
+    }
+
+    // #7990: what keeps the startup files from being updated, or null: a host of this installation that holds a profile's
+    // state (by its verb, as the updater tells, #7994), or a launcher, which supervises one. One that cannot be looked at
+    // counts (not knowing is not permission); CLI clients and apps do not.
+    public static string? StateHolder(string root) => StateHolder(root, Running());
+
+    internal static string? StateHolder(string root, IEnumerable<Observed> running)
+    {
+        var prefix = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) + Path.DirectorySeparatorChar;
+        foreach (var p in running)
+        {
+            var kind = p.Name switch { "agent-bridge-host" => "host", "agent-bridge-hostw" => "launcher", _ => null };
+            if (kind is null || p.Image is not null && !p.Image.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) { continue; }
+            if (kind == "host" && NativeHostProcesses.IsClient(p.Image, p.StartedAt, p.CommandLine)) { continue; }
+            return $"a bridge {kind} (pid {p.Pid}) " + (p.Image is null || p.StartedAt is null ? "runs and cannot be looked at" : "runs from this installation");
+        }
+        return null;
+    }
+
+    // CLI runs of this installation other than mcp children (which live as long as their session): a
+    // bounded wait for them to end lets a send or inbox read finish; Update.exe ends any that remain before Update.exe ends the package.
+    public static async Task ClientsEndedAsync(TimeSpan most, CancellationToken ct = default)
+    {
+        var until = DateTimeOffset.UtcNow + most;
+        while (Clients(AppContext.BaseDirectory, Environment.ProcessId, NativeHostProcesses.Running()).Any() && DateTimeOffset.UtcNow < until)
+        { await Task.Delay(TimeSpan.FromMilliseconds(250), ct); }
+    }
+
+    internal static IEnumerable<int> Clients(string appFolder, int ownPid, IEnumerable<NativeHostProcesses.Observed> running)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appFolder)) + Path.DirectorySeparatorChar;
+        return running.Where(p => p.Pid != ownPid && p.Image is not null && p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+            && NativeHostProcesses.IsClient(p.Image, p.StartedAt, p.CommandLine) && NativeHostProcesses.Verb(p.CommandLine) != "mcp")
+            .Select(p => p.Pid);
     }
 
     // #7004: the profiles of this installation's other running apps, by their own command line;
