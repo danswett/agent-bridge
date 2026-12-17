@@ -18,7 +18,7 @@ public sealed class RemoteAuthorization : IDisposable
         FleetAutoLaunch.Op, FleetRemoteLaunch.Op, FleetRemoteEnd.Op];
     static readonly HashSet<string> PersonOperations =
     [
-        .. Reads, Ops.SessionsFocus, Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, SessionWindows.Show, SessionInput.Clear, DisplayTitles.Op,
+        .. Reads, Ops.SessionsFocus, Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, Pauses.Op, Pauses.ListOp, SessionWindows.Show, SessionInput.Clear, DisplayTitles.Op,
         // A session's earlier turns: a person's devices only, never the HA connector's service role,
         // whose connector-read profile is the latest exchange (docs/protocol/v1-history.md).
         HistoryProtocol.Op, ThumbnailProtocol.Op,
@@ -121,7 +121,7 @@ public sealed class RemoteAuthorization : IDisposable
         if (op == MailboxPersonCommands.Op) { return sessions.InboxFromDevice(channel, data, IsPinnedPerson(channel)); }
         var audit = op is LaunchProtocol.Launch or Ops.SessionAnswer ? launchAudit : null;
         var ingress = audit is null ? null : new GateLaunchIngress("relay", "person-client", $"person:{channel.PeerId}", audit.ControlWriterRun);
-        if (!Enabled) { return await sessions.HandleAsync(channel, op, data, hello => DiagnosticsFor(channel, hello), op == Ops.SessionStop ? launchAudit : audit, ingress); }
+        if (!Enabled) { return await sessions.HandleAsync(channel, op, data, hello => DiagnosticsFor(channel, hello), op is Ops.SessionStop or Pauses.Op ? launchAudit : audit, ingress); }
         if (!Allows(channel) || !leases.TryGetValue(channel, out var lease)) { throw new InvalidOperationException("the peer is not authorized"); }
         var operations = lease.Role switch
         {
@@ -136,7 +136,7 @@ public sealed class RemoteAuthorization : IDisposable
         { throw new InvalidOperationException("the peer role does not allow this operation"); }
         ReplyIntent ReplyIntentNow() => !channel.Closed.IsCompleted && Store.Current(lease, channel.Relay.AccountId)
             ? ReplyIntent.Steer : ReplyIntent.Unknown;
-        return await sessions.HandleAsync(channel, op, data, hello => Shape(channel, hello), op == Ops.SessionStop ? launchAudit : audit, ingress,
+        return await sessions.HandleAsync(channel, op, data, hello => Shape(channel, hello), op is Ops.SessionStop or Pauses.Op ? launchAudit : audit, ingress,
             replyIntent: op == Ops.SessionReply && lease.Role == TrustedPeerStore.Person ? ReplyIntentNow : null);
     };
 

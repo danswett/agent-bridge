@@ -185,6 +185,7 @@ public static class ProtocolVectors
             .Valid("partial", session with { State = SessionLoadState.Partial, CpuPercent = null })
             .Valid("no-figure", new SessionLoad { Session = SessionId })
             .Valid("descriptors", session with { Agent = LoadAgentKind.Direct, HandleKind = LoadHandleKind.Fds })
+            .Valid("pausable", session with { Pausable = true })
             .Reads("unknown-enums", """{"session":"s-1","agent":"future","state":"future","handleKind":"future"}""");
         // The local pipe's reply (#2982): only the four figures launch admission reads, never a session list or machine totals.
         f.Record<MachineLoadFigures>(Host)
@@ -757,6 +758,11 @@ public static class ProtocolVectors
             .Valid("confirm", new StopResult(StopOutcome.Confirm, "this session is still working; the confirmation lapses in 10 s") { Confirm = "q2vU3dJ7n0x-AbC_9zYw1A", ConfirmSeconds = 10 })
             .Valid("refused", new StopResult(StopOutcome.Refused, "the session is elevated"))
             .Reads("an-unknown-outcome-reads-as-failed", """{"outcome":"paused","reason":"later"}""");
+        f.Record<PausedList>(Host)
+            .Valid("one", new PausedList([new PausedSession { Id = SessionId, Agent = AgentKind.Copilot, Title = "Fix the build", Cwd = "C:\\src\\app", PausedAt = T0 }]))
+            .Valid("none", new PausedList([]));
+        f.Record<PausedSession>(Host)
+            .Valid("minimal", new PausedSession { Id = SessionId, Agent = AgentKind.Claude, PausedAt = T0 });
         f.Record<ShowWindowRequest>(Client)
             .Valid("a-session", new ShowWindowRequest(SessionId))
             .Refused("not-an-object", "[]");

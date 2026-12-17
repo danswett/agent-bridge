@@ -183,13 +183,13 @@ public sealed class StopFlowTests : IAsyncLifetime
     static StopResult CliResult(string output) =>
         System.Text.Json.JsonSerializer.Deserialize<StopResult>(output, ProtocolJson.Options)!;
 
-    LocalServer AuditedStops(string profile)
+    LocalServer AuditedStops(string profile, PausedSessions? paused = null, CallerKind caller = CallerKind.App)
     {
         var audit = new AgentAuditLog(profile, clock, logged.Enqueue);
-        var service = new SessionService(source, new MachineInfo("fixture", "Fixture", "windows", "0.1.0"), stops: Stopper());
+        var service = new SessionService(source, new MachineInfo("fixture", "Fixture", "windows", "0.1.0"), stops: Stopper()) { Paused = paused };
         host.Hub.Handler = (channel, op, data) => service.HandleAsync(channel, op, data, null, audit);
         return LocalServer.Start(LocalEndpoint.For(f.Root), LocalApi.Handler(service, null!,
-            new FixedCallerGuard(new Caller(CallerKind.App, "fixture")), audit: audit));
+            new FixedCallerGuard(new Caller(caller, "fixture")), audit: audit));
     }
 
     [Theory]
@@ -349,6 +349,40 @@ public sealed class StopFlowTests : IAsyncLifetime
         var response = await channel.RequestAsync(Ops.SessionStop, new { id = Id, request = Guid.NewGuid().ToString() });
         Assert.Equal("ended", response.GetProperty("result").GetProperty("outcome").GetString());
         Assert.Contains(logged, l => l.StartsWith("audit_write_failed kind=stop ", StringComparison.Ordinal));
+    }
+
+    // session.pause (Relieve): the stop path, audited as a stop, then listed as paused until the session is live again.
+    [Fact]
+    public async Task A_pause_ends_through_the_stop_path_and_lists_the_session_until_it_is_live_again()
+    {
+        var profile = Path.Combine(f.Root, "gate");
+        var paused = new PausedSessions(f.Root, source);
+        await using var local = AuditedStops(profile, paused);
+        await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(f.Root));
+        var response = await channel.RequestAsync(Pauses.Op, new { id = Id, request = Guid.NewGuid().ToString() });
+        Assert.Equal("ended", response.GetProperty("result").GetProperty("outcome").GetString());
+        Assert.Equal(Ops.SessionStop, Assert.Single(GateAuditProjection.Load(profile).Rows, r => r.Outcome == "ended").Action);
+        var listed = (await channel.RequestAsync(Pauses.ListOp, new { })).GetProperty("result").Deserialize<PausedList>(ProtocolJson.Options)!;
+        var mark = Assert.Single(listed.Sessions);
+        Assert.Equal((Id, AgentKind.Copilot), (mark.Id, mark.Agent));
+        Assert.Single(new PausedSessions(f.Root, source).List().Sessions);
+
+        control.Run(AgentKind.Copilot, Pid, Started);
+        await source.RefreshAsync();
+        Assert.NotNull(source.Get(Id));
+        Assert.Empty(paused.List().Sessions);
+        Assert.Empty(new PausedSessions(f.Root, source).List().Sessions);
+    }
+
+    [Fact]
+    public async Task A_pause_from_inside_an_agent_session_is_refused_and_ends_nothing()
+    {
+        await using var local = AuditedStops(Path.Combine(f.Root, "gate"), new PausedSessions(f.Root, source), CallerKind.Agent);
+        await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(f.Root));
+        var response = await channel.RequestAsync(Pauses.Op, new { id = Id, request = Guid.NewGuid().ToString() });
+        Assert.False(response.GetProperty("ok").GetBoolean());
+        Assert.Empty(injector.Plans);
+        Assert.NotNull(source.Get(Id));
     }
 
     // The fallback still binds the request to its caller in memory: another person cannot join or read it.

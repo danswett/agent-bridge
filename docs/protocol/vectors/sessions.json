@@ -10498,6 +10498,97 @@
       ],
       "refused": []
     },
+    "PausedList": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "one",
+          "json": {
+            "sessions": [
+              {
+                "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
+                "agent": "copilot",
+                "title": "Fix the build",
+                "cwd": "C:\\src\\app",
+                "pausedAt": "2026-10-28T04:22:43.182Z"
+              }
+            ]
+          }
+        },
+        {
+          "name": "none",
+          "json": {
+            "sessions": []
+          }
+        },
+        {
+          "name": "wrong-type-sessions",
+          "json": {
+            "sessions": "wrong"
+          },
+          "reads": {
+            "sessions": []
+          }
+        }
+      ],
+      "refused": []
+    },
+    "PausedSession": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "minimal",
+          "json": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
+            "agent": "claude",
+            "pausedAt": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "missing-agent",
+          "json": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
+            "pausedAt": "2026-10-28T04:22:43.182Z"
+          },
+          "reads": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
+            "agent": "unknown",
+            "pausedAt": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "missing-pausedAt",
+          "json": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
+            "agent": "claude"
+          },
+          "reads": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
+            "agent": "claude",
+            "pausedAt": "0001-01-01T00:00:00.000Z"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "missing-id",
+          "json": {
+            "agent": "claude",
+            "pausedAt": "2026-10-28T04:22:43.182Z"
+          },
+          "refusedBy": "parse"
+        },
+        {
+          "name": "wrong-type-id",
+          "json": {
+            "id": 42,
+            "agent": "claude",
+            "pausedAt": "2026-10-28T04:22:43.182Z"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
     "ShowWindowRequest": {
       "direction": "client",
       "valid": [

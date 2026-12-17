@@ -138,6 +138,20 @@
           }
         },
         {
+          "name": "pausable",
+          "json": {
+            "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
+            "agent": "agency",
+            "processes": 3,
+            "cpuPercent": 12.5,
+            "workingSetBytes": 104857600,
+            "handles": 42,
+            "handleKind": "handles",
+            "state": "fresh",
+            "pausable": true
+          }
+        },
+        {
           "name": "unknown-enums",
           "json": {
             "session": "s-1",

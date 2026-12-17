@@ -1024,6 +1024,7 @@ async Task<int> ServeAsync(HostHandover handover)
         ClientOf = channel => PersonDevices.Client(personRoster, channel),
         FleetNames = fleetNames,
         SessionTitles = sessionTitles,
+        Paused = new PausedSessions(identity.Folder, source, Log),
         // Said in hello so a phone shows the machine read-only and why.
         ReadOnly = OfferedReadOnly,
         G5 = g5,
@@ -1043,6 +1044,7 @@ async Task<int> ServeAsync(HostHandover handover)
         LiteKill = liteKill,
         FleetFlags = fleetFlags,
     };
+    loadService.Pausable = service.Pausable;
     Log(settings.LoadStatus);
     // Who is on the other end of the pipe: the app beside this host, or something inside an
     // agent session, which may not manage it (§6.3 invariant 13).

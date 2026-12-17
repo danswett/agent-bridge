@@ -85,6 +85,7 @@ with the wrong type):
 | `Session` | `id`, `machine` | |
 | `PendingMessage` | `request` | `sender` |
 | `SessionLoad` ([v1-machine-load.md](v1-machine-load.md)) | `session` | |
+| `PausedSession` | `id` | |
 | `Subagent` | `id` | |
 | `ToolCall` | `id` | |
 | `Activity` | | `source`, `userMessageFrom` |
@@ -1589,6 +1590,21 @@ From the moment it starts until the outcome, the session is upserted as `ending`
 holds it against answers and replies (`busy`), which share the per-session serialization.
 The terminal window or tab the agent ran in is left open: the person may have other work in
 it.
+
+### `session.pause` and `session.paused` (Relieve)
+
+`session.pause` frees a session's memory and keeps it resumable (ui.md 6.6.1 rule 7). Its
+request, outcomes, two-press rule, refusals and graceful `/exit` are exactly `session.stop`'s,
+and so is its audit row, whose action reads `session.stop`. Offered with the capability
+`sessions.pause`, to the app and persons, never to an agent's own session. It is refused
+when the host could not resume the session: no known agent, no working folder, or no process.
+On `ended`, the host also records the session as paused, in its own folder, so it survives
+a restart.
+
+`session.paused` (no `data`) lists them, newest first, at most 64:
+`{ "sessions": [{ "id", "agent", "title"?, "cwd"?, "pausedAt" }] }`. A session leaves the list
+as soon as it is live again. There is no resume op: resume is `session.launch` with `resume`
+set to the id, with that op's gate and audit.
 
 ### `session.window.show`
 

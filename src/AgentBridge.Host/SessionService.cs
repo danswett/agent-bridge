@@ -56,6 +56,8 @@ public sealed class SessionService
     public TimeProvider Time { get; init; } = TimeProvider.System;
     public Fleet.FleetNames? FleetNames { get; init; }
     public Fleet.SessionTitles? SessionTitles { get; init; }
+    // session.pause and session.paused (Pauses): null where this host does not pause sessions.
+    public PausedSessions? Paused { get; init; }
     internal Func<string, string?, string?, SessionQueue>? PendingQueue { get; init; }
     internal OwnerReplyQueue? OwnerReplies { get; init; }
     internal Func<IProtocolChannel, ReplyIntent, OwnerReplyAuthority?>? OwnerAuthority { get; init; }
@@ -375,6 +377,10 @@ public sealed class SessionService
                 return Attach(channel, op, data);
             case Ops.SessionStop:
                 return await StopAsync(channel, data, actionAudit);
+            case Pauses.Op:
+                return await PauseAsync(channel, data, actionAudit);
+            case Pauses.ListOp:
+                return Paused?.List() ?? new PausedList([]);
             case SessionWindows.Show:
                 if (data.ValueKind != JsonValueKind.Object
                     || data.Deserialize<ShowWindowRequest>(ProtocolJson.Options) is not { Id: { Length: > 0 and <= 256 } } windowRequest)
@@ -897,6 +903,7 @@ public sealed class SessionService
         if (attachments is not null && replies?.TakesAttachments == true && channel is SecureChannel && attachments.BlobBytes > 0) { offered.Add(Capabilities.SessionsAttachBlob); }
         if (attachments is not null && replies?.TakesAttachments == true && Direct(channel)) { offered.Add(Capabilities.SessionsAttachDirect); }
         if (stops?.Available == true) { offered.Add(Capabilities.SessionsStop); }
+        if (stops?.Available == true && Paused is not null) { offered.Add(Pauses.Capability); }
         if (ShowSessionWindow is not null) { offered.Add(SessionWindows.Capability); }
         if (ClearInput is not null) { offered.Add(SessionInput.Capability); }
         // Web Push is for devices through the relay; an app on this machine has its own toasts.
@@ -984,6 +991,25 @@ public sealed class SessionService
             ? await StopAudit.StopAsync(audited, source, audit, request, Direct(channel) ? "local" : "relay",
                 Direct(channel) ? "person:local" : $"person:{channel.PeerId}", client: channel is SecureChannel relayed ? ClientOf?.Invoke(relayed) : null)
             : await stops.StopAsync(request);
+    }
+
+    // Whether session.pause would be taken for this session: an agent this host can resume with --resume, a folder to resume
+    // it in, and a host that ends sessions. Whether it can be ended now is the stop path's, as for session.stop.
+    public bool Pausable(string id) => Paused is not null && stops?.Available == true
+        && source.Get(id) is { Agent: not AgentKind.Unknown, Cwd.Length: > 0 } && source.ProcessOf(id) is not null;
+
+    // session.pause: session.stop's path, press for press and audited as a stop, then marked paused once it has ended.
+    async Task<StopResult> PauseAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit)
+    {
+        if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("session.pause needs an id and a request"); }
+        var request = data.Deserialize<StopRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.pause needs an id and a request");
+        if (Paused is null || stops is null) { return new StopResult(StopOutcome.Refused, "this host does not pause sessions"); }
+        // A session already gone is the stop path's to answer (stale), as session.stop would.
+        if (string.IsNullOrEmpty(request.Id) || source.Get(request.Id) is not { } session) { return await StopAsync(channel, data, audit); }
+        if (!Pausable(session.Id)) { return new StopResult(StopOutcome.Refused, "this session can't be paused and resumed here; end it instead"); }
+        var result = await StopAsync(channel, data, audit);
+        if (result.Outcome == StopOutcome.Ended) { Paused.Add(session, Time.GetUtcNow()); }
+        return result;
     }
 
 async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit, GateLaunchIngress? ingress)

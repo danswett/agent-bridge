@@ -13,7 +13,7 @@ public static class LocalApi
 
     // Session ops that act as the person.
     static readonly HashSet<string> Acts =
-        [Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, Ops.AttachmentStart, Ops.AttachmentChunk, Ops.AttachmentDiscard, LaunchProtocol.Launch];
+        [Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, Pauses.Op, Ops.AttachmentStart, Ops.AttachmentChunk, Ops.AttachmentDiscard, LaunchProtocol.Launch];
 
     // What an agent's hello offers: reading only.
     static readonly HashSet<string> AgentCapabilities = [Capabilities.SessionsRead, UsageProtocol.Capability];
@@ -449,9 +449,10 @@ public static class LocalApi
         if (Acts.Contains(op) && callers.Classify(channel, fresh: op == Ops.SessionReply) is { Kind: CallerKind.Agent } agent)
         {
             const string why = "answering, replying, ending and launching sessions are for the person, from the app or a phone";
-            if (op is LaunchProtocol.Launch or Ops.SessionStop && credentials?.Of(channel) is { } credential)
+            if (op is LaunchProtocol.Launch or Ops.SessionStop or Pauses.Op && credentials?.Of(channel) is { } credential)
             {
-                AuditRefusal(credentials, credential, op, data, audit, why, refusals);
+                // A pause is a stop to the audit log, as when it is taken (StopAudit).
+                AuditRefusal(credentials, credential, op == Pauses.Op ? Ops.SessionStop : op, data, audit, why, refusals);
             }
             throw Refuse(op, agent, why, log);
         }
@@ -505,7 +506,7 @@ public static class LocalApi
             CallerKind.Agent => hello with { Capabilities = [.. hello.Capabilities.Where(AgentCapabilities.Contains),
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AncestryHelloCapability } : []] },
             _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability))] },
-        }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop)
+        }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop or Pauses.Op)
             && callers.Classify(channel).Kind is (CallerKind.App or CallerKind.HostCli) ? audit : null,
             replyIntent: op == Ops.SessionReply ? ReplyIntentNow : null);
     };
