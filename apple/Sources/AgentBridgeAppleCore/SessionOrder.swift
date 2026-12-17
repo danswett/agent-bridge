@@ -544,7 +544,7 @@ public extension SessionOrder {
     }
 
     /// Saves listing times not saved yet, as the app goes away.
-    public func flush() {
+    func flush() {
         if listingDirty {
             save()
         }
