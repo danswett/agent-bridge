@@ -79,6 +79,7 @@ public sealed class ActionlintFindingsTests : IDisposable
 
     [Theory]
     [InlineData("merge-rule.yml", "evaluate")]
+    [InlineData("merge-rule.yml", "carry")]
     [InlineData("full-red.yml", "report")]
     [InlineData("relay.yml", "staging")]
     [InlineData("infra-deploy.yml", "staging")]

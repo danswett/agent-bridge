@@ -542,6 +542,24 @@ public sealed class LaunchPieceTests : IDisposable
     }
 
     [Fact]
+    public void A_damaged_cached_copy_is_copied_again_never_trusted_by_its_name()
+    {
+        var source = Directory.CreateDirectory(Path.Combine(root, "package")).FullName;
+        File.WriteAllText(Path.Combine(source, "agent-bridge-host.deps.json"), """{"runtimeTarget":{"name":"fixture"},"targets":{"fixture":{"host/1":{"runtime":{"agent.dll":{}}}}}}""");
+        foreach (var file in new[] { "agent-bridge-host.exe", "agent-bridge-host.dll", "agent-bridge-host.runtimeconfig.json", "agent.dll" })
+        { File.WriteAllText(Path.Combine(source, file), file); }
+        var image = SessionConsoleImage.Describe(source, Path.Combine(root, "cache"));
+        using (SessionConsoleImage.Prepare(image)) { }
+        File.WriteAllText(Path.Combine(image.Folder, "agent-bridge-host.exe"), "");
+        File.Delete(Path.Combine(image.Folder, "agent.dll"));
+        Assert.False(SessionConsoleImage.Intact(image));
+        using (SessionConsoleImage.Prepare(image)) { }
+        Assert.True(SessionConsoleImage.Intact(image));
+        Assert.Equal("agent-bridge-host.exe", File.ReadAllText(image.Executable));
+        Assert.Equal("agent.dll", File.ReadAllText(Path.Combine(image.Folder, "agent.dll")));
+    }
+
+    [Fact]
     public void Prepare_after_the_manifest_drops_an_obsolete_asset_and_the_old_cache_is_pruned_copies_the_new_list()
     {
         var runtime = new CachedConsoleRuntime(root);
