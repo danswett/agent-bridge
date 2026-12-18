@@ -254,6 +254,11 @@ relative slot/version in `root\active-slot.json` is the activation commit point 
 both stable app and host launchers. C prepares complete validated slots **without
 activation**. Never rewrite a running slot or equate directory appearance with activation.
 
+Slot payloads and closed hostw bundles share `SlotPayloadRules`: declared runtime
+dependencies must exist and be acyclic, and archive device-path rejection is
+culture-invariant. Every required runtime asset must be present and nonempty.
+Release manifests prohibit DTDs and external XML resolution.
+
 D must first prove atomic pointer publication on Windows (candidate: `ReplaceFileW`
 for an existing pointer; initial publication and crash durability need separate proof),
 read-once slot pinning, and legacy migration/recovery. Keep legacy `root\current`
@@ -352,6 +357,22 @@ slots report their own version. Host-side native install refuses this layout (C5
 Convergence of a running host is `VersionSkewHeal`, not E. Quality owns two-family review. The native update acceptance proof runs on an
 existing fleet VM with SRE, before activation is turned on; focused managed tests
 do not establish native or power-loss durability.
+
+### Pruning
+
+Each start through the stable entry prunes old slots in the background (`SlotPrune`), never
+delaying or failing the start. It keeps the active slot, the pointer's `Previous` (the slot
+recovery rolls back to and the stable entry falls back to, #7822; none after the first switch
+from legacy, whose fallback is `current`), and the bootstrap ledger's slot, which every update
+pins, and every slot an agent's MCP config still names: Claude's and Codex's entries are written only
+at setup, so each serve start writes the slots its profile's Copilot, Claude and Codex configs name to
+`slots\.pins\<profile hash>.txt` (`SlotPins.Pin`). It is skipped when slots are off, `packages\.velopack_lock` or `.migration.lock` is
+busy, an update is recorded or its record is unreadable, the pointer or ledger is missing or
+unreadable, or no host has written pins yet. Under both locks, only direct children of `slots` named `<version>-<sha256>`
+that are not links are candidates; each is first moved aside to `.pruning-<guid>`, so nothing can start
+from it, then retired (renamed to `.retired-<guid>`) only once every `.exe` and `.dll` in it opens for
+writing (a loaded image refuses); any failure moves it back, keeps it and logs one line. Retired folders are deleted after the locks are let go, and leftovers on a later
+start; a prepared slot not yet published is prepared again by activation.
 
 ### E: bounded automatic apply retry
 

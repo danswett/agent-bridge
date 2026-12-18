@@ -325,7 +325,12 @@ body the journal is done with: at once after an authenticated terminal of any ou
 re-offer answer from it), and once its last record is 7 days old and authenticates the body for an
 unsigned (pre-#6428) terminal state or a possible send with replay identity. A UUID with a possible
 send that is replay evidence keeps its body, the only thing that reconciles it at each restart;
-held, pending and mailbox-owned bodies stay too.
+held, pending and mailbox-owned bodies stay too. A body the journal never routed (a crash before
+its append) is kept until it is 7 days old: it is the only proof of the original while the relay
+can still re-offer it, so a conflicting offer of that UUID is refused, never queued (relay S8).
+A running host collects such a body once it is 7 days old (an hourly sweep), and keeps at most 256
+of them or 8 MiB, dropping the oldest first and logging each drop (#8315). A body whose sender
+offers it again is the journal's from then on.
 Held scratch, including prior-build holds, lives in private `.transactions/held`, outside staging
 but charged to mailbox admission: 64 MiB including overhead, 1024 files. Exhaustion keeps staging
 charged and refuses a required upgrade boundary, not existing-history typed fallback. Pre-boundary

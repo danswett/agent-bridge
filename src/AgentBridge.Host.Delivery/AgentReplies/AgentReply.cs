@@ -68,6 +68,17 @@ public sealed class AgentReply
         InjectableText.Flatten(images > 0 ? Regex.Replace(prompt.Text, $@"^(?:\s*\[Image #\d+\]){{0,{images}}}", "") : prompt.Text),
         InjectableText.Flatten(Words), StringComparison.Ordinal);
 
+    // m125: whether a recorded prompt is the words the box already held (before) followed by this reply's. Claude Code takes
+    // what its box shows and a reply typed after it as one prompt. Compared without whitespace, which a box's wrapping and
+    // trimming do not keep; a prompt with anything more or less, or reordered, is still another message.
+    public bool SaysAfter(AgentPrompt prompt, string before)
+    {
+        static string Bare(string s) => string.Concat(s.Where(c => !char.IsWhiteSpace(c)));
+        var (said, head, words) = (Bare(prompt.Text), Bare(before), Bare(Words));
+        return images == 0 && head.Length > 0 && words.Length > 0 && said.Length == head.Length + words.Length
+            && said.StartsWith(head, StringComparison.Ordinal) && said.EndsWith(words, StringComparison.Ordinal);
+    }
+
     // Whether the agent took in every file staged for the reply.
     public bool Attached(AgentPrompt prompt) =>
         Files.All(f => prompt.Files.Any(r => string.Equals(r, f, StringComparison.OrdinalIgnoreCase)));

@@ -18,7 +18,7 @@ public sealed class RemoteAuthorization : IDisposable
         FleetAutoLaunch.Op, FleetRemoteLaunch.Op, FleetRemoteEnd.Op];
     static readonly HashSet<string> PersonOperations =
     [
-        .. Reads, Ops.SessionsFocus, Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, SessionWindows.Show, SessionInput.Clear, DisplayTitles.Op,
+        .. Reads, Ops.SessionsFocus, Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, SessionWindows.Show, SessionInput.Clear, SessionHeadless.Op, DisplayTitles.Op,
         // A session's earlier turns: a person's devices only, never the HA connector's service role,
         // whose connector-read profile is the latest exchange (docs/protocol/v1-history.md).
         HistoryProtocol.Op, ThumbnailProtocol.Op,
@@ -117,6 +117,8 @@ public sealed class RemoteAuthorization : IDisposable
         { throw new InvalidOperationException("showing a session window requires a current person pin"); }
         if (op == SessionInput.Clear && !IsPinnedPerson(channel))
         { throw new InvalidOperationException("clearing a session's input box requires a current person pin"); }
+        if (op == SessionHeadless.Op && !IsPinnedPerson(channel))
+        { throw new InvalidOperationException("converting a session to headless requires a current person pin"); }
         // The person's inbox verbs (#5970): a current person pin only, whatever the role sets say or whether pins are enforced.
         if (op == MailboxPersonCommands.Op) { return sessions.InboxFromDevice(channel, data, IsPinnedPerson(channel)); }
         var audit = op is LaunchProtocol.Launch or Ops.SessionAnswer ? launchAudit : null;
@@ -162,7 +164,7 @@ public sealed class RemoteAuthorization : IDisposable
 
     HelloResult DiagnosticsFor(SecureChannel channel, HelloResult hello) => hello with
     {
-        Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or MailboxPersonCommands.Op) || IsPinnedPerson(channel))],
+        Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability or MailboxPersonCommands.Op) || IsPinnedPerson(channel))],
         Machine = hello.Machine with
         {
             DiagnosticsReason = hello.Machine.DiagnosticsReason is null ? null
