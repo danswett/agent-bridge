@@ -153,6 +153,12 @@ public sealed class MergeRuleSweepTests
                 At(0);
                 Assert.Equal((0, "", 0), (At(60).Lines.Count, Writes(), File.ReadAllLines(holders).Length));
             }
+            // The carry job after a finished merge job waits in the global writer's group: queued for a runner, it is bounded the same way.
+            Reset(); File.WriteAllText(holders, "");
+            Set("queued", Merging(73, 2, "completed"));
+            jobs[73].Add(new JsonObject { ["id"] = 733, ["name"] = MergeRuleSweepCommand.CarryJob, ["status"] = "queued" });
+            At(0);
+            Assert.Equal((1, "f:73"), (Lines(At(10), @"^force-cancelled run 73 \(queued, carry job 733 holding the merge-rule group queued for a runner since "), Writes()));
             Reset(); Set("queued", Merging(72, 40, "queued"));
             Assert.Equal((1, ""), (Lines(Sweep(), @"^skipped run 72 \(queued\): its jobs gave no complete judge evidence; never cancelled blind$"), Writes()));
         }

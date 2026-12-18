@@ -349,10 +349,19 @@ jobs:
     needs: evaluate
     name: merge-step-v1
     # After each judgement, passed or failed: its statuses stand either way and each candidate is read afresh. Never after
-    # a skipped one. !cancelled(), not always(): cancelling is safe (GitHub's merge is atomic; the next run reads again).
+    # a skipped one, but for one event: the checkpoint the carry job below has just carried to a merge commit (a status
+    # whose target_url says carried-from), which is when the next candidate can merge. That event judges nothing, so it
+    # waits in no queue. !cancelled(), not always(): cancelling is safe (GitHub's merge is atomic; the next run reads again).
     if: >-
-      !cancelled() && (needs.evaluate.result == 'success' || needs.evaluate.result == 'failure')
-      && vars.MERGE_STEP == 'on' && vars.AUTO_ARM_ENABLED == 'true'
+      !cancelled() && vars.MERGE_STEP == 'on' && vars.AUTO_ARM_ENABLED == 'true'
+      && (needs.evaluate.result == 'success' || needs.evaluate.result == 'failure'
+      || github.event_name == 'status' && github.event.context == 'merge-rule-generation' && contains(github.event.target_url, 'carried-from='))
+    # Its one merge, for the carry job, which trusts none of it.
+    outputs:
+      commit: ${{ steps.merge.outputs.commit }}
+      main: ${{ steps.merge.outputs.main }}
+      pr: ${{ steps.merge.outputs.pr }}
+      generation: ${{ steps.merge.outputs.generation }}
     runs-on: ubuntu-latest
     # Under a minute of work. A wait for a runner is not timed by this: merge-rule-sweep's bound on it is the next slice.
     timeout-minutes: 5
@@ -419,3 +428,80 @@ jobs:
         run: >-
           "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" merge-step --repository "$GITHUB_REPOSITORY" --repo .
           --summary "$GITHUB_STEP_SUMMARY" --output "$GITHUB_OUTPUT"
+  # Carrying the checkpoint (publication barrier, S-A). Engineering, Dec 17: "put the carry in a THIRD job. The merge job
+  # holds only the automation App's token, which merges. The carry job runs after it, in the merge-rule environment on
+  # main's code, and holds only the merge-rule App's statuses:write token. It takes the merged SHA and M as inputs and
+  # re-checks conditions 2 and 3 itself before its single PostStatus. No job may hold both 'can merge' and 'can post
+  # merge-rule'." Its inputs are the merge job's outputs, untrusted text: merge-rule --carry checks their shape and
+  # re-derives the rest from GitHub. It waits in the global writer's group, as a sweep does and never as a head-locked
+  # judge, so no sweep writes a checkpoint while it reads and posts; behind a running sweep it waits, and then finds the
+  # commit recorded and posts nothing. Its token reads what the evaluator reads of main's CI and the commit (an App's
+  # token has only the permissions it asks for, on a public repository too), and writes statuses only.
+  carry:
+    needs: merge
+    name: merge-carry-v1
+    if: "!cancelled() && vars.MERGE_STEP == 'on' && needs.merge.outputs.commit != ''"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: merge-rule
+    continue-on-error: ${{ github.actor == 'dependabot[bot]' }}
+    permissions:
+      contents: read # check out main's quality/
+    concurrency:
+      # The global writer's group, the name evaluate's expression ends in; MergeJobWorkflowTests requires the two equal.
+      group: merge-rule-writer-v2
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: quality
+      - name: Main's commit, which the evaluator and its rules are pinned to
+        id: main
+        run: |
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Restore main's built evaluator
+        id: evaluator
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/merge-rule-evaluator
+          key: merge-rule-evaluator-sc-${{ runner.os }}-${{ steps.main.outputs.sha }}-${{ hashFiles('quality/merge-rule.yml', 'quality/catalog.yml') }}
+      - name: Main's whole tree, to build its evaluator
+        if: steps.evaluator.outputs.cache-hit != 'true'
+        run: git sparse-checkout disable
+      - name: The .NET SDK, to build main's evaluator
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: steps.evaluator.outputs.cache-hit != 'true'
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build main's evaluator
+        if: steps.evaluator.outputs.cache-hit != 'true'
+        run: dotnet publish tools/AgentBridge.Quality -c Release -r linux-x64 --self-contained --nologo -v q -o "$RUNNER_TEMP/merge-rule-evaluator"
+      - name: Mint the merge-rule App's token
+        id: poster
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.MERGE_RULE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_RULE_APP_KEY }}
+          permission-actions: read
+          permission-checks: read
+          permission-contents: read
+          permission-statuses: write
+      # The two variables are evaluate's: main's CI is read as a sweep reads it, or the generation would differ.
+      - name: Carry main's generation to the merge commit
+        env:
+          GH_TOKEN: ${{ steps.poster.outputs.token }}
+          MERGE_RULE_POST_TOKEN: ${{ steps.poster.outputs.token }}
+          TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CODEX_WAIVER: ${{ vars.CODEX_WAIVER }}
+          AB_CI_RELEASE_TRAIN: ${{ vars.AB_CI_RELEASE_TRAIN }}
+          COMMIT: ${{ needs.merge.outputs.commit }}
+          MAIN: ${{ needs.merge.outputs.main }}
+          PR: ${{ needs.merge.outputs.pr }}
+          GENERATION: ${{ needs.merge.outputs.generation }}
+        run: >-
+          "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" merge-rule --sha "$COMMIT" --carry "$MAIN,$PR,$GENERATION"
+          --post --slug "$GITHUB_REPOSITORY" --target-url "$TARGET_URL" --summary "$GITHUB_STEP_SUMMARY"
