@@ -258,6 +258,11 @@ static class HostUpdateGate
             return p.Image is null ? $"agent-bridge-host (pid {p.Pid}) runs and cannot be looked at"
                 : $"another profile's host (pid {p.Pid}) runs from this installation";
         }
+        // Only the app waits for keepers to exit after their hosts' update stop (HostManager.KeepersEndedAsync); this install would not.
+        foreach (var p in NativeHostProcesses.Keepers(appFolder, running))
+        {
+            return $"a headless session's keeper (pid {p.Pid}) runs from this installation";
+        }
         return null;
     }
 }
