@@ -192,7 +192,7 @@ static partial class MergeRuleCommand
     internal const string Usage = """
           merge-rule (--pr N | --sha SHA | --all) [--slug OWNER/REPO] [--config FILE]
                      [--post] [--coalesce] [--force-sweep] [--head-lock] [--target-url URL] [--summary FILE] [--allow-non-main] [--if-changed]
-                     [--plan FILE]
+                     [--plan FILE] [--carry MAIN,PR,GENERATION]
               Judges open pull requests into main against quality/merge-rule.yml: those on the
               numbered one's head, those whose head is SHA, or all of them. Main's CI comes
               first: while the newest product evidence isn't green, or a newer finished run without it
@@ -212,6 +212,8 @@ static partial class MergeRuleCommand
               meanwhile; after 3 such judgements it holds the head (pending) for a sweep instead.
               --plan FILE (with --all, never --post) writes each open head's verdict for the main generation it
               read, and the publication manifest when that generation's checkpoint is identifiable; posts nothing.
+              --carry MAIN,PR,GENERATION (with --sha COMMIT and --post) judges nothing: it records GENERATION as a pending
+              checkpoint on COMMIT, the squash of PR onto MAIN, only where a sweep would record the same and COMMIT has none.
         """;
 
     // Two reads (#524's review, GITHUB_TOKEN's GraphQL budget): the open list without checks or
@@ -287,10 +289,12 @@ static partial class MergeRuleCommand
         public bool CodexWaiver { get; init; }
         /// <summary>The AB_CI_RELEASE_TRAIN variable is "true" (main_green.train_may_omit); unset is off.</summary>
         public bool ReleaseTrain { get; init; }
-        /// <summary>The FRESHNESS_MAX_AGE_HOURS variable (default 24): the bound the freshness shadow says it would refuse over; never enforced.</summary>
+        /// <summary>The FRESHNESS_MAX_AGE_HOURS variable (default 24): the bound the freshness shadow says it would refuse over, and enforced freshness refuses over.</summary>
         public double FreshnessMaxAgeHours { get; init; } = 24;
         /// <summary>The FRESHNESS_RULE variable is "shadow" (or "on"): log the freshness line. Unset, "off" or anything else: no line and no read of main's history.</summary>
         public bool FreshnessShadow { get; init; }
+        /// <summary>The FRESHNESS_RULE variable is "on": a stale or unreadable tested base fails the verdict.</summary>
+        public bool FreshnessEnforce { get; init; }
         /// <summary>The time, for how long a main run has been unreadable.</summary>
         public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.UtcNow;
         /// <summary>Starts one run's job-list read. A test passes one that has finished before the walk looks at it (#4704).</summary>
@@ -501,6 +505,7 @@ static partial class MergeRuleCommand
             ReleaseTrain = string.Equals((variable ?? Environment.GetEnvironmentVariable)("AB_CI_RELEASE_TRAIN"), "true", StringComparison.OrdinalIgnoreCase),
             FreshnessMaxAgeHours = FreshnessMaxAge((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_MAX_AGE_HOURS")),
             FreshnessShadow = FreshnessOn((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_RULE")),
+            FreshnessEnforce = FreshnessEnforced((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_RULE")),
         };
         var problems = 0;
 
@@ -514,6 +519,8 @@ static partial class MergeRuleCommand
         string Generation(Session source) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
             JsonSerializer.Serialize(new { source.Main, Evidence = source.MainEvidence.Order(StringComparer.Ordinal) }))));
         var generation = Generation(session);
+        if (options.TryGetValue("carry", out var carry))
+            return Carry(session, origin, options, carry, generation, configPath, output);
         if (options.TryGetValue("plan", out var planFile))
             return WritePlan(session, origin, configPath, generation, planFile, output, clock, drainFailures, variable ?? Environment.GetEnvironmentVariable);
         var postUrl = WithGeneration(options.GetValueOrDefault("target-url"), generation);
@@ -882,7 +889,28 @@ static partial class MergeRuleCommand
     const int FreshnessLookback = 100;
 
     /// <summary>FRESHNESS_RULE: "shadow" logs the freshness line; "on" (enforcement, slice 2) logs it too. Default off.</summary>
-    internal static bool FreshnessOn(string? value) => value is "shadow" or "on";
+    internal static bool FreshnessOn(string? value) => FreshnessValue(value) is "shadow" or "on";
+
+    /// <summary>FRESHNESS_RULE is "on": the tested base's age is judged, in merge-rule and in arm-check (owner, Dec 17).</summary>
+    internal static bool FreshnessEnforced(string? value) => FreshnessValue(value) is "on";
+
+    // Case and surrounding spaces don't matter: a repository variable typed "On" must not leave the rule off without a word.
+    static string? FreshnessValue(string? value) => value?.Trim().ToLowerInvariant();
+
+    /// <summary>
+    /// Enforced freshness: why this pull request's tested base is refused, or null. Older than the bound refuses; an age that can't be
+    /// read refuses too (fail closed); nothing is exempt. Dec 17: #6141 and #6602 merged on CI from Dec 10 and broke main.
+    /// The same reading as the shadow line (TestedAt), so the two can't disagree. The age is worded coarsely, up to the hour and
+    /// past 72 h down to the day: merge-rule posts again whenever its words change, and a commit holds 1,000 statuses.
+    /// </summary>
+    internal static string? Stale(PullRequestFacts pr, DateTimeOffset now, double maxAgeHours)
+    {
+        if (pr.TestedAt is not { } testedAt) { return "stale: tested base age unreadable"; }
+        var hours = (now - testedAt).TotalHours;
+        if (!(hours > maxAgeHours)) { return null; }
+        var shown = hours < 72 ? Math.Ceiling(hours) : Math.Floor(hours / 24) * 24;
+        return string.Create(CultureInfo.InvariantCulture, $"stale: tested base {shown:0.0} h old (max {maxAgeHours:0.#} h)");
+    }
 
     /// <summary>FRESHNESS_MAX_AGE_HOURS: a finite positive number of hours, else 24.</summary>
     internal static double FreshnessMaxAge(string? value) =>
@@ -1847,6 +1875,9 @@ static partial class MergeRuleCommand
             throw new InvalidOperationException($"{session.Slug} has no pull request #{number}.");
         light = ParseFacts(node, session.Config);
         var facts = ParseFacts(node, session.Config, session.Arm64Waiver, session.PostMerge) with { CodexWaiverOn = session.CodexWaiver };
+        // Only a full read has the CI run: a light read would always look unreadable.
+        if (session.FreshnessEnforce && checks)
+            facts = facts with { Stale = Stale(facts, session.Now(), session.FreshnessMaxAgeHours) };
         return history ? WithReceiptHistory(session, facts) : facts;
     }
 
@@ -2282,7 +2313,7 @@ static partial class MergeRuleCommand
     }
 
     static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "post", "all", "allow-non-main", "coalesce", "force-sweep", "if-changed", "head-lock" };
-    static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "pr", "sha", "slug", "config", "target-url", "summary", "plan" };
+    static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "pr", "sha", "slug", "config", "target-url", "summary", "plan", "carry" };
 
     static Dictionary<string, string> ParseOptions(IReadOnlyList<string> args)
     {

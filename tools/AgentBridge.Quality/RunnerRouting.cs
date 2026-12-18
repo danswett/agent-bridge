@@ -16,7 +16,8 @@ namespace AgentBridge.Quality;
 /// closed (R8b, Quality B221/B222 on #3831): a value is hosted only when it resolves to a known hosted label, a matrix
 /// only when every value (include: too) does, or it is the one named key, ci.yml product's product-os, whose values
 /// CiRunnerResolutionTests pins to <see cref="ProductRunners"/>. The self-hosted value is literal, or a pinned
-/// choice among literals: <see cref="ProductPools"/>, <see cref="ControlPools"/>, <see cref="CompletePools"/> or <see cref="LinuxPools"/>.
+/// choice among literals: <see cref="ProductPools"/>, <see cref="ControlPools"/>, <see cref="CompletePools"/>, <see cref="LinuxPools"/>,
+/// <see cref="PrLightControlPools"/> or <see cref="PrLightCompletePools"/>.
 /// </summary>
 static partial class RunnerRouting
 {
@@ -31,6 +32,14 @@ static partial class RunnerRouting
     internal const string ControlPools = "github.event_name == 'workflow_dispatch' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci-release\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]'";
     // ci.yml product-complete: as ControlPools, and the release pool on a main push while plan read no release of main in flight.
     internal const string CompletePools = "(github.event_name == 'workflow_dispatch' || needs.plan.outputs.release == 'false') && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci-release\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]'";
+    // ci.yml plan, product-complete and quality-gate for a same-repo pull request with AB_CI_PR_LIGHT (Dec 17: their hosted pickups
+    // starved every run behind a full hosted queue): the reserved light lane, ab-ci-pr-light, on the pull-request machines. It has
+    // no ab-ci label, so no shard, smoke or inventory admission takes it, and no main, release or Linux pool is reachable from a
+    // pull request: the pull_request arm comes first and is always truthy. Otherwise ControlPools / CompletePools, unchanged.
+    internal const string PrLightPool = "'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci-pr-light\"]'";
+    internal const string PrLightControlPools = "github.event_name == 'pull_request' && " + PrLightPool + " || " + ControlPools;
+    internal const string PrLightCompletePools = "github.event_name == 'pull_request' && " + PrLightPool + " || " + CompletePools;
+    internal const string PrLightOn = "github.event_name == 'pull_request' && vars.AB_CI_PR_LIGHT == 'true'";
     internal const string LinuxPools = "github.event_name == 'workflow_dispatch' && '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-release\"]' || '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-linux\"]'";
     internal const string TrustedMainControl = "${{ vars.AB_CI_SELF_HOSTED == 'true' && github.ref == 'refs/heads/main' && fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]') || 'ubuntu-latest' }}";
     // A main push also takes the static lists in AB_CI_MAIN_PUSH_SHARDS and AB_CI_MAIN_PUSH_LINUX_SHARDS ("7,5,6"); unset admits none.
@@ -64,7 +73,7 @@ static partial class RunnerRouting
     static readonly string GuardOrDispatch = Expr.Parse($"({Guard}) || {Dispatch}").ToString();
 
     // The labels only: not "--deny-self-hosted-runners", which names an option, not a runner.
-    [GeneratedRegex(@"(?<![\w-])(ab-ci(?:-main-shard|-main|-pr|-linux|-release|-control)?|self-hosted)(?![\w-])", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?<![\w-])(ab-ci(?:-main-shard|-main|-pr-light|-pr|-linux|-release|-control)?|self-hosted)(?![\w-])", RegexOptions.IgnoreCase)]
     private static partial Regex Label();
     [GeneratedRegex(@"^\s*\$\{\{(.*)\}\}\s*$", RegexOptions.Singleline)]
     private static partial Regex WholeExpression();
@@ -221,7 +230,7 @@ static partial class RunnerRouting
     static IEnumerable<Expr> Conjuncts(Expr expr) => expr is Expr.And and ? and.Arms.SelectMany(Conjuncts) : [expr];
 
     // The self-hosted value: a literal label, fromJSON of a literal list naming one, or a pinned choice among literals.
-    static readonly HashSet<string> Choices = [.. new[] { ProductPools, ControlPools, CompletePools, LinuxPools }.Select(c => Expr.Parse(c).ToString())];
+    static readonly HashSet<string> Choices = [.. new[] { ProductPools, ControlPools, CompletePools, LinuxPools, PrLightControlPools, PrLightCompletePools }.Select(c => Expr.Parse(c).ToString())];
     static bool PoolLiteral(Expr value) => value is Expr.Literal { Value: string s } && Label().IsMatch(s)
         || value is Expr.Call { Name: var n, Args: [var arg] } && n.Equals("fromJSON", StringComparison.OrdinalIgnoreCase)
             && (arg is Expr.Literal { Value: string json } && Label().IsMatch(json) || Choices.Contains(arg.ToString()));

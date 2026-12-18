@@ -40,7 +40,8 @@ request's workflow can reach the key.
   changed evidence restarts it without narrowing an already widened scope. Only a complete,
   error-free full drain records success, without reposting an identical success. The fingerprint includes
   gating facts, not diagnostic logs or non-gating progress; probe costs appear in `API` output.
-  Checkpoint events are ignored by the workflow.
+  Checkpoint events are never judged by the workflow; a carried one (its target_url says `carried-from=`) starts the
+  merge job alone, which reads everything afresh and trusts nothing in the event.
 
 Fast writers use `--coalesce` within the non-cancelling single writer: only a matching successful
 App checkpoint suppresses duplicate sweeps. Changed or unfinished evidence promotes the next writer
@@ -112,6 +113,10 @@ Give only `main` the key:
     generate a new key, replace the secret, then delete the old key on the App's page).
 17. Tell the coordinator the **App ID** and the App's **slug** (the name from step 2, in
     lowercase). Neither is a secret.
+
+The `carry` job of the same workflow (same environment, main only) mints a second token from this key: **Commit
+statuses: write** and read-only **Actions**, **Checks** and **Contents**, each of which the App already holds. It posts
+one status, the carried `merge-rule-generation` checkpoint on a merge commit, and never `merge-rule`.
 
 Why an environment rather than a repository secret: any same-repo pull request's workflow can
 read repository secrets. An environment limited to `main` gives its secrets only to jobs whose
