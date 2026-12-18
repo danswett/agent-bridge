@@ -192,7 +192,7 @@ static partial class MergeRuleCommand
     internal const string Usage = """
           merge-rule (--pr N | --sha SHA | --all) [--slug OWNER/REPO] [--config FILE]
                      [--post] [--coalesce] [--force-sweep] [--head-lock] [--target-url URL] [--summary FILE] [--allow-non-main] [--if-changed]
-                     [--plan FILE]
+                     [--plan FILE] [--carry MAIN,PR,GENERATION]
               Judges open pull requests into main against quality/merge-rule.yml: those on the
               numbered one's head, those whose head is SHA, or all of them. Main's CI comes
               first: while the newest product evidence isn't green, or a newer finished run without it
@@ -210,11 +210,13 @@ static partial class MergeRuleCommand
               lock, not the global one: it judges that head alone, never drains, sweeps or checkpoints,
               and after posting a success reads main again, judging the head again if main changed
               meanwhile; after 3 such judgements it holds the head (pending) for a sweep instead.
-              --check-stack (with --pr N, never --post) judges nothing: it reads N's native stack now and prints
-              "stack-check: yes" only if N is its top and the status poster's success on N's head names this exact
+              --check-stack (with --pr N, never --post) posts nothing: it judges N's native stack again now, every layer, and prints
+              "stack-check: yes" only if that passes and the status poster's success on N's head names this exact
               chain of layer heads (the "Stack <fingerprint>:" its description starts with); otherwise "no" and why.
               --plan FILE (with --all, never --post) writes each open head's verdict for the main generation it
               read, and the publication manifest when that generation's checkpoint is identifiable; posts nothing.
+              --carry MAIN,PR,GENERATION (with --sha COMMIT and --post) judges nothing: it records GENERATION as a pending
+              checkpoint on COMMIT, the squash of PR onto MAIN, only where a sweep would record the same and COMMIT has none.
         """;
 
     // Two reads (#524's review, GITHUB_TOKEN's GraphQL budget): the open list without checks or
@@ -292,10 +294,12 @@ static partial class MergeRuleCommand
         public bool CodexWaiver { get; init; }
         /// <summary>The AB_CI_RELEASE_TRAIN variable is "true" (main_green.train_may_omit); unset is off.</summary>
         public bool ReleaseTrain { get; init; }
-        /// <summary>The FRESHNESS_MAX_AGE_HOURS variable (default 24): the bound the freshness shadow says it would refuse over; never enforced.</summary>
+        /// <summary>The FRESHNESS_MAX_AGE_HOURS variable (default 24): the bound the freshness shadow says it would refuse over, and enforced freshness refuses over.</summary>
         public double FreshnessMaxAgeHours { get; init; } = 24;
         /// <summary>The FRESHNESS_RULE variable is "shadow" (or "on"): log the freshness line. Unset, "off" or anything else: no line and no read of main's history.</summary>
         public bool FreshnessShadow { get; init; }
+        /// <summary>The FRESHNESS_RULE variable is "on": a stale or unreadable tested base fails the verdict.</summary>
+        public bool FreshnessEnforce { get; init; }
         /// <summary>The MERGE_RULE_STACK_TOPS variable is "on": the top of a native stack on the base is judged, with every layer under it (StackVerdict). Off: only pull requests into the base, as before.</summary>
         public bool StackTops { get; init; }
         /// <summary>Each stack member's stack as first read in this evaluation (StackOf): what the judgement started from.</summary>
@@ -306,6 +310,8 @@ static partial class MergeRuleCommand
         public bool HeadLock { get; init; }
         /// <summary>What the sweep couldn't do for stacks alone (their listing unread, a top unread): said as warnings and counted as problems, never a cut of the open list.</summary>
         public System.Collections.Concurrent.ConcurrentQueue<(string? Sha, string Why)> StackFaults { get; } = new();
+        /// <summary>Set once a sweep has read (or failed to read) the stacks listing: what any pull request the listing didn't name is taken for.</summary>
+        public StackRead? Unlisted { get; set; }
         /// <summary>The time, for how long a main run has been unreadable.</summary>
         public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.UtcNow;
         /// <summary>Starts one run's job-list read. A test passes one that has finished before the walk looks at it (#4704).</summary>
@@ -516,14 +522,15 @@ static partial class MergeRuleCommand
             ReleaseTrain = string.Equals((variable ?? Environment.GetEnvironmentVariable)("AB_CI_RELEASE_TRAIN"), "true", StringComparison.OrdinalIgnoreCase),
             FreshnessMaxAgeHours = FreshnessMaxAge((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_MAX_AGE_HOURS")),
             FreshnessShadow = FreshnessOn((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_RULE")),
+            FreshnessEnforce = FreshnessEnforced((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_RULE")),
             StackTops = (variable ?? Environment.GetEnvironmentVariable)("MERGE_RULE_STACK_TOPS")?.Trim().ToLowerInvariant() == "on",
             HeadLock = headLock,
         };
         var problems = 0;
 
+        session.Main = ReadMain(session, out var mainLog);
         if (options.ContainsKey("check-stack"))
             return CheckStack(session, options, post, output);
-        session.Main = ReadMain(session, out var mainLog);
         output.WriteLine(mainLog);
         foreach (var fallback in session.MainPlanFallbacks) { output.WriteLine(fallback); }
         output.WriteLine($"Timing main-ready elapsed_ms={clock.ElapsedMilliseconds} state={session.Main.State}");
@@ -533,6 +540,8 @@ static partial class MergeRuleCommand
         string Generation(Session source) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
             JsonSerializer.Serialize(new { source.Main, Evidence = source.MainEvidence.Order(StringComparer.Ordinal) }))));
         var generation = Generation(session);
+        if (options.TryGetValue("carry", out var carry))
+            return Carry(session, origin, options, carry, generation, configPath, output);
         if (options.TryGetValue("plan", out var planFile))
             return WritePlan(session, origin, configPath, generation, planFile, output, clock, drainFailures, variable ?? Environment.GetEnvironmentVariable);
         var postUrl = WithGeneration(options.GetValueOrDefault("target-url"), generation);
@@ -705,9 +714,10 @@ static partial class MergeRuleCommand
             else
                 (prs, listCut) = FetchOpen(session);
             problems += Report(output, listCut);
+            // Stack faults are the stacks' alone: said here and in the summary, but no problem of the run, so the sweep of the
+            // pull requests into the base still records its checkpoint and marker.
             foreach (var (faulted, why) in session.StackFaults)
             {
-                problems++;
                 output.WriteLine($"::warning::merge-rule: {MergeRule.Printable(why)}");
                 // A top that couldn't be read fails alone, at the head the stacks listed for it.
                 if (post && faulted is not null)
@@ -845,6 +855,8 @@ static partial class MergeRuleCommand
                     md.AppendLine(row);
             }
             md.AppendLine();
+            foreach (var (_, why) in session.StackFaults)
+                md.AppendLine($"Stacks: {MergeRule.Cell(MergeRule.Printable(why))}").AppendLine();
             md.AppendLine($"API: {session.Cost}.");
             File.AppendAllText(summary, md.ToString());
         }
@@ -916,7 +928,28 @@ static partial class MergeRuleCommand
     const int FreshnessLookback = 100;
 
     /// <summary>FRESHNESS_RULE: "shadow" logs the freshness line; "on" (enforcement, slice 2) logs it too. Default off.</summary>
-    internal static bool FreshnessOn(string? value) => value is "shadow" or "on";
+    internal static bool FreshnessOn(string? value) => FreshnessValue(value) is "shadow" or "on";
+
+    /// <summary>FRESHNESS_RULE is "on": the tested base's age is judged, in merge-rule and in arm-check (owner, Dec 17).</summary>
+    internal static bool FreshnessEnforced(string? value) => FreshnessValue(value) is "on";
+
+    // Case and surrounding spaces don't matter: a repository variable typed "On" must not leave the rule off without a word.
+    static string? FreshnessValue(string? value) => value?.Trim().ToLowerInvariant();
+
+    /// <summary>
+    /// Enforced freshness: why this pull request's tested base is refused, or null. Older than the bound refuses; an age that can't be
+    /// read refuses too (fail closed); nothing is exempt. Dec 17: #6141 and #6602 merged on CI from Dec 10 and broke main.
+    /// The same reading as the shadow line (TestedAt), so the two can't disagree. The age is worded coarsely, up to the hour and
+    /// past 72 h down to the day: merge-rule posts again whenever its words change, and a commit holds 1,000 statuses.
+    /// </summary>
+    internal static string? Stale(PullRequestFacts pr, DateTimeOffset now, double maxAgeHours)
+    {
+        if (pr.TestedAt is not { } testedAt) { return "stale: tested base age unreadable"; }
+        var hours = (now - testedAt).TotalHours;
+        if (!(hours > maxAgeHours)) { return null; }
+        var shown = hours < 72 ? Math.Ceiling(hours) : Math.Floor(hours / 24) * 24;
+        return string.Create(CultureInfo.InvariantCulture, $"stale: tested base {shown:0.0} h old (max {maxAgeHours:0.#} h)");
+    }
 
     /// <summary>FRESHNESS_MAX_AGE_HOURS: a finite positive number of hours, else 24.</summary>
     internal static double FreshnessMaxAge(string? value) =>
@@ -971,7 +1004,10 @@ static partial class MergeRuleCommand
     static (PullRequestFacts Pr, MergeVerdict? Verdict) Assess(Session session, PullRequestFacts light)
     {
         var (pr, verdict) = AssessOne(session, light);
-        return light.StackTop && verdict is not null ? (pr, StackVerdict(session, pr, verdict)) : (pr, verdict);
+        if (!light.StackTop || verdict is null)
+            return (pr, verdict);
+        try { return (pr, StackVerdict(session, pr, verdict)); }
+        catch (Exception e) when (e is not OperationCanceledException) { return (pr, MergeRule.ReadError(pr, $"stack: {e.GetType().Name}: {e.Message}")); }
     }
 
     static (PullRequestFacts Pr, MergeVerdict? Verdict) AssessOne(Session session, PullRequestFacts light)
@@ -1887,6 +1923,9 @@ static partial class MergeRuleCommand
             throw new InvalidOperationException($"{session.Slug} has no pull request #{number}.");
         light = ParseFacts(node, session.Config);
         var facts = ParseFacts(node, session.Config, session.Arm64Waiver, session.PostMerge) with { CodexWaiverOn = session.CodexWaiver };
+        // Only a full read has the CI run: a light read would always look unreadable.
+        if (session.FreshnessEnforce && checks)
+            facts = facts with { Stale = Stale(facts, session.Now(), session.FreshnessMaxAgeHours) };
         if (session.StackTops && light.State == "OPEN" && light.BaseRef != session.Config.Base)
         {
             var (top, layer, problem) = StackRole(session, light);
@@ -1992,8 +2031,14 @@ static partial class MergeRuleCommand
             }
         }
         while (cursor is not null);
+        // Nothing of the stacks may cost a pull request into the base its judgement: whatever goes wrong there is a stack fault.
         if (session.StackTops)
-            AddStackTops(session, prs);
+        {
+            try { AddStackTops(session, prs); }
+            catch (Exception e) when (e is not OperationCanceledException) { session.StackFaults.Enqueue((null, $"stacks: {e.GetType().Name}: {e.Message}")); }
+            // Whatever happened above, the sweep's list holds only what it judges: one not into the base and no top would never drain.
+            prs.RemoveAll(p => p.BaseRef != session.Config.Base && !p.StackTop);
+        }
         return (prs, null);
     }
 
@@ -2033,15 +2078,16 @@ static partial class MergeRuleCommand
                         foreach (var (member, _, _) in read.Layers) session.Stacks.TryAdd(member, read);
                         tops[top] = read.Layers[^1].Sha;
                     }
-                if (doc.RootElement.GetArrayLength() < 100) break;
+                if (doc.RootElement.GetArrayLength() == 0) break;
             }
         }
-        catch (Exception e) when (IsReadFailure(e))
+        catch (Exception e) when (e is not OperationCanceledException)
         {
             unread = $"couldn't read the native stacks: {e.Message}";
             session.StackFaults.Enqueue((null, unread));
             tops.Clear();
         }
+        session.Unlisted = new(null, [], unread);
         var standing = new List<int>();
         try
         {
@@ -2054,42 +2100,47 @@ static partial class MergeRuleCommand
                 using var doc = session.GraphQL(OffBaseQuery, variables);
                 var page = doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequests");
                 foreach (var node in page.GetProperty("nodes").EnumerateArray())
-                    if (node.GetProperty("baseRefName").GetString() != session.Config.Base
-                        && node.GetProperty("commits").GetProperty("nodes")[0].GetProperty("commit").GetProperty("status") is { ValueKind: JsonValueKind.Object } status
-                        && status.GetProperty("contexts").EnumerateArray().Any(s => s.GetProperty("context").GetString() == MergeRule.StatusContext
-                            && s.GetProperty("state").GetString() == "SUCCESS" && Login(s.GetProperty("creator")) == session.Config.StatusPoster))
+                    if (StandingSuccess(node, session.Config))
                         standing.Add(node.GetProperty("number").GetInt32());
                 var info = page.GetProperty("pageInfo");
                 cursor = info.GetProperty("hasNextPage").GetBoolean() ? info.GetProperty("endCursor").GetString() : null;
             }
             while (cursor is not null);
         }
-        catch (Exception e) when (IsReadFailure(e))
+        catch (Exception e) when (e is not OperationCanceledException)
         {
             session.StackFaults.Enqueue((null, $"couldn't list the pull requests off {session.Config.Base}, so a former top may keep a success: {e.Message}"));
         }
         foreach (var number in tops.Keys.Union(standing).Order())
         {
-            // With the stacks unread nothing is known of this one's stack: it fails as unreadable, without another read.
-            if (unread is not null)
-                session.Stacks[number] = new(null, [], unread);
             try
             {
                 FetchOne(session, number, checks: false, history: false, out var light);
-                prs.RemoveAll(p => p.Number == number);
+                // One the listing calls a top but that is into the base keeps its place in the ordinary list.
                 if (light.StackTop)
+                {
+                    prs.RemoveAll(p => p.Number == number);
                     prs.Add(light);
+                }
             }
-            catch (Exception e) when (IsReadFailure(e))
+            catch (Exception e) when (e is not OperationCanceledException)
             {
                 session.StackFaults.Enqueue((tops.GetValueOrDefault(number), $"couldn't read #{number}: {e.Message}"));
             }
         }
     }
 
-    /// <summary>The chain a verdict is about: the ordered layer heads, in twelve hex digits. The top's success says it; a merge by hand or by the merge step checks it again first (--check-stack).</summary>
+    /// <summary>An open pull request not into the base whose head carries the status poster's merge-rule success; one with no commit or no status has none.</summary>
+    internal static bool StandingSuccess(JsonElement node, MergeRuleConfig config) =>
+        node.GetProperty("baseRefName").GetString() != config.Base
+        && node.GetProperty("commits").GetProperty("nodes").EnumerateArray().FirstOrDefault() is { ValueKind: JsonValueKind.Object } last
+        && last.GetProperty("commit").GetProperty("status") is { ValueKind: JsonValueKind.Object } status
+        && status.GetProperty("contexts").EnumerateArray().Any(s => s.GetProperty("context").GetString() == MergeRule.StatusContext
+            && s.GetProperty("state").GetString() == "SUCCESS" && Login(s.GetProperty("creator")) == config.StatusPoster);
+
+    /// <summary>The chain a verdict is about: the ordered layer heads, in sixteen hex digits. The top's success says it; a merge by hand or by the merge step checks it again first (--check-stack).</summary>
     internal static string StackFingerprint(IEnumerable<(int Number, string Sha, string Ref)> layers) =>
-        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join(" ", layers.Select(l => $"{l.Number}@{l.Sha.ToLowerInvariant()}")))))[..12];
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join(" ", layers.Select(l => $"{l.Number}@{l.Sha.ToLowerInvariant()}")))))[..16];
 
     static int CheckStack(Session session, Dictionary<string, string> options, bool post, TextWriter output)
     {
@@ -2100,19 +2151,20 @@ static partial class MergeRuleCommand
             return No("MERGE_RULE_STACK_TOPS is not on");
         try
         {
-            var stack = ReadStack(session, number);
-            if (stack.Error is not null || stack.Top != number)
-                return No(stack.Error ?? (stack.Top is { } top ? $"#{top} is the top of its native stack" : "it is in no native stack"));
-            var pr = FetchOne(session, number, checks: false, history: false);
-            var print = StackFingerprint(stack.Layers);
-            if (!SameSha(pr.HeadSha, stack.Layers[^1].Sha))
-                return No("its head is not the one the stack lists");
-            if (Previous(session.Config, pr) is not { State: "success" } verdict || verdict.Description?.StartsWith($"Stack {print}: ", StringComparison.Ordinal) != true)
+            // Judged now, as the sweep would: every layer's evidence as it is at this moment, not only the heads.
+            FetchOne(session, number, checks: false, history: false, out var light);
+            if (!light.StackTop || light.StackProblem is not null)
+                return No(light.StackProblem ?? (light.StackLayer ? "it is a layer under its native stack's top" : "it is not the top of a native stack"));
+            var (pr, now) = Assess(session, light);
+            var print = StackFingerprint(session.Stacks[number].Layers);
+            if (now is not { State: "success" } || !now.Description.StartsWith($"Stack {print}: ", StringComparison.Ordinal))
+                return No($"judged now it is {now?.State ?? "not judged"}: {now?.Description}");
+            if (Previous(session.Config, pr) is not { State: "success" } standing || standing.Description?.StartsWith($"Stack {print}: ", StringComparison.Ordinal) != true)
                 return No($"the status poster's merge-rule on {MergeRule.Short(pr.HeadSha)} is not a success for the chain {print}");
-            output.WriteLine($"stack-check: yes #{number} head={pr.HeadSha} stack={print} layers={string.Join(",", stack.Layers.Select(l => $"#{l.Number}@{MergeRule.Short(l.Sha)}"))}");
+            output.WriteLine($"stack-check: yes #{number} head={pr.HeadSha} stack={print} layers={string.Join(",", session.Stacks[number].Layers.Select(l => $"#{l.Number}@{MergeRule.Short(l.Sha)}"))}");
             return 0;
         }
-        catch (Exception e) when (IsReadFailure(e))
+        catch (Exception e) when (e is not OperationCanceledException)
         {
             return No($"unreadable: {e.Message}");
         }
@@ -2151,7 +2203,7 @@ static partial class MergeRuleCommand
                     return read;
             return new(null, [], null);
         }
-        catch (Exception e) when (IsReadFailure(e))
+        catch (Exception e) when (e is not OperationCanceledException)
         {
             return new(null, [], $"couldn't read #{number}'s native stack: {e.Message}");
         }
@@ -2164,6 +2216,9 @@ static partial class MergeRuleCommand
             return null;
         if (session.Stacks.TryGetValue(pr.Number, out var known))
             return known;
+        // In a sweep the listing has said it all: a pull request it didn't name is in no stack (or, the listing unread, unknown), without a read each.
+        if (session.Unlisted is { } unlisted)
+            return session.Stacks.GetOrAdd(pr.Number, unlisted);
         var read = ReadStack(session, pr.Number);
         foreach (var (member, _, _) in read.Layers) session.Stacks.TryAdd(member, read);
         return session.Stacks.GetOrAdd(pr.Number, read);
@@ -2609,7 +2664,7 @@ static partial class MergeRuleCommand
     }
 
     static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "post", "all", "allow-non-main", "coalesce", "force-sweep", "if-changed", "head-lock", "check-stack" };
-    static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "pr", "sha", "slug", "config", "target-url", "summary", "plan" };
+    static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "pr", "sha", "slug", "config", "target-url", "summary", "plan", "carry" };
 
     static Dictionary<string, string> ParseOptions(IReadOnlyList<string> args)
     {

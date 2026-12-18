@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
+using System.Xml;
 using AgentBridge.App.Core;
 using AgentBridge.Host.Delivery.Staging;
 using Xunit;
@@ -31,7 +32,7 @@ public sealed partial class SlotPreparationTests : IDisposable
         return image;
     }
 
-    void MakePackage(string? omit = null, string? extra = null, int attributes = 0, string manifestVersion = Version, string native = "", string[]? also = null)
+    void MakePackage(string? omit = null, string? extra = null, int attributes = 0, string manifestVersion = Version, string native = "", string[]? also = null, string? deps = null)
     {
         using var zip = ZipFile.Open(Package, ZipArchiveMode.Create);
         foreach (var name in Required.Append("Assets/nested/resource.dat").Concat(also ?? []).Where(n => n != omit))
@@ -41,12 +42,14 @@ public sealed partial class SlotPreparationTests : IDisposable
             if (name.EndsWith(".exe", StringComparison.Ordinal)) { output.Write(SidecarImage()); continue; }
             using var writer = new StreamWriter(output);
             writer.Write(name.EndsWith(".deps.json", StringComparison.Ordinal)
-                ? """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"runtime":{"dependency.dll":{}}NATIVE}}}}""".Replace("NATIVE", native)
+                ? deps ?? """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"runtime":{"dependency.dll":{}}NATIVE}}}}""".Replace("NATIVE", native)
                 : name.EndsWith(".runtimeconfig.json", StringComparison.Ordinal) ? """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"additionalProbingPaths":["packages"]}}"""
                 : "verified " + name);
         }
         using (var writer = new StreamWriter(zip.CreateEntry("release.nuspec").Open()))
+        {
             writer.Write($"<package><metadata><id>AgentBridgeApp</id><version>{manifestVersion}</version></metadata></package>");
+        }
         if (extra is not null)
         {
             var entry = zip.CreateEntry(extra);
@@ -75,7 +78,9 @@ public sealed partial class SlotPreparationTests : IDisposable
     public void Unsafe_or_case_colliding_archive_paths_are_rejected(string entry)
     {
         MakePackage(extra: entry);
-        Assert.Throws<InvalidDataException>(ReadPayload);
+        var failure = Assert.Throws<InvalidDataException>(ReadPayload);
+        Assert.True(failure.Message.Contains("unsafe archive entry", StringComparison.Ordinal)
+            || failure.Message.Contains("development runtime configurations", StringComparison.Ordinal), failure.Message);
         Assert.Throws<InvalidDataException>(() => Prepare());
         Assert.False(Directory.Exists(Slot));
     }
@@ -102,8 +107,8 @@ public sealed partial class SlotPreparationTests : IDisposable
     }
 
     [Theory]
-    [InlineData(0xA1FF0000)]
-    [InlineData(0x00000400)]
+    [InlineData(0xA1FF0000)] // Unix symbolic link.
+    [InlineData(0x00000400)] // Windows reparse point.
     public void Archive_links_are_not_extracted(uint attributes)
     {
         MakePackage(extra: "lib/app/link", attributes: unchecked((int)attributes));
@@ -116,7 +121,8 @@ public sealed partial class SlotPreparationTests : IDisposable
     public void Incomplete_payloads_never_become_slots(string missing)
     {
         MakePackage(omit: missing);
-        Assert.Throws<InvalidDataException>(ReadPayload);
+        var failure = Assert.Throws<InvalidDataException>(ReadPayload);
+        Assert.Contains("missing or empty " + missing.Replace('/', Path.DirectorySeparatorChar), failure.Message, StringComparison.Ordinal);
         Assert.Throws<InvalidDataException>(() => Prepare());
         Assert.False(Directory.Exists(Slot));
     }
@@ -142,6 +148,55 @@ public sealed partial class SlotPreparationTests : IDisposable
     }
 
     void MakePackageAgain(string native) { File.Delete(Package); MakePackage(native: native); }
+
+    [Theory]
+    [InlineData(Version)]
+    [InlineData(" v0.2.0+build ")]
+    public void Complete_acyclic_runtime_dependencies_accept_matching_release_identities(string manifestVersion)
+    {
+        MakePackage(manifestVersion: manifestVersion,
+            deps: """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"dependencies":{"other":"1.0"}},"other/1.0":{"runtime":{"dependency.dll":{}}}}}}""");
+
+        ReadPayload();
+    }
+
+    [Fact]
+    public void Release_manifests_with_document_type_declarations_are_refused()
+    {
+        MakePackage();
+        using (var zip = ZipFile.Open(Package, ZipArchiveMode.Update))
+        {
+            zip.GetEntry("release.nuspec")!.Delete();
+            using var writer = new StreamWriter(zip.CreateEntry("release.nuspec").Open());
+            writer.Write($"<!DOCTYPE package><package><metadata><id>AgentBridgeApp</id><version>{Version}</version></metadata></package>");
+        }
+
+        Assert.Throws<XmlException>(ReadPayload);
+    }
+
+    [Theory]
+    [InlineData("AgentBridge", false)]
+    [InlineData("agent-bridge-host", false)]
+    [InlineData("agent-bridge-hostw", false)]
+    [InlineData("AgentBridge", true)]
+    [InlineData("agent-bridge-host", true)]
+    [InlineData("agent-bridge-hostw", true)]
+    public void Missing_or_cyclic_runtime_dependencies_are_refused(string executable, bool cyclic)
+    {
+        MakePackage();
+        using (var zip = ZipFile.Open(Package, ZipArchiveMode.Update))
+        {
+            zip.GetEntry("lib/app/" + executable + ".deps.json")!.Delete();
+            using var writer = new StreamWriter(zip.CreateEntry("lib/app/" + executable + ".deps.json").Open());
+            writer.Write(cyclic
+                ? """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"dependencies":{"other":"1.0"}},"other/1.0":{"dependencies":{"app":"1.0"}}}}}"""
+                : """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"dependencies":{"Missing":"1.0"}}}}}""");
+        }
+
+        var failure = Assert.Throws<InvalidDataException>(ReadPayload);
+
+        Assert.Contains(cyclic ? "Cyclic runtime dependency" : "Missing runtime dependency: Missing", failure.Message, StringComparison.Ordinal);
+    }
 
     [Theory]
     [InlineData("0.2.0")]

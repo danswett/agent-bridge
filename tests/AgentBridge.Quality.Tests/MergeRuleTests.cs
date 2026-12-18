@@ -1335,6 +1335,64 @@ public partial class MergeRuleTests
         }
     }
 
+    // Freshness enforced (FRESHNESS_RULE=on; owner, Dec 17): a tested base older than the bound fails the verdict, an unreadable age
+    // fails it too (fail closed), no label exempts it, and shadow or off never changes the verdict.
+    [Fact]
+    public void Enforced_freshness_fails_a_stale_or_unreadable_tested_base_and_no_label_exempts_it()
+    {
+        object Ci(double hoursAgo) => Suite("github-actions", new { databaseId = 11, @event = "pull_request", createdAt = DateTimeOffset.UtcNow.AddHours(-hoursAgo).ToString("o"), workflow = new { name = "CI" } }, "COMPLETED", "SUCCESS");
+        var config = WriteConfig();
+        try
+        {
+            string Judge(string pr, string? rule = "on", string? maxAge = null)
+            {
+                var github = new FakeGitHub(pr);
+                RecordMain(github, config);
+                var output = new StringWriter();
+                Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config], output, github, OnMain,
+                    variable: name => name switch { "FRESHNESS_RULE" => rule, "FRESHNESS_MAX_AGE_HOURS" => maxAge, _ => null }));
+                return output.ToString();
+            }
+            static string Verdict(string output) => output.Split('\n').First(line => line.StartsWith("#42 ", StringComparison.Ordinal));
+            var fresh = Judge(GraphQLPullRequest(Head, extraSuites: [Ci(2)]));
+            Assert.Equal(Verdict(Judge(GraphQLPullRequest(Head, extraSuites: [Ci(2)]), rule: null)), Verdict(fresh));
+            Assert.DoesNotContain("stale", fresh, StringComparison.Ordinal);
+
+            var stale = Judge(GraphQLPullRequest(Head, extraSuites: [Ci(29.5)]));
+            Assert.Contains("failure", Verdict(stale), StringComparison.Ordinal);
+            Assert.Contains("Stale: tested base 30.0 h old (max 24 h)", Verdict(stale), StringComparison.Ordinal);
+            Assert.Contains("    reason: stale: tested base 30.0 h old (max 24 h)", stale, StringComparison.Ordinal);
+            Assert.Contains("stale: tested base 30.0 h old (max 24 h)", Judge(GraphQLPullRequest(Head, labels: ["fixes-main"], extraSuites: [Ci(29.5)])), StringComparison.Ordinal);
+            Assert.Contains("    reason: stale: tested base age unreadable", Judge(GraphQLPullRequest(Head)), StringComparison.Ordinal);
+            Assert.DoesNotContain("stale:", Judge(GraphQLPullRequest(Head, extraSuites: [Ci(29.5)]), maxAge: "48"), StringComparison.Ordinal);
+            // A mistyped switch must not turn the rule off without a word (review, Dec 18): case and spaces don't matter.
+            foreach (var rule in new[] { "ON", " on ", "On" })
+                Assert.Contains("stale: tested base 30.0 h old (max 24 h)", Judge(GraphQLPullRequest(Head, extraSuites: [Ci(29.5)]), rule), StringComparison.Ordinal);
+            foreach (var rule in new string?[] { null, "", "off", "OFF", "shadow", "Shadow ", "yes" })
+                Assert.Equal(Verdict(fresh), Verdict(Judge(GraphQLPullRequest(Head, extraSuites: [Ci(29.5)]), rule)));
+        }
+        finally
+        {
+            File.Delete(config);
+        }
+    }
+
+    // The words are coarse on purpose: merge-rule posts again whenever they change, and a commit holds 1,000 statuses.
+    [Theory]
+    [InlineData(23.9, null)]
+    [InlineData(24.0, null)]
+    [InlineData(24.1, "stale: tested base 25.0 h old (max 24 h)")]
+    [InlineData(30.0, "stale: tested base 30.0 h old (max 24 h)")]
+    [InlineData(71.5, "stale: tested base 72.0 h old (max 24 h)")]
+    [InlineData(100.0, "stale: tested base 96.0 h old (max 24 h)")]
+    [InlineData(-3.0, null)]
+    public void The_stale_reason_changes_hourly_then_daily_so_a_waiting_head_is_not_posted_on_every_sweep(double hours, string? expected)
+    {
+        var now = new DateTimeOffset(2026, 12, 17, 0, 0, 0, TimeSpan.Zero);
+        var facts = new PullRequestFacts(42, "OPEN", false, "main", Head, [], [], true, [], [], null, null) { TestedRunId = 7, TestedAt = now.AddHours(-hours) };
+        Assert.Equal(expected, MergeRuleCommand.Stale(facts, now, 24));
+        Assert.Equal("stale: tested base age unreadable", MergeRuleCommand.Stale(facts with { TestedAt = null }, now, 24));
+    }
     [Theory]
     [InlineData(100, 100, ">=100")]
     [InlineData(100, 99, "99")]
@@ -4205,6 +4263,8 @@ public partial class MergeRuleTests
         var lockedHead = ((YamlMappingNode)judgeStep.Children[new YamlScalarNode("env")]).Children[new YamlScalarNode("LOCKED_HEAD")].ToString().Trim();
         Assert.Equal("false", Scalar(writer, "cancel-in-progress"));
         Assert.Equal("max", Scalar(writer, "queue"));
+        // Head locks only with the merge step on (barrier slice 4).
+        github["vars.MERGE_STEP"] = "on";
         foreach (var head in new[] { "head-a", "head-b" })
         {
             github["github.run_id"] = "run-" + head;
@@ -4236,12 +4296,13 @@ public partial class MergeRuleTests
                 // Labels (holds) and the MERGE_RULE_HEAD_LOCK switch keep the global lock too. Two heads, two locks.
                 Assert.Equal(sweep is null ? "merge-rule-head-" + head : "merge-rule-writer-v2", IfExpression.Value(writerGroup[3..^2], github));
                 Assert.Equal(sweep is null ? head : "", IfExpression.Value(lockedHead[3..^2], github));
-                foreach (var (key, value) in new[] { ("vars.FLEET_MERGERULE", "off"), ("vars.MERGE_RULE_HEAD_LOCK", "off") })
+                foreach (var (key, value, restore) in new (string, string?, string?)[] { ("vars.FLEET_MERGERULE", "off", null),
+                    ("vars.MERGE_RULE_HEAD_LOCK", "off", null), ("vars.MERGE_STEP", null, "on"), ("vars.MERGE_STEP", "off", "on") })
                 {
                     github[key] = value;
                     Assert.Equal("merge-rule-writer-v2", IfExpression.Value(writerGroup[3..^2], github));
                     Assert.Equal("", IfExpression.Value(lockedHead[3..^2], github));
-                    github[key] = null;
+                    github[key] = restore;
                 }
                 if (eventName == "pull_request_target")
                 {
@@ -4420,14 +4481,19 @@ public partial class MergeRuleTests
             ["vars.FLEET_MERGERULE"] = off ? "off" : null,
             ["steps.evaluator.outputs.cache-hit"] = "true",
         };
+        // The control runner's own steps (AB_CI_CONTROL_RUNNER) run only there, and under the same guards.
+        foreach (var control in new[] { false, true })
         foreach (var step in ((YamlSequenceNode)job["steps"]).Cast<YamlMappingNode>())
         {
+            context["runner.environment"] = control ? "self-hosted" : "github-hosted";
             var name = step.Children.TryGetValue("name", out var value) ? value.ToString() : "";
             var expected = !failed && (name switch
             {
                 "Let a burst of events settle" or "Build main's evaluator" or "Main's whole tree, to build its evaluator"
                     or "The .NET SDK, to build main's evaluator" => off,
                 "Restore main's built evaluator" => !off,
+                "This job's own NuGet and .NET state (control runner only)" => control,
+                "NuGet through the runner's mirror (control runner only)" => control && off,
                 _ => true,
             });
             Assert.True(step.Children.ContainsKey("if"), $"Cancellation must not skip {name} via implicit success().");
@@ -4582,6 +4648,16 @@ public partial class MergeRuleTests
                     var prefix = Assert.IsType<string>(Or());
                     Assert.Equal(")", tokens[position++]);
                     return text is string s && s.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+                }
+                if (token == "endsWith")
+                {
+                    // GitHub's endsWith casts both to strings and ignores case.
+                    Assert.Equal("(", tokens[position++]);
+                    var text = Or();
+                    Assert.Equal(",", tokens[position++]);
+                    var suffix = Assert.IsType<string>(Or());
+                    Assert.Equal(")", tokens[position++]);
+                    return Convert.ToString(text, System.Globalization.CultureInfo.InvariantCulture) is { } s && s.EndsWith(suffix, StringComparison.OrdinalIgnoreCase);
                 }
                 if (token is "always" or "cancelled" or "failure")
                 {
@@ -6289,6 +6365,8 @@ public partial class MergeRuleTests
         public Func<string, string>? CommitHistoryFor { get; init; }
         /// <summary>Answers any REST path it returns JSON for (or throws for) before the defaults.</summary>
         public Func<string, string?>? RestFor { get; init; }
+        /// <summary>Fails any GraphQL query it returns an exception for.</summary>
+        public Func<string, Exception?>? GraphQLFails { get; init; }
         /// <summary>quality/merge-rule.yml at a commit (the ref asked for); null, or unset, fails the read; "!base64 " sends the rest as the content.</summary>
         public Func<string, string?>? MergeRuleAt { get; init; }
         public bool RespectLightQueries { get; init; } = true;
@@ -6375,6 +6453,7 @@ public partial class MergeRuleTests
         JsonDocument GraphQLCore(string query, IReadOnlyDictionary<string, object> variables)
         {
             queries.Add(query);
+            if (GraphQLFails?.Invoke(query) is { } boom) throw boom;
             if (failChecks && query.Contains("checkSuites", StringComparison.Ordinal))
                 throw new InvalidOperationException("gh: HTTP 502");
             if (variables.TryGetValue("number", out var number))

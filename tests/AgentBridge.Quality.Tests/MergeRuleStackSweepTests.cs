@@ -4,14 +4,18 @@ using Xunit;
 namespace AgentBridge.Quality.Tests;
 
 // The sweep and stacks: every top is judged; a success the status poster left on a head that is no longer a top, or whose
-// stack can't be read, is replaced by a failure; and a stacks failure never costs a pull request into main its verdict.
+// stack can't be read, is replaced by a failure; and nothing of the stacks ever costs a pull request into main its verdict.
 public partial class MergeRuleTests
 {
     const string Above = "2222222123456789abcdef0123456789abcdef01";
+    const string OffBaseList = "baseRefName headRefOid commits(last: 1)";
     static readonly string Chain = MergeRuleCommand.StackFingerprint([(41, Older, "layer-1"), (42, Mid, "layer-2"), (43, Head, "layer-3")]);
     static string Standing(string head = Head, int number = 43, string @base = "layer-2") =>
         Into(GraphQLPullRequest(head, number: number, mergeRule: ("success", $"Stack {Chain}: Independent review on file; every check passed")), @base);
     static string Grown() => Stacks().Replace("]}]", ",{\"number\":44,\"state\":\"open\",\"merged_at\":null,\"head\":{\"ref\":\"layer-4\",\"sha\":\"" + Above + "\"}}]}]", StringComparison.Ordinal);
+    // The listing's first page, and a pull request's own stack; every later page is empty.
+    static string? Paged(string path, string stacks) => !path.Contains("/stacks", StringComparison.Ordinal) ? null
+        : path.Contains("pull_request=", StringComparison.Ordinal) || path.EndsWith("&page=1", StringComparison.Ordinal) ? stacks : "[]";
 
     [Theory]
     [InlineData(true)]
@@ -19,13 +23,14 @@ public partial class MergeRuleTests
     public void The_sweep_judges_every_stacks_top_when_the_rule_is_on(bool on)
     {
         var bottom = GraphQLPullRequest(Older, number: 41);
-        var github = Stacked(path => path.Contains("page=1", StringComparison.Ordinal) || path.Contains("pull_request=", StringComparison.Ordinal) ? Stacks() : "[]", bottom: bottom, listed: [bottom]);
+        var github = Stacked(path => Paged(path, Stacks()), bottom: bottom, listed: [bottom]);
         var (posted, _, _) = JudgeStack(github, ["--all"], on ? null : _ => null);
 
+        Assert.Equal(16, Chain.Length);
         Assert.Equal(on, posted.Any(p => p.StartsWith($"{Head} success merge-rule Stack {Chain}: ", StringComparison.Ordinal)));
         Assert.Contains(posted, p => p.StartsWith($"{Older} success merge-rule ", StringComparison.Ordinal));
         Assert.DoesNotContain(posted, p => p.StartsWith(Mid, StringComparison.Ordinal));
-        Assert.Equal(on, github.RestPaths.Any(p => p.Contains("/stacks?per_page=100&page=1", StringComparison.Ordinal)));
+        Assert.Equal(on ? 2 : 0, github.RestPaths.Count(p => p.Contains("/stacks?per_page=100&page=", StringComparison.Ordinal))); // the page of stacks, then the empty one
     }
 
     [Theory]
@@ -33,20 +38,49 @@ public partial class MergeRuleTests
     [InlineData("gh: Forbidden (HTTP 403)")]
     [InlineData("gh: HTTP 502")]
     [InlineData("1000 stacks")] // more pages of stacks than are read
-    public void A_stacks_listing_that_cannot_be_read_fails_only_the_stacks_and_revokes_a_standing_success(string failure)
+    [InlineData("unexpected")] // not a read failure at all: still the stacks' alone
+    [InlineData("off-base listing fails")]
+    [InlineData("off-base listing unexpected")]
+    public void Whatever_goes_wrong_with_the_stacks_the_pull_requests_into_main_are_judged_and_the_sweep_completes(string failure)
     {
         var bottom = GraphQLPullRequest(Older, number: 41);
         var full = "[" + string.Join(",", Enumerable.Repeat("{\"number\":1,\"open\":false,\"base\":{\"ref\":\"main\"},\"pull_requests\":[]}", 100)) + "]";
-        var github = Stacked(_ => failure == "1000 stacks" ? full : throw new InvalidOperationException(failure), bottom: bottom, top: Standing(), listed: [bottom, Standing()]);
-        var (posted, output, _) = JudgeStack(github, ["--all"]);
-
-        Assert.InRange(github.RestPaths.Count(p => p.Contains("/stacks?per_page", StringComparison.Ordinal)), 1, 10);
-        // The pull request into main keeps its verdict, exactly as with the rule off.
-        Assert.Contains(posted, p => p.StartsWith($"{Older} success merge-rule ", StringComparison.Ordinal));
-        // The top's earlier success doesn't stand on stacks nobody could read.
-        Assert.Contains(posted, p => p.StartsWith($"{Head} failure merge-rule Stack: couldn't read the native stacks: ", StringComparison.Ordinal));
-        Assert.Contains("::warning::merge-rule: couldn't read the native stacks: " + (failure == "1000 stacks" ? "more than 1000 native stacks" : failure), output, StringComparison.Ordinal);
-        Assert.DoesNotContain("The open list stopped partway", output, StringComparison.Ordinal);
+        var listing = failure.StartsWith("off-base", StringComparison.Ordinal);
+        var prs = new Dictionary<int, string> { [41] = bottom, [42] = Into(GraphQLPullRequest(Mid, number: 42), "layer-1"), [43] = Standing() };
+        var github = new FakeGitHub(bottom, listed: [bottom, prs[43]], byNumber: prs)
+        {
+            RestFor = path => !path.Contains("/stacks", StringComparison.Ordinal) ? null : listing ? Paged(path, Stacks()) : failure switch
+            {
+                "1000 stacks" => full,
+                "unexpected" => throw new NullReferenceException("boom"),
+                _ => throw new InvalidOperationException(failure),
+            },
+            GraphQLFails = query => !listing || !query.Contains(OffBaseList, StringComparison.Ordinal) ? null
+                : failure == "off-base listing unexpected" ? new NullReferenceException("boom") : new InvalidOperationException("gh: HTTP 502"),
+        };
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            // No problem of the run: the sweep of the pull requests into main completes and records its checkpoint.
+            Assert.Equal(0, MergeRuleCommand.Run(["--all", "--coalesce", "--force-sweep", "--config", config, "--post"], output, github, OnMain, variable: StackTopsOn));
+            Assert.True(github.Checkpoints.Count > 0 && github.Checkpoints[^1].State == "success", output.ToString());
+            // The pull request into main keeps its verdict, exactly as with the rule off.
+            Assert.Contains(github.Posted, p => p.StartsWith($"{Older} success merge-rule ", StringComparison.Ordinal));
+            Assert.DoesNotContain("The open list stopped partway", output.ToString(), StringComparison.Ordinal);
+            Assert.InRange(github.RestPaths.Count(p => p.Contains("/stacks?per_page", StringComparison.Ordinal)), 1, 10);
+            if (listing)
+            {
+                // The tops the stacks name are still judged; a former top's success waits for a sweep that can list them.
+                Assert.Contains("::warning::merge-rule: couldn't list the pull requests off main", output.ToString(), StringComparison.Ordinal);
+                Assert.Contains(github.Posted, p => p.StartsWith($"{Head} success merge-rule Stack {Chain}: ", StringComparison.Ordinal));
+                return;
+            }
+            // The top's earlier success doesn't stand on stacks nobody could read.
+            Assert.Contains(github.Posted, p => p.StartsWith($"{Head} failure merge-rule Stack: couldn't read the native stacks: ", StringComparison.Ordinal));
+            Assert.Contains("::warning::merge-rule: couldn't read the native stacks: " + (failure == "1000 stacks" ? "more than 1000 native stacks" : failure == "unexpected" ? "boom" : failure), output.ToString(), StringComparison.Ordinal);
+        }
+        finally { File.Delete(config); }
     }
 
     [Fact]
@@ -57,7 +91,7 @@ public partial class MergeRuleTests
             [41] = GraphQLPullRequest(Older, number: 41), [42] = Into(GraphQLPullRequest(Mid, number: 42), "layer-1"),
             [43] = Standing(), [44] = Into(GraphQLPullRequest(Above, number: 44), "layer-3"),
         };
-        var github = new FakeGitHub(prs[43], listed: [.. prs.Values], byNumber: prs) { RestFor = path => path.Contains("/stacks", StringComparison.Ordinal) ? Grown() : null };
+        var github = new FakeGitHub(prs[43], listed: [.. prs.Values], byNumber: prs) { RestFor = path => Paged(path, Grown()) };
         var (posted, _, _) = JudgeStack(github, ["--all"]);
 
         Assert.Contains(posted, p => p.StartsWith($"{Head} failure merge-rule Stack: #44 is now the top of its native stack", StringComparison.Ordinal));
@@ -65,16 +99,22 @@ public partial class MergeRuleTests
         Assert.DoesNotContain(posted, p => p.StartsWith(Mid, StringComparison.Ordinal));
     }
 
-    [Fact]
-    public void A_success_someone_else_posted_off_main_is_not_the_sweeps_to_revisit()
+    [Theory]
+    [InlineData("{\"baseRefName\":\"layer-2\",\"commits\":{\"nodes\":[]}}", false)] // an open pull request with no commit
+    [InlineData("{\"baseRefName\":\"layer-2\",\"commits\":{\"nodes\":[{\"commit\":{\"status\":null}}]}}", false)]
+    [InlineData("{\"baseRefName\":\"layer-2\",\"commits\":{\"nodes\":[{\"commit\":{\"status\":{\"contexts\":[{\"context\":\"merge-rule\",\"state\":\"SUCCESS\",\"creator\":{\"login\":\"someone-else\"}}]}}}]}}", false)]
+    [InlineData("{\"baseRefName\":\"layer-2\",\"commits\":{\"nodes\":[{\"commit\":{\"status\":{\"contexts\":[{\"context\":\"merge-rule\",\"state\":\"FAILURE\",\"creator\":{\"login\":\"github-actions\"}}]}}}]}}", false)]
+    [InlineData("{\"baseRefName\":\"layer-2\",\"commits\":{\"nodes\":[{\"commit\":{\"status\":{\"contexts\":[{\"context\":\"merge-rule\",\"state\":\"SUCCESS\",\"creator\":{\"login\":\"github-actions\"}}]}}}]}}", true)]
+    [InlineData("{\"baseRefName\":\"main\",\"commits\":{\"nodes\":[{\"commit\":{\"status\":{\"contexts\":[{\"context\":\"merge-rule\",\"state\":\"SUCCESS\",\"creator\":{\"login\":\"github-actions\"}}]}}}]}}", false)]
+    public void Only_the_status_posters_success_off_main_is_the_sweeps_to_revisit(string node, bool standing)
     {
-        var bottom = GraphQLPullRequest(Older, number: 41);
-        var theirs = Into(GraphQLPullRequest(Above, number: 50, mergeRule: ("success", "mine"), mergeRuleCreator: "someone-else"), "feature");
-        var github = new FakeGitHub(bottom, listed: [bottom, theirs], byNumber: new Dictionary<int, string> { [41] = bottom, [50] = theirs }) { RestFor = path => path.Contains("/stacks", StringComparison.Ordinal) ? "[]" : null };
-        var (posted, _, _) = JudgeStack(github, ["--all"]);
-
-        Assert.DoesNotContain(posted, p => p.StartsWith(Above, StringComparison.Ordinal));
-        Assert.DoesNotContain(50, github.NumbersRead);
+        var config = WriteConfig();
+        try
+        {
+            using var doc = JsonDocument.Parse(node);
+            Assert.Equal(standing, MergeRuleCommand.StandingSuccess(doc.RootElement, MergeRuleConfig.Load(config)));
+        }
+        finally { File.Delete(config); }
     }
 
     [Fact]
@@ -82,8 +122,7 @@ public partial class MergeRuleTests
     {
         var bottom = GraphQLPullRequest(Older, number: 41);
         var prs = new Dictionary<int, string> { [41] = bottom, [43] = "{\"data\":{\"repository\":{\"pullRequest\":null}}}" };
-        var github = new FakeGitHub(bottom, listed: [bottom], byNumber: prs)
-        { RespectLightQueries = false, RestFor = path => path.Contains("/stacks", StringComparison.Ordinal) ? Stacks() : null };
+        var github = new FakeGitHub(bottom, listed: [bottom], byNumber: prs) { RespectLightQueries = false, RestFor = path => Paged(path, Stacks()) };
         var (posted, output, _) = JudgeStack(github, ["--all"]);
 
         Assert.Contains(posted, p => p.StartsWith($"{Head} error merge-rule Stack: couldn't read #43: ", StringComparison.Ordinal));
@@ -91,22 +130,38 @@ public partial class MergeRuleTests
         Assert.Contains("::warning::merge-rule: couldn't read #43", output, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void A_stack_whose_top_is_into_main_keeps_that_pull_request_in_the_ordinary_list()
+    {
+        var bottom = GraphQLPullRequest(Older, number: 41);
+        var top = GraphQLPullRequest(Head, number: 43); // listed as the top of a three-layer stack, yet into main
+        var github = Stacked(path => Paged(path, Stacks()), bottom: bottom, top: top, listed: [bottom, top]);
+        var (posted, _, _) = JudgeStack(github, ["--all"]);
+
+        Assert.Contains(posted, p => p.StartsWith($"{Head} success merge-rule ", StringComparison.Ordinal) && !p.Contains("Stack ", StringComparison.Ordinal));
+        Assert.Contains(posted, p => p.StartsWith($"{Older} success merge-rule ", StringComparison.Ordinal));
+    }
+
     [Theory]
     [InlineData("same chain", true, "stack-check: yes #43 head=" + Head)]
-    [InlineData("a layer pushed", false, "stack-check: no #43 reason=the status poster's merge-rule on abcdef0 is not a success for the chain ")]
-    [InlineData("no longer top", false, "stack-check: no #43 reason=#44 is the top of its native stack")]
+    [InlineData("a layer pushed", false, "stack-check: no #43 reason=judged now it is failure: Stack: layer #42 moved or closed while it was judged")]
+    [InlineData("a layer held", false, "stack-check: no #43 reason=judged now it is failure: Stack layer #42: Held by the label 'hold'")] // same heads, the success still standing
+    [InlineData("no longer top", false, "stack-check: no #43 reason=#44 is now the top of its native stack")]
     [InlineData("unreadable", false, "stack-check: no #43 reason=couldn't read #43's native stack: gh: HTTP 502")]
+    [InlineData("unexpected", false, "stack-check: no #43 reason=couldn't read #43's native stack: boom")]
     [InlineData("no success", false, "stack-check: no #43 reason=the status poster's merge-rule on abcdef0 is not a success for the chain ")]
+    [InlineData("success for another chain", false, "stack-check: no #43 reason=the status poster's merge-rule on abcdef0 is not a success for the chain ")]
     [InlineData("rule off", false, "stack-check: no #43 reason=MERGE_RULE_STACK_TOPS is not on")]
-    public void Check_stack_says_yes_only_while_the_stack_still_reads_to_the_chain_the_success_named(string what, bool yes, string says)
+    public void Check_stack_judges_the_stack_again_and_says_yes_only_if_it_passes_and_the_success_names_this_chain(string what, bool yes, string says)
     {
         var github = Stacked(_ => what switch
         {
             "a layer pushed" => Stacks(mid: Above),
             "no longer top" => Grown(),
             "unreadable" => throw new InvalidOperationException("gh: HTTP 502"),
+            "unexpected" => throw new NullReferenceException("boom"),
             _ => Stacks(),
-        }, top: what == "no success" ? null : Standing());
+        }, top: what == "no success" ? null : what == "success for another chain" ? Standing().Replace(Chain, new string('0', 16), StringComparison.Ordinal) : Standing(), middle: what == "a layer held" ? Into(GraphQLPullRequest(Mid, number: 42, labels: ["hold"]), "layer-1") : null);
         var config = WriteConfig();
         try
         {
@@ -138,13 +193,15 @@ public partial class MergeRuleTests
         }
         Assert.Equal(144, prs.Count);
         var listing = JsonSerializer.Serialize(stacks);
-        var github = new FakeGitHub(prs[100], listed: [.. prs.Values.Where(p => p.Contains("\"baseRefName\":\"main\"", StringComparison.Ordinal))], byNumber: prs) { RestFor = path => path.Contains("/stacks", StringComparison.Ordinal) ? listing : null };
-        var (posted, _, _) = JudgeStack(github, ["--all"]);
+        var github = new FakeGitHub(prs[100], listed: [.. prs.Values.Where(p => p.Contains("\"baseRefName\":\"main\"", StringComparison.Ordinal))], byNumber: prs) { RestFor = path => Paged(path, listing) };
+        var (posted, _, _) = JudgeStack(github, ["--all", "--coalesce", "--force-sweep"]); // as the workflow sweeps
 
         Assert.Equal(22 + 19, posted.Count(p => p.Contains(" success merge-rule ", StringComparison.Ordinal))); // every lowest layer, and the top of each stack of two or more
-        // Measured Dec 18: 388 GraphQL queries and 316 REST reads (two queries and a compare per layer, the top's again before
-        // each post, two stacks reads per top). A change that reads each layer more often than that fails here.
-        Assert.InRange(github.Queries.Count, 300, 400);
-        Assert.InRange(github.RestPaths.Count, 250, 330);
+        // Measured Dec 18: 552 GraphQL queries and 336 REST reads (two queries and a compare per layer, each head listed and its
+        // top read again before a post, two stacks reads per top, none per pull request into main). A change that reads each
+        // layer more often than that fails here.
+        Assert.InRange(github.Queries.Count, 450, 570);
+        Assert.InRange(github.RestPaths.Count, 280, 350);
+        Assert.Equal(2 + 3 * 19, github.RestPaths.Count(p => p.Contains("/stacks", StringComparison.Ordinal))); // the listing's two pages; each top's stack read again after each of its three judgements; none for a pull request into main
     }
 }
