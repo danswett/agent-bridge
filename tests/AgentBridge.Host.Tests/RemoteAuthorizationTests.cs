@@ -503,6 +503,23 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
         await Task.Delay(200);
         Assert.False(otherChannel.Events.TryRead(out _));
     }
+    // #8288 row 16: a person's device reads a headless session's keeper transcript over the relay, through the same session.history.
+    [Fact]
+    public async Task A_remote_history_read_reaches_the_keeper_transcript()
+    {
+        var folder = Path.Combine(fixture.Root, "transcripts");
+        var kept = new AgentBridge.Inbox.Keeper.KeeperTranscript(folder);
+        kept.Begin(TurnKind.Scheduled, "every 5m");
+        kept.End(SessionId);
+        kept.Flush();
+        host.Hub.Handler = authorization.Handler(new SessionService(source, new MachineInfo(host.Id, "Host", "windows", "0.1.0"))
+        { Drivers = drivers, HeadlessHistory = (id, before, limit) => AgentBridge.Inbox.Keeper.KeeperTranscript.Read(folder, id, before, limit) });
+        var peer = await PeerAsync();
+        Pin(peer, TrustedPeerStore.Person);
+        var channel = await peer.Hub.OpenAsync(host.Id, Patience);
+        var history = Result(await channel.RequestAsync(HistoryProtocol.Op, new { id = SessionId }, Patience)).Deserialize<HistoryResult>(ProtocolJson.Options)!;
+        Assert.Equal((TurnKind.Scheduled, "every 5m"), (history.Turns!.Single().Kind!.Value, history.Turns!.Single().Prompt!.Text));
+    }
     [Theory]
     [InlineData(TrustedPeerStore.Host)]
     [InlineData(TrustedPeerStore.Person)]
