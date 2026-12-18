@@ -238,7 +238,10 @@ progress pushes often. So a push to a draft PR runs, in CI:
   sized on main...head the whole stack under it counted, the plan failed and none of a layer's shards ran (Dec 18:
   a 294-line layer read as WHOLE=714; 142 layers open). Each layer obeys the caps by itself, and because merge-rule
   posts on no layer, a layer whose compare can't be read fails here. A layer's run tests it merged into its base
-  branch, not main, so a stack is validated by its top once main is merged into its lowest layer and carried up;
+  branch, not main, so a stack is validated by its top once main is merged into its lowest layer and carried up.
+  The layer's size here is a convenience, not the gate: it is measured from the base branch by name, which can move
+  or be chosen to already hold most of the change, and a re-run can measure differently. The judge of a stack is
+  merge-rule on its top, which sizes each layer from the lower layer's pinned commit;
 - the repository guards (`repo-guards`, below), native checks of the tracked files that fail that job in seconds, on every pull request and main push;
 - the machine-name scan (`machine-name-scan`, Chief rule Dec 15), a step of that job on every pull request and main
   push: a line the change adds that names a fleet machine (MachineNameScanTests' and NeutralMachineNameTests' rules)
