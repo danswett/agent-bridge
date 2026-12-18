@@ -142,7 +142,7 @@ test('deleting a group moves its rows on every device', async () => {
   const one = device(server), two = device(server);
   const id = one.order.createGroup('Builds');
   one.order.setGroup(key('c'), id);
-  one.order.place(key('c'), key('b'), true);
+  one.order.place(key('c'), key('b'), true, { join: false });
   await one.sync.push();
   await two.sync.pull();
   two.sync.releaseBatch();
