@@ -53,6 +53,9 @@ permissions:
 # judges main's newest finished run by run id (or a newer one still going once its own jobs make it green) and ignores cancelled or unfinished product evidence (quality/README.md §4.9),
 # and publish's checks keep releases in version and commit order (publish-gate). A re-run (attempt 2 on) has a group of
 # its own too, its run id, never cancelled.
+# Main's lanes (AB_CI_MAIN_LANES 2 or 3; docs/design/ci-runners.md, "Main's lanes"): a first-attempt main push then shares one of that many groups, by the last digit
+# of its run number, so GitHub keeps one run going and the newest waiting in each and replaces a superseded waiting run with no runner needed
+# (Dec 17-18: 36 main runs open at once while the coalesce job waited in the hosted queue). One lane isn't offered: Dec 12, above.
 # A pull request's re-run (AB_CI_PR_RERUN_WAITS true): only a first attempt cancels what is running in its pull request's group. A re-run joins
 # the same group, so re-running an OLDER head's run used to cancel the newest head's run in progress; it now waits behind it instead, and a
 # later push still cancels it.
@@ -71,7 +74,7 @@ permissions:
 # cancels it or its jobs time out, and ha-integration, app-pack, app and publish-gate have no timeout-minutes (GitHub's six hours
 # each). Giving those four a timeout is a slice of its own: pull requests and main pushes run them too.
 concurrency:
-  group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.run_id) }}
+  group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.ref == 'refs/heads/main' && github.event_name == 'push' && github.run_attempt == '1' && (vars.AB_CI_MAIN_LANES == '2' && ((endsWith(github.run_number, '1') || endsWith(github.run_number, '3') || endsWith(github.run_number, '5') || endsWith(github.run_number, '7') || endsWith(github.run_number, '9')) && 'main-b' || 'main-a') || vars.AB_CI_MAIN_LANES == '3' && ((endsWith(github.run_number, '0') || endsWith(github.run_number, '1') || endsWith(github.run_number, '2') || endsWith(github.run_number, '3')) && 'main-a' || (endsWith(github.run_number, '4') || endsWith(github.run_number, '5') || endsWith(github.run_number, '6')) && 'main-b' || 'main-c')) || github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && (vars.AB_CI_PR_RERUN_WAITS != 'true' || github.run_attempt == '1') }}
 
 env:
@@ -519,7 +522,7 @@ jobs:
       # dispatch takes ab-ci-release, not this pool, so it never spills.
       - name: Spill to hosted when main's pool is backed up
         id: main-spill
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_SPILL_AHEAD != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_SPILL_AHEAD != '' && vars.AB_CI_MAIN_LANES != '2' && vars.AB_CI_MAIN_LANES != '3'
         continue-on-error: true
         timeout-minutes: 1
         env:
