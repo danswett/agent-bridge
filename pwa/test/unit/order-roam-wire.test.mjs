@@ -81,7 +81,7 @@ test('an edit is pushed once after a pause; a roamed one draws only when the lis
   await two.roaming.connected(where);
   const id = one.order.createGroup('Builds');
   one.order.setGroup(key('c'), id);
-  one.order.place(key('c'), key('a'));
+  one.order.place(key('c'), key('a'), false, { join: false });
   assert.equal(one.timers.queue.size, 1, 'three edits, one push waiting');
   const before = relay.version;
   one.timers.flush();
