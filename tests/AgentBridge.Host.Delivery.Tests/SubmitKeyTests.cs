@@ -24,9 +24,45 @@ public sealed class SubmitKeyTests
         var decoded = Assert.Single(Assert.IsType<List<(char Kind, int Row, string[] Values)>>(send.GetType().GetProperty("Checks")!.GetValue(send)));
         Assert.Equal('!', decoded.Kind);
         var passes = worker.GetMethod("Passes", flags)!;
-        Assert.Equal(safe, passes.Invoke(null, [new List<string> { text }, decoded.Kind, decoded.Row, decoded.Values]));
-        Assert.Equal(false, passes.Invoke(null, [new List<string>(), decoded.Kind, decoded.Row, decoded.Values]));
-        Assert.Equal(legacySafe, passes.Invoke(null, [new List<string> { text }, '-', decoded.Row, decoded.Values]));
+        Assert.Equal(safe, passes.Invoke(null, [new List<string> { text }, decoded.Kind, decoded.Row, decoded.Values, null]));
+        Assert.Equal(false, passes.Invoke(null, [new List<string>(), decoded.Kind, decoded.Row, decoded.Values, null]));
+        Assert.Equal(legacySafe, passes.Invoke(null, [new List<string> { text }, '-', decoded.Row, decoded.Values, null]));
+    }
+
+    // The cursor check, host and worker agreeing (KeyPlan: "the two must agree"): it passes only with the cursor read at exactly
+    // that cell. No cursor (outside the window, or a read that gave none) never passes, and neither does a check that names no
+    // single column in plain digits: a send held to a cell is never typed for want of knowing where the cursor is.
+    [Theory]
+    [InlineData(2, 9, 2, 9, true)]
+    [InlineData(2, 9, 3, 9, false)]
+    [InlineData(2, 9, 27, 9, false)]
+    [InlineData(2, 9, 2, 8, false)]
+    [InlineData(2, 9, null, null, false)]
+    public void A_cursor_check_round_trips_through_the_worker_and_passes_only_at_its_cell(int column, int row, int? cursorColumn, int? cursorRow, bool passes)
+    {
+        var check = ScreenRowCheck.Cursor(new ScreenCell(column, row));
+        ScreenCell? cursor = cursorColumn is { } x && cursorRow is { } y ? new ScreenCell(x, y) : null;
+        var rows = Enumerable.Repeat("> Try \"refactor <filepath>\"", 12).ToList();
+        Assert.Equal(passes, check.Passes(rows, cursor));
+        // Asked without a cursor at all, as code written before it asks: never passed.
+        Assert.False(check.Passes(rows));
+
+        var worker = System.Reflection.Assembly.Load("agent-bridge-injector").GetType("AgentBridge.Injector.Program")!;
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        using var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(new KeyPlan([new("x", SubmitKey.None, 0, 0, Checks: [check])]).ToWorkerScript()));
+        var send = Assert.Single(Assert.IsAssignableFrom<System.Collections.IList>(worker.GetMethod("Read", flags)!.Invoke(null, [input])).Cast<object>());
+        var decoded = Assert.Single(Assert.IsType<List<(char Kind, int Row, string[] Values)>>(send.GetType().GetProperty("Checks")!.GetValue(send)));
+        Assert.Equal(('@', row), (decoded.Kind, decoded.Row));
+        var cell = worker.GetNestedType("Cell", System.Reflection.BindingFlags.NonPublic)!;
+        var workerCursor = cursor is { } at ? Activator.CreateInstance(cell, at.Column, at.Row) : null;
+        var workerPasses = worker.GetMethod("Passes", flags)!;
+        Assert.Equal(passes, workerPasses.Invoke(null, [rows, decoded.Kind, decoded.Row, decoded.Values, workerCursor]));
+        // A check naming no single plain column is no cell: the worker types nothing, wherever the cursor is.
+        foreach (var bad in new[] { Array.Empty<string>(), ["2", "2"], ["+2"], [" 2"], ["two"] })
+        {
+            Assert.Equal(false, workerPasses.Invoke(null, [rows, '@', row, bad, Activator.CreateInstance(cell, column, row)]));
+            Assert.False(new ScreenRowCheck(row, ScreenCheck.CursorAt, bad).Passes(rows, new ScreenCell(column, row)));
+        }
     }
 
     // #5993: a plan with a Final check says "final" first and "end" last, and the worker reads to "end", not to the end of
