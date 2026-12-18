@@ -1108,7 +1108,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Main-only and operations-only exclusions retain their separately pinned event table.
      Sweeps (cron, dispatch, main's CI finishing, and every run with `FLEET_MERGERULE=off`) keep the global
      `group: merge-rule`, `cancel-in-progress: false`, `queue: max`, and alone drain main's generations and
-     checkpoints; so do label events (holds) and every run while `MERGE_RULE_HEAD_LOCK` is `off`. Any other
+     checkpoints; so do label events (holds) and every run while `MERGE_RULE_HEAD_LOCK` is `off` or `MERGE_STEP` isn't
+     `on` (barrier slice 4: head locks only while auto-arm.yml is the merge step). Any other
      PR/SHA-scoped run holds only `merge-rule-head-<head sha>` (same settings) and runs `--sha <that head>
      --head-lock`: it judges exactly the head it locked (never a pull request's newer one), never promotes itself
      into a drain or touches a checkpoint, and after posting a success reads main again, judging and posting again
@@ -2102,7 +2103,7 @@ native-clients lint red is merge-rule's checks' concern, not this command's. It 
 `.github/workflows/auto-arm.yml` ("Auto arm") arms on that verdict. On a pull request's event
 (opened, reopened, ready, pushed, labelled, unlabelled, back to draft) it judges that pull request;
 after each Merge rule run, every 30 minutes and on a dispatch without a number it sweeps the open
-same-repository pull requests into main (first 50) that are armed or ready with merge-rule green. Per pull
+same-repository pull requests into main (every page) that are armed or ready with merge-rule green. Per pull
 request it reads one GraphQL snapshot (`quality/auto-arm-snapshot.graphql`, plus REST's
 `previous_filename` for a rename or copy), runs main's arm-check on it, and acts only on `arm: yes`
 for that head, pinned to it (SQUASH, `expectedHeadOid` the verdict's head). Under the owner's
@@ -2113,6 +2114,27 @@ armed, and a "clean status" or "unstable status" refusal falls back to the merge
 pull request is skipped. A moved head makes GitHub refuse: a warning.
 On anything else, an armed pull request is disarmed with
 `disablePullRequestAutoMerge`. Each merge, arm or disarm is logged with the number and head.
+With the repository variable `MERGE_STEP` set to `on` (publication barrier slice 4, Engineering, Dec 14), the workflow is
+the merge step instead: it never arms, it disarms any armed pull request (GitHub's auto-merge would merge on a success
+main has since left), and it merges itself (`mergePullRequest`, SQUASH, `expectedHeadOid` the verdict's head) only on
+`arm: yes` (so a success tagged with main's current generation), `mergeStateStatus` `CLEAN` or `UNSTABLE`, and main's
+head and its `merge-rule-generation` checkpoint, read again in one query just before the merge, still the commit and
+generation the snapshot judged (`repository.main`) and still posted by the `status_poster` (another writer's
+checkpoint under that name merges nothing and is named in the summary). Its runs share one group (`merge-step`), so its merges never race
+each other. Anything else merges nothing until the next Merge rule run or sweep; an unreadable main fails the step.
+On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
+the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
+GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
+named with the reason in the job summary on every run, a conflict or a refusal as a warning too; the job doesn't fail.
+Residuals, both accepted by Engineering on Dec 15 (00:57 PT): a merge outside the step in the second between that read
+and GitHub's merge (GitHub has no base-sha fence; the expected head still fences the pull request); and main's CI
+evidence changing (a run finishing red) before the sweep it starts records the new generation, as long as that sweep
+takes to begin, the same exposure GitHub's auto-merge has today (that sweep re-judges, and arm-check then refuses).
+The kill switch stays. After the step's first merges, the CI lane records in its status that main's CI on those
+commits went green. Unset or anything else keeps the
+arming above, which is the kill switch. Only with `MERGE_STEP` on do merge-rule's scoped writers take head locks (with
+`MERGE_RULE_HEAD_LOCK` not off and `FLEET_MERGERULE` not off). While it is on, an armer outside this workflow (the Chief
+watcher) has its arms removed on the next run; turn off the repository's "Allow auto-merge" so none is made.
 It checks out and builds main only, never the pull request, refuses a fork's event before
 anything runs, and mints the automation App's (6005029) token after the build with contents and pull
 requests write and nothing else. merge-rule leaves out its runs by file, not name
@@ -2122,11 +2144,13 @@ run a branch's edited copy; a sweep dispatched on main never lands on a pull req
 `pull_request` run of an edited auto-arm.yml, still counts. `AutoArmWorkflowTests`
 pins all of this.
 
-A sweep reads only the first 50 open pull requests (oldest first); any beyond wait for their own
-event or a later sweep once older ones close. Runs may overlap: each pull request's event runs in
-its own concurrency group (`auto-arm-<number>`, cancel-in-progress false, so a later event queues
-rather than cancels an arming), and a sweep is one job judging pull requests one at a time in its
-own group. An overlap is harmless: every run re-reads the snapshot and arms only an unarmed head.
+A sweep lists every open pull request into main (oldest first, 50 a page, every page) and judges
+those armed or ready with merge-rule green. Without the merge step, runs may overlap: each pull
+request's event runs in its own concurrency group (`auto-arm-<number>`, cancel-in-progress false),
+and a sweep is one job judging pull requests one at a time in its own group (`auto-arm-sweep`); an
+overlap is harmless, since every run re-reads the snapshot and arms only an unarmed head. With the
+merge step on, every run shares `merge-step` instead: one runs, one waits, and a newer arrival
+replaces the one waiting (GitHub's rule for a group without `queue: max`).
 
 It ships dormant: every job needs the repository variable `AUTO_ARM_ENABLED` to be `true`. To turn
 it on, the owner grants App 6005029 **Contents: write** and **Pull requests: write** on this
