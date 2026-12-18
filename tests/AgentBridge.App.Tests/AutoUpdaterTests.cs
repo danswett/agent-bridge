@@ -553,6 +553,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
 
         await QuietTicksAsync();
+        // The heal may still be running on a settle tick when the ticks return: wait for its failed start to be handled.
+        await Wait.UntilAsync(() => log.Any(l => l.Contains("did not restart onto", StringComparison.Ordinal)), "the failed start handled", TimeSpan.FromSeconds(30));
         Assert.Single(processes.Started);
         Assert.Single(host.Sent(HostOps.Stop));
         going.SetResult();
@@ -902,7 +904,10 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         time.Advance(AutoUpdater.SettleFor);
         if (automatic) { await auto.TickAsync(); }
         else { await auto.Ask(UpdateAskKind.Install, Press, time.GetUtcNow()); }
-        await Wait.UntilAsync(() => updater.Applied, "the admitted install handoff", FakeHost.Patience);
+        // Three patiences: on a loaded Arm runner the looks themselves went unscheduled for up to 19 s, so the 60 s
+        // wall-clock watchdog of one patience ended the wait after only 6 looks (#8025,
+        // https://github.com/danswett/agent-bridge/issues/8025). Its 180 s still ends before --blame-hang's 5 min.
+        await Wait.UntilAsync(() => updater.Applied, "the admitted install handoff", FakeHost.Patience * 3);
 
         Assert.True(changed);
         if (stage == "vet") { Assert.True(changedBeforeProbe); }

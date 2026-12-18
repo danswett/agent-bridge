@@ -343,3 +343,19 @@ test('keyboard group moves wait for both rows to be placed and refuse other sort
     assert.equal(f.o.moveAcrossGroups(key('a'), 1), false);
   }
 });
+
+test('a drag beside a row in another group joins that group, beside an ungrouped row leaves it, and a cancelled grab does not', () => {
+  const f = edgeFixture();
+  assert.equal(f.o.place(key('e'), key('c'), false), true);
+  assert.equal(f.o.groupFor(key('e')), f.second);
+  assert.equal(f.o.place(key('a'), key('f'), true), true);
+  assert.equal(f.o.groupFor(key('a')), null);
+  assert.deepEqual(f.snapshot(new SessionOrder({ storage: f.storage })), { pinned: ['d'], groups: [['b'], ['e', 'c']], sessions: ['f', 'a'] });
+  assert.equal(f.o.place(key('b'), key('c'), true, { join: false }), true);
+  assert.equal(f.o.groupFor(key('b')), f.first);
+  assert.equal(f.o.place(key('d'), key('c'), false), true);
+  assert.equal(f.o.groupFor(key('d')), f.second);
+  assert.equal(f.o.isPinned(key('d')), false);
+  assert.equal(f.o.place(key('c'), key('d'), false), true);
+  assert.equal(f.o.groupFor(key('c')), f.second);
+});
