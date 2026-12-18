@@ -31,6 +31,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     readonly HashSet<Guid> unknown = []; // recovered mail whose payload cannot be loaded, so its authority is unknown
     readonly HashSet<Guid> stale = []; // recovered mail whose own authority is not current (its sender's address or account)
     Func<string, DoorbellTarget?>? bound; // the session's live incarnation; unset, no probe runs (mailbox-default PR2)
+    Func<string, bool>? fit; // the visible composer's fit for a typed handoff; unset, everything fits
 
     public MailboxDeliveryTests() { readers = new(doors); target = new(S, 42, time.GetUtcNow().AddHours(-1).UtcTicks); doors.Advertise(target); }
 
@@ -101,7 +102,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     readonly List<string> logged = [];
     readonly List<(string Session, string Text)> flags = [];
 
-    Rig Open(bool withMailbox = true, MailboxCaps? caps = null, string? sub = null, Rig? from = null)
+    Rig Open(bool withMailbox = true, MailboxCaps? caps = null, string? sub = null, Rig? from = null, DeliveryQueueStore? queue = null)
     {
         var lines = from?.Lines ?? new List<byte[]>();
         var blobs = from?.Blobs ?? new Dictionary<Guid, DeliveryQueueItem>();
@@ -123,7 +124,9 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             TargetFailure = _ => failure,
             Mailbox = mail,
             Flag = (session, text) => flags.Add((session, text)),
+            QueueStore = queue,
             Dispatch = (request, _) => { if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
+                if (fit is { } fits && request.LimitHandoff?.Invoke(fits) == false) { return Task.FromResult(new ReplyResult(AnswerOutcome.Refused)); }
                 var text = request.HandoffText!();
                 request.KeysGoing?.Invoke();
                 typed.Add(text); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); },
@@ -244,17 +247,17 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.False(held.Item2());
     }
 
-    public static TheoryData<string> Fallbacks => new() { "unproven", "claude", "fleet-only", "other-incarnation" };
+    public static TheoryData<string> Fallbacks => new() { "unproven", "codex", "fleet-only", "other-incarnation" };
 
     [Theory]
     [MemberData(nameof(Fallbacks))]
-    public async Task Anything_but_a_covered_proven_Copilot_reader_stays_on_the_typed_route(string why)
+    public async Task Anything_but_a_covered_proven_reader_stays_on_the_typed_route(string why)
     {
         var pid = 42;
         switch (why)
         {
             case "unproven": doors.Close(target); break;
-            case "claude": agent = AgentKind.Claude; break;
+            case "codex": agent = AgentKind.Codex; break;
             case "fleet-only": mode = MessageDeliverySettings.Fleet; break;
             default: pid = 43; break;
         }
