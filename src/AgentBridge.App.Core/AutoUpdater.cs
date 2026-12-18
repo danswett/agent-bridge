@@ -325,6 +325,12 @@ public sealed class AutoUpdater
         {
             lock (asks) { if (!DeferInstallForTpm()) { installTpmDeferred = null; } }
             if (host.State != LinkState.Connecting) { Interlocked.Increment(ref linkLeftConnecting); }
+            // A status since the refusal that no longer carries it: what held the update is over, and is no longer named.
+            if (heldBy is { } held && host.Status is { } seen && !ReferenceEquals(seen, heldSeen) && seen.StopRefused?.Request != held.Request)
+            {
+                (heldBy, lastProbe) = (null, lastProbe is null ? null : DeliveryHold);
+                Changed();
+            }
         };
         Resume();
         // A release an earlier run downloaded and the person has not restarted into yet: ready now,
@@ -2248,7 +2254,7 @@ public sealed class AutoUpdater
     public bool WaitingForDelivery => deliveryWait is not null;
     // What the host said it was waiting on when it last refused to stop for the update; null from an older host, which says only
     // DeliveryBusy. Kept in memory: after the app restarts, a retry still due is worded as before until the host is asked again.
-    StopRefusal? heldBy;
+    StopRefusal? heldBy; HostStatus? heldSeen;
     string HoldWords => heldBy is { } why ? why.Says() : DeliveryHold;
     // The local press's wait, in a person's words ("Waiting for <session> to finish its turn before updating"); null when not waiting or not told.
     public string? DeliveryWaitFor => deliveryWait is null ? null : heldBy?.Waiting();
@@ -2464,7 +2470,7 @@ public sealed class AutoUpdater
             });
             installing = false;
             // What the host said was busy, when it says (HostStatus.StopRefused): logged again only when it changes.
-            heldBy = e.Stop;
+            (heldBy, heldSeen) = (e.Stop, host.Status);
             lastProbe = HoldWords;
             if (deliveryHoldLoggedFor != $"{to}: {HoldWords}")
             {

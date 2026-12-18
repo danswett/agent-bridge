@@ -1285,7 +1285,12 @@ async Task<int> ServeAsync(HostHandover handover)
         HoldProbes = () => usageMonitor?.HoldProbes(TimeSpan.FromMinutes(15)) == true
             ? "Codex's app-server, started to read its allowance, is still answering or finishing" : null,
     }, Log);
-    stopRefused = control.StopRefused;
+    stopRefused = why => control.StopRefused(why, why.Kind switch
+    {
+        StopRefusalKind.HeadlessTurn when why.Session is { } session => () => headless.InTurn(session),
+        StopRefusalKind.WorkerUncertain => () => deliveryGate.HasUncertainWorker,
+        _ => null,
+    });
     diagnostics.Bind(() => control.RelayNow, () => agentReadiness.Snapshot, control.StartedAt, RestartMarker.Consume(identity.Folder, TimeProvider.System.GetUtcNow()));
     agentReadiness.Start();
     // A pass, or keep-awake turned on or off, changes what the app's Settings shows.

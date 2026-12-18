@@ -91,7 +91,8 @@ public static class HostOps
     public const string EnrollFinish = "host.enroll.finish";
 }
 
-public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool PlannedReplacement = false)
+// Request: the asker's id for this stop, carried back in the reason for refusing it (StopRefusal.Request); older hosts ignore it.
+public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool PlannedReplacement = false, string? Request = null)
 {
     // The host's refusal while a delivery or typing outlasts its stop fence: the app's updater
     // keeps the install it was carrying and tries again, rather than failing it (#6493). Every app since matches these exact words,
@@ -115,8 +116,10 @@ public enum StopRefusalKind { Other, Delivery, WorkerUncertain, HeadlessTurn, Ke
 // the app could say only DeliveryBusy's words, under "an unexpected error"; the session was named in host.log alone. Session: the session
 // id, for HeadlessTurn; Name: its fleet name, when it has one. The host's log line (Says) and the app's words (Waiting) are both made
 // here, from the one record, so they cannot disagree.
-public sealed record StopRefusal(StopRefusalKind Kind, DateTimeOffset? At = null, string? Session = null, string? Name = null)
+public sealed record StopRefusal(StopRefusalKind Kind, DateTimeOffset? At = null, string? Session = null, string? Name = null, string? Request = null)
 {
+    public static readonly TimeSpan SaidFor = TimeSpan.FromMinutes(5);
+
     string Who() => (Name, Session is { Length: > 0 } id ? id[..Math.Min(8, id.Length)] : null) switch
     {
         ({ Length: > 0 } name, { } start) => $"{name} ({start})",
@@ -320,8 +323,8 @@ public sealed record HostStatus
     public SignInDevices? SignInDevices { get; init; }
     // Current-host-run tests, latest per selected launcher; no persisted ready flags.
     public IReadOnlyList<AgentVerificationReport>? AgentVerifications { get; init; }
-    // Why this host refused the last host.stop it was sent (DeliveryBusy), until the next one is asked; the app reads it on the pipe
-    // that was refused. Absent when none was refused, and from an older host, whose refusal has DeliveryBusy's words alone.
+    // Why this host last refused a host.stop (DeliveryBusy), with the request it refused; the app reads it on the pipe that was refused and
+    // takes only its own. Absent when none was refused, once what it names is over or after StopRefusal.SaidFor, and from an older host.
     public StopRefusal? StopRefused { get; init; }
 }
 

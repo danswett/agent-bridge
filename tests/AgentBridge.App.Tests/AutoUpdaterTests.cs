@@ -6006,9 +6006,9 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
         await auto.TickAsync();
         // Said only as the stop is refused: what the app shows was read after the refusal, not from a status it already had.
-        host.On(HostOps.Stop, _ =>
+        host.On(HostOps.Stop, asked =>
         {
-            if (hostSays) { host.Status = host.Status with { StopRefused = InATurn }; }
+            if (hostSays) { host.Status = host.Status with { StopRefused = InATurn with { Request = asked.GetProperty("request").GetString() } }; }
             throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
         });
         var banner = AppUpdateViewModel.For(auto);
@@ -6047,7 +6047,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         InstallBetweenTurns();
         await StartAsync();
         var said = InATurn;
-        host.On(HostOps.Stop, _ => { host.Status = host.Status with { StopRefused = said }; throw new InvalidOperationException(HostStopRequest.DeliveryBusy); });
+        host.On(HostOps.Stop, asked => { host.Status = host.Status with { StopRefused = said with { Request = asked.GetProperty("request").GetString() } }; throw new InvalidOperationException(HostStopRequest.DeliveryBusy); });
 
         await TwoIdleTicksAsync();
         await Wait.UntilAsync(() => auto.State.Waiting?.Contains(InATurn.Says()) == true, "the install held by a turn");
@@ -6067,6 +6067,11 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(log, l => l.Contains($"waiting to install 0.2.0: {said.Says()}"));
         Assert.DoesNotContain(InATurn.Says(), auto.State.Waiting);
         Assert.False(updater.Applied);
+        // Review of #8389: the reason stayed on show through the back-off after it was over. A status without it ends it here.
+        host.Status = host.Status with { StopRefused = null };
+        await host.SendAsync(HostOps.StatusEvent, host.Status);
+        await Wait.UntilAsync(() => auto.State.Waiting?.Contains(AutoUpdater.DeliveryHold) == true, "the reason gone once the host no longer says it");
+        Assert.DoesNotContain(said.Says() + ";", auto.State.Waiting);
     }
 
     [Fact]

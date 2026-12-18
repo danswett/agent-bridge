@@ -49,25 +49,34 @@ public sealed partial class HostManagerTests
     [InlineData("says")]
     [InlineData("silent")]
     [InlineData("unreadable")]
+    // Review of #8389: another caller's reason is not this stop's; a slow status must not hold up the marker's clean-up.
+    [InlineData("anothers")]
+    [InlineData("slow")]
     public async Task A_stop_refused_as_busy_keeps_its_words_and_carries_what_the_host_said_was_busy(string hostStatus)
     {
         var turn = new StopRefusal(StopRefusalKind.HeadlessTurn, Make.T0, TurnSession, "Harbor");
         var refused = false;
-        host.On(HostOps.Status, _ => refused && hostStatus == "unreadable" ? throw new InvalidOperationException("the status cannot be read now") : host.Status);
-        host.On(HostOps.Stop, _ =>
+        host.On(HostOps.Status, _ =>
+        {
+            if (refused && hostStatus == "slow") { Thread.Sleep(TimeSpan.FromSeconds(4)); }
+            return refused && hostStatus == "unreadable" ? throw new InvalidOperationException("the status cannot be read now") : host.Status;
+        });
+        host.On(HostOps.Stop, asked =>
         {
             refused = true;
-            if (hostStatus == "says") { host.Status = host.Status with { StopRefused = turn }; }
+            if (hostStatus != "silent") { host.Status = host.Status with { StopRefused = turn with { Request = hostStatus == "anothers" ? "someone-else" : asked.GetProperty("request").GetString() } }; }
             throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
         });
         host.Start();
 
+        var began = System.Diagnostics.Stopwatch.StartNew();
         var thrown = await Assert.ThrowsAsync<HostRefusedException>(() => manager.StopAsync());
+        Assert.True(hostStatus != "slow" || began.Elapsed < TimeSpan.FromSeconds(3), $"the refusal waited {began.Elapsed.TotalSeconds:0.0} s on the reason");
 
         Assert.Equal(HostStopRequest.DeliveryBusy, thrown.Message);
         // Released apps compare the refusal with exactly this.
         Assert.Equal("a delivery or typing is still in progress; the host was not stopped, try again later", HostStopRequest.DeliveryBusy);
-        Assert.Equal(hostStatus == "says" ? turn : null, thrown.Stop);
+        Assert.Equal(hostStatus == "says" ? turn : null, thrown.Stop is { } said ? said with { Request = null } : null);
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.False(File.Exists(Path.Combine(manager.Layout.ProfileFolder, HostLauncherContract.StopMarker)));
     }

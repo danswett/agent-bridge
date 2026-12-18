@@ -255,19 +255,39 @@ public sealed class HostControl
             McpRegistration = options.AgentSetup?.McpRegistration,
             SignInDevices = options.SignInDevices?.Invoke(Volatile.Read(ref appDevice)),
             AgentVerifications = options.AgentVerification?.Snapshot,
-            StopRefused = stopRefused,
+            StopRefused = Expire() ? null : stopRefused,
         };
     }
 
     // Why a stop is being refused (PlannedStops, HeadlessLauncher), before the refusal is answered: the app that was refused reads it
     // from the status on the same pipe, and an app following the status sees it change.
-    public void StopRefused(StopRefusal why)
+    // It carries the request of the stop being answered (the reporters run in that stop's own flow), so one caller's reason is never
+    // another's. still: whether what it names is still so; said only while it is, for StopRefusal.SaidFor at most, and looked at on a timer.
+    public void StopRefused(StopRefusal why, Func<bool>? still = null)
     {
-        lock (gate) { stopRefused = why with { At = options.Time.GetUtcNow() }; }
+        lock (gate)
+        {
+            (stopRefused, stillRefused) = (why with { At = options.Time.GetUtcNow(), Request = stopRequest.Value }, still);
+            refusedLook ??= options.Time.CreateTimer(_ => { if (Expire()) { Changed(); } }, null, RefusedLook, RefusedLook);
+        }
         Changed();
     }
 
+    bool Expire()
+    {
+        lock (gate)
+        {
+            if (stopRefused is not { At: { } at } || (options.Time.GetUtcNow() - at < StopRefusal.SaidFor && stillRefused?.Invoke() != false)) { return false; }
+            (stopRefused, stillRefused) = (null, null);
+            return true;
+        }
+    }
+
+    static readonly TimeSpan RefusedLook = TimeSpan.FromSeconds(15);
+    readonly AsyncLocal<string?> stopRequest = new();
     StopRefusal? stopRefused;
+    Func<bool>? stillRefused;
+    ITimer? refusedLook;
 
     HostSettingsView Configured()
     {
@@ -375,8 +395,8 @@ public sealed class HostControl
                 return RelayAccount();
             case HostOps.Stop:
                 log("stopping: asked by the app");
-                // The reason kept is this ask's own, never an earlier one's.
-                lock (gate) { stopRefused = null; }
+                // A refusal of this stop is kept under its own request; another caller's stop neither clears nor takes it.
+                stopRequest.Value = Read<HostStopRequest>(data)?.Request;
                 var abandonProbes = Read<HostStopRequest>(data)?.AbandonUsageProbes == true;
                 var replacement = Read<HostStopRequest>(data)?.PlannedReplacement == true;
                 IDisposable? prepared;

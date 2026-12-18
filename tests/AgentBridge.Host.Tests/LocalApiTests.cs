@@ -97,6 +97,7 @@ public sealed class LocalApiTests : IAsyncLifetime
                 new IntakeState.AgentHomes(roots.CopilotHome, roots.ClaudeHome, roots.CodexHome),
                 new SetupAgents(), () => { }, new AgentSignInTests.Starter(), new SignInCommands(), _ => { }),
             Updates = updates,
+            Time = skew,
             Profile = "test",
             Folder = profile,
             Version = "0.1.0",
@@ -1268,7 +1269,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     public async Task A_refused_stop_keeps_its_old_words_and_says_what_was_busy_in_the_status_and_the_log(string kind)
     {
         var gate = new DeliveryGate();
-        var planned = new PlannedStops(gate, TimeSpan.FromMilliseconds(50), m => { lock (logged) { logged.Add(m); } }) { Refused = control.StopRefused };
+        var planned = new PlannedStops(gate, TimeSpan.FromMilliseconds(50), m => { lock (logged) { logged.Add(m); } }) { Refused = why => control.StopRefused(why) };
         prepareStop = () => planned.PrepareStopAsync();
         var delivery = kind == "delivery" ? gate.TryEnterDelivery() : null;
         if (kind == "workerUncertain") { gate.MarkWorkerUncertain(null); }
@@ -1276,23 +1277,45 @@ public sealed class LocalApiTests : IAsyncLifetime
         var ch = await ConnectAsync();
         Assert.Null((await ch.CallAsync<HostStatus>(HostOps.Status)).StopRefused);
 
-        var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Stop, new { }));
+        var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Stop, new { request = "mine" }));
 
         Assert.Equal(HostStopRequest.DeliveryBusy, refused.Message);
         var raw = await ch.CallAsync(HostOps.Status);
-        Assert.Equal(kind, raw.GetProperty("stopRefused").GetProperty("kind").GetString());
+        Assert.Equal((kind, "mine"), (raw.GetProperty("stopRefused").GetProperty("kind").GetString(), raw.GetProperty("stopRefused").GetProperty("request").GetString()));
         var said = raw.Deserialize<HostStatus>(ProtocolJson.Options)!.StopRefused!;
         Assert.NotNull(said.At);
         lock (logged) { Assert.Contains($"the host was not stopped: {said.Says()}", logged); }
         Assert.Equal(0, Volatile.Read(ref stops));
 
-        // The next stop asked is answered for itself: once it is accepted, the earlier reason is gone.
+        // Review of #8389: another caller's stop cleared the reason. Accepted, it leaves it; refused, it replaces it under its own request.
         delivery?.Dispose();
         held?.Dispose();
         if (kind == "workerUncertain") { return; }
-        await ch.CallAsync(HostOps.Stop, new { });
+        var other = await ConnectAsync();
+        await other.CallAsync(HostOps.Stop, new { request = "theirs" });
+        Assert.Equal("mine", control.Status().StopRefused?.Request);
+        await Assert.ThrowsAsync<HostErrorException>(() => other.CallAsync(HostOps.Stop, new { request = "theirs" }));
+        Assert.Equal("theirs", control.Status().StopRefused?.Request);
+    }
+
+    // A reason is said only while it is still so: the turn over, it is gone from the status, not left to be read as current.
+    [Fact]
+    public void A_reason_that_is_no_longer_so_is_no_longer_said()
+    {
+        var inTurn = true;
+        control.StopRefused(new StopRefusal(StopRefusalKind.HeadlessTurn, Session: "s"), () => inTurn);
+        Assert.Equal(StopRefusalKind.HeadlessTurn, control.Status().StopRefused?.Kind);
+        inTurn = false;
+        Assert.Null(control.Status().StopRefused);
+        // One with nothing to ask (a delivery) is said for StopRefusal.SaidFor, the app's longest wait before it asks again, and no longer.
+        control.StopRefused(new StopRefusal(StopRefusalKind.Delivery));
+        skew.By = StopRefusal.SaidFor - TimeSpan.FromSeconds(1);
+        Assert.NotNull(control.Status().StopRefused);
+        skew.By = StopRefusal.SaidFor;
         Assert.Null(control.Status().StopRefused);
     }
+    sealed class Skew : TimeProvider { public TimeSpan By; public override DateTimeOffset GetUtcNow() => System.GetUtcNow() + By; }
+    readonly Skew skew = new();
 
     [Fact]
     public async Task An_update_stop_holds_new_deliveries_and_waits_out_one_a_planned_stop_would_refuse_for()

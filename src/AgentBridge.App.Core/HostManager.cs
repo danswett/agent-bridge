@@ -1241,14 +1241,15 @@ public sealed partial class HostManager
             // stopping is not started again.
             if (installing) { restoreUpdateHost = true; }
             MarkStopped();
+            var asking = Guid.NewGuid().ToString("N");
             try
             {
-                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null, replacement), timeout: replacement ? HostStopRequest.ReplacementCall : TimeSpan.FromSeconds(25), ct: ct);
+                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null, replacement, asking), timeout: replacement ? HostStopRequest.ReplacementCall : TimeSpan.FromSeconds(25), ct: ct);
                 (stopPossiblyAccepted, stoppingHost) = (true, stopping);
             }
             catch (HostErrorException e)
             {
-                throw new HostRefusedException(e.Message) { Stop = e.Message == HostStopRequest.DeliveryBusy ? await StopRefusedAsync(ch, ct) : null };
+                throw new HostRefusedException(e.Message) { Stop = e.Message == HostStopRequest.DeliveryBusy ? await StopRefusedAsync(ch, asking, ct) : null };
             }
             catch (Exception e) when (e is IOException or TimeoutException)
             {
@@ -1288,11 +1289,14 @@ public sealed partial class HostManager
         return reached;
     }
 
-    // What the host says was busy (HostStatus.StopRefused), read on the pipe whose stop it just refused. Null from an older host,
-    // which says nothing, and when the read fails: the refusal stands either way, with DeliveryBusy's words alone.
-    async Task<StopRefusal?> StopRefusedAsync(LocalChannel ch, CancellationToken ct)
+    // What the host says was busy (HostStatus.StopRefused), read on the pipe whose stop it just refused and taken only when it is for
+    // that very stop. Null from an older host and when the read fails: the refusal stands either way, with DeliveryBusy's words alone.
+    // Bounded short: the refusal is already definite, and clearing the stop marker after it must not wait 10 s on a nicety.
+    public TimeSpan StopReasonWait { get; init; } = TimeSpan.FromSeconds(1);
+
+    async Task<StopRefusal?> StopRefusedAsync(LocalChannel ch, string asking, CancellationToken ct)
     {
-        try { return (await ch.CallAsync<HostStatus>(HostOps.Status, timeout: ProbeCallTimeout, ct: ct)).StopRefused; }
+        try { return (await ch.CallAsync<HostStatus>(HostOps.Status, timeout: StopReasonWait, ct: ct)).StopRefused is { } why && why.Request == asking ? why : null; }
         catch (Exception e) when (e is IOException or TimeoutException or HostErrorException or System.Text.Json.JsonException or OperationCanceledException) { return null; }
     }
 
