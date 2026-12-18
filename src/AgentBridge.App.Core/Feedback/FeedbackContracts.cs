@@ -21,6 +21,8 @@ public static class FeedbackLimits
     public const int MaxAdditionalLogBytes = 256 * 1024;
     // Windows Error Reporting records of Slipgates' own programs, newest first, closed fields only (Eng ruling m21).
     public const int MaxWerRecords = 10;
+    // Application event-log entries about Slipgates' own programs, newest first, closed fields only (Eng ruling m21).
+    public const int MaxEventLogRecords = 10;
     public const int MaxCrashRecords = 5;
     // The diagnostics journal's records (#737): the newest, within both bounds.
     public const int MaxDiagnosticsEntries = 200;
@@ -177,6 +179,9 @@ public interface IFeedbackSources
     // (WerReport.Fields). Null when there is nowhere to read them; ends with FeedbackBundleSource.WerUnreadable when some
     // report of ours could not be read.
     Task<IReadOnlyList<string>?> WerRecordsAsync(int max, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<string>?>(null);
+    // Application event-log entries (event XML) about Slipgates' own programs, newest first. Raw; the gatherer keeps closed
+    // fields (EventLogReport.Fields). Null when the log cannot be read.
+    Task<IReadOnlyList<string>?> EventLogRecordsAsync(int max, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<string>?>(null);
 }
 
 // Records read, newest first, and how many more the journal kept beyond what was read.

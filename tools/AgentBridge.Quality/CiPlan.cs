@@ -74,8 +74,8 @@ static partial class CiPlan
     // merely mentions the expression is not it (YAML comments never reach the parsed scalar).
     const string AppStepRun = "\"result=$((ConvertFrom-Json $env:NEEDS -AsHashtable).app.result ?? 'null')\" | Add-Content $env:GITHUB_OUTPUT";
     const string ConcurrencyGroup =
-        "${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.run_id) }}";
-    const string CancelInProgress = "${{ github.event_name == 'pull_request' }}";
+        "${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.ref == 'refs/heads/main' && github.event_name == 'push' && github.run_attempt == '1' && (vars.AB_CI_MAIN_LANES == '2' && ((endsWith(github.run_number, '1') || endsWith(github.run_number, '3') || endsWith(github.run_number, '5') || endsWith(github.run_number, '7') || endsWith(github.run_number, '9')) && 'main-b' || 'main-a') || vars.AB_CI_MAIN_LANES == '3' && ((endsWith(github.run_number, '0') || endsWith(github.run_number, '1') || endsWith(github.run_number, '2') || endsWith(github.run_number, '3')) && 'main-a' || (endsWith(github.run_number, '4') || endsWith(github.run_number, '5') || endsWith(github.run_number, '6')) && 'main-b' || 'main-c')) || github.run_id) }}";
+    const string CancelInProgress = "${{ github.event_name == 'pull_request' && (vars.AB_CI_PR_RERUN_WAITS != 'true' || github.run_attempt == '1') }}";
     // publish's own group, keeping every waiting publish (queue: max) where the default lets the
     // next to arrive replace the one waiting: a re-run of an old run could otherwise replace a
     // newer run's waiting publish (#938's review). Only publish: elsewhere a newer run is meant to

@@ -71,6 +71,26 @@ public sealed class AppFeedbackSourcesTests : IDisposable
     }
 
     [Fact]
+    public async Task Event_log_entries_about_our_programs_are_kept_newest_first_and_the_live_log_reads()
+    {
+        AppFeedbackSources With(Func<string, int, CancellationToken, IReadOnlyList<string>?> log) => new(() => AppFeedbackSources.Describe("1.2.3", "prerelease", []), dir, Settings,
+            _ => Task.FromResult<AgentBridge.Local.AgentReadinessReport?>(null), (_, _, _) => Task.FromResult<HistoryResult?>(null)) { EventLog = log };
+        var asked = "";
+        var read = await With((q, max, _) => { asked = q; return [FeedbackBundleTests.AppError("notepad.exe"), FeedbackBundleTests.RuntimeError(), "<x", FeedbackBundleTests.AppError("agent-bridge-host.exe"), FeedbackBundleTests.AppError()]; })
+            .EventLogRecordsAsync(2, default);
+
+        Assert.Equal(EventLogReport.Query, asked);
+        Assert.Equal([FeedbackBundleTests.RuntimeError(), FeedbackBundleTests.AppError("agent-bridge-host.exe")], read);
+        Assert.Null(await With((_, _, _) => null).EventLogRecordsAsync(10, default));
+        Assert.Null(await Sources().EventLogRecordsAsync(10, default));
+
+        var live = WindowsEventLog.Read(EventLogReport.Query, 5, default);
+        if (!OperatingSystem.IsWindows()) { Assert.Null(live); return; }
+        Assert.NotNull(live);
+        Assert.All(live, x => Assert.Matches(@"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ", EventLogReport.Fields(x)));
+    }
+
+    [Fact]
     public async Task A_report_of_ours_that_cannot_be_read_beside_one_that_can_marks_the_records_partial()
     {
         var archive = Directory.CreateDirectory(Path.Combine(dir, "ReportArchive")).FullName;
