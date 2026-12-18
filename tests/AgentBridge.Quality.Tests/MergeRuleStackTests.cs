@@ -110,6 +110,18 @@ public partial class MergeRuleTests
         Assert.Empty(posted);
     }
 
+    [Theory]
+    [InlineData(false, "Stale: tested base age unreadable")] // the top's own CI can't be dated
+    [InlineData(true, "Stack layer #41: Stale: tested base age unreadable")] // the top is fresh; a layer under it isn't
+    public void With_freshness_enforced_the_top_and_every_layer_get_the_same_reading_as_a_pull_request_into_main(bool topFresh, string says)
+    {
+        var ci = Suite("github-actions", new { databaseId = 11, @event = "pull_request", createdAt = DateTimeOffset.UtcNow.AddHours(-1).ToString("o"), workflow = new { name = "CI" } }, "COMPLETED", "SUCCESS");
+        var github = Stacked(_ => Stacks(), top: Into(GraphQLPullRequest(Head, number: 43, extraSuites: topFresh ? [ci] : null), "layer-2"));
+        var (posted, _, _) = JudgeStack(github, ["--pr", "43"], name => name is "MERGE_RULE_STACK_TOPS" or "FRESHNESS_RULE" ? "on" : null);
+
+        Assert.StartsWith($"{Head} failure merge-rule {says}", Assert.Single(posted));
+    }
+
     [Fact]
     public void A_top_that_fails_by_itself_says_so_without_reading_its_layers()
     {
