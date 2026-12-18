@@ -18,6 +18,8 @@ public sealed class HostSupervisorTests
     Action? duringRun;
     // What happens as the launcher makes itself findable, before each start.
     Action? beforeStart;
+    // What the measured switch is told of each exit (#8398).
+    Action<int, bool>? exited;
 
     // Each run of the host lasts `ran`, then exits with the next code.
     HostSupervisor Supervising(Queue<int> codes, TimeSpan? ran = null, Func<int, TimeSpan>? lasted = null, bool windows = true, string? stableEntry = null)
@@ -39,9 +41,32 @@ public sealed class HostSupervisorTests
             Stopped = () => stopped,
             ClearStopped = () => stopped = false,
             BeforeStart = () => beforeStart?.Invoke(),
+            Exited = (code, crash) => exited?.Invoke(code, crash),
             PassesUpRestart = stableEntry is "1" or "switch",
             ResumesSwitch = stableEntry is "switch",
         };
+    }
+
+    [Fact]
+    public async Task Each_exit_is_told_for_the_measured_switch_and_a_fault_in_the_telling_changes_nothing()
+    {
+        int[] codes = [UnhandledException, AgentBridge.Local.HostLauncherContract.Restart, 0];
+        var told = new List<(int Code, bool Crash)>();
+        exited = (code, crash) => told.Add((code, crash));
+
+        Assert.Equal(0, await Supervising(new Queue<int>(codes)).RunAsync());
+
+        Assert.Equal([(UnhandledException, true), (AgentBridge.Local.HostLauncherContract.Restart, false), (0, false)], told);
+        var (waited, said) = (waits.ToArray(), logged.ToArray());
+        waits.Clear();
+        logged.Clear();
+        exited = (_, _) => throw new InvalidOperationException("the record's disk is gone");
+
+        Assert.Equal(0, await Supervising(new Queue<int>(codes)).RunAsync());
+
+        Assert.Equal(waited, waits);
+        Assert.Equal(said, logged.Where(l => !l.StartsWith("switch: ", StringComparison.Ordinal)));
+        Assert.Equal(3, logged.Count(l => l == "switch: not measured: InvalidOperationException"));
     }
 
     [Fact]

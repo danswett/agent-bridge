@@ -96,6 +96,7 @@ var supervisor = new HostSupervisor
     Stopped = () => files?.Stopped() ?? false,
     ClearStopped = () => files?.ClearStoppedBefore(startedUtc),
     BeforeStart = () => files?.HoldRecord(Environment.ProcessId, startedUtc),
+    Exited = profileFolder is null ? null : (code, crash) => AgentBridge.Host.Core.Switches.SwitchRecord.HostExited(profileFolder, code, crash, TimeProvider.System),
     PassesUpRestart = stableEntry is "1" or "switch",
     ResumesSwitch = stableEntry is "switch",
 };
