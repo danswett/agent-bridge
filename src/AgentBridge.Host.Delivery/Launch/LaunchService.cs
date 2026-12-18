@@ -1230,7 +1230,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             return provenance.Unfinished(key) ? await Registered(FollowHeadless(key, named, peer, launched, null), named) : new(LaunchOutcome.Started) { Session = named };
         }
         if (dispatch?.Invoke() is { } denied) { return Refused(denied); }
-        var account = await CheckAccount(key, ct);
+        var (account, login) = await CheckAgentAccount(key, plan.Launcher.Id, ct);
         if (account.Refusal is { } why) { return Refused(why); }
         // A remote launch's slot proof (#7338 follow-up), as StartAsync runs it: once, after every awaited check above and before anything is
         // prepared or started; a refusal or a throw starts nothing, and an agent's is audited. Its freshness is asked again at the keeper's
@@ -1252,7 +1252,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             locator.ChildPath(), ReplyUrl());
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
-        if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
+        ApplyAccount(environment, account, login);
         if (dispatch is not null && Unsettled(plan) is { } unsettled) { return Refused(unsettled); }
         if (ct.IsCancellationRequested) { return Refused(Withdrawn); }
         Action<string>? auditRegistered = null;
@@ -1398,13 +1398,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     const string HeldPrefix = "held: ";
     async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null)
     {
-        var account = await CheckAccount(s.Key, ct);
+        // A headless session is always Copilot's (HeadlessAsync), so it resumes under copilot's configured account, as it launched.
+        var (account, login) = await CheckAgentAccount(s.Key, "copilot", ct);
         if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
             locator.ChildPath(), ReplyUrl());
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
-        if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
+        ApplyAccount(environment, account, login);
         var provisional = Provisional(Guid.NewGuid());
         if (credentials is not null && options.AgentsOn?.Invoke() == true)
         {
@@ -1446,7 +1447,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (source.Get(sessionId) is not { Agent: AgentKind.Copilot } session) { return "session-ended"; }
         if (session.Cwd is not { } cwd || !Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) { return "folder-unknown"; }
         var key = Guid.NewGuid();
-        if ((await CheckAccount(key, ct)).Refusal is { } refused) { return refused; }
+        if ((await CheckAgentAccount(key, "copilot", ct)).Account.Refusal is { } refused) { return refused; }
         var settings = new HeadlessSuspended(key, sessionId, cwd, session.Model is { Length: > 0 } model ? model : null, allowAll, provenance.DepthKept(sessionId));
         var exited = await exit(key, () => headless.Adopt(settings));
         if (!exited.Exited) { return exited.Refusal ?? "console-did-not-exit"; }
@@ -1743,6 +1744,24 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    // The account a Copilot-family process starts under, for a console launch and every headless path alike (launch, resume, conversion):
+    // launch.agents.<agent>.account when set, else COPILOT_GITHUB_TOKEN checked against launch.copilotAccount. One resolver, so a configured
+    // account is never silently replaced by the user-level token on one path (Quality P1 on #7183). Login is true for a `login` source.
+    async Task<(LaunchAccount Account, bool Login)> CheckAgentAccount(Guid key, string agent, CancellationToken ct) => Config.Agent(agent).Account switch
+    {
+        { Token: { } name } => (await CheckNamedToken(key, agent, name, Config.CopilotAccount, ct), false),
+        { Login: true } => (new LaunchAccount(null, null), true),
+        _ => (await CheckAccount(key, ct), false),
+    };
+
+    // The child's account variables: the checked token, or nothing so one the host inherited never overrides the agent's stored login. A
+    // `login` source (Eng condition c) also clears every other override Copilot reads first, in the child only.
+    static void ApplyAccount(IDictionary<string, string?> environment, LaunchAccount account, bool login)
+    {
+        environment[CopilotLaunchAccount.Variable] = account.Token;
+        if (login) { environment["GH_TOKEN"] = null; environment["GITHUB_TOKEN"] = null; }
+    }
+
     // launch.agents.<agent>.account names a token (docs/design/agent-accounts.md): it must be listed in launch.tokens for copilot
     // or agency (both run the Copilot CLI), saved in this user's credential store, and pass the identity check against its
     // expectedLogin, else fallbackLogin (launch.copilotAccount, for copilot and Agency alike: a profile is not an account). The
@@ -1978,24 +1997,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // token it is handed, so one that is missing, rejected or the wrong account is refused here and
             // never falls back to a stored login. Agency wraps the Copilot CLI and gets the same account; a profile
             // is not an account and never picks or implies one (owner P0, Dec 13 19:33).
-            string? copilotToken = null;
             var accountSource = Config.Agent(plan.Launcher.Id).Account;
             // Agency wraps the Copilot CLI, so it takes the same account sources as copilot (owner, Dec 13 13:42). Claude and Codex
             // stay login-only until an owner call on API-key billing (Eng ruling Q3).
             var copilotFamily = plan.Launcher.Kind == AgentKind.Copilot;
             if (accountSource is { Token: { } named } && !copilotFamily)
             { return Refused($"launch.agents.{plan.Launcher.Id}.account names token '{named}', but only Copilot and Agency take a token in this release; {plan.Launcher.Label} uses its own sign-in"); }
-            if (copilotFamily && accountSource is { Token: { } name })
+            LaunchAccount? copilotAccount = null;
+            var copilotLogin = false;
+            if (copilotFamily)
             {
-                var account = await CheckNamedToken(key, plan.Launcher.Id, name, Config.CopilotAccount, ct);
-                if (account.Refusal is { } why) { return Refused(why); }
-                copilotToken = account.Token;
-            }
-            else if (copilotFamily && accountSource is null)
-            {
-                var account = await CheckAccount(key, ct);
-                if (account.Refusal is { } why) { return Refused(why); }
-                copilotToken = account.Token;
+                (copilotAccount, copilotLogin) = await CheckAgentAccount(key, plan.Launcher.Id, ct);
+                if (copilotAccount.Refusal is { } why) { return Refused(why); }
             }
 
             // A worker launched for a role keeps only the MCP servers launch.workerMcp lists for it
@@ -2102,14 +2115,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             environment[Launchers.SessionVariable] = sessionId.Length > 0 ? sessionId : "launched";
             // Set to nothing when none is issued, so a token of the host's own is never inherited.
             environment[Launchers.TokenVariable] = null;
-            // GH_TOKEN and GITHUB_TOKEN are left alone: the CLI prefers this one, and the session's
-            // own gh work needs them.
-            if (copilotToken is not null) { environment[CopilotLaunchAccount.Variable] = copilotToken; }
-            // A `login` source: cleared, so a token the host inherited never overrides the agent's stored login.
-            else if (plan.Launcher.Kind == AgentKind.Copilot) { environment[CopilotLaunchAccount.Variable] = null; }
-            // A Copilot or Agency `login` source (Eng condition c): every override Copilot reads before its stored login is cleared
-            // in the child only, so the session's gh uses its own login too.
-            if (copilotFamily && accountSource is { Login: true }) { environment["GH_TOKEN"] = null; environment["GITHUB_TOKEN"] = null; }
+            // GH_TOKEN and GITHUB_TOKEN are left alone unless the source is `login`: the CLI prefers COPILOT_GITHUB_TOKEN, and the
+            // session's own gh work needs them.
+            if (copilotAccount is not null) { ApplyAccount(environment, copilotAccount, copilotLogin); }
             var spec = new StartSpec(plan.Executable, args, directory, environment);
             if (starter.CommandLine(spec, out var tooLong) is null)
             {
