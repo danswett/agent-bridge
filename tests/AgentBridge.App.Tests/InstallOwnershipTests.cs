@@ -31,7 +31,12 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
         return Task.CompletedTask;
     }
 
-    HostManager Manager(Func<IReadOnlyCollection<int>> package, Func<CancellationToken, Task<LocalChannel>>? connect = null, TimeSpan? stopTimeout = null) => new(
+    // probeWait: the reconcile deadlines are the system clock plus ProbeWait, and a replacement first seen after one refuses
+    // ("the installation host kept restarting during the update"). A test that reconciles a replacement and expects the install
+    // to go on passes a wait no runner outlasts: on a starved runner on Dec 18 the scan, the fake host's restart and the pipe's
+    // reconnect took 3 s against the 2 s window, and two rows of the theory below failed with that refusal in two processes.
+    HostManager Manager(Func<IReadOnlyCollection<int>> package, Func<CancellationToken, Task<LocalChannel>>? connect = null, TimeSpan? stopTimeout = null,
+        TimeSpan? probeWait = null) => new(
         new InstallLayout(app, host.Folder, "test"), tasks, processes,
         connect ?? (ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(100), ct)),
         userId: "test-user", userSid: "test-sid")
@@ -40,7 +45,7 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
         InstallHostImage = _ => wrongImage ? Path.Combine(app + "-other", "agent-bridge-host.exe") : new InstallLayout(app, host.Folder, "test").HostExe,
         OtherProfiles = () => [],
         Elevated = () => false,
-        Poll = TimeSpan.FromMilliseconds(5), StartTimeout = TimeSpan.FromSeconds(2), StopTimeout = stopTimeout ?? TimeSpan.FromSeconds(2), ProbeWait = TimeSpan.FromSeconds(2),
+        Poll = TimeSpan.FromMilliseconds(5), StartTimeout = TimeSpan.FromSeconds(2), StopTimeout = stopTimeout ?? TimeSpan.FromSeconds(2), ProbeWait = probeWait ?? TimeSpan.FromSeconds(2),
     };
 
     void Replace(int pid)
@@ -77,7 +82,7 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
             if (!duringScan && !replaced && host.Sent(HostOps.Stop).Count == 1) { Replace(pid); }
             return host.Sent(HostOps.Stop).Count >= (replaced ? 2 : 1) ? [] : [host.Status.ProcessId];
         }
-        var manager = Manager(Package);
+        var manager = Manager(Package, probeWait: TimeSpan.FromSeconds(30));
         string? Scan(CancellationToken _)
         {
             if (duringScan && !replaced && host.Sent(HostOps.Stop).Count == 1) { Replace(pid); }
