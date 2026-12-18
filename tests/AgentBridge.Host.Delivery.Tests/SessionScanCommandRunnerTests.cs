@@ -63,12 +63,10 @@ public sealed class SessionScanCommandRunnerTests
         inner.Next = () => Task.FromResult(Failed);
         time.Advance(TimeSpan.FromSeconds(61));
         Assert.Equal(held, await catalog.SessionsAsync("agency"));
-
         time.Advance(TimeSpan.FromSeconds(61));
         Assert.Equal(held, await catalog.SessionsAsync("agency"));
         time.Advance(TimeSpan.FromSeconds(61));
         Assert.Equal(held, await catalog.SessionsAsync("agency"));
-
         Assert.Equal(2, inner.Calls);
         Assert.Contains(logs, line => line.Contains("backoff", StringComparison.Ordinal));
         Assert.DoesNotContain(logs, line => line.Contains("private scan output", StringComparison.Ordinal));
@@ -94,7 +92,6 @@ public sealed class SessionScanCommandRunnerTests
         var catalog = new AgencyCatalog(new SessionScanCommandRunner(inner, time), time);
 
         Assert.Single(await catalog.SessionsAsync("agency"));
-
         Assert.Equal(2, inner.Calls);
         Assert.Equal("agency hub list-local-sessions --json", inner.Command);
         // Only the decorator's own budget token can be cancelled; the catalog scans with none.
@@ -112,9 +109,7 @@ public sealed class SessionScanCommandRunnerTests
         var runner = new SessionScanCommandRunner(inner, time);
         await runner.RunAsync("agency", Scan, Requested);
         time.Advance(TimeSpan.FromSeconds(30));
-
         var skipped = await runner.RunAsync("agency", Scan, Requested);
-
         Assert.Equal(1, inner.Calls);
         Assert.False(skipped.Ran);
         Assert.False(skipped.TimedOut);
@@ -188,17 +183,18 @@ public sealed class SessionScanCommandRunnerTests
     }
 
     [Fact]
-    public async Task A_cold_foreground_wait_is_bounded_but_a_slower_background_scan_still_populates_the_catalog()
+    public async Task Concurrent_cold_foreground_waits_are_bounded_but_a_slower_background_scan_still_populates_the_catalog()
     {
         var (release, inner) = Blocked();
         var time = new FakeTimeProvider();
         var catalog = new AgencyCatalog(new SessionScanCommandRunner(inner, time), time);
-        var foreground = catalog.SessionsAsync("agency");
+        var (foreground, second) = (catalog.SessionsAsync("agency"), catalog.SessionsAsync("agency"));
         try
         {
             await inner.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
             time.Advance(TimeSpan.FromSeconds(4));
             Assert.Empty(await foreground.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Empty(await second.WaitAsync(TimeSpan.FromSeconds(5)));
             time.Advance(TimeSpan.FromSeconds(6));
             Assert.False(inner.Token.IsCancellationRequested);
             var recovered = catalog.SessionsAsync("agency");
@@ -207,26 +203,7 @@ public sealed class SessionScanCommandRunnerTests
             Assert.True(catalog.CachedSessions("agency").Ready);
             Assert.Equal(1, inner.Calls);
         }
-        finally { release.TrySetResult(Failed); await foreground.WaitAsync(TimeSpan.FromSeconds(5)); }
-    }
-
-    [Fact]
-    public async Task Concurrent_cold_callers_each_wait_at_most_four_seconds()
-    {
-        var (release, inner) = Blocked();
-        var time = new FakeTimeProvider();
-        var catalog = new AgencyCatalog(new SessionScanCommandRunner(inner, time), time);
-        var first = catalog.SessionsAsync("agency");
-        var second = catalog.SessionsAsync("agency");
-        try
-        {
-            await inner.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            time.Advance(TimeSpan.FromSeconds(4));
-            Assert.Empty(await first.WaitAsync(TimeSpan.FromSeconds(5)));
-            Assert.Empty(await second.WaitAsync(TimeSpan.FromSeconds(5)));
-            Assert.Equal(1, inner.Calls);
-        }
-        finally { release.TrySetResult(Failed); await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(5)); }
+        finally { release.TrySetResult(Failed); await Task.WhenAll(foreground, second).WaitAsync(TimeSpan.FromSeconds(5)); }
     }
 
     [Fact]
@@ -302,9 +279,7 @@ public sealed class SessionScanCommandRunnerTests
         var inner = new Runner();
         var runner = new SessionScanCommandRunner(inner, new FakeTimeProvider());
         using var cancel = new CancellationTokenSource();
-
         await runner.RunAsync("agency", [verb, "profiles"], directory, Requested, cancel.Token);
-
         Assert.Equal(($"agency {verb} profiles", Requested), (inner.Command, inner.Timeout));
         Assert.Equal(directory, inner.Directory);
         Assert.Equal(cancel.Token, inner.Token);
