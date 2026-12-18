@@ -146,6 +146,7 @@ public sealed partial class SettingsViewModel : Observable
         setupExpiry = null;
         trust.Changed -= Refresh;
         host.Changed -= Refresh;
+        if (roaming is { } r) { r.Changed -= RoamChanged; }
     }
     public string InstalledText => updater.InstalledVersion is { } v ? $"Installed version {v}" : "Not installed (a development copy): updates are off";
     HostStatus? Status => host.Status;
