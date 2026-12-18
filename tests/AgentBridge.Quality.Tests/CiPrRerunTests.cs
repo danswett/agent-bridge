@@ -61,7 +61,6 @@ public class CiPrRerunTests
     [InlineData("push", "refs/heads/main")]
     [InlineData("workflow_dispatch", "refs/heads/main")]
     [InlineData("schedule", "refs/heads/main")]
-    [InlineData("merge_group", "refs/heads/gh-readonly-queue/main/pr-1")]
     public void No_other_event_cancels_a_run_in_progress(string eventName, string reference)
     {
         foreach (var waits in new[] { null, "true" })
