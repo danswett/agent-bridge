@@ -139,6 +139,15 @@ private final class GroupStore: SessionOrderStorage {
     #expect(records["groups"]?["blank"] == nil)
 }
 
+@Test func groupsKeepTheirStoredOrderWhenAnEarlierFieldNamesTheSameKey() {
+    let store = GroupStore()
+    store.values[SessionOrder.storageKey] = #"""
+    {"groupListed":{"a":1},"sort":"yours","pinned":[],"order":[],"groupRecords":{"groups":{
+    "b":{"value":"B","counter":1,"deviceTag":"01"},"a":{"value":"A","counter":2,"deviceTag":"01"}}}}
+    """#
+    #expect(SessionOrder(storage: store).groups.map(\.id) == ["b", "a"])
+}
+
 @Test func deletingAGroupLiftsItsRowsAndLeavesADatedTombstone() throws {
     let store = GroupStore()
     let order = SessionOrder(storage: store) { Date(timeIntervalSince1970: 69 * 86400 + 5) }

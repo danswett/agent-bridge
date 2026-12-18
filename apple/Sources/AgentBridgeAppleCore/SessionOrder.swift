@@ -162,7 +162,9 @@ public final class SessionOrder {
         let sort = (record["sort"] as? String).flatMap(SessionSort.init(rawValue:)) ?? .yours
         var state = State(sort: sort, pinned: pinned, order: strings("order").filter { !pins.contains($0) })
         let records = (try? JSONDecoder().decode(JSONValue.self, from: data))?["groupRecords"]
-        var groups = RegisterMap(records?["groups"], order: raw)
+        var reader = JSONReader(units: Array((raw ?? "").utf16))
+        let stored = (try? reader.document())?["groupRecords"]?["groups"]?.pairs?.map(\.0) ?? []
+        var groups = RegisterMap(records?["groups"], order: stored)
         // A live group needs a usable name, as the PWA reads it.
         for key in groups.keys where groups[key]?.tombstone == false && !Self.usable(groups[key]?.value) {
             groups[key] = nil

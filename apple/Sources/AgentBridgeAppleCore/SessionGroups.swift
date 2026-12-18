@@ -87,18 +87,15 @@ struct RegisterMap: Equatable {
         keys.compactMap { values[$0] }
     }
 
-    /// The registers of a stored map. order: the record's text, whose key order the parsed map
-    /// loses; keys are put back in it, or sorted when nil.
-    init(_ json: JSONValue?, order text: String? = nil) {
+    /// The registers of a stored map. order: the map's keys as stored, which the parsed map loses;
+    /// keys are put back in it, and any it lacks follow, sorted.
+    init(_ json: JSONValue?, order: [String] = []) {
         guard case let .object(map)? = json else { return }
-        var at: [String: String.Index] = [:]
-        if let text {
-            for key in map.keys {
-                at[key] = text.range(of: OrderJSON.quote(key) + ":")?.lowerBound ?? text.endIndex
-            }
+        var at: [String: Int] = [:]
+        for (index, key) in order.enumerated() where at[key] == nil {
+            at[key] = index
         }
-        let end = text?.endIndex ?? "".endIndex
-        for key in map.keys.sorted(by: { (at[$0] ?? end, $0) < (at[$1] ?? end, $1) }) {
+        for key in map.keys.sorted(by: { (at[$0] ?? .max, $0) < (at[$1] ?? .max, $1) }) {
             self[key] = map[key].flatMap(GroupRegister.init)
         }
     }
