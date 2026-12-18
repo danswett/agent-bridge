@@ -144,6 +144,7 @@ an install.
 | Situation | Behaviour |
 |---|---|
 | App on a newer slot than the running host | Expected with the setting on (C4). Banner only; `VersionSkewHeal` restarts the host once quiet; never an install. |
+| The running host is older than the app and refuses it | A host cut before #8339 takes only the app in its own folder for its app. After a slot switch it answers the new slot's app as it would any local caller (hello without the host capability) and refuses what only its app may ask. In a stop the first such op is the usage-probe hold (`host.probes.hold`), refused before any stop marker is written or `host.stop` is sent; `host.stop` is refused the same way. On Dec 17, 2026 (0.1.14857 to 0.1.15178, the first real switch) the hosts on slots-on machines stayed on the old release until each sign-in task was ended and run by hand (#8338). By the code the app's link was connected and showed the two releases, and Settings' Restart was refused; no app log of that day was checked against this. `HostManager.HandOverAsync` does that for the app when an older host refuses its stop for who is asking: it ends and runs this profile's own sign-in task, which starts the host through the root stable entry. Required, each or nothing is ended: the setting on; the app running from the active slot; the host's program under the same installation root, and that file itself the older release its status reports; the task present, with exactly the root launcher and this profile's `serve` arguments as its one action. Once for a host and release, and not again within an hour for that release whatever the pid (`slot-handover.txt` in the profile folder, which holds back another end, never a start); one at a time. Once the task is ended the host is started, up to three times, unless a person stopped it meanwhile; one left down is said to be NOT running, with the one `schtasks /Run` line that starts it. Anything else short of the host back on the app's release is said once, with the two lines to run. The heal (`HealHostAsync`) takes this path by itself: it tells the refusing host by its hello, reads its release from the link's status once that has been asked for again (`ReattachAsync`), and waits for its sessions' quiet moment as for any host, but at most `HandoverQuietWithin` (10 min), after which the host is moved and the log says its sessions were not quiet. Only a whole, sure, idle list moves it sooner: one not whole, or not sure of a session, is waited on as long, and the log then says the sessions could not be seen. The wait starts over after an attempt that did not move it. A host left down is owed its start, tried again with the usual attempts and backoff. Settings' **Restart** takes this path with the setting on; with it off, a refusal is what it was. **Keepers:** that they outlive the task's end is an observation (three machines on Dec 17, the same pids after), not a guarantee. `KeeperProcesses.Start` asks for `CREATE_BREAKAWAY_FROM_JOB` and falls back to starting inside the job when that is refused, and the launcher's job (`HostJob`) allows silent breakaway. The app counts keepers before and after, logs it, and says so if none is left; it cannot prevent it. Ending the task ends the host hard, with no way to ask an old host whether a delivery is under way; and the usage-probe hold cannot be applied either (it is the op refused), so a standalone usage probe can be ended part-way through refreshing its sign-in, as with the recipe by hand. Windows only: the other platforms have no slots. Never for a host as new as the app, nor for another refusal. |
 | Pointer damaged or missing a slot | Stable entry repairs, then falls back (#7822): a slot that fails validation is moved aside and extracted again from its digest-checked cached package (never while any of its files is held); if that fails, the previous slot, then legacy `current\`, starts, each logged `stable-entry repair` or `stable-entry fallback`. With none usable it fails closed, logs `stable-entry failed`, exits 1. The coordinator's own pointer reads stay strict. A launch hashes each leased payload file once against the result of the last full verification, kept beside the slot as `<slot>.verified.json` and bound to its receipt and package length (#7823); without a matching one it takes the full verification. The root aliases come from the immutable first bootstrap (D3a), so an install activated with an older bootstrap fails closed until the person's **Update startup files** re-bootstraps it (D3a, #7990). |
 | Relay offers a release the host has halted | Refused at acceptance and at departure (Binding rules). |
 | `slot-apply-v1` fails before publication | Prior pointer and legacy payloads stay authoritative; the result keeps its step; held and visible; no automatic retry of the whole update. |
@@ -254,6 +255,11 @@ relative slot/version in `root\active-slot.json` is the activation commit point 
 both stable app and host launchers. C prepares complete validated slots **without
 activation**. Never rewrite a running slot or equate directory appearance with activation.
 
+Slot payloads and closed hostw bundles share `SlotPayloadRules`: declared runtime
+dependencies must exist and be acyclic, and archive device-path rejection is
+culture-invariant. Every required runtime asset must be present and nonempty.
+Release manifests prohibit DTDs and external XML resolution.
+
 D must first prove atomic pointer publication on Windows (candidate: `ReplaceFileW`
 for an existing pointer; initial publication and crash durability need separate proof),
 read-once slot pinning, and legacy migration/recovery. Keep legacy `root\current`
@@ -352,6 +358,22 @@ slots report their own version. Host-side native install refuses this layout (C5
 Convergence of a running host is `VersionSkewHeal`, not E. Quality owns two-family review. The native update acceptance proof runs on an
 existing fleet VM with SRE, before activation is turned on; focused managed tests
 do not establish native or power-loss durability.
+
+### Pruning
+
+Each start through the stable entry prunes old slots in the background (`SlotPrune`), never
+delaying or failing the start. It keeps the active slot, the pointer's `Previous` (the slot
+recovery rolls back to and the stable entry falls back to, #7822; none after the first switch
+from legacy, whose fallback is `current`), and the bootstrap ledger's slot, which every update
+pins, and every slot an agent's MCP config still names: Claude's and Codex's entries are written only
+at setup, so each serve start writes the slots its profile's Copilot, Claude and Codex configs name to
+`slots\.pins\<profile hash>.txt` (`SlotPins.Pin`). It is skipped when slots are off, `packages\.velopack_lock` or `.migration.lock` is
+busy, an update is recorded or its record is unreadable, the pointer or ledger is missing or
+unreadable, or no host has written pins yet. Under both locks, only direct children of `slots` named `<version>-<sha256>`
+that are not links are candidates; each is first moved aside to `.pruning-<guid>`, so nothing can start
+from it, then retired (renamed to `.retired-<guid>`) only once every `.exe` and `.dll` in it opens for
+writing (a loaded image refuses); any failure moves it back, keeps it and logs one line. Retired folders are deleted after the locks are let go, and leftovers on a later
+start; a prepared slot not yet published is prepared again by activation.
 
 ### E: bounded automatic apply retry
 

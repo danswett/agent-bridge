@@ -9,6 +9,9 @@ import { BRAND } from './brand.js';
 export const LAUNCH = Object.freeze({
   capability: 'sessions.launch',
   options: 'launch.options',
+  // A host offering notice announces each change to what launch.options answers, as the event changed { version } (#7698).
+  notice: 'launch.options.notice',
+  changed: 'launch.options.changed',
   launch: 'session.launch',
 });
 
@@ -122,6 +125,12 @@ const strings = (v, max = 64) => (Array.isArray(v) ? [...new Set(v.filter((x) =>
 
 // launch.options, as the form uses it. Anything unreadable is left out, never guessed at: a
 // launcher this client does not know cannot be launched from it.
+// launch.options.changed's data, as the host reads it: a version missing or of the wrong type is 0,
+// which no answer names, so it still reads as a change.
+export function readLaunchOptionsChanged(raw) {
+  return { version: Number.isSafeInteger(raw?.version) ? raw.version : 0 };
+}
+
 export function readLaunchOptions(raw) {
   const o = obj(raw) ?? {};
   const agents = (Array.isArray(o.agents) ? o.agents : []).map((a) => {
@@ -173,6 +182,8 @@ export function readLaunchOptions(raw) {
     // The host's agent launch switch is on: the form may offer May start agents.
     agentLaunch: o.agentLaunch === true,
     trust: (Array.isArray(o.trust) ? o.trust : []).map(readTrustQuestion).filter(Boolean),
+    // From a host with launch.options.notice: the answer's version, which its notices name.
+    ...(Number.isSafeInteger(o.version) ? { version: o.version } : {}),
   };
 }
 
