@@ -17,7 +17,8 @@ static class MergeStepCommand
               arm-check's yes, a CLEAN or UNSTABLE merge state, and main's head and merge-rule-generation
               checkpoint, read again just before the merge, still those the snapshot judged. A green pull
               request GitHub won't merge is named in FILE (--summary). --output gets merged=<JSON list of
-              pr, head, main, generation, commit>. Exit 1 if a pull request couldn't be read or disarmed.
+              pr, head, main, generation, commit> and those five of its one merge. It merges one pull request a run:
+              the new main has no checkpoint until it is recorded. Exit 1 if a pull request couldn't be read or disarmed.
         """;
     internal const string Merge = "mutation($id: ID!, $head: GitObjectID!) { mergePullRequest(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { pullRequest { mergeCommit { oid } } } }";
     const string Disable = "mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }";
@@ -81,8 +82,9 @@ static class MergeStepCommand
             }
             if (!One(pr)) failed = 1;
         }
+        // Its one merge, for the job that carries the checkpoint to the merge commit (which validates each as untrusted text).
         if (options.TryGetValue("--output", out var outputs) && outputs.Length > 0)
-            File.AppendAllText(outputs, $"merged={merged.ToJsonString()}\n");
+            File.AppendAllText(outputs, $"merged={merged.ToJsonString()}\n" + string.Concat((merged.Count == 1 ? merged[0]!.AsObject() : []).Select(fact => $"{fact.Key}={fact.Value}\n")));
         return failed;
 
         // One pull request: its snapshot (a rename's previous path from REST), main's arm-check on it, then the act.
@@ -145,6 +147,13 @@ static class MergeStepCommand
             {
                 output.WriteLine($"::warning::#{pr} not merged at {head}: the snapshot names no main commit or generation");
                 return false;
+            }
+            // One merge a run: after it, main is a commit no checkpoint names yet, so nothing more is merged here, whatever is
+            // read; the candidates after it are still read, disarmed and named as before.
+            if (merged.Count > 0)
+            {
+                output.WriteLine($"#{pr} not merged at {head} in this run: it already merged #{merged[0]!["pr"]}, and the new main is not recorded yet");
+                return true;
             }
             // One read: main's head now, and its merge-rule-generation checkpoint (the generation arm-check matched) with its
             // poster. Review, Dec 17: this read took any writer's checkpoint, so after the evaluator recorded a new generation

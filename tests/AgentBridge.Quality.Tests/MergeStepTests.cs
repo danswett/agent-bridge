@@ -28,7 +28,7 @@ public sealed class MergeStepTests : IDisposable
 
     // Calls names what gh was asked after the budget, the list and the snapshot; a kind in failing is refused with error.
     (int Exit, string Calls, string Log, string Summary) Run(Action<JsonNode>? change = null, string mainNow = Judged, string failing = "",
-        string error = "GraphQL: refused", string? snapshotMain = Main, int points = 5000, string? poster = Poster, string? mainRaw = null)
+        string error = "GraphQL: refused", string? snapshotMain = Main, int points = 5000, string list = "7\n", string? poster = Poster, string? mainRaw = null)
     {
         var pr = JsonNode.Parse(File.ReadAllText(Path.Combine(Root, "tests", "AgentBridge.Quality.Tests", "Fixtures", "arm-check-clear.json")))!;
         pr["id"] = "PR_x"; pr["mergeStateStatus"] = "CLEAN"; pr["autoMergeRequest"] = null;
@@ -44,7 +44,7 @@ public sealed class MergeStepTests : IDisposable
                 : all.Contains("mergePullRequest(") ? "merge" : all.Contains("disablePullRequestAutoMerge") ? "disable" : all.Contains("refs/heads/main") ? "main" : "other";
             made.Add(kind + " " + all);
             if (failing.Split(' ').Contains(kind)) return (1, "", error);
-            return (0, kind switch { "budget" => $"{points}\n", "list" => "7\n", "snapshot" => snapshot, "main" => (mainRaw ?? MainNow(mainNow, poster)) + "\n", "merge" => Commit + "\n",
+            return (0, kind switch { "budget" => $"{points}\n", "list" => list, "snapshot" => snapshot, "main" => (mainRaw ?? MainNow(mainNow, poster)) + "\n", "merge" => Commit + "\n",
                 "files" => """{"src/AgentBridge.Fleet/Launch.cs":"src/AgentBridge.Fleet/Old.cs"}""" + "\n", _ => "" }, "");
         }
         made.Clear();
@@ -54,6 +54,22 @@ public sealed class MergeStepTests : IDisposable
         var exit = MergeStepCommand.Run(["--repository", "o/r", "--repo", Root, "--summary", summary, "--output", outputs], log, Gh);
         Assert.DoesNotContain(made, m => m.StartsWith("other", StringComparison.Ordinal) || m.Contains("enablePullRequestAutoMerge", StringComparison.Ordinal));
         return (exit, string.Join(' ', made.Select(m => m.Split(' ')[0]).Where(k => k is not ("budget" or "list" or "snapshot"))), log.ToString().ReplaceLineEndings("\n"), File.ReadAllText(summary));
+    }
+
+    // One merge a run: the merge makes main a commit no checkpoint names yet. Even if a later candidate's snapshot were to pass
+    // arm-check (here every snapshot does), nothing more is merged; it is still read, and disarmed if armed.
+    [Theory]
+    [InlineData(false, "main merge")]
+    [InlineData(true, "disable main merge disable disable")]
+    public void After_its_own_merge_it_merges_no_other_pull_request_in_the_run(bool armed, string calls)
+    {
+        var run = Run(pr => pr["autoMergeRequest"] = armed ? new JsonObject() : null, list: "7\n8\n9\n");
+
+        Assert.Equal((0, calls, 3), (run.Exit, run.Calls, made.Count(m => m.StartsWith("snapshot ", StringComparison.Ordinal))));
+        Assert.Contains($"#8 not merged at {Head} in this run: it already merged #7, and the new main is not recorded yet\n", run.Log, StringComparison.Ordinal);
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(run.Log, "#[0-9]+ merged at "));
+        Assert.StartsWith("merged=[{\"pr\":7,", File.ReadAllText(outputs), StringComparison.Ordinal);
+        Assert.Contains("]\npr=7\n", File.ReadAllText(outputs), StringComparison.Ordinal);
     }
 
     static void Hold(JsonNode pr) => pr["labels"] = JsonNode.Parse("""{"totalCount":1,"nodes":[{"name":"hold"}]}""");
@@ -133,7 +149,7 @@ public sealed class MergeStepTests : IDisposable
 
         var merge = Assert.Single(made, m => m.StartsWith("merge ", StringComparison.Ordinal));
         Assert.Contains($"-f id=PR_x -f head={Head} -f query=mutation($id: ID!, $head: GitObjectID!) {{ mergePullRequest(input: {{pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}})", merge, StringComparison.Ordinal);
-        Assert.Equal($$"""merged=[{"pr":7,"head":"{{Head}}","main":"{{Main}}","generation":"{{Generation}}","commit":"{{Commit}}"}]""" + "\n", File.ReadAllText(outputs));
+        Assert.Equal($$"""merged=[{"pr":7,"head":"{{Head}}","main":"{{Main}}","generation":"{{Generation}}","commit":"{{Commit}}"}]""" + $"\npr=7\nhead={Head}\nmain={Main}\ngeneration={Generation}\ncommit={Commit}\n", File.ReadAllText(outputs));
         Assert.Contains(" --paginate ", made[1], StringComparison.Ordinal);
         Assert.Contains("""pullRequests(states: OPEN, baseRefName: "main", first: 50, after: $endCursor,""", made[1], StringComparison.Ordinal);
         Assert.Contains("select(.isCrossRepository | not)", made[1], StringComparison.Ordinal);
