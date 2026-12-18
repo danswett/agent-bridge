@@ -356,8 +356,11 @@ static partial class SelfTest
             if (!Stage("launch")) { goto approve; }
             // Launch a session from the Launch page: it starts, its row appears, and Open goes to it.
             window.ShowPage("launch");
-            var ready = await Until(() => launch.ShowForm && launch.Machines.Count == 2 && launch.CanLaunch && ById<Button>(window.RootElement, "LaunchButton") is { IsEnabled: true }, TimeSpan.FromSeconds(10));
+            // Both demo machines can launch; the relay's offline one is listed too, but cannot be picked (ui.md §6.15 rule 2).
+            var ready = await Until(() => launch.ShowForm && launch.Machines.Count(c => c.Why is null) == 2 && launch.CanLaunch && ById<Button>(window.RootElement, "LaunchButton") is { IsEnabled: true }, TimeSpan.FromSeconds(10));
             Check(ready, "offers both machines on the Launch page");
+            Check(main.OfflineMachines.All(o => launch.Machines.Any(c => c.Value == o.Id && c.Disabled && c.Why is { Length: > 0 })),
+                $"lists each offline machine on the Launch page, unpickable and saying why ({string.Join(", ", launch.Machines.Select(c => $"{c.Label}: {c.Why ?? "ready"}{(c.Disabled ? ", disabled" : "")}"))})");
             // Wider than a page's column, which is where they once spilled off the right edge.
             Resize(window, 1000, 900);
             await Task.Delay(700);
