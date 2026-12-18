@@ -70,6 +70,9 @@ public static class HostOps
     // The host's own newest crash records (#742), for the app to offer on its next launch. For the app alone, like every
     // host.* op that is not a read; an older host answers "unknown op", and the app offers nothing.
     public const string Crashes = "host.crashes";
+    // Roster performance and reliability counters (RosterStats; `agent-bridge-host roster stats`): counts, fixed codes and
+    // latencies only, so any local caller may read them.
+    public const string RosterStats = "host.roster.stats";
     // Update now's departure (#1159, docs/protocol/v1-update.md, Going, step 3): the app, its
     // download checked and its probe hold over, asks the host to leave for the press it carries.
     // The host takes #805's quiet lease as purpose Update, compares what is busy with what the
@@ -167,8 +170,17 @@ public sealed record FleetPublicationStatus(string Result, int SkippedInvalidIds
 
 public sealed record HostSigningStatus(string Result, string? Storage = null, string? KeyId = null);
 
-// A device-flow sign-in the host is running: the code to enter, and where.
-public sealed record SignInStatus(SignInState State, string? UserCode = null, string? VerificationUri = null, DateTimeOffset? ExpiresAt = null, string? Error = null);
+// A device-flow sign-in the host is running: the code to enter, and where. A failed one also says why as a closed reason
+// (and the relay's HTTP status where it answered with one), which the app keeps in its diagnostics journal (#7608): Error is
+// the text a person reads, never journalled. Attempt numbers this host run's sign-ins (0 before the first), the same on every
+// status of one, so a reader that missed an attempt's Pending still knows a new one ended.
+public sealed record SignInStatus(SignInState State, string? UserCode = null, string? VerificationUri = null, DateTimeOffset? ExpiresAt = null, string? Error = null,
+    SignInFailure? Failure = null, int? HttpStatus = null, int Attempt = 0);
+
+// Unreachable: the relay did not answer. Refused: it answered with an HTTP error. Denied: the device flow ended with GitHub's
+// or the relay's refusal. Expired: the code ran out. Cancelled: the person cancelled, or the host's 20 minutes ran out.
+[UnknownAs(Other)]
+public enum SignInFailure { Other, Unreachable, Refused, Denied, Expired, Cancelled }
 
 // What the host's config.json says now. A change takes effect when the host restarts, which
 // RestartRequired on the status says.
@@ -251,6 +263,8 @@ public sealed record HostStatus
     public string? PathWarning { get; init; }
     // Cross-machine sends held in the sender outbox (#6809): "Sender outbox: N held (X MB), M unreadable"; absent when empty or on older hosts.
     public string? SenderCustody { get; init; }
+    // An inbox store the host cannot open or read for input ownership (#7788); absent when every store reads, and on older hosts.
+    public string? InboxStore { get; init; }
     // The Dev Box keep-awake, absent when this machine is not a Dev Box.
     public DevBoxStatus? DevBox { get; init; }
     // Read-only setup evidence; absent on older hosts and until the first scan completes.

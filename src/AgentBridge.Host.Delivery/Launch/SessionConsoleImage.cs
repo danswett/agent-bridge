@@ -62,6 +62,26 @@ internal static class SessionConsoleImage
     public static string Executable => Current.Executable;
     public static Prepared Prepare() => Current.Prepare();
 
+    // Null, said once, when the copy cannot be prepared: the caller then starts from the installation,
+    // whose running process makes app updates refuse until it ends.
+    internal static Prepared? TryPrepare(string what, Action<string> log, Func<Prepared>? prepare = null)
+    {
+        try { return ConsoleStartup.Runtime(prepare ?? Prepare); }
+        catch (SessionConsoleUnavailableException e)
+        {
+            log($"{what} runtime copy unavailable ({e.InnerException?.Message ?? e.Message}); started from the installation, which blocks app updates while it runs");
+            return null;
+        }
+    }
+
+    // Starts from the copy, leased until start returns (a started process maps the executable, which
+    // keeps Prune off it), or from the installed executable when the copy is unavailable.
+    internal static T Start<T>(string what, string installed, Func<string, T> start, Action<string> log, Func<Prepared>? prepare = null)
+    {
+        using var image = TryPrepare(what, log, prepare);
+        return start(image?.Executable ?? installed);
+    }
+
     internal static Snapshot Describe(string source, string cache)
     {
         source = Path.GetFullPath(source);
@@ -109,6 +129,12 @@ internal static class SessionConsoleImage
         var staging = image.Folder + "." + Guid.NewGuid().ToString("N");
         try
         {
+            // A copy is named by its content but trusted only whole: a damaged one is moved aside (Prune deletes it
+            // once idle) and copied again; one in use cannot move, which throws and the caller falls back.
+            if (Directory.Exists(image.Folder) && !Intact(image))
+            {
+                Directory.Move(image.Folder, image.Folder + "." + Guid.NewGuid().ToString("N"));
+            }
             if (!Directory.Exists(image.Folder))
             {
                 Directory.CreateDirectory(staging);
@@ -126,6 +152,13 @@ internal static class SessionConsoleImage
         catch { held.Dispose(); throw; }
         finally { if (Directory.Exists(staging)) { Directory.Delete(staging, recursive: true); } }
     }
+
+    // Every file is present at its source's length, so a cache cut short or partly deleted is never started.
+    internal static bool Intact(Snapshot image) => image.Files.All(file =>
+    {
+        var copy = new FileInfo(Path.Combine(image.Folder, file));
+        return copy.Exists && copy.Length == new FileInfo(Path.Combine(image.Source, file)).Length;
+    });
 
     internal static void Prune(Snapshot image)
     {
