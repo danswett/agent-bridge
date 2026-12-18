@@ -191,6 +191,24 @@ Residual (c), a success read just before main moved standing for one POST and re
 global lock, where it equals the pre-head-lock baseline and is bounded by the sweep main's CI finishing queues.
 `MERGE_RULE_HEAD_LOCK` stays off; slice 4 (the merge step itself) is decided after the evaluator-cache measurements.
 
+Slice 4 (Engineering, Dec 14: yes, after the (C) measurement showed global-lock waits of 1-3 h): `auto-arm.yml`, with
+`MERGE_STEP` on, is our own merge step. GitHub's auto-merge is never used (it merges on whatever success stands, stale
+or not); the step merges through the API pinned to the verdict's head, only on arm-check's yes (a success tagged with
+the generation main's head checkpoint names) and only while main's head and that checkpoint, read again just before the
+merge, are still the commit and generation the snapshot judged and the checkpoint is still the status poster's own
+(review, Dec 17: another status writer could post a superseded generation back under the same name), and otherwise merges nothing (fail closed). Its runs
+are serialized in one group, so main moves under it only by a merge outside the step, in the second between that read
+and the merge (GitHub offers no base-sha fence). Main's CI evidence can also change (a run finishing red) before the sweep
+it starts records the new generation; until then the checkpoint still names the old one. Engineering accepted both
+residuals on Dec 15 (00:57 PT): the first is no worse than GitHub's auto-merge and the expected head still fences the
+pull request; for the second, the next sweep re-judges and arm-check refuses a success not on the current generation.
+Conditions: the kill switch stays, a post-merge check that main stayed green is recorded after the step's first merges,
+and the head lock returns only once this slice is live. `MERGE_STEP` unset is the kill switch (back to arming). merge-rule's scoped
+writers take head locks only while `MERGE_STEP` is on, so the head lock can't return without the merge step. Rollout:
+this slice and slices 2-3 on main, a sweep re-tags every success, the Chief turns off "Allow auto-merge", `MERGE_STEP=on`,
+the CI lane records that main's CI stayed green on the step's first merges, then `FLEET_MERGERULE` and
+`MERGE_RULE_HEAD_LOCK` unset.
+
 ## Code slice and activation boundary
 
 The safe implementation is not a concurrency-expression-only edit. Moving the

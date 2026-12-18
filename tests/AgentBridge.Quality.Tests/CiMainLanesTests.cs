@@ -105,4 +105,41 @@ public class CiMainLanesTests
         context["vars.AB_CI_MAIN_SPILL_AHEAD"] = "3";
         Assert.Equal(runs, MergeRuleTests.IfExpression.Evaluate(spill["if"].ToString(), context));
     }
+
+    // The group as it was before the lanes (main at bd200e28): with the variable unset the new expression must give every event the
+    // group it had, whatever the run number or attempt.
+    const string Before = "format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.run_id)";
+
+    public static TheoryData<string, string, string?, string?, string?> Events()
+    {
+        var events = new TheoryData<string, string, string?, string?, string?>();
+        foreach (var attempt in new[] { "1", "2" })
+        {
+            events.Add("pull_request", "refs/pull/42/merge", "42", null, attempt);
+            events.Add("pull_request", "refs/pull/43/merge", "43", null, attempt);
+            events.Add("pull_request", "refs/pull/9001/merge", "9001", null, attempt); // a fork's pull request: the group never reads the head repository
+            events.Add("push", "refs/heads/main", null, null, attempt);
+            events.Add("push", "refs/heads/feature", null, null, attempt);
+            events.Add("workflow_dispatch", "refs/heads/main", null, null, attempt);
+            events.Add("workflow_dispatch", "refs/heads/main", null, "dev", attempt);
+            events.Add("workflow_dispatch", "refs/heads/main", null, "train", attempt);
+            events.Add("workflow_dispatch", "refs/heads/feature", null, "train", attempt);
+            events.Add("schedule", "refs/heads/main", null, null, attempt);
+        }
+        return events;
+    }
+
+    [Theory]
+    [MemberData(nameof(Events))]
+    public void With_the_variable_unset_every_event_gets_the_group_it_had_before(string eventName, string reference, string? pr, string? release, string? attempt)
+    {
+        foreach (var lanes in new string?[] { null, "" })
+            foreach (var number in new[] { "31410", "31415", "31419" })
+            {
+                var context = Run(eventName, reference, lanes, number, attempt!);
+                context["github.event.pull_request.number"] = pr;
+                context["inputs.release"] = release;
+                Assert.Equal(Convert.ToString(MergeRuleTests.IfExpression.Value(Before, context)), Group(context));
+            }
+    }
 }

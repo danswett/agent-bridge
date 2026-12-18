@@ -457,7 +457,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    Thus green CI that skipped publishing cannot erase unpaid app changes: the next main
    head builds, tests and publishes them through the existing serialized, ordered publish path.
    Missing, unreadable or non-ancestor release evidence runs the whole ring with packaging.
-   Pull requests keep cancelling a superseded run. A run by hand that is a release of main (`critical-release`, or
+   Pull requests keep cancelling a superseded run. With the repository variable `AB_CI_PR_RERUN_WAITS` set to `true`, only a first attempt does: a re-run joins its pull request's group without cancelling, so re-running an older head's run waits behind the newest head's run in progress instead of cancelling it (before, that left the newest head with a cancelled CI until it was run again), and a later push still cancels the re-run. Unset is the old behaviour. CodeQL, Dependencies, Workflow lint and HA contract drift have the same one-line gap and are not changed here. A run by hand that is a release of main (`critical-release`, or
    `release` `dev` or `train`) shares the one group `CI-release`, never cancelled in progress: a second release waits for
    the first, and a third replaces the one waiting (docs/design/validation-rings-and-release-train.md §3.10, "One release
    at a time"). Any other run by hand keeps its own group, and `plan` refuses it.
@@ -1108,7 +1108,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Main-only and operations-only exclusions retain their separately pinned event table.
      Sweeps (cron, dispatch, main's CI finishing, and every run with `FLEET_MERGERULE=off`) keep the global
      `group: merge-rule`, `cancel-in-progress: false`, `queue: max`, and alone drain main's generations and
-     checkpoints; so do label events (holds) and every run while `MERGE_RULE_HEAD_LOCK` is `off`. Any other
+     checkpoints; so do label events (holds) and every run while `MERGE_RULE_HEAD_LOCK` is `off` or `MERGE_STEP` isn't
+     `on` (barrier slice 4: head locks only while auto-arm.yml is the merge step). Any other
      PR/SHA-scoped run holds only `merge-rule-head-<head sha>` (same settings) and runs `--sha <that head>
      --head-lock`: it judges exactly the head it locked (never a pull request's newer one), never promotes itself
      into a drain or touches a checkpoint, and after posting a success reads main again, judging and posting again
@@ -1564,7 +1565,7 @@ With `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and `AB_CI_RUNNER_POOLS=true`, each take
 only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
 ([ci-runners.md](../docs/design/ci-runners.md)). A main push with `AB_CI_MAIN_PUSH_SHARDS` (and `AB_CI_MAIN_PUSH_LINUX_SHARDS`)
 set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. `AB_CI_PR_STATIC_SHARDS` does the same for
-every pull request (same-repository, not `fixes-main`: listed Windows shards to `ab-ci-pr`, the rest hosted). With `AB_CI_MAIN_SPILL_AHEAD`,
+every pull request (same-repository, not `fixes-main`: listed Windows shards to `ab-ci-pr`, the rest hosted). With `AB_CI_PR_LIGHT=true`, a same-repository pull request runs `plan`, `product-complete` and `quality-gate` on the reserved `ab-ci-pr-light` lane, never a main, release or Linux pool. With `AB_CI_MAIN_SPILL_AHEAD`,
 a main push that finds that many earlier main-push runs unfinished runs those shards and `product-complete` hosted instead. With `AB_CI_MAIN_LANES` set to `2` or `3`, first-attempt main pushes share that many concurrency groups by the last digit of the run number, so GitHub keeps one run going and the newest waiting in each and drops superseded waiting runs without any runner; `main-spill` is off while it is set ([ci-runners.md](../docs/design/ci-runners.md), "Main's lanes"). Fork PRs use hosted runners for all shards.
 With `AB_CI_MAIN_LINUX=true`, a push to main (and nothing else) runs its light jobs and its listed Ubuntu shards (never `coalesce`, whose token can write) on
 `ab-ci-linux` whatever `AB_CI_LINUX_PRODUCT` says ([ci-runners.md](../docs/design/ci-runners.md#mains-linux-jobs-on-ab-ci-linux-ab_ci_main_linux)).
@@ -2102,7 +2103,7 @@ native-clients lint red is merge-rule's checks' concern, not this command's. It 
 `.github/workflows/auto-arm.yml` ("Auto arm") arms on that verdict. On a pull request's event
 (opened, reopened, ready, pushed, labelled, unlabelled, back to draft) it judges that pull request;
 after each Merge rule run, every 30 minutes and on a dispatch without a number it sweeps the open
-same-repository pull requests into main (first 50) that are armed or ready with merge-rule green. Per pull
+same-repository pull requests into main (every page) that are armed or ready with merge-rule green. Per pull
 request it reads one GraphQL snapshot (`quality/auto-arm-snapshot.graphql`, plus REST's
 `previous_filename` for a rename or copy), runs main's arm-check on it, and acts only on `arm: yes`
 for that head, pinned to it (SQUASH, `expectedHeadOid` the verdict's head). Under the owner's
@@ -2113,6 +2114,27 @@ armed, and a "clean status" or "unstable status" refusal falls back to the merge
 pull request is skipped. A moved head makes GitHub refuse: a warning.
 On anything else, an armed pull request is disarmed with
 `disablePullRequestAutoMerge`. Each merge, arm or disarm is logged with the number and head.
+With the repository variable `MERGE_STEP` set to `on` (publication barrier slice 4, Engineering, Dec 14), the workflow is
+the merge step instead: it never arms, it disarms any armed pull request (GitHub's auto-merge would merge on a success
+main has since left), and it merges itself (`mergePullRequest`, SQUASH, `expectedHeadOid` the verdict's head) only on
+`arm: yes` (so a success tagged with main's current generation), `mergeStateStatus` `CLEAN` or `UNSTABLE`, and main's
+head and its `merge-rule-generation` checkpoint, read again in one query just before the merge, still the commit and
+generation the snapshot judged (`repository.main`) and still posted by the `status_poster` (another writer's
+checkpoint under that name merges nothing and is named in the summary). Its runs share one group (`merge-step`), so its merges never race
+each other. Anything else merges nothing until the next Merge rule run or sweep; an unreadable main fails the step.
+On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
+the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
+GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
+named with the reason in the job summary on every run, a conflict or a refusal as a warning too; the job doesn't fail.
+Residuals, both accepted by Engineering on Dec 15 (00:57 PT): a merge outside the step in the second between that read
+and GitHub's merge (GitHub has no base-sha fence; the expected head still fences the pull request); and main's CI
+evidence changing (a run finishing red) before the sweep it starts records the new generation, as long as that sweep
+takes to begin, the same exposure GitHub's auto-merge has today (that sweep re-judges, and arm-check then refuses).
+The kill switch stays. After the step's first merges, the CI lane records in its status that main's CI on those
+commits went green. Unset or anything else keeps the
+arming above, which is the kill switch. Only with `MERGE_STEP` on do merge-rule's scoped writers take head locks (with
+`MERGE_RULE_HEAD_LOCK` not off and `FLEET_MERGERULE` not off). While it is on, an armer outside this workflow (the Chief
+watcher) has its arms removed on the next run; turn off the repository's "Allow auto-merge" so none is made.
 It checks out and builds main only, never the pull request, refuses a fork's event before
 anything runs, and mints the automation App's (6005029) token after the build with contents and pull
 requests write and nothing else. merge-rule leaves out its runs by file, not name
@@ -2122,11 +2144,13 @@ run a branch's edited copy; a sweep dispatched on main never lands on a pull req
 `pull_request` run of an edited auto-arm.yml, still counts. `AutoArmWorkflowTests`
 pins all of this.
 
-A sweep reads only the first 50 open pull requests (oldest first); any beyond wait for their own
-event or a later sweep once older ones close. Runs may overlap: each pull request's event runs in
-its own concurrency group (`auto-arm-<number>`, cancel-in-progress false, so a later event queues
-rather than cancels an arming), and a sweep is one job judging pull requests one at a time in its
-own group. An overlap is harmless: every run re-reads the snapshot and arms only an unarmed head.
+A sweep lists every open pull request into main (oldest first, 50 a page, every page) and judges
+those armed or ready with merge-rule green. Without the merge step, runs may overlap: each pull
+request's event runs in its own concurrency group (`auto-arm-<number>`, cancel-in-progress false),
+and a sweep is one job judging pull requests one at a time in its own group (`auto-arm-sweep`); an
+overlap is harmless, since every run re-reads the snapshot and arms only an unarmed head. With the
+merge step on, every run shares `merge-step` instead: one runs, one waits, and a newer arrival
+replaces the one waiting (GitHub's rule for a group without `queue: max`).
 
 It ships dormant: every job needs the repository variable `AUTO_ARM_ENABLED` to be `true`. To turn
 it on, the owner grants App 6005029 **Contents: write** and **Pull requests: write** on this
