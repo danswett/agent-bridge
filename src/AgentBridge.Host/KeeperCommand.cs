@@ -48,6 +48,8 @@ public static class KeeperCommand
         var endpoint = LocalEndpoint.For(Path.Combine(root, profile));
         object Registration() => new { request = launch.RequestId.ToString("D"), nonce = launch.Nonce.ToString("D"), version = KeeperRegisterOp.Version };
         object Naming(string session) => new { request = launch.RequestId.ToString("D"), session };
+        object Turn(KeeperTurn? t) => new { request = launch.RequestId.ToString("D"), turn = t?.Turn,
+            since = t?.Since.ToString("O", CultureInfo.InvariantCulture), held = t?.Held ?? 0, urgent = t?.Urgent ?? 0, epoch = t?.Epoch?.ToString("D") };
         // One link to the host, reconnected after a host restart (KeeperLink): registered again, its session named again.
         var link = new KeeperLink(async c =>
             {
@@ -77,6 +79,7 @@ public static class KeeperCommand
                     IInboxAdapter adapter;
                     Func<string?> sessionId, resumeFailure = () => null;
                     KeeperQuestionReports? forms = null;
+                    Func<KeeperTurn?>? turns = null;
                     if (launch.Agent == KeeperArguments.Codex)
                     {
                         // X4 (K2): the Codex runtime. Its model, mode and permissions are the thread's. Its open questions are not
@@ -94,12 +97,21 @@ public static class KeeperCommand
                         // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent.
                         // (Copilot's adapter reports its running turn; the Codex adapter does not yet, so a Codex keeper has no such watch.)
                         _ = KeeperWatch.RunAsync(() => copilot.Running, () => DateTimeOffset.UtcNow, error.WriteLine, KeeperWatch.Every, KeeperWatch.After, linked.Token);
+                        turns = () => copilot.TurnReport;
                     }
                     linking = link.RunAsync(linked.Token);
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
+                    _ = KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, linked.Token), error.WriteLine, linked.Token);
                     if (forms is not null) { _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token); }
+                    // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1). Copilot only, like the watch.
+                    if (turns is not null)
+                    {
+                        _ = KeeperTurnReport.RunAsync(turns, () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
+                            async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, Turn(t), ct: c), "reported"),
+                            () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
+                    }
                     var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, sessionId, runtime.Exited,
                         // Each connection the session is named on (reconnects too) is told the forms still open.
                         (session, c) => link.NameAsync(async (over, c2) =>

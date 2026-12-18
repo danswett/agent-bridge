@@ -188,7 +188,8 @@ internal static class HostwBundle
         var deps = documents[3];
         if (deps.GetProperty("runtimeTarget").GetProperty("name").GetString() != runtimeTarget) { throw Bad("Embedded runtime target differs from the package."); }
         // The SDK's embedded deps defines native closure; static apphost components have no separate entry.
-        foreach (var (name, type) in SlotPayloadRules.RuntimeAssets(deps, runtimeTarget)) { Require(name, type); }
+        foreach (var (name, type) in SlotPayloadRules.RuntimeAssets(deps, runtimeTarget))
+        { if (!SlotPayloadRules.Optional(name, type) || entries.ContainsKey(name)) { Require(name, type); } }
         RequireSelfContained(documents[4]);
     }
 

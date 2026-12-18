@@ -144,7 +144,8 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
                     var why = RosterCause(e);
                     // Dec 15: a sending host that has just restarted or updated is briefly still publishing its own registry update.
                     // That is waited out, a read every PendingRetry until the same 30 s deadline, not counted as one of the two failures.
-                    if (why is "roster-publicationPending" or "roster-registryUnavailable" && !deadline.IsCancellationRequested)
+                    // A permanent registry reason (unsupported) is not waited out: FleetList.TransientLookup decides, as fleet.find does.
+                    if (why is "roster-publicationPending" or "roster-registryUnavailable" && FleetList.TransientLookup(e) && !deadline.IsCancellationRequested)
                     {
                         try { await Task.Delay(PendingRetry, time, deadline.Token); read--; continue; }
                         catch (OperationCanceledException) { }
