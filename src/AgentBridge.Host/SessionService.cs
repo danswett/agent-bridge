@@ -448,9 +448,9 @@ public sealed class SessionService
             case TrustProtocol.Answer when personTrust is not null && launcher is not null:
                 var choice = String(data, "choice");
                 if (!Guid.TryParse(String(data, "request"), out var press) || String(data, "question") is not { Length: > 0 } question
-                    || choice is not (TrustProtocol.Trust or TrustProtocol.Quit))
-                { throw new ArgumentException("launch.trust.answer needs a request UUID, question and trust or quit choice"); }
-                return await launcher.AnswerPersonTrustAsync(press, question, choice == TrustProtocol.Trust, "local app", personTrust);
+                    || choice is not (TrustProtocol.Trust or TrustProtocol.Quit or "remember"))
+                { throw new ArgumentException("launch.trust.answer needs a request UUID, question and trust, remember or quit choice"); }
+                return await launcher.AnswerPersonTrustAsync(press, question, choice != TrustProtocol.Quit, "local app", personTrust, remember: choice == "remember");
             case Lite.LaunchSlotResponder.Op when LaunchSlotResponder is not null && channel is SecureChannel secure:
                 return LaunchSlotResponder.Answer(Lite.LiteChannel.Of(secure), data);
             case Lite.FleetFlags.PeerOp when FleetFlags is not null && channel is SecureChannel secure:

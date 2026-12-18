@@ -62,7 +62,7 @@ public static class StartupQuestions
 
     // Each agent's options, as drawn after its highlight and number: the one that trusts, and
     // every other it offers. Copilot's "Yes" trusts for this session only; remembering the folder
-    // for later sessions is left to a person at the machine.
+    // for later sessions requires the local person's separate remember choice.
     static (string Trust, string[] All)? OptionsOf(AgentKind kind) => kind switch
     {
         AgentKind.Copilot => ("Yes", ["Yes", "Yes, and remember this folder for future sessions", "No (Esc)"]),
@@ -94,9 +94,11 @@ public static class StartupQuestions
     // The question in the window, when it is the folder-trust question for exactly this folder
     // and every part of it reads as expected; otherwise null, and it is answered at the machine.
     // Claude's bypass-permissions warning is not a folder question, and is never read as one.
-    public static TrustScreen? ReadTrust(AgentKind kind, IReadOnlyList<string>? rows, string folder)
+    public static TrustScreen? ReadTrust(AgentKind kind, IReadOnlyList<string>? rows, string folder, bool remember = false)
     {
         if (rows is null || Read(rows) != StartupQuestion.Trust || OptionsOf(kind) is not { } known || folder.Length == 0) { return null; }
+        if (remember && kind != AgentKind.Copilot) { return null; }
+        if (remember) { known = ("Yes, and remember this folder for future sessions", known.All); }
         var clean = rows.Select(Clean).ToList();
 
         // The options: one block of rows, each one the agent offers exactly once, exactly one

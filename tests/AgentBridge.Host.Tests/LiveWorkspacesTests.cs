@@ -42,6 +42,20 @@ public sealed class LiveWorkspacesTests : IDisposable
     }
 
     [Fact]
+    public void A_launch_folder_removed_after_setup_is_not_approved_again_by_the_launcher()
+    {
+        Approve("started", "Slipgates");
+        var launcher = Launcher(new LiveWorkspaces(folder, [new("started", Dir("started"), false)]));
+        launcher.ApplyLaunchFolder(new("Slipgates", Dir("Slipgates"), false));
+        Assert.Equal(["started", "Slipgates"], Labels(launcher));
+        Assert.Equal("Slipgates", launcher.FleetConfig.DefaultWorkspace);
+
+        Approve("started");
+        Assert.Equal(["started"], Labels(launcher));
+        Assert.NotEqual("Slipgates", launcher.FleetConfig.DefaultWorkspace);
+    }
+
+    [Fact]
     public void A_broken_or_deleted_file_keeps_the_last_list_read()
     {
         Approve("started", "repos");
