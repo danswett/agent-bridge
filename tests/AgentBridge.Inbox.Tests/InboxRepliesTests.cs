@@ -47,6 +47,92 @@ public sealed class InboxRepliesTests : IDisposable
         Assert.Equal(["ls", "ls", "ls"], woken);
     }
 
+    // headless ask_user Q3: a person's form answer is a targeted Answer to the keeper's epoch, fenced on the reported turn and question at
+    // owner revision 0; its body names the fields given, an Other choice as its words. A text answer has no fields to send.
+    [Fact]
+    public void A_form_answer_is_one_targeted_answer_of_its_fields_and_a_retry_is_the_same_operation()
+    {
+        var replies = Replies();
+        var (question, epoch) = (Guid.NewGuid(), Guid.NewGuid());
+        using var fields = System.Text.Json.JsonDocument.Parse("""{"drink":"tea","extras":["milk",{"other":"honey"}],"why":{"other":"cold"},"n":2}""");
+        var request = new AnswerRequest
+        {
+            Id = "ls", Question = "toolu_9", Request = Guid.NewGuid().ToString(),
+            Fields = fields.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone()),
+        };
+
+        Assert.Equal(new AnswerResult(AnswerOutcome.Queued, "inbox:queued"), replies.Answer(request, "phone", question, epoch, "acp-turn-3"));
+        now = now.AddSeconds(5);
+        Assert.Equal(new AnswerResult(AnswerOutcome.Queued, "inbox:queued"), replies.Answer(request, "phone", question, epoch, "acp-turn-3"));
+
+        var id = Guid.Parse(request.Request);
+        Assert.Equal([id], store!.Outbox(0).Select(o => o.Op).Distinct());
+        var sent = store.Load(id)!;
+        Assert.Equal("""{"drink":"tea","extras":["milk","honey"],"why":"cold","n":2}""", Encoding.UTF8.GetString(sent.Fields.Payload.Span));
+        Assert.Equal((Verb.Answer, Schedule.NextEligibleBoundary, "application/json"), (sent.Fields.Verb, sent.Fields.Schedule, sent.Fields.ContentType));
+        Assert.Equal(new Destination("ls", AddressMode.Exact, epoch), sent.Fields.Destination);
+        Assert.Equal(("acp-turn-3", 0L, (Guid?)question), (sent.Fields.ExpectedTurnId, sent.Fields.ExpectedOwnerRevision, sent.Fields.QuestionId));
+        Assert.Equal(new Origin(OriginKind.Person, "phone", null), sent.Origin);
+        Assert.Equal(["ls", "ls"], woken);
+
+        var text = request with { Request = Guid.NewGuid().ToString(), Fields = null, Text = "tea" };
+        Assert.Equal(new AnswerResult(AnswerOutcome.Refused, "answer:not-the-forms-fields"), replies.Answer(text, "phone", question, epoch, "acp-turn-3"));
+        Assert.Equal(AnswerOutcome.Refused, replies.Answer(request with { Request = "not-a-uuid" }, "phone", question, epoch, "acp-turn-3").Outcome);
+    }
+
+    // §4: the host is its answers' sender and its custody is this store, so a settled answer is acknowledged before the next is admitted: a
+    // session's later questions are answered past its two protected answer slots. A retry of an admitted answer reads its retained outcome
+    // whatever became of its form; the same request saying anything else, or from another sender, is refused.
+    [Fact]
+    public void Settled_answers_free_their_slots_for_the_next_question_and_a_retry_reads_its_retained_outcome()
+    {
+        var replies = Replies();
+        var epoch = Guid.NewGuid();
+        using var fields = System.Text.Json.JsonDocument.Parse("""{"drink":"tea"}""");
+        AnswerRequest Asked() => new()
+        {
+            Id = "ls", Question = "toolu_9", Request = Guid.NewGuid().ToString(),
+            Fields = fields.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone()),
+        };
+        var (first, firstQuestion) = (Asked(), Guid.Empty);
+        for (var i = 0; i < 4; i++)
+        {
+            var request = i == 0 ? first : Asked();
+            var question = Guid.NewGuid();
+            if (i == 0) { firstQuestion = question; }
+            Assert.Null(replies.Answered(request, "phone", question));
+            Assert.Equal(AnswerOutcome.Queued, replies.Answer(request, "phone", question, epoch, $"acp-turn-{i}").Outcome);
+            var id = Guid.Parse(request.Request);
+            Assert.Null(store!.Transition(id, store.Outcome(id)!.Value.Revision, new(ReceiptState.AnswerResolved)));
+        }
+
+        Assert.Equal(new AnswerResult(AnswerOutcome.Delivered), replies.Answered(first, "phone", firstQuestion));
+        Assert.Equal(AnswerOutcome.Refused, replies.Answered(first, "laptop", firstQuestion)!.Outcome);
+        using var other = System.Text.Json.JsonDocument.Parse("""{"drink":"coffee"}""");
+        var changed = first with { Fields = other.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone()) };
+        Assert.Equal(new AnswerResult(AnswerOutcome.Refused, "identity-conflict"), replies.Answered(changed, "phone", firstQuestion));
+    }
+
+    // §4: replies to a long-lived session are acknowledged once settled, so the session takes far more than its 128 live/unacknowledged
+    // records over its life; unsettled ones still count, and a full session is backpressured, never evicted.
+    [Fact]
+    public async Task Settled_replies_free_their_slots_so_a_long_lived_session_keeps_taking_replies()
+    {
+        var replies = Replies();
+        for (var i = 0; i < 400; i++)
+        {
+            var request = Request($"reply {i}");
+            Assert.Equal(new ReplyResult(AnswerOutcome.Queued, "inbox:queued"), await replies.ReplyAsync(request, "phone", default));
+            var id = Guid.Parse(request.Request);
+            Assert.Null(store!.Transition(id, store.Outcome(id)!.Value.Revision, new(ReceiptState.Processed)));
+        }
+        var unsettled = 0;
+        ReplyResult last;
+        while ((last = await replies.ReplyAsync(Request($"waiting {unsettled}"), "phone", default)).Outcome == AnswerOutcome.Queued) { unsettled++; }
+        Assert.Equal(new ReplyResult(AnswerOutcome.Busy, "backpressure: session"), last);
+        Assert.InRange(unsettled, 1, 120);
+    }
+
     // Attachments the host staged go as an InboxPrompt body naming them, words optional; the files must be the request's, one for one.
     [Fact]
     public async Task A_reply_with_staged_files_appends_them_with_its_words_and_needs_no_words()
@@ -148,5 +234,25 @@ public sealed class InboxRepliesTests : IDisposable
         Assert.Equal(new ReplyResult(AnswerOutcome.Refused, reason), await replies.ReplyAsync(request, null, default));
         Assert.Empty(store!.Outbox(0));
         Assert.Empty(woken);
+    }
+
+    // FABLE-TURNS-REVIEW step 7: a host-admitted cancel is one metadata-only CancelTurn fenced on the reported turn and runtime epoch, as its
+    // sender; the keeper is woken; a retry of its key is the same operation and another turn under that key is refused.
+    [Fact]
+    public void A_turn_cancel_is_one_fenced_cancel_record_and_a_retry_is_the_same_operation()
+    {
+        var replies = Replies();
+        var (key, epoch, lead) = (Guid.NewGuid(), Guid.NewGuid(), new Origin(OriginKind.Agent, "local", "chief"));
+
+        Assert.Equal(new ReplyResult(AnswerOutcome.Queued, "inbox:cancel-requested"), replies.Cancel("ls", key, "acp-turn-1", epoch, lead));
+        now = now.AddSeconds(5);
+        Assert.Equal(new ReplyResult(AnswerOutcome.Queued, "inbox:cancel-requested"), replies.Cancel("ls", key, "acp-turn-1", epoch, lead));
+        Assert.Equal(new ReplyResult(AnswerOutcome.Refused, "identity-conflict"), replies.Cancel("ls", key, "acp-turn-2", epoch, lead));
+
+        var sent = store!.Load(key)!;
+        Assert.Equal((Verb.CancelTurn, "acp-turn-1", 0L, 0), (sent.Fields.Verb, sent.Fields.ExpectedTurnId, sent.Fields.ExpectedOwnerRevision, sent.Fields.Payload.Length));
+        Assert.Equal(new Destination("ls", AddressMode.Exact, epoch), sent.Fields.Destination);
+        Assert.Equal(lead, sent.Origin);
+        Assert.Equal(["ls", "ls"], woken);
     }
 }
