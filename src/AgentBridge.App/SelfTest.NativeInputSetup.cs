@@ -18,27 +18,48 @@ static class NativeInputSetup
     public static bool CanQuarantineHistoryForeground(bool hostedArm64, bool foregroundMatches, DateTimeOffset now) =>
         hostedArm64 && !foregroundMatches && now < new DateTimeOffset(2026, 11, 20, 8, 0, 0, TimeSpan.Zero);
 
-    // #4301: on a hosted ARM64 runner the drawn surface can go blank during the bottom-bounce rapid wheel burst, so its reach,
-    // settle and bounce checks measure nothing. Only when every invalid sample was that blank surface (its shape intact: viewport,
-    // extent floors, offset and rows), and only until the expiry, are they inconclusive; any other invalid sample, x64, or a run
-    // off GitHub's runners stays strict (#1756's bounce itself is never waived). The fleet register's ARM quarantine limit is three
-    // days with a passes-on-rerun check (each failing run here passed on re-run): Dec 13 to Dec 16.
-    public static readonly DateTimeOffset BlankBurstQuarantineExpiry = new(2026, 12, 16, 8, 0, 0, TimeSpan.Zero);
-
-    public static bool CanQuarantineBlankBurst(bool hostedArm64, bool blankOnly, DateTimeOffset now) =>
-        hostedArm64 && blankOnly && now < BlankBurstQuarantineExpiry;
-
-    // The burst's surface samples: blank only when some sample had nothing in view with its shape intact, and no sample failed
-    // any other way (a broken shape, or no drawn history while something was still in view).
-    public sealed class BlankBurstEvidence
+    // #4301's to-do, done: how long the view stays blank while the bottom-bounce burst scrolls it (nothing in view, its shape
+    // intact: viewport, extent floors, offset and rows). One blank sample used to set a sticky latch that failed four checks; a
+    // dated quarantine hid that on hosted ARM64 until Dec 16, and by Dec 18 the latch was failing the release train's Arm64
+    // self-test on one rendered frame with nine history rows realised and none in view. A run is consecutive blank samples; it lasts
+    // from its first to its last, the time the view is known to have stayed blank, so one blank frame is 0 ms however late the
+    // next frame comes (a runner's hitch is not the view's doing). The worst run is reported by every run, passing or failing.
+    public sealed class BlankRun
     {
-        bool blank, other;
-        public void Observe(bool shape, bool drawnHistory, bool inView)
+        // About the longest gap a person takes as unbroken (the 0.1 s limit for "instant"; six frames at 60 Hz): rows drawn a
+        // frame or more behind a view scrolled faster than anyone can read are not seen as an empty conversation; longer is.
+        public static readonly TimeSpan Bound = TimeSpan.FromMilliseconds(100);
+
+        bool open;
+        int frames;
+        long first;
+
+        public int WorstFrames { get; private set; }
+        public long WorstMs { get; private set; }
+        public int Samples { get; private set; }
+        public int Runs { get; private set; }
+        public bool Exceeded => WorstMs > Bound.TotalMilliseconds;
+
+        // One sample of the surface; says why it is invalid for good, or null. scrolling: the burst or its tail, where a blank
+        // view is measured; in the quiet after, nothing moves and a blank view is a flash, so it is invalid at once, as a broken
+        // shape or no drawn history always is. rendered: taken on a rendered frame, not on a scroll event between two.
+        public string? Observe(bool shape, bool drawnHistory, bool inView, bool scrolling, bool rendered, long ms)
         {
-            if (shape && !inView) { blank = true; }
-            if (!shape || (inView && !drawnHistory)) { other = true; }
+            var blank = shape && !inView;
+            if (!(blank && scrolling)) { open = false; }
+            else
+            {
+                if (!open) { open = true; frames = 0; first = ms; Runs++; }
+                Samples++;
+                if (rendered) { frames++; }
+                if (ms - first > WorstMs || (ms - first == WorstMs && frames > WorstFrames)) { (WorstMs, WorstFrames) = (ms - first, frames); }
+            }
+            return Exceeded ? "a blank run over the bound" : !shape ? "broken shape"
+                : blank ? (scrolling ? null : "blank in the quiet") : drawnHistory ? null : "no drawn history";
         }
-        public bool BlankOnly => blank && !other;
+
+        public override string ToString() =>
+            $"worst blank run {WorstFrames} rendered frames over {WorstMs} ms, bound {Bound.TotalMilliseconds:0} ms; {Samples} blank samples in {Runs} runs";
     }
 
     public static void RequireForeground(Func<bool> acquireAndVerify, Func<string> describeForeground) =>

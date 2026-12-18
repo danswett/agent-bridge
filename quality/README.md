@@ -2624,7 +2624,10 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   that upload is not evidence the tests passed. Publishing still requires the existing gates,
   both architectures' artifacts and the Arm64 SBOM. But one self-test flake (#2026) should not
   hold a release: the smallest safe change, proposed to Quality in the B3b PR, retries only that step,
-  once, on win-arm64, with a warning naming #2026. `publish-gate` is unchanged; two failures still block.
+  once, on win-arm64, with a warning naming #2026. `publish-gate` is unchanged. Two failures do not block: the job
+  (`app (win-arm64)` or `app-installer (win-arm64)`) ends red, the permanent waiver above has `app-gate` count that as
+  success, and the Arm64 package, which `app-pack` uploaded before the self-test ran, is published with its self-test failed
+  twice whenever `publish-gate`'s other requirements hold.
   A crash can leave high contrast on, so the retry would skip the contrast transition: on CI,
   `build/app-self-test.ps1` records the setting before the first attempt, and a later attempt stops
   what is left of the app, puts the setting back and refuses to run if it cannot

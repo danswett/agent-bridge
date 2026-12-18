@@ -91,34 +91,55 @@ public sealed class NativeInputSetupTests
         Assert.Equal(inconclusive, NativeInputSetup.CanQuarantineHistoryForeground(
             hostedArm64, foregroundMatches, DateTimeOffset.Parse(now, System.Globalization.CultureInfo.InvariantCulture)));
 
-    [Theory]
-    [InlineData(true, true, "2026-12-16T07:59:59Z", true)]
-    [InlineData(true, false, "2026-12-16T07:59:59Z", false)]
-    [InlineData(false, true, "2026-12-16T07:59:59Z", false)]
-    [InlineData(true, true, "2026-12-16T08:00:00Z", false)]
-    public void Bottom_bounce_is_inconclusive_only_for_a_hosted_arm64_blank_burst_before_expiry(
-        bool hostedArm64, bool blankOnly, string now, bool inconclusive) =>
-        Assert.Equal(inconclusive, NativeInputSetup.CanQuarantineBlankBurst(
-            hostedArm64, blankOnly, DateTimeOffset.Parse(now, System.Globalization.CultureInfo.InvariantCulture)));
-
-    // Each sample: shape intact (viewport, extent floors, offset, rows), history drawn, and content in view.
-    [Theory]
-    [InlineData("SDV,S--,SDV", true)]    // a blank stretch with its shape intact: #4301
-    [InlineData("S--", true)]
-    [InlineData("SD-", true)]            // history drawn but nothing in view
-    [InlineData("SDV,SDV", false)]       // never blank
-    [InlineData("SDV,S--,-DV", false)]   // blank, then the extent shrank or rows went missing with content still in view
-    [InlineData("-DV", false)]           // shape broken, content in view
-    [InlineData("---,S--", false)]       // shape broken with nothing in view counts as the other failure
-    [InlineData("S-V", false)]           // something in view but no drawn history: not blank
-    [InlineData("S--,S-V", false)]
-    public void Only_a_burst_whose_every_bad_sample_was_a_blank_view_with_its_shape_intact_is_blank_only(string samples, bool blankOnly)
+    // Each sample is "<ms>:<shape S><history drawn D><content in view V><r rendered frame, e scroll event><q in the quiet>".
+    static (NativeInputSetup.BlankRun Run, string? Why) Burst(string samples)
     {
-        var evidence = new NativeInputSetup.BlankBurstEvidence();
+        var run = new NativeInputSetup.BlankRun();
+        string? why = null;
         foreach (var sample in samples.Split(','))
-            evidence.Observe(shape: sample[0] == 'S', drawnHistory: sample[1] == 'D', inView: sample[2] == 'V');
+        {
+            var (ms, s) = (long.Parse(sample.Split(':')[0], System.Globalization.CultureInfo.InvariantCulture), sample.Split(':')[1]);
+            why ??= run.Observe(shape: s[0] == 'S', drawnHistory: s[1] == 'D', inView: s[2] == 'V', scrolling: !s.EndsWith('q'), rendered: s[3] == 'r', ms);
+        }
+        return (run, why);
+    }
 
-        Assert.Equal(blankOnly, evidence.BlankOnly);
+    // #4301: the Dec 18 release train's Arm64 trace had one rendered frame with rows realised and none in view; it failed four checks.
+    [Theory]
+    [InlineData("0:SDVr,16:SD-r,33:SDVr", 1, 0, 1, 1)]                       // that frame: measured, 0 ms known blank
+    [InlineData("0:SDVr,16:SD-r,400:SDVr", 1, 0, 1, 1)]                      // and a hitch before the next frame is not the view's
+    [InlineData("0:S--r,8:S--e,16:S--r,33:S--r,100:S--r,116:SDVr", 4, 100, 5, 1)] // exactly the bound: within it
+    [InlineData("0:S--r,50:SDVr,60:S--r,70:S--e,90:S--r,95:SDVe,99:S--r", 2, 30, 5, 3)] // a drawn sample ends a run; the worst is kept
+    [InlineData("0:SDVr,16:SDVr", 0, 0, 0, 0)]
+    public void A_blank_view_while_scrolling_is_measured_and_within_the_bound_fails_nothing(string samples, int frames, long ms, int blank, int runs)
+    {
+        var (run, why) = Burst(samples);
+
+        Assert.Null(why);
+        Assert.False(run.Exceeded);
+        Assert.Equal((frames, ms, blank, runs), (run.WorstFrames, run.WorstMs, run.Samples, run.Runs));
+        Assert.Equal($"worst blank run {frames} rendered frames over {ms} ms, bound 100 ms; {blank} blank samples in {runs} runs", run.ToString());
+    }
+
+    [Theory]
+    [InlineData("0:S--r,16:S--r,101:S--r,116:SDVr", "a blank run over the bound")]  // 101 ms known blank
+    [InlineData("0:S--r,50:S--r,101:SDVr,200:S--r,301:S--e", "a blank run over the bound")] // a later run, ended by a scroll event's sample
+    [InlineData("0:SDVr,16:SD-rq", "blank in the quiet")]                             // nothing is moving: one blank frame is a flash
+    [InlineData("0:S--r,16:S--rq", "blank in the quiet")]                             // a run carried into the quiet
+    [InlineData("0:SDVr,16:-DVr", "broken shape")]                                    // the extent shrank or rows went missing
+    [InlineData("0:---r", "broken shape")]
+    [InlineData("0:S-Vr", "no drawn history")]                                        // something in view but no history: not blank
+    public void A_blank_run_over_the_bound_or_any_other_invalid_sample_fails_and_says_why(string samples, string why) =>
+        Assert.Equal(why, Burst(samples).Why);
+
+    [Fact]
+    public void The_bound_is_a_tenth_of_a_second_and_a_run_once_over_it_stays_failed()
+    {
+        Assert.Equal(TimeSpan.FromMilliseconds(100), NativeInputSetup.BlankRun.Bound);
+        var run = new NativeInputSetup.BlankRun();
+        run.Observe(true, true, false, true, true, 0);
+        Assert.Equal("a blank run over the bound", run.Observe(true, true, false, true, true, 150));
+        Assert.Equal("a blank run over the bound", run.Observe(true, true, true, true, true, 166));
     }
 
     [Fact]

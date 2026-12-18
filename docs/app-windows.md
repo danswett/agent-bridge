@@ -2101,6 +2101,11 @@ Quality-ordered hosted execution can establish actual RED. The one self-test che
 failed on win-arm64 (main 62c35b0a, the text box's clear button) now settles unrelated
 layout before the button appears and keeps its short look after it (`HoldProbe`), so a hold
 the button itself arms still fails; that is a fix for that check, not for the x64 failure.
+It still held on win-arm64 with the guard armed just after focus, so focus is now its own
+settled act with a measured line of its own, the button is brought by setting the text, and a
+held look says what armed the guard and what moved (`HoldProbe.Cause`). The bottom-bounce
+checks no longer fail on one blank sample (#4301): they report the worst run of blank frames
+while scrolling and fail past 100 ms, or on a blank view once nothing moves (`BlankRun`).
 The reported x64 failure is intermittent: one green run is neither a reproduced
 failure nor proof that it is fixed. Cause capture must come from a failing run.
 
