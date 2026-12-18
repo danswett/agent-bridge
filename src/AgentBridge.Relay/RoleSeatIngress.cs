@@ -26,8 +26,12 @@ public sealed class RoleSeatIngress
 
     // Both checks run inside every fence-ordered mutation attempt, not once before it (roster-seats-phase1.md: capture F, then
     // verify admission, then commit; repeat after a conflict), so a revocation that commits first is always seen.
-    internal RoleSeatIngress(TableRoleSeatStore store, Func<string, string, string, bool> hosts, Func<string, string, CancellationToken, Task<bool>> admitted) =>
-        (this.store, this.hosts, this.admitted) = (store, hosts, admitted);
+    internal RoleSeatIngress(TableRoleSeatStore store, Func<string, string, string, bool> hosts, Func<string, string, CancellationToken, Task<bool>> admitted,
+        int listBudget = AgentBridge.Transport.Wire.MaxFrame) =>
+        (this.store, this.hosts, this.admitted, this.listBudget) = (store, hosts, admitted, listBudget);
+
+    // The largest custody-list reply, in UTF-8 bytes: a client closes its connection on a bigger frame (Wire.MaxFrame).
+    readonly int listBudget;
 
     static readonly string[] CustodyChange = ["t", "id", "roleClass", "subject", "roleId", "epoch", "holderSessionId", "activationId", "revision"];
     static readonly Dictionary<string, string[]> Members = new(StringComparer.Ordinal)
@@ -42,6 +46,7 @@ public sealed class RoleSeatIngress
         ["seat-close"] = ["t", "id", "roleId", "final"],
         ["seat-unkill"] = ["t", "id"],
         ["custody-read"] = ["t", "id", "roleClass", "subject"],
+        ["custody-list"] = ["t", "id", "roleClass"],
         ["custody-assign"] = CustodyChange,
         ["custody-renew"] = CustodyChange,
         ["custody-release"] = CustodyChange,
@@ -119,6 +124,16 @@ public sealed class RoleSeatIngress
     async Task<JsonElement> CustodyAsync(string op, long id, string account, string device, bool host, JsonElement message, string? roleId, string? roleClass,
         string? holder, string? activation, int? epoch, Func<CancellationToken, Task<bool>> admittedNow, CancellationToken ct)
     {
+        // The roster projection (#6865 slice 4): every custody record of this account, or of one class, for any admitted device. A
+        // class that is present must be valid: it never silently widens to the whole account.
+        if (op == "custody-list")
+        {
+            if (message.TryGetProperty("roleClass", out _) && roleClass is null) { return CustodyReply(id, new("bad-request")); }
+            var listed = CustodyReply(id, await store.ListCustodyAsync(account, roleClass, admittedNow, ct));
+            // Whole or not at all: a list too big for one frame is refused (narrow it by class), never cut short, since a key
+            // missing from a cut list would read as a proven no-match.
+            return System.Text.Encoding.UTF8.GetByteCount(listed.GetRawText()) > listBudget ? CustodyReply(id, new("too-many")) : listed;
+        }
         if (roleClass is null || !message.TryGetProperty("subject", out var raw) || ParseSubject(raw) is not { } subject)
         { return CustodyReply(id, new("bad-request")); }
         if (op == "custody-read") { return CustodyReply(id, await store.ResolveCustodyAsync(account, roleClass, subject, admittedNow, ct)); }
@@ -156,12 +171,17 @@ public sealed class RoleSeatIngress
     {
         t = "custody-result", id, error = result.Error,
         outcome = result.Outcome switch { Outcome.Assigned => "assigned", Outcome.NoMatch => "noMatch", Outcome.Unknown => "unknown", _ => null },
-        custody = result.Custody is { } c ? new
-        {
-            roleClass = c.RoleClass, subject = SubjectView(c.Subject), roleId = c.RoleId, state = c.State.ToString().ToLowerInvariant(),
-            revision = c.Revision, expiresAt = c.ExpiresAt,
-        } : null,
+        custody = result.Custody is { } c ? CustodyView(c) : null,
+        // custody-list: the whole account's (or class's) records at one store read, so a key absent here is a proven no-match then.
+        records = result.Records?.Select(CustodyView).ToList(),
     }, Json);
+
+    // Custody fields only (roster-seats-phase1.md "Visibility"); never the host device, holder or binding proofs.
+    static object CustodyView(Custody c) => new
+    {
+        roleClass = c.RoleClass, subject = SubjectView(c.Subject), roleId = c.RoleId, state = c.State.ToString().ToLowerInvariant(),
+        revision = c.Revision, expiresAt = c.ExpiresAt,
+    };
 
     // Seat state only (roster-seats-phase1.md "Visibility"); the host device is never carried.
     static object View(Seat seat) => new

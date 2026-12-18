@@ -156,7 +156,7 @@ reason in the host's log. All of it is checked before anything is persisted or s
 headless (only a store filled by another launch in between still refuses). An effort or context only the host's own
 defaults for the agent give is not applied (the headless runtime applies only the model), said in one log line (owner,
 Dec 15). The headless launch store holds 128 launch rows; at the cap it prunes its oldest finished one (a session ended or
-moved back to the console, or a start given up) to make room, so only 128 live headless launches start these typed. `--typed` (`"headless": false` in `--json`) starts a typed session, on any route. An older host refuses `--typed`
+moved back to the console, or a start given up) to make room, so only a host with 128 live headless launches starts these launches typed. `--typed` (`"headless": false` in `--json`) starts a typed session, on any route. An older host refuses `--typed`
 `bad-argument`; it launches typed anyway, so leave the flag off there.
 `--headless` (`"headless": true` in `--json`) takes no value and asks for a headless
 Copilot session: it runs under a keeper over ACP and its input is inbox-owned

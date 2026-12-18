@@ -17,6 +17,7 @@ namespace AgentBridge.Host;
 public sealed class HeadlessLauncher : IHeadlessLauncher
 {
     public const string Off = "agents.headless.copilot is off on this host";
+    public const string NotHeld = "this host could not hold the launch's first prompt for its session, so no headless session was started; try again shortly";
     public const string NotComposed = "this host cannot yet deliver a headless session's first prompt, so no headless session was started";
 
     readonly Func<bool> enabled;
@@ -76,9 +77,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // A session's keeper channel (L4): StopOptions.InboxEnd and the inbox's wake reach the keeper through it.
     public KeeperChannels Channels { get; }
 
+    // The forms its keepers reported open (keeper.question, headless ask_user Q3): a person's answer is fenced on them.
+    public KeeperQuestions Questions { get; } = new();
+
     // The first prompt goes through the inbox, never typed (MESSAGING's HostInboxDelivery): held before the keeper is started, then delivered,
     // keyed by the launch request so a repeat is the same operation, on every keeper.session ack (retries included). Unset: nothing is held.
-    public Action<Guid, string, string>? HoldFirstPrompt { get; set; }
+    // False: the prompt could not be held, so the launch is refused before a keeper is started.
+    public Func<Guid, string, string, bool>? HoldFirstPrompt { get; set; }
     public Func<Guid, string, CancellationToken, Task>? DeliverFirstPrompt { get; set; }
     public bool Composed => HoldFirstPrompt is not null && DeliverFirstPrompt is not null;
 
@@ -100,7 +105,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         this.ancestry = ancestry ?? ProcessChain.Read;
         this.clock = clock ?? (() => DateTimeOffset.UtcNow);
         this.log = log ?? (_ => { });
-        Channels = new(session => Existing()?.LaunchOf(session));
+        Channels = new(session => Existing()?.LaunchOf(session)) { Log = this.log };
     }
 
     // The launch path over the current store; a sign-in to another account composes it again over that account's store.
@@ -225,7 +230,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously));
         if (!pending.TryAdd(start.Key, waiting)) { return new(LaunchOutcome.Refused, "this launch request is already starting"); }
         abandoned.TryRemove(start.Key, out _);
-        if (start.Request.Prompt is { Length: > 0 } prompt) { HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer); }
+        // #7803: a prompt that was not held (the account signed out under the launch, or as many launches as are kept already wait for
+        // their keepers) was only logged, and the launch went on to answer Started for a session that then sat idle with no instructions.
+        if (start.Request.Prompt is { Length: > 0 } prompt && HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer) == false)
+        {
+            pending.TryRemove(new(start.Key, waiting));
+            return new(LaunchOutcome.Refused, NotHeld);
+        }
         var reply = await headless.LaunchAsync(start.Key, ct);
         if (waiting.Refusal is { } refused) { return new(LaunchOutcome.Refused, refused); }
         if (waiting.SpawnFailed) { return new(LaunchOutcome.Failed, "the headless keeper could not be started"); }
