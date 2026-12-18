@@ -32,6 +32,7 @@ public sealed class LiteDeliver(
     string? ILiteAttention.Attention => Composition?.DeliveryStopped is { } stop ? LaneDeliveryStop.Text(stop.Reason, stop.Since) : null;
 
     readonly TimeProvider time = clock ?? TimeProvider.System;
+    static readonly TimeSpan SettleMargin = TimeSpan.FromMilliseconds(100);
     readonly TargetTypingRate typingRate = new(clock ?? TimeProvider.System);
     internal DeliveryLaneScheduler? Lane { get; init; }
     internal AgentBridge.Host.Fleet.Grants.GrantAudience? Receiver { get; init; }
@@ -359,9 +360,20 @@ public sealed class LiteDeliver(
         try
         {
             result = await replier.ReplyAsync(attributed, peer, ct);
-            // Without a lane, try the handoff's one fenced recovery Enter; only a recorded prompt proves delivery.
-            if (resume && result is { Outcome: AnswerOutcome.Unconfirmed, ResumeHandoff: { } again } && await again() == ReplyResult.ResumeDelivered)
-            { result = result with { Outcome = AnswerOutcome.Delivered, Stage = ReplyStage.Recorded, ResumeHandoff = null }; }
+            // Without a lane, try the handoff's one fenced recovery Enter; only a recorded prompt proves delivery. A whole paste whose Enter
+            // was withheld gets that Enter only once the same box shows on two looks a settle window apart (#7261), so this caller makes the
+            // second look itself. Two looks at most: one recovery Enter, never the absorbed clear, whose message no lane would offer again.
+            if (resume && result is { Outcome: AnswerOutcome.Unconfirmed, ResumeHandoff: { } again })
+            {
+                var seen = await again();
+                if (seen == ReplyResult.ResumeSettling)
+                {
+                    await Task.Delay(ReplyService.SettleTime + SettleMargin, time, ct);
+                    seen = await again();
+                }
+                if (seen == ReplyResult.ResumeDelivered)
+                { result = result with { Outcome = AnswerOutcome.Delivered, Stage = ReplyStage.Recorded, ResumeHandoff = null }; }
+            }
         }
         catch
         {
@@ -559,7 +571,7 @@ public sealed class LiteDeliver(
             var screen = await injector.ReadScreenAsync(pid, ct);
             if (screen.Rows is not { } rows) { return (null, null); }
             if (session.Agent == AgentKind.Claude)
-            { return (Ready(session, busyQueue), ClaudeComposer.Find(rows) is { } box ? SubmitGuard.ComposerReady(session.Agent, box, strictClaude) : null); }
+            { return (Ready(session, busyQueue), ClaudeComposer.Find(rows, cursor: screen.Cursor) is { } box ? SubmitGuard.ComposerReady(session.Agent, box, strictClaude) : null); }
             var read = SubmitGuard.ReadCopilot(rows);
             return read.Readings(session);
         }

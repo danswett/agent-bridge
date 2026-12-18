@@ -31,6 +31,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     readonly HashSet<Guid> unknown = []; // recovered mail whose payload cannot be loaded, so its authority is unknown
     readonly HashSet<Guid> stale = []; // recovered mail whose own authority is not current (its sender's address or account)
     Func<string, DoorbellTarget?>? bound; // the session's live incarnation; unset, no probe runs (mailbox-default PR2)
+    Func<string, bool>? fit; // the visible composer's fit for a typed handoff; unset, everything fits
 
     public MailboxDeliveryTests() { readers = new(doors); target = new(S, 42, time.GetUtcNow().AddHours(-1).UtcTicks); doors.Advertise(target); }
 
@@ -101,7 +102,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     readonly List<string> logged = [];
     readonly List<(string Session, string Text)> flags = [];
 
-    Rig Open(bool withMailbox = true, MailboxCaps? caps = null, string? sub = null, Rig? from = null)
+    Rig Open(bool withMailbox = true, MailboxCaps? caps = null, string? sub = null, Rig? from = null, DeliveryQueueStore? queue = null)
     {
         var lines = from?.Lines ?? new List<byte[]>();
         var blobs = from?.Blobs ?? new Dictionary<Guid, DeliveryQueueItem>();
@@ -123,7 +124,9 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             TargetFailure = _ => failure,
             Mailbox = mail,
             Flag = (session, hold) => flags.Add((session, DeliveryLaneScheduler.StuckText(session, hold.Reason, hold.Held, hold.Since))),
+            QueueStore = queue,
             Dispatch = (request, _) => { if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
+                if (fit is { } fits && request.LimitHandoff?.Invoke(fits) == false) { return Task.FromResult(new ReplyResult(AnswerOutcome.Refused)); }
                 var text = request.HandoffText!();
                 request.KeysGoing?.Invoke();
                 typed.Add(text); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); },
@@ -244,17 +247,17 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.False(held.Item2());
     }
 
-    public static TheoryData<string> Fallbacks => new() { "unproven", "claude", "fleet-only", "other-incarnation" };
+    public static TheoryData<string> Fallbacks => new() { "unproven", "codex", "fleet-only", "other-incarnation" };
 
     [Theory]
     [MemberData(nameof(Fallbacks))]
-    public async Task Anything_but_a_covered_proven_Copilot_reader_stays_on_the_typed_route(string why)
+    public async Task Anything_but_a_covered_proven_reader_stays_on_the_typed_route(string why)
     {
         var pid = 42;
         switch (why)
         {
             case "unproven": doors.Close(target); break;
-            case "claude": agent = AgentKind.Claude; break;
+            case "codex": agent = AgentKind.Codex; break;
             case "fleet-only": mode = MessageDeliverySettings.Fleet; break;
             default: pid = 43; break;
         }
@@ -285,7 +288,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Null(Doorbell.Parse(composer.Typed[0]));
         Assert.Empty(rig.Journal.Rings(S));
         Assert.False(rig.Lane.HasPending(S));
-        Assert.Equal(time.GetUtcNow() + DeliveryLaneScheduler.Reprobe, rig.Lane.WakeAt(S));
+        Assert.Equal(time.GetUtcNow() + DeliveryLaneScheduler.ProbeWindow, rig.Lane.WakeAt(S)); // the recovery window's look first
         var since = time.GetUtcNow();
         Assert.Null(rig.Lane.ReadStuck(S)); // held, not stuck yet: the session card shows nothing
         time.Advance(DeliveryLaneScheduler.Reprobe - TimeSpan.FromSeconds(1));
@@ -362,7 +365,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         (composer.RefuseEnter, composer.Proof) = (false, true); time.Advance(TimeSpan.FromMinutes(3));
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(1, composer.Entered); Assert.Single(composer.Typed); Assert.False(rig.Lane.HasPending(S));
-        Assert.Equal(time.GetUtcNow() + DeliveryLaneScheduler.Reprobe, rig.Lane.WakeAt(S));
+        Assert.Equal(time.GetUtcNow() + DeliveryLaneScheduler.ProbeWindow, rig.Lane.WakeAt(S)); // the recovery window's look first
         Assert.Empty(typed);
     }
 
