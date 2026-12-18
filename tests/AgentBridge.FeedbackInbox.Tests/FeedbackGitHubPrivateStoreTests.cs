@@ -289,6 +289,25 @@ public sealed class FeedbackGitHubPrivateStoreTests
         Assert.DoesNotContain("Frames", FeedbackIssueSummary.Of(Record(crash[..crash.IndexOf(",\"Frames\"", StringComparison.Ordinal)] + "}}")).Header);
     }
 
+    // GitHub refuses a title over 256 characters; the longest fields the summary accepts would make one, so the method goes first.
+    [Theory, InlineData(false), InlineData(true)]
+    public void A_title_is_never_longer_than_GitHub_accepts(bool keepsMethod)
+    {
+        var version = "123456789.123456789.123456789.123456789-" + new string('a', 32);
+        var type = "Ex" + new string('e', 62);
+        var method = new string('T', 64) + "." + new string('M', 64);
+        // The shorter case trims the method so the whole title is exactly 256 characters, the longest GitHub takes.
+        if (keepsMethod) { method = method[..(method.Length - (313 - 256))]; }
+        var crash = """{"createdAt":"2026-12-16T05:09:12Z","recovery":{"Version":"VER","Stage":"crash","ExceptionType":"System.TYPE","HResult":-2146233079,"Frames":["AgentBridge.App.METHOD"]}}"""
+            .Replace("VER", version).Replace("TYPE", type).Replace("METHOD", method);
+
+        var (title, _) = FeedbackIssueSummary.Of(Record(crash));
+
+        var bare = $"[crash] {version} · 2026-12-16 05:09Z · {type} 0x80131509";
+        Assert.Equal(keepsMethod ? bare + " · at " + method : bare, title);
+        Assert.True(title.Length <= FeedbackIssueSummary.MaxTitle, $"{title.Length}");
+        if (keepsMethod) { Assert.Equal(FeedbackIssueSummary.MaxTitle, title.Length); }
+    }
     public static TheoryData<string, string> FramesOutOfShape => new()
     {
         { "a path", """["AgentBridge.App.Run","C:\\Users\\someone\\secret.txt"]""" },

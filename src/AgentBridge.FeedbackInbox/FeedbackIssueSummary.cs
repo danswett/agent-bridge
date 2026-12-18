@@ -63,7 +63,7 @@ internal static partial class FeedbackIssueSummary
         }
         var reported = Time(root, "createdAt");
         var lines = new List<string>();
-        string kind, version, detail = "";
+        string kind, version, detail = "", at = "";
         IReadOnlyList<string>? frames = null;
         if (root.TryGetProperty("recovery", out var r) && r.ValueKind == JsonValueKind.Object)
         {
@@ -91,7 +91,7 @@ internal static partial class FeedbackIssueSummary
                 frames = Frames(listed);
                 lines.Add(frames is null ? "**Frames:** present but not in the shape the app sends; see the record"
                     : $"**Frames:** {frames.Count(f => f[0] != '[')} of the app's own methods, listed below");
-                if (frames?.FirstOrDefault(f => f[0] != '[') is { } first && TitleFramePattern().Match(first) is { Success: true } method) { detail += " · at " + method.Groups[1].Value; }
+                if (frames?.FirstOrDefault(f => f[0] != '[') is { } first && TitleFramePattern().Match(first) is { Success: true } method) { at = " · at " + method.Groups[1].Value; }
             }
         }
         else
@@ -110,9 +110,15 @@ internal static partial class FeedbackIssueSummary
             + (frames is null ? "" : "**Frames** (outermost first; `[external]` is code that is not the app's, `[app]` a method of the app's whose name is not sent):\n\n" + Fenced(string.Join("\n", frames)) + "\n\n")
             + (string.IsNullOrWhiteSpace(note) ? "**Note:** none" : "**Note** (paths, names, emails, addresses, ids and secrets masked):\n\n" + Fenced(Masked(note, users, machines)))
             + "\n\nThe full record is in the comments below.";
-        var at = reported is { } when ? " · " + when.ToString("yyyy-MM-dd HH:mm'Z'", CultureInfo.InvariantCulture) : "";
+        var when = reported is { } stamp ? " · " + stamp.ToString("yyyy-MM-dd HH:mm'Z'", CultureInfo.InvariantCulture) : "";
         // The known names are masked across everything rendered, not only the note (Eng ruling m242).
-        try { return (PublicFeedbackCheck.MaskNames($"[{kind}] {version}{at}{detail}", users, machines), PublicFeedbackCheck.MaskNames(body, users, machines)); }
+        try
+        {
+            // GitHub refuses an issue whose title is over 256 characters, which would leave the report unfiled: the method is dropped first.
+            var title = PublicFeedbackCheck.MaskNames($"[{kind}] {version}{when}{detail}{at}", users, machines);
+            if (title.Length > MaxTitle) { title = PublicFeedbackCheck.MaskNames($"[{kind}] {version}{when}{detail}", users, machines); }
+            return (title, PublicFeedbackCheck.MaskNames(body, users, machines));
+        }
         catch (Exception e) { throw new FeedbackRedactionException(e.GetType().Name); }
     }
 
@@ -137,6 +143,7 @@ internal static partial class FeedbackIssueSummary
     // one of our own type-and-method names in the journal's identifier grammar. Checked again here, by grammar, because the
     // inbox trusts nothing a sender wrote: one entry out of shape and none is shown.
     const int MaxFrames = 20;
+    internal const int MaxTitle = 256;
     static IReadOnlyList<string>? Frames(JsonElement listed)
     {
         if (listed.ValueKind != JsonValueKind.Array || listed.GetArrayLength() is 0 or > MaxFrames) { return null; }
