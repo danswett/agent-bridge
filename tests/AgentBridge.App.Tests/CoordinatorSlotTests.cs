@@ -26,7 +26,7 @@ public sealed partial class SlotPreparationTests
             _ => throw new InvalidOperationException("the slot path never pins Update.exe"), slotApply);
 
     [Fact]
-    public async Task Slot_apply_respawns_from_the_verified_activated_slot_and_releases_it_after()
+    public async Task Slot_apply_respawns_through_the_root_launcher_once_the_verified_slot_is_active_and_releases_it_after()
     {
         MigrationLegacy();
         var package = MigrationPackage("new");
@@ -45,12 +45,34 @@ public sealed partial class SlotPreparationTests
         {
             Assert.Equal(package.Digest.Hex, active.Target.Slot.Digest.Hex, ignoreCase: true);
             var start = Assert.Single(starts);
-            Assert.Equal(Path.Combine(active.Directory, "AgentBridge.exe"), start.FileName);
-            Assert.Equal(active.Directory, start.WorkingDirectory);
+            // Through the root launcher, as at sign-in: it holds the slot and its package for as long as the app runs.
+            Assert.Equal(Path.Combine(Root, "AgentBridge.exe"), start.FileName);
+            Assert.Equal(Root, start.WorkingDirectory);
             Assert.Equal(["--background"], start.ArgumentList);
         }
         // The drained run holds no slot pin: the pointer can be taken exclusively again.
         using (new FileStream(PointerFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+    }
+
+    [Fact]
+    public async Task Without_a_root_launcher_a_slot_apply_respawns_from_the_slot_itself()
+    {
+        MigrationLegacy();
+        var package = MigrationPackage("new");
+        var starts = new List<ProcessStartInfo>();
+        var adapter = SlotAdapter(SlotRequest(package), starts, (_, _) =>
+        {
+            Migration().Activate(package.File, Version, package.Digest);
+            File.Delete(Path.Combine(Root, "AgentBridge.exe"));
+            return Task.CompletedTask;
+        });
+
+        Assert.Equal(UpdateApplyEnd.Completed, (await adapter.RunAsync().WaitAsync(TimeSpan.FromSeconds(10))).End);
+        await adapter.Ownership.WaitAsync(TimeSpan.FromSeconds(5));
+
+        using var active = new SlotPointer(Root).Read()!;
+        var start = Assert.Single(starts);
+        Assert.Equal((Path.Combine(active.Directory, "AgentBridge.exe"), active.Directory), (start.FileName, start.WorkingDirectory));
     }
 
     [Fact]

@@ -54,6 +54,24 @@ public static class Program
             .OnBeforeUninstallFastCallback(_ => Lifecycle.BeforeUninstall())
             .Run();
 
+        // Dec 18, 2026: a shortcut still started this copy in current\ on a machine whose slots are on, where it is the
+        // release from before slots, refused by the slot's host. It hands over to the root launcher, which starts the
+        // active slot's app, before it looks for updates or its host. Once only: a launcher with no usable slot starts
+        // this copy again with the marker, and it stays.
+        var handedOver = Environment.GetEnvironmentVariable(SlotAppRoutes.HandedOver);
+        Environment.SetEnvironmentVariable(SlotAppRoutes.HandedOver, null);
+        if (SlotAppRoutes.Handover(Environment.ProcessPath, args, handedOver, LifecycleGuard.Refusal, AppLog.Write) is { } launcher)
+        {
+            try
+            {
+                using (System.Diagnostics.Process.Start(launcher)) { }
+                AppLog.Write("stable entry: this is the app from before slots and a slot is active; handed over to the root launcher");
+                return 0;
+            }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
+            { AppLog.Write($"stable entry: not handed over to the root launcher ({e.Message}); the app from before slots stays"); }
+        }
+
         var options = AppOptions.Parse(args);
         CrashLog.Profile = options.Demo ? "demo" : options.Profile;
         if (options.HistoryScrollPreserve) { Paths.DiagnosticRoot = Path.Combine(Path.GetDirectoryName(options.SelfTest!)!, "scroll-preserve-logs"); }

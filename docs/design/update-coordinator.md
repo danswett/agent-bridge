@@ -152,6 +152,7 @@ an install.
 | Failure after publication | No retry from any exception. |
 | Observation times out | Stays `Unknown`; never retry authority; the updater is not killed. |
 | Repeated activation or migration attempts across restarts | **New, not in the carried code, required before activation can be turned on:** a failed attempt for a release is retried only by a person's action or a newer release, never by a restart; a test shows it. |
+| Known field failure, Dec 18, 2026: the app from before slots | Velopack's Start-menu and desktop shortcuts (`Slipgates.lnk`) target `current\AgentBridge.exe`, which a slot install never writes, and a slot install routed only the logon task, the Run entry and PATH through the root launcher. A person opening the app from the Start menu on a slots-on machine therefore ran the release from before slots, which the slot's host refuses as not the app beside it and which can install nothing (and whose download deleted the slot's package). Since then (`SlotAppRoutes`): at each start the installed app points every shortcut on the desktop, in the Start menu or among the pins that targets exactly `current\AgentBridge.exe` or the root's launch stub at the root launcher, and back at `current\` once slots are off (no pointer), touching nothing in an installation with no bootstrap ledger; Velopack's own update leaves a shortcut whose target exists as it is. An app started from `current\` while a pointer is readable starts the root launcher with its own arguments and exits before it looks for updates or its host, never from inside an agent session (its exit would cut the ancestry the host tells an agent by) and only once (`AGENT_BRIDGE_SLOT_HANDOVER`): a launcher that falls back to `current\` starts it again with the marker, and it stays, as the different-version app it then is, and downloads nothing. After a slot apply the coordinator starts the app through the root launcher, which holds the slot and its package while the app runs; the host still sees the slot's own `AgentBridge.exe` (the launcher is its parent), so who may stop, restart, sign in or change settings is unchanged. A `current\` that predates this cannot hand over; its shortcuts are routed by the slot's app at its next start. |
 | Power loss | Not claimed durable (existing limits). |
 
 ## B: build-only feasibility proof
@@ -352,7 +353,8 @@ then atomically publishes `active-slot.json`. Pre-commit failure/cancellation
 preserves the prior authority and legacy payloads. Version confirmation binds the
 verified package digest; one retained snapshot supplies respawn even on republish.
 Before handoff, stable aliases and enabled task/existing Run registrations are
-prepared without starting/stopping hosts. The app preserves hosts and consent/
+prepared without starting/stopping hosts; the shortcuts follow at the app's next start, and the coordinator starts
+that app through the root launcher (`SlotAppRoutes`, the Dec 18 row above). The app preserves hosts and consent/
 read-only checks, bypassing legacy file-replacement and departure gates (C3; halt policy still binds, see Binding rules). Running
 slots report their own version. Host-side native install refuses this layout (C5), when the setting is on or the layout exists.
 Convergence of a running host is `VersionSkewHeal`, not E. Quality owns two-family review. The native update acceptance proof runs on an

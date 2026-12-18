@@ -145,9 +145,13 @@ public sealed class UpdateCoordinatorAdapter(UpdateCoordinatorRequest request,
         return info;
     }
 
+    // After a slot apply the app starts through the root launcher, as at sign-in, which holds the slot and its cached
+    // package for as long as the app runs (Dec 18, 2026: started from the slot directly, nothing held the package once
+    // this coordinator had exited). The launcher starts the slot's own AgentBridge.exe, which is what the host sees.
     ProcessStartInfo AppStart(SlotPointer.Snapshot? active)
     {
-        var current = active?.Directory ?? Path.Combine(request.Root, "current");
+        var alias = active is not null && File.Exists(Path.Combine(request.Root, AppExe));
+        var current = alias ? request.Root : active?.Directory ?? Path.Combine(request.Root, "current");
         var info = new ProcessStartInfo(Path.Combine(current, AppExe))
         {
             UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = current

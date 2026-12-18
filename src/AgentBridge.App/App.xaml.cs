@@ -156,6 +156,10 @@ public partial class App : Application
                 // After a first commit, sign-in starts go through the root aliases (U3); before it, nothing changes.
                 try { StableEntryRoutes.Route(manager!, atSignIn, AppLog.Write); }
                 catch (Exception e) when (e is not OutOfMemoryException) { AppLog.Write($"stable-entry routes not changed: {e.Message}"); }
+                // The Start-menu, desktop and pinned shortcuts follow the root launcher while a slot is active, and go back
+                // to current once slots are off; asserted at each start, as a shortcut may be made or restored at any time.
+                try { if (SlotEntry.RootForPayload(AppContext.BaseDirectory) is { } installation) { SlotAppRoutes.RouteShortcuts(installation, ShellShortcuts.ForUser(), AppLog.Write); } }
+                catch (Exception e) when (e is not OutOfMemoryException) { AppLog.Write($"stable-entry routes: shortcuts not changed: {e.Message}"); }
             };
             try { ToastActivator.Register(Paths.Exe, Path.Combine(AppContext.BaseDirectory, AppAssets.Logo)); }
             catch (Exception e) when (e is UnauthorizedAccessException or IOException or System.Security.SecurityException) { AppLog.Write($"toasts not registered: {e.Message}"); }

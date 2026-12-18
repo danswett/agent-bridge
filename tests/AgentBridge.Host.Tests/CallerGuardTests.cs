@@ -186,6 +186,11 @@ public sealed class CallerGuardTests
         Assert.Equal(CallerKind.App, guard.Classify([P(10, Slot, 5), .. desktop]).Kind);
         Assert.Equal(CallerKind.App, guard.Classify([P(10, App, 5), .. desktop]).Kind);
         Assert.Equal(CallerKind.Other, guard.Classify([P(10, @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.1-cd\AgentBridge.exe", 5), .. desktop]).Kind);
+        // Started through the root launcher (sign-in, a shortcut, after an update): the connection is the slot's own app,
+        // the launcher only its parent; the launcher itself, which is the host's launcher under the app's name, is not the app.
+        const string Launcher = @"C:\Users\me\AppData\Local\AgentBridge\AgentBridge.exe";
+        Assert.Equal(CallerKind.App, guard.Classify([P(10, Slot, 5), P(8, Launcher, 4), .. desktop]).Kind);
+        Assert.Equal(CallerKind.Other, guard.Classify([P(8, Launcher, 4), .. desktop]).Kind);
         active = null;
         Assert.Equal(CallerKind.Other, guard.Classify([P(10, Slot, 5), .. desktop]).Kind);
     }

@@ -179,6 +179,13 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
     public Task DownloadAsync(Action<int> progress) => DownloadAsync(progress, (_, _) => { });
     public async Task DownloadAsync(Action<int> progress, Action<long, long?> bytes)
     {
+        // The app from before slots (current\) beside an active slot installs nothing, and Velopack's download would delete
+        // the slot's cached package (Dec 18, 2026): it downloads nothing.
+        if (SlotAppRoutes.LegacyBesideSlot(Environment.ProcessPath) is not null)
+        {
+            log?.Invoke("update: not downloaded: this is the app from before slots, and the installation's active slot updates itself");
+            throw new InvalidOperationException("this copy of the app is from before this installation's slots and cannot update it; nothing was downloaded. Open the app from its shortcut");
+        }
         var from = Manager();
         if (pending is not { } release) { return; }
         // Velopack takes a package already in its folder under this name for the release without
