@@ -20,6 +20,9 @@ public static class RoleSeatId
 
 public sealed record SeatClaim(string? Error, string RoleId, int Epoch);
 public sealed record SeatHolder(string? Error, string RoleId, string? HolderSessionId, int Epoch);
+// One seat as the relay shows it; HolderSessionId only for an active binding (a pending holder's ID is never a target).
+public sealed record SeatView(string RoleId, string RoleClass, string State, string Binding, string? HolderSessionId);
+public sealed record SeatList(string? Error, IReadOnlyList<SeatView> Seats);
 
 // A typed subject's custody (#6865, roster-custody-index.md): Outcome is "assigned" (RoleId's seat holds it; its holder now, if any),
 // "noMatch" (released or never assigned) or "unknown" (expired without a release, or unreadable). Only the first two are decisions.
@@ -33,6 +36,8 @@ public interface IRoleSeatClient
 {
     Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default);
     Task<SeatHolder> ReadAsync(string roleName, CancellationToken ct = default);
+    // Every seat of this account in one relay read (the role roster, fleet.list view "roles").
+    Task<SeatList> ReadAllAsync(CancellationToken ct = default);
     Task<string?> EndAsync(string roleName, string sessionId, CancellationToken ct = default);
 
     // The custody of `subject` (a relay subject object) in roleClass, and that seat's holder; a client that cannot read custody says so.

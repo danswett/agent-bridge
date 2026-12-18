@@ -46,7 +46,7 @@ public class PrConcurrencyTests
         var concurrency = Load("merge-rule.yml");
         Assert.Equal(cancels, Cancels(concurrency, context));
         if (name == "pull_request_target")
-            Assert.Equal(kill == "off" ? "merge-rule-admit-sweep" : "merge-rule-admit-42", Group(concurrency, context));
+            Assert.Equal(kill == "off" ? "merge-rule-admit-v2-sweep" : "merge-rule-admit-v2-42", Group(concurrency, context));
     }
 
     [Theory]
