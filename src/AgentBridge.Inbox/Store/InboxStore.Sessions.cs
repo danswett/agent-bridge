@@ -1,3 +1,5 @@
+using Microsoft.Data.Sqlite;
+
 namespace AgentBridge.Inbox.Store;
 
 public enum InputOwner { Legacy, Inbox }
@@ -11,6 +13,27 @@ public sealed partial class InboxStore
 
     public InputOwner OwnerOf(string logicalSession) =>
         Rows("SELECT 1 FROM sessions WHERE session = $0", r => InputOwner.Inbox, logicalSession).SingleOrDefault();
+
+    // #7788: whether a store file, opened read-only by path and never as a store (no key, write, checkpoint or migration), has this
+    // session's row. Works for another account's store and for one Open refuses. A store from before the gate (user_version 1-4) owns
+    // nothing; a schema this build does not know (a newer one may keep ownership elsewhere) or anything unreadable throws, and the caller
+    // fails closed.
+    public static bool HasSessionRow(string file, string logicalSession)
+    {
+        if (!File.Exists(file)) { throw new FileNotFoundException("no inbox store file", file); }
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = file, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+        db.Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "PRAGMA query_only=1";
+        command.ExecuteNonQuery();
+        command.CommandText = "PRAGMA user_version";
+        var version = (long)command.ExecuteScalar()!;
+        if (version is >= 1 and <= 4) { return false; }
+        if (version is not (5 or 6)) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
+        command.CommandText = "SELECT 1 FROM sessions WHERE session = $s LIMIT 1";
+        command.Parameters.AddWithValue("$s", logicalSession);
+        return command.ExecuteScalar() is not null;
+    }
 
     // Compare-and-set from the owner the caller read: legacy to inbox adds the row, inbox to legacy (a migration back, or the end) removes it.
     public string? SetOwner(string logicalSession, InputOwner expected, InputOwner next)

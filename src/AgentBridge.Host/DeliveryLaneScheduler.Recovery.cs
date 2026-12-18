@@ -4,6 +4,13 @@ internal sealed partial class DeliveryLaneScheduler
 {
     // As MailboxStore.Retention: how long a routed body the journal no longer needs is kept for review.
     static readonly TimeSpan SpentAfter = TimeSpan.FromDays(7);
+    // #8315: how often a running host collects never-routed bodies past SpentAfter, and how many it keeps at most.
+    internal static readonly TimeSpan OrphanSweepPeriod = TimeSpan.FromHours(1);
+    internal int OrphanCount { get; set; } = 256;
+    internal long OrphanBytes { get; set; } = 8 * 1024 * 1024;
+    internal Action<string>? Log { get; set; }
+    // Never-routed bodies Restore kept (S8): request -> (saved at, body bytes).
+    readonly Dictionary<Guid, (DateTimeOffset At, long Bytes)> orphans = [];
 
     // #6401: a clear-only recovery restored after a host restart (ReplyService.ResumeResidue) parks the session's lane as its interrupted
     // paste did, with nothing of its own to deliver: later sends wait behind it until it takes the host's words back out or the box reads
@@ -69,6 +76,9 @@ internal sealed partial class DeliveryLaneScheduler
             foreach (var (id, saved) in unrecovered)
             {
                 if (routed.Contains(id) && !journal.Spent(id, saved.Target, saved.Sender, saved.Body, before)) { continue; }
+                // S8: a body never routed (a crash before its append) is the only proof of the original while its sender can
+                // still offer it again, so a colliding offer cannot take the UUID first. It goes after the same 7 days.
+                if (!routed.Contains(id) && saved.At > before) { orphans[id] = (saved.At, System.Text.Encoding.UTF8.GetByteCount(saved.Body)); continue; }
                 // Missing history is never proof of an orphan, even without a mailbox marker.
                 if (!journal.ScratchHistoryAvailable)
                 {
@@ -79,6 +89,39 @@ internal sealed partial class DeliveryLaneScheduler
                 try { QueueStore?.Remove(id); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { journal.PayloadRemovalFailed(e); }
             }
+            CollectOrphans();
         }
     }
+
+    // #8315: past SpentAfter, or over the count or byte cap oldest first, a kept never-routed body is collected as Restore
+    // collects it; one the journal has since routed (its sender offered it again) is the journal's from then on.
+    internal int CollectOrphans()
+    {
+        lock (sync)
+        {
+            if (orphans.Count == 0 || journal.Uncertain || journal.MailboxDamaged || QueueStore is not { } store) { return 0; }
+            foreach (var id in orphans.Keys.Where(journal.Routed).ToArray()) { orphans.Remove(id); }
+            var before = time.GetUtcNow() - SpentAfter;
+            var (count, bytes, collected) = (orphans.Count, orphans.Values.Sum(o => o.Bytes), 0);
+            foreach (var (id, (at, size)) in orphans.OrderBy(o => o.Value.At).ToArray())
+            {
+                var expired = at <= before;
+                if (!expired && count <= OrphanCount && bytes <= OrphanBytes) { break; }
+                // Missing history is never proof of an orphan; a held body stays.
+                if (!journal.ScratchHistoryAvailable || store.Held(id)) { continue; }
+                try { store.Remove(id); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { journal.PayloadRemovalFailed(e); continue; }
+                orphans.Remove(id);
+                (count, bytes, collected) = (count - 1, bytes - size, collected + 1);
+                Log?.Invoke($"delivery queue: collected never-routed payload {id:D} ({(expired ? "older than 7 days" : $"over the cap of {OrphanCount} payloads or {OrphanBytes} bytes")})");
+            }
+            return collected;
+        }
+    }
+
+    internal ITimer StartOrphanSweep() => time.CreateTimer(_ =>
+    {
+        try { CollectOrphans(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { Log?.Invoke($"delivery queue: never-routed payload sweep failed: {e.GetType().Name}"); }
+    }, null, OrphanSweepPeriod, OrphanSweepPeriod);
 }
