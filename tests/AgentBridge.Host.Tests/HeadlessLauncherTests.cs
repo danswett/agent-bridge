@@ -564,6 +564,41 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Empty(Store()!.SuspendedLaunches());
     }
 
+    // #8288 headless parity: an adopted session's effort and context are kept with its spawn settings and read back for its resume; a file
+    // from before them reads as none, and one with a blank effort (the keeper refuses it) cannot be resumed as it was.
+    [Theory]
+    [InlineData(null, null, true)]
+    [InlineData("high", "long_context", true)]
+    [InlineData(" ", null, false)]
+    public void A_suspended_launch_keeps_its_effort_and_context(string? effort, string? context, bool kept)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var settings = new HeadlessSuspended(Guid.NewGuid(), Guid.NewGuid().ToString("D"), @"C:\typed", "claude-haiku-4.5", false, 1, effort, context);
+        Assert.Null(headless.Adopt(settings));
+        var file = Path.Combine(root, "launches", settings.Key.ToString("N") + ".json");
+        if (effort is null) { Assert.DoesNotContain("effort", File.ReadAllText(file)); }
+        var failed = new List<string>();
+        var reopened = Open();
+        reopened.ResumeFailed = (s, _) => failed.Add(s);
+        if (kept) { Assert.Equal(settings, Assert.Single(reopened.Suspended())); }
+        else { Assert.Empty(reopened.Suspended()); Assert.Equal(settings.Session, Assert.Single(failed)); }
+    }
+
+    [Fact]
+    public async Task A_headless_launch_hands_its_effort_and_context_to_the_keeper()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var key = Guid.NewGuid();
+        _ = headless.LaunchAsync(Start(key) with { Effort = "xhigh", Context = "long_context" }, CancellationToken.None);
+        var arguments = spawned[^1].Arguments;
+        Assert.Equal(("xhigh", "long_context"), (Value(arguments, "--effort"), Value(arguments, "--context")));
+        _ = headless.LaunchAsync(Start(Guid.NewGuid()), CancellationToken.None);
+        Assert.DoesNotContain("--effort", spawned[^1].Arguments);
+        Assert.DoesNotContain("--context", spawned[^1].Arguments);
+    }
+
     // A suspended launch whose spawn settings were not kept cannot be resumed as it was: it is given up at once.
     [Fact]
     public async Task A_suspended_launch_without_its_spawn_settings_is_given_up()
