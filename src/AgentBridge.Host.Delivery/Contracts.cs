@@ -58,7 +58,12 @@ public interface IConsoleInjector
 public sealed record ConsoleWidth(int? Columns, string? Problem, bool NotYet);
 
 // Rows, or why there are none.
-public sealed record ConsoleScreen(IReadOnlyList<string>? Rows, string? Problem);
+public sealed record ConsoleScreen(IReadOnlyList<string>? Rows, string? Problem)
+{
+    // Where the console's cursor was in the same read, as a cell of those rows; null when it was outside the window, or the
+    // injector gave none (one from before it did, or one that cannot). Nothing may be concluded from its absence.
+    public ScreenCell? Cursor { get; init; }
+}
 
 // Whether agent-ha-bridge's daemon is active for this user: the reason when it is, null
 // when it is not. While it is, this host must not type into any session (design G5).
