@@ -103,6 +103,7 @@ public sealed partial class LaunchViewModel : Observable
         this.ui = ui;
         main.MachinesUpdated += MachinesUpdated;
         MachinesUpdated();
+        WatchSummary();
     }
 
     // The loopback's launches are followed as this machine's, and what it offers redraws the page.
@@ -183,7 +184,8 @@ public sealed partial class LaunchViewModel : Observable
     // The machines that can launch now, this one first.
     public IReadOnlyList<Choice> Machines { get; private set; } = [];
     public bool Available => Machines.Count > 0;
-    public bool ShowMachines => Machines.Count > 1;
+    // Named even when it is the only one (ui.md 6.15 rule 2), so the person reads where it will run.
+    public bool ShowMachines => Machines.Count > 0;
     Choice? selectedMachine;
     public Choice? SelectedMachine
     {
