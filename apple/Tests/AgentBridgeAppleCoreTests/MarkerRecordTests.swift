@@ -17,17 +17,21 @@ private func cases(_ name: String) throws -> [[String: Any]] {
     return try #require(all[name] as? [[String: Any]])
 }
 
-private func turns(_ object: Any?) -> [String: Int64] {
-    (object as? [String: Any] ?? [:]).compactMapValues { (value: Any) -> Int64? in (value as? NSNumber)?.int64Value }
+private func turns(_ object: Any?) -> [MarkerRecord.Key: Int64] {
+    var keyed: [MarkerRecord.Key: Int64] = [:]
+    for (key, value) in object as? [String: Any] ?? [:] {
+        if let turn = (value as? NSNumber)?.int64Value { keyed[MarkerRecord.Key(key)] = turn }
+    }
+    return keyed
 }
 
 private func code(_ body: () throws -> some Any) -> String? {
     do { _ = try body(); return nil } catch { return (error as? OrderRecordError)?.code ?? "?" }
 }
 
-private func numbered(_ count: Int, host: (Int) -> String = { (_: Int) -> String in "h" }) -> [String: Int64] {
-    var markers: [String: Int64] = [:]
-    for i in 0 ..< count { markers[host(i) + "\ns\(i)"] = Int64(i) }
+private func numbered(_ count: Int, host: (Int) -> String = { (_: Int) -> String in "h" }) -> [MarkerRecord.Key: Int64] {
+    var markers: [MarkerRecord.Key: Int64] = [:]
+    for i in 0 ..< count { markers[MarkerRecord.Key(host(i) + "\ns\(i)")] = Int64(i) }
     return markers
 }
 
@@ -62,12 +66,27 @@ private func numbered(_ count: Int, host: (Int) -> String = { (_: Int) -> String
     #expect(code { try MarkerRecord.encode(numbered(91)) } == "limit")
 }
 
+@Test func markerRecordKeepsCanonicallyEquivalentHostsApart() throws {
+    let (decomposed, composed) = ("e\u{301}", "\u{E9}")
+    #expect(decomposed == composed)
+    let text = #"{"h":["\#(decomposed)","\#(composed)"],"t":{"0\ns":9,"1\ns":1},"v":1}"#
+    let (low, high) = (MarkerRecord.Key(decomposed + "\ns"), MarkerRecord.Key(composed + "\ns"))
+    #expect(low != high)
+    let markers = try MarkerRecord.parse(text)
+    #expect(markers == [low: 9, high: 1])
+    #expect(try MarkerRecord.encode(markers) == text)
+    let merged = try MarkerRecord.merge(text, MarkerRecord.encode([high: 5]))
+    #expect(merged == [low: 9, high: 5])
+}
+
 @Test func markerRecordFitDropsEndedThenBottomRows() throws {
     for v in try cases("fit") {
         let count = (v["count"] as? NSNumber)?.intValue ?? 0
-        let order = (0 ..< count).map { (i: Int) -> String in "h\ns\(i)" }
+        let order = (0 ..< count).map { (i: Int) -> MarkerRecord.Key in MarkerRecord.Key("h\ns\(i)") }
         let fit = try MarkerRecord.fit(numbered(count), ended: turns(v["ended"]), rowOrder: order)
-        let omitted = v["omitted"] as? [String] ?? []
+        let omitted = (v["omitted"] as? [String] ?? []).map { (key: String) -> MarkerRecord.Key in
+            MarkerRecord.Key(key)
+        }
         #expect(fit.omitted == omitted)
         #expect(fit.fullySynced == omitted.isEmpty)
         let text = try #require(fit.text)
