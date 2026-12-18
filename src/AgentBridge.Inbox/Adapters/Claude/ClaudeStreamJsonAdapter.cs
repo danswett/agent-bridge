@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Json;
 using AgentBridge.Inbox.Contract;
 using static AgentBridge.Inbox.Contract.ReceiptState;
 
@@ -19,14 +20,16 @@ namespace AgentBridge.Inbox.Adapters.Claude;
 // message, and the "next" message was then started in a turn of its own. So a steered message has the turn id of whichever turn its
 // "started" falls in. Delivered once either way; never lost, never twice. Priority "now" (which interrupts) and the interrupt
 // request are never written.
-// KNOWN GAP until the questions slice: a can_use_tool control request (a permission the owner's own rules do not already allow, or an
-// AskUserQuestion) is neither answered nor refused here, so the turn that asked waits on it for good and every message queued behind
-// that turn waits with it. Nothing is allowed or denied on a person's behalf; only ending the runtime clears it.
+// Questions (C3a): an AskUserQuestion request is an open question bound to its turn, with what it asks as data. It is shown, and
+// closed when its turn ends, the runtime withdraws it (control_cancel_request) or the adapter goes down. It is not answered yet.
+// KNOWN GAP until the answers slice: no can_use_tool control request (an AskUserQuestion, or a permission the owner's own rules do
+// not already allow, which is not even opened yet) is answered or refused here, so the turn that asked waits on it for good and every
+// message queued behind that turn waits with it. Nothing is allowed or denied on a person's behalf; only ending the runtime clears it.
 public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionId, int capacity = ClaudeStreamJsonAdapter.Capacity) : IInboxAdapter
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     static readonly Capability Cancel = new(Support.Unsupported, "deferred:claude-cancel"),
-        Questions = new(Support.Unsupported, "deferred:claude-questions");
+        Answers = new(Support.Unsupported, "deferred:claude-answers");
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
     {
         [Cap.Append] = Capability.Supported, [Cap.NextTurn] = Capability.Supported,
@@ -40,7 +43,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         [Cap.ConcurrentOwnerInput] = new(Support.Unsupported, "claude:not-observed"), [Cap.BackgroundPhase] = new(Support.Unsupported, "claude:no-background-signal"),
         [Cap.KeyedIdempotence] = new(Support.Unsupported, "claude:uuid-dedup-unproven"), [Cap.DurableIngestionQuery] = new(Support.Unsupported, "adapter-lifetime-only"),
         [Cap.StateEvents] = new(Support.Qualified, "claude:lifecycle-started-result"),
-        [Cap.Answer] = Questions, [Cap.Questions] = Questions, [Cap.AnswerResolution] = Questions,
+        [Cap.Answer] = Answers, [Cap.AnswerResolution] = Answers, [Cap.Questions] = new(Support.Qualified, "claude:ask-user-question-only"),
     }, MaxInputBytes);
     sealed class Op(Guid id, string fingerprint, ReadOnlyMemory<byte> payload)
     {
@@ -58,6 +61,11 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     readonly Lock gate = new();
     readonly Dictionary<Guid, Op> ops = [];
     readonly List<Op> held = []; // not yet written: behind the write in progress, or quiesced. Never held for a turn.
+    // An open AskUserQuestion request: the runtime's request id (to answer it by, next slice), its turn, and what it asks.
+    sealed record Asked(string Turn, ClaudeQuestion Question);
+    readonly Dictionary<Guid, Asked> questions = [];
+    // Questions opened and since closed, so a request the runtime repeats never reopens one. Past the cap nothing new opens.
+    readonly HashSet<Guid> retired = [];
     readonly List<RuntimeEvent> log = [];
     TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     Task<Negotiation>? negotiation;
@@ -75,8 +83,10 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     {
         lock (gate) { negotiation ??= Bounded(NegotiateOnceAsync()); }
         var n = await negotiation.WaitAsync(ct);
-        lock (gate) { return n with { Snapshot = new(open?.Uuid, new HashSet<Guid>()) }; }
+        lock (gate) { return n with { Snapshot = new(open?.Uuid, new HashSet<Guid>(questions.Keys)) }; }
     }
+    // What an open question asks; null once it is closed.
+    public ClaudeQuestion? Question(Guid questionId) { lock (gate) { return questions.GetValueOrDefault(questionId)?.Question; } }
     async Task<Negotiation> Bounded(Task<Negotiation> work)
     {
         if (NegotiateWithin is not { } within) { return await work; }
@@ -90,6 +100,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     async Task<Negotiation> NegotiateOnceAsync()
     {
         client.Lifecycle += OnLifecycle; client.Result += OnResult; client.TurnInit += OnTurnInit; client.Closed += OnClosed;
+        client.Requested += OnRequested; client.Withdrawn += OnWithdrawn;
         _ = client.RunAsync();
         await client.InitializeAsync(default);
         lock (gate) { negotiated = true; Emit("negotiated", null, null); }
@@ -160,6 +171,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
                 lock (gate)
                 {
                     (writing, down, dropped) = (false, down ?? "claude:write-failed", [.. held]);
+                    CloseQuestions(null);
                     if (op.Now.State == Queued) { op.Now.Reconciling = true; Emit("unknown", op, null); }
                 }
                 op.Admission.TrySetResult(new(Outcome.Unknown, Reason: "outcome-unknown:" + e.GetType().Name));
@@ -213,8 +225,55 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     {
         op.Now = op.Now with { State = processed ? Processed : op.Now.State == Queued ? ProviderAdmitted : op.Now.State, Reconciling = false, Settled = true };
         Emit("turn-end:" + status, op, processed ? Processed : null);
-        if (open is not null && op.Now.Turn == open.Uuid) { open = null; }
+        if (open is not null && op.Now.Turn == open.Uuid) { CloseQuestions(open.Uuid); open = null; }
     }
+    // A can_use_tool request for AskUserQuestion is one question, bound to the turn that is open (ours: with none open it is not
+    // opened, since nothing here could ever close it). The request line names no session, so it is taken as this one's. Its identity
+    // includes the turn and the request id. Opened only when it can be shown whole: one or more questions, each a text, the texts
+    // distinct (the text is the key its answer is given under), options a list, each option a label, and for a question taking several
+    // answers at least one option. Anything else, any other tool's request, or one past the cap, opens nothing and is left unanswered.
+    void OnRequested(ClaudeControlRequest r)
+    {
+        var (p, asked) = (r.Request, new List<ClaudeAsked>());
+        if (r.Subtype != "can_use_tool" || Text(p, "tool_name") is not "AskUserQuestion" || Text(p, "tool_use_id") is not { Length: > 0 } tool) { return; }
+        if (Prop(Prop(p, "input"), "questions") is not { ValueKind: JsonValueKind.Array } list) { return; }
+        foreach (var q in list.EnumerateArray())
+        {
+            if (Text(q, "question") is not { Length: > 0 } text || asked.Any(a => a.Text == text) || Prop(q, "options") is not { ValueKind: JsonValueKind.Array } offered) { return; }
+            if (Prop(q, "multiSelect") is not { ValueKind: JsonValueKind.True or JsonValueKind.False or JsonValueKind.Undefined } several) { return; }
+            var options = new List<ClaudeOption>();
+            foreach (var o in offered.EnumerateArray())
+            {
+                if (Text(o, "label") is not { Length: > 0 } label) { return; }
+                options.Add(new(label, Text(o, "description") ?? ""));
+            }
+            if (several.ValueKind == JsonValueKind.True && options.Count == 0) { return; }
+            asked.Add(new(text, Text(q, "header") ?? "", options, several.ValueKind == JsonValueKind.True));
+        }
+        if (asked.Count == 0) { return; }
+        lock (gate)
+        {
+            if (down is not null || open is null) { return; }
+            var qid = new Guid(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes($"{RuntimeEpoch:N}|{sessionId}|{open.Uuid}|{r.RequestId}")).AsSpan(0, 16));
+            if (questions.ContainsKey(qid) || retired.Contains(qid) || questions.Count + retired.Count >= capacity) { return; }
+            questions[qid] = new(open.Uuid, new(qid, r.RequestId, tool, "AskUserQuestion", asked));
+            Emit("question", open, null, qid);
+        }
+    }
+    // The runtime withdrew its request: that question is closed for good. A request id that is not an open question's is ignored.
+    void OnWithdrawn(string requestId)
+    {
+        lock (gate) { if (questions.Values.FirstOrDefault(q => q.Question.RequestId == requestId) is { } gone) { Close(gone); } }
+    }
+    // The questions of a turn that is over, or all of them once the adapter is down: closed for good. Caller holds the gate.
+    void CloseQuestions(string? turn) { foreach (var q in questions.Values.Where(q => turn is null || q.Turn == turn).ToArray()) { Close(q); } }
+    void Close(Asked q)
+    {
+        questions.Remove(q.Question.Id); retired.Add(q.Question.Id);
+        Emit("question-closed", null, null, q.Question.Id);
+    }
+    static JsonElement Prop(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) ? v : default;
+    static string? Text(JsonElement e, string name) => Prop(e, name) is { ValueKind: JsonValueKind.String } v ? v.GetString() : null;
     public async IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, [EnumeratorCancellation] CancellationToken ct)
     {
         for (Task wake; ; await wake.WaitAsync(ct))
@@ -251,6 +310,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             unsettled = [.. ops.Values.Where(o => !o.Now.Settled && !held.Contains(o))];
             foreach (var op in unsettled) { op.Now.Reconciling = true; }
             Emit("unknown", open, null);
+            CloseQuestions(null);
         }
         foreach (var op in unsettled) { op.Admission.TrySetResult(new(Outcome.Unknown, Reason: "outcome-unknown:" + why)); }
         foreach (var op in dropped) { Withdraw(op, "claude:" + why); }
@@ -260,12 +320,17 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         lock (gate) { if (!held.Remove(op)) { return; } ops.Remove(op.Key.Id); op.Payload = null; }
         op.Admission.TrySetResult(new(Outcome.Refused, Reason: reason, ProvenNoEffect: true));
     }
-    void Emit(string kind, Op? op, ReceiptState? state)
+    void Emit(string kind, Op? op, ReceiptState? state, Guid? question = null)
     {
-        log.Add(new(++cursor, kind, op?.Key.Id, op?.Now.Turn, null, state));
+        log.Add(new(++cursor, kind, op?.Key.Id, op?.Now.Turn, question, state));
         if (log.Count > capacity) { log.RemoveAt(0); }
         Interlocked.Exchange(ref changed, new(TaskCreationOptions.RunContinuationsAsynchronously)).SetResult();
     }
     static readonly Task<AdapterResult> Stale = Done(Outcome.Stale, "stale:turn", RejectedStale);
     static Task<AdapterResult> Done(Outcome outcome, string reason, ReceiptState? state = null) => Task.FromResult(new AdapterResult(outcome, Reason: reason, ProvenNoEffect: true, State: state));
 }
+// One can_use_tool request shown as a question (the capture's AskUserQuestion: one or more questions to be answered together). RequestId
+// is the runtime's, ToolUseId the tool call it is for, Tool the tool's name. A question's Text is also the key its answer is given under.
+public sealed record ClaudeQuestion(Guid Id, string RequestId, string ToolUseId, string Tool, IReadOnlyList<ClaudeAsked> Questions);
+public sealed record ClaudeAsked(string Text, string Header, IReadOnlyList<ClaudeOption> Options, bool MultiSelect);
+public sealed record ClaudeOption(string Label, string Description);
