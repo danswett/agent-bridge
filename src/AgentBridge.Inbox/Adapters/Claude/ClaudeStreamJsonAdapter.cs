@@ -44,13 +44,13 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     Task<Negotiation>? negotiation;
     Op? open; // the message whose "started" opened the turn now running. The wire has no turn id, so that message's uuid is the turn's.
     string? down; // why nothing more is written: the stream closed, or a write failed and may have left part of a line on it
-    bool negotiated, writing, quiesced;
+    bool negotiated, writing, quiesced, unnamed; // unnamed: a turn of ours started without declaring msg_lifecycle_v1
     long cursor;
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public string SessionId => sessionId;
     // The handshake must be answered within this, or negotiation fails with a TimeoutException (as CopilotAcpAdapter). Null: no bound.
     // The handshake is the initialize request answered with success and nothing more: the capability the receipts depend on
-    // (msg_lifecycle_v1) is not in that answer. The runtime declares it on system/init, written only once a turn starts.
+    // (msg_lifecycle_v1) is not in that answer. The runtime declares it on system/init, written only once a turn starts (OnTurnInit).
     public TimeSpan? NegotiateWithin { get; init; }
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
     {
@@ -70,7 +70,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     }
     async Task<Negotiation> NegotiateOnceAsync()
     {
-        client.Lifecycle += OnLifecycle; client.Result += OnResult; client.Closed += OnClosed;
+        client.Lifecycle += OnLifecycle; client.Result += OnResult; client.TurnInit += OnTurnInit; client.Closed += OnClosed;
         _ = client.RunAsync();
         await client.InitializeAsync(default);
         lock (gate) { negotiated = true; Emit("negotiated", null, null); }
@@ -193,19 +193,28 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     Task Resume() { lock (gate) { quiesced = false; } return PumpAsync(); }
     // §6: ended needs keeper-observed process exit; a closed stream alone is unknown.
     public void ProcessExited() { lock (gate) { Emit("ended", null, null); } }
+    void OnClosed() => Down("transport-closed");
+    // A runtime that starts a turn of this session without declaring msg_lifecycle_v1 will never name our messages, so nothing could be
+    // admitted or settled: the adapter goes down as for a closed stream, once. The check is here, not at the handshake, because this
+    // line is the only place the runtime declares it, and it is first written after the first message.
+    void OnTurnInit(ClaudeTurnInit init)
+    {
+        lock (gate) { if (unnamed || init.SessionId != sessionId || init.Capabilities.Contains("msg_lifecycle_v1")) { return; } unnamed = true; }
+        Down("no-msg-lifecycle");
+    }
     // No more evidence will come: everything written and not settled is reconciling, and what was never written is refused without effect.
-    void OnClosed()
+    void Down(string why)
     {
         Op[] dropped, unsettled;
         lock (gate)
         {
-            (down, dropped) = (down ?? "claude:transport-closed", [.. held]);
+            (down, dropped) = (down ?? "claude:" + why, [.. held]);
             unsettled = [.. ops.Values.Where(o => !o.Now.Settled && !held.Contains(o))];
             foreach (var op in unsettled) { op.Now.Reconciling = true; }
             Emit("unknown", open, null);
         }
-        foreach (var op in unsettled) { op.Admission.TrySetResult(new(Outcome.Unknown, Reason: "outcome-unknown:transport-closed")); }
-        foreach (var op in dropped) { Withdraw(op, "claude:transport-closed"); }
+        foreach (var op in unsettled) { op.Admission.TrySetResult(new(Outcome.Unknown, Reason: "outcome-unknown:" + why)); }
+        foreach (var op in dropped) { Withdraw(op, "claude:" + why); }
     }
     void Withdraw(Op op, string reason)
     {

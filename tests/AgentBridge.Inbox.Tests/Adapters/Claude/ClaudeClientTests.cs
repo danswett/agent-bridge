@@ -24,7 +24,9 @@ public sealed class ClaudeClientTests
             if (FailWrites) { throw new IOException("write failed"); }
             while (toClient.Reader.Count > 0) { await Task.Delay(5, ct); } // a line is read only after earlier ones were taken
             await fromClient.Writer.WriteAsync(line, ct);
+            if (QueuesAtOnce && JsonDocument.Parse(line).RootElement is var m && m.GetProperty("type").GetString() == "user") { Lifecycle(m.GetProperty("uuid").GetString()!, "queued"); }
         }
+        public bool QueuesAtOnce; // as the runtime does within milliseconds: every user message written is named "queued" without being asked
         public async Task<string> Next() => await fromClient.Reader.ReadAsync().AsTask().WaitAsync(Within);
         public async Task<bool> Silent() { await Task.Delay(50); return !fromClient.Reader.TryPeek(out _); }
         public void Say(string json) { Interlocked.Increment(ref said); toClient.Writer.TryWrite(json); }
