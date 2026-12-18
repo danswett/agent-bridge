@@ -217,10 +217,13 @@ public sealed class McpServerTests
             Call(1, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"permissions":"Allow all","prompt":"Say PILOT UP."}"""),
             Call(2, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":"yes"}"""),
             Call(3, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"effort":"high"}"""),
-            Call(4, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":false}"""));
-        Assert.Equal(["session.launch", "session.launch"], conn.Ops);
+            Call(4, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":false,"effort":"high"}"""),
+            Call(5, "launch_agent_session", """{"agent":"copilot","workspace":"repos"}"""));
+        Assert.Equal(["session.launch", "session.launch", "session.launch"], conn.Ops);
         Assert.True((bool?)conn.Data[0]!["headless"]);
-        Assert.Null(conn.Data[1]!["headless"]);
+        // Owner (Dec 15): false is typed (as --typed, effort kept); left out, the host decides (headless by default where it can take it).
+        Assert.False((bool?)conn.Data[1]!["headless"]);
+        Assert.Null(conn.Data[2]!["headless"]);
         Assert.Equal("started", (string?)replies[0]["result"]!["structuredContent"]!["outcome"]);
         Assert.Contains("headless must be a boolean", replies[1].ToJsonString());
         Assert.Contains("takes no effort or context", replies[2].ToJsonString());

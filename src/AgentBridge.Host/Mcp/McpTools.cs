@@ -180,17 +180,18 @@ public static class McpTools
         var (prompt, tooLong) = FleetRoleCatalog.WithBrief(role, (string?)options["prompt"]);
         if (tooLong is not null) { throw new McpToolException(tooLong, McpFailure.Refused); }
         var machine = (string?)options["machine"];
-        // Owner (Dec 14): headless as fleet launch --headless. Its ACP runtime applies only the model, so effort or context (given or from a role)
-        // is refused here with the CLI's words; the host checks the rest (copilot, a plain workspace, agents.headless.copilot).
-        var headless = options["headless"] is JsonValue hv && hv.TryGetValue<bool>(out var on) && on;
+        // Owner (Dec 14): headless as fleet launch --headless; unset, the host decides (headless by default where it can take it, Dec 15) and
+        // false is typed (--typed). Its ACP runtime applies only the model, so an asked-for headless with an effort or context (given or from a
+        // role) is refused here with the CLI's words; the host checks the rest (copilot, a plain workspace, agents.headless.copilot).
+        bool? headless = options["headless"] is JsonValue hv && hv.TryGetValue<bool>(out var on) ? on : null;
         var (effort, context) = role is null ? ((string?)options["effort"], (string?)options["context"]) : (role.Effort, role.Context);
-        if (headless && (effort is not null || context is not null))
+        if (headless == true && (effort is not null || context is not null))
         { throw new McpToolException("refused: headless takes no effort or context yet (its ACP runtime applies only the model); drop them, or pick a role entry without them", McpFailure.Refused); }
         // A machine pin is another device of this account: the host's grantless remote route, as fleet launch --target (G9c2).
         var data = new FleetLaunchInput(1, id, Guid.Empty, (string?)options["name"] ?? $"MCP {id:D}",
             (string?)options["workspace"] ?? "", (string)options["agent"]!, Target: machine, Model: role is null ? (string?)options["model"] : role.Model,
             LaunchProfile: (string?)options["profile"], Effort: effort, Context: context, Permissions: permissions, Prompt: prompt,
-            DisplayRole: role?.Kind, Headless: headless ? true : null, Resume: (string?)options["resume"],
+            DisplayRole: role?.Kind, Headless: headless, Resume: (string?)options["resume"], Replaces: (string?)options["replaces"],
             // A lead takes its seat on this host only: a pinned machine may predate seatRole and would refuse the whole launch.
             SeatRole: machine is null ? role?.Seat : null);
         var answer = new JsonObject { ["request"] = request, ["launch_request"] = id.ToString("D"), ["registered"] = false };
@@ -261,13 +262,13 @@ public static class McpTools
     // signs it as this session's credential, judges the target by the same-person rule (#5881) and audits it; every rule and code is the
     // host's. The common mapper preserves its evidence; MCP stays single-attempt so a caller timeout cannot leave a retry running.
     public static async Task<JsonObject> SendAsync(IMcpCalls host, string? machine, string? session, string text, CancellationToken ct = default,
-        string priority = "normal", string? reason = null, bool expectsReply = false, string? role = null)
+        string priority = "normal", string? reason = null, bool expectsReply = false, string? role = null, IReadOnlyList<string>? attachments = null)
     {
         // By role (R2, #6866) the target is the role's seat holder, resolved like an ID; the typed send checks the role.
         var byId = role is not null || machine is null || expectsReply || session!.Length != 29;
         using var error = new StringWriter();
-        var result = await SendCommands.ExecuteAsync(role is not null ? new(machine, null, null, text, priority, reason, expectsReply, Role: role)
-            : new(machine, byId ? null : session, byId ? session : null, text, priority, reason, expectsReply),
+        var result = await SendCommands.ExecuteAsync(role is not null ? new(machine, null, null, text, priority, reason, expectsReply, Role: role, Attachments: attachments)
+            : new(machine, byId ? null : session, byId ? session : null, text, priority, reason, expectsReply, Attachments: attachments),
             "", "default", null, CallAsync, error, ct: ct, retryBusy: false);
         var answer = JsonSerializer.SerializeToNode(result.Reply, ProtocolJson.Options)!.AsObject();
         answer["machine"] = machine;
