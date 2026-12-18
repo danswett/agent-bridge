@@ -76,12 +76,12 @@ public sealed partial class FleetListTests
         var offer = new FleetLaunchOffer(1, true, [new("copilot", ["gpt-6.1-sol"], ["high"], [])], [new("repo")]);
         var publisher = new FleetPublisher(source, Device, _ => "survival", new FixedTime(Started), sessionRole: (_, _) => SessionRoles.Lead,
             launchOffers: () => offer, displayRole: (_, _) => "builder", health: at => new MachineHealth(new("1.2.3", at), new("current", at)),
-            screen: (_, _) => new RosterScreenProof(true, true, Started));
+            screen: (_, _) => new RosterScreenProof(true, true, Started), replaces: (_, _) => "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0");
         var sent = new List<JsonElement>();
         Assert.True(await publisher.PublishAsync((r, _) => { sent.Add(r); return Task.CompletedTask; }, relaySupportsSessionId: true, relaySupportsEvidence: true,
             relaySupportsSessionRole: true, relaySupportsLaunchOffers: true, relaySupportsDisplayRole: true, relaySupportsHealth: true, relaySupportsLaneErrors: true,
             relaySupportsFieldObservedAt: true, relaySupportsLaneDelivery: true, relaySupportsAwaitingAnswer: true, relaySupportsModelContext: true,
-            relaySupportsDevBoxKeepAwake: true, relaySupportsScreenProof: true, relaySupportsSessionHealth: true, relaySupportsPages: true, relaySupportsWait: true, relaySupportsLaneHold: true, relaySupportsLastTool: true, relaySupportsTurn: true));
+            relaySupportsDevBoxKeepAwake: true, relaySupportsScreenProof: true, relaySupportsSessionHealth: true, relaySupportsPages: true, relaySupportsWait: true, relaySupportsLaneHold: true, relaySupportsLastTool: true, relaySupportsTurn: true, relaySupportsReplaces: true));
         var record = Assert.Single(sent);
         Assert.Null(RosterFields.Check(record, Device, out _, out _, out _));
 
