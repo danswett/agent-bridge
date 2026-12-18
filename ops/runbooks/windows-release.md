@@ -74,6 +74,14 @@ for validation and race handling.
    keeps the workflow its run started
    with, so its publish waits under the old concurrency, where the next to arrive replaces the
    one waiting, and can evict a newer run's waiting publish (docs/app-windows.md).
+   **Dispatching while a release is running** (`ci.yml` by hand: `critical-release`, or `release` `dev` or `train`):
+   the new run waits, shown as pending, until the running one ends; it isn't refused and nothing is cancelled. To get
+   a critical fix out first, cancel the running release (`gh run cancel <id> -R danswett/agent-bridge`) unless its
+   `publish` job has started; the waiting run starts at once and holds that commit too. Don't dispatch the same commit
+   twice: the second one waits, then stops in `plan` once the first has published it. A third arrival (a dispatch, or
+   a re-run of an older release run) replaces the one waiting. **An evicted release shows as cancelled with no jobs
+   run** (no job ever started, and no one cancelled it); nothing announces it, so check the run list after
+   dispatching beside others, and dispatch it again. A release that hangs holds every later one until it is cancelled.
 3. **Machines that installed it.** Installs never downgrade (owner's rule, #451), so the fix
    is a newer build. **Owner, at the machine** (guard #67: host management isn't done from
    agent sessions):
