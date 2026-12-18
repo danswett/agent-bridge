@@ -176,11 +176,17 @@ public sealed class WriterIntentTests : IDisposable
 
     static readonly Func<int, long, bool> Gone = (_, _) => false, Running = (_, _) => true;
 
+    // The dead thread's lock is kept referenced: were the GC to finalize it, its handle (the last one) would close and take the
+    // mutex's name with it, so the next writer would open a fresh, never-abandoned mutex (#8028).
+    readonly List<WriterIntent.PackageLock?> abandoned = [];
+
     void Abandon(WriterIntent intent)
     {
-        var dead = new Thread(() => intent.Lock(TimeSpan.FromSeconds(5)));
+        WriterIntent.PackageLock? held = null;
+        var dead = new Thread(() => held = intent.Lock(TimeSpan.FromSeconds(5)));
         dead.Start();
         dead.Join();
+        abandoned.Add(held);
     }
 
     [Fact]
