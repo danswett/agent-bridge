@@ -173,6 +173,9 @@ public sealed class SessionService
     // The Chief (#6860): a person's launch recorded the role agents.chiefRole names on this credential's own session, whose live process is a lead.
     internal bool IsChief(AgentCredential caller, string chiefRole) => launcher is { } l && l.LaunchRole(caller.Session) == chiefRole
         && l.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) == SessionRoles.Lead;
+    // A lead (FABLE-TURNS-REVIEW owner decision 2): a launch recorded a role on this credential's own session, whose live process is a lead.
+    internal bool IsLead(AgentCredential caller) => launcher is { } l && l.LaunchRole(caller.Session) is not null
+        && l.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) == SessionRoles.Lead;
     internal bool IsAgentLaunched(string session) => launcher?.IsAgentLaunched(session, source.ProcessOf(session)) == true;
     internal bool IsAgentLaunched(Fleet.Grants.StopTarget target) => launcher?.IsAgentLaunched(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
@@ -296,6 +299,9 @@ public sealed class SessionService
     public Func<SessionProcess, Task<ShowWindowResult>>? ShowSessionWindow { get; init; }
     // Owner P0 (Dec 14): a person's remote clear of a Copilot input box (SessionInputClear); null where the host cannot type.
     public Func<ClearInputRequest, Task<ClearInputResult>>? ClearInput { get; init; }
+    // Convert to headless (inbox-contract §7.6): null once the session's keeper loaded it, otherwise why not; null where this host
+    // cannot convert (not Windows).
+    public Func<string, Task<string?>>? ToHeadless { get; init; }
     // The person's inbox verbs (#5868) for a relay device a current person pin names (#5970, RemoteAuthorization);
     // null until the mailbox is activated (#5865), as on the pipe.
     internal Func<JsonElement, object>? Inbox { get; init; }
@@ -394,6 +400,13 @@ public sealed class SessionService
                 { throw new ArgumentException("session.input.clear needs a session id"); }
                 if (ClearInput is null) { return new ClearInputResult(ClearInputOutcome.Refused, "this host cannot clear input boxes"); }
                 return source.Get(clearRequest.Id) is null ? new ClearInputResult(ClearInputOutcome.Refused, "no such session") : await ClearInput(clearRequest);
+            case SessionHeadless.Op:
+                if (data.ValueKind != JsonValueKind.Object || data.Deserialize<ToHeadlessRequest>(ProtocolJson.Options) is not { Id: { Length: > 0 and <= 256 } } headlessRequest)
+                { throw new ArgumentException("session.to-headless needs a session id"); }
+                if (ToHeadless is null) { return new ToHeadlessResult(ToHeadlessOutcome.Refused, "this host cannot convert sessions to headless"); }
+                if (source.Get(headlessRequest.Id) is null) { return new ToHeadlessResult(ToHeadlessOutcome.Refused, "no such session"); }
+                return await ToHeadless(headlessRequest.Id) is { } notConverted
+                    ? new ToHeadlessResult(ToHeadlessOutcome.Refused, notConverted) : new ToHeadlessResult(ToHeadlessOutcome.Converted);
             case AgentSignIn.Start:
                 return SignInEntrypointApproved && SignIn is not null ? SignIn.Start(channel, data)
                     : new { outcome = "refused", reason = "agent sign-in is not enabled" };
@@ -906,6 +919,7 @@ public sealed class SessionService
         if (stops?.Available == true && Paused is not null) { offered.Add(Pauses.Capability); }
         if (ShowSessionWindow is not null) { offered.Add(SessionWindows.Capability); }
         if (ClearInput is not null) { offered.Add(SessionInput.Capability); }
+        if (ToHeadless is not null) { offered.Add(SessionHeadless.Capability); }
         // Web Push is for devices through the relay; an app on this machine has its own toasts.
         if (push is not null && channel is SecureChannel) { offered.Add(Capabilities.Push); }
         if (usage is not null) { offered.Add(UsageProtocol.Capability); }
