@@ -76,6 +76,22 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     readonly ConcurrentDictionary<string, (string Ring, DateTimeOffset Since)> clearSince = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, (string Ring, string Reason)> parkedBlockers = new(StringComparer.Ordinal);
 
+    internal Action<string>? Log { get; init; }
+
+    // Owner HOLD (Dec 13 12:50 PT): a covered, healthy, proven incarnation whose agent or system mail is still in the typed lane, because
+    // migration could not file it (the store full or below its disk floor), keeps it held, never typed; the next migration tries again.
+    // Asked only once Unproven found the reader proven, so the proof is not asked again: a last reader closing in between still holds
+    // the mail, and the next pass probes it (#7243 review). A session no probe can name is never probed, so its proof still decides.
+    internal DoorbellTarget? Filing(string session)
+    {
+        if (Current?.Invoke(session) is not { } target || Health != MailboxHealth.Healthy) { return null; }
+        var setting = mode(); var kind = agent(session);
+        return MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Format(new(0, 1, 1, 1, session)) is not null
+            // Only Copilot is probed (Unproven): an unproven Claude incarnation was not found proven there, so its proof is asked here
+            // and it keeps the typed route until its reader registers (#8149), never a hold no probe would end.
+            && (kind == AgentKind.Copilot && Doorbell.Probe(session) is not null || readers.Proven(target)) ? target : null;
+    }
+
     // Mailbox-default PR2 (section 5): the live bound incarnation of a session the setting covers, on a healthy mailbox, with no proven reader.
     internal DoorbellTarget? Unproven(string session)
     {
