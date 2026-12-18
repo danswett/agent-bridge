@@ -46,6 +46,8 @@ public interface ILogonTasks
     void Stop(string name);
     // Whether the task would run at sign-in: false when there is no such task or a person disabled it.
     bool IsEnabled(string name) => Exists(name);
+    // The task's definition as registered (its XML), or null when there is no such task or it cannot be read.
+    string? Xml(string name) => null;
 }
 
 // Starting and ending processes, behind an interface for the same reason.
@@ -1352,10 +1354,18 @@ public sealed partial class HostManager
         return null;
     }
 
-    // Restarting is stopping first, so a refused stop starts nothing either.
+    // Restarting is stopping first, so a refused stop starts nothing either. One refusal is not left at that (#8338): an
+    // older host that does not take this app for its own, after a slot switch, is moved through its sign-in task.
     public async Task RestartAsync(CancellationToken ct = default)
     {
-        await StopAsync(ct);
+        try { await StopAsync(ct); }
+        catch (HostRefusedException e) when (RefusedTheCaller(e.Message))
+        {
+            var (outcome, detail) = await HandOverAsync(e.Message, ct: ct);
+            if (outcome == SlotHandover.Done) { return; }
+            if (outcome is SlotHandover.NeedsYou or SlotHandover.HostDown) { throw new HostRefusedException(detail); }
+            throw;
+        }
         await StartAsync(ct);
     }
 
@@ -1692,6 +1702,16 @@ public sealed class WindowsLogonTasks : ILogonTasks
         try { task = Call(folder, "GetTask", name); }
         catch (Exception e) when (e is COMException or FileNotFoundException) { return false; }
         try { return Convert.ToBoolean(Invoke(task!, "Enabled", System.Reflection.BindingFlags.GetProperty, []), System.Globalization.CultureInfo.InvariantCulture); }
+        finally { Release(task); }
+    });
+
+    // IRegisteredTask.Xml: what the task runs, as Task Scheduler holds it now.
+    public string? Xml(string name) => Use(folder =>
+    {
+        object? task;
+        try { task = Call(folder, "GetTask", name); }
+        catch (Exception e) when (e is COMException or FileNotFoundException) { return null; }
+        try { return Invoke(task!, "Xml", System.Reflection.BindingFlags.GetProperty, []) as string; }
         finally { Release(task); }
     });
 

@@ -1,0 +1,103 @@
+using AgentBridge.Inbox.Contract;
+using AgentBridge.Inbox.Store;
+using Xunit;
+using S = AgentBridge.Inbox.Contract.ReceiptState;
+
+// §4 result retention and GC (B): final evidence is deleted only once acknowledged AND 24 h past settlement; dedup outlives it.
+public sealed partial class InboxStoreTests
+{
+    [Fact]
+    public void A_result_is_collected_only_once_acked_and_a_day_past_settlement_and_its_duplicate_stays_closed()
+    {
+        var (a, b) = (E(1), E(2));
+        var (ia, ib) = (a.Fields.OperationId, b.Fields.OperationId);
+        using (var s = Open())
+        {
+            s.Admit(a);
+            s.Admit(b);
+            Assert.Null(s.Transition(ia, 1, new Receipt(S.Queued).Move(S.Withdrawn)));
+            Assert.Null(s.Transition(ib, 1, new Receipt(S.Queued).Move(S.Withdrawn)));
+            Assert.True(s.AckOutcome(ib, b.Fingerprint, 2));
+            now += InboxStore.Retention - TimeSpan.FromSeconds(1);
+            Assert.Equal(0, s.Collect());
+            now += TimeSpan.FromSeconds(1);
+            Assert.Equal(1, s.Collect()); // b only: a's result is unacknowledged
+            Assert.Null(s.Outcome(ib));
+            Assert.Null(s.Sent(ib));
+            Assert.Empty(s.History(ib));
+            Assert.DoesNotContain(s.Outbox(0), o => o.Op == ib);
+            Assert.False(s.AckOutcome(ib, b.Fingerprint, 2)); // not retained: nothing to acknowledge, no operation created
+            Assert.Equal("sequence-closed", R(s, b));
+            Assert.Null(s.Outcome(ib));
+        }
+        now += TimeSpan.FromDays(3);
+        using (var s = Open())
+        {
+            Assert.Equal(0, s.Collect()); // an unacknowledged result outlives retention, through a restart
+            Assert.Equal((S.Withdrawn, 2L, false), (s.Outcome(ia)!.Value.Receipt.State, s.Outcome(ia)!.Value.Revision, s.Outcome(ia)!.Value.Acked));
+            Assert.Equal(S.Withdrawn, s.Admit(a).Receipt!.State);
+            Assert.False(s.AckOutcome(ia, new string('0', 64), 2));
+            Assert.Equal(0, s.Collect());
+            Assert.True(s.AckOutcome(ia, a.Fingerprint, 2)); // the lost ack, replayed
+            Assert.Equal(1, s.Collect());
+            Assert.Equal("sequence-closed", R(s, a));
+            Assert.Equal("ok", R(s, E(3)));
+            Assert.Equal(InboxStore.MetaPerOp, s.Usage().Metadata);
+            Assert.Single(s.Outbox(0));
+        }
+    }
+
+    [Fact]
+    public void A_live_or_young_acked_result_is_never_collected()
+    {
+        using var s = Open();
+        var (live, young) = (E(1), E(2));
+        s.Admit(live);
+        s.Admit(young);
+        now += TimeSpan.FromDays(2);
+        Assert.Null(s.Transition(young.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.Withdrawn)));
+        Assert.True(s.AckOutcome(young.Fields.OperationId, young.Fingerprint, 2));
+        now += InboxStore.Retention - TimeSpan.FromMinutes(1); // the live one was admitted days ago; the young one settled under a day ago
+        Assert.Equal(0, s.Collect());
+        Assert.Equal(S.Queued, s.Outcome(live.Fields.OperationId)!.Value.Receipt.State);
+        Assert.True(s.Outcome(young.Fields.OperationId)!.Value.Acked);
+    }
+
+    // Every GC transaction (each batch and each vacuum step) stays inside the maintenance WAL reservation in the worst layout: largest envelopes,
+    // every revision with the longest reason, written round-robin so each operation's history and outbox rows are spread across the pages every
+    // other operation wrote, and a third of the results left unacknowledged so the vacuum steps must move live pages. Measured per transaction
+    // with no checkpoint in between, so WAL growth is exactly the frames each wrote.
+    [Fact]
+    public void Every_gc_transaction_stays_inside_the_maintenance_wal_reservation_with_interleaved_rows()
+    {
+        var loose = StoreLimits.Default with { Wal = 1L << 30, WalBackpressure = 1L << 30, CheckpointAbove = 1L << 30, SessionBytes = 64L << 20 };
+        using var s = Open(limits: loose);
+        var (reason, k, n) = (new string('r', InboxStore.MaxReasonBytes), InboxStore.MaxEnvelopeBytes, 12 * InboxStore.GcBatch);
+        var ops = new List<Envelope>();
+        for (var i = 0; i < n; i++)
+        {
+            var e = E(i + 1, session: $"s{i % 4}");
+            while (R(s, e = Envelope.Create(e.Fields with { CorrelationId = new string('c', k) }, e.Origin)) is not "ok" and var why)
+            { Assert.Equal("field-too-long", why); k -= 8; }
+            ops.Add(e);
+        }
+        for (var revision = 1; revision < InboxStore.MaxRevisions; revision++)
+        {
+            var next = revision + 1 < InboxStore.MaxRevisions ? new Receipt(S.Queued, true, reason) : new Receipt(S.Processed, false, reason);
+            foreach (var e in ops) { Assert.Null(s.Transition(e.Fields.OperationId, revision, next)); }
+        }
+        for (var i = 0; i < n; i++) { if (i % 3 != 2) { Assert.True(s.AckOutcome(ops[i].Fields.OperationId, ops[i].Fingerprint, InboxStore.MaxRevisions)); } }
+        now += InboxStore.Retention;
+        s.Pragma("wal_checkpoint(TRUNCATE)");
+        var wal = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single() + "-wal";
+        var (last, steps) = (0L, new List<(string Point, long Bytes)>());
+        s.Fault = point => { var size = new FileInfo(wal).Length; steps.Add((point, size - last)); last = size; };
+        var collected = s.Collect();
+        s.Fault = null;
+        Assert.Equal(n - n / 3, collected);
+        Assert.Equal(collected / InboxStore.GcBatch, steps.Count(x => x.Point == "gc-batch"));
+        Assert.Contains(steps, x => x.Point == "gc-vacuum" && x.Bytes > 0);
+        Assert.All(steps, x => Assert.InRange(x.Bytes, 0, InboxStore.MaintenanceWal));
+        Assert.Equal((n / 3 * InboxStore.MetaPerOp, n / 3 * InboxStore.MaxRevisions), (s.Usage().Metadata, s.Outbox(0).Count));
+    }
+}
