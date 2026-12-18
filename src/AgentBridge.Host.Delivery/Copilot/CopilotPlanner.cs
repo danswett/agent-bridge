@@ -235,6 +235,54 @@ public static class CopilotPlanner
         return (new CopilotPlan(keys, null, [(field.Name, new Expected.Words(words))]), null);
     }
 
+    // #7947: the two sends into an open Other's box (CopilotFormScreen.OpenOther), once the walk above has opened it and the
+    // screen has been read again. Each is held to that read, in the worker's own attach, just before its first key:
+    //   the words, only while the Other label, the rules and the box row read as they did and the cursor stands at the box's
+    //     first cell, which is what proves the box empty (the placeholder alone cannot: #908);
+    //   Enter, only once the box row reads as exactly the words and the cursor stands straight after them.
+    // Refused before any key of them: a box not proved empty (a draft, a space, or no cursor read), and words that are not one
+    // row of known width in the box (so what is typed can be read back whole).
+    public static (KeySend? Send, string? Problem) OtherWords(CopilotFormScreen.OtherBox box, string words)
+    {
+        if (!box.Empty) { return (null, "something is already typed in Copilot's answer box at the machine, or it could not be shown to be empty; answer at the machine"); }
+        if (Typed(box, words) is not { } typed) { return (null, "this answer cannot be read back from Copilot's answer box (it is too long for one row, or holds characters of unknown width); answer at the machine"); }
+        return (new KeySend(typed, false, 0, OtherEchoMs, box.Held, [ScreenRowCheck.Cursor(box.Start)]), null);
+    }
+
+    public static KeySend? OtherSubmit(CopilotFormScreen.OtherBox box, string words) =>
+        Typed(box, words) is { } typed && box.After(typed) is { } caret
+            ? new KeySend("", true, ReplyEnterDelayMs, 0, [.. box.Held.Select(r => r.Row == box.Row ? new ScreenRow(r.Row, box.Holding(typed)) : r)], [ScreenRowCheck.Cursor(caret)])
+            : null;
+
+    // The words as they go into the box: control characters and line breaks as spaces, runs of spaces as one, the ends trimmed
+    // (Copilot trims what it is given), every character of a known width, and the caret left inside the row.
+    static string? Typed(CopilotFormScreen.OtherBox box, string words) =>
+        InjectableText.Flatten(InjectableText.Collapse(words)) is { Length: > 0 } typed && typed.All(OneCell) && box.After(typed) is { } caret && caret.Column < box.Start.Column + box.Width - 1
+            ? typed : null;
+
+    // One display cell, for certain, by where the character is and never by a table of widths: box.After counts with
+    // Composer.Cells, whose list of wide ranges is partial, and a wide character it misses counts as one, so the words were
+    // typed and only the Enter's check stopped it (the defect a review found in Claude's Other, #7986). Admitted: printable
+    // ASCII, and a letter, digit, mark of punctuation or symbol in a block that holds no East Asian Wide or Fullwidth
+    // character at all (Latin-1 and Latin Extended-A and -B, Greek, Cyrillic and its supplement, General Punctuation up to
+    // U+2027, the currency signs). Everything else is refused whatever its width. The same rule as ClaudeOther.OneCell; the
+    // two are to become one once both have landed.
+    static bool OneCell(char c)
+    {
+        if (c is >= ' ' and <= '~') { return true; }
+        if (c is not ((>= '¡' and <= 'ɏ') or (>= 'Ͱ' and <= 'Ͽ') or (>= 'Ѐ' and <= 'ԯ') or (>= '‐' and <= '‧') or (>= '₠' and <= '₿'))) { return false; }
+        return System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) is System.Globalization.UnicodeCategory.UppercaseLetter or System.Globalization.UnicodeCategory.LowercaseLetter
+            or System.Globalization.UnicodeCategory.TitlecaseLetter or System.Globalization.UnicodeCategory.OtherLetter or System.Globalization.UnicodeCategory.ModifierLetter
+            or System.Globalization.UnicodeCategory.DecimalDigitNumber or System.Globalization.UnicodeCategory.OtherNumber or System.Globalization.UnicodeCategory.DashPunctuation
+            or System.Globalization.UnicodeCategory.InitialQuotePunctuation or System.Globalization.UnicodeCategory.FinalQuotePunctuation or System.Globalization.UnicodeCategory.OtherPunctuation
+            or System.Globalization.UnicodeCategory.OpenPunctuation or System.Globalization.UnicodeCategory.ClosePunctuation or System.Globalization.UnicodeCategory.ConnectorPunctuation
+            or System.Globalization.UnicodeCategory.MathSymbol or System.Globalization.UnicodeCategory.CurrencySymbol or System.Globalization.UnicodeCategory.ModifierSymbol
+            or System.Globalization.UnicodeCategory.OtherSymbol;
+    }
+
+    // How long the box is given to draw the words before it is read back.
+    public const int OtherEchoMs = 240;
+
     // Whether the plan types words through a list's Other, which a live session takes in a box
     // drawn apart from the form (QuestionMapper; #510 review, Trust on 5c1d5147).
     public static bool ThroughOther(CopilotForm form, CopilotPlan plan) =>
