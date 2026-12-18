@@ -810,6 +810,32 @@ public sealed class CopilotAcpAdapterTests
     }
 
     [Fact]
+    public async Task A_failed_subagent_ends_its_background_work()
+    {
+        await Ready();
+        Subagent("subagent.started", "call-1");
+        Assert.Equal(1, await Background(1));
+        Subagent("subagent.failed", "call-1");
+        Assert.Equal(0, await Background(2));
+    }
+
+    [Fact]
+    public async Task A_subagent_dropped_at_capacity_keeps_background_work_open_until_the_session_is_idle()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", capacity: 1);
+        await Ready();
+        Subagent("subagent.started", "call-A");
+        Assert.Equal(1, await Background(1));
+        Subagent("subagent.started", "call-B", "agent-2"); // not tracked: the set is full
+        Subagent("subagent.completed", "call-A");
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start").AsTask().WaitAsync(HangGuard); // events are read in order: both above were seen
+        Assert.Equal(1, adapter.BackgroundWork); // B may still run
+        Runtime("session.idle");
+        Assert.Equal(0, await Background(1)); // the one-event log now holds only this background event
+    }
+
+    [Fact]
     public async Task A_closed_transport_leaves_no_background_work_behind()
     {
         await Ready();
