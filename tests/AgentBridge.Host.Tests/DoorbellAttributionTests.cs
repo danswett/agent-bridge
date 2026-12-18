@@ -94,4 +94,30 @@ public sealed class DoorbellAttributionTests
         composer.SubmitOwnPrefix(S, Ring, () => true);
         Assert.Equal(0, raised);
     }
+
+    // Owner (via APPUI R2): the label names the senders the pointer covers, newest first, distinct, whole names within the cap, "+K" after.
+    [Fact]
+    public void The_label_names_its_senders_newest_first_within_the_cap()
+    {
+        (string, long, long)? asked = null;
+        Func<string, long, long, IReadOnlyList<string?>> Of(params string?[] names) => (s, f, l) => { asked = (s, f, l); return names; };
+        Assert.Equal("SG Quality Lead", AttributedDoorbellComposer.Label(Ring, S, Of("SG Quality Lead")));
+        Assert.Equal((S, 1L, 3L), asked);
+        Assert.Equal("SG Quality Lead, LANE-CI R2", AttributedDoorbellComposer.Label(Ring, S, Of("SG Quality Lead", "LANE-CI R2", "SG Quality Lead")));
+        string a = new('a', 29), b = new('b', 29), c = new('c', 29);
+        Assert.Equal($"{a}, {b} +1", AttributedDoorbellComposer.Label(Ring, S, Of(a, b, c)));
+        Assert.Equal($"{new string('d', 60)} +2", AttributedDoorbellComposer.Label(Ring, S, Of(new string('d', 60), a, b)));
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(AttributedDoorbellComposer.Label(Ring, S, Of("é" + new string('e', 60), a))) <= Limits.UserMessageLabel);
+    }
+
+    // A sender with no name, a name too long for the cap, or a failing lookup reads the count; the probe stays the first read.
+    [Fact]
+    public void An_unnamed_sender_reads_the_count_and_the_probe_stays()
+    {
+        Assert.Equal("Mailbox (3 messages)", AttributedDoorbellComposer.Label(Ring, S, (_, _, _) => ["SG Quality Lead", null]));
+        Assert.Equal("Mailbox (3 messages)", AttributedDoorbellComposer.Label(Ring, S, (_, _, _) => [new string('x', 65)]));
+        Assert.Equal("Mailbox (3 messages)", AttributedDoorbellComposer.Label(Ring, S, (_, _, _) => []));
+        Assert.Equal("Mailbox (3 messages)", AttributedDoorbellComposer.Label(Ring, S, (_, _, _) => throw new InvalidOperationException()));
+        Assert.Equal("Mailbox (first read)", AttributedDoorbellComposer.Label(ProbeLine, S, (_, _, _) => ["SG Quality Lead"]));
+    }
 }
