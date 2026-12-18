@@ -26,6 +26,8 @@ public sealed class CardContext
     // 256 KiB (sessions.attach.blob). Null for this machine, whose pipe takes them.
     public IBlobStore? Blobs { get; init; }
     public string? BlobsFor { get; init; }
+    // The machine's key, which names what its host made for this device (sent-image thumbnails).
+    public string MachineKey { get; init; } = "";
     public Func<string, Task<Session?>>? FetchDetail { get; init; }
     // session.get { id, agent }: one delegate in full (Attribution.FetchDelegateAsync); null once
     // it has gone. Throws as the connection does.
@@ -123,6 +125,13 @@ public sealed partial class SessionCardViewModel : Observable
         result.Changed += OnStoredChanged;
         return result;
     }
+    // A sent image's thumbnail from the host (reference: "@<path>"); null when it cannot be asked.
+    public Task<SentThumbnail>? AskThumbnail(string reference) =>
+        ctx.Host is { State: LinkState.Connected } host && host.Can(ThumbnailProtocol.Capability)
+            ? SentThumbnailFetcher.Shared.FetchAsync(host, reference, ct => host.CallAsync<ThumbnailResult?>(ThumbnailProtocol.Op,
+                new ThumbnailRequest { Session = session.Id, Ref = reference }, TimeSpan.FromSeconds(15), ct))
+            : null;
+    public string HostKey => ctx.MachineKey;
     // Its delegates (ui.md §6.3): the strip, the Delegates tab, the inspector and the
     // conversation's one-line events.
     public DelegatesViewModel Delegates { get; }
