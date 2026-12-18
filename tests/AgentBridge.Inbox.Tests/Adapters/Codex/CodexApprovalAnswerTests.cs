@@ -18,7 +18,21 @@ public sealed class CodexApprovalAnswerTests
         readonly Channel<string> toClient = Channel.CreateUnbounded<string>(), fromClient = Channel.CreateUnbounded<string>();
         // While set, a write waits on it holding the client's line, so a later write waits behind it.
         public TaskCompletionSource? Hold;
-        public async ValueTask<string?> ReadLineAsync(CancellationToken ct) => await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
+        int said, asked;
+        public async ValueTask<string?> ReadLineAsync(CancellationToken ct)
+        {
+            Interlocked.Increment(ref asked);
+            return await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
+        }
+        // As CodexUserInputQuestionTests' server (#8376): one more ask than lines said means every line said has been handled.
+        public async Task Handled()
+        {
+            for (var until = DateTime.UtcNow + Within; Volatile.Read(ref asked) <= Volatile.Read(ref said); await Task.Delay(5))
+            {
+                if (DateTime.UtcNow > until) { throw new TimeoutException($"the client handled {Volatile.Read(ref asked) - 1} of the {Volatile.Read(ref said)} lines said"); }
+            }
+        }
+        public void Close() => toClient.Writer.Complete();
         public async ValueTask WriteLineAsync(string line, CancellationToken ct)
         {
             if (Hold is { } hold) { await hold.Task.WaitAsync(Within, ct); }
@@ -27,12 +41,12 @@ public sealed class CodexApprovalAnswerTests
         public async Task<string> NextLine() => await fromClient.Reader.ReadAsync().AsTask().WaitAsync(Within);
         public async Task<JsonElement> Next() => JsonDocument.Parse(await NextLine()).RootElement;
         public async Task<bool> Silent() { await Task.Delay(80); return !fromClient.Reader.TryPeek(out _); }
-        public void Say(string json) => toClient.Writer.TryWrite(json);
+        public void Say(string json) { Interlocked.Increment(ref said); toClient.Writer.TryWrite(json); }
         public void Reply(JsonElement request, string result) => Say($$"""{"id":{{request.GetProperty("id").GetInt64()}},"result":""" + result + "}");
     }
     static readonly TimeSpan Within = TimeSpan.FromSeconds(5);
     const string Run = "Run a command: needs the network", Change = "Change files";
-    const string Command = """{"threadId":"thr_1","turnId":"turn_1","itemId":"call_1","startedAtMs":1,"command":"git push","cwd":"C:\\work","reason":"needs the network","proposedExecpolicyAmendment":["git","push"]}""";
+    const string Command = """{"threadId":"thr_1","turnId":"turn_1","itemId":"call_1","startedAtMs":1,"command":"git push","cwd":"C:\\work","reason":"needs the network"}""";
     const string Patch = """{"threadId":"thr_1","turnId":"turn_1","itemId":"patch_1","startedAtMs":2}""";
     const string Size = """{"id":"size","header":"Size","question":"Which size?","options":[{"label":"Small","description":"Compact"},{"label":"Large","description":"Roomy"}]}""";
     readonly FakeServer server = new();
@@ -180,7 +194,7 @@ public sealed class CodexApprovalAnswerTests
         var waiting = adapter.AnswerAsync(question, late, default);                                // waits behind it
 
         Resolved(7);
-        await Task.Delay(100);   // read by the adapter while the Allow still waits
+        await server.Handled();   // read by the adapter while the Allow still waits
         server.Hold.SetResult();
 
         Assert.Equal(Outcome.Answered, (await held.WaitAsync(Within)).Outcome);
@@ -209,7 +223,7 @@ public sealed class CodexApprovalAnswerTests
         var waiting = adapter.AnswerAsync(question, late, default);                                // waits behind it
 
         server.Say("""{"method":"item/fileChange/patchUpdated","params":{"threadId":"thr_1","turnId":"turn_1","itemId":"patch_1","changes":[{"path":"b.txt","kind":{"type":"delete"},"diff":"gone"}]}}""");
-        await Task.Delay(100);   // read by the adapter while the answer still waits
+        await server.Handled();   // read by the adapter while the answer still waits
         server.Hold.SetResult();
 
         Assert.Equal(Outcome.Answered, (await held.WaitAsync(Within)).Outcome);
@@ -221,6 +235,34 @@ public sealed class CodexApprovalAnswerTests
         // A retry of the same operation shares that outcome and still writes nothing.
         Assert.Equal("stale:question-changed", (await adapter.AnswerAsync(question, late, default).WaitAsync(Within)).Reason);
         Assert.True(await server.Silent());
+    }
+
+    // Review of #8233 (P3): the turn ends, or the stream closes, while a claimed answer still waits for the line. Its request is the
+    // runtime's to settle, and its id may be used again by a later turn: nothing is written to it, neither decision.
+    [Theory]
+    [InlineData(false, "Allow")]
+    [InlineData(false, "Deny")]
+    [InlineData(true, "Allow")]
+    public async Task An_answer_still_waiting_to_be_written_when_its_turn_ends_or_the_stream_closes_is_not_written(bool closes, string answer)
+    {
+        var question = await Asked();
+        server.Say("""{"id":9,"method":"item/tool/requestUserInput","params":{"threadId":"thr_1","turnId":"turn_1","itemId":"item_9","questions":[""" + Size + "]}}");
+        var input = (await OpenWhen(2)).Single(q => q != question);
+        server.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = adapter.AnswerAsync(input, Env("""{"size":"Large"}""", input), default);      // holds the line
+        var late = Env(Said(Run, answer), question);
+        var waiting = adapter.AnswerAsync(question, late, default);                                // waits behind it
+
+        if (closes) { server.Close(); await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "unknown").AsTask().WaitAsync(Within); }
+        else { server.Say("""{"method":"turn/completed","params":{"threadId":"thr_1","turn":{"id":"turn_1","status":"interrupted"}}}"""); await server.Handled(); }
+        server.Hold.SetResult();
+
+        Assert.Equal(Outcome.Answered, (await held.WaitAsync(Within)).Outcome);   // already on the line when the turn ended
+        var result = await waiting.WaitAsync(Within);
+        Assert.Equal((Outcome.Stale, "stale:question-settled", true, S.RejectedStale), (result.Outcome, result.Reason, result.ProvenNoEffect, result.State));
+        Assert.Equal("""{"id":9,"result":{"answers":{"size":{"answers":["Large"]}}}}""", await server.NextLine());
+        Assert.True(await server.Silent());   // nothing for request 7
+        Assert.NotEqual(S.AnswerResolved, (await adapter.QueryOutcomeAsync(late.Fields.OperationId, default)).State);
     }
 
     // The same changes written again are not a change: the waiting Allow is for exactly what the person was shown, and goes out.
@@ -237,7 +279,7 @@ public sealed class CodexApprovalAnswerTests
         server.Say("""{"method":"item/fileChange/patchUpdated","params":{"threadId":"thr_1","turnId":"turn_1","itemId":"patch_1","changes":[{"path":"a.txt","kind":{"type":"add"},"diff":"new"}]}}""");
         // Another item's patch is not this one's either.
         server.Say("""{"method":"item/fileChange/patchUpdated","params":{"threadId":"thr_1","turnId":"turn_1","itemId":"patch_2","changes":[{"path":"c.txt","kind":{"type":"add"},"diff":"other"}]}}""");
-        await Task.Delay(100);
+        await server.Handled();
         server.Hold.SetResult();
 
         Assert.Equal(Outcome.Answered, (await held.WaitAsync(Within)).Outcome);

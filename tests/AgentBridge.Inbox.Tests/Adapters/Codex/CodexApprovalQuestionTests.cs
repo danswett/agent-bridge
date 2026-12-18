@@ -30,7 +30,7 @@ public sealed class CodexApprovalQuestionTests
     }
     static readonly TimeSpan Within = TimeSpan.FromSeconds(5);
     // Spaced and ordered as no serializer here would write it: what is carried is the server's own text, not a re-rendering.
-    const string Command = """{"threadId":"thr_1", "turnId":"turn_1","itemId":"call_1","startedAtMs":1765900000000,"command":"git  push --force","cwd":"C:\\work\\repo","reason":"needs the network","commandActions":[{"type":"unknown","command":"git  push --force"}],"proposedExecpolicyAmendment":["git","push"]}""";
+    const string Command = """{"threadId":"thr_1", "turnId":"turn_1","itemId":"call_1","startedAtMs":1765900000000,"command":"git  push --force","cwd":"C:\\work\\repo","reason":"needs the network","commandActions":[{"type":"unknown","command":"git  push --force"}],"proposedExecpolicyAmendment":null,"additionalPermissions":null}""";
     const string Changes = """[{"path":"C:\\work\\repo\\a.txt", "kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]""";
     const string Patch = """{"threadId":"thr_1","turnId":"turn_1","itemId":"patch_1","startedAtMs":1765900000001,"reason":null,"grantRoot":null}""";
     const string Size = """{"id":"size","header":"Size","question":"Which size?","options":[{"label":"Small","description":"Compact"},{"label":"Large","description":"Roomy"}]}""";
@@ -135,6 +135,12 @@ public sealed class CodexApprovalQuestionTests
         { "a managed checkpoint", "item/commandExecution/requestApproval", Command.Replace("\"reason\"", "\"kind\":\"humanCommand\",\"reason\"") },
         { "a kind that is not text", "item/commandExecution/requestApproval", Command.Replace("\"reason\"", "\"kind\":null,\"reason\"") },
         { "a managed-network prompt", "item/commandExecution/requestApproval", Command.Replace("\"reason\"", "\"networkApprovalContext\":{\"host\":\"example.com\",\"protocol\":\"https\"},\"reason\"") },
+        // Asking for more than this one call: any value but null, an empty one too (review of #8233). Allow writes a plain accept,
+        // and what accept means for a rule or a wider sandbox is Codex's to decide, not what "Run a command" showed a person.
+        { "a command proposing a rule for later calls", "item/commandExecution/requestApproval", Command.Replace("\"proposedExecpolicyAmendment\":null", "\"proposedExecpolicyAmendment\":[\"git\",\"push\"]") },
+        { "a command proposing an empty rule", "item/commandExecution/requestApproval", Command.Replace("\"proposedExecpolicyAmendment\":null", "\"proposedExecpolicyAmendment\":[]") },
+        { "a command asking for a wider sandbox", "item/commandExecution/requestApproval", Command.Replace("\"additionalPermissions\":null", "\"additionalPermissions\":{\"fileSystem\":{\"write\":[\"C:\\\\\"]}}") },
+        { "a command asking for empty permissions", "item/commandExecution/requestApproval", Command.Replace("\"additionalPermissions\":null", "\"additionalPermissions\":{}") },
         { "a file change for an item whose changes were never read", "item/fileChange/requestApproval", Patch.Replace("patch_1", "patch_2") },
         { "a file change asking for a root for the session", "item/fileChange/requestApproval", Patch.Replace("\"grantRoot\":null", "\"grantRoot\":\"C:\\\\work\"") },
         { "a file change for another thread", "item/fileChange/requestApproval", Patch.Replace("thr_1", "thr_other") },
@@ -153,6 +159,23 @@ public sealed class CodexApprovalQuestionTests
         Request("7", method, parameters);
         Assert.True((await Open()).Count == 0, what);
         Assert.True(await server.Silent(), what);
+    }
+
+    // Nothing else will ever say a turn is waiting on a request no one is shown: the event is what a host's notice is raised from.
+    [Theory]
+    [InlineData("\"proposedExecpolicyAmendment\":null", "\"proposedExecpolicyAmendment\":[\"git\",\"push\"]", true)]
+    [InlineData("\"additionalPermissions\":null", "\"additionalPermissions\":{\"network\":{\"enabled\":true}}", true)]
+    [InlineData("\"reason\"", "\"networkApprovalContext\":{\"host\":\"example.com\",\"protocol\":\"https\"},\"reason\"", true)]
+    [InlineData("thr_1", "thr_other", false)]   // not this thread's: nothing of ours waits
+    [InlineData("call_1", "call_2", false)]     // shown: its question says so
+    public async Task An_approval_of_this_turn_that_is_not_shown_says_so_in_one_event_and_one_that_is_shown_or_not_ours_does_not(string was, string now, bool said)
+    {
+        await InTurn();
+        AskCommand(parameters: Command.Replace(was, now));
+        AskInput();   // a question after it, so every event before this one has been raised
+        var events = await Events(now == "thr_other" ? 3 : 4);
+        Assert.Equal(said ? 1 : 0, events.Count(e => e.Kind == "approval-not-shown" && e.TurnId == "turn_1" && e.QuestionId is null && e.OperationId is null));
+        Assert.True(await server.Silent());
     }
 
     [Theory]
