@@ -224,7 +224,7 @@ static partial class MergeRuleCommand
     const string ChecksFields = """
             checkSuites(last: 80) { totalCount nodes {
               app { slug }
-              workflowRun { databaseId event workflow { name } file { path } }
+              workflowRun { databaseId event createdAt workflow { name } file { path } }
               status conclusion
               checkRuns(last: 60) { totalCount nodes { databaseId name status conclusion } }
             } }
@@ -289,6 +289,10 @@ static partial class MergeRuleCommand
         public bool CodexWaiver { get; init; }
         /// <summary>The AB_CI_RELEASE_TRAIN variable is "true" (main_green.train_may_omit); unset is off.</summary>
         public bool ReleaseTrain { get; init; }
+        /// <summary>The FRESHNESS_MAX_AGE_HOURS variable (default 24): the bound the freshness shadow says it would refuse over; never enforced.</summary>
+        public double FreshnessMaxAgeHours { get; init; } = 24;
+        /// <summary>The FRESHNESS_RULE variable is "shadow" (or "on"): log the freshness line. Unset, "off" or anything else: no line and no read of main's history.</summary>
+        public bool FreshnessShadow { get; init; }
         /// <summary>The time, for how long a main run has been unreadable.</summary>
         public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.UtcNow;
         /// <summary>Starts one run's job-list read. A test passes one that has finished before the walk looks at it (#4704).</summary>
@@ -497,6 +501,8 @@ static partial class MergeRuleCommand
             PostMerge = PostMergeJobs(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath))!, "catalog.yml"), output),
             // Case-insensitive, as ci.yml's vars.AB_CI_RELEASE_TRAIN == 'true' compares.
             ReleaseTrain = string.Equals((variable ?? Environment.GetEnvironmentVariable)("AB_CI_RELEASE_TRAIN"), "true", StringComparison.OrdinalIgnoreCase),
+            FreshnessMaxAgeHours = FreshnessMaxAge((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_MAX_AGE_HOURS")),
+            FreshnessShadow = FreshnessOn((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_RULE")),
         };
         var problems = 0;
 
@@ -771,6 +777,8 @@ static partial class MergeRuleCommand
                     output.WriteLine($"    reason: {MergeRule.Printable(reason)}");
                 foreach (var file in verdict.SensitiveFiles)
                     output.WriteLine($"    sensitive: {MergeRule.Printable(file)}");
+                if (session.FreshnessShadow)
+                    output.WriteLine($"    {FreshnessLine(session, pr, verdict.State)}");
                 rows.Add($"| #{pr.Number} | `{MergeRule.Short(pr.HeadSha)}` | {verdict.State} | {MergeRule.Cell(verdict.Description)} | {string.Join("<br>", verdict.Reasons.Select(r => MergeRule.Cell(MergeRule.Printable(r))))} | {MergeRule.Cell(action)} |");
             }
             if (judged.Count > 1)
@@ -875,6 +883,51 @@ static partial class MergeRuleCommand
 
     // By kind, not exact type: JsonDocument.Parse throws JsonReaderException, a JsonException
     // that an exact match missed, so a garbled answer crashed the run instead of failing closed.
+    const int FreshnessLookback = 100;
+
+    /// <summary>FRESHNESS_RULE: "shadow" logs the freshness line; "on" (enforcement, slice 2) logs it too. Default off.</summary>
+    internal static bool FreshnessOn(string? value) => value is "shadow" or "on";
+
+    /// <summary>FRESHNESS_MAX_AGE_HOURS: a finite positive number of hours, else 24.</summary>
+    internal static double FreshnessMaxAge(string? value) =>
+        double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var hours) && double.IsFinite(hours) && hours > 0 ? hours : 24;
+
+    /// <summary>
+    /// Freshness shadow (#8304 D3, Chief S54 09:40): how old the tested base is, in hours and in main commits, for every judgement.
+    /// Logged only; it never changes a verdict, and a read that fails says so. The base is approximated by the CI run's creation time
+    /// (a re-run keeps it), and commits behind counts main's commits since then (one read of main per evaluation).
+    /// The line carries the pull request, its head and the answer (verdict= or arm=), so the pass rates are one grep.
+    /// </summary>
+    internal static string FreshnessLine(PullRequestFacts pr, string answer, DateTimeOffset now, double maxAgeHours, Func<IReadOnlyList<DateTimeOffset>?> mainCommitTimes)
+    {
+        var who = string.Create(CultureInfo.InvariantCulture, $"freshness (shadow): pr={pr.Number} head={pr.HeadSha} {answer}");
+        if (pr.TestedRunId is not { } runId || pr.TestedAt is not { } testedAt)
+            return $"{who} run={(pr.TestedRunId?.ToString(CultureInfo.InvariantCulture) ?? "none")} unreadable (no CI pull_request run time)";
+        var hours = (now - testedAt).TotalHours;
+        string behind;
+        var times = mainCommitTimes();
+        if (times is null) { behind = "unreadable"; }
+        else
+        {
+            var count = times.Count(t => t > testedAt);
+            behind = count >= times.Count && times.Count >= FreshnessLookback ? $">={count}" : count.ToString(CultureInfo.InvariantCulture);
+        }
+        return string.Create(CultureInfo.InvariantCulture,
+            $"{who} run={runId} tested_at={testedAt.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ} hours={hours:0.0} commits_behind={behind} would_refuse={(hours > maxAgeHours ? "yes" : "no")} (over {maxAgeHours:0.#}h)");
+    }
+
+    static string FreshnessLine(Session session, PullRequestFacts pr, string verdict) => FreshnessLine(pr, $"verdict={verdict}", session.Now(), session.FreshnessMaxAgeHours, () =>
+    {
+        try
+        {
+            var commits = session.RestOnce($"repos/{session.Slug}/commits?sha={Uri.EscapeDataString(session.Config.Base)}&per_page={FreshnessLookback}", _ => true);
+            if (commits.ValueKind != JsonValueKind.Array) { return null; }
+            return commits.EnumerateArray().Select(c => DateTimeOffset.Parse(
+                c.GetProperty("commit").GetProperty("committer").GetProperty("date").GetString()!, CultureInfo.InvariantCulture)).ToList();
+        }
+        catch (Exception e) when (IsReadFailure(e) || e is ArgumentNullException or HttpRequestException) { return null; }
+    });
+
     static bool IsReadFailure(Exception e) => e is InvalidOperationException or JsonException or KeyNotFoundException or FormatException;
 
     /// <summary>
@@ -2019,6 +2072,8 @@ static partial class MergeRuleCommand
         var statuses = new List<StatusFact>();
         var checks = new List<CheckFact>();
         RunFact? run = null, codeScanning = null;
+        long? testedRunId = null;
+        DateTimeOffset? testedAt = null;
         var checksRead = false;
         var commits = pr.GetProperty("commits").GetProperty("nodes").EnumerateArray().ToList();
         // The last commit is the head, unless the head moved between GraphQL's reads; then judge
@@ -2037,7 +2092,7 @@ static partial class MergeRuleCommand
                     .ToList();
             checksRead = commit.TryGetProperty("checkSuites", out var suites);
             if (checksRead)
-                (run, codeScanning, checks) = ReadChecks(suites, config, arm64Waiver, postMerge);
+                (run, codeScanning, checks) = ReadChecks(suites, config, arm64Waiver, postMerge, out testedRunId, out testedAt);
             // Every other status counts like a check; merge-rule is this verdict, and the receipts
             // are judged on their own terms above.
             var receiptContexts = ReceiptContexts(config);
@@ -2066,6 +2121,8 @@ static partial class MergeRuleCommand
             Checks = checks,
             FullyRead = checksRead,
             LabelsComplete = !Truncated(pr.GetProperty("labels"), labels.Count),
+            TestedRunId = testedRunId,
+            TestedAt = testedAt,
         };
     }
 
@@ -2088,8 +2145,11 @@ static partial class MergeRuleCommand
     /// rule's own workflows are left out (they're running while it judges), and CodeQL's workflow
     /// and code scanning's check are read apart, for their own messages.
     /// </summary>
-    static (RunFact? CodeQlRun, RunFact? CodeQlCheck, List<CheckFact> Checks) ReadChecks(JsonElement connection, MergeRuleConfig config, bool arm64Waiver, IReadOnlySet<string>? postMerge)
+    static (RunFact? CodeQlRun, RunFact? CodeQlCheck, List<CheckFact> Checks) ReadChecks(JsonElement connection, MergeRuleConfig config, bool arm64Waiver, IReadOnlySet<string>? postMerge,
+        out long? testedRunId, out DateTimeOffset? testedAt)
     {
+        testedRunId = null;
+        testedAt = null;
         var suites = connection.GetProperty("nodes");
         RunFact? codeqlRun = null, codeqlCheck = null;
         long codeqlRunId = -1, codeqlCheckId = -1;
@@ -2145,6 +2205,15 @@ static partial class MergeRuleCommand
                 if (!otherApps.TryGetValue(key, out var current) || id > current.Id)
                     otherApps[key] = (id, Classify(name, cr));
             }
+        }
+        // Freshness (shadow): the CI pull_request run the verdict counts, and when it was created, which approximates the main its merge was built on.
+        if (latestRun.TryGetValue("CI", out var ci) && ci.Suite.GetProperty("workflowRun") is var ciRun
+            && ciRun.GetProperty("event").GetString() == "pull_request")
+        {
+            testedRunId = ci.Id;
+            if (ciRun.TryGetProperty("createdAt", out var created) && created.ValueKind == JsonValueKind.String
+                && DateTimeOffset.TryParse(created.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at))
+                testedAt = at;
         }
         var checks = new List<CheckFact>();
         if (Truncated(connection, suites.GetArrayLength()))

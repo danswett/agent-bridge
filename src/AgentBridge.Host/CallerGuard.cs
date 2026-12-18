@@ -45,7 +45,8 @@ public interface ICallerGuard
 // descends from nothing. What it stops is an agent following an instruction, or making a
 // mistake, through the obvious door: the agent-ha-bridge incident, not an attacker.
 public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string? appImage, IReadOnlyList<string>? agentNames = null, TimeProvider? time = null,
-    Func<IProtocolChannel, ProcessAncestry>? ancestryOf = null, string? hostImage = null, Func<PeerProcess?>? desktopShell = null) : ICallerGuard
+    Func<IProtocolChannel, ProcessAncestry>? ancestryOf = null, string? hostImage = null, Func<PeerProcess?>? desktopShell = null,
+    Func<string?>? activeApp = null) : ICallerGuard
 {
     // The desktop shell (GetShellWindow's process), for callers that require it (desktopShell).
     public static PeerProcess? DesktopShell()
@@ -80,8 +81,12 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
     ProcessAncestry Ancestry(IProtocolChannel channel) =>
         ancestryOf?.Invoke(channel) ?? (channel as LocalChannel)?.Peer?.Ancestry ?? ProcessAncestry.Unknown;
 
-    bool IsAppImage(string? image) => appImage is not null && image is not null
-        && string.Equals(Path.GetFullPath(image), Path.GetFullPath(appImage), StringComparison.OrdinalIgnoreCase);
+    // The app beside this host, or the app of the installation's active slot: after a slot switch the host runs on
+    // from the payload it started in while the app starts from the new slot (#8338).
+    bool IsAppImage(string? image) => image is not null && (Same(image, appImage) || (activeApp?.Invoke() is { } active && Same(image, active)));
+
+    static bool Same(string image, string? app) => app is not null
+        && string.Equals(Path.GetFullPath(image), Path.GetFullPath(app), StringComparison.OrdinalIgnoreCase);
 
     public Caller Classify(IProtocolChannel channel, bool fresh = false)
     {
