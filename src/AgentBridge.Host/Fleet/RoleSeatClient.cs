@@ -114,6 +114,23 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
         catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { return new("unavailable", roleId, null, 0); }
     }
 
+    public async Task<SeatList> ReadAllAsync(CancellationToken ct = default)
+    {
+        var read = await RequestAsync(id => new { t = "seat-read", id }, ct);
+        if (Error(read) is { } refused) { return new(refused, []); }
+        try
+        {
+            return new(null, read!.Value.GetProperty("seats").EnumerateArray().Select(s =>
+            {
+                var binding = s.GetProperty("binding");
+                var state = binding.GetProperty("state").GetString()!;
+                return new SeatView(s.GetProperty("roleId").GetString()!, s.GetProperty("roleClass").GetString()!, s.GetProperty("state").GetString()!,
+                    state, state == "active" ? binding.GetProperty("holderSessionId").GetString() : null);
+            }).ToList());
+        }
+        catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or NullReferenceException) { return new("unavailable", []); }
+    }
+
     // The session ended: its binding is removed (seat-end). Until the relay confirms it (or the binding is gone for good), the
     // binding is kept, no longer renewed, so calling EndAsync again retries the end rather than answering stale.
     public async Task<string?> EndAsync(string roleName, string sessionId, CancellationToken ct = default)

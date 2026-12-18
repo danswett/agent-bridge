@@ -17,7 +17,7 @@ import {
 import { checkAnswer } from '../../js/answers.js';
 import { checkReply } from '../../js/replies.js';
 import { checkHistoryRequest, readDelegateEvent, readHistoryResult, readPart, readPrompt, readStart, readTurn } from '../../js/history.js';
-import { checkLaunch, readLaunchOptions, readLaunchResult, readTrustQuestion, readTrustResult } from '../../js/launch.js';
+import { checkLaunch, readLaunchOptions, readLaunchOptionsChanged, readLaunchResult, readTrustQuestion, readTrustResult } from '../../js/launch.js';
 import { acceptOf, nowArgs, readBusy, readUpdateCommandResult, readUpdateState } from '../../js/update.js';
 import { readSignInDevices } from '../../js/signin-devices.js';
 import { readUsage } from '../../js/usage.js';
@@ -261,6 +261,7 @@ const READS = {
   },
   // The notice for a partial list is #95 S3's; until then the PWA does not read it.
   LaunchOptions: { read: readLaunchOptions, unread: ['resumableIncomplete'] },
+  LaunchOptionsChanged: { read: readLaunchOptionsChanged },
   LaunchAgent: { read: (j) => readLaunchOptions({ agents: [j] }).agents[0] ?? null },
   LaunchTuning: { read: (j) => readLaunchOptions({ agents: [{ id: 'copilot', label: 'Copilot', kind: 'copilot', defaults: j }] }).agents[0].defaults },
   LaunchWorkspace: { read: (j) => readLaunchOptions({ workspaces: [j] }).workspaces[0] ?? null },
@@ -563,6 +564,8 @@ const NOT_REPLAYED = {
   RelayMessageUnavailable: 'local typed relay result; no PWA typed relay client yet (#5566)',
   RelayMessageRefused: 'local typed relay result; no PWA typed relay client yet (#5566)',
   FleetFlagsRead: 'each host\'s fleet flags read, shown in the Windows app only; the PWA view is a follow-up (#6873)',
+  PausedList: 'the session.paused reply; the PWA has no relieve view yet',
+  PausedSession: 'part of PausedList; the PWA has no relieve view yet',
 };
 
 // ---- the replay ----

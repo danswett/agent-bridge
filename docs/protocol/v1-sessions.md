@@ -85,6 +85,7 @@ with the wrong type):
 | `Session` | `id`, `machine` | |
 | `PendingMessage` | `request` | `sender` |
 | `SessionLoad` ([v1-machine-load.md](v1-machine-load.md)) | `session` | |
+| `PausedSession` | `id` | |
 | `Subagent` | `id` | |
 | `ToolCall` | `id` | |
 | `Activity` | | `source`, `userMessageFrom` |
@@ -1222,10 +1223,10 @@ appear in the transcript; this field carries no file bytes or fetch authority.
 
 | `outcome` | Meaning | Typed? |
 |---|---|---|
-| `delivered` | On the typed path, the host typed the reply, and the agent's transcript then recorded a prompt from the person (not a subagent's, a scheduled one or any with another source) whose text is the reply as typed, whitespace runs aside, **with every attachment attached**. Each recorded prompt confirms one reply only. On the mailboxed path, the session's committed read confirms delivery | Yes for typed replies; no for mailboxed replies |
+| `delivered` | On the typed path, the host typed the reply, and the agent's transcript then recorded a prompt from the person (not a subagent's, a scheduled one or any with another source) whose text is the reply as typed, whitespace runs aside, **with every attachment attached**. A person's reply to Claude Code typed after words its input box already showed also counts when the prompt is exactly those words then the reply's, whitespace aside (Claude takes them as one prompt). Each recorded prompt confirms one reply only. On the mailboxed path, the session's committed read confirms delivery | Yes for typed replies; no for mailboxed replies |
 | `unconfirmed` | On the typed path, the host typed it but saw no such prompt: the agent recorded something else, or the reply without all its files, the session ended, or nothing came within the wait below. At stage `mailboxed`, the reply is filed but unread. Never automatically retried | Yes for typed replies; no for mailboxed replies |
 | `stale` | The session has ended, or its process has | No |
-| `busy` | An answer or another reply to this session is being typed | No |
+| `busy` | An answer or another reply to this session is being typed. A person's reply first waits up to 30 seconds for an agent's message being typed into the session, and no agent message starts while it waits | No |
 | `refused` | The host will not type it: an invalid reply (above), **a question or permission prompt pending in the session** (the words would answer it, and Enter accept it; answer it first, at the machine for one marked `answerAtMachine`), a transcript the host cannot read to rule that out, an attachment the host does not hold (expired, removed, sent by another device, still arriving, or gone with an earlier reply) or cannot hand over, an elevated or otherwise unreachable session, an agent or platform without delivery yet, or agent-ha-bridge active for this user | No |
 
 #### Reply stages
@@ -1523,18 +1524,20 @@ so every reply fits the 48 KiB message cap. Metadata is never carried over. Othe
 | outcome | meaning |
 |---|---|
 | `not-found` | any check above failed, the file is gone (past the 24-hour sweep) or does not decode. Never says which |
-| `too-large` | the picture would not fit in 32 KiB |
-| `busy` | the host is already making 4; ask again later |
+| `too-large` | the picture would not fit in 32 KiB, is over 32 megapixels, or was not made within 10 seconds (remembered, so it is not tried again) |
+| `busy` | the host is already making 4; ask again later. A decode past 10 seconds keeps its place until it ends |
 
 A malformed request (a bad session id, or a `ref` without `@` or too long) fails. A host
 keeps the last 64 pictures, keyed by file, size and time written.
 
-Only a Windows host offers it: the picture is made with the Windows Imaging Component, so it
-reads the formats the machine has codecs for (PNG, JPEG, GIF, BMP always; WebP or HEIC only
-with the system codec, else `not-found`). An image over 64 megapixels is `too-large` without
-being decoded. EXIF orientation is not applied, so a rotated phone photo shows as stored. The
+Only a Windows host offers it: the picture is made with the Windows Imaging Component, from the
+formats staging takes (PNG, JPEG, GIF always; WebP or HEIC only with the system codec, else
+`not-found`), preferring Microsoft's codecs; a file another codec claims is `not-found`. An image
+over 32 megapixels is `too-large` without being decoded. Transparent parts of a JPEG picture are
+white. EXIF orientation is not applied, so a rotated phone photo shows as stored. The
 file is checked again on the opened handle: a link of any kind (symbolic, junction or a second
-hard link) is `not-found`.
+hard link) is `not-found`, and so is a file whose real folder (as the open handle names it) is
+not the attachments folder, which is held open meanwhile and must not itself be a link.
 
 ### `session.stop`
 
@@ -1599,6 +1602,21 @@ From the moment it starts until the outcome, the session is upserted as `ending`
 holds it against answers and replies (`busy`), which share the per-session serialization.
 The terminal window or tab the agent ran in is left open: the person may have other work in
 it.
+
+### `session.pause` and `session.paused` (Relieve)
+
+`session.pause` frees a session's memory and keeps it resumable (ui.md 6.6.1 rule 7). Its
+request, outcomes, two-press rule, refusals and graceful `/exit` are exactly `session.stop`'s,
+and so is its audit row, whose action reads `session.stop`. Offered with the capability
+`sessions.pause`, to the app and persons, never to an agent's own session. It is refused
+when the host could not resume the session: no known agent, no working folder, or no process.
+On `ended`, the host also records the session as paused, in its own folder, so it survives
+a restart.
+
+`session.paused` (no `data`) lists them, newest first, at most 64:
+`{ "sessions": [{ "id", "agent", "title"?, "cwd"?, "pausedAt" }] }`. A session leaves the list
+as soon as it is live again. There is no resume op: resume is `session.launch` with `resume`
+set to the id, with that op's gate and audit.
 
 ### `session.window.show`
 

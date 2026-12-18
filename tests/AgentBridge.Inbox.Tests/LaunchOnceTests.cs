@@ -165,8 +165,44 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.Null(await Keeper(spawner.Spawned[0].Nonce).RegisterAsync()); // registers before the grace ends
         now += HeadlessLaunch.RegistrationGrace;
         Assert.Equal((0, 1), (await host.SweepAsync(), spawner.Spawned.Count));
+        Assert.Null(store!.LaunchRoom());
         for (var i = 1; i < InboxStore.MaxLaunches; i++) { Assert.Equal(LaunchStatus.Starting, (await host.LaunchAsync(Guid.NewGuid())).Status); }
+        // #7634: a caller reads the cap before it persists anything, as BeginLaunch then refuses.
+        Assert.Equal("backpressure: launches", store.LaunchRoom());
         Assert.Equal(new LaunchReply(LaunchStatus.Refused, "backpressure: launches"), await host.LaunchAsync(Guid.NewGuid()));
+    }
+
+    // Owner (Dec 15): a launch is never refused for the store's bookkeeping. At the cap the oldest finished row (a session released, or a
+    // given-up start) is pruned to make room; a row whose session the inbox still owns, or one still starting, is never pruned.
+    [Fact]
+    public async Task A_full_store_prunes_its_oldest_finished_row_and_refuses_only_when_every_row_is_live()
+    {
+        Restart();
+        var ids = new List<Guid>();
+        for (var i = 0; i < InboxStore.MaxLaunches; i++)
+        {
+            now += TimeSpan.FromSeconds(1);
+            ids.Add(Guid.NewGuid());
+            Assert.Equal(LaunchStatus.Starting, (await host.LaunchAsync(ids[^1])).Status);
+        }
+        string Named(int i, string keeper)
+        {
+            var session = Guid.NewGuid().ToString("D");
+            Assert.Null(store!.Register(ids[i], spawner.Spawned[i].Nonce, keeper));
+            Assert.Null(store.NameSession(ids[i], keeper, session));
+            return session;
+        }
+        Named(0, "keeper-a");                                                                      // oldest, still inbox-owned: live
+        Assert.Null(store!.SetOwner(Named(1, "keeper-b"), InputOwner.Inbox, InputOwner.Legacy));   // released: finished
+        Assert.True(store.GiveUpStarting(ids[2], spawner.Spawned[2].Nonce));                        // given up: finished
+        Assert.Null(store.LaunchRoom());
+        Assert.Equal(LaunchStatus.Starting, (await host.LaunchAsync(Guid.NewGuid())).Status);
+        Assert.Equal((true, false, true), (store.Launch(ids[0]) is not null, store.Launch(ids[1]) is not null, store.Launch(ids[2]) is not null));
+        Assert.Equal(LaunchStatus.Starting, (await host.LaunchAsync(Guid.NewGuid())).Status);
+        Assert.Null(store.Launch(ids[2]));
+        Assert.Equal("backpressure: launches", store.LaunchRoom());
+        Assert.Equal(new LaunchReply(LaunchStatus.Refused, "backpressure: launches"), await host.LaunchAsync(Guid.NewGuid()));
+        Assert.NotNull(store.Launch(ids[0]));
     }
 
     // A sweep that fails after a give-up commits resumes on the next call, and gives each row up once.
