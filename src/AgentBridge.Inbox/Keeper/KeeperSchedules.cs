@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Threading.Channels;
 using AgentBridge.Inbox.Store;
 
@@ -10,24 +11,107 @@ public sealed record ScheduleNotice(string Session, Guid Epoch, long RuntimeId, 
 // #8288 row 1 (N1b): writes the runtime's schedules to the keeper's ledger (InboxStore.Schedules.cs). Notices are queued (Post never blocks
 // the ACP reader that raises them) and written in order by RunAsync, on a store it opens on first use. A refused or failed write is said in
 // the keeper's log, never silent; it does not stop the next one.
+// N1c (§11.3): after a session/load, RearmAsync makes the ledger's schedules again in the new runtime, on the same loop and store. Each re-made
+// one is expected, once armed, by its prompt and shape (its interval, self-paced, or one-off), so the runtime's created notice for it moves
+// its row to the new incarnation instead of adding a second row, and one the user makes meanwhile with another shape is a row of its own.
 public sealed class KeeperSchedules
 {
-    readonly Channel<ScheduleNotice> pending = Channel.CreateUnbounded<ScheduleNotice>(new() { SingleReader = true });
+    sealed record Rearm(string Session, Guid Epoch, DateTimeOffset Now, Func<string, string?> Arm, TaskCompletionSource Done);
+    readonly Channel<object> pending = Channel.CreateUnbounded<object>(new() { SingleReader = true });
+    readonly Dictionary<(string Session, string Prompt, long Shape), Queue<Guid>> expected = []; // the loop's own
 
     public void Post(ScheduleNotice notice) => pending.Writer.TryWrite(notice);
 
+    // Re-arms the session's schedules from another incarnation: arm queues one keeper prompt ahead of any held mail (null, or why it could
+    // not). Completes once every prompt is queued (not written), or when the loop ends.
+    public Task RearmAsync(string session, Guid epoch, DateTimeOffset now, Func<string, string?> arm)
+    {
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!pending.Writer.TryWrite(new Rearm(session, epoch, now, arm, done))) { done.TrySetResult(); }
+        return done.Task;
+    }
+
     public static string? Apply(InboxStore store, ScheduleNotice n) => n.Fired ? store.ScheduleFired(n.Session, n.Epoch, n.RuntimeId, n.At)
         : store.RecordSchedule(n.Session, n.Epoch, n.RuntimeId, n.Prompt ?? "", n.IntervalMs, n.Recurring, n.At);
+
+    string? Correlated(InboxStore store, ScheduleNotice n)
+    {
+        if (!n.Fired && n.Prompt is { } prompt && expected.TryGetValue((n.Session, prompt, Shape(n.IntervalMs, n.Recurring)), out var rows))
+        {
+            var row = rows.Dequeue();
+            if (rows.Count == 0) { expected.Remove((n.Session, prompt, Shape(n.IntervalMs, n.Recurring))); }
+            if (store.Rearmed(row, n.Epoch, n.RuntimeId)) { return null; }
+        }
+        return Apply(store, n);
+    }
+
+    // The steps, in order, for each schedule not made in this incarnation. An overdue one gets one catch-up prompt, after its row is stamped
+    // (recurring) or deleted (one-off), so a crash between the two costs a fire and never doubles one. A recurring one is made again with its
+    // interval from now; a one-off is made again for the time it has left. A crash before the runtime's created notice is recorded leaves the
+    // row in its old incarnation, which the next load re-arms once more: the runtime that held the first one is gone with the keeper.
+    void Plan(InboxStore store, Rearm r, Action<string> log)
+    {
+        foreach (var s in store.Schedules(r.Session))
+        {
+            if (s.Epoch == r.Epoch) { continue; }
+            var due = s.IntervalMs is { } every ? (s.LastFiredAt ?? s.CreatedAt).AddMilliseconds(every) : (DateTimeOffset?)null;
+            var overdue = due <= r.Now;
+            if (overdue && !(s.Recurring ? store.ScheduleStamped(s.Id, r.Now) : store.DeleteSchedule(s.Id))) { continue; }
+            if (overdue && !Arm(r, s.Prompt, log)) { return; }
+            if (overdue && !s.Recurring) { continue; }
+            var text = s.SelfPaced ? $"/every {s.Prompt}" : s.Recurring ? $"/every {Span(s.IntervalMs!.Value)} {s.Prompt}"
+                : $"/after {Span((long)(due!.Value - r.Now).TotalMilliseconds)} {s.Prompt}";
+            if (!Arm(r, text, log)) { return; }
+            // Expected only once armed, so a refused one leaves nothing behind; its created notice still cannot come first, as notices are
+            // handled on this same loop after Plan returns.
+            var key = (r.Session, s.Prompt, Shape(s.SelfPaced ? null : Minutes(s.IntervalMs!.Value) * 60_000, s.Recurring));
+            if (!expected.TryGetValue(key, out var rows)) { expected[key] = rows = new(); }
+            rows.Enqueue(s.Id);
+        }
+    }
+
+    // A made schedule's shape: its interval when recurring (as re-armed, in whole minutes), 0 when self-paced, -1 for a one-off (whose
+    // interval is the time it had left).
+    static long Shape(long? intervalMs, bool recurring) => intervalMs is not { } every ? 0 : recurring ? every : -1;
+
+    static long Minutes(long ms) => Math.Max(1, (ms + 59_999) / 60_000);
+
+    static bool Arm(Rearm r, string text, Action<string> log)
+    {
+        if (r.Arm(text) is not { } refused) { return true; }
+        log($"keeper: schedules were not re-armed ({refused})");
+        return false;
+    }
+
+    // The runtime's duration form: whole minutes, rounded up (at least one), or hours when they divide evenly.
+    public static string Span(long ms)
+    {
+        var minutes = Minutes(ms);
+        return minutes % 60 == 0 ? (minutes / 60).ToString(CultureInfo.InvariantCulture) + "h" : minutes.ToString(CultureInfo.InvariantCulture) + "m";
+    }
 
     public async Task RunAsync(Func<InboxStore> open, Action<string> log, CancellationToken ct)
     {
         InboxStore? store = null;
         try
         {
-            await foreach (var n in pending.Reader.ReadAllAsync(ct))
+            await foreach (var item in pending.Reader.ReadAllAsync(ct))
             {
+                if (item is Rearm r)
+                {
+                    try { Plan(store ??= open(), r, log); }
+                    catch (Exception e) when (e is not OperationCanceledException)
+                    {
+                        log($"keeper: schedules were not re-armed ({e.GetType().Name})");
+                        store?.Dispose();
+                        store = null;
+                    }
+                    finally { r.Done.TrySetResult(); }
+                    continue;
+                }
+                var n = (ScheduleNotice)item;
                 string? refused;
-                try { refused = Apply(store ??= open(), n); }
+                try { refused = Correlated(store ??= open(), n); }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
                     // The next notice opens the store again rather than reusing one that failed.
@@ -39,6 +123,11 @@ public sealed class KeeperSchedules
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-        finally { store?.Dispose(); }
+        finally
+        {
+            store?.Dispose();
+            pending.Writer.TryComplete();
+            while (pending.Reader.TryRead(out var left)) { if (left is Rearm r) { r.Done.TrySetResult(); } }
+        }
     }
 }

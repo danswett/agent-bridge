@@ -48,7 +48,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public InboxPromptBody? Prompt = prompt;
         // The caller's withdrawal while held; released (never waited on, as its callback takes the gate) once the op leaves the FIFO.
         public CancellationTokenRegistration Withdrawal;
-        public bool Urgent;
+        public bool Urgent, Keeper; // Keeper: the keeper's own prompt (a schedule re-armed), never a receipt's
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
     }
@@ -196,6 +196,20 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         _ = PumpAsync();
         return op.Admission.Task;
+    }
+    // #8288 row 1 (N1c): the keeper's own prompt, a schedule re-armed after a load (KeeperSchedules.RearmAsync). It is queued ahead of any held
+    // mail, behind earlier keeper prompts, and is no receipt's: nothing queries or withdraws it. Null once queued, or why it was not.
+    public string? Arm(string text)
+    {
+        lock (gate)
+        {
+            if (lost || sessionId is null) { return lost ? "acp:transport-closed" : "acp:not-negotiated"; }
+            if (held.Count(o => o.Keeper) >= capacity) { return "backpressure:adapter-capacity"; }
+            var at = held.FindIndex(o => !o.Keeper);
+            held.Insert(at < 0 ? held.Count : at, new(Guid.NewGuid(), "keeper-arm", new InboxPromptBody(text, [])) { Keeper = true });
+        }
+        _ = PumpAsync();
+        return null;
     }
     // At most this much of a prompt's images goes inline, each at most InlineImageBytes (under common model image limits); the rest are linked.
     internal const long InlineImageBytes = 3 * 1024 * 1024, InlineBytes = 15 * 1024 * 1024;
@@ -545,12 +559,14 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         && v.TryGetInt64(out var n) && n > 0 ? n : null;
     static bool True(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
     // session.schedule_created {id, intervalMs?, prompt, recurring, selfPaced?} is a schedule made (/every, /after; a self-paced one has no
-    // interval). A fire is the user.message the runtime sends for it, its source "schedule-<id>". Anything else, or a malformed one, is not a schedule.
+    // interval, and is recurring even when the runtime omits the flag). A fire is the user.message the runtime sends for it, its source
+    // "schedule-<id>". Anything else, or a malformed one, is not a schedule.
     ScheduleNotice? ScheduleOf(string session, string? type, JsonElement data) => type switch
     {
         "session.schedule_created" when Long(data, "id") is { } id && Text(data, "prompt") is { Length: > 0 } prompt
             && (Long(data, "intervalMs") is not null || True(data, "selfPaced")) =>
-            new(session, RuntimeEpoch, id, false, prompt, True(data, "selfPaced") ? null : Long(data, "intervalMs"), True(data, "recurring"), Clock()),
+            new(session, RuntimeEpoch, id, false, prompt, True(data, "selfPaced") ? null : Long(data, "intervalMs"),
+                True(data, "recurring") || True(data, "selfPaced"), Clock()),
         "user.message" when Text(data, "source") is { } source && source.StartsWith("schedule-", StringComparison.Ordinal)
             && long.TryParse(source.AsSpan("schedule-".Length), NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id > 0 =>
             new(session, RuntimeEpoch, id, true, null, null, false, Clock()),
