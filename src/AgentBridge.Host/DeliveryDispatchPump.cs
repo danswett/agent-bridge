@@ -84,7 +84,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         {
             // A wake with nothing pending still keeps a due look (after a restart, say) without refreshing the console.
             // #6858: a session holding a lingering watch goes on to a flight instead, which reads that watch keyless.
-            if (lane.WakeAt(session) is { } at && !lane.Lingering(session))
+            if (lane.WakeAt(session) is { } at && !lane.Lingering(session) && !lane.Sighting(session))
             {
                 if (!Available() || !lane.Enabled()) { return; }
                 lock (run.Sync)
@@ -98,7 +98,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
                 return;
             }
             // The deadline can pass between the two reads: look at pending work once more before giving up.
-            if (!lane.HasPending(session) && !lane.Lingering(session)) { return; }
+            if (!lane.HasPending(session) && !lane.Lingering(session) && !lane.Sighting(session)) { return; }
         }
         if (!Available() || !lane.Enabled()) { return; }
         lock (run.Sync)
@@ -142,6 +142,8 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
                     // #6858: no console refresh and no key, only the lingering watches' transcript reads.
                     if (lane.Lingering(session) && lane.Resolve() is { Status: LaneStatus.Ready, Scheduler: { } watcher })
                     { await watcher.ObserveLingeringAsync(session); }
+                    // Chief S54: and a Submitted ring's sighting, read the same way inside its proof window.
+                    if (lane.Sighting(session) && lane.Resolve() is { Status: LaneStatus.Ready, Scheduler: { } sighter }) { sighter.ObserveSighting(session); }
                     drained = true; break;
                 }
                 lock (run.Sync) { slot.Dirty = false; }
@@ -150,8 +152,11 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
                 if (!Current(session, slot) || !Available() || !lane.Enabled()) { return; }
                 var result = await scheduler.DeliverNextAsync(session);
                 // Handed-off UUIDs are already removed and journaled; only later items may reach the next screen refresh.
-                var reason = scheduler.ReadDeferral(session)?.LaneError;
-                if (reason is not null && reason != slot.Deferral) log($"lane parked {session} reason={reason}; retry at safe point");
+                var deferral = scheduler.ReadDeferral(session);
+                var reason = deferral?.LaneError;
+                // Chief S54: a doorbell park names itself and its missing proof; a typed park's wire reason alone already says what it is.
+                var ring = deferral is { Reason: "doorbell-parked" } ? $" (doorbell ring not yet seen in the transcript, blocker={deferral.Blocker ?? "unknown"})" : "";
+                if (reason is not null && reason != slot.Deferral) log($"lane parked {session} reason={reason}{ring}; retry at safe point");
                 slot.Deferral = reason;
                 if (!Current(session, slot) || !Available()) { return; }
                 if (!lane.HasPending(session)) { drained = true; return; }

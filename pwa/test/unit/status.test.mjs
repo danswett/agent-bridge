@@ -40,6 +40,10 @@ test('lane parking shows an error and queued count until drained', () => {
   const asking = session({ status: 'waiting', question: { id: 'q' }, queueDeferral: { laneError: 'composer-unverified', pendingCount: 3 } });
   assert.equal(sessionStatus(asking).rule, 1);
   assert.match(sessionStatus(asking).text, /3 queued: lane-parked/);
+  // Chief S54: a doorbell park has no draft to clear.
+  const ringing = session({ queueDeferral: { reason: 'doorbell-parked', laneError: 'composer-unverified', pendingCount: 2 } });
+  assert.match(sessionStatus(ringing).text, /2 queued: held until the session takes its notification/);
+  assert.doesNotMatch(sessionStatus(ringing).text, /clear the input box|lane-parked/);
 });
 
 test('draft queue attention is additive and only for confirmed draft blocking', () => {

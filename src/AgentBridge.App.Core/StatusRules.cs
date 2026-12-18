@@ -71,8 +71,12 @@ public static class StatusRules
     public static StatusLine For(Session s)
     {
         var line = Pick(s);
-        if (s.QueueDeferral?.LaneError is not null)
-        { line = line with { Facts = [.. line.Facts, "Delivery lane parked; clear the input box at the machine"] }; }
+        if (s.QueueDeferral is { LaneError: not null } parked)
+        {
+            // Chief S54: a doorbell park has no draft to clear; it waits for the session to take its notification.
+            line = line with { Facts = [.. line.Facts, parked.Reason == "doorbell-parked" ? "Delivery held until the session takes its notification"
+                : "Delivery lane parked; clear the input box at the machine"] };
+        }
         else if (s.QueueDeferral is { Reason: "composerNotEmpty", DraftBlocked: true })
         { line = line with { Facts = [.. line.Facts, "Queue blocked by a draft in the input box"] }; }
         // Driven: the agent's tone, except over rules 10-12 (#800), which keep theirs (the PWA's too).

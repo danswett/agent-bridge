@@ -65,6 +65,10 @@ public sealed class SessionStatusTests(ITestOutputHelper output)
                 Assert.Equal([.. before.Facts, "Delivery lane parked; clear the input box at the machine"], shown.Facts);
                 Assert.Contains("Delivery lane parked", shown.Label(null, null));
                 Assert.Equal(shown.Text, Said(parked with { QueueDeferral = parked.QueueDeferral with { Reason = "busy", DraftBlocked = false } }).Text);
+                // Chief S54: a doorbell park has no draft to clear.
+                var held = Said(parked with { QueueDeferral = parked.QueueDeferral with { Reason = "doorbell-parked" } });
+                Assert.Equal([.. before.Facts, "Delivery held until the session takes its notification"], held.Facts);
+                Assert.DoesNotContain("clear the input box", held.Label(null, null));
             }
     }
 

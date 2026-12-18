@@ -41,8 +41,11 @@ export function queueSummary(s) {
   return `${q.pendingCount} queued${age}`;
 }
 
-const laneParkingAdvice = (s) => `(${s.queueDeferral.laneError}); clear the input box at the machine`;
-const laneParkingFact = (s) => `${queueSummary(s) ?? 'Queue'}: lane-parked ${laneParkingAdvice(s)}`;
+// A doorbell park has no draft to clear: it waits for the session to take its notification.
+const ringHeld = (s) => s.queueDeferral.reason === 'doorbell-parked';
+const laneParkingAdvice = (s) => ringHeld(s) ? 'held until the session takes its notification'
+  : `(${s.queueDeferral.laneError}); clear the input box at the machine`;
+const laneParkingFact = (s) => `${queueSummary(s) ?? 'Queue'}: ${ringHeld(s) ? '' : 'lane-parked '}${laneParkingAdvice(s)}`;
 
 export function statusWithoutQueue(s, words) {
   const queue = queueSummary(s);
