@@ -14,7 +14,7 @@ static class RunnerPoolPolicy
     // The App token survives until post-job revocation. Pin the entire job, not command-name fragments:
     // another action, script, environment or dependency could otherwise execute repository code beside it.
     const string Contract = """
-        if: "!(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '') && !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci)"
+        if: "!(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '') && !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && !(github.event_name == 'pull_request' && vars.AB_CI_PR_STATIC_SHARDS != '')"
         runs-on: ubuntu-latest
         timeout-minutes: 5
         permissions:
