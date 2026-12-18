@@ -321,7 +321,7 @@ question's `id`, and `to` this machine. Its `request` is the press: a repeat get
 outcome and types nothing.
 
 The local App on this machine answers at the machine: it does not need relay, pairing, `launch.remoteFolderTrust` or an approved device, and no device gains authority from it. Its pipe request is
-`{ "request": UUID, "question": id, "choice": "trust" | "quit" }`, without a signed command.
+`{ "request": UUID, "question": id, "choice": "trust" | "remember" | "quit" }`, without a signed command.
 Fresh App process ancestry, no agent/script credential, and an open local channel are required;
 CLI, agent, script and untraceable callers are refused. This authority is checked again before
 every key, including under the injector's typing slot. The same window, highlight, idempotency
