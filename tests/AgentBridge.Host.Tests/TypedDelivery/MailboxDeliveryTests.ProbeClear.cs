@@ -5,10 +5,10 @@ public sealed partial class MailboxDeliveryTests
 {
     // TypedDelivery contract, Chief S54 P0 (Dec 16, leads idle behind "submit deferred reason=composerNotEmpty idle=true"): a probe
     // cut short with nothing of ours to enter, or one whose Enter went but the CLI never took, sat in an idle box, and every typed
-    // delivery after it deferred on a box that was not empty. Its own words are cleared, with no Enter; probing then ends for the
-    // incarnation and the held mail is typed in the same pass. A clear that never reads empty is retried at most twice.
+    // delivery after it deferred on a box that was not empty. Its own words are cleared, with no Enter. Owner HOLD (Dec 13): the held
+    // mail is never typed; the cleared probe is tried again at the next Reprobe. A clear that never reads empty is retried at most twice.
     [Fact]
-    public async Task A_probe_cut_short_is_cleared_and_the_held_mail_is_typed_with_no_second_probe()
+    public async Task A_probe_cut_short_is_cleared_and_the_held_mail_stays_held_until_the_next_probe()
     {
         doors.Close(target); bound = _ => target;
         var rig = Open();
@@ -16,12 +16,15 @@ public sealed partial class MailboxDeliveryTests
         composer.RefuseEnter = true;
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         (composer.RefuseEnter, composer.Clears) = (false, true); // Proof false: nothing of ours to enter
-        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        await rig.Lane.DeliverNextAsync(S);
         Assert.Equal((1, 0, false), (composer.Wiped, composer.Entered, composer.Holding));
-        Assert.Contains("private words", Assert.Single(typed)); Assert.Single(composer.Typed);
+        Assert.Empty(typed); Assert.Single(composer.Typed);
         Offer(rig, "later words");
-        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
-        Assert.Equal(2, typed.Count); Assert.Single(composer.Typed); Assert.Equal(1, composer.Wiped);
+        await rig.Lane.DeliverNextAsync(S);
+        Assert.Empty(typed); Assert.Single(composer.Typed); Assert.Equal(1, composer.Wiped);
+        time.Advance(DeliveryLaneScheduler.Reprobe);
+        await rig.Lane.DeliverNextAsync(S);
+        Assert.Empty(typed); Assert.Equal(2, composer.Typed.Count);
     }
 
     [Theory, InlineData(true), InlineData(null)]
@@ -40,8 +43,39 @@ public sealed partial class MailboxDeliveryTests
             await rig.Lane.DeliverNextAsync(S);
             Assert.Equal(clears == true ? 1 : Math.Min(sweep, 2), composer.Wiped);
         }
-        Assert.Equal(clears == true ? 1 : 0, typed.Count);
+        Assert.Empty(typed); // Owner HOLD: a cleared probe never releases the held mail as typed
         Assert.Single(composer.Typed); Assert.Equal(0, composer.Entered);
+    }
+
+    // #7243 review P1: the hold's ten-minute wake must not suppress the two-minute recovery. Driven only as the dispatch pump drives
+    // the lane (a pass while HasPending, else the clock jumps to WakeAt), a probe left in an idle box is cleared after its window, and the
+    // next Reprobe probes fresh instead of an owed fresh probe shadowing the recovery forever.
+    [Fact]
+    public async Task A_probe_left_in_an_idle_box_is_recovered_at_its_window_under_the_pump_not_shadowed_by_the_next_probe()
+    {
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        (composer.Holding, composer.Clears) = (true, true); // its Enter went, but the CLI never took the line
+        var start = time.GetUtcNow();
+        await Pump(rig, TimeSpan.FromMinutes(3));
+        Assert.Equal((1, 0, 1), (composer.Wiped, composer.Entered, composer.Typed.Count));
+        await Pump(rig, DeliveryLaneScheduler.Reprobe);
+        Assert.Equal(2, composer.Typed.Count); Assert.Empty(typed); // probed again, never typed (owner HOLD)
+        Assert.True(time.GetUtcNow() - start < TimeSpan.FromMinutes(14));
+    }
+
+    // The dispatch pump's contract, without its timers: a pass while work is pending (retried on its backoff), else sleep until WakeAt.
+    async Task Pump(Rig rig, TimeSpan span)
+    {
+        var end = time.GetUtcNow() + span;
+        for (var pass = 0; pass < 2000 && time.GetUtcNow() < end; pass++)
+        {
+            if (rig.Lane.HasPending(S)) { await rig.Lane.DeliverNextAsync(S); time.Advance(TimeSpan.FromSeconds(2)); continue; }
+            var wake = rig.Lane.WakeAt(S) is { } at && at < end ? at : end;
+            time.Advance(wake > time.GetUtcNow() ? wake - time.GetUtcNow() : TimeSpan.FromSeconds(1));
+        }
     }
 
     [Fact]
