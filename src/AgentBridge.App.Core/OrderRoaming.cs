@@ -284,9 +284,13 @@ public sealed class OrderRoaming
         // Only the account's own order roams under it: never one kept for another account, nor this device's own (#759 W7).
         Draw(order.UseAccount(account));
         var mine = ++run;
+        // Every relay and storage step checks it is still this start's: one turned off, signed out or switched meanwhile
+        // publishes nothing and keeps no key (pwa/js/order-roam-wire.js #begin). The relay link follows the next account.
+        void Mine() { if (mine != Volatile.Read(ref run)) { throw new OperationCanceledException("stale"); } }
+        (records, var keep) = (new GuardedRecords(records, Mine), new GuardedStore(kept, Mine));
         starting = true;
         AccountKeyringPull got;
-        try { got = await new AccountKeyring(records, identity, account, kept).PullAsync(); }
+        try { got = await new AccountKeyring(records, identity, account, keep).PullAsync(); }
         catch (Exception e) when (e is not OutOfMemoryException) { got = new(AccountKeyringState.Unavailable, null, "keyring"); }
         if (mine != run) { return; }
         starting = false;
@@ -342,6 +346,19 @@ public sealed class OrderRoaming
         (starting, sync) = (false, null);
         pushTimer?.Dispose();
         pushTimer = null;
+    }
+
+    sealed class GuardedRecords(IAccountRecords records, Action mine) : IAccountRecords
+    {
+        public Task<RecordResult> GetAsync(string kind, string id) { mine(); return records.GetAsync(kind, id); }
+        public Task<RecordResult> PutAsync(string kind, string id, long expectedVersion, byte[] body) { mine(); return records.PutAsync(kind, id, expectedVersion, body); }
+    }
+
+    sealed class GuardedStore(IKeyValueStore store, Action mine) : IKeyValueStore
+    {
+        public Task<byte[]?> GetAsync(string key) { mine(); return store.GetAsync(key); }
+        public Task PutAsync(string key, byte[] value) { mine(); return store.PutAsync(key, value); }
+        public Task DeleteAsync(string key) { mine(); return store.DeleteAsync(key); }
     }
 
     async Task Stop()

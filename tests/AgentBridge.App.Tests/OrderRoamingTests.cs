@@ -18,10 +18,12 @@ public sealed class OrderRoamingTests
         public readonly Dictionary<string, (long Version, byte[] Body)> Rows = [];
         public int Calls, OrderPuts;
         public Func<RecordResult>? Answer;
-        public Task<RecordResult> GetAsync(string kind, string id)
+        public TaskCompletionSource? Hold;  // the next get waits for it
+        public async Task<RecordResult> GetAsync(string kind, string id)
         {
             Calls++;
-            return Task.FromResult(Answer?.Invoke() ?? (Rows.TryGetValue($"{kind}/{id}", out var r) ? new RecordResult(null, r.Version, r.Body) : new("not-found", 0, null)));
+            if (Hold is { } hold) { Hold = null; await hold.Task; }
+            return Answer?.Invoke() ?? (Rows.TryGetValue($"{kind}/{id}", out var r) ? new RecordResult(null, r.Version, r.Body) : new("not-found", 0, null));
         }
         public Task<RecordResult> PutAsync(string kind, string id, long expected, byte[] body)
         {
@@ -162,6 +164,24 @@ public sealed class OrderRoamingTests
         var (calls, puts) = (records.Calls, records.OrderPuts);
         time.Advance(TimeSpan.FromMinutes(1));
         Assert.Equal((false, false, calls, puts), (a.HoldsKey, a.Roaming.Running, records.Calls, records.OrderPuts));
+    }
+
+    // #8421: the relay link follows the next account, so a start still in flight when roaming ends must reach neither the
+    // relay nor the kept key (pwa/js/order-roam-wire.js #begin's guard).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_start_still_in_flight_when_roaming_ends_publishes_nothing_and_keeps_no_key(bool signOut)
+    {
+        var a = new Device(time);
+        a.Roaming.SetOptedIn([Account]);
+        var hold = records.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        a.Connect(records);
+        Assert.Equal(1, records.Calls);
+        if (signOut) { a.Roaming.SignedOut(); } else { a.Roaming.Connected(records, a.Identity, "67890"); }
+        hold.SetResult();
+        await Task.Delay(100);
+        Assert.Equal((1, 0, false), (records.Calls, records.Rows.Count, a.HoldsKey));
     }
 
     // #759 W7: signing in to another account on this profile never uploads the first one's order under it.
