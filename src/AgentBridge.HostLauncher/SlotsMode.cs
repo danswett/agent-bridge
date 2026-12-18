@@ -6,7 +6,8 @@ namespace AgentBridge.HostLauncher;
 // `agent-bridge-hostw slots on|off|status` (C6, docs/design/update-coordinator.md): Settings' "Install updates beside
 // running sessions" from a terminal. On and off are HostManager's own, so the preconditions are the switch's: the
 // person-only guard (LifecycleGuard), the install lock and no recorded update. Here, not in the host, because the
-// host does not carry App.Core; hostw does. Exit 0 done, 4 refused (as #67's host guard), 2 usage, 1 failed.
+// host does not carry App.Core; hostw does. Exit 0 done, 4 refused (as #67's host guard), 2 usage, 1 failed, 3 off
+// but a running host was not restarted onto current (hostw may not restart hosts: it moves at its next restart).
 internal static class SlotsMode
 {
     internal static bool Requested(string[] args) => args.Length > 0 && args[0] == "slots";
@@ -52,8 +53,10 @@ internal static class SlotsMode
                 case ["slots", "off"]:
                     var (restarted, notRestarted) = await manager.DeactivateSlotsAsync(guard).ConfigureAwait(false);
                     output.WriteLine($"slots: off. Updates replace the installed app again; {restarted} host(s) restarted onto current.");
-                    foreach (var why in notRestarted) { output.WriteLine($"not restarted, moves at its next restart: {why}"); }
-                    return 0;
+                    if (notRestarted.Count == 0) { return 0; }
+                    error.WriteLine($"slots: {notRestarted.Count} running host(s) were NOT restarted and still run from their slot until they restart (Restart in the app moves them now):");
+                    foreach (var why in notRestarted) { error.WriteLine($"  {why}"); }
+                    return 3;
                 default:
                     error.WriteLine("usage: agent-bridge-hostw slots on|off|status");
                     return 2;
@@ -64,7 +67,8 @@ internal static class SlotsMode
             error.WriteLine($"slots: refused: {e.Message}");
             return 4;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException
+            or System.Text.Json.JsonException)
         {
             error.WriteLine($"slots: failed: {e.Message}");
             return 1;
