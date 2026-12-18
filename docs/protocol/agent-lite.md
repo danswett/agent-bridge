@@ -116,7 +116,9 @@ reads the holder's full session ID from the relay's role seat store and finds it
 asks the seat again, so a seat that moves to another session, or is vacated, before delivery refuses `targetChanged`
 and sends nothing. A role with no holder, or a seat the host cannot read, refuses `noRoleHolder` before any send. A
 role never combines with `--session-id` or `--session`. MCP `send_to_agent_session` takes `role` in place of `session_id`
-the same way, and `sessions find --role <catalog role>` shows the holder. **The seat at the relay (R2b).** The send carries the seat it was
+the same way, and `sessions find --role <catalog role>` (or `--role-id`) shows the holder. `--role-id <seat ID>` (MCP `role_id`) names the
+seat itself by its canonical ID (lowercase UUID v4) and works the same way through `fleet.find { "roleId": "<seat ID>" }`,
+also refusing `noRoleHolder` if the answer holds any other seat; it never combines with `--role` or `--session-id`. **The seat at the relay (R2b).** The send carries the seat it was
 resolved through (`agent.send` `roleId` and `epoch`, from `fleet.find`'s `seat`, with the holder's full `sessionId`; the fresh re-check also needs the same
 epoch). On the relay route (`relayMessages.enabled`, a plain message to another host) the host keeps that seat beside the
 sealed capsule in its outbox (its own file, so an earlier host still reads the record and puts it without the seat), and puts it on `message-put` only to a relay that offers `roleSendV1`: the relay then queues
