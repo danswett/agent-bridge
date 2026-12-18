@@ -119,7 +119,10 @@ public sealed partial class HostManagerTests
         var refused = await Assert.ThrowsAsync<HostRefusedException>(() => m.RestartAsync());
 
         Assert.Contains(reason, refused.Message, StringComparison.Ordinal);
-        Assert.Contains($"schtasks /End /TN \"\\{m.TaskName}\"", refused.Message, StringComparison.Ordinal);
+        // By hand: the processes to end and the Start to press, which is what worked; never the task's end, which did not.
+        Assert.Contains($"move it by hand: in Task Manager end agent-bridge-host.exe (pid {OldHostPid}), then press Start in Settings", refused.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("schtasks", refused.Message, StringComparison.Ordinal);
+        Assert.Empty(processes.Killed);
         Assert.DoesNotContain("this connection is from", refused.Message, StringComparison.Ordinal);
         Assert.Empty(tasks.Ended);
         Assert.Empty(tasks.Ran);
@@ -213,12 +216,14 @@ public sealed partial class HostManagerTests
 
         Assert.Contains("the host is NOT running", refused.Message, StringComparison.Ordinal);
     }
-    // Ended once for a release: not again for the same host, nor within the hour for one that came back old under another
-    // pid, though the app has restarted since (the record is the profile's); and a second caller while one is under way
-    // is told so, not taken for a repeat.
+    // Dec 18, a third machine: the hand-over ended the task, the host was not in the task's chain and stayed, and the record
+    // of that one try then refused every retry for the release ("already handed over once"), so the host could only be moved
+    // by hand. A try that demonstrably did not stop the host (the same pid and start still running) is made again, as far as
+    // HandoverAttempts for a release, across the app's restarts (the record is the profile's), and the last refusal says what
+    // the tries came to. A second caller while one is under way is told so, not taken for a repeat.
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_host_is_ended_once_for_a_release_and_a_handover_under_way_is_not_begun_twice()
+    public async Task A_host_a_try_did_not_stop_is_tried_again_up_to_the_bound_and_a_handover_under_way_is_not_begun_twice()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var m = SlotInstall();
@@ -227,17 +232,132 @@ public sealed partial class HostManagerTests
         var first = m.HandOverAsync(CallerRefusal);
         await Wait.UntilAsync(() => tasks.Ended.Count == 1, "the task ended");
         var (during, busy) = await m.HandOverAsync(CallerRefusal);
-        Assert.Equal(SlotHandover.NeedsYou, (await first).Outcome);
+        var (outcome, said) = await first;
+        Assert.Equal(SlotHandover.NeedsYou, outcome);
+        Assert.Contains("Press Restart to try again", said, StringComparison.Ordinal);
         Assert.Equal(SlotHandover.NeedsYou, during);
         Assert.Contains("is being moved onto the new release now", busy, StringComparison.Ordinal);
 
-        var (again, why) = await SlotInstallAgain(m).HandOverAsync(CallerRefusal);
-        host.Status = host.Status with { ProcessId = 4343 };
-        var (other, _) = await SlotInstallAgain(m).HandOverAsync(CallerRefusal);
+        var (second, _) = await SlotInstallAgain(m).HandOverAsync(CallerRefusal);
+        var (third, last) = await SlotInstallAgain(m).HandOverAsync(CallerRefusal);
+        Assert.Equal(HostManager.HandoverAttempts, tasks.Ended.Count);
+        Assert.Equal((SlotHandover.NeedsYou, SlotHandover.NeedsYou), (second, third));
+        Assert.DoesNotContain("Press Restart to try again", last, StringComparison.Ordinal);
 
-        Assert.Equal((SlotHandover.NeedsYou, SlotHandover.NeedsYou), (again, other));
-        Assert.Contains("already handed over once", why, StringComparison.Ordinal);
-        Assert.Single(tasks.Ended);
+        var (fourth, why) = await SlotInstallAgain(m).HandOverAsync(CallerRefusal);
+        Assert.Equal(SlotHandover.NeedsYou, fourth);
+        Assert.Contains($"it was tried {HostManager.HandoverAttempts} times for this release and that did not move it (the last: the host (pid {OldHostPid}) was still running after its sign-in task was ended", why, StringComparison.Ordinal);
+        Assert.Equal(HostManager.HandoverAttempts, tasks.Ended.Count);
+        Assert.Empty(processes.Killed);
+    }
+
+    // What is on the machines that were stuck: a record in the old form, of the one try that did not stop the host. It counts
+    // as one try, so the same host is tried again. A host that was stopped and came back old under another pid is the case
+    // the record was for: not ended again within the hour, whatever the form.
+    [Theory]
+    [InlineData("same-host", true)]
+    [InlineData("came-back-old", false)]
+    [Trait("Category", "Network")]
+    public async Task A_record_from_before_this_change_lets_the_same_host_be_tried_again_and_still_holds_back_one_that_came_back_old(string recorded, bool tries)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var m = SlotInstall();
+        tasks.OnStop = null;
+        Directory.CreateDirectory(m.Layout.ProfileFolder);
+        File.WriteAllText(Path.Combine(m.Layout.ProfileFolder, "slot-handover.txt"),
+            $"0.1.15178|{(recorded == "same-host" ? OldHostPid : 4343)}|{host.Status.StartedAt.UtcTicks}|{DateTimeOffset.UtcNow.UtcTicks}");
+
+        var (outcome, why) = await m.HandOverAsync(CallerRefusal);
+
+        Assert.Equal(SlotHandover.NeedsYou, outcome);
+        Assert.Equal(tries ? 1 : 0, tasks.Ended.Count);
+        Assert.Equal(!tries, why.Contains("already handed over once for this release, and the host came back on the older release", StringComparison.Ordinal));
+        if (tries) { Assert.StartsWith("0.1.15178|4242|", File.ReadAllText(Path.Combine(m.Layout.ProfileFolder, "slot-handover.txt")), StringComparison.Ordinal); Assert.Contains("|2|the host (pid 4242) was still running", File.ReadAllText(Path.Combine(m.Layout.ProfileFolder, "slot-handover.txt")), StringComparison.Ordinal); }
+    }
+
+    // Dec 18: the host had been started by the app, not by the task, so ending the task ended nothing. Its launcher is the
+    // one on this profile's record, whoever started it; ending that ends the host in its job, and the host is then started.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_host_the_task_did_not_start_is_ended_through_the_launcher_on_its_profiles_record_and_moved()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var m = SlotInstall();
+        var ends = tasks.OnStop!;
+        tasks.OnStop = null;
+        using var record = new AgentBridge.HostLauncher.LauncherFiles(m.Layout.ProfileFolder, _ => { });
+        Assert.True(record.HoldRecord(77, Make.T0.UtcDateTime));
+        processes.Others.Add((77, Make.T0.UtcTicks));
+        processes.Alive.Add(77);
+        processes.OnKill = pid => { if (pid == 77) { ends(); } };
+
+        var (outcome, detail) = await m.HandOverAsync(CallerRefusal);
+
+        Assert.Equal((SlotHandover.Done, "the host was moved onto 0.1.15178"), (outcome, detail));
+        Assert.Equal([77], processes.Killed);
+        Assert.Equal([m.TaskName], tasks.Ran);
+        Assert.Contains(handoverLog, l => l.Contains($"the host (pid {OldHostPid}) outlived its sign-in task's end", StringComparison.Ordinal) && l.Contains("(pid 77)", StringComparison.Ordinal));
+        Assert.Contains("|1|the host was stopped (its sign-in task was ended, its launcher (pid 77) was ended)", File.ReadAllText(Path.Combine(m.Layout.ProfileFolder, "slot-handover.txt")), StringComparison.Ordinal);
+    }
+
+    // No task run and no launcher on record holds it: the host process itself is ended, but only as the very process that
+    // was checked. Its program file is already tied to this installation and its release (Unmet); here its own command line
+    // must say it serves THIS profile, and it is taken on by pid and start time, so a pid since given to another process,
+    // another profile's host, or one that cannot be read, is never ended. What was not ended is said, with its pid.
+    [Theory]
+    [InlineData("this-profile", true, "")]
+    [InlineData("other-profile", false, "the host itself was not ended (its command line could not be confirmed as this profile's host (serve --profile test))")]
+    [InlineData("quoted", false, "its command line could not be confirmed as this profile's host")]
+    [InlineData("unreadable", false, "its command line could not be confirmed as this profile's host")]
+    [InlineData("pid-reused", false, "the host itself was not ended (it could not be held by its pid and start time)")]
+    [Trait("Category", "Network")]
+    public async Task A_host_with_no_launcher_is_ended_itself_only_when_it_is_confirmed_as_this_profiles(string process, bool ended, string reason)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var m = SlotInstall();
+        var ends = tasks.OnStop!;
+        tasks.OnStop = null;
+        var image = Path.Combine(app, "install", "current", "agent-bridge-host.exe");
+        m.HostProcessOf = pid => (process switch
+        {
+            "other-profile" => $"\"{image}\" serve --profile other",
+            "quoted" => $"\"{image}\" serve --profile \"test\"",
+            "unreadable" => null,
+            _ => $"\"{image}\" serve --profile test",
+        }, Make.T0);
+        if (process != "pid-reused") { processes.Others.Add((OldHostPid, Make.T0.UtcTicks)); }
+        processes.OnKill = pid => { if (pid == OldHostPid) { ends(); } };
+
+        var (outcome, detail) = await m.HandOverAsync(CallerRefusal);
+
+        Assert.Equal(ended ? SlotHandover.Done : SlotHandover.NeedsYou, outcome);
+        Assert.Equal(ended ? [OldHostPid] : Array.Empty<int>(), processes.Killed);
+        Assert.Equal(!ended, processes.IsRunning(OldHostPid));
+        if (ended) { Assert.Contains(handoverLog, l => l.Contains($"ended the host process itself (pid {OldHostPid})", StringComparison.Ordinal)); return; }
+        Assert.Contains(reason, detail, StringComparison.Ordinal);
+        Assert.Contains($"the host (pid {OldHostPid}) was still running", detail, StringComparison.Ordinal);
+        Assert.Contains($"in Task Manager end agent-bridge-host.exe (pid {OldHostPid}), then press Start in Settings", detail, StringComparison.Ordinal);
+    }
+
+    // A host that survives even its own end (it could not be opened, say) is said to be still running, with every step that
+    // was taken and the pid; the app never says it moved it.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_host_that_survives_every_step_is_said_to_be_still_running_with_what_was_tried()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var m = SlotInstall();
+        tasks.OnStop = null;
+        m.HostProcessOf = _ => ($"\"{Path.Combine(app, "install", "current", "agent-bridge-host.exe")}\" serve --profile test", Make.T0);
+        processes.Others.Add((OldHostPid, Make.T0.UtcTicks));
+        processes.OnKill = pid => processes.Alive.Add(pid);
+
+        var (outcome, detail) = await m.HandOverAsync(CallerRefusal);
+
+        Assert.Equal(SlotHandover.NeedsYou, outcome);
+        Assert.Contains($"the host (pid {OldHostPid}) was still running 1 s after its sign-in task was ended, then the host (pid {OldHostPid}) was ended itself", detail, StringComparison.Ordinal);
+        Assert.Contains("Press Restart to try again", detail, StringComparison.Ordinal);
+        Assert.Empty(tasks.Ran);
     }
     HostManager SlotInstallAgain(HostManager first)
     {

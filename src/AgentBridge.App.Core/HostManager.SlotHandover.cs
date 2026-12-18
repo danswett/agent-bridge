@@ -19,6 +19,12 @@ public enum SlotHandover { NotThisCase, Done, NeedsYou, HostDown }
 // Nothing here is new power: the task is the person's own, and any program of theirs could end and run it. It is not a
 // way round the host's guard against agents (design.md invariant 13) either: only the installed app, running from the
 // installation's active slot, does it, and only for a host older than itself that runs from the same installation.
+// Dec 18, a third machine: the host had not been started by the task, so the task's end reached nothing, the one recorded try
+// refused every retry, and the lines to run by hand were the same thing. Now the launcher on the profile's record is ended
+// when the task's end leaves the host running, then the host itself, each as the very process checked. The same judgement
+// holds: ending a process of one's own is the person's right under Windows, which the host's guard never limited (that guard
+// is on what the host does when asked over its pipe). No pipe, op or command reaches this: it runs in the installed app's
+// own process, on a person's Restart or the app's heal, so anything that could make it run could already end the host.
 public sealed partial class HostManager
 {
     public Func<string?> AppImage { get; set; } = () => Environment.ProcessPath;
@@ -71,32 +77,81 @@ public sealed partial class HostManager
         if (Interlocked.Exchange(ref handingOver, 1) == 1) { return (SlotHandover.NeedsYou, "the host is being moved onto the new release now; try again in a moment"); }
         var run = $"schtasks /Run /TN \"\\{TaskName}\"";
         (SlotHandover, string) Said(SlotHandover outcome, string detail) { Log($"slot handover: {(outcome == SlotHandover.Done ? "" : "needs you: ")}{detail}"); return (outcome, detail); }
-        (SlotHandover, string) Needs(string why) => Said(SlotHandover.NeedsYou, $"the host is on an older release ({was.Version}) that does not accept this app ({app}), "
-            + $"and it was not moved onto the new release: {why}. To move it by hand, run: schtasks /End /TN \"\\{TaskName}\"   then: {run}   (sessions keep running)");
+        // By hand, the steps that worked on Dec 18: ending the task did nothing for a host the task had not started, so the processes are named.
+        // again: an attempt was made, did not stop the host, and another is allowed.
+        (SlotHandover, string) Needs(string why, bool again = false) => Said(SlotHandover.NeedsYou, $"the host is on an older release ({was.Version}) that does not accept this app ({app}), "
+            + $"and it was not moved onto the new release: {why}. {(again ? "Press Restart to try again, or to" : "To")} move it by hand: in Task Manager end "
+            + $"{(Looks(() => CurrentLauncher() is not null) ? $"agent-bridge-hostw.exe (pid {CurrentLauncher()}) and " : "")}agent-bridge-host.exe (pid {was.ProcessId}), then press Start in Settings (sessions keep running)");
         try
         {
             Log($"slot handover: the host (pid {was.ProcessId}, {was.Version}) refused this app, which runs {app}: {refusal}");
             if (Unmet(was, app) is { } unmet) { return Needs(unmet); }
             // Remembered across the app's restarts, and only against another END: starting a host that is down is never held by it.
             var at = Time.GetUtcNow();
-            if (Looks(() => File.ReadAllText(HandoverRecord).Split('|') is [var a, var pid, var started, var when] && a == app
-                && (pid == $"{was.ProcessId}" && started == $"{was.StartedAt.UtcTicks}" || at - new DateTimeOffset(long.Parse(when), TimeSpan.Zero) < HandoverAgain)))
+            var tried = 0;
+            if (ReadHandover() is { } prior && prior.App == app)
             {
-                return Needs("it was already handed over once for this release, and that did not move it");
+                var same = prior.Pid == was.ProcessId && prior.Started == was.StartedAt.UtcTicks;
+                // Bounded for a release, whatever came of each try, and said with what the last one came to.
+                if (prior.Attempts >= HandoverAttempts) { return Needs($"it was tried {prior.Attempts} times for this release and that did not move it (the last: {prior.Outcome})"); }
+                // A host that came back old under another pid was stopped and started: ending it again would loop. The same host
+                // still running is the other case (Dec 18): the try demonstrably did not stop it, so it is tried again, as far as the bound.
+                if (!same && at - prior.When < HandoverAgain) { return Needs("it was already handed over once for this release, and the host came back on the older release"); }
+                tried = prior.Attempts;
             }
-            Directory.CreateDirectory(layout.ProfileFolder);
-            File.WriteAllText(HandoverRecord, $"{app}|{was.ProcessId}|{was.StartedAt.UtcTicks}|{at.UtcTicks}");
+            void Record(string outcome) => Looks(() =>
+            {
+                Directory.CreateDirectory(layout.ProfileFolder);
+                File.WriteAllText(HandoverRecord, $"{app}|{was.ProcessId}|{was.StartedAt.UtcTicks}|{at.UtcTicks}|{tried + 1}|{outcome}");
+                return true;
+            });
+            Record("interrupted before the host was seen to stop");
             var before = Looked(Keepers);
             var began = Time.GetTimestamp();
             var stopsBefore = Stops;
-            tasks.Stop(TaskName);
-            Log($"slot handover: ended the sign-in task {TaskName}");
-            var deadline = Time.GetUtcNow() + StopTimeout;
-            while (processes.IsRunning(was.ProcessId) || tasks.IsRunning(TaskName))
+            // The task first, as before; then what the task's end does not reach. A host started by the app, or by anything
+            // but the task, is not in the task's job: its launcher is the one on this profile's record (whoever started it),
+            // and ending that ends the host in its job. Last, the host itself, only as the very process the checks were made of.
+            var did = new List<string>();
+            async Task<bool> GoneAsync()
             {
-                if (Time.GetUtcNow() > deadline) { return Needs($"the host (pid {was.ProcessId}) was still running {StopTimeout.TotalSeconds:0} s after its sign-in task was ended"); }
-                await Task.Delay(Poll, ct);
+                var deadline = Time.GetUtcNow() + StopTimeout;
+                while (processes.IsRunning(was.ProcessId) || tasks.IsRunning(TaskName))
+                {
+                    if (Time.GetUtcNow() > deadline) { return false; }
+                    await Task.Delay(Poll, ct);
+                }
+                return true;
             }
+            tasks.Stop(TaskName);
+            did.Add("its sign-in task was ended");
+            Log($"slot handover: ended the sign-in task {TaskName}");
+            var gone = await GoneAsync();
+            if (!gone && CurrentLauncher() is { } recorded)
+            {
+                processes.Kill(recorded);
+                did.Add($"its launcher (pid {recorded}) was ended");
+                Log($"slot handover: the host (pid {was.ProcessId}) outlived its sign-in task's end, so it was not started by it; ended the launcher on this profile's record (pid {recorded})");
+                gone = await GoneAsync();
+            }
+            if (!gone && processes.IsRunning(was.ProcessId))
+            {
+                if (NotThisHost(was.ProcessId) is { } unsure) { did.Add($"the host itself was not ended ({unsure})"); }
+                else
+                {
+                    processes.Kill(was.ProcessId);
+                    did.Add($"the host (pid {was.ProcessId}) was ended itself");
+                    Log($"slot handover: ended the host process itself (pid {was.ProcessId}): no task or recorded launcher held it");
+                    gone = await GoneAsync();
+                }
+            }
+            if (!gone)
+            {
+                var what = processes.IsRunning(was.ProcessId) ? $"the host (pid {was.ProcessId}) was still running" : $"the sign-in task {TaskName} was still running";
+                Record($"{what} after {string.Join(", ", did)}");
+                return Needs($"{what} {StopTimeout.TotalSeconds:0} s after {string.Join(", then ", did)}", again: tried + 1 < HandoverAttempts);
+            }
+            Record($"the host was stopped ({string.Join(", ", did)})");
             // From here the host is down. A Stop someone pressed meanwhile is theirs; otherwise it is started, and started
             // again if that fails, before anything is said.
             for (var attempt = 1; ; attempt++)
@@ -127,6 +182,40 @@ public sealed partial class HostManager
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException or OperationCanceledException)) { return Needs($"{e.GetType().Name}: {e.Message}"); }
         finally { Volatile.Write(ref handingOver, 0); }
     }
+    // At most this many ends of a host for one release of the app, across the app's restarts.
+    public const int HandoverAttempts = 3;
+
+    // The record of the last try: "app|pid|started|when|attempts|outcome". One written before this (four fields) counts as one try.
+    (string App, int Pid, long Started, DateTimeOffset When, int Attempts, string Outcome)? ReadHandover()
+    {
+        try
+        {
+            var parts = File.ReadAllText(HandoverRecord).Split('|', 6);
+            if (parts.Length is not (4 or 6)) { return null; }
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            return (parts[0], int.Parse(parts[1], inv), long.Parse(parts[2], inv), new DateTimeOffset(long.Parse(parts[3], inv), TimeSpan.Zero),
+                parts.Length == 6 ? int.Parse(parts[4], inv) : 1, parts.Length == 6 ? parts[5] : "not recorded");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or FormatException or OverflowException or ArgumentOutOfRangeException) { return null; }
+    }
+
+    // The command line and start time of a running host process; nothing when it cannot be read. A test says it.
+    public Func<int, (string? CommandLine, DateTimeOffset? Started)> HostProcessOf { get; set; } = pid =>
+        NativeHostProcesses.Running().FirstOrDefault(p => p.Pid == pid) is { } p ? (p.CommandLine, p.StartedAt) : (null, null);
+
+    // Before the host process itself is ended (Unmet has already tied its program file to this installation and its release):
+    // it serves THIS profile, by its own command line, and it is taken on by pid and start time, so what is ended is that
+    // process and never another that has its pid by then. Null when both hold; otherwise why it is left alone.
+    string? NotThisHost(int pid)
+    {
+        var (line, started) = HostProcessOf(pid);
+        if (NativeHostProcesses.PlainArguments(line) is not { } arguments || !arguments.SequenceEqual(layout.ServeArguments, StringComparer.OrdinalIgnoreCase))
+        {
+            return $"its command line could not be confirmed as this profile's host (serve --profile {layout.Profile})";
+        }
+        return started is { } at && processes.Adopt(pid, at.UtcTicks) ? null : "it could not be held by its pid and start time";
+    }
+
     static IReadOnlyList<int> Looked(Func<IReadOnlyList<int>> look)
     {
         try { return look(); }

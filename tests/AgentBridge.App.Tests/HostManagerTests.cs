@@ -72,6 +72,8 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Set(nameof(HostManager.PackageHosts), new Func<IReadOnlyCollection<int>>(() => []));
         Set(nameof(HostManager.Elevated), new Func<bool>(() => false));
         Set(nameof(HostManager.LaptopReason), new Func<string?>(() => null));
+        Set(nameof(HostManager.ProfileHosts), new Func<IReadOnlyCollection<int>>(() => []));
+        Set(nameof(HostManager.HostProcessOf), new Func<int, (string?, DateTimeOffset?)>(_ => (null, null)));
     }
 
     // What a runner VM's real host looks like to the default scan: a process named like the host, running from this
@@ -1633,6 +1635,9 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         var failed = await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync().WaitAsync(TimeSpan.FromSeconds(30)));
 
         Assert.StartsWith("the host (pid 4242) did not exit after stopping", failed.Message, StringComparison.Ordinal);
+        // It had accepted the stop: what holds it is its own shutdown, never "a delivery may still be active" (Dec 18).
+        Assert.Contains("it accepted the stop, so no delivery is in progress, and it is still shutting down", failed.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("a delivery may still be active", failed.Message, StringComparison.Ordinal);
         Assert.Contains("host pid 4242 alive True", failed.Message);
         Assert.Contains("launcher pid 77 alive True", failed.Message);
         Assert.Contains(taskFailure is null ? "task running True" : $"task running unknown ({taskFailure})", failed.Message);

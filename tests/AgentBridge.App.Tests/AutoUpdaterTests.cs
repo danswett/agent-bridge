@@ -686,7 +686,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
         Assert.Equal(stops, host.Sent(HostOps.Stop).Count);
         Assert.Empty(tasks.Ended);
-        Assert.Equal(stops, log.Count(l => l.Contains("To move it by hand, run: schtasks /End", StringComparison.Ordinal)));
+        Assert.Equal(stops, log.Count(l => l.Contains("To move it by hand: in Task Manager end ", StringComparison.Ordinal)));
         Assert.DoesNotContain(log, l => l.Contains("after it was restarted onto", StringComparison.Ordinal));
     }
 

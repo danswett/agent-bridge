@@ -227,6 +227,7 @@ public sealed partial class HostManager
         OtherProfiles = ProfilesBeside;
         PackageHosts = HostsFromApp;
         PackageKeepers = () => [.. NativeHostProcesses.Keepers(layout.AppFolder, NativeHostProcesses.Running()).Select(p => p.Pid)];
+        ProfileHosts = () => ServingProfile(SlotEntry.RootForPayload(layout.AppFolder) ?? layout.AppFolder, layout.ServeArguments, NativeHostProcesses.Running());
     }
 
     public TimeSpan StartTimeout { get; init; } = TimeSpan.FromSeconds(20);
@@ -1157,12 +1158,29 @@ public sealed partial class HostManager
             // held, nor asked to stop: still running, the update would end it, and a standalone Codex
             // probe with it, part-way through refreshing its sign-in (#197 E4). Refused, as a host
             // of the package that cannot be reached is, before the launcher is touched (#238 review).
-            if (!await StopHostAsync(probeWait, ct, hold, replacement) && host is { } h && processes.IsRunning(h.Pid)
+            var answered = await StopHostAsync(probeWait, ct, hold, replacement);
+            if (!answered && host is { } h && processes.IsRunning(h.Pid)
                 && (h.Started is not { } began || processes.StartedAt(h.Pid) is not { } now || now == began))
             {
                 throw new HostBusyException($"this profile's host (pid {h.Pid}) could not be reached to stop it and is still running, so its usage probes cannot be held and nothing was stopped; try again later");
             }
             await EndLauncherAsync(probeWait, ct, hold, replacement);
+            // Nothing answered, and no launcher is left: taken for "no host running" until now, though a host with no launcher
+            // (started by hand, or outliving one) whose pipe is gone or hung is still there. Settings then said Stopped over a
+            // running host. It is looked for by what it is (this installation's program serving this profile) and said.
+            if (!answered && host is null)
+            {
+                var deadline = Time.GetUtcNow() + StopTimeout;
+                while (Looked(() => [.. ProfileHosts()]) is { Count: > 0 } left)
+                {
+                    if (Time.GetUtcNow() > deadline)
+                    {
+                        throw new HostBusyException($"this profile's host (pid {left[0]}) is still running but nothing answers on its pipe, so it could not be asked to stop; "
+                            + $"it was not ended, and it is NOT stopped. If it stays, end agent-bridge-host.exe (pid {left[0]}) in Task Manager");
+                    }
+                    await Task.Delay(Poll, ct);
+                }
+            }
         }
         // A refusal before stop was accepted must not suppress a crash restart. Once accepted,
         // or if the response was lost, keep the marker: the host may still be on its way out.
@@ -1273,17 +1291,30 @@ public sealed partial class HostManager
         try { await WaitAsync(running: false, StopTimeout, ct); }
         catch (TimeoutException) when (pid is { } p)
         {
-            throw new HostBusyException(RestartFailure($"the host (pid {p}) did not exit after stopping; it was not forcibly ended because a delivery may still be active", waitingSince, p));
+            throw new HostBusyException(RestartFailure(NotExited(p, reached), waitingSince, p));
         }
         // Its pipe is gone; wait for the process too, so its files can be replaced (an update).
         var deadline = Time.GetUtcNow() + StopTimeout;
         while (pid is { } p && processes.IsRunning(p) && Time.GetUtcNow() < deadline) { await Task.Delay(Poll, ct); }
         if (pid is { } stillRunning && processes.IsRunning(stillRunning))
         {
-            throw new HostBusyException(RestartFailure($"the host (pid {stillRunning}) did not exit after stopping; it was not forcibly ended because a delivery may still be active", waitingSince, stillRunning));
+            throw new HostBusyException(RestartFailure(NotExited(stillRunning, reached), waitingSince, stillRunning));
         }
         return reached;
     }
+
+    // Dec 18: Restart answered "not forcibly ended because a delivery may still be active" for a host that had ACCEPTED the
+    // stop. A host accepts only once deliveries are fenced and none is in flight, so that was not what held it: it was still
+    // shutting down (its usage check drains for up to 90 s, past this wait). Said as that; the other words stay for a host
+    // that never answered the stop.
+    static string NotExited(int pid, bool accepted) => accepted
+        ? $"the host (pid {pid}) did not exit after stopping: it accepted the stop, so no delivery is in progress, and it is still shutting down (finishing a usage check, most likely); "
+            + "it was not forcibly ended. It goes by itself; wait a minute, then press again if it has not"
+        : $"the host (pid {pid}) did not exit after stopping; it was not forcibly ended because a delivery may still be active";
+
+    // This installation's host processes serving this profile, by image and command line (`serve --profile <this>`): for a
+    // stop nothing answered. One whose image or command line cannot be read is not counted: unknown is not this profile's.
+    public Func<IReadOnlyCollection<int>> ProfileHosts { get; set; }
 
     // The launcher (agent-bridge-hostw) outlives a host it is about to start again: between crash
     // restarts (3, 6, 12 s), or with the host it restarted still starting, before its pipe opens.
@@ -1398,6 +1429,13 @@ public sealed partial class HostManager
     }
 
     HashSet<int> HostsFromApp() => HostsFromApp(layout.AppFolder, NativeHostProcesses.Running());
+
+    internal static int[] ServingProfile(string root, IReadOnlyList<string> serve, IEnumerable<NativeHostProcesses.Observed> running)
+    {
+        var under = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) + Path.DirectorySeparatorChar;
+        return [.. running.Where(p => p.Image is { } image && image.StartsWith(under, StringComparison.OrdinalIgnoreCase)
+            && NativeHostProcesses.PlainArguments(p.CommandLine) is { } arguments && arguments.SequenceEqual(serve, StringComparer.OrdinalIgnoreCase)).Select(p => p.Pid)];
+    }
 
     internal static HashSet<int> HostsFromApp(string appFolder, IEnumerable<NativeHostProcesses.Observed> running) =>
         NativeHostProcesses.Serving(appFolder, running).Select(p => p.Pid).ToHashSet();
