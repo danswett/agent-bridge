@@ -39,7 +39,7 @@ public static class ConfigCommands
         "agentMessaging.remote", "agentMessaging.scope", "agentMessaging.allowAllTargets", "agentMessaging.allowAllTargetSessions", "agentMessaging.allowAllLaunchedTargets", "agentMessaging.laneDelivery", "agentMessaging.claudeBusyQueue", "agentMessaging.copilotBusyQueue", "security.roster", "messageDelivery.mailbox", "messageDelivery.ttlMinutes",
     ];
 
-    static readonly string[] AgentKeys = ["path", "model", "effort", "context", "models", "efforts", "contexts", "extraArgs"];
+    static readonly string[] AgentKeys = ["path", "model", "effort", "context", "models", "efforts", "contexts", "extraArgs", "account"];
 
     // Whether these arguments would change the file, rather than only show it.
     public static bool Writes(IReadOnlyList<string> args) =>
@@ -227,20 +227,24 @@ public static class ConfigCommands
         return created;
     }
 
+    // The file's new text when serve would read it without a problem; else null, having said why. Nothing is written.
+    internal static string? Check(string path, JsonObject root, TextWriter error)
+    {
+        root["version"] ??= HostSettings.Version;
+        var text = root.ToJsonString(Pretty) + Environment.NewLine;
+        var (settings, problem) = HostSettings.Parse(text, path);
+        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).ToList();
+        if (problems.Count == 0) { return text; }
+        error.WriteLine("Not written: " + string.Join("; ", problems));
+        return null;
+    }
+
     // Checked as serve would read it, in memory, so a change that is refused is never written
     // anywhere; then written in one step.
     internal static bool Save(string path, JsonObject root, TextWriter error)
     {
-        root["version"] ??= HostSettings.Version;
-        var text = root.ToJsonString(Pretty) + Environment.NewLine;
+        if (Check(path, root, error) is not { } text) { return false; }
         var folder = Path.GetDirectoryName(path)!;
-        var (settings, problem) = HostSettings.Parse(text, path);
-        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).ToList();
-        if (problems.Count > 0)
-        {
-            error.WriteLine("Not written: " + string.Join("; ", problems));
-            return false;
-        }
         var temp = Path.Combine(folder, $".{HostSettings.FileName}.{Guid.NewGuid():N}.tmp");
         try { DurableText.Replace(temp, path, text); }
         finally { File.Delete(temp); }

@@ -1,0 +1,130 @@
+using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
+using AgentBridge.Host.Core.Usage;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Launch;
+
+namespace AgentBridge.Host;
+
+// Named launch tokens and each agent's account source, at the machine (docs/design/agent-accounts.md, docs/host-config.md):
+//
+//   agent-bridge-host accounts set <name> --agent copilot|agency [--expected-login <login>] [--note <text>]
+//
+// A value is typed masked or piped in, never taken as an argument (the shell's history, the process list), and never
+// printed: config.json holds names only, the value is this user's Windows generic credential AgentBridge/agent-token/<name>.
+// Phase 1: only Copilot and Agency (which runs the Copilot CLI) take a token; Claude and Codex are login-only (Eng ruling Q3).
+public static class AccountsCommands
+{
+    static readonly string[] TokenAgents = ["copilot", "agency"];
+
+    // Whether these arguments change anything, rather than only list: for a person only (Program's Refused).
+    public static bool Writes(IReadOnlyList<string> args) => args.ElementAtOrDefault(1) is "set";
+
+    // vault: null off Windows. readSecret: the masked prompt or a piped line.
+    // check: GitHub's answer for a token (name, value, expectedLogin), the launch's own identity check, before it is saved.
+    public static async Task<int> RunAsync(IReadOnlyList<string> args, string folder, ICredentialVault? vault, Func<string?> readSecret,
+        Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error)
+    {
+        var path = Path.Combine(folder, HostSettings.FileName);
+        try
+        {
+            switch (args.ElementAtOrDefault(1))
+            {
+                case "set" when args.Count >= 3:
+                    {
+                        if (Option(args, "--agent") is not { } agent) { return Usage(error); }
+                        if (Ready(args[2], agent, vault, error) is { } refused) { return refused; }
+                        error.Write($"Token for '{args[2]}' (masked; or pipe it in): ");
+                        var value = readSecret()?.Trim();
+                        if (string.IsNullOrEmpty(value)) { error.WriteLine("Nothing was entered; nothing changed."); return 1; }
+                        return await Save(path, vault!, args[2], agent, Option(args, "--expected-login"), Option(args, "--note"), value, check, output, error);
+                    }
+                default:
+                    return Usage(error);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            error.WriteLine($"{path}: {e.Message}");
+            return 1;
+        }
+    }
+
+    static int Usage(TextWriter error)
+    {
+        error.WriteLine("usage: agent-bridge-host accounts set <name> --agent copilot|agency [--expected-login <login>] [--note <text>]   [--profile <name>]");
+        return 2;
+    }
+
+    static string? Option(IReadOnlyList<string> args, string name)
+    {
+        for (var i = 0; i < args.Count - 1; i++) { if (args[i] == name) { return args[i + 1]; } }
+        return null;
+    }
+
+    static int? Ready(string name, string agent, ICredentialVault? vault, TextWriter error)
+    {
+        if (!AgentToken.IsName(name)) { error.WriteLine($"'{name}' is not a token name: 1-64 of A-Za-z0-9 . _ -, starting with a letter or digit."); return 2; }
+        if (Reserved(name)) { error.WriteLine($"'{name}' is kept for an account source of its own (login, default); choose another token name."); return 2; }
+        if (!TokenAgents.Contains(agent))
+        {
+            error.WriteLine($"Only copilot and agency take a token in this release; {agent} uses its own sign-in.");
+            return 2;
+        }
+        if (vault is null) { error.WriteLine("Named tokens need Windows' Credential Manager, which this machine does not have; nothing changed."); return 1; }
+        return null;
+    }
+
+    static async Task<int> Save(string path, ICredentialVault vault, string name, string agent, string? expectedLogin, string? note, string value,
+        Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error)
+    {
+        if (!CopilotCredentials.LooksLikeToken(value)) { error.WriteLine($"That is not a token ({value.Length} characters, or a space or control character in it); nothing changed."); return 1; }
+        // The same identity check a launch makes, so a token for the wrong account is never saved.
+        var checkedAccount = await check(name, value, expectedLogin);
+        if (checkedAccount.Refusal is { } why) { error.WriteLine($"Not saved: {why}."); return 1; }
+
+        using (HostConfigFile.Lock(Path.GetDirectoryName(path)!))
+        {
+            var root = ConfigCommands.Read(path);
+            var launch = ConfigCommands.Object(root, "launch");
+            var tokens = launch["tokens"] as JsonArray ?? new JsonArray();
+            launch["tokens"] = tokens;
+            for (var i = tokens.Count - 1; i >= 0; i--)
+            {
+                var existing = Text(tokens[i], "name");
+                if (string.Equals(existing, name, StringComparison.Ordinal)) { tokens.RemoveAt(i); }
+                else if (string.Equals(existing, name, StringComparison.OrdinalIgnoreCase))
+                { error.WriteLine($"'{existing}' is already a token, and Credential Manager does not tell names apart by case; choose another name. Nothing changed."); return 1; }
+            }
+            var entry = new JsonObject { ["name"] = name, ["agent"] = agent };
+            if (!string.IsNullOrWhiteSpace(expectedLogin)) { entry["expectedLogin"] = expectedLogin; }
+            if (!string.IsNullOrWhiteSpace(note)) { entry["note"] = note; }
+            tokens.Add(entry);
+            // The whole new config is checked first, so a change that would be refused never replaces a saved value.
+            if (ConfigCommands.Check(path, root, error) is null) { return 1; }
+
+            try { vault.Write(AgentTokenTarget(name), value); }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or ExternalException or ArgumentException)
+            {
+                error.WriteLine($"Could not save token '{name}' in Credential Manager ({e.Message}); nothing changed.");
+                return 1;
+            }
+            if (!ConfigCommands.Save(path, root, error))
+            {
+                error.WriteLine($"Token '{name}' was saved in Credential Manager but not listed in config.json; run this again once config.json is fixed.");
+                return 1;
+            }
+        }
+        output.WriteLine($"Saved token '{name}' for {agent}{(expectedLogin is { Length: > 0 } ? $", as {expectedLogin}" : "")}, in this user's Credential Manager on this machine." +
+            $" To launch {agent} with it: agent-bridge-host config set launch.agents.{agent}.account '{{\"source\":\"token\",\"name\":\"{name}\"}}'. Restart agent-bridge-host serve to apply it.");
+        return 0;
+    }
+
+    static bool Reserved(string name) => name.Equals("login", StringComparison.OrdinalIgnoreCase) || name.Equals("default", StringComparison.OrdinalIgnoreCase);
+
+    // A string member as LaunchConfig reads it (trimmed), or null for anything else (a hand-edited config may hold a number).
+    static string? Text(JsonNode? node, string member) =>
+        node is JsonObject o && o[member] is JsonValue v && v.TryGetValue<string>(out var s) ? s.Trim() : null;
+
+    static string AgentTokenTarget(string name) => new AgentToken(name, "copilot", null).Target;
+}

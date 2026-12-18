@@ -985,6 +985,23 @@ dispatch or roster read. Unauthenticated refusals write no record. Person app/ho
 delivery in `agents-*.jsonl` (#2522); an unwritable audit log refuses before typing.
 Other action wiring remains in later #1401 slices.
 
+## Launch tokens at the machine
+
+```
+agent-bridge-host accounts set work --agent copilot --expected-login octo-work --note "work account"
+agent-bridge-host config set launch.agents.copilot.account '{"source":"token","name":"work"}'
+```
+
+Named tokens (`launch.tokens`; [design/agent-accounts.md](design/agent-accounts.md)). `accounts set` asks for the
+token masked, or takes it piped in (`Get-Clipboard | agent-bridge-host accounts set work --agent copilot`); it is never
+an argument and never printed. Before saving, it makes the launch's own identity check, so a token for another login
+than `--expected-login` (or an expired one) is not saved, and a config.json that would be refused leaves any saved value
+as it was. The value goes to this user's Windows Credential Manager as `AgentBridge/agent-token/<name>`, kept on this
+machine only; config.json gets the name, agent, expected login and note. Only `copilot` and `agency` take a token in
+this release, and `login` and `default` are not token names. A name differing only in case from a listed one is
+refused, as Credential Manager would treat it as the same credential. `launch.agents.<id>.account` then picks the
+source. Restart serve to apply a change.
+
 ## Approving a workspace at the machine
 
 ```
@@ -1000,6 +1017,7 @@ share, a removable or optical drive; folders approved before this are not remove
 same check. Every command takes `--profile <name>`.
 
 `workspace add` and `remove`, `config set` and `unset`, `ha off` and `ha on`, `ha token set` and `clear`,
+`accounts set`,
 `sign-in` and `host-sign init` are for a person. They refuse to run
 (exit code 4) inside an agent session: when
 anything they run inside is an agent CLI (`copilot`, `claude`, `codex`, `agency`, or Node or Bun
