@@ -53,6 +53,12 @@ permissions:
 # judges main's newest finished run by run id (or a newer one still going once its own jobs make it green) and ignores cancelled or unfinished product evidence (quality/README.md §4.9),
 # and publish's checks keep releases in version and commit order (publish-gate). A re-run (attempt 2 on) has a group of
 # its own too, its run id, never cancelled.
+# Main's lanes (AB_CI_MAIN_LANES 2 or 3; docs/design/ci-runners.md, "Main's lanes"): a first-attempt main push then shares one of that many groups, by the last digit
+# of its run number, so GitHub keeps one run going and the newest waiting in each and replaces a superseded waiting run with no runner needed
+# (Dec 17-18: 36 main runs open at once while the coalesce job waited in the hosted queue). One lane isn't offered: Dec 12, above.
+# A pull request's re-run (AB_CI_PR_RERUN_WAITS true): only a first attempt cancels what is running in its pull request's group. A re-run joins
+# the same group, so re-running an OLDER head's run used to cancel the newest head's run in progress; it now waits behind it instead, and a
+# later push still cancels it.
 # One release at a time: every release dispatch of main (critical-release, or release dev or train: the runs named Release
 # critical, dev or train, which publish-pending's train and the release hold count as a release going) shares one group, and
 # nothing in it is cancelled while it runs. A second one waits its turn, holding no runner, and a third replaces the one waiting
@@ -68,8 +74,8 @@ permissions:
 # cancels it or its jobs time out, and ha-integration, app-pack, app and publish-gate have no timeout-minutes (GitHub's six hours
 # each). Giving those four a timeout is a slice of its own: pull requests and main pushes run them too.
 concurrency:
-  group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.ref == 'refs/heads/main' && github.event_name == 'push' && github.run_attempt == '1' && (vars.AB_CI_MAIN_LANES == '2' && ((endsWith(github.run_number, '1') || endsWith(github.run_number, '3') || endsWith(github.run_number, '5') || endsWith(github.run_number, '7') || endsWith(github.run_number, '9')) && 'main-b' || 'main-a') || vars.AB_CI_MAIN_LANES == '3' && ((endsWith(github.run_number, '0') || endsWith(github.run_number, '1') || endsWith(github.run_number, '2') || endsWith(github.run_number, '3')) && 'main-a' || (endsWith(github.run_number, '4') || endsWith(github.run_number, '5') || endsWith(github.run_number, '6')) && 'main-b' || 'main-c')) || github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && (vars.AB_CI_PR_RERUN_WAITS != 'true' || github.run_attempt == '1') }}
 
 env:
   # The app's version. The run number only grows, for pull requests and main alike, and a re-run
@@ -102,7 +108,7 @@ jobs:
     # First, the catalog must be complete, or the selection could be silently wrong.
     # Keep the canonical fork guard for routing lint; the additional push/main checks narrow it. A release dispatch with use_ab_ci
     # (the guard's one alternative) takes the release pool (ab-ci-release) instead, while AB_CI_SELF_HOSTED is on.
-    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && fromJSON(github.event_name == 'workflow_dispatch' && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
+    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && vars.AB_CI_PR_LIGHT == 'true') && fromJSON(github.event_name == 'pull_request' && '["self-hosted","windows","x64","ab-ci-pr-light"]' || github.event_name == 'workflow_dispatch' && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -141,11 +147,28 @@ jobs:
       # while none is (release-in-flight step); empty elsewhere or when the read failed.
       release: ${{ steps.release-in-flight.outputs.release }}
     steps:
-      # On the release pool's Windows runners, bash must be Git's, not WSL's launcher in System32 (as in product-complete).
+      # On the release pool's and the pull-request light lane's Windows runners, bash must be Git's, not WSL's launcher in System32
+      # (as in product-complete): the release check, reuse-head and the silent-revert guard run bash.
       - name: Git's bash for the release check
-        if: github.event_name == 'workflow_dispatch' && runner.os == 'Windows'
+        if: github.event_name != 'push' && runner.os == 'Windows'
         shell: pwsh
         run: Join-Path $env:ProgramFiles 'Git\bin' | Add-Content $env:GITHUB_PATH
+      # The light lane's kill rule (AB_CI_PR_LIGHT, docs/design/ci-runners.md): a pull request's plan that waited over 10 minutes
+      # for ab-ci-pr-light says so, and the CI lane or the Chief turns the variable off; every run names the lane and the wait.
+      - name: Light lane wait
+        if: github.event_name == 'pull_request' && runner.environment == 'self-hosted'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          $at = gh api "repos/$env:REPO/actions/runs/$env:RUN_ID/attempts/$env:ATTEMPT" --jq .run_started_at
+          if ($LASTEXITCODE -or -not $at) { "### Light lane: plan ran on ab-ci-pr-light ($env:RUNNER_NAME); wait unknown" >> $env:GITHUB_STEP_SUMMARY; exit 0 }
+          $wait = [int][Math]::Floor(([DateTimeOffset]::UtcNow - [DateTimeOffset]::Parse($at)).TotalMinutes)
+          "### Light lane: plan ran on ab-ci-pr-light ($env:RUNNER_NAME) after waiting $wait min" >> $env:GITHUB_STEP_SUMMARY
+          if ($wait -gt 10) { "::warning title=light lane::plan waited $wait min for ab-ci-pr-light (over 10): kill rule, set AB_CI_PR_LIGHT=false" }
       # A run by hand is a release of main's head and nothing else (the apt fallback proof is full.yml's), checked here, before
       # checkout, so a run that asks for anything else, or for another branch, fails and every job after the plan is skipped.
       # Quality's critical fix needs a reason and reads nothing. The release dispatch (dev or train, §3.10) publishes only a
@@ -261,6 +284,7 @@ jobs:
         if: github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
         env:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        shell: bash
         run: |
           if [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$PR_HEAD^{tree}")" ]; then
             echo "ref=$PR_HEAD" >> "$GITHUB_OUTPUT"
@@ -498,7 +522,7 @@ jobs:
       # dispatch takes ab-ci-release, not this pool, so it never spills.
       - name: Spill to hosted when main's pool is backed up
         id: main-spill
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_SPILL_AHEAD != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_SPILL_AHEAD != '' && vars.AB_CI_MAIN_LANES != '2' && vars.AB_CI_MAIN_LANES != '3'
         continue-on-error: true
         timeout-minutes: 1
         env:
@@ -1341,7 +1365,7 @@ jobs:
     # (AB_CI_COMPLETE_ON_RELEASE true), spilled or not (Dec 16: it queued 8-33 min behind ab-ci-main's shards while the release pool sat idle); otherwise on main's own pool, as
     # plan does, unless plan spilled the run (main-spill). A release dispatch of main with use_ab_ci takes the release pool while
     # AB_CI_SELF_HOSTED is on; everything else stays hosted.
-    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && (needs.plan.outputs.main-spill != 'true' || needs.plan.outputs.release == 'false') && fromJSON((github.event_name == 'workflow_dispatch' || needs.plan.outputs.release == 'false') && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
+    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && vars.AB_CI_PR_LIGHT == 'true') && (needs.plan.outputs.main-spill != 'true' || needs.plan.outputs.release == 'false') && fromJSON(github.event_name == 'pull_request' && '["self-hosted","windows","x64","ab-ci-pr-light"]' || (github.event_name == 'workflow_dispatch' || needs.plan.outputs.release == 'false') && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     env:
       PLAN_RESULT: ${{ needs.plan.result }}
@@ -2699,7 +2723,7 @@ jobs:
     # main_green waits on this seconds-long job, which queued behind every hosted job of a merge burst (Dec 14: the burst's
     # main pushes each held about 160 hosted job-minutes). A push to main runs it on main's own pool, as plan and
     # product-complete do; everything else, app-gate included, stays hosted.
-    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'push' && github.ref == 'refs/heads/main' && fromJSON('["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
+    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && vars.AB_CI_PR_LIGHT == 'true') && fromJSON(github.event_name == 'pull_request' && '["self-hosted","windows","x64","ab-ci-pr-light"]' || github.event_name == 'workflow_dispatch' && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       # Only the waiver step reads this run's jobs, which needs can't show: a matrix is one result.
@@ -2828,10 +2852,12 @@ jobs:
       # A green draft is a green fast ring, not a green PR gate; its check is named apart (above).
       - name: A draft's result is partial
         if: github.event_name == 'pull_request' && github.event.pull_request.draft
+        # pwsh, not bash: on the light lane's Windows runners (AB_CI_PR_LIGHT) bash may be WSL's launcher.
+        shell: pwsh
         run: |
-          msg="Draft: only the fast ring ran (ring 0 on Linux, in-process tests). Ready for review runs ring 1, everything it selects."
-          echo "::notice title=$GITHUB_JOB (partial)::$msg"
-          echo "### $GITHUB_JOB: partial. $msg" >> "$GITHUB_STEP_SUMMARY"
+          $msg = 'Draft: only the fast ring ran (ring 0 on Linux, in-process tests). Ready for review runs ring 1, everything it selects.'
+          "::notice title=$($env:GITHUB_JOB) (partial)::$msg"
+          "### $($env:GITHUB_JOB): partial. $msg" >> $env:GITHUB_STEP_SUMMARY
 
   app-gate:
     # Keep selected/skipped checks and the exact Arm64 waiver identical in both paths.
