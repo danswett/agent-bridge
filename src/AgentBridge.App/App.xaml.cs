@@ -45,6 +45,7 @@ public partial class App : Application
         this.options = options;
         this.single = single;
         this.installed = installed;
+        SentThumbnails.Start();
         UnhandledException += (_, e) =>
         {
             CrashLog.Write(e.Exception);
@@ -239,7 +240,7 @@ public partial class App : Application
             fleet.Start();
         }
         else { _ = StartFleetAsync(connection, ui, Remote, l => link = l); }
-        var launch = this.launch = new LaunchViewModel(main, ui);
+        var launch = this.launch = new LaunchViewModel(main, ui) { Prefs = Prefs, SavePrefs = SavePrefs };
         // Where the window was left, kept beside the settings (#180).
         window = new MainWindow(main, launch, options.SelfTest is not null, Path.Combine(appData, $"{options.Profile}-window.json"));
         if (options.SelfTest is null) { UiCallbacks.LayoutCycled = () => window?.LayoutCycled(); }
@@ -275,7 +276,7 @@ public partial class App : Application
                     feedbackMain.AllMachines.Select(m => m.Host.Hello?.Machine.HostVersion).OfType<string>().ToArray()),
                 appData, prefsFile, _ => Task.FromResult(connection.Status?.Agents),
                 (id, limit, ct) => sessionHost is null ? Task.FromResult<HistoryResult?>(null)
-                    : ReadFeedbackHistoryAsync(sessionHost, id, limit, ct)) { Diagnostics = () => CrashLog.Journal.Value, WerFolders = WerFolders() };
+                    : ReadFeedbackHistoryAsync(sessionHost, id, limit, ct)) { Diagnostics = () => CrashLog.Journal.Value, WerFolders = WerFolders(), EventLog = WindowsEventLog.Read };
             return new FeedbackDialog(new FeedbackBundleSource(sources), sender, selected?.Id, selected?.Title, PickFeedbackScreenshotAsync, recovery);
         }
         // Where Windows Error Reporting keeps reports: the person's, then the machine's.
@@ -382,6 +383,12 @@ public partial class App : Application
         var stopsSeen = manager.Stops;
         _ = StartupChores.RunAsync(setUp, options.Demo ? null : () => StartHostAsync(stopsSeen), AppLog.Write);
 
+        // How a sign-in ended, in the journal a feedback report carries (#7608); not the demo's pretend host.
+        if (!options.Demo && options.SelfTest is null)
+        {
+            var signInJournal = new SignInJournal(CrashLog.Journal.Value);
+            connection.Changed += () => { if (connection.Status is { } status) { signInJournal.Observe(status.SignIn, status.StartedAt); } };
+        }
         // Updates without being asked (AutoUpdater): any installed copy of the real app, whatever
         // its profile, never the demo or a development copy. The first start after one says what
         // changed.
