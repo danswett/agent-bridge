@@ -243,12 +243,37 @@ public sealed class RelayDeployWorkflowTests
         finally { Directory.Delete(dir, true); }
     }
 
-    private static YamlMappingNode Job(string name)
+    private static YamlMappingNode Job(string name, string workflow = "relay.yml")
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         var yaml = new YamlStream();
-        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "relay.yml"))));
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", workflow))));
         return (YamlMappingNode)((YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["jobs"])[name];
+    }
+
+    // infra-deploy.yml: a push or a staging-only run applies staging at once; a production run applies staging only after
+    // production's approved apply succeeded. Each apply holds the lock relay.yml's rollouts of its app hold.
+    [Theory]
+    [InlineData("push", null, "skipped", true)]
+    [InlineData("workflow_dispatch", "", "skipped", true)]
+    [InlineData("workflow_dispatch", "true", "success", true)]
+    [InlineData("workflow_dispatch", "true", "failure", false)]
+    [InlineData("workflow_dispatch", "true", "skipped", false)]
+    public void Infra_staging_follows_an_asked_for_production_apply_and_otherwise_runs_at_once(string evt, string? production, string result, bool runs)
+    {
+        var context = new Dictionary<string, string?>
+        {
+            ["github.ref"] = "refs/heads/main", ["vars.INFRA_DEPLOY_CLIENT_ID"] = "id", ["github.event_name"] = evt,
+            ["inputs.production"] = production, ["needs.production.result"] = result,
+        };
+        var staging = Job("staging", "infra-deploy.yml");
+        Assert.Equal(runs, MergeRuleTests.IfExpression.EvaluateJob(staging["if"].ToString(), context));
+        Assert.Equal("production", staging["needs"].ToString());
+        Assert.Equal("relay-staging", ((YamlMappingNode)staging["concurrency"])["group"].ToString());
+        var apply = Job("production", "infra-deploy.yml");
+        Assert.Equal("relay-production", ((YamlMappingNode)apply["concurrency"])["group"].ToString());
+        Assert.Equal(production == "true" && evt == "workflow_dispatch", MergeRuleTests.IfExpression.Evaluate(apply["if"].ToString(), context));
+        Assert.Equal("infra-production", apply["environment"].ToString());
     }
 
     private static List<YamlMappingNode> Steps(YamlMappingNode job) =>
