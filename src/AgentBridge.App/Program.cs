@@ -18,9 +18,13 @@ public static class Program
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { AppLog.Write($"run marker not cleared: {error.GetType().Name}"); }
     }
 
+    // The measured switch (#8398) is told the window is going, and why: set by the app once it has a window to measure.
+    internal static Action<string>? WindowClosing { get; set; }
+
     // Closing for another profile's update, whose Update.exe may end this process before its quit completes the run.
     internal static void EndingForUpdate()
     {
+        WindowClosing?.Invoke("update");
         try { Marker?.EndingForUpdate(); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { AppLog.Write($"run marker not marked for the update: {error.GetType().Name}"); }
     }

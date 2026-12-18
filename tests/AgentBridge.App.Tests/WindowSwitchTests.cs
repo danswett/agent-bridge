@@ -1,0 +1,128 @@
+using AgentBridge.App.Core;
+using AgentBridge.Host.Core.Switches;
+using AgentBridge.Local;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+// The app window's measured switch (#8398): the app that closes an open window says when, the next one says when its own
+// was usable, and the number is said after "Updated to version X." beside the host's. Never a fault, never a wait.
+public sealed class WindowSwitchTests : IDisposable
+{
+    static readonly string Arch = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
+    readonly string folder = Path.Combine(Path.GetTempPath(), "abw-" + Guid.NewGuid().ToString("N")[..8]);
+    readonly FakeTimeProvider clock = new(Make.T0);
+    readonly List<string> logged = [];
+
+    public void Dispose() { try { Directory.Delete(folder, recursive: true); } catch (IOException) { } }
+
+    string File_ => Path.Combine(folder, SwitchRecord.WindowFile);
+    void After(double seconds) => clock.Advance(TimeSpan.FromSeconds(seconds));
+    WindowSwitch App(string run, string version, string? at = null) => new(at ?? folder, version, logged.Add, "slot", clock.GetUtcNow(), clock, run);
+
+    async Task<WindowSwitch> UpdatedAsync(bool open = true)
+    {
+        var old = App("old", "0.1.1");
+        After(60);
+        old.Closing("update", open);
+        old.Closing("quit", open: true);   // the quit that follows an update's close is the same going
+        old.Shown();
+        After(1.1);
+        var next = App("new", "0.1.2");
+        After(2.1);
+        next.Shown();
+        next.Shown();
+        await next.Flushed;
+        return next;
+    }
+
+    [Fact]
+    public async Task The_window_that_closed_for_an_update_and_the_one_that_came_back_make_one_fixed_line()
+    {
+        var next = await UpdatedAsync();
+
+        var line = $"switch: window gone 3.2 s (close->start 1.1, start->shown 2.1) 0.1.1 -> 0.1.2 cause=update by=? layout=slot arch={Arch}";
+        Assert.Equal([line], logged);
+        Assert.Equal(line, SwitchRecord.Summarize(SwitchRecord.Read(File_)!).Line);
+        Assert.Equal(line, SwitchRecord.Summarize(Assert.Single(SwitchRecord.History(File_))).Line);
+        // A later start measures only itself: the record it found is finished.
+        logged.Clear();
+        After(100);
+        var later = App("later", "0.1.2");
+        After(1.5);
+        later.Shown();
+        await later.Flushed;
+        Assert.Equal([$"switch: window gone ? s (close->start ?, start->shown 1.5) ? -> 0.1.2 cause=unknown by=? layout=slot arch={Arch}"], logged);
+        Assert.NotNull(next.Last);
+    }
+
+    [Fact]
+    public async Task An_app_with_no_open_window_leaves_nothing_to_miss()
+    {
+        var next = await UpdatedAsync(open: false);
+
+        Assert.StartsWith("switch: window gone ? s (close->start ?, start->shown 2.1) ? -> 0.1.2 cause=unknown", Assert.Single(logged));
+        Assert.Null(next.Said(null));
+    }
+
+    [Fact]
+    public async Task The_cost_is_said_after_the_version_only_as_far_as_it_was_measured_for_this_update()
+    {
+        var next = await UpdatedAsync();
+        var back = Make.T0.AddSeconds(70);   // after the old window closed at +60
+        SwitchStatus Host(DateTimeOffset? at, long? away = 7449) => new("switch: host away ...", "update", At: at, AwayMs: away);
+
+        Assert.Equal("The host was away 7.4 s and the window was gone 3.2 s.", next.Said(Host(back)));
+        Assert.Equal("The window was gone 3.2 s.", next.Said(Host(Make.T0.AddSeconds(59))));   // the host's last switch was before this update
+        Assert.Equal("The window was gone 3.2 s.", next.Said(Host(back, away: null)));
+        Assert.Equal("The window was gone 3.2 s.", next.Said(null));
+        var unseen = App("unseen", "0.1.2");   // started in the tray: no window shown, and it found no departure
+        Assert.Equal("The host was away 7.4 s.", unseen.Said(Host(clock.GetUtcNow())));
+        Assert.Null(unseen.Said(Host(clock.GetUtcNow().AddSeconds(-1))));
+
+        var bar = new AppUpdateViewModel(() => null, _ => Task.FromResult<string?>(null)) { Measured = () => next.Said(Host(back)) };
+        Assert.Equal("", bar.UpdatedMessage);
+        bar.Show(new UpdateAnnouncement(true, "0.1.1", "0.1.2", "0.1.2", WindowOpen: true));
+        Assert.Equal("Updated to version 0.1.2. The host was away 7.4 s and the window was gone 3.2 s.", bar.UpdatedMessage);
+        bar.Measured = () => null;
+        Assert.Equal("Updated to version 0.1.2.", bar.UpdatedMessage);
+    }
+
+    [Theory]
+    [InlineData("not json")]
+    [InlineData("{\"v\":7,\"kind\":\"window\",\"cause\":\"update\",\"marks\":{\"closed\":{\"at\":\"2026-12-18T09:00:00Z\"}}}")]
+    [InlineData("{\"v\":1,\"kind\":\"host\",\"cause\":\"update\",\"marks\":{\"closed\":{\"at\":\"2026-12-18T09:00:00Z\"}}}")]
+    [InlineData(null)]
+    public async Task A_record_it_cannot_use_or_write_is_no_measurement_and_is_said_once(string? found)
+    {
+        Directory.CreateDirectory(folder);
+        if (found is not null) { File.WriteAllText(File_, found); }
+        // No record at all, in a folder that cannot be made: every write fails.
+        var app = App("new", "0.1.2", found is null ? Path.Combine(File_ + "-is-a-file", "profile") : null);
+        if (found is null) { File.WriteAllText(File_ + "-is-a-file", ""); }
+        After(2);
+        app.Shown();
+        await app.Flushed;
+        app.Closing("quit", open: true);
+
+        Assert.StartsWith("switch: window gone ? s (close->start ?, start->shown 2.0) ? -> 0.1.2 cause=unknown", logged[0]);
+        Assert.Equal(found is null ? 1 : 0, logged.Count(l => l.StartsWith("switch: not measured: ", StringComparison.Ordinal)));
+        Assert.Equal(found is null ? 2 : 1, logged.Count);
+    }
+
+    // The app's own start and quit cannot be run here (a window, a real updater), so their wiring is read.
+    [Theory]
+    [InlineData("Program.cs", "        WindowClosing?.Invoke(\"update\");")]
+    [InlineData("App.xaml.cs", "        Program.WindowClosing?.Invoke(\"quit\");")]
+    [InlineData("App.xaml.cs", "cause => windowSwitch.Closing(cause, window?.IsOpen == true);")]
+    [InlineData("App.xaml.cs", "        if (!options.Background && !options.ToastActivated) { window.Activate(); Usable(); }")]
+    [InlineData("App.xaml.cs", "                if (a.WindowOpen) { window.Activate(); Usable(); }")]
+    [InlineData("App.xaml.cs", "            appUpdate.Measured = () => windowSwitch?.Said(connection.Status?.LastSwitch);")]
+    [InlineData("App.xaml.cs", "                if (last.Final && last.At >= appStarted) { AppLog.Write(last.Line); }")]
+    public void The_app_tells_the_measurement_when_its_window_goes_and_when_it_is_usable(string file, string line)
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+
+        Assert.Contains(line, File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", file)));
+    }
+}

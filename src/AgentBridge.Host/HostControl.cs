@@ -45,6 +45,8 @@ public sealed class HostControlOptions
     public required Action Stop { get; init; }
     public Action? AbandonUsageProbes { get; init; }
     public Action? PrepareReplacement { get; init; }
+    // HostStatus.LastSwitch: the measured switch this host completed (#8398); read only, and null where there is none.
+    public Func<SwitchStatus?>? LastSwitch { get; init; }
     public Func<Task<IDisposable?>>? PrepareStop { get; init; }
     // An update's stop (PlannedReplacement): the same fence, waiting longer (HostStopRequest.ReplacementFence).
     public Func<CancellationToken, Task<IDisposable?>>? PrepareUpdateStop { get; init; }
@@ -255,6 +257,7 @@ public sealed class HostControl
             McpRegistration = options.AgentSetup?.McpRegistration,
             SignInDevices = options.SignInDevices?.Invoke(Volatile.Read(ref appDevice)),
             AgentVerifications = options.AgentVerification?.Snapshot,
+            LastSwitch = options.LastSwitch?.Invoke(),
         };
     }
 

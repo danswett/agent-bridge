@@ -1475,6 +1475,84 @@ Results retain the operation step, target/observed versions, actual exit/native 
 code when available, offset-bearing observation time and monotonic elapsed time,
 without copying exception messages or inventing holder PID/path evidence.
 
+### Every switch measures itself (#8398)
+
+The rule is that during an update the host is never away for more than 5 s and the
+window never gone for more than 5 s, each on its own (#8397, D8). Until this there were
+three stopwatch cycles from one machine and nothing else. So every host stop/start and
+every return of the app window now times its own phases, on the code paths as they are:
+it changes nothing about how a switch is done, nothing waits for it or reads it to
+decide anything, and a record that is missing, from another format, damaged or
+unwritable is "no measurement", said once in the log and otherwise swallowed.
+
+**Where.** In the profile's data folder, beside `logs`, never the installation:
+`switch-host.json` is the switch under way or last completed (at most 16 KiB, replaced
+by a rename), `switch-host-history.json` the last 50 completed, oldest first;
+`switch-window.json` and `switch-window-history.json` are the window's. Whoever goes
+away writes the record; whoever comes back completes it. (`HostSwitch`, `SwitchRecord`
+in `AgentBridge.Host.Core/Switches`; `WindowSwitch` in `AgentBridge.App.Core`.)
+
+**Phases of the host.** `asked` (who and why: `cause=` `update`, `restart`, `stop`,
+`crash` or `unknown`, and `by=`), `closed` (the old host stopped accepting work: the
+stop or restart committed, or for an update's stop the fence it took before
+suspending the keepers), `exited` (the old host's last act; a crash's exit is seen by the launcher),
+`started` (the new process's own start time), `pipe` (the local pipe listening),
+`stores` (serving: every store opened before serving is open and deliveries run),
+`relay` (connected), `keeper1` and `keepers` (the first headless keeper registered
+again, and the last of those that did within 60 s). Sessions are a count only: live
+sessions listed as the new host serves, beside the count when the old one stopped.
+Each mark carries the wall clock, and the monotonic clock of the process that made it.
+Two marks of one process are compared monotonically; marks of two processes by wall
+clock, and where that clock went back in between the phase reads `?`, never negative.
+
+**The numbers.** *Host away* is `closed` to the later of `pipe` and `stores`: the
+moment a session can receive again. Beside it, the time to `relay`: when a phone sees
+the machine back. A host that starts and never serves (stopped while starting, crashed)
+does not restart the clock: the next one still counts from the first `closed`.
+
+**Reading it.** One line per completed switch in `logs\host.log`, always this shape
+(`?` for what was not seen), and one `switch: phase <name> at <UTC time>` line per phase:
+
+```
+switch: host away 7.4 s (ask->stop 0.2; stop->exit 0.8, exit->start 1.9, start->pipe 2.1, pipe->stores 2.6; relay +3.0; keepers 12/12 by +4.1; sessions 5/5) 0.1.N -> 0.1.M cause=update by=app layout=slot arch=x64
+```
+
+The four phases after `ask->stop` add up to the headline. `relay` and `keepers ... by`
+are seconds after the host was back. `layout` is `slot` or `in-place`; `from -> to` are
+the two hosts' versions. Not measured: a host ended by Task Manager or a log-off leaves
+no `closed`, so its next start reads `host away ?` with the start phases only; an
+update or heal the app carries out reads `cause=update` either way; and the Home
+Assistant update path, which is being removed, is not told apart (`cause=unknown`).
+
+**The window.** `closed` (the app with an open window ends, `cause=update` or `quit`;
+an app in the tray has no window to miss and records nothing), `started` (the new
+process), `shown` (the window activated and its thread run down what that queued: it
+takes input; not "the host is connected"). *Window gone* is `closed` to `shown`, one
+line in the app's log (`app\app.log` under the data root):
+
+```
+switch: window gone 3.2 s (close->start 1.1, start->shown 2.1) 0.1.N -> 0.1.M cause=update by=? layout=slot arch=x64
+```
+
+**Shown.** `host.status` carries the host's last switch as the optional `lastSwitch`
+([local-pipe.md](protocol/local-pipe.md)); an older app ignores it. The app writes the
+host's line in its own log too once it is final, and after an update the bar reads
+"Updated to version X. The host was away 7.4 s and the window was gone 3.2 s." with
+whichever of the two was measured for this update, or the version alone. Not yet shown:
+the fleet list and other devices (the update protocol is unchanged).
+
+**For a watched run** (the baseline #8398 asks for), from each machine collect:
+
+1. `findstr /c:"switch: " host.log host.log.1` in the profile's `logs` folder (Settings
+   shows the path): the `switch: host away` line of every switch, and its `switch: phase` lines.
+2. The same `findstr` over `app\app.log` under the data root: `switch: window gone`.
+3. `switch-host-history.json` and `switch-window-history.json` from the profile folder, whole.
+4. The stopwatch times beside them: screen recording start, window gone, window back,
+   phone sees the machine back. Compare with `host away`, `relay` and `window gone`.
+5. The release before and after, the layout (`layout=`), and what was running: how many
+   headless and typed sessions, and whether a turn was in progress.
+6. Any switch whose line shows `?`: say which phase, and what ended the old process.
+
 ### Releases and updates: every merge to main is a pre-release
 
 **Planned change (owner decision, Nov 23, as Eng R8b ruled; proposed, not yet built).** Main is green on build and test only.
