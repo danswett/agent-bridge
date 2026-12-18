@@ -15,7 +15,7 @@ internal sealed partial class DeliveryLaneScheduler
 {
     internal static readonly TimeSpan Reprobe = TimeSpan.FromMinutes(10), StuckAfter = TimeSpan.FromMinutes(10), Refile = TimeSpan.FromMinutes(1);
     // Chief S54 P0: how long a probe whose Enter went may sit in an idle box before a bounded recovery submits or clears it.
-    static readonly TimeSpan ProbeWindow = TimeSpan.FromMinutes(2);
+    internal static readonly TimeSpan ProbeWindow = TimeSpan.FromMinutes(2);
     // When each incarnation's probe was typed (or found not to fit). In memory: a restarted host may probe once more.
     readonly Dictionary<DoorbellTarget, DateTimeOffset> probed = [];
     readonly HashSet<DoorbellTarget> unfit = [];
@@ -27,8 +27,6 @@ internal sealed partial class DeliveryLaneScheduler
     internal static readonly TimeSpan FlagEvery = TimeSpan.FromHours(1);
     // (stuck session, text): offered to this host's Chief, outside the scheduler lock, by the composition (LiteComposition).
     internal Action<string, string>? Flag { get; init; }
-    // The host log, for a typed lane's stuck box (Stuck); a mailbox's own hold lines use its log.
-    internal Action<string>? Log { get; init; }
     readonly Dictionary<string, DateTimeOffset> flagged = new(StringComparer.Ordinal);
     readonly List<(string Session, string Text)> flags = [];
     // Incarnations whose probe sits whole in the box without its Enter, to submit as the composer's own text.
@@ -36,6 +34,8 @@ internal sealed partial class DeliveryLaneScheduler
     // Chief S54 P0 (Dec 16): recoveries of a probe whose Enter went but still sits in an idle box past its window, per incarnation.
     readonly Dictionary<DoorbellTarget, int> swept = [];
     const int MaxSweeps = 2;
+    // #7243 review P1: incarnations whose closed window a pass has already looked at with a fresh screen.
+    readonly HashSet<DoorbellTarget> looked = [];
 
     // Under sync: the incarnation whose head item is held, whether a probe is owed now, and when the lane looks again. Null: not held.
     (DoorbellTarget Target, bool Owed, DateTimeOffset? Wake)? Probing(string session)
@@ -49,7 +49,10 @@ internal sealed partial class DeliveryLaneScheduler
         {
             refile.Remove(session); // an unfiled hold whose reader closed is now the probe's
             Hold(session, target, unfit.Contains(target) ? "probe-unfit" : "reader-unproven", now);
-            return probed.TryGetValue(target, out var at) && now - at < Reprobe ? (target, false, at + Reprobe) : (target, true, null);
+            // #7243 review P1: the probe's recovery window wakes the lane before the next Reprobe, so a probe left in an idle box is
+            // submitted or cleared after ProbeWindow and never shadowed by the owed fresh probe, which cannot paste into it.
+            return probed.TryGetValue(target, out var at) && now - at < Reprobe
+                ? (target, false, Recoverable(target) && now < at + ProbeWindow ? at + ProbeWindow : at + Reprobe) : (target, true, null);
         }
         if (!refile.ContainsKey(session)) { holds.Remove(session); }
         return null;
@@ -119,6 +122,13 @@ internal sealed partial class DeliveryLaneScheduler
     // Under sync: a held head is not pending work; the pump looks again at the next probe.
     DateTimeOffset? ProbeWake(string session) => Probing(session) is { Owed: false, Wake: var wake } ? wake : null;
 
+    // Under sync: a held head whose probe's window has closed is pending work while a recovery may be owed: once, for a fresh look
+    // at the box, and then while the box last read holds words.
+    bool RecoveryDue(string session) => Probing(session) is { Owed: false, Target: var target } && Recoverable(target) &&
+        time.GetUtcNow() - probed[target] >= ProbeWindow && (!looked.Contains(target) || screen(session) is not { Idle: true, Empty: true });
+
+    bool Recoverable(DoorbellTarget target) => probed.ContainsKey(target) && !unfit.Contains(target) && swept.GetValueOrDefault(target) < MaxSweeps;
+
     // A probe's answer wakes the lane for the mail it held, though nothing is mailboxed yet.
     internal bool Probed(string session)
     {
@@ -138,9 +148,12 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 if (!admitted || uncertain || gate.HasUncertainWorker || dispatching.Contains(session) || parked.ContainsKey(session) ||
                     journal.Rings(session).Any(r => r.Pending) || TargetFailure?.Invoke(session) is not null || Adapter(session) != AgentKind.Copilot) { return null; }
-                // A leftover is a recovery, owed or not: it pastes nothing new, and only its own words get a key.
-                (DoorbellTarget Target, bool Fresh)? probe = Probing(session) is { Owed: true, Target: var owed } ? (owed, !leftover.Contains(owed))
-                    : Mailbox?.Current?.Invoke(session) is { } live && (leftover.Contains(live) || Unsubmitted(session, live)) ? (live, false) : null;
+                // A leftover is a recovery, owed or not: it pastes nothing new, and only its own words get a key. A recovery goes before an
+                // owed fresh probe (#7243 review P1): the fresh one pastes only into an empty box, so it would shadow the recovery forever.
+                var held = Probing(session);
+                if (held is { Target: var seen } && probed.TryGetValue(seen, out var at) && time.GetUtcNow() - at >= ProbeWindow) { looked.Add(seen); }
+                (DoorbellTarget Target, bool Fresh)? probe = Mailbox?.Current?.Invoke(session) is { } live && (leftover.Contains(live) || Unsubmitted(session, live)) ? (live, false)
+                    : held is { Owed: true, Target: var owed } ? (owed, !leftover.Contains(owed)) : null;
                 if (probe is not { } p || p.Fresh && !ItemCurrent(session, Head(session)!) ||
                     screen(session) is not { Idle: true }) { return null; }
                 dispatching.Add(session);
@@ -178,7 +191,7 @@ internal sealed partial class DeliveryLaneScheduler
                 // widen); its mail stays held, never typed.
                 if (keys is MailboxDelivery.ProbeKeys.Landed or MailboxDelivery.ProbeKeys.Cleared || fresh && keys == MailboxDelivery.ProbeKeys.Unfit)
                 {
-                    foreach (var old in probed.Keys.Where(k => k.Session == session).ToArray()) { probed.Remove(old); unfit.Remove(old); }
+                    foreach (var old in probed.Keys.Where(k => k.Session == session).ToArray()) { probed.Remove(old); unfit.Remove(old); looked.Remove(old); }
                     probed[target] = time.GetUtcNow();
                     if (keys == MailboxDelivery.ProbeKeys.Unfit) { unfit.Add(target); }
                 }
