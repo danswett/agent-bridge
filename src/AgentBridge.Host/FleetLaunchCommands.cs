@@ -196,7 +196,9 @@ public static class FleetLaunchCommands
             if (!seen.Add(flag)) { Invalid(); }
             if (flag == "--isolated") { values.Add("isolated", true); continue; }
             if (flag == "--end-when-idle") { values.Add("endWhenIdle", true); continue; }
-            if (flag == "--headless") { values.Add("headless", true); continue; }
+            if (flag == "--headless") { if (!values.TryAdd("headless", true)) { Invalid(); } continue; }
+            // Headless is the default where the host can take it (owner, Dec 15); --typed opts out.
+            if (flag == "--typed") { if (!values.TryAdd("headless", false)) { Invalid(); } continue; }
             if (flag == "--plan") { values.Add("plan", true); continue; }
             if (flag == "--wait")
             {
@@ -219,7 +221,7 @@ public static class FleetLaunchCommands
                 if (value.Length == 0 || value.Contains('\0')) { Invalid(); }
                 promptFile = value;
             }
-            else if (flag is "--request" or "--grant" or "--target" or "--name" or "--workspace" or "--agent" or "--resume"
+            else if (flag is "--request" or "--grant" or "--target" or "--name" or "--workspace" or "--agent" or "--resume" or "--replaces"
                 or "--model" or "--launch-profile" or "--effort" or "--context" or "--permissions" or "--prompt" or "--display-role" or "--claim")
             { values.Add(flag switch { "--launch-profile" => "launchProfile", "--display-role" => "displayRole", _ => flag[2..] }, value); }
             else { Invalid(); }
@@ -249,10 +251,10 @@ public static class FleetLaunchCommands
             roleLaunch = settings;
         }
         // The keeper's ACP runtime applies only the model, so an effort or context (given, or from the role) is refused, never dropped.
-        if (values.ContainsKey("headless") && (values.GetValueOrDefault("effort") is not null || values.GetValueOrDefault("context") is not null))
+        if (values.GetValueOrDefault("headless") is true && (values.GetValueOrDefault("effort") is not null || values.GetValueOrDefault("context") is not null))
         { throw new ArgumentRefused("--headless takes no effort or context yet (its ACP runtime applies only the model); drop them, or pick a role entry without them"); }
         // Plan mode is a headless Codex session's alone: said here in the command's own words, before the host is asked.
-        if (values.ContainsKey("plan") && (!values.ContainsKey("headless") || values.GetValueOrDefault("agent") as string != "codex"))
+        if (values.ContainsKey("plan") && (values.GetValueOrDefault("headless") is not true || values.GetValueOrDefault("agent") as string != "codex"))
         { throw new ArgumentRefused("--plan is only for a headless Codex session: give --headless and --agent codex"); }
         if (promptFile is not null)
         {

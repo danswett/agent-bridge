@@ -26,7 +26,9 @@ public sealed record FleetLaunchInput(int Version, Guid Request, Guid Grant, str
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Plan = null,
     // A stored session to reopen in its own folder (owner, Dec 15, Phase 1): ungranted only; no workspace, fleet name, role or end-when-idle.
     // Refused only while it is live. Omitted when null, so a launch without one binds and serializes exactly as before.
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Resume = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Resume = null,
+    // The exact full session id this launch replaces, recorded on the roster; never a name, and never with resume. Omitted when null.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Replaces = null);
 public sealed record FleetLaunchReceipt(Guid Request, Guid Grant, long Generation, LaunchResult Result, string? Permissions,
     bool Registered, GrantUsage? Usage, GrantCaps? Caps, string? Reason = null)
 {
@@ -41,7 +43,11 @@ internal sealed record FleetLaunchContext(FleetLaunchInput Input, GrantSubject S
     // Phase 1 (#6382): no grant named; admitted only while agents.restrictions is off, with no grant counters.
     public bool Ungranted => Input.Grant == Guid.Empty;
 }
-internal sealed class FleetLaunchDenied(string reason) : InvalidOperationException(reason);
+// The message is the fixed wire code; Detail, when set, is a fixed host-side cause for this host's log only, never sent or audited.
+internal sealed class FleetLaunchDenied(string reason, string? detail = null) : InvalidOperationException(reason)
+{
+    public string? Detail { get; } = detail;
+}
 
 public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string?> account, string device,
     AgentCredentials credentials, ISessionLauncher launcher, ProfileDisk? disk = null, Func<int, GrantProcessObservation>? inspect = null)
@@ -96,9 +102,11 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             || !LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal) || input.Permissions is not (null or "ask" or "allowAll")
             || new[] { input.Model, input.Effort, input.Context }.Any(v => v is not null && !LaunchProtocol.IsTuning(v))
             || input.LaunchProfile is not null && !Identity.IsValidProfile(input.LaunchProfile)
+            || input.Replaces is not null && (!FleetSessionId.IsCanonical(input.Replaces) || input.Resume is not null)
             || input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null
             || input.SeatRole is not null && (!LaunchProtocol.IsRole(input.SeatRole) || input.DisplayRole is null)
-            || input.Headless is not null && (input.Headless != true || input.Grant != Guid.Empty || input.Agent is not ("copilot" or "codex") || input.Isolated
+            // true asks for headless (unset: the host decides, headless by default for this route); false is typed (--typed).
+            || input.Headless == true && (input.Grant != Guid.Empty || input.Agent is not ("copilot" or "codex") || input.Isolated
                 || input.Effort is not null || input.Context is not null)
             || input.Plan is not null && (input.Plan != true || input.Headless != true || input.Agent != "codex")
             || LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"),
@@ -126,7 +134,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         Profile = input.Agent == "agency" ? input.LaunchProfile : null, Permissions = input.Permissions ?? "ask", Prompt = input.Prompt,
         DisplayRole = input.DisplayRole, Claim = input.Claim, EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline,
         FollowingDeadline = input.FollowingDeadline, SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole,
-        Headless = input.Headless, Plan = input.Plan,
+        Headless = input.Headless, Plan = input.Plan, Replaces = input.Replaces,
     };
 
     // The launch payload a request id is bound to; a grantless watch carries the same payload plus its deadline.
@@ -177,7 +185,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             Context = effective.Context, Profile = input.Agent == "agency" ? effective.Profile : null,
             Permissions = effective.Permission, Prompt = input.Prompt, DisplayRole = input.DisplayRole, Claim = input.Claim,
             EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline, FollowingDeadline = input.FollowingDeadline,
-            SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole } };
+            SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole, Replaces = input.Replaces } };
     }
     // Unknown or the same live process keeps the slot; an unconfirmed start was never tracked, so it never frees one.
     void ReleaseEndedWorkers()
@@ -215,12 +223,14 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     {
         var input = context.Input;
         var (settings, problem) = HostSettings.Load(folder);
-        if (problem is not null || settings.SectionProblems.Any()) { throw new FleetLaunchDenied("policy"); }
+        if (problem is not null || settings.SectionProblems.Any())
+        { throw new FleetLaunchDenied("policy", problem is not null ? "config.json cannot be read" : "config.json has a setting problem (agent-bridge-host config show)"); }
         if (settings.ReadOnly || !settings.Launch.Enabled || !settings.Agents.Enabled || !settings.Agents.LaunchEnabled)
         { throw new FleetLaunchDenied("kill-switch"); }
         if (context.Ungranted && settings.Agents.Restrictions) { throw new FleetLaunchDenied("grant-missing"); }
         // With no grant the own-account boundary is the remaining fence: the host must still be signed in to the account it prepared under.
-        if (context.Ungranted && (account() is not { Length: > 0 } current || current != context.Subject.Account)) { throw new FleetLaunchDenied("policy"); }
+        if (context.Ungranted && (account() is not { Length: > 0 } current || current != context.Subject.Account))
+        { throw new FleetLaunchDenied("policy", "this host is not signed in to the launch's account"); }
         // Under 1 GiB free on the profile's disk (agent-launch-scope.md section 11); free space that cannot be read allows the launch.
         if ((disk ?? credentials.FleetGrant.Disk).Refusal() is not null) { throw new FleetLaunchDenied("diskLow"); }
         var inbound = settings.Agents.InboundLocal.Launch;
@@ -361,7 +371,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     internal GrantSubject RemoteSubject(GrantSubject s) => account() is { Length: > 0 } mine && s.Account == mine && s.SourceHost != device
         && s.SourceHost.Length == 32 && s.SourceHost.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')
         && !string.IsNullOrWhiteSpace(s.Session) && !string.IsNullOrWhiteSpace(s.Credential) && s.ProcessInstance.Pid > 0
-        ? s : throw new FleetLaunchDenied("policy");
+        ? s : throw new FleetLaunchDenied("policy", "the stated subject is not a session on another host of this host's account");
     // A local subject keeps the credential-store principal; a remote one is keyed by its own source host.
     string Principal(GrantSubject s) => s.SourceHost == device ? credentials.SessionPrincipal(s.Session)
         : AgentProtocol.Principal(s.SourceHost, s.Session);
