@@ -651,4 +651,65 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Empty(spawned);
         if (why == "off") { Assert.False(Directory.Exists(root)); }
     }
+
+    // #7791: a named session whose keeper exited ends, and its inbox lets go of it; a live or suspended keeper's session does not.
+    [Theory, InlineData("gone"), InlineData("alive"), InlineData("suspended")]
+    public async Task A_named_session_whose_keeper_is_gone_ends_and_its_inbox_lets_go(string keeper)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var gone = false;
+        var headless = Watch(Open(alive: _ => !gone));
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Equal(session, (await launching).Session);
+        if (keeper == "suspended") { Assert.Single(Store()!.SuspendAll([(key, Keeper.Identity)]).Suspended); }
+        gone = keeper != "alive";
+
+        Assert.Equal(keeper == "gone" ? 1 : 0, headless.Reap(Store()!));
+        Assert.Equal(keeper == "gone" ? InputOwner.Legacy : InputOwner.Inbox, Store()!.OwnerOf(session));
+        Assert.Equal(keeper == "gone", Store()!.Launch(key)!.Ended);
+        Assert.Equal(0, headless.Reap(Store()!));
+    }
+
+    // A keeper that cannot be read (a refused open, an unread start time) is not proven gone: its session is kept, said once (#7791).
+    [Fact]
+    public async Task A_keeper_that_cannot_be_read_is_not_reaped()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var lines = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var presence = KeeperPresence.Unknown;
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Enqueue, alive: _ => true)
+        { CommitWait = TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10), Presence = _ => presence });
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+
+        Assert.Equal(0, headless.Reap(Store()!));
+        Assert.Equal(0, headless.Reap(Store()!));
+        Assert.Equal(InputOwner.Inbox, Store()!.OwnerOf(session));
+        Assert.Single(lines, l => l.Contains("could not be read"));
+        presence = KeeperPresence.Gone;
+        Assert.Equal(1, headless.Reap(Store()!));
+        Assert.Equal(InputOwner.Legacy, Store()!.OwnerOf(session));
+    }
+
+    // Without a way to tell a keeper is gone (alive unset), nothing ends.
+    [Fact]
+    public async Task Without_a_liveness_check_no_session_ends()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Watch(Open());
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        Assert.Equal(0, headless.Reap(Store()!));
+        Assert.Equal(InputOwner.Inbox, Store()!.OwnerOf(session));
+    }
 }

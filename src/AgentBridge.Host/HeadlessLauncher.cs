@@ -69,6 +69,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public TimeSpan SweepAfter { get; init; } = HeadlessLaunch.RegistrationGrace;
     // What the sweep waits on before it runs (tests release it); by default SweepAfter.
     internal Func<Task>? SweepDelay { get; init; }
+    // #7791: how often the keepers of named sessions are looked at; the session of one that is gone ends (Reap). Tests release ReapDelay.
+    public TimeSpan ReapEvery { get; init; } = TimeSpan.FromSeconds(10);
+    internal Func<Task>? ReapDelay { get; init; }
+    // Whether a named session's keeper is gone, proven (KeeperProcesses.Presence): only Gone ends its session. Unset: alive decides.
+    public Func<KeeperProcess, KeeperPresence>? Presence { get; init; }
+    // Launches whose keeper could not be read, logged once each until it can be.
+    readonly ConcurrentDictionary<Guid, byte> unread = new();
     // How long a resumed keeper has to load and name its session again (Chief, Dec 15: two minutes each, one at a time).
     public TimeSpan ResumeWait { get; init; } = TimeSpan.FromMinutes(2);
     // A suspended session that was not resumed (session, why): the host pushes it, in its own words.
@@ -124,6 +131,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 launch.Reattach();
                 composed = held = (current, launch, new KeeperRegistration(launch, spawner, current));
                 _ = SweepAsync(launch);
+                _ = ReapAsync(current);
             }
             return (held.Launch, held.Registration);
         }
@@ -163,6 +171,55 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     : $"headless: the restart sweep failed ({e.GetType().Name}); it runs again at the next host start or sign-in");
             }
         }
+    }
+
+    // While this composition is current: a keeper that exited (a user's stop, a crash, a reboot) no longer owns its session's input (#7791).
+    async Task ReapAsync(InboxStore over)
+    {
+        if (alive is null) { return; }
+        var failing = false;
+        while (composed is { } held && ReferenceEquals(held.Store, over))
+        {
+            try
+            {
+                await (ReapDelay?.Invoke() ?? Task.Delay(ReapEvery));
+                if (composed is not { } still || !ReferenceEquals(still.Store, over)) { return; }
+                Reap(over);
+                failing = false;
+            }
+            catch (ObjectDisposedException) { return; }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                if (!failing) { log($"headless: looking for ended keepers failed ({e.GetType().Name}); retrying"); }
+                failing = true;
+            }
+        }
+    }
+
+    // Ends the session of each named launch whose keeper is gone: not one still launching or resuming (its watch owns it), nor one whose
+    // keeper is connected, nor one whose keeper is unreadable or not known to be gone. EndSession commits only for the keeper the row still
+    // holds, so a keeper registered meanwhile keeps its session; a suspended (update) row is never ended. How many sessions ended.
+    internal int Reap(InboxStore current)
+    {
+        if (alive is null) { return 0; }
+        var connected = Channels.Connected().ToHashSet();
+        var ended = 0;
+        foreach (var (request, keeper) in current.NamedLaunches())
+        {
+            if (pending.ContainsKey(request) || connected.Contains(request) || Process(keeper) is not { } process) { continue; }
+            var presence = Presence?.Invoke(process) ?? (alive(process) ? KeeperPresence.Alive : KeeperPresence.Gone);
+            if (presence == KeeperPresence.Unknown && unread.TryAdd(request, 0))
+            { log($"headless: launch {request:D}'s keeper could not be read; its session is kept until it is known to be gone"); }
+            if (presence != KeeperPresence.Unknown) { unread.TryRemove(request, out _); }
+            if (presence != KeeperPresence.Gone) { continue; }
+            if (current.EndSession(request, keeper) is { } settled)
+            {
+                ended++;
+                keepers.TryRemove(request, out _);
+                log($"headless: launch {request:D}'s keeper is gone; its session ended ({settled} queued message(s) settled as target-ended)");
+            }
+        }
+        return ended;
     }
 
     public HeadlessLaunch? Launch() => Compose()?.Launch;
