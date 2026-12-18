@@ -17,6 +17,7 @@ namespace AgentBridge.Host;
 public sealed class HeadlessLauncher : IHeadlessLauncher
 {
     public const string Off = "agents.headless.copilot is off on this host";
+    public const string NotHeld = "this host could not hold the launch's first prompt for its session, so no headless session was started; try again shortly";
     public const string NotComposed = "this host cannot yet deliver a headless session's first prompt, so no headless session was started";
 
     readonly Func<bool> enabled;
@@ -81,7 +82,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     // The first prompt goes through the inbox, never typed (MESSAGING's HostInboxDelivery): held before the keeper is started, then delivered,
     // keyed by the launch request so a repeat is the same operation, on every keeper.session ack (retries included). Unset: nothing is held.
-    public Action<Guid, string, string>? HoldFirstPrompt { get; set; }
+    // False: the prompt could not be held, so the launch is refused before a keeper is started.
+    public Func<Guid, string, string, bool>? HoldFirstPrompt { get; set; }
     public Func<Guid, string, CancellationToken, Task>? DeliverFirstPrompt { get; set; }
     public bool Composed => HoldFirstPrompt is not null && DeliverFirstPrompt is not null;
 
@@ -103,7 +105,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         this.ancestry = ancestry ?? ProcessChain.Read;
         this.clock = clock ?? (() => DateTimeOffset.UtcNow);
         this.log = log ?? (_ => { });
-        Channels = new(session => Existing()?.LaunchOf(session));
+        Channels = new(session => Existing()?.LaunchOf(session)) { Log = this.log };
     }
 
     // The launch path over the current store; a sign-in to another account composes it again over that account's store.
@@ -172,6 +174,26 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     public string? Named(Guid key) => Existing()?.Launch(key) is { Session: { } named } ? named : null;
 
+    // What LaunchAsync would refuse a new launch for before spawning anything, read without starting or persisting.
+    // A store that cannot be opened or measured is a fixed reason, never a throw: the caller then launches typed.
+    public string? Admits()
+    {
+        try
+        {
+            // Never creates the store (launch.options asks too): one made for an account the host later leaves makes HostInbox.Owns fail
+            // closed. A host with no store yet has room.
+            return !enabled() ? Off
+                : account() is not { Length: > 0 } signedIn ? "this host is not signed in to an account"
+                : !Composed ? NotComposed
+                : !File.Exists(InboxStore.FileOf(root, signedIn)) ? null
+                : store()?.LaunchRoom() is { } full ? $"the headless launch store has no room ({full})" : null;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            return $"the headless launch store could not be read ({e.GetType().Name})";
+        }
+    }
+
     // The registered process runs under this launch's keeper: the keeper this host started, or, after a restart, the one its launch row
     // holds. Start times are compared within a second (discovery and the process table read them separately); anything unread is no.
     public bool Owns(Guid key, SessionProcess process)
@@ -208,7 +230,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously));
         if (!pending.TryAdd(start.Key, waiting)) { return new(LaunchOutcome.Refused, "this launch request is already starting"); }
         abandoned.TryRemove(start.Key, out _);
-        if (start.Request.Prompt is { Length: > 0 } prompt) { HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer); }
+        // #7803: a prompt that was not held (the account signed out under the launch, or as many launches as are kept already wait for
+        // their keepers) was only logged, and the launch went on to answer Started for a session that then sat idle with no instructions.
+        if (start.Request.Prompt is { Length: > 0 } prompt && HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer) == false)
+        {
+            pending.TryRemove(new(start.Key, waiting));
+            return new(LaunchOutcome.Refused, NotHeld);
+        }
         var reply = await headless.LaunchAsync(start.Key, ct);
         if (waiting.Refusal is { } refused) { return new(LaunchOutcome.Refused, refused); }
         if (waiting.SpawnFailed) { return new(LaunchOutcome.Failed, "the headless keeper could not be started"); }
