@@ -111,4 +111,28 @@ public sealed class RoleOrderTests : IDisposable
         Assert.Equal([D, B, C], Ids(order.Arrange([E(B), E(C), E(D)]).Sessions));
         Assert.Equal(id, order.Groups.GroupOf(K(D)));
     }
+
+    // #8199: the place and pin a first holder brings roam under the role's key, so another device that lists the session
+    // as the role draws them without waiting for the next edit.
+    [Fact]
+    public void A_first_holders_place_and_pin_roam_under_the_role()
+    {
+        var order = new SessionOrder(null);
+        Line(order, A, B, C);
+        Assert.True(order.Move(K(B), 1));
+        order.SetPinned(K(A), true);
+        var edits = 0;
+        order.OwnEdited += () => edits++;
+        order.SetHolders(Holds(A));
+        order.Arrange([E(A), E(B), E(C)]);
+
+        var other = new SessionOrder(null);
+        other.SetHolders(Holds(A));
+        other.Arrange([E(C), E(B), E(A)]);
+        other.SyncStore().ApplyBatch(order.SyncStore().Read());
+        var drawn = other.Arrange([E(A), E(B), E(C)]);
+        Assert.Equal([A], Ids(drawn.Pinned));
+        Assert.Equal([C, B], Ids(drawn.Sessions));
+        Assert.True(edits > 0);
+    }
 }
