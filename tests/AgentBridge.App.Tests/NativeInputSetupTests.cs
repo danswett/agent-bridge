@@ -106,19 +106,33 @@ public sealed class NativeInputSetupTests
 
     // #4301: the Dec 18 release train's Arm64 trace had one rendered frame with rows realised and none in view; it failed four checks.
     [Theory]
-    [InlineData("0:SDVr,16:SD-r,33:SDVr", 1, 0, 1, 1)]                       // that frame: measured, 0 ms known blank
-    [InlineData("0:SDVr,16:SD-r,400:SDVr", 1, 0, 1, 1)]                      // and a hitch before the next frame is not the view's
-    [InlineData("0:S--r,8:S--e,16:S--r,33:S--r,100:S--r,116:SDVr", 4, 100, 5, 1)] // exactly the bound: within it
-    [InlineData("0:S--r,50:SDVr,60:S--r,70:S--e,90:S--r,95:SDVe,99:S--r", 2, 30, 5, 3)] // a drawn sample ends a run; the worst is kept
-    [InlineData("0:SDVr,16:SDVr", 0, 0, 0, 0)]
-    public void A_blank_view_while_scrolling_is_measured_and_within_the_bound_fails_nothing(string samples, int frames, long ms, int blank, int runs)
+    [InlineData("0:SDVr,16:SD-r,33:SDVr", 1, 0, 0, 1, 1)]                    // that frame: measured, 0 ms known blank
+    [InlineData("0:SDVr,16:SD-r,400:SDVr", 1, 0, 0, 1, 1)]                   // and a hitch before the next frame is not the view's
+    [InlineData("0:S--r,8:S--e,16:S--r,33:S--r,100:S--r,116:SDVr", 4, 100, 100, 5, 1)] // exactly the bound: within it
+    [InlineData("0:S--r,50:SDVr,60:S--r,70:S--e,90:S--r,95:SDVe,99:S--r", 2, 30, 30, 5, 3)] // a drawn sample ends a run; the worst is kept
+    [InlineData("0:S--r,90:S--r,95:SDVr,100:S--r,180:S--r,185:SDVr,190:S--r,270:S--r", 2, 90, 250, 6, 3)] // exactly the total bound: within it
+    [InlineData("0:SDVr,16:SDVr", 0, 0, 0, 0, 0)]
+    public void A_blank_view_while_scrolling_is_measured_and_within_both_bounds_fails_nothing(string samples, int frames, long ms, long total, int blank, int runs)
     {
         var (run, why) = Burst(samples);
 
         Assert.Null(why);
+        Assert.False(run.Exceeded || run.TotalExceeded);
+        Assert.Equal((frames, ms, total, blank, runs), (run.WorstFrames, run.WorstMs, run.TotalMs, run.Samples, run.Runs));
+        Assert.Equal($"worst blank run {frames} rendered frames over {ms} ms, bound 100 ms; {total} ms blank in {runs} runs, bound 250 ms; {blank} blank samples", run.ToString());
+    }
+
+    // #8382's review: every run under the single-run bound, and the view flickering blank all the same.
+    [Theory]
+    [InlineData("0:S--r,90:S--r,95:SDVr,100:S--r,180:S--r,185:SDVr,190:S--r,270:S--r,275:SDVr,280:S--r,281:S--r")] // 90+80+80+1 ms
+    [InlineData("0:S--r,90:S--e,95:SDVe,100:S--r,190:S--e,195:SDVe,200:S--r,290:S--e")]                             // three runs of 90 ms
+    public void Many_short_blank_runs_that_add_up_past_the_total_bound_fail_though_none_is_over_its_own(string samples)
+    {
+        var (run, why) = Burst(samples);
+
+        Assert.Equal("blank runs over the total bound", why);
         Assert.False(run.Exceeded);
-        Assert.Equal((frames, ms, blank, runs), (run.WorstFrames, run.WorstMs, run.Samples, run.Runs));
-        Assert.Equal($"worst blank run {frames} rendered frames over {ms} ms, bound 100 ms; {blank} blank samples in {runs} runs", run.ToString());
+        Assert.Equal(TimeSpan.FromMilliseconds(250), NativeInputSetup.BlankRun.TotalBound);
     }
 
     [Theory]

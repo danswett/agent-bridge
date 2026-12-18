@@ -52,8 +52,9 @@ static partial class SelfTest
             var growthFloor = 0.0;
             var extentFloor = 0.0;
             // Sticky, and why. #4301: a surface whose shape held (viewport, extent floors, offset, rows) with nothing in view is
-            // measured, not latched, while the burst and its tail scroll it; it latches once a blank run passes BlankRun.Bound, or
-            // comes in the quiet after, where nothing moves and a blank view is a flash. Any other invalid sample latches at once.
+            // measured, not latched, while the burst and its tail scroll it; it latches once a blank run passes BlankRun.Bound, all
+            // of them together pass TotalBound, or one comes in the quiet after, where nothing moves and a blank view is a flash.
+            // Any other invalid sample latches at once. On every architecture, x64 included.
             var invalidSurface = false;
             var invalidWhy = "none";
             var scrolling = true;
@@ -133,7 +134,7 @@ static partial class SelfTest
                     moving, requestIndex = wheelSteps, arrived, worstRetreat, arrivalGap,
                     rows = rows.ItemsSourceView?.Count, storedRows = stored.Turns.Count, requiredRows, extentFloor, growthFloor,
                     surfaceValid = surface.Valid, invalidSurface, invalidWhy, surfaceShape = surface.Shape,
-                    blankFrames = blankRun.WorstFrames, blankMs = blankRun.WorstMs, blankSamples = blankRun.Samples,
+                    blankFrames = blankRun.WorstFrames, blankMs = blankRun.WorstMs, blankTotalMs = blankRun.TotalMs, blankSamples = blankRun.Samples,
                     drawnHistory = surface.DrawnHistory, visibleHistory = surface.VisibleHistory, visibleResponse = surface.VisibleResponse,
                 });
             }
@@ -241,7 +242,7 @@ static partial class SelfTest
                     maxExtent = Math.Max(maxExtent, scroll.ScrollableHeight);
                 }
                 AppLog.Write($"self-test: measured: bottom bounce {blankRun} (invalid surface: {invalidWhy})");
-                check(!invalidSurface, $"bottom bounce driver-surface coverage: retains a positive viewport, long extent and drawn history throughout burst, tail and quiet, with content in view but for blank runs within the bound while scrolling ({blankRun}; invalid: {invalidWhy})");
+                check(!invalidSurface, $"bottom bounce driver-surface coverage: retains a positive viewport, long extent and drawn history throughout burst, tail and quiet, with content in view but for blank runs within both bounds while scrolling ({blankRun}; invalid: {invalidWhy})");
                 var settled = worst <= 1.5 && maxOffset - minOffset <= 1.5 && maxExtent - minExtent <= 1.5;
                 check(!invalidSurface && settled,
                     $"bottom bounce control: stays settled without extent feedback (gap {worst:0.##}, travel {maxOffset - minOffset:0.##}, extent change {maxExtent - minExtent:0.##} DIP; invalid surface: {invalidWhy})");
