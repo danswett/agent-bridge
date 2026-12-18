@@ -126,6 +126,8 @@ public sealed class ArmCheckTests : IDisposable
         No("freshness stale: tested base age unreadable", result);
         Assert.DoesNotContain("reason=stale", result.Output, StringComparison.Ordinal);
         Clear(Run(_ => { }, freshnessRule: "shadow"));
+        // A snapshot the reader can't parse refuses as unreadable too, beside the incomplete refusal.
+        No("freshness stale: tested base age unreadable", Run(pr => pr.AsObject().Remove("labels"), freshnessRule: "on"));
     }
 
     // A stack layer (not into main) isn't judged by freshness: it keeps its own refusal and gains none.
