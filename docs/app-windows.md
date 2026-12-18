@@ -1201,6 +1201,12 @@ controls consume that same contract; this extraction does not disable or remove 
     because a delivery or typing outlasted its fence (90 s for an update's stop, which holds new
     deliveries from its start; 15 s for any other planned stop) is still running and nothing it typed
     is cut; the install keeps its press and retries after 1, 2, 4, then at most 5 minutes (#6493).
+    An update's stop is refused the same way while a headless session is in a turn. The host says which it was
+    (`stopRefused` in its status: a delivery, a typing worker it cannot prove gone, a headless session's turn with
+    the session's name, keepers it could not suspend, another stop), and the app says that: "Waiting for
+    <session> to finish its turn before updating" while it waits, and, if it gives up, that the update didn't
+    install because of it and that nothing was interrupted, never "an unexpected error". An older host says
+    only that it was busy.
     This delivery backoff survives app restarts, keyed by a hash of the feed and pre-release choice,
     never its private location or a process-local change counter, separately from failed-update backoff; an accepted
     device press survives an app restart (D2), however old, and goes through every install check.

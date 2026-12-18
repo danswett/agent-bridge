@@ -1259,6 +1259,41 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.NotNull(next);
     }
 
+    // Dec 18: the app could say only the refusal's words, which are the same whatever was busy. What was busy is now in the status the
+    // refused app reads next, under the unchanged words an older app matches; the log says it in the same words.
+    [Theory]
+    [InlineData("delivery")]
+    [InlineData("workerUncertain")]
+    [InlineData("stopUnderWay")]
+    public async Task A_refused_stop_keeps_its_old_words_and_says_what_was_busy_in_the_status_and_the_log(string kind)
+    {
+        var gate = new DeliveryGate();
+        var planned = new PlannedStops(gate, TimeSpan.FromMilliseconds(50), m => { lock (logged) { logged.Add(m); } }) { Refused = control.StopRefused };
+        prepareStop = () => planned.PrepareStopAsync();
+        var delivery = kind == "delivery" ? gate.TryEnterDelivery() : null;
+        if (kind == "workerUncertain") { gate.MarkWorkerUncertain(null); }
+        var held = kind == "stopUnderWay" ? await planned.PrepareStopAsync() : null;
+        var ch = await ConnectAsync();
+        Assert.Null((await ch.CallAsync<HostStatus>(HostOps.Status)).StopRefused);
+
+        var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Stop, new { }));
+
+        Assert.Equal(HostStopRequest.DeliveryBusy, refused.Message);
+        var raw = await ch.CallAsync(HostOps.Status);
+        Assert.Equal(kind, raw.GetProperty("stopRefused").GetProperty("kind").GetString());
+        var said = raw.Deserialize<HostStatus>(ProtocolJson.Options)!.StopRefused!;
+        Assert.NotNull(said.At);
+        lock (logged) { Assert.Contains($"the host was not stopped: {said.Says()}", logged); }
+        Assert.Equal(0, Volatile.Read(ref stops));
+
+        // The next stop asked is answered for itself: once it is accepted, the earlier reason is gone.
+        delivery?.Dispose();
+        held?.Dispose();
+        if (kind == "workerUncertain") { return; }
+        await ch.CallAsync(HostOps.Stop, new { });
+        Assert.Null(control.Status().StopRefused);
+    }
+
     [Fact]
     public async Task An_update_stop_holds_new_deliveries_and_waits_out_one_a_planned_stop_would_refuse_for()
     {

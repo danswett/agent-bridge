@@ -688,6 +688,11 @@ async Task<int> ServeAsync(HostHandover handover)
         push.RevalidateTrust();
     }
     push?.Start();
+    // A refused stop says why in the host's status (HostStatus.StopRefused); the control is made further down.
+    Action<StopRefusal>? stopRefused = null;
+    plannedStops.Refused = why => stopRefused?.Invoke(why);
+    headless.StopRefused = why => stopRefused?.Invoke(why);
+    headless.SessionName = fleetNames.Get;
     // A headless session an app update suspended and its keeper could not resume (its keeper and session are gone, so no row can show it):
     // the account's devices are told, in the host's words only; the log has its [keeper-resume-failed] line.
     var unresumed = 0;
@@ -1275,6 +1280,7 @@ async Task<int> ServeAsync(HostHandover handover)
         HoldProbes = () => usageMonitor?.HoldProbes(TimeSpan.FromMinutes(15)) == true
             ? "Codex's app-server, started to read its allowance, is still answering or finishing" : null,
     }, Log);
+    stopRefused = control.StopRefused;
     diagnostics.Bind(() => control.RelayNow, () => agentReadiness.Snapshot, control.StartedAt, RestartMarker.Consume(identity.Folder, TimeProvider.System.GetUtcNow()));
     agentReadiness.Start();
     // A pass, or keep-awake turned on or off, changes what the app's Settings shows.

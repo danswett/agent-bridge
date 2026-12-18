@@ -94,7 +94,8 @@ public static class HostOps
 public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool PlannedReplacement = false)
 {
     // The host's refusal while a delivery or typing outlasts its stop fence: the app's updater
-    // keeps the install it was carrying and tries again, rather than failing it (#6493).
+    // keeps the install it was carrying and tries again, rather than failing it (#6493). Every app since matches these exact words,
+    // so they never change: what was busy is said beside them, in HostStatus.StopRefused.
     public const string DeliveryBusy = "a delivery or typing is still in progress; the host was not stopped, try again later";
 
     // An update's stop holds new deliveries at once and waits this long for those already admitted
@@ -102,6 +103,49 @@ public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool Plann
     // after a planned stop's 15 s; ReplacementCall is how long the app waits for the host's answer.
     public static readonly TimeSpan ReplacementFence = TimeSpan.FromSeconds(90);
     public static readonly TimeSpan ReplacementCall = ReplacementFence + TimeSpan.FromSeconds(25);
+}
+
+// What made the host refuse a stop with DeliveryBusy. Delivery: a typed delivery or typing outlasted the fence. WorkerUncertain: a typing
+// worker that failed cannot be proven gone. HeadlessTurn: a headless session is in a turn (Session, Name). KeepersNotSuspended: the
+// headless keepers could not be suspended or asked to end. StopUnderWay: another stop holds the latch. An unknown kind reads as Other.
+[UnknownAs(Other)]
+public enum StopRefusalKind { Other, Delivery, WorkerUncertain, HeadlessTurn, KeepersNotSuspended, StopUnderWay }
+
+// Why the host refused its last host.stop (HostStatus.StopRefused). On Dec 18 an update waited all day on a headless session's turn while
+// the app could say only DeliveryBusy's words, under "an unexpected error"; the session was named in host.log alone. Session: the session
+// id, for HeadlessTurn; Name: its fleet name, when it has one. The host's log line (Says) and the app's words (Waiting) are both made
+// here, from the one record, so they cannot disagree.
+public sealed record StopRefusal(StopRefusalKind Kind, DateTimeOffset? At = null, string? Session = null, string? Name = null)
+{
+    string Who() => (Name, Session is { Length: > 0 } id ? id[..Math.Min(8, id.Length)] : null) switch
+    {
+        ({ Length: > 0 } name, { } start) => $"{name} ({start})",
+        ({ Length: > 0 } name, null) => name,
+        (_, { } start) => start,
+        _ => "(not named)",
+    };
+
+    // As the host's log says it, after "not stopping for the update yet: " or "the host was not stopped: ".
+    public string Says() => Kind switch
+    {
+        StopRefusalKind.Delivery => "a delivery or typing is still in progress",
+        StopRefusalKind.WorkerUncertain => "a typing worker that failed may still be sending keys, and its end cannot be confirmed",
+        StopRefusalKind.HeadlessTurn => $"headless session {Who()} is in a turn",
+        StopRefusalKind.KeepersNotSuspended => "headless keepers could not be suspended",
+        StopRefusalKind.StopUnderWay => "another stop of the host is already under way",
+        _ => "the host is busy",
+    };
+
+    // As a person is told it while an update waits.
+    public string Waiting() => Kind switch
+    {
+        StopRefusalKind.Delivery => "Waiting for a delivery or typing to finish before updating",
+        StopRefusalKind.WorkerUncertain => "Waiting until a typing worker that failed is confirmed gone before updating",
+        StopRefusalKind.HeadlessTurn => $"Waiting for {(Name is { Length: > 0 } name ? name : $"session {Who()}")} to finish its turn before updating",
+        StopRefusalKind.KeepersNotSuspended => "Waiting for this machine's headless sessions to pause before updating",
+        StopRefusalKind.StopUnderWay => "Waiting for another stop of the host to finish before updating",
+        _ => "Waiting for the host to be ready before updating",
+    };
 }
 
 // host.update.depart's request: the press (an Update now's request) the app is carrying. KeepRunning (D3c, a slot install,
@@ -276,6 +320,9 @@ public sealed record HostStatus
     public SignInDevices? SignInDevices { get; init; }
     // Current-host-run tests, latest per selected launcher; no persisted ready flags.
     public IReadOnlyList<AgentVerificationReport>? AgentVerifications { get; init; }
+    // Why this host refused the last host.stop it was sent (DeliveryBusy), until the next one is asked; the app reads it on the pipe
+    // that was refused. Absent when none was refused, and from an older host, whose refusal has DeliveryBusy's words alone.
+    public StopRefusal? StopRefused { get; init; }
 }
 
 // host.signIn: start GitHub's device flow through this relay (or the one the profile used).

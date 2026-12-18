@@ -1,0 +1,74 @@
+using System.Text.Json;
+using AgentBridge.App.Core;
+using AgentBridge.Host.Core;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
+using Xunit;
+
+// Why the host refused to stop (HostStatus.StopRefused): the words, and what an app and a host of different releases make of it.
+public sealed partial class HostManagerTests
+{
+    const string TurnSession = "8a9ba650-0000-4000-8000-000000000001";
+
+    [Theory]
+    [InlineData(StopRefusalKind.HeadlessTurn, TurnSession, "Harbor", "headless session Harbor (8a9ba650) is in a turn", "Waiting for Harbor to finish its turn before updating")]
+    [InlineData(StopRefusalKind.HeadlessTurn, TurnSession, null, "headless session 8a9ba650 is in a turn", "Waiting for session 8a9ba650 to finish its turn before updating")]
+    [InlineData(StopRefusalKind.HeadlessTurn, null, null, "headless session (not named) is in a turn", "Waiting for session (not named) to finish its turn before updating")]
+    [InlineData(StopRefusalKind.Delivery, null, null, "a delivery or typing is still in progress", "Waiting for a delivery or typing to finish before updating")]
+    [InlineData(StopRefusalKind.WorkerUncertain, null, null, "a typing worker that failed may still be sending keys, and its end cannot be confirmed",
+        "Waiting until a typing worker that failed is confirmed gone before updating")]
+    [InlineData(StopRefusalKind.KeepersNotSuspended, null, null, "headless keepers could not be suspended", "Waiting for this machine's headless sessions to pause before updating")]
+    [InlineData(StopRefusalKind.StopUnderWay, null, null, "another stop of the host is already under way", "Waiting for another stop of the host to finish before updating")]
+    [InlineData(StopRefusalKind.Other, null, null, "the host is busy", "Waiting for the host to be ready before updating")]
+    public void A_refusal_says_what_was_busy_for_the_log_and_for_the_person(StopRefusalKind kind, string? session, string? name, string log, string person)
+    {
+        var why = new StopRefusal(kind, Make.T0, session, name);
+        Assert.Equal((log, person), (why.Says(), why.Waiting()));
+    }
+
+    // A newer host with an older app: the status carries a field (and here a kind) the app does not know. An older host with a
+    // newer app: the field is absent. Neither fails the read; an unknown kind is a wait the app words generally.
+    [Fact]
+    public void A_status_from_a_newer_or_an_older_host_still_reads()
+    {
+        var status = JsonSerializer.SerializeToNode(FakeHost.StatusOf(), ProtocolJson.Options)!.AsObject();
+        Assert.Null(status.Deserialize<HostStatus>(ProtocolJson.Options)!.StopRefused);
+
+        status["stopRefused"] = Node("""{ "kind": "pendingUpdate", "at": "2026-12-18T10:00:00+00:00", "session": "s", "until": "later" }""");
+        status["aFieldFromTheFuture"] = Node("""{ "x": 1 }""");
+        var read = status.Deserialize<HostStatus>(ProtocolJson.Options)!.StopRefused!;
+        Assert.Equal((StopRefusalKind.Other, "s"), (read.Kind, read.Session));
+        Assert.Equal("Waiting for the host to be ready before updating", read.Waiting());
+
+        static System.Text.Json.Nodes.JsonNode Node(string json) => System.Text.Json.Nodes.JsonNode.Parse(json)!;
+    }
+
+    // The refusal's own words are what every app matches to keep its install (#6493), so they stay; what was busy is read after
+    // them, on the same pipe, and a host that does not say, or a status that cannot be read then, leaves the refusal as it was.
+    [Theory]
+    [InlineData("says")]
+    [InlineData("silent")]
+    [InlineData("unreadable")]
+    public async Task A_stop_refused_as_busy_keeps_its_words_and_carries_what_the_host_said_was_busy(string hostStatus)
+    {
+        var turn = new StopRefusal(StopRefusalKind.HeadlessTurn, Make.T0, TurnSession, "Harbor");
+        var refused = false;
+        host.On(HostOps.Status, _ => refused && hostStatus == "unreadable" ? throw new InvalidOperationException("the status cannot be read now") : host.Status);
+        host.On(HostOps.Stop, _ =>
+        {
+            refused = true;
+            if (hostStatus == "says") { host.Status = host.Status with { StopRefused = turn }; }
+            throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
+        });
+        host.Start();
+
+        var thrown = await Assert.ThrowsAsync<HostRefusedException>(() => manager.StopAsync());
+
+        Assert.Equal(HostStopRequest.DeliveryBusy, thrown.Message);
+        // Released apps compare the refusal with exactly this.
+        Assert.Equal("a delivery or typing is still in progress; the host was not stopped, try again later", HostStopRequest.DeliveryBusy);
+        Assert.Equal(hostStatus == "says" ? turn : null, thrown.Stop);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.False(File.Exists(Path.Combine(manager.Layout.ProfileFolder, HostLauncherContract.StopMarker)));
+    }
+}

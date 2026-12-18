@@ -535,6 +535,72 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(new[] { connected, broken }.Order(), headless.Suspended().Select(s => s.Key).Order());
     }
 
+    // Dec 18: an update waited all day on one headless session's turn, which only host.log named; the app could say only that "a delivery
+    // or typing" was in progress. The refusal now carries the session and its fleet name, and the log line is made from that record.
+    [Fact]
+    public async Task An_update_refused_for_a_session_in_a_turn_names_that_session_in_the_refusal_and_in_the_log()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var lines = new List<string>();
+        var refusals = new List<AgentBridge.Local.StopRefusal>();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Add)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel);
+        headless.StopRefused = refusals.Add;
+        headless.SessionName = id => id == session ? "Harbor" : null;
+        // A turn in flight: an operation for the session, claimed for dispatch.
+        var bytes = System.Text.Encoding.UTF8.GetBytes("work");
+        var op = Guid.NewGuid();
+        Assert.NotNull(Store()!.Admit(AgentBridge.Inbox.Contract.Envelope.Create(new(1, op, "acct",
+            new(session, AgentBridge.Inbox.Contract.AddressMode.SuccessorAllowed, null), Guid.NewGuid(), 1, 1, AgentBridge.Inbox.Contract.Verb.Append,
+            AgentBridge.Inbox.Contract.MessageClass.Normal, AgentBridge.Inbox.Contract.Schedule.NextTurn, null, null, null, "text/plain", bytes.Length,
+            Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "c", null, null),
+            new(AgentBridge.Inbox.Contract.OriginKind.Agent, "local", "peer"))).Receipt);
+        var queued = Store()!.Outcome(op)!.Value;
+        Assert.Null(Store()!.Transition(op, queued.Revision, queued.Receipt.Uncertain(AgentBridge.Inbox.Host.InboxHost.Dispatching)));
+
+        Assert.Null(await headless.SuspendForUpdateAsync());
+
+        var refusal = Assert.Single(refusals);
+        Assert.Equal((AgentBridge.Local.StopRefusalKind.HeadlessTurn, session, "Harbor"), (refusal.Kind, refusal.Session, refusal.Name));
+        Assert.Equal($"headless session Harbor ({session[..8]}) is in a turn", refusal.Says());
+        Assert.Contains($"not stopping for the update yet: {refusal.Says()}", lines);
+        Assert.Equal("Waiting for Harbor to finish its turn before updating", refusal.Waiting());
+        Assert.Empty(channel.Sent);
+        Assert.True(Store()!.Launch(key)!.Registered);
+    }
+
+    // The same refusal when the keepers cannot be suspended: said as that, never as a delivery.
+    [Fact]
+    public async Task An_update_whose_keepers_could_not_be_asked_to_end_is_refused_as_keepers_not_suspended()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var lines = new List<string>();
+        var refusals = new List<AgentBridge.Local.StopRefusal>();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Add)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        headless.Channels.Registered(key, new KeeperChannelsTests.Chan { Fails = new IOException("pipe broken") });
+        headless.StopRefused = refusals.Add;
+
+        Assert.False((await headless.SuspendForUpdateAsync())!.Complete);
+
+        Assert.Equal(AgentBridge.Local.StopRefusalKind.KeepersNotSuspended, Assert.Single(refusals).Kind);
+        Assert.Contains(lines, l => l.StartsWith($"not stopping for the update yet: {refusals[0].Says()}: 1 suspended keeper(s) could not be asked to end", StringComparison.Ordinal));
+    }
+
     // Convert to headless: a typed session whose console exited is adopted as a launch born suspended, inbox-owned, with its spawn settings
     // kept, and resumed as an update's is. A second adoption of the session is refused and keeps nothing.
     [Fact]

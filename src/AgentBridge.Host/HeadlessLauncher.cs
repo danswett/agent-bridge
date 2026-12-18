@@ -481,21 +481,39 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 .Where(k => k.k is not null).ToDictionary(k => k.r, k => k.k);
             if (keepers.Count == 0) { return new([], true); }
             var (busy, suspended) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
-            if (busy is not null) { log($"not stopping for the update yet: headless session {busy[..Math.Min(8, busy.Length)]} is in a turn"); return null; }
+            if (busy is not null) { Refuse(new(StopRefusalKind.HeadlessTurn, Session: busy, Name: NameOf(busy))); return null; }
             using var bound = new CancellationTokenSource(EndSend);
             var sent = await Task.WhenAll(suspended.Select(request => Channels.EndAsync(request, bound.Token)
                 .ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default)));
             var missed = sent.Count(s => !s);
             var ended = suspended.Select(request => Process(keepers[request])).OfType<KeeperProcess>().ToList();
-            log(missed == 0 ? $"suspended {ended.Count} headless keeper(s) for the update; the new host resumes their sessions"
-                : $"not stopping for the update yet: {missed} suspended headless keeper(s) could not be asked to end; all are resumed once they have exited");
+            if (missed == 0) { log($"suspended {ended.Count} headless keeper(s) for the update; the new host resumes their sessions"); }
+            else { Refuse(new(StopRefusalKind.KeepersNotSuspended), $": {missed} suspended keeper(s) could not be asked to end; all are resumed once they have exited"); }
             return new(ended, missed == 0);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            log($"not stopping for the update yet: headless keepers could not be suspended ({e.GetType().Name})");
+            Refuse(new(StopRefusalKind.KeepersNotSuspended), $" ({e.GetType().Name})");
             return null;
         }
+    }
+
+    // Why an update's stop is refused here, for the app (HostStatus.StopRefused), and a session's fleet name for it. The log line carries
+    // the same words (StopRefusal.Says), so what a person reads in the app is what host.log says. A hook that fails changes nothing.
+    public Action<StopRefusal>? StopRefused { get; set; }
+    public Func<string, string?>? SessionName { get; set; }
+
+    string? NameOf(string session)
+    {
+        try { return SessionName?.Invoke(session); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
+
+    void Refuse(StopRefusal why, string detail = "")
+    {
+        log($"not stopping for the update yet: {why.Says()}{detail}");
+        try { StopRefused?.Invoke(why); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"the update stop's refusal could not be reported: {e.GetType().Name}"); }
     }
 
     // An update's stop given back: the suspended sessions are resumed only once their old keepers have exited (a keeper holds its session's

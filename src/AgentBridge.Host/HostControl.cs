@@ -255,8 +255,19 @@ public sealed class HostControl
             McpRegistration = options.AgentSetup?.McpRegistration,
             SignInDevices = options.SignInDevices?.Invoke(Volatile.Read(ref appDevice)),
             AgentVerifications = options.AgentVerification?.Snapshot,
+            StopRefused = stopRefused,
         };
     }
+
+    // Why a stop is being refused (PlannedStops, HeadlessLauncher), before the refusal is answered: the app that was refused reads it
+    // from the status on the same pipe, and an app following the status sees it change.
+    public void StopRefused(StopRefusal why)
+    {
+        lock (gate) { stopRefused = why with { At = options.Time.GetUtcNow() }; }
+        Changed();
+    }
+
+    StopRefusal? stopRefused;
 
     HostSettingsView Configured()
     {
@@ -364,6 +375,8 @@ public sealed class HostControl
                 return RelayAccount();
             case HostOps.Stop:
                 log("stopping: asked by the app");
+                // The reason kept is this ask's own, never an earlier one's.
+                lock (gate) { stopRefused = null; }
                 var abandonProbes = Read<HostStopRequest>(data)?.AbandonUsageProbes == true;
                 var replacement = Read<HostStopRequest>(data)?.PlannedReplacement == true;
                 IDisposable? prepared;
