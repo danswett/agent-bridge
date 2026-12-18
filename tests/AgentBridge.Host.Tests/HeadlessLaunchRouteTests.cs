@@ -150,6 +150,45 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
 
     const string Session = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 
+    // Its check awaited, during which the session to resume is started at a console (Live): the holder a resume must read again after it.
+    sealed class AccountWhile(Action meanwhile) : ILaunchAccount
+    {
+        public async Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken)
+        {
+            await Task.Yield();
+            meanwhile();
+            return LaunchAccount.Allowed("fake-pat-headless");
+        }
+    }
+
+    // P1 (#8257): an ended headless session resumed at its console while the resume's account check is awaited is refused as a live
+    // session is, before anything is prepared or adopted: the headless path never sees it, so no keeper loads it beside the console.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_headless_resume_reads_its_sessions_holders_again_after_the_account_check(bool resumedMeanwhile)
+    {
+        const string Ended = "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f";
+        Resumable(Ended, app, "ended headless");
+        var taken = new Taken();
+        var launcher = Launcher(Config(), headless: taken, account: new AccountWhile(() => { if (resumedMeanwhile) { Live(Ended, 7400); } }));
+
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Ended, Headless = true }, "phone");
+
+        if (resumedMeanwhile)
+        {
+            Assert.Equal((LaunchOutcome.Refused, "that session is already running; two agents on one session would corrupt it"), (result.Outcome, result.Reason));
+            Assert.Empty(taken.Seen);
+        }
+        else
+        {
+            var start = Assert.Single(taken.Seen);
+            Assert.Equal(Ended, start.Request.Resume);
+            Assert.Null(start.Holder!());
+        }
+        Assert.Empty(starter.Specs);
+    }
+
     sealed class Converting : IHeadlessLauncher
     {
         public bool Composed => true;

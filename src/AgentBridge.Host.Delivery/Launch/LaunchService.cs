@@ -1197,8 +1197,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // #7338 follow-up: a remote launch's slot proof is taken now, so every refusal below still drops it; it is run once checks pass.
         slotProofs.TryRemove(key, out var proof);
         if (options.Headless is not { Composed: true } headless) { return Refused("headless launch is not available on this host"); }
-        if (plan.Launcher.Id != "copilot" || plan.Resume is not null || plan.Transfer is not null || plan.Isolated is not null || plan.OneShot)
-        { return Refused("a headless launch is a new Copilot session in a plain approved workspace"); }
+        // Ruling A (Dec 15): a resume reopens an ended headless session in its own folder (HeadlessLauncher checks that it is one).
+        if (plan.Launcher.Id != "copilot" || plan.Transfer is not null || plan.Isolated is not null || plan.OneShot)
+        { return Refused("a headless launch is a Copilot session, new or resumed, in a plain approved workspace"); }
         var agentPrincipal = fleet || peer.StartsWith("agent:", StringComparison.Ordinal) ? peer : null;
         if (agentPrincipal is not null && (fleet || !worker))
         { return Refused("an agent's headless launch is an ungranted fleet worker's new session in a plain workspace; nothing was started"); }
@@ -1209,6 +1210,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             Agent = plan.Launcher.Id,
             Workspace = plan.Workspace,
+            Resume = plan.Resume?.Id,
             Cwd = plan.Directory,
             Model = plan.Model.Length > 0 ? plan.Model : null,
             Permissions = plan.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask,
@@ -1250,12 +1252,23 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
         if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
-        if (dispatch is not null && Unsettled(plan) is { } unsettled) { return Refused(unsettled); }
+        if (dispatch is not null && (Unsettled(plan) ?? (agentPrincipal is not null ? AgentResumeUnsettled(plan) : null)) is { } unsettled) { return Refused(unsettled); }
+        // A resume's session read again after every wait above (the account check, the slot proof), as StartAsync reads it: one resumed since,
+        // at a console or by another launch, or whose discovery became held, is refused before anything is prepared, so it stays ended and
+        // resumable under its old launch. HeadlessStart.Holder asks once more just before the adopt commits (ACP's session/load takes no lock).
+        string? Holder() => plan.Resume is not { } target ? null
+            : HeldFor(plan) is { } held ? HeldReason(held)
+            : source.Get(target.Id) is not null || Starting(target.Id) ? "that session is already running; two agents on one session would corrupt it"
+            : source.OtherHolder(target.Id, new HashSet<SessionProcess>()) is { } other ? $"another process may hold that session ({other}); two agents on one session would corrupt it"
+            : null;
+        if (plan.Resume is not null && HeldFor(plan) is { } heldNow) { return new LaunchResult(LaunchOutcome.Busy, HeldReason(heldNow)); }
+        if (Holder() is { } holding) { return Refused(holding); }
         if (ct.IsCancellationRequested) { return Refused(Withdrawn); }
         Action<string>? auditRegistered = null;
         if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
         // Marked headless, so a restart before the keeper's launch row exists is still recovered (RecoverHeadless).
         provenance.Preparing(key, "", worker ? "fleet" : null, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), depth: agentPrincipal is not null ? 1 : 0,
+            supersedesFleet: worker && plan.Resume is not null, resumes: plan.Resume?.Id,
             sessionRole: plan.SessionRole, displayRole: plan.DisplayRole, agentOrigin: agentPrincipal is not null, headless: true, replaces: plan.Replaces);
         // H2 (Eng ruling, Dec 14): the session's agent credential, issued before Copilot chooses the session's id, one per launch under the
         // launch's provisional session with a short life to commit. It is bound to the keeper at spawn and answers nothing until the keeper
@@ -1295,7 +1308,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             result = await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
                 plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = proofFresh,
-                Depth = agentPrincipal is not null ? 1 : 0 }, ct);
+                Holder = plan.Resume is null ? null : Holder, Depth = agentPrincipal is not null ? 1 : 0 }, ct);
         }
         catch { GiveUp(failed: false); throw; }
         if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed) { GiveUp(failed: false); return result; }

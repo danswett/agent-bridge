@@ -17,12 +17,16 @@ public sealed class HeadlessLaunchRequestTests
         Assert.Null(LaunchProtocol.Check(Headless() with { Headless = false, Agent = "claude" }));
     }
 
+    // Ruling A: a headless resume of an ended headless session is taken on the wire; the host checks that the session is one.
+    [Fact]
+    public void A_headless_resume_is_taken_on_the_wire() =>
+        Assert.Null(LaunchProtocol.Check(Headless() with { Workspace = null, Resume = "11111111-1111-4111-8111-111111111111" }));
+
     public static TheoryData<LaunchRequest> NotHeadlessable => new()
     {
         Headless() with { Agent = null },
         Headless() with { Agent = "claude" },
         Headless() with { Agent = "agency" },
-        Headless() with { Workspace = null, Resume = "11111111-1111-4111-8111-111111111111" },
         Headless() with { Transfer = new LaunchTransfer { From = "host", Session = "s" } },
         Headless() with { OneShot = true },
         Headless() with { Attachments = [new AttachmentRef { Id = Guid.NewGuid().ToString() }] },
