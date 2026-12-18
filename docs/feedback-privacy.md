@@ -49,7 +49,7 @@ described separately below.
 | Agents | At most 20 supported agent-kind enums and validated versions; no executable paths, arguments or session names |
 | Configuration | Reviewed setting-name enums and typed enum/boolean/bounded-number values only; never credentials, endpoints, roots, paths or an arbitrary string setting |
 | Journal | At most 200 structured entries of at most 400 characters each: closed stage/outcome/reason codes, bounded durations/counts and validated component versions |
-| Crash summary | At most five structured summaries of at most 8000 characters each; closed failure codes and reviewed numeric/enum fields, not raw dumps, stack text or exception messages. An automatic crash report (not these summaries) also carries at most 20 frame names: the metadata names of the app's own types and methods the error passed through, `[app]` for one of them whose name is withheld, and `[external]` for anything else; never a file, line, argument or message ([crash-reports.md](design/crash-reports.md)) |
+| Crash summary | At most five structured summaries of at most 8000 characters each; closed failure codes and reviewed numeric/enum fields, not raw dumps, stack text or exception messages. An automatic crash report (not these summaries) also carries at most 20 frame names: the metadata names of the app's own types and methods the error passed through, `[app]` for one of them whose name is withheld, and `[external]` for anything else; never a file, line, argument or message. Each is held to an identifier grammar and still checked for a credential-shaped value ([crash-reports.md](design/crash-reports.md)) |
 | Note | Tester-authored text, at most 1000 characters, with residual-disclosure warning and final preview |
 | Screenshot | One explicitly selected PNG, at most 1 MiB, shown before Send; never automatic capture |
 | Session turns | Separate, initially unchecked selection of one locally named session; at most 20 turns of 2000 characters each, shown before Send |
@@ -70,7 +70,12 @@ placeholders, a log entry naming a credential masked in place, and nothing
 sent if masking fails; crash records go as closed fields only (time, exception
 type and code, the app's own frames). The off-by-default "Include
 additional diagnostic data" choice adds a wider log, masked the same way (at
-most 2000 lines and 256 KB). Their limits above do not approve their raw
+most 2000 lines and 256 KB), and up to 10 Windows Error Reporting records of
+Slipgates' own programs as closed fields only (time, event type, program,
+versions, fault module, exception code and offset; no paths, modules or UI
+text), and up to 10 Application event-log entries about them as closed fields
+only (time, provider, event id, program, versions, fault module, exception code,
+offset and type; no paths, ids, messages or stacks). Their limits above do not approve their raw
 contents. Replace them with reviewed typed projections and pin their absence of
 private content, an open gap while real reports send for the beta; do not describe the current bundle
 as meeting this target solely because it has a preview or a redactor.

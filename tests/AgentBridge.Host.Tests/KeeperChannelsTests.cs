@@ -71,8 +71,8 @@ public sealed class KeeperChannelsTests
         Assert.Equal(["keeper.end"], after.Sent);
     }
 
-    static JsonElement Turn(Guid request, string? turn, string? since = "2026-12-16T18:00:00.0000000+00:00", int held = 0, int urgent = 0) =>
-        JsonSerializer.SerializeToElement(new { request = request.ToString("D"), turn, since = turn is null ? null : since, held, urgent });
+    internal static JsonElement Turn(Guid request, string? turn, string? since = "2026-12-16T18:00:00.0000000+00:00", int held = 0, int urgent = 0, string? epoch = null) =>
+        JsonSerializer.SerializeToElement(new { request = request.ToString("D"), turn, since = turn is null ? null : since, held, urgent, epoch });
 
     static string? Result(object answer) => JsonSerializer.SerializeToElement(answer) is var e && e.TryGetProperty("result", out var r) ? r.GetString() : null;
     static string? Reason(object answer) => JsonSerializer.SerializeToElement(answer).TryGetProperty("reason", out var r) ? r.GetString() : null;
@@ -91,9 +91,15 @@ public sealed class KeeperChannelsTests
         Assert.Equal("not-registered", Reason(channels.Report(other, Turn(request, "acp-turn-1"), now)));
         Assert.Equal("bad-argument", Reason(channels.Report(keeper, Turn(request, "acp-turn-1", held: 1, urgent: 2), now)));
         Assert.Equal("bad-argument", Reason(channels.Report(keeper, Turn(request, "acp-turn-1", since: "yesterday"), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, Turn(request, "acp-turn-1", epoch: "epoch-1"), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, Turn(request, "acp-turn-1", epoch: Guid.Empty.ToString("D")), now)));
         Assert.Empty(log);
+        var epoch = Guid.NewGuid();
+        Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1", epoch: epoch.ToString("D")), now)));
+        Assert.Equal(epoch, channels.TurnOf(Session, now)?.Turn.Epoch);
 
         Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1", held: 0), now)));
+        Assert.Null(channels.TurnOf(Session, now)?.Turn.Epoch);
         Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1", held: 2, urgent: 1), now)));
         Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1", held: 2, urgent: 1), now)));
         Assert.Equal(("acp-turn-1", 2, 1, now), channels.TurnOf(Session, now) is { } t ? (t.Turn.Turn, t.Turn.Held, t.Turn.Urgent, t.At) : default);

@@ -29,8 +29,9 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     public object Report(IProtocolChannel channel, JsonElement data, DateTimeOffset now)
     {
         // A null turn and since may be written or left out (the writer may omit nulls); nothing else is taken.
-        JsonElement t = default, s = default;
-        if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any(p => p.Name is not ("request" or "turn" or "since" or "held" or "urgent"))
+        JsonElement t = default, s = default, e = default;
+        Guid epoch = default;
+        if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any(p => p.Name is not ("request" or "turn" or "since" or "held" or "urgent" or "epoch"))
             || !data.TryGetProperty("request", out var r) || r.ValueKind != JsonValueKind.String || !Guid.TryParseExact(r.GetString(), "D", out var request)
             || data.TryGetProperty("turn", out t) && t.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)
             || data.TryGetProperty("since", out s) && s.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)
@@ -38,9 +39,11 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
             || !data.TryGetProperty("held", out var h) || !h.TryGetInt32(out var held) || held < 0
             || !data.TryGetProperty("urgent", out var u) || !u.TryGetInt32(out var urgent) || urgent < 0 || urgent > held
             || t.ValueKind == JsonValueKind.String && t.GetString() is { Length: 0 or > 64 }
-            || s.ValueKind == JsonValueKind.String && !DateTimeOffset.TryParseExact(s.GetString(), "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
+            || s.ValueKind == JsonValueKind.String && !DateTimeOffset.TryParseExact(s.GetString(), "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
+            || data.TryGetProperty("epoch", out e) && e.ValueKind is not JsonValueKind.Null
+                && (e.ValueKind != JsonValueKind.String || !Guid.TryParseExact(e.GetString(), "D", out epoch) || epoch == Guid.Empty))
         {
-            return Refused("bad-argument", "keeper.turn takes only a request, a turn and its start (both null or absent between turns), held and urgent counts");
+            return Refused("bad-argument", "keeper.turn takes only a request, a turn and its start (both null or absent between turns), held and urgent counts and a runtime epoch");
         }
         if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
         { return Refused("not-registered", "no keeper is registered for that request on this connection"); }
@@ -50,7 +53,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
             if (turns.TryRemove(request, out var ended)) { Log($"[keeper-turn] launch {request:D} turn {ended.Turn.Turn} ended"); }
             return new { result = "reported" };
         }
-        var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent);
+        var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent, epoch == Guid.Empty ? null : epoch);
         turns[request] = (turn, now);
         if (was.Turn?.Turn != id)
         {

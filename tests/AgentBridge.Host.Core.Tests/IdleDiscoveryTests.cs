@@ -214,13 +214,89 @@ public class IdleDiscoveryTests
         Assert.Equal(callbacks, time.Callbacks);
     }
 
-    static SessionSource Source(Fixture f, CountingClock time, TimeSpan? watchdog = null) => new(new SessionSourceOptions
+    [Fact]
+    public async Task Settled_session_is_reconciled_on_its_exit_not_every_poll_interval()
+    {
+        using var f = new Fixture();
+        Fixture.Append(f.CopilotSession(Id, 100), Copilot.User("go", 3600), Copilot.TurnStart(3600), Copilot.TurnEnd(3601));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        var exits = new ExitWatches();
+        var queries = 0;
+        f.Processes.Queried = _ => Interlocked.Increment(ref queries);
+        var time = new CountingClock();
+        await using var source = Source(f, time, watchExit: exits.Watch);
+        await source.StartAsync();
+        Assert.Equal(SessionStatus.Idle, source.Get(Id)!.Status);
+        var (pid, watch) = Assert.Single(exits.Asked);
+        Assert.Equal(100, pid);
+        Assert.Equal(TimeSpan.FromSeconds(15), await time.NextTimer());
+        var startup = queries;
+        time.Advance(TimeSpan.FromSeconds(14));
+        Assert.Equal(startup, Volatile.Read(ref queries));
+        Assert.Equal(0, time.Callbacks);
+
+        f.Processes.Exit(AgentKind.Copilot, 100);
+        watch.Fire();
+        // Reconciled at once, then polled while the exit is recent.
+        Assert.Equal(TimeSpan.FromSeconds(1), await time.NextTimer());
+        Assert.Null(source.Get(Id));
+        Assert.True(watch.Disposed);
+        Assert.Single(exits.Asked);
+    }
+
+    [Theory]
+    [InlineData("unheard")]
+    [InlineData("working")]
+    [InlineData("no file watcher")]
+    public async Task A_session_not_settled_under_watch_keeps_the_poll_interval(string why)
+    {
+        using var f = new Fixture();
+        var transcript = f.CopilotSession(Id, 100);
+        Fixture.Append(transcript, Copilot.User("go", 3600), Copilot.TurnStart(3600));
+        if (why != "working") { Fixture.Append(transcript, Copilot.TurnEnd(3601)); }
+        f.Processes.Run(AgentKind.Copilot, 100);
+        var exits = new ExitWatches { Refuse = why == "unheard" };
+        var time = new CountingClock();
+        await using var source = Source(f, time, watchExit: exits.Watch, fileWatcher: why != "no file watcher");
+        await source.StartAsync();
+        Assert.NotNull(source.Get(Id));
+        for (var second = 0; second < 3; second++)
+        {
+            Assert.Equal(TimeSpan.FromSeconds(1), await time.NextTimer());
+            time.Advance(TimeSpan.FromSeconds(1));
+        }
+        Assert.Single(exits.Asked);
+    }
+
+    sealed class ExitWatches
+    {
+        public bool Refuse { get; init; }
+        public List<(int Pid, Watch Handle)> Asked { get; } = [];
+
+        public IDisposable? Watch(int pid, DateTimeOffset? started, Action exited)
+        {
+            var handle = new Watch(exited);
+            lock (Asked) { Asked.Add((pid, handle)); }
+            return Refuse ? null : handle;
+        }
+    }
+
+    sealed class Watch(Action exited) : IDisposable
+    {
+        public bool Disposed { get; private set; }
+        public void Fire() => exited();
+        public void Dispose() => Disposed = true;
+    }
+
+    static SessionSource Source(Fixture f, CountingClock time, TimeSpan? watchdog = null,
+        Func<int, DateTimeOffset?, Action, IDisposable?>? watchExit = null, bool fileWatcher = true) => new(new SessionSourceOptions
     {
         CopilotHome = f.CopilotHome,
         ClaudeHome = f.ClaudeHome,
         CodexHome = f.CodexHome,
         CoalesceInterval = TimeSpan.Zero,
-        UseFileSystemWatcher = false,
+        UseFileSystemWatcher = watchExit is not null && fileWatcher,
+        WatchExit = watchExit,
         NotRespondingAfter = watchdog ?? TimeSpan.MaxValue,
         NotRespondingBusyAfter = TimeSpan.MaxValue,
     }, f.Processes, time);
