@@ -1084,7 +1084,7 @@ public sealed partial class ReplyService : ISessionReplier
             }
             // A person's idle-only send with files types no fenced handoff, so the handoff's screen check is made here: a stale Idle while the
             // screen still shows a turn or a dialog never takes them (#7670 review; an agent's files to Claude take the handoff itself).
-            if (handoff is null && requireIdle && claim is not null && box.ForHandoff(agent, rows, requireIdle).Checks!.Any(c => !c.Passes(rows)))
+            if (handoff is null && requireIdle && claim is not null && box.ForHandoff(agent, rows, requireIdle).Checks!.Any(c => !c.Passes(rows, screen.Cursor)))
             { return Done(Refused($"{name}'s screen still shows a turn or a dialog, so nothing was typed") with { Refusal = ReplyRefusal.Busy }); }
             // m125: words already in Claude's unlabeled box (a draft, or a delivery's leftover) go with the reply as one prompt.
             before = agent == AgentKind.Claude && handoff is null && !box.Empty && box.Content.Length > 0 ? box.Content : null;

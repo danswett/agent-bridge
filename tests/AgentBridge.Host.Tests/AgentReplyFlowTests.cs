@@ -729,12 +729,17 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(AnswerOutcome.Delivered, (await ReplyAsync(ClaudeId, "look", Upload(Png(300)))).Outcome);
     }
 
-    [Fact]
-    public async Task An_idle_only_send_with_files_types_nothing_while_a_stale_idle_screen_still_shows_a_turn()
+    // #7670 review: with the cursor reported, an empty Claude box's handoff checks include its caret, which the idle check holds to
+    // the cursor read with the rows rather than failing for want of one.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_idle_only_send_with_files_types_nothing_while_a_stale_idle_screen_still_shows_a_turn(bool cursor)
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
         await source.RefreshAsync();
         Assert.Equal(SessionStatus.Idle, source.Get(ClaudeId)!.Status);
+        if (cursor) { console.Cursor = new ScreenCell(2, 5); }
         console.Rows = ClaudeIdle();
         console.Rows[^1] += " · esc to interrupt";
         var shot = Upload(Png(100));
@@ -1423,7 +1428,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             if (plan.Final?.Invoke() is { } why) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {why}")); }
             var rows = Rows;
             if (plan.Sends[0].Expect is { } expect && expect.Any(e => e.Row >= rows.Count || Worker.Read(rows[e.Row]) != Worker.Read(e.Text)) ||
-                plan.Sends[0].Checks?.Any(check => !check.Passes(rows)) == true)
+                plan.Sends[0].Checks?.Any(check => !check.Passes(rows, Cursor)) == true)
             {
                 return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, WorkerInjector.ScreenChanged));
             }
@@ -1437,8 +1442,11 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             if (FailReads) { throw new IOException("the console went away"); }
             var rows = Rows;
             AfterRead?.Invoke(rows);
-            return Task.FromResult(new ConsoleScreen([.. rows.Select(Worker.Read)], null));
+            return Task.FromResult(new ConsoleScreen([.. rows.Select(Worker.Read)], null) { Cursor = Cursor });
         }
+
+        // The console cursor the worker reports with the rows; none by default, as a host before #8003.
+        public ScreenCell? Cursor;
 
         // What the agent does once it has been looked at, with what was seen.
         public Action<List<string>>? AfterRead;
