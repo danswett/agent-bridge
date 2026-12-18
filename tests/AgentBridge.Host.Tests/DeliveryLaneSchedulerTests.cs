@@ -16,6 +16,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         public readonly FakeTimeProvider Clock = new();
         public readonly List<byte[]> Disk = [];
         public readonly List<string> Logs = [];
+        public readonly List<(string Session, string Text)> Flags = [];
         public readonly List<(string Id, string Reason)> Notices = [];
         public readonly List<(string Id, DeliveryNoticeCause Cause)> Causes = [];
         public readonly List<DeliveryHeader> Sent = [];
@@ -61,6 +62,8 @@ public sealed partial class DeliveryLaneSchedulerTests
             }, n => { Assert.Equal("system", n.From); Notices.Add((n.Item.Id, n.Reason)); Causes.Add((n.Item.Id, n.Cause)); Noticing?.Invoke(); }, Clock)
             {
                 BatchDispatch = batch,
+                Log = Logs.Add,
+                Flag = (session, text) => Flags.Add((session, text)),
                 Adapter = _ => Adapter,
                 QueueStore = store,
                 TargetFailure = targetFailure,

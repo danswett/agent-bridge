@@ -94,12 +94,17 @@ internal sealed partial class DeliveryLaneScheduler
     }
 
     // Under sync: queues one flag per stuck session per FlagEvery; the next dispatch pass hands it to Flag outside the lock.
-    void FlagChief(string session, string reason, int count, DateTimeOffset since, DateTimeOffset now)
+    void FlagChief(string session, string reason, int count, DateTimeOffset since, DateTimeOffset now) =>
+        QueueFlag(session, now, $"agent-bridge-host: mailbox stuck: session {session} reason {reason}, {count} held since {since:O}. " +
+            $"Nothing is typed; it is probed again every {Reprobe.TotalMinutes:0} minutes.");
+
+    // Under sync: one flag per stuck session per FlagEvery, whatever stuck it (a mailbox hold or a typed lane's box).
+    bool QueueFlag(string session, DateTimeOffset now, string text)
     {
-        if (Flag is null || flagged.TryGetValue(session, out var last) && now - last < FlagEvery) { return; }
+        if (Flag is null || flagged.TryGetValue(session, out var last) && now - last < FlagEvery) { return false; }
         flagged[session] = now;
-        flags.Add((session, $"agent-bridge-host: mailbox stuck: session {session} reason {reason}, {count} held since {since:O}. " +
-            $"Nothing is typed; it is probed again every {Reprobe.TotalMinutes:0} minutes."));
+        flags.Add((session, text));
+        return true;
     }
 
     // Outside the scheduler lock, at the start of a dispatch pass. A flag that cannot be offered is logged, never thrown into the pass.
