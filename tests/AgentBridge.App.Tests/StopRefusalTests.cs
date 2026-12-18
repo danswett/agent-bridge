@@ -43,6 +43,20 @@ public sealed partial class HostManagerTests
         static System.Text.Json.Nodes.JsonNode Node(string json) => System.Text.Json.Nodes.JsonNode.Parse(json)!;
     }
 
+    // Review of #8389: the 1 s bound began only once the request was sent. Deaf: a channel that never sends or answers, whatever it is given.
+    [Fact]
+    public async Task The_reason_is_given_up_at_its_bound_though_the_host_never_takes_the_request() =>
+        Assert.Null(await HostManager.StopRefusedAsync(new Deaf(), "r", TimeSpan.FromMilliseconds(300), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10)));
+
+    sealed class Deaf : AgentBridge.Transport.IClientChannel
+    {
+        public string PeerId => "deaf"; public string PeerName => "deaf"; public string PeerKind => "local"; public bool IsOpen => true; public Task Closed => Task.Delay(Timeout.Infinite); public Exception? CloseReason => null;
+        public System.Threading.Channels.ChannelReader<AgentBridge.Transport.ChannelEvent> Events { get; } = System.Threading.Channels.Channel.CreateUnbounded<AgentBridge.Transport.ChannelEvent>().Reader;
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L); public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) => new TaskCompletionSource<JsonElement>().Task;
+        public Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) => new TaskCompletionSource<(JsonElement, long)>().Task;
+    }
+
     // The refusal's own words are what every app matches to keep its install (#6493), so they stay; what was busy is read after
     // them, on the same pipe, and a host that does not say, or a status that cannot be read then, leaves the refusal as it was.
     [Theory]

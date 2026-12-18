@@ -503,12 +503,6 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public Action<StopRefusal>? StopRefused { get; set; }
     public Func<string, string?>? SessionName { get; set; }
 
-    // Whether the session still has the turn in flight that an update's stop was refused for; not known is taken as still so.
-    public bool InTurn(string session)
-    {
-        try { return Existing()?.InTurn(session) != false; } catch (Exception e) when (e is not OutOfMemoryException) { return true; }
-    }
-
     string? NameOf(string session)
     {
         try { return SessionName?.Invoke(session); }

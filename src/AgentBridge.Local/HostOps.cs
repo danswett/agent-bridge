@@ -106,19 +106,18 @@ public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool Plann
     public static readonly TimeSpan ReplacementCall = ReplacementFence + TimeSpan.FromSeconds(25);
 }
 
-// What made the host refuse a stop with DeliveryBusy. Delivery: a typed delivery or typing outlasted the fence. WorkerUncertain: a typing
-// worker that failed cannot be proven gone. HeadlessTurn: a headless session is in a turn (Session, Name). KeepersNotSuspended: the
-// headless keepers could not be suspended or asked to end. StopUnderWay: another stop holds the latch. An unknown kind reads as Other.
+// What made the host refuse a stop with DeliveryBusy: a typed delivery or typing outlasting the fence; a typing worker that failed and cannot be proven
+// gone; a headless session in a turn (Session, Name); keepers that could not be suspended or ended; another stop holding the latch. Unknown reads as Other.
 [UnknownAs(Other)]
 public enum StopRefusalKind { Other, Delivery, WorkerUncertain, HeadlessTurn, KeepersNotSuspended, StopUnderWay }
 
 // Why the host refused its last host.stop (HostStatus.StopRefused). On Dec 18 an update waited all day on a headless session's turn while
-// the app could say only DeliveryBusy's words, under "an unexpected error"; the session was named in host.log alone. Session: the session
-// id, for HeadlessTurn; Name: its fleet name, when it has one. The host's log line (Says) and the app's words (Waiting) are both made
-// here, from the one record, so they cannot disagree.
+// the app could say only DeliveryBusy's words, under "an unexpected error"; host.log alone named the session. Session and Name: the session's
+// id and fleet name, for HeadlessTurn. The host's log line (Says) and the app's words (Waiting) are made from the one record, so they agree.
 public sealed record StopRefusal(StopRefusalKind Kind, DateTimeOffset? At = null, string? Session = null, string? Name = null, string? Request = null)
 {
-    public static readonly TimeSpan SaidFor = TimeSpan.FromMinutes(5);
+    // Said this long after its refusal: the app retries after minutes and shows its LATEST refusal's reason; a stale one is worse than none.
+    public static readonly TimeSpan SaidFor = TimeSpan.FromSeconds(60);
 
     string Who() => (Name, Session is { Length: > 0 } id ? id[..Math.Min(8, id.Length)] : null) switch
     {

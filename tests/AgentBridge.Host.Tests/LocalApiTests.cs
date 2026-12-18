@@ -1260,8 +1260,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.NotNull(next);
     }
 
-    // Dec 18: the app could say only the refusal's words, which are the same whatever was busy. What was busy is now in the status the
-    // refused app reads next, under the unchanged words an older app matches; the log says it in the same words.
+    // Dec 18: the app could say only the refusal's words. What was busy is in the status it reads next, and in the log in the same words.
     [Theory]
     [InlineData("delivery")]
     [InlineData("workerUncertain")]
@@ -1298,21 +1297,34 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Equal("theirs", control.Status().StopRefused?.Request);
     }
 
-    // A reason is said only while it is still so: the turn over, it is gone from the status, not left to be read as current.
+    // A reason is said for StopRefusal.SaidFor and no longer, and ends when a stop for its request is accepted. Review of #8389: a
+    // status read that found it run out dropped it without moving the status on, so the app following the status kept showing it.
     [Fact]
-    public void A_reason_that_is_no_longer_so_is_no_longer_said()
+    public async Task A_reason_ends_with_its_time_or_its_stop_accepted_and_those_following_the_status_are_told()
     {
-        var inTurn = true;
-        control.StopRefused(new StopRefusal(StopRefusalKind.HeadlessTurn, Session: "s"), () => inTurn);
-        Assert.Equal(StopRefusalKind.HeadlessTurn, control.Status().StopRefused?.Kind);
-        inTurn = false;
-        Assert.Null(control.Status().StopRefused);
-        // One with nothing to ask (a delivery) is said for StopRefusal.SaidFor, the app's longest wait before it asks again, and no longer.
-        control.StopRefused(new StopRefusal(StopRefusalKind.Delivery));
-        skew.By = StopRefusal.SaidFor - TimeSpan.FromSeconds(1);
-        Assert.NotNull(control.Status().StopRefused);
-        skew.By = StopRefusal.SaidFor;
-        Assert.Null(control.Status().StopRefused);
+        var (ch, watching) = (await ConnectAsync(), await ConnectAsync());
+        await watching.CallAsync(HostOps.Subscribe);
+        // Waits until those following the status are told this request's reason (null: none).
+        async Task Told(string? request) { while ((await NextAsync(watching)).Data.Deserialize<HostStatus>(ProtocolJson.Options)!.StopRefused?.Request != request) { } }
+        async Task RefusedAsync()
+        {
+            prepareStop = () => { control.StopRefused(new StopRefusal(StopRefusalKind.Delivery)); return Task.FromResult<IDisposable?>(null); };
+            await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Stop, new { request = "mine" }));
+            await Told("mine");
+        }
+        await RefusedAsync();
+        skew.By = TimeSpan.FromSeconds(59);
+        Assert.NotNull((await ch.CallAsync<HostStatus>(HostOps.Status)).StopRefused);
+        skew.By = TimeSpan.FromSeconds(60); // StopRefusal.SaidFor, as the contract says it
+        Assert.Null((await ch.CallAsync<HostStatus>(HostOps.Status)).StopRefused);
+        await Told(null);
+        skew.By = default;
+        await RefusedAsync();
+        prepareStop = () => Task.FromResult<IDisposable?>(new CancellationTokenSource());
+        await ch.CallAsync(HostOps.Stop, new { request = "theirs" });
+        Assert.Equal("mine", control.Status().StopRefused?.Request);
+        await ch.CallAsync(HostOps.Stop, new { request = "mine" });
+        await Told(null);
     }
     sealed class Skew : TimeProvider { public TimeSpan By; public override DateTimeOffset GetUtcNow() => System.GetUtcNow() + By; }
     readonly Skew skew = new();

@@ -1249,7 +1249,7 @@ public sealed partial class HostManager
             }
             catch (HostErrorException e)
             {
-                throw new HostRefusedException(e.Message) { Stop = e.Message == HostStopRequest.DeliveryBusy ? await StopRefusedAsync(ch, asking, ct) : null };
+                throw new HostRefusedException(e.Message) { Stop = e.Message == HostStopRequest.DeliveryBusy ? await StopRefusedAsync(ch, asking, StopReasonWait, ct) : null };
             }
             catch (Exception e) when (e is IOException or TimeoutException)
             {
@@ -1289,14 +1289,16 @@ public sealed partial class HostManager
         return reached;
     }
 
-    // What the host says was busy (HostStatus.StopRefused), read on the pipe whose stop it just refused and taken only when it is for
-    // that very stop. Null from an older host and when the read fails: the refusal stands either way, with DeliveryBusy's words alone.
-    // Bounded short: the refusal is already definite, and clearing the stop marker after it must not wait 10 s on a nicety.
+    // What the host says was busy (HostStatus.StopRefused), read on the pipe whose stop it refused and taken only for that very stop. Null
+    // from an older host and when the read fails or is slow: the refusal stands, and the marker's clean-up after it must not wait on it.
     public TimeSpan StopReasonWait { get; init; } = TimeSpan.FromSeconds(1);
 
-    async Task<StopRefusal?> StopRefusedAsync(LocalChannel ch, string asking, CancellationToken ct)
+    // The bound is on the whole read, send included: a channel's own timeout starts only once the request is sent (review of #8389).
+    internal static async Task<StopRefusal?> StopRefusedAsync(IClientChannel ch, string asking, TimeSpan wait, CancellationToken ct)
     {
-        try { return (await ch.CallAsync<HostStatus>(HostOps.Status, timeout: StopReasonWait, ct: ct)).StopRefused is { } why && why.Request == asking ? why : null; }
+        using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        bound.CancelAfter(wait);
+        try { return (await ch.CallAsync<HostStatus>(HostOps.Status, timeout: wait, ct: bound.Token).WaitAsync(bound.Token)).StopRefused is { } why && why.Request == asking ? why : null; }
         catch (Exception e) when (e is IOException or TimeoutException or HostErrorException or System.Text.Json.JsonException or OperationCanceledException) { return null; }
     }
 

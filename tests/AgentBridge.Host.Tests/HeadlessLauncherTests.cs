@@ -535,27 +535,30 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(new[] { connected, broken }.Order(), headless.Suspended().Select(s => s.Key).Order());
     }
 
-    // Dec 18: an update waited all day on one headless session's turn, which only host.log named; the app could say only that "a delivery
-    // or typing" was in progress. The refusal now carries the session and its fleet name, and the log line is made from that record.
-    [Fact]
-    public async Task An_update_refused_for_a_session_in_a_turn_names_that_session_in_the_refusal_and_in_the_log()
+    // A named headless session whose keeper is connected over the channel, with what the launcher logs and refuses.
+    async Task<(HeadlessLauncher Headless, Guid Key, string Session, List<string> Lines, List<AgentBridge.Local.StopRefusal> Refusals)> Refusing(KeeperChannelsTests.Chan channel)
     {
-        if (!OperatingSystem.IsWindows()) { return; }
-        var lines = new List<string>();
-        var refusals = new List<AgentBridge.Local.StopRefusal>();
+        var (lines, refusals) = (new List<string>(), new List<AgentBridge.Local.StopRefusal>());
         var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Add)
-        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Add) { KeeperCheck = TimeSpan.FromMilliseconds(10) });
         var (key, _, launching) = await Begin(headless);
         var session = Guid.NewGuid().ToString("D");
         Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
         headless.Committed(key, session);
         await launching;
-        var channel = new KeeperChannelsTests.Chan();
         headless.Channels.Registered(key, channel);
         headless.StopRefused = refusals.Add;
+        return (headless, key, session, lines, refusals);
+    }
+
+    // Dec 18: an update waited all day on one headless session's turn, which only host.log named. The refusal carries the session and its name.
+    [Fact]
+    public async Task An_update_refused_for_a_session_in_a_turn_names_that_session_in_the_refusal_and_in_the_log()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var channel = new KeeperChannelsTests.Chan();
+        var (headless, key, session, lines, refusals) = await Refusing(channel);
         headless.SessionName = id => id == session ? "Harbor" : null;
-        // A turn in flight: an operation for the session, claimed for dispatch.
         var bytes = System.Text.Encoding.UTF8.GetBytes("work");
         var op = Guid.NewGuid();
         Assert.NotNull(Store()!.Admit(AgentBridge.Inbox.Contract.Envelope.Create(new(1, op, "acct",
@@ -582,18 +585,7 @@ public sealed class HeadlessLauncherTests : IDisposable
     public async Task An_update_whose_keepers_could_not_be_asked_to_end_is_refused_as_keepers_not_suspended()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var lines = new List<string>();
-        var refusals = new List<AgentBridge.Local.StopRefusal>();
-        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Add)
-        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
-        var (key, _, launching) = await Begin(headless);
-        var session = Guid.NewGuid().ToString("D");
-        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
-        headless.Committed(key, session);
-        await launching;
-        headless.Channels.Registered(key, new KeeperChannelsTests.Chan { Fails = new IOException("pipe broken") });
-        headless.StopRefused = refusals.Add;
+        var (headless, _, _, lines, refusals) = await Refusing(new KeeperChannelsTests.Chan { Fails = new IOException("pipe broken") });
 
         Assert.False((await headless.SuspendForUpdateAsync())!.Complete);
 

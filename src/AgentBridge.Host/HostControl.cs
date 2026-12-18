@@ -203,6 +203,7 @@ public sealed class HostControl
 
     public HostStatus Status(bool fresh = false)
     {
+        DropRefusal();
         lock (gate) { return StatusLocked(fresh); }
     }
 
@@ -255,39 +256,32 @@ public sealed class HostControl
             McpRegistration = options.AgentSetup?.McpRegistration,
             SignInDevices = options.SignInDevices?.Invoke(Volatile.Read(ref appDevice)),
             AgentVerifications = options.AgentVerification?.Snapshot,
-            StopRefused = Expire() ? null : stopRefused,
+            StopRefused = Said(),
         };
     }
 
     // Why a stop is being refused (PlannedStops, HeadlessLauncher), before the refusal is answered: the app that was refused reads it
     // from the status on the same pipe, and an app following the status sees it change.
     // It carries the request of the stop being answered (the reporters run in that stop's own flow), so one caller's reason is never
-    // another's. still: whether what it names is still so; said only while it is, for StopRefusal.SaidFor at most, and looked at on a timer.
-    public void StopRefused(StopRefusal why, Func<bool>? still = null)
+    // another's. One slot: a later refusal replaces it. UNDER gate THIS IS FIELD WORK ONLY (recording, reading, ending): no I/O, no other
+    // lock. Asking the inbox store whether the turn had ended ran its writer path under this gate (review of #8389); time alone ends it.
+    public void StopRefused(StopRefusal why)
     {
-        lock (gate)
-        {
-            (stopRefused, stillRefused) = (why with { At = options.Time.GetUtcNow(), Request = stopRequest.Value }, still);
-            refusedLook ??= options.Time.CreateTimer(_ => { if (Expire()) { Changed(); } }, null, RefusedLook, RefusedLook);
-        }
+        lock (gate) { stopRefused = why with { At = options.Time.GetUtcNow(), Request = stopRequest.Value }; }
         Changed();
     }
 
-    bool Expire()
+    StopRefusal? Said() => stopRefused is { At: { } at } why && options.Time.GetUtcNow() - at < StopRefusal.SaidFor ? why : null;
+
+    // Run out, or its stop accepted: dropped, and the status moved on so those following it are told (silently, the app kept showing it).
+    void DropRefusal(string? accepted = null)
     {
-        lock (gate)
-        {
-            if (stopRefused is not { At: { } at } || (options.Time.GetUtcNow() - at < StopRefusal.SaidFor && stillRefused?.Invoke() != false)) { return false; }
-            (stopRefused, stillRefused) = (null, null);
-            return true;
-        }
+        lock (gate) { if (stopRefused is null || (Said() is not null && (accepted is null || stopRefused.Request != accepted))) { return; } stopRefused = null; }
+        Changed();
     }
 
-    static readonly TimeSpan RefusedLook = TimeSpan.FromSeconds(15);
     readonly AsyncLocal<string?> stopRequest = new();
     StopRefusal? stopRefused;
-    Func<bool>? stillRefused;
-    ITimer? refusedLook;
 
     HostSettingsView Configured()
     {
@@ -430,6 +424,7 @@ public sealed class HostControl
                 }
                 // Accepted: the host stops once this is answered, or even if the answer cannot be sent (RunsIfUnsent, #4134), so the stop lease taken above
                 // is never given back here: a Stop the client did not hear is still a Stop.
+                DropRefusal(stopRequest.Value);
                 return new ChannelReply(new { stopping = true }, _ =>
                 {
                     if (abandonProbes) { options.AbandonUsageProbes?.Invoke(); }

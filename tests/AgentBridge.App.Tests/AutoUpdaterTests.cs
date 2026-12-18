@@ -5993,9 +5993,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
     static readonly StopRefusal InATurn = new(StopRefusalKind.HeadlessTurn, Make.T0, "8a9ba650-0000-4000-8000-000000000001", "Harbor");
 
-    // Dec 18: Restart to update waited on a headless session's turn, and the app said "The update didn't install because of an
-    // unexpected error. Details: a delivery or typing is still in progress on this machine"; only host.log named the session.
-    // A host that says what was busy is quoted; one that does not (an older host) still gets an expected wait's words.
+    // Dec 18: Restart to update waited on a headless session's turn and the app said "because of an unexpected error. Details: a delivery or
+    // typing is still in progress"; only host.log named the session. A host that says what was busy is quoted; an older one gets a wait's words.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -6037,8 +6036,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(2, host.Sent(HostOps.Stop).Count);
     }
 
-    // The automatic path and the account's other devices read State.Waiting: it names what holds the install, and the log says it
-    // once per reason, again when the reason changes.
+    // The automatic path and the account's devices read State.Waiting: it names what holds the install; the log says each reason once.
     [Fact]
     [Trait("Category", "Network")]
     public async Task An_install_held_between_turns_tells_the_devices_what_holds_it_and_logs_each_reason_once()
@@ -6067,9 +6065,9 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(log, l => l.Contains($"waiting to install 0.2.0: {said.Says()}"));
         Assert.DoesNotContain(InATurn.Says(), auto.State.Waiting);
         Assert.False(updater.Applied);
-        // Review of #8389: the reason stayed on show through the back-off after it was over. A status without it ends it here.
+        // Review of #8389: the reason stayed on show through the back-off after it was over. A status poll without it ends it here.
         host.Status = host.Status with { StopRefused = null };
-        await host.SendAsync(HostOps.StatusEvent, host.Status);
+        await connection.RefreshStatusAsync();
         await Wait.UntilAsync(() => auto.State.Waiting?.Contains(AutoUpdater.DeliveryHold) == true, "the reason gone once the host no longer says it");
         Assert.DoesNotContain(said.Says() + ";", auto.State.Waiting);
     }
