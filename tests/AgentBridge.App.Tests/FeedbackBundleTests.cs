@@ -929,10 +929,15 @@ public class FeedbackBundleTests
         var body = string.Concat(Enumerable.Repeat(" busy", 41)) + " end";
         var wide = Enumerable.Range(0, 1100).Select(i => $"2026-11-08T09:00:00.0000000+00:00 s{i:0000}" + body).ToList();
         Assert.All(wide, l => Assert.Equal(248, l.Length));
-        var on = Ready(await Gather(new Fake { WideJournal = wide }, new FeedbackRequest { IncludeAdditional = true }));
+        // The public mask's credential patterns stop after 1 s of wall time and then refuse the report (fail closed). Masking
+        // 1100 lines on a loaded Arm runner once ran one out and the report came back Refused (#8024,
+        // https://github.com/danswett/agent-bridge/issues/8024). These lines have nothing to mask, and this test is of the byte budget.
+        var source = new FeedbackBundleSource(new Fake { WideJournal = wide }, () => new DateTimeOffset(2026, 11, 8, 10, 0, 0, TimeSpan.Zero)) { Masker = line => line };
+        var on = Ready(await source.GatherAsync(new FeedbackRequest { IncludeAdditional = true }, null, default));
         using var doc = JsonDocument.Parse(on.Text);
         var log = doc.RootElement.GetProperty("additionalLog");
         Assert.Equal(1023, log.GetArrayLength());
+        Assert.All(log.EnumerateArray(), l => Assert.Equal(248, l.GetString()!.Length));
         Assert.InRange(Encoding.UTF8.GetByteCount(log.GetRawText()), FeedbackLimits.MaxAdditionalLogBytes - 256, FeedbackLimits.MaxAdditionalLogBytes);
     }
 
