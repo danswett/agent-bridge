@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using AgentBridge.App.Core;
 using AgentBridge.App.Core.Feedback;
 using AgentBridge.FeedbackEnvelope;
 using AgentBridge.FeedbackInbox;
@@ -136,7 +137,9 @@ public class FeedbackSenderTests
         public IReadOnlyList<FeedbackAgent> Agents = [new("copilot", "1.0")];
         public IReadOnlyDictionary<string, string> Config = new Dictionary<string, string> { ["channel"] = "beta", ["theme"] = "dark", ["autoUpdate"] = "true" };
         public IReadOnlyList<FeedbackSessionTurn>? Turns;
+        public IReadOnlyList<string>? Wer;
         public FeedbackEnvironment Environment() => Env;
+        public Task<IReadOnlyList<string>?> WerRecordsAsync(int n, CancellationToken ct) => Task.FromResult(Wer);
         public Task<IReadOnlyList<FeedbackAgent>> DetectAgentsAsync(CancellationToken ct) => Task.FromResult(Agents);
         public Task<IReadOnlyDictionary<string, string>> ConfigAsync(CancellationToken ct) =>
             Task.FromResult(Config);
@@ -157,6 +160,20 @@ public class FeedbackSenderTests
         var result = await new FeedbackSender(fake, recipient).SendAsync(bundle, default);
 
         Assert.IsType<FeedbackSendResult.Sent>(result);
+        Assert.Equal(bundle.CanonicalBytes.ToArray(), FeedbackEnvelopeV1.Open(Assert.Single(fake.Uploaded), priv));
+    }
+
+    [Fact]
+    public async Task A_gathered_bundle_with_windows_error_reports_is_not_refused_by_the_scan()
+    {
+        var (recipient, priv) = NewRecipient();
+        var fake = new Fake();
+        var sources = new Sources { Wer = [FeedbackBundleTests.WerText(), FeedbackBundleTests.WerText("agent-bridge-host.exe", "AppHangB1"), FeedbackBundleSource.WerUnreadable] };
+        var gathered = await new FeedbackBundleSource(sources).GatherAsync(new FeedbackRequest { Note = "It crashed.", IncludeAdditional = true }, null, default);
+        var bundle = Assert.IsType<FeedbackGatherResult.Ready>(gathered).Bundle;
+        Assert.Contains("werRecords", bundle.Text);
+
+        Assert.IsType<FeedbackSendResult.Sent>(await new FeedbackSender(fake, recipient).SendAsync(bundle, default));
         Assert.Equal(bundle.CanonicalBytes.ToArray(), FeedbackEnvelopeV1.Open(Assert.Single(fake.Uploaded), priv));
     }
 
@@ -649,6 +666,44 @@ public class FeedbackSenderTests
         Assert.Equal(FeedbackFailureReason.UploadRejected, Assert.IsType<FeedbackSendResult.Failed>(await Send(fake, recipient, ct: timeout.Token)).Reason);
         Assert.Equal(1, redirectRequests);
         Assert.Equal(0, targetRequests);
+    }
+
+    // #5847 (#7981 P2): a crash in one of our own methods whose name says Token or Password is still sent; the names are
+    // checked by grammar (CrashFrames.IsAllowed), so the field-name guard for free text does not read them as a field.
+    [Fact]
+    public async Task A_crash_report_whose_method_names_mention_a_sensitive_word_is_sent()
+    {
+        var (recipient, _) = NewRecipient();
+        var fake = new Fake();
+        var run = new PreviousRun(true, "1.2.3", DateTimeOffset.UnixEpoch, "System.InvalidOperationException 0x80131509")
+        {
+            Frames = ["AgentBridge.App.Core.TokenStore.Token", "[external]", "AgentBridge.App.Core.Settings.ReadPassword", "AgentBridge.Host.Credentials.Load"],
+        };
+        var bundle = Assert.IsType<FeedbackGatherResult.Ready>(RecoveryFeedback.Build(run, DateTimeOffset.UnixEpoch)).Bundle;
+
+        Assert.IsType<FeedbackSendResult.Sent>(await Send(fake, recipient, bundle));
+        Assert.Single(fake.Uploaded);
+    }
+
+    // The exemption is for the field-name guard on recovery Frames only: a credential-shaped name of ours still refuses,
+    // and a "Frames" list in any other report is read like any other text.
+    [Fact]
+    public async Task Frames_are_exempt_only_from_the_field_name_guard_and_only_in_a_crash_report()
+    {
+        var (recipient, _) = NewRecipient();
+        var fake = new Fake();
+        var run = new PreviousRun(true, "1.2.3", DateTimeOffset.UnixEpoch, "System.InvalidOperationException 0x80131509")
+        {
+            Frames = ["AgentBridge.App." + Pat],
+        };
+        var secret = Assert.IsType<FeedbackGatherResult.Ready>(RecoveryFeedback.Build(run, DateTimeOffset.UnixEpoch)).Bundle;
+        var other = Bundle(Json.TrimEnd('}') + ",\"Frames\":[\"AgentBridge.App.Core.TokenStore.Token\"]}");
+
+        foreach (var bundle in new[] { secret, other })
+        {
+            Assert.Equal(new FeedbackSendResult.Failed(FeedbackFailureReason.BadRequest, FeedbackRetry.Never), await Send(fake, recipient, bundle));
+        }
+        Assert.Empty(fake.Uploaded);
     }
 
     [Fact]

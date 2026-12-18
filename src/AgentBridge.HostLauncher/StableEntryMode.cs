@@ -33,6 +33,12 @@ public static class StableEntryMode
         if (entry is not ("AgentBridge.exe" or "agent-bridge-hostw.exe")
             || !File.Exists(Path.Combine(root, "Update.exe"))
             || SlotEntry.RootForPayload(root) is not null) { return null; }
+        // #7990: an alias an interrupted Update startup files left missing, put back before anything starts.
+        try { SlotMigration.RestoreAliases(root, image, log); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+        { log?.Invoke($"stable-entry restore skipped: {e.Message}"); }
+        // Pruning runs beside the start, never ahead of it, and never fails it (SlotPrune).
+        var prune = Task.Run(() => SlotPrune.Run(root, log ?? (_ => { })));
         // Only the root copies bootstrap. A payload's ordinary hostw retains its supervisor role.
         // A slot launcher hands host.restart back as Switch (HostLauncherContract): the pointer is
         // read again and the active slot's launcher started, exactly once for each Switch, after
@@ -50,7 +56,7 @@ public static class StableEntryMode
                 if (entry == "agent-bridge-hostw.exe") { info.Environment[AgentBridge.Local.HostLauncherContract.StableEntryVariable] = resumed ? "switch" : "1"; }
                 code = await (run ?? Start)(info).ConfigureAwait(false);
             }
-            if (entry != "agent-bridge-hostw.exe" || code != AgentBridge.Local.HostLauncherContract.Switch) { return code; }
+            if (entry != "agent-bridge-hostw.exe" || code != AgentBridge.Local.HostLauncherContract.Switch) { await prune.ConfigureAwait(false); return code; }
             resumed = true;
         }
     }
