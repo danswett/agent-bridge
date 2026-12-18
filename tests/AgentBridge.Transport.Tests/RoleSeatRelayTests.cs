@@ -176,11 +176,11 @@ public sealed class RoleSeatRelayTests
     }
 
     // In enforce, a host's key naming a person kind is refused person operations; and removing a host from the device roster,
-    // even while it is disconnected, vacates its seats at once and advances F ("Host revoked") rather than leaving the binding
+    // even while it is disconnected, takes its seats out of routing at once (pending until the lease expires) and advances F ("Host revoked") rather than leaving the binding
     // to lapse (the test table's store clock is fixed, so only the revocation can vacate it here).
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_host_cannot_act_as_a_person_and_its_removal_vacates_its_seats_at_once()
+    public async Task A_host_cannot_act_as_a_person_and_its_removal_unroutes_its_seats_at_once()
     {
         var w = new World { AccountId = "1" };
         w.Genesis();
@@ -214,6 +214,6 @@ public sealed class RoleSeatRelayTests
         JsonElement seat = default;
         await Wait.UntilAsync(() => (seat = SeatAsync(phone.Relay, new { t = "seat-read", id = 3, roleId = Seat }).GetAwaiter().GetResult().GetProperty("seat"))
             .GetProperty("holderEpoch").GetInt32() == 2, "the revocation's epoch advance");
-        Assert.Equal("noHolder", seat.GetProperty("binding").GetProperty("state").GetString());
+        Assert.Equal("quiescing", seat.GetProperty("binding").GetProperty("state").GetString());
     }
 }

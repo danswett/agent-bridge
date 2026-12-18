@@ -126,7 +126,9 @@ internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
         }, ct, authorized);
     }
 
-    // A host removed from the device roster: every seat its sessions hold is vacated, and the generation advances.
+    // A host removed from the device roster: every binding its sessions hold or left pending is settled (Eng ruling, #7238): the
+    // person's removal stands as its stop proof, but a holder that may still be running keeps the seat until its lease expires by
+    // store time, and the generation advances.
     // Call only after the roster revocation is persisted (roster-seats-phase1.md, "Kill linearization").
     public Task<Result> RevokeHostAsync(string account, string hostDevice, CancellationToken ct = default)
     {
@@ -134,10 +136,9 @@ internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
         return RunAsync(account, (s, rows, writes, setFence) =>
         {
             foreach (var row in rows.Values.Where(r => r.Seat.Holder is not null && r.HostDevice == hostDevice))
-            { writes.Add(Update(Vacated(row.Seat), null, row.ETag)); }
-            // A removed host can confirm nothing more: its pending bindings are settled by the person's removal itself.
-            foreach (var row in rows.Values.Where(r => r.Seat.Holder is null && r.Seat.PendingHost == hostDevice))
-            { writes.Add(Update(row.Seat with { Pending = null, PendingHost = null, Quiesced = false, PendingEnded = false }, null, row.ETag)); }
+            { writes.Add(Update(Lapsed(row.Seat, hostDevice) with { Quiesced = true, PendingEnded = true }, null, row.ETag)); }
+            foreach (var row in rows.Values.Where(r => r.Seat.Holder is null && r.Seat.PendingHost == hostDevice && !(r.Seat.Quiesced && r.Seat.PendingEnded)))
+            { writes.Add(Update(row.Seat with { Quiesced = true, PendingEnded = true }, null, row.ETag)); }
             setFence(s.Fence with { Generation = s.Fence.Generation + 1 });
             return new(null);
         }, ct);
