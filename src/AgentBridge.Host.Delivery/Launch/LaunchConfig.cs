@@ -18,8 +18,8 @@ public sealed record LaunchConfig
     public string? DefaultWorkspace { get; init; }
     // "auto" (the first installed, in Launchers.All's order) or a launcher id.
     public string DefaultAgent { get; init; } = "auto";
-    // What a launch that does not say gets: "ask" (permission prompts) or "allowAll".
-    public string Permissions { get; init; } = LaunchProtocol.Ask;
+    // What a launch that does not say gets: "allowAll" (no permission prompts; Phase 1, ui.md 6.15 rule 4, #7711) or "ask".
+    public string Permissions { get; init; } = LaunchProtocol.AllowAll;
     public string WorktreeRoot { get; init; } = "~/repos/wt";
     // Managed worktrees per repository; 0 is no cap.
     public int WorktreeLimit { get; init; } = 10;
@@ -80,7 +80,7 @@ public sealed record LaunchConfig
             }
             if (Get(l, "permissions") is { } p)
             {
-                var permissions = Text(p, "launch.permissions") ?? LaunchProtocol.Ask;
+                var permissions = Text(p, "launch.permissions") ?? LaunchProtocol.AllowAll;
                 if (permissions is not (LaunchProtocol.Ask or LaunchProtocol.AllowAll)) { throw new FormatException($"launch.permissions is not '{LaunchProtocol.Ask}' or '{LaunchProtocol.AllowAll}'"); }
                 config = config with { Permissions = permissions };
             }

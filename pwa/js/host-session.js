@@ -89,6 +89,7 @@ export class HostSession {
   #listeners = new Set();
   #sessionListeners = new Set();
   #openListeners = new Set();
+  #eventListeners = new Set();
   #links = new Map();
   #opening = 0;
   // A notification's machine, shown with every other, until presence says whether it is online.
@@ -147,6 +148,10 @@ export class HostSession {
   // Calls fn(hostId) each time a channel to a machine shown is open, subscribed and its snapshot
   // whole: whatever waits to be resent to that machine can go.
   onOpen(fn) { this.#openListeners.add(fn); return () => this.#openListeners.delete(fn); }
+
+  // Calls fn(hostId, event) for each event a machine's channel open now sends that this class
+  // does not handle itself (hello.changed); a session's events come through the sessions' store.
+  onEvent(fn) { this.#eventListeners.add(fn); return () => this.#eventListeners.delete(fn); }
 
   // What the page shows (#1190, sessions.focus): whether it is in sight, and the session open, on
   // the machine it belongs to. Told to every channel now, and to each new one before it subscribes.
@@ -545,7 +550,12 @@ export class HostSession {
       // and is then asked again, rather than every minute on the chance (#610).
       link.helloChanged = false;
       client.on('event', (m) => {
-        if (m?.ev !== Events.helloChanged || link.client !== client) { return; }
+        if (link.client !== client) { return; }
+        // Others' events, by machine (launch.options.changed, #7707): only from its channel open now.
+        if (m?.ev !== Events.helloChanged) {
+          for (const fn of this.#eventListeners) { try { fn(link.id, m); } catch (e) { console.error(e); } }
+          return;
+        }
         if (link.phase === 'open') { this.refresh(link.id).catch(() => {}); } else { link.helloChanged = true; }
       });
       const hello = await client.hello(helloData).catch((e) => {
