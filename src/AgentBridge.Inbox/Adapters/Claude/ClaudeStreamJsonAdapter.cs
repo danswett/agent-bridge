@@ -10,8 +10,7 @@ namespace AgentBridge.Inbox.Adapters.Claude;
 // id we chose (--session-id). Unlike Codex the runtime queues input itself: a message written with priority "later" during a turn waits
 // for that turn's end and then starts its own, so this adapter holds nothing across a turn: every append is written at once, always
 // "later". Receipts need the runtime to name OUR uuid for the message in this session: command_lifecycle "queued" admits
-// it, "started" ingests it, and a result listing it settles it (processed only for a success). Cancel (interrupt) and questions are
-// later slices.
+// it, "started" ingests it, and a result listing it settles it (processed only for a success).
 // Steering (§5a, C2): the keeper steers, through SteerAsync, with the turn it read; a send never steers on its own. A steer is the same
 // one user line written with priority "next", which the runtime reads at the open turn's next TOOL BOUNDARY without interrupting
 // anything. THE FENCE IS THIS ADAPTER'S ONLY: the wire names no turn, so the runtime checks none. The steer is written only while the
@@ -29,12 +28,12 @@ namespace AgentBridge.Inbox.Adapters.Claude;
 public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionId, int capacity = ClaudeStreamJsonAdapter.Capacity) : IInboxAdapter
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
-    static readonly Capability Cancel = new(Support.Unsupported, "deferred:claude-cancel"),
-        ByResponse = new(Support.Qualified, "claude:can-use-tool-response");
+    static readonly Capability ByResponse = new(Support.Qualified, "claude:can-use-tool-response");
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
     {
         [Cap.Append] = Capability.Supported, [Cap.NextTurn] = Capability.Supported,
-        [Cap.CancelTurn] = Cancel, [Cap.CancelScope] = Cancel,
+        // An interrupt ends the turn only, fenced by this adapter alone, and an aborted end carries no ownership proof (§3).
+        [Cap.CancelTurn] = new(Support.Qualified, "claude:interrupt:adapter-fenced:cancel-unknown-only"), [Cap.CancelScope] = new(Support.Qualified, "turn"),
         // "next" is read at a tool boundary of the open turn and nowhere else in it (seen: one and two messages behind a running tool
         // joined the turn; one written with no tool running did not). Otherwise it is the next turn. The runtime does not check the
         // turn, so there is no effect-time fence. No other door's input is observed, and no line tells a turn held open only by
@@ -83,6 +82,12 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     readonly Dictionary<Guid, Asked> questions = [];
     // Questions opened and since closed, so a request the runtime repeats never reopens one. Past the cap nothing new opens.
     readonly HashSet<Guid> retired = [];
+    // Turns that ended, by id, with how: "completed" (a success result) or the result's subtype, "cancelled" or "error".
+    readonly Dictionary<string, string> ended = [];
+    readonly Queue<string> endedOrder = [];
+    // One cancel a turn, from the moment it is asked: every later cancel of that turn shares it, so no second interrupt is written.
+    readonly Dictionary<string, Task<AdapterResult>> cancels = [];
+    TaskCompletionSource<string?> turnEnd = new(TaskCreationOptions.RunContinuationsAsynchronously); // the open turn's end; null: none will come
     readonly List<RuntimeEvent> log = [];
     TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     Task<Negotiation>? negotiation;
@@ -283,8 +288,74 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             return (Encoding.UTF8.GetString(buffer.ToArray()), deny ? "reject" : "accept");
         }
     }
-    public Task<AdapterResult> CancelAsync(Guid controlId, Guid runtimeEpoch, string expectedTurnId, long expectedOwnerRevision, CancelScope scope, CancellationToken ct) =>
-        Done(Outcome.Unsupported, Capabilities.Unsupported(Cap.CancelTurn));
+    // Cancel (C4): the interrupt control request, which ends the turn that is running and nothing else (seen live: answered in 20 ms,
+    // the messages still queued are named and then run, a pending permission request is withdrawn). It is written only for this
+    // adapter's epoch and only while the expected turn is the open one, checked inside the client's write lock. THE FENCE IS THIS
+    // ADAPTER'S ONLY: the wire names no turn. If the turn ends and the runtime starts a queued message's turn after that check and
+    // before it reads the line (or the end is written but not yet read here), the interrupt lands on that other turn; the runtime
+    // starts a queued turn within a few milliseconds of a result, and this adapter cannot hold it back as Copilot's holds its next
+    // prompt. So, as for the other adapters (§3), an aborted end is cancel-unknown, never cancelled: there is no ownership proof. A
+    // success end is already-completed. Nothing here cancels on its own: not a steer, not urgent mail, not a wait.
+    public Task<AdapterResult> CancelAsync(Guid controlId, Guid runtimeEpoch, string expectedTurnId, long expectedOwnerRevision, CancelScope scope, CancellationToken ct)
+    {
+        TaskCompletionSource<AdapterResult> attempt; Op opener; Task<string?> end;
+        lock (gate)
+        {
+            if (scope != CancelScope.Turn) { return Task.FromResult(new AdapterResult(Outcome.Unsupported, Reason: "unsupported:cancel-scope", ProvenNoEffect: true)); }
+            if (runtimeEpoch != RuntimeEpoch) { return Task.FromResult(new AdapterResult(Outcome.Stale, Reason: "stale:runtime-epoch", ProvenNoEffect: true)); }
+            if (string.IsNullOrEmpty(expectedTurnId)) { return Task.FromResult(new AdapterResult(Outcome.Stale, Reason: "stale:turn", ProvenNoEffect: true)); }
+            if (cancels.TryGetValue(expectedTurnId, out var prior)) { return prior; }
+            if (ended.TryGetValue(expectedTurnId, out var how)) { return cancels[expectedTurnId] = Task.FromResult(CancelResult(expectedTurnId, how)); }
+            if (open?.Uuid != expectedTurnId) { return Task.FromResult(new AdapterResult(Outcome.Stale, Reason: "stale:turn", ProvenNoEffect: true)); }
+            if (down is not null) { return cancels[expectedTurnId] = Task.FromResult(new AdapterResult(Outcome.CancelUnknown, expectedTurnId, down, State: CancelUnknown)); }
+            (attempt, opener, end) = (new(TaskCreationOptions.RunContinuationsAsynchronously), open, turnEnd.Task);
+            cancels[expectedTurnId] = attempt.Task;
+        }
+        return Interrupted();
+
+        async Task<AdapterResult> Interrupted()
+        {
+            var turn = opener.Uuid; AdapterResult result; Op[] dropped = [];
+            // The fence, at the moment of writing. The turn's questions close with it: the runtime withdraws its own requests when
+            // interrupted, and none may be answered after this line.
+            // cancel-requested is recorded here, before the line is handed to the writer, so it precedes whatever the runtime says in
+            // answer (CI, Dec 18: recorded after the answer was awaited, off the read, the turn's end overtook it).
+            bool Still() { lock (gate) { if (open != opener || down is not null) { return false; } CloseQuestions(turn); Emit("cancel-requested", opener, CancelRequested); return true; } }
+            async Task Accepted()
+            {
+                var answer = await client.RequestAsync(new("interrupt"), ClaudeJson.Default.ClaudeInterrupt, ct, Still);
+                lock (gate)
+                {
+                    // Evidence only: the runtime keeps these and runs them after the turn. Nothing queued is ever dropped from here.
+                    foreach (var left in Prop(answer, "still_queued") is { ValueKind: JsonValueKind.Array } list ? list.EnumerateArray().ToArray() : [])
+                    {
+                        if (left.ValueKind == JsonValueKind.String && Guid.TryParseExact(left.GetString(), "D", out var id) && ops.ContainsKey(id)) { Emit("still-queued", opener, null, null, id); }
+                    }
+                }
+            }
+            try
+            {
+                // The turn's end decides; an interrupt that fails first is cancel-unknown. One that is not written because its turn was
+                // no longer the open one fails only after that turn's end was recorded, so the end has already decided.
+                var interrupt = Accepted();
+                _ = interrupt.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                if (await Task.WhenAny(interrupt, end) == interrupt && !end.IsCompleted) { await interrupt; }
+                result = CancelResult(turn, await end.WaitAsync(ct));
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                result = new(Outcome.CancelUnknown, turn, "outcome-unknown:" + e.GetType().Name, State: CancelUnknown);
+                // A write that failed may have left part of a line: nothing more is written, as after any failed write.
+                if (e is IOException) { lock (gate) { dropped = Broken(); } }
+            }
+            foreach (var never in dropped) { Withdraw(never, "claude:write-failed"); }
+            attempt.TrySetResult(result);
+            return result;
+        }
+    }
+    static AdapterResult CancelResult(string turn, string? how) => how == "completed"
+        ? new(Outcome.AlreadyCompleted, turn, how, State: AlreadyCompleted)
+        : new(Outcome.CancelUnknown, turn, how is null ? "outcome-unknown:turn-end" : "cancel-unknown-only:no-ownership-proof", State: CancelUnknown);
     // One write at a time, in the order sent. The caller's token is not passed on: a write that has begun is never abandoned part-way.
     // Among messages already written the RUNTIME orders them (a steer's "next" ahead of a "later", and "later" in the order written).
     async Task PumpAsync()
@@ -337,6 +408,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
                 if (op.Now.State >= RuntimeIngested) { return; }
                 // With no turn open this message opens one; otherwise it was read into the open turn and shares its id.
                 var opens = open is null;
+                if (opens) { turnEnd = new(TaskCreationOptions.RunContinuationsAsynchronously); }
                 op.Now = op.Now with { State = RuntimeIngested, Reconciling = false, Turn = (open ??= op).Uuid };
                 if (opens) { Emit("turn-start", op, null); }
                 Emit("ingested", op, RuntimeIngested);
@@ -365,7 +437,12 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     {
         op.Now = op.Now with { State = processed ? Processed : op.Now.State == Queued ? ProviderAdmitted : op.Now.State, Reconciling = false, Settled = true };
         Emit("turn-end:" + status, op, processed ? Processed : null);
-        if (open is not null && op.Now.Turn == open.Uuid) { CloseQuestions(open.Uuid); open = null; }
+        if (open is null || op.Now.Turn != open.Uuid) { return; }
+        var how = processed ? "completed" : status == "success" ? "error" : status;
+        ended[open.Uuid] = how; endedOrder.Enqueue(open.Uuid);
+        if (endedOrder.Count > capacity && endedOrder.Dequeue() is var old) { ended.Remove(old); cancels.Remove(old); }
+        CloseQuestions(open.Uuid); open = null;
+        turnEnd.TrySetResult(how);
     }
     // A can_use_tool request is one question, bound to the turn that is open (ours: with none open it is not opened, since nothing
     // here could ever close it). The request line names no session, so it is taken as this one's. Its identity includes the turn and
@@ -470,6 +547,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             unsettled = [.. ops.Values.Where(o => !o.Now.Settled && !held.Contains(o))];
             foreach (var op in unsettled) { op.Now.Reconciling = true; }
             Emit("unknown", open, null);
+            turnEnd.TrySetResult(null); // no turn end will come: a cancel waiting on it settles cancel-unknown
             CloseQuestions(null);
         }
         foreach (var op in unsettled) { op.Admission.TrySetResult(new(Outcome.Unknown, Reason: "outcome-unknown:" + why)); }

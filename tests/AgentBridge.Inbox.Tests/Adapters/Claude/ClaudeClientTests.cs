@@ -140,6 +140,7 @@ public sealed class ClaudeClientTests
         Assert.True(await client.RespondAsync("a\"b\nc", "{}", default, () => true).WaitAsync(Within));
         Assert.Equal("""{"type":"control_response","response":{"subtype":"success","request_id":"a\u0022b\nc","response":{}}}""", await fake.Next());
         Assert.False(await client.RespondAsync("gone", "{}", default, () => false).WaitAsync(Within));
+        Assert.Equal("not-written", (await Assert.ThrowsAsync<ClaudeException>(() => client.RequestAsync(new("interrupt"), ClaudeJson.Default.ClaudeInterrupt, default, () => false).WaitAsync(Within))).Subtype);
         Assert.True(await fake.Silent());
     }
     [Fact]
