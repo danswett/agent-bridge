@@ -16,6 +16,7 @@ public sealed class MailboxFlagSenderTests
         public int Reads; public SeatHolder Holder = new(null, RoleSeatId.For("chief"), Chief, 3); public bool Throw;
         public Task<SeatClaim> ClaimAsync(string r, string c, string s, string a, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<string?> EndAsync(string r, string s, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<SeatList> ReadAllAsync(CancellationToken ct = default) => throw new NotSupportedException();
         public Task<SeatHolder> ReadAsync(string r, CancellationToken ct = default) { Reads++; return Throw ? throw new IOException() : Task.FromResult(Holder); }
     }
 
