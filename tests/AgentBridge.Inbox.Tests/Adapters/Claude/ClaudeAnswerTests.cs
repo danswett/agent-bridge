@@ -36,8 +36,8 @@ public sealed class ClaudeAnswerTests
     [InlineData("colour", """{"Which colour?":"Blue"}""", """{"behavior":"allow","updatedInput":{"questions":QUESTIONS,"answers":{"Which colour?":"Blue"}}}""", "accept")]
     [InlineData("colour", """{"Which colour?":"Something else entirely: a plain base"}""", """{"behavior":"allow","updatedInput":{"questions":QUESTIONS,"answers":{"Which colour?":"Something else entirely: a plain base"}}}""", "accept")]
     [InlineData("toppings", """{"Which toppings?":["Cheese","Olives"]}""", """{"behavior":"allow","updatedInput":{"questions":QUESTIONS,"answers":{"Which toppings?":["Cheese","Olives"]}}}""", "accept")]
-    [InlineData("write", """{"Write: note.txt":"Allow"}""", """{"behavior":"allow","updatedInput":{"file_path":"C:\\work\\note.txt","content":"hi"}}""", "accept")]
-    [InlineData("write", """{"Write: note.txt":"Deny"}""", """{"behavior":"deny","message":"The owner of this session did not allow this."}""", "reject")]
+    [InlineData("write", """{"decision":"Allow"}""", """{"behavior":"allow","updatedInput":{"file_path":"C:\\work\\note.txt","content":"hi"}}""", "accept")]
+    [InlineData("write", """{"decision":"Deny"}""", """{"behavior":"deny","message":"The owner of this session did not allow this."}""", "reject")]
     public async Task An_answer_is_written_once_as_the_requests_own_response_and_is_resolved_by_the_tool_result_that_decides_the_same_way(string kind, string payload, string response, string decision)
     {
         var questions = kind == "toppings" ? Toppings : Colour;
@@ -82,12 +82,15 @@ public sealed class ClaudeAnswerTests
     [InlineData("toppings", """{"Which toppings?":["Cheese","Pineapple"]}""")]
     [InlineData("toppings", """{"Which toppings?":["Cheese","Cheese"]}""")]
     [InlineData("toppings", """{"Which toppings?":["Cheese",7]}""")]
-    [InlineData("write", """{"Write: note.txt":"allow"}""")]
-    [InlineData("write", """{"Write: note.txt":"Yes"}""")]
-    [InlineData("write", """{"Write: note.txt":"Allow for the session"}""")]
-    [InlineData("write", """{"Write: note.txt":["Allow"]}""")]
+    [InlineData("write", """{"decision":"allow"}""")]
+    [InlineData("write", """{"decision":"Yes"}""")]
+    [InlineData("write", """{"decision":"Allow for the session"}""")]
+    [InlineData("write", """{"decision":["Allow"]}""")]
     [InlineData("write", """{"Write":"Allow"}""")]
-    [InlineData("write", """{"Write: note.txt":"Allow","mode":"acceptEdits"}""")]
+    [InlineData("write", """{"Write: note.txt":"Allow"}""")] // the question's text is not the key: only "decision" is
+    [InlineData("write", """{"Decision":"Allow"}""")]
+    [InlineData("colour", """{"decision":"Allow"}""")] // and a form is never answered as a permission
+    [InlineData("write", """{"decision":"Allow","mode":"acceptEdits"}""")]
     public async Task An_answer_that_is_not_exactly_the_questions_answers_is_refused_writes_nothing_and_leaves_the_question_open(string kind, string payload)
     {
         var (_, question) = await Asked(kind == "write" ? CanUseWrite : Ask(kind == "toppings" ? Toppings : Colour));
@@ -121,7 +124,7 @@ public sealed class ClaudeAnswerTests
         var (_, colour) = await Asked(Ask(Colour));
         claude.Say(CanUseWrite);
         var write = (await Open()).Single(q => q != colour);
-        Assert.Equal(Outcome.Answered, (await Send(write, """{"Write: note.txt":"Deny"}""")).Outcome);
+        Assert.Equal(Outcome.Answered, (await Send(write, """{"decision":"Deny"}""")).Outcome);
         Assert.Contains("\"66666666-6666-4666-8666-666666666666\",\"response\":{\"behavior\":\"deny\"", await claude.Next());
         Assert.Equal(colour, Assert.Single(await Open()));
         Assert.Equal(Outcome.Answered, (await Send(colour, """{"Which colour?":"Red"}""")).Outcome);
@@ -142,12 +145,12 @@ public sealed class ClaudeAnswerTests
             // Another write holds the line; the answer is claimed and waits behind it.
             claude.Hold = release.Task;
             _ = adapter.SendAsync(Answer(Guid.NewGuid(), "{}"), default);
-            answer = adapter.AnswerAsync(question, Answer(question, """{"Write: note.txt":"Allow"}"""), default);
+            answer = adapter.AnswerAsync(question, Answer(question, """{"decision":"Allow"}"""), default);
         }
         if (turnEnded) { claude.Result("error_during_execution", [turn], isError: true, reason: "aborted_tools"); } else { claude.Say("""{"type":"control_cancel_request","request_id":"66666666-6666-4666-8666-666666666666"}"""); }
         await claude.Handled();
         release.SetResult();
-        var stale = await (answer ?? adapter.AnswerAsync(question, Answer(question, """{"Write: note.txt":"Allow"}"""), default)).WaitAsync(Within);
+        var stale = await (answer ?? adapter.AnswerAsync(question, Answer(question, """{"decision":"Allow"}"""), default)).WaitAsync(Within);
         Assert.Equal(waiting ? (Outcome.Stale, true, "stale:question-settled", S.RejectedStale) : StaleQuestion, Brief(stale));
         if (waiting) { Assert.Contains("\"type\":\"user\"", await claude.Next()); } // the write it waited behind, and nothing after it
         Assert.True(await claude.Silent());

@@ -25,7 +25,7 @@ namespace AgentBridge.Inbox.Adapters.Claude;
 // AnswerAsync, with the request's own control_response. NOTHING IS EVER ANSWERED WITHOUT A PERSON: no allow or deny by default, by
 // rule or after a wait, so a turn that asks waits until someone answers, and every message queued behind it waits with it. The
 // runtime's permission_suggestions (such as switching the session to accept edits) are never offered and never applied.
-public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionId, int capacity = ClaudeStreamJsonAdapter.Capacity) : IInboxAdapter
+public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionId, int capacity = ClaudeStreamJsonAdapter.Capacity) : IInboxAdapter, IQuestionSource
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     static readonly Capability ByResponse = new(Support.Qualified, "claude:can-use-tool-response");
@@ -64,7 +64,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     readonly List<Op> held = []; // not yet written: behind the write in progress, or quiesced. Never held for a turn.
     // An open AskUserQuestion request: the runtime's request id (to answer it by, next slice), its turn, and what it asks.
     // Input: the request's input as written, to go back unchanged in an allow. It is never rendered into the question here.
-    sealed record Asked(string Turn, ClaudeQuestion Question, JsonElement Input);
+    sealed record Pending(string Turn, ClaudeQuestion Question, JsonElement Input);
     // Answer operations: reserved before the response is written, so a retry shares the one attempt and another fingerprint conflicts.
     readonly Dictionary<Guid, (string Fingerprint, Task<AdapterResult> Result)> answers = [];
     readonly HashSet<Guid> answerResolved = [];
@@ -79,7 +79,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     readonly Dictionary<string, Answered> resolving = [];
     public const string Denied = "The owner of this session did not allow this.";
     static readonly ClaudeOption[] AllowOrDeny = [new("Allow", "Let this tool call run as asked."), new("Deny", "Refuse this tool call.")];
-    readonly Dictionary<Guid, Asked> questions = [];
+    readonly Dictionary<Guid, Pending> questions = [];
     // Questions opened and since closed, so a request the runtime repeats never reopens one. Past the cap nothing new opens.
     readonly HashSet<Guid> retired = [];
     // Turns that ended, by id, with how: "completed" (a success result) or the result's subtype, "cancelled" or "error".
@@ -109,6 +109,24 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     }
     // What an open question asks; null once it is closed.
     public ClaudeQuestion? Question(Guid questionId) { lock (gate) { return questions.GetValueOrDefault(questionId)?.Question; } }
+    // C5: the same open question in the contract's one shape (§6), or null once it is closed or claimed by an answer. NativeId is the
+    // tool call's id. An AskUserQuestion is a form: one field a question, named by the question's TEXT, which is the key the runtime
+    // takes its answer under and so the key AnswerAsync takes; a single answer may be the person's own words (the runtime takes free
+    // text for any such question), several may only be offered labels. Any other tool's request is an approval: the one field
+    // "decision", Allow or Deny, with the call's input as the runtime wrote it. One that would not be valid there is not shown at all.
+    public AskedQuestion? Asked(Guid questionId)
+    {
+        if (Question(questionId) is not { } q) { return null; }
+        var asked = q.Tool != "AskUserQuestion"
+            ? new AskedQuestion(q.ToolUseId, AskedKind.Approval, q.Questions[0].Text,
+                [new(AskedQuestion.Decision, null, null, AskedType.Choice, [new(AskedQuestion.Allow, AllowOrDeny[0].Description), new(AskedQuestion.Deny, AllowOrDeny[1].Description)])], q.Input)
+            : new(q.ToolUseId, AskedKind.Form, string.Join("\n\n", q.Questions.Select(a => a.Text)), [.. q.Questions.Select(a =>
+            {
+                var type = a.MultiSelect ? AskedType.Multi : a.Options.Count > 0 ? AskedType.Choice : AskedType.Text;
+                return new AskedField(a.Text, a.Header is { Length: > 0 } header ? header : null, null, type, [.. a.Options.Select(o => new AskedOption(o.Label, o.Description))], type == AskedType.Choice);
+            })]);
+        return asked.Invalid() is null ? asked : null;
+    }
     async Task<Negotiation> Bounded(Task<Negotiation> work)
     {
         if (NegotiateWithin is not { } within) { return await work; }
@@ -172,7 +190,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope envelope, CancellationToken ct)
     {
         var op = envelope.Fields.OperationId;
-        Asked asked; Answered claim; string response; TaskCompletionSource<AdapterResult> attempt;
+        Pending asked; Answered claim; string response; TaskCompletionSource<AdapterResult> attempt;
         lock (gate)
         {
             if (answers.TryGetValue(op, out var known)) { return known.Fingerprint == envelope.Fingerprint ? known.Result : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
@@ -237,11 +255,12 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     Op[] Broken() { down ??= "claude:write-failed"; CloseQuestions(null); return [.. held]; }
     // The response for a payload that answers exactly this request, with the decision it gives the runtime; or null. Written by a JSON
     // writer: nothing of the payload reaches the line unescaped, and what the runtime sent goes back as it was written.
-    // A permission: its one question answered "Allow" (the input back unchanged) or "Deny" (a fixed message); nothing else.
+    // A permission: the one member "decision", "Allow" (the input back unchanged) or "Deny" (a fixed message); nothing else. The
+    // branch is on the tool, never on the key: an AskUserQuestion whose question reads "decision" is still answered as a form.
     // AskUserQuestion: the input back as written, plus answers keyed by question text. One answer: a non-blank string, an offered label
     // or the person's own words (the runtime takes free text for any question; it has no flag for it, unlike Codex's isOther).
     // Several: a list of one or more offered labels, none twice.
-    static (string Json, string Decision)? Response(ReadOnlySpan<byte> payload, Asked asked)
+    static (string Json, string Decision)? Response(ReadOnlySpan<byte> payload, Pending asked)
     {
         JsonDocument doc;
         try { doc = JsonDocument.Parse(payload.ToArray()); }
@@ -256,8 +275,8 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
                 w.WriteStartObject();
                 if (q.Tool != "AskUserQuestion")
                 {
-                    if (Text(given, q.Questions[0].Text) is not { } choice || choice is not ("Allow" or "Deny")) { return null; }
-                    deny = choice == "Deny";
+                    if (Text(given, AskedQuestion.Decision) is not { } choice || choice is not (AskedQuestion.Allow or AskedQuestion.Deny)) { return null; }
+                    deny = choice == AskedQuestion.Deny;
                     w.WriteString("behavior", deny ? "deny" : "allow");
                     if (deny) { w.WriteString("message", Denied); } else { w.WritePropertyName("updatedInput"); w.WriteRawValue(asked.Input.GetRawText()); }
                 }
@@ -501,7 +520,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         // An answer not yet written must not be now; one written and still unresolved will see no tool result after its turn.
         foreach (var (request, a) in resolving.Where(r => turn is null || r.Value.Turn == turn).ToArray()) { a.Gone = true; if (a.Written) { resolving.Remove(request); } }
     }
-    void Close(Asked q)
+    void Close(Pending q)
     {
         questions.Remove(q.Question.Id); retired.Add(q.Question.Id);
         Emit("question-closed", null, null, q.Question.Id);
