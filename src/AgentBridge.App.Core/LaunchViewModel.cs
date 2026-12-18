@@ -655,7 +655,7 @@ public sealed partial class LaunchViewModel : Observable
             }
             else
             {
-                if (fresh) { fresh = false; SeedMachine(machine); }
+                if (fresh && Prefs is not null) { fresh = false; SeedMachine(machine); }
                 var away = sources.SelectMany(s => s.Resumable.Select(r => new Choice($"@{s.HostId}/{r.Id}", $"{r.Title} · on {s.MachineName}"))).ToList();
                 // The options can answer before the other machines do: a session picked from one
                 // on an earlier visit stays picked until they have, rather than becoming "New
