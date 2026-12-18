@@ -308,6 +308,24 @@ public sealed class FeedbackGitHubPrivateStoreTests
         Assert.True(title.Length <= FeedbackIssueSummary.MaxTitle, $"{title.Length}");
         if (keepsMethod) { Assert.Equal(FeedbackIssueSummary.MaxTitle, title.Length); }
     }
+
+    // Q2's case: masking a short machine name lengthens even the title without the method past 256, so the chosen title is cut last.
+    [Fact]
+    public void A_title_masking_lengthened_past_the_limit_is_cut_to_it()
+    {
+        var version = "123456789.123456789.123456789.123456789-" + new string('a', 32);
+        var type = "Ex" + new string('e', 62);
+        var crash = """{"createdAt":"2026-12-16T05:09:12Z","recovery":{"Version":"VER","Stage":"crash","ExceptionType":"System.TYPE","HResult":-2146233079,"Frames":["AgentBridge.App.Run"]}}"""
+            .Replace("VER", version).Replace("TYPE", type);
+
+        var (title, _) = FeedbackIssueSummary.Of(Record(crash), [], ["eee"]);
+
+        Assert.Equal(FeedbackIssueSummary.MaxTitle, title.Length);
+        Assert.StartsWith($"[crash] {version} · 2026-12-16 05:09Z · Ex", title);
+        Assert.EndsWith("…", title);
+        Assert.DoesNotContain("eee", title);
+        Assert.DoesNotContain(" · at ", title);
+    }
     public static TheoryData<string, string> FramesOutOfShape => new()
     {
         { "a path", """["AgentBridge.App.Run","C:\\Users\\someone\\secret.txt"]""" },

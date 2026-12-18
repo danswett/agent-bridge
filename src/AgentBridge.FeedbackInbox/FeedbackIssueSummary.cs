@@ -117,6 +117,13 @@ internal static partial class FeedbackIssueSummary
             // GitHub refuses an issue whose title is over 256 characters, which would leave the report unfiled: the method is dropped first.
             var title = PublicFeedbackCheck.MaskNames($"[{kind}] {version}{when}{detail}{at}", users, machines);
             if (title.Length > MaxTitle) { title = PublicFeedbackCheck.MaskNames($"[{kind}] {version}{when}{detail}", users, machines); }
+            // Masking a name can lengthen the title (a short machine name becomes <machine>), so whatever was chosen is capped last.
+            if (title.Length > MaxTitle)
+            {
+                var keep = MaxTitle - 1;
+                if (char.IsHighSurrogate(title[keep - 1])) { keep--; }
+                title = title[..keep] + "…";
+            }
             return (title, PublicFeedbackCheck.MaskNames(body, users, machines));
         }
         catch (Exception e) { throw new FeedbackRedactionException(e.GetType().Name); }
