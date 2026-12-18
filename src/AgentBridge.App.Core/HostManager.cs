@@ -1363,7 +1363,7 @@ public sealed partial class HostManager
         {
             var (outcome, detail) = await HandOverAsync(e.Message, ct: ct);
             if (outcome == SlotHandover.Done) { return; }
-            if (outcome == SlotHandover.NeedsYou) { throw new HostRefusedException(detail); }
+            if (outcome is SlotHandover.NeedsYou or SlotHandover.HostDown) { throw new HostRefusedException(detail); }
             throw;
         }
         await StartAsync(ct);

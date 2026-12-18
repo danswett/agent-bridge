@@ -17,7 +17,7 @@ public sealed partial class HostManagerTests
 
     // An installation with slots on whose app runs from the active slot (0.1.15178), and a host on 0.1.14857 still running from
     // current, started by this profile's sign-in task, that refuses the app's stop as an old host does.
-    HostManager SlotInstall(string? appImage = null, Func<int, string?>? imageOf = null, string hostVersion = "0.1.14857", string refusal = CallerRefusal)
+    HostManager SlotInstall(string? appImage = null, Func<int, string?>? imageOf = null, string hostVersion = "0.1.14857", string refusal = CallerRefusal, string? hostFile = "")
     {
         var root = Path.Combine(app, "install");
         var slot = Path.Combine(root, "slots", "0.1.15178-" + new string('a', 64));
@@ -33,7 +33,7 @@ public sealed partial class HostManagerTests
         var m = new HostManager(new InstallLayout(slot, host.Folder, "test"), tasks, processes,
             ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct), userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
         {
-            StartTimeout = TimeSpan.FromSeconds(3),
+            StartTimeout = TimeSpan.FromSeconds(1),
             StopTimeout = TimeSpan.FromMilliseconds(600),
             Poll = TimeSpan.FromMilliseconds(30),
             PackageHosts = () => [],
@@ -43,6 +43,8 @@ public sealed partial class HostManagerTests
             AppRelease = () => "0.1.15178",
             ImageOf = imageOf ?? (pid => Path.Combine(root, pid == OldHostPid ? "current" : Path.Combine("slots", Path.GetFileName(slot)), "agent-bridge-host.exe")),
             Keepers = () => [.. keepers],
+            // The host's own file says what its status says, unless a test has them differ.
+            FileRelease = path => path.Contains(Path.Combine("install", "current"), StringComparison.Ordinal) ? hostFile == "" ? hostVersion : hostFile : "0.1.15178",
         };
         Hermetic(m);
         m.SetStartAtSignIn(true);
@@ -85,7 +87,8 @@ public sealed partial class HostManagerTests
 
     // Each thing that must hold, not holding: nothing is ended, and the person is told why and what to run.
     [Theory]
-    [InlineData("slots-off", "(slots) is off")]
+    [InlineData("file-newer", "could not be confirmed as the older release")]
+    [InlineData("file-unreadable", "could not be confirmed as the older release")]
     [InlineData("app-elsewhere", "not running from the installation's active slot")]
     [InlineData("host-outside", "does not run from this installation")]
     [InlineData("host-unreadable", "could not be read")]
@@ -99,8 +102,8 @@ public sealed partial class HostManagerTests
         var root = Path.Combine(app, "install");
         var m = SlotInstall(
             appImage: broken == "app-elsewhere" ? Path.Combine(root, "current", "AgentBridge.exe") : null,
-            imageOf: broken == "host-outside" ? _ => Path.Combine(app, "elsewhere", "current", "agent-bridge-host.exe") : broken == "host-unreadable" ? _ => null : null);
-        if (broken == "slots-off") { Assert.Null(SlotActivation.Set(root, false, () => null)); }
+            imageOf: broken == "host-outside" ? _ => Path.Combine(app, "elsewhere", "current", "agent-bridge-host.exe") : broken == "host-unreadable" ? _ => null : null,
+            hostFile: broken == "file-newer" ? "0.1.15178" : broken == "file-unreadable" ? null : "");
         if (broken == "no-task") { tasks.Delete(m.TaskName); }
         if (broken == "task-command") { tasks.Registered[m.TaskName] = tasks.Registered[m.TaskName].Replace(Path.Combine(root, "agent-bridge-hostw.exe"), Path.Combine(root, "other.exe")); }
         if (broken == "task-arguments") { tasks.Registered[m.TaskName] = tasks.Registered[m.TaskName].Replace("--profile test", "--profile other"); }
@@ -121,50 +124,113 @@ public sealed partial class HostManagerTests
     [InlineData("0.1.15178", CallerRefusal)]
     [InlineData("0.1.15200", CallerRefusal)]
     [InlineData("0.1.14857", "refused: a delivery is under way")]
+    // Slots off: exactly as before this change, the refusal and nothing else.
+    [InlineData("0.1.14857", CallerRefusal, false)]
     [Trait("Category", "Network")]
-    public async Task A_refusal_by_a_host_that_is_not_older_or_for_another_reason_is_left_as_it_is(string hostVersion, string refusal)
+    public async Task A_refusal_by_a_host_that_is_not_older_or_for_another_reason_is_left_as_it_is(string hostVersion, string refusal, bool slots = true)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var m = SlotInstall(hostVersion: hostVersion, refusal: refusal);
+        if (!slots) { Assert.Null(SlotActivation.Set(Path.Combine(app, "install"), false, () => null)); }
 
         var refused = await Assert.ThrowsAsync<HostRefusedException>(() => m.RestartAsync());
 
         Assert.Equal(refusal, refused.Message);
         Assert.Empty(tasks.Ended);
-        Assert.DoesNotContain(handoverLog, l => l.Contains("needs you", StringComparison.Ordinal));
+        Assert.DoesNotContain(handoverLog, l => l.Contains("slot handover", StringComparison.Ordinal));
     }
 
-    // A host that outlives its task's end, one that does not come back, one that comes back old, and one whose return
-    // left no keeper: each is said once, with what to run, and the same host is not handed over a second time.
+    // After the task is ended the host is down, and what is said is what is so: a host that outlives the end, or comes
+    // back old, is still running the old release; one that does not start is NOT running, said with the one line that
+    // starts it and nothing about moving it; keepers lost are not "sessions keep running"; a Stop pressed in between is
+    // the person's, and nothing is started over it.
     [Theory]
-    [InlineData("still-running", "was still running")]
-    [InlineData("never-back", "the host did not start")]
-    [InlineData("back-old", "the host came back on 0.1.14857")]
-    [InlineData("no-keepers", "none of the 2 session keepers")]
+    [InlineData("still-running", SlotHandover.NeedsYou, "was still running", 0)]
+    [InlineData("back-old", SlotHandover.NeedsYou, "the host came back on 0.1.14857", 1)]
+    [InlineData("never-back", SlotHandover.HostDown, "the host is NOT running", HostManager.HandoverStarts)]
+    [InlineData("no-keepers", SlotHandover.NeedsYou, "none of the 2 session keepers", 1)]
+    [InlineData("stopped-meanwhile", SlotHandover.NeedsYou, "was stopped while it was being moved", 0)]
     [Trait("Category", "Network")]
-    public async Task A_handover_that_does_not_move_the_host_is_said_once_and_not_repeated_for_that_host(string failure, string reason)
+    public async Task A_handover_that_does_not_move_the_host_says_what_is_so_and_what_to_run(string failure, SlotHandover expected, string reason, int runs)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var m = SlotInstall();
-        var run = tasks.OnRun!;
+        var (stop, run) = (tasks.OnStop!, tasks.OnRun!);
         if (failure == "still-running") { tasks.OnStop = null; }
         if (failure == "never-back") { tasks.OnRun = null; }
         if (failure == "back-old") { tasks.OnRun = () => { host.Start(); }; }
         if (failure == "no-keepers") { tasks.OnRun = () => { keepers = []; run(); }; }
+        if (failure == "stopped-meanwhile") { tasks.OnStop = () => { stop(); Task.Run(() => m.StopAsync()).GetAwaiter().GetResult(); }; }
 
         var (outcome, detail) = await m.HandOverAsync(CallerRefusal);
-        Assert.Equal(SlotHandover.NeedsYou, outcome);
+
+        Assert.Equal(expected, outcome);
         Assert.Contains(reason, detail, StringComparison.Ordinal);
         Assert.Single(tasks.Ended);
+        Assert.Equal(runs, tasks.Ran.Count);
+        var down = failure is "never-back" or "stopped-meanwhile";
+        Assert.Equal(down, detail.Contains($"schtasks /Run /TN \"\\{m.TaskName}\"", StringComparison.Ordinal) && !detail.Contains("schtasks /End", StringComparison.Ordinal));
+        Assert.Equal(failure is "still-running" or "back-old", detail.Contains("(sessions keep running)", StringComparison.Ordinal));
+        Assert.Equal(failure is "still-running" or "back-old", detail.Contains("is on an older release", StringComparison.Ordinal));
+    }
 
-        // The app restarted, the same host still refusing: remembered in the profile's folder, not in this manager.
-        if (failure != "still-running") { return; }
+    // A start that fails once is tried again before anything is said: the host is not left down over one failure.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_host_whose_start_fails_once_after_its_task_was_ended_is_started_again_and_moved()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var m = SlotInstall();
+        var run = tasks.OnRun!;
+        var failed = false;
+        tasks.OnRun = () => { if (!failed) { failed = true; throw new InvalidOperationException("Task Scheduler is busy"); } run(); };
+
+        var (outcome, _) = await m.HandOverAsync(CallerRefusal);
+
+        Assert.Equal(SlotHandover.Done, outcome);
+        Assert.Equal(2, tasks.Ran.Count);
+        Assert.Contains(handoverLog, l => l.Contains("the host did not start (InvalidOperationException: Task Scheduler is busy), attempt 1 of 3", StringComparison.Ordinal));
+    }
+
+    // Settings' Restart says a host left down as it is: not running, and how to start it.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_restart_that_leaves_the_host_down_says_it_is_not_running()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var m = SlotInstall();
+        tasks.OnRun = null;
+
+        var refused = await Assert.ThrowsAsync<HostRefusedException>(() => m.RestartAsync());
+
+        Assert.Contains("the host is NOT running", refused.Message, StringComparison.Ordinal);
+    }
+    // Ended once for a release: not again for the same host, nor within the hour for one that came back old under another
+    // pid, though the app has restarted since (the record is the profile's); and a second caller while one is under way
+    // is told so, not taken for a repeat.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_host_is_ended_once_for_a_release_and_a_handover_under_way_is_not_begun_twice()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var m = SlotInstall();
+        tasks.OnStop = null;
+
+        var first = m.HandOverAsync(CallerRefusal);
+        await Wait.UntilAsync(() => tasks.Ended.Count == 1, "the task ended");
+        var (during, busy) = await m.HandOverAsync(CallerRefusal);
+        Assert.Equal(SlotHandover.NeedsYou, (await first).Outcome);
+        Assert.Equal(SlotHandover.NeedsYou, during);
+        Assert.Contains("is being moved onto the new release now", busy, StringComparison.Ordinal);
+
         var (again, why) = await SlotInstallAgain(m).HandOverAsync(CallerRefusal);
-        Assert.Equal(SlotHandover.NeedsYou, again);
+        host.Status = host.Status with { ProcessId = 4343 };
+        var (other, _) = await SlotInstallAgain(m).HandOverAsync(CallerRefusal);
+
+        Assert.Equal((SlotHandover.NeedsYou, SlotHandover.NeedsYou), (again, other));
         Assert.Contains("already handed over once", why, StringComparison.Ordinal);
         Assert.Single(tasks.Ended);
     }
-
     HostManager SlotInstallAgain(HostManager first)
     {
         var slot = first.Layout.AppFolder;
@@ -173,7 +239,7 @@ public sealed partial class HostManagerTests
         {
             StopTimeout = TimeSpan.FromMilliseconds(600), Poll = TimeSpan.FromMilliseconds(30), PackageHosts = () => [], Elevated = () => false, Log = handoverLog.Add,
             AppImage = () => Path.Combine(slot, "AgentBridge.exe"), AppRelease = () => "0.1.15178", Keepers = () => [.. keepers],
-            ImageOf = _ => Path.Combine(root, "current", "agent-bridge-host.exe"),
+            ImageOf = _ => Path.Combine(root, "current", "agent-bridge-host.exe"), FileRelease = _ => "0.1.14857",
         };
         Hermetic(m);
         return m;
