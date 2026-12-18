@@ -17,7 +17,7 @@ public sealed class AttachmentThumbnailsTests : IDisposable
 
     public void Dispose()
     {
-        foreach (var dir in new[] { root, root + "-other" }) { try { Directory.Delete(dir, recursive: true); } catch (IOException) { } }
+        foreach (var dir in new[] { root + "-junction", root, root + "-other" }) { try { Directory.Delete(dir, recursive: dir != root + "-junction"); } catch (IOException) { } }
     }
 
     string Stage(string name = "shot.png", byte[]? bytes = null, string? folder = null)
@@ -97,6 +97,62 @@ public sealed class AttachmentThumbnailsTests : IDisposable
     }
 
     [Fact]
+    public async Task A_link_or_junction_in_place_of_a_staged_image_is_not_found_and_the_handle_check_refuses_it_alone()
+    {
+        var outside = Stage(folder: root + "-other")[1..];
+        var links = new List<string>();
+        var symlink = Path.Combine(root, $"{Guid.NewGuid():N}-shot.png");
+        if (Linked(() => File.CreateSymbolicLink(symlink, outside))) { links.Add(symlink); }
+        // A hard link is no reparse point, so only the opened handle's link count shows it.
+        var hard = Path.Combine(root, $"{Guid.NewGuid():N}-shot.png");
+        if (OperatingSystem.IsWindows() && Linked(() => MkLink("/H", hard, outside))) { links.Add(hard); }
+        foreach (var link in links)
+        {
+            Assert.Equal(ThumbnailProtocol.NotFound, (await Get("@" + link)).Outcome);
+            Assert.Null(AttachmentThumbnails.OpenStaged(link, root));
+        }
+        // A junction needs no privilege, so on Windows it must be made: its coverage is never skipped.
+        var junction = root + "-junction";
+        var made = Linked(() => { if (OperatingSystem.IsWindows()) { MkLink("/J", junction, root + "-other"); } else { Directory.CreateSymbolicLink(junction, root + "-other"); } });
+        Assert.True(made || !OperatingSystem.IsWindows(), "mklink /J failed");
+        if (made)
+        {
+            var through = "@" + Path.Combine(junction, Path.GetFileName(outside));
+            var result = await new AttachmentThumbnails(junction, codec).GetAsync(new ThumbnailRequest { Session = "s", Ref = through }, Prompts(through));
+            Assert.Equal(ThumbnailProtocol.NotFound, result.Outcome);
+        }
+        if (made && OperatingSystem.IsWindows())
+        {
+            // The handle checks alone, as if the staging folder were swapped after the path checks:
+            // a junction standing as the folder, and a file whose real folder is not the staging one
+            // (a fresh file: the one above has a hard link, which the link count refuses by itself).
+            var lone = Path.GetFileName(Stage(folder: root + "-other")[1..]);
+            Assert.Null(AttachmentThumbnails.OpenStaged(Path.Combine(junction, lone), junction));
+            Assert.Null(AttachmentThumbnails.OpenStaged(Path.Combine(junction, lone), root));
+            Assert.Null(AttachmentThumbnails.OpenStaged(Path.Combine(root + "-other", lone), root));
+            using var inOther = AttachmentThumbnails.OpenStaged(Path.Combine(root + "-other", lone), root + "-other");
+            Assert.NotNull(inOther);
+        }
+        Assert.Equal(0, codec.Calls);
+        using var plain = AttachmentThumbnails.OpenStaged(Stage()[1..], root);
+        Assert.NotNull(plain);
+    }
+
+    // Whether the link was made: a symbolic link needs a privilege Windows may not grant here.
+    static bool Linked(Action make)
+    {
+        try { make(); return true; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    static void MkLink(string kind, string link, string target)
+    {
+        using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", kind, link, target]) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true })!;
+        mklink.WaitForExit();
+        if (mklink.ExitCode != 0 || !Path.Exists(link)) { throw new IOException($"mklink {kind} failed"); }
+    }
+
+    [Fact]
     public async Task Too_large_only_when_the_codec_cannot_fit_it_and_an_undecodable_image_is_not_found()
     {
         codec.Next = () => null;
@@ -121,6 +177,29 @@ public sealed class AttachmentThumbnailsTests : IDisposable
         Assert.Equal(ThumbnailProtocol.Busy, (await Get(Stage())).Outcome);
         release.Set();
         Assert.All(await Task.WhenAll(held), r => Assert.Equal(ThumbnailProtocol.TooLarge, r.Outcome));
+    }
+
+    [Fact]
+    public async Task A_decode_past_the_timeout_is_too_large_once_and_holds_its_slot_until_it_ends()
+    {
+        using var release = new ManualResetEventSlim();
+        codec.Next = () => { release.Wait(TimeSpan.FromSeconds(10)); return null; };
+        var quick = new AttachmentThumbnails(root, codec, timeout: TimeSpan.FromMilliseconds(50));
+        Task<ThumbnailResult> Ask(string reference) => quick.GetAsync(new ThumbnailRequest { Session = "s", Ref = reference }, Prompts(reference));
+        var slow = Stage();
+        Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(slow)).Outcome);
+        var started = DateTime.UtcNow.AddSeconds(10);
+        while (codec.Calls == 0 && DateTime.UtcNow < started) { await Task.Delay(10); }
+        Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(slow)).Outcome);
+        Assert.Equal(1, codec.Calls);
+        for (var i = 1; i < AttachmentThumbnails.Decodes; i++) { Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(Stage())).Outcome); }
+        Assert.Equal(ThumbnailProtocol.Busy, (await Ask(Stage())).Outcome);
+        codec.Next = null;
+        release.Set();
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        var freed = await Ask(Stage());
+        while (freed.Outcome == ThumbnailProtocol.Busy && DateTime.UtcNow < deadline) { await Task.Delay(10); freed = await Ask(Stage()); }
+        Assert.Null(freed.Outcome);
     }
 
     [Fact]
