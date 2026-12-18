@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -68,9 +66,6 @@ public static partial class HaContract
     [GeneratedRegex("[^a-z0-9]+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SlugRun();
 
-    [GeneratedRegex("[^a-zA-Z0-9]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex NodeStrip();
-
     // Get-BridgeMachineSlug: lowercase, every run of anything else one underscore, at most 24.
     public static string MachineSlug(string machineName)
     {
@@ -90,18 +85,8 @@ public static partial class HaContract
     // The id Home Assistant makes of a helper's name: its slugify, for the plain names used here.
     public static string HelperIdOf(string name) => SlugRun().Replace(name.ToLowerInvariant(), "_").Trim('_');
 
-    // Get-CopilotMqttNodeId: the session id's letters and digits, at most 16, lowercased; an id
-    // with none gets the first 12 hex digits of its SHA-256 so distinct ids stay distinct.
-    public static string NodeId(string sessionId)
-    {
-        var clean = NodeStrip().Replace(sessionId, "");
-        if (string.IsNullOrWhiteSpace(clean))
-        {
-            clean = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sessionId)))[..12];
-        }
-        if (clean.Length > 16) { clean = clean[..16]; }
-        return "agent_bridge_" + clean.ToLowerInvariant();
-    }
+    // Get-CopilotMqttNodeId, now the host's own SessionNodeId (#7687), which keeps it byte for byte.
+    public static string NodeId(string sessionId) => AgentBridge.Host.Core.SessionNodeId.For(sessionId);
 
     // Get-CopilotMqttMachineNode, Get-CopilotMqttMachineTopicRoot, Get-BridgeMachineEntityId.
     public static string MachineNode(string slug) => $"agent_bridge_{slug}";
