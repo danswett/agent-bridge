@@ -103,7 +103,7 @@ internal sealed class LaneScreens
         try { screen = await injector.ReadScreenAsync(process.Id, cancellationToken); }
         catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { return (null, null, "unreadable"); }
         if (screen.Rows is not { } rows) { return (null, null, "unreadable"); }
-        var readings = Map(found, rows);
+        var readings = SubmitGuard.Read(found, rows, screen.Cursor);
         var footer = found.Agent == AgentKind.Copilot ? CopilotFooter(rows) : "unknown";
         // #6307 requirement 3: a Copilot box the host could not check keeps a redacted sample; a box read as a draft, shell or vim does not.
         // A box read empty under the idle footer while it drew something keeps one too, so the CLI's hint can be checked later.

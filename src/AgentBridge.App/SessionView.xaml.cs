@@ -670,7 +670,9 @@ public sealed partial class SessionView : UserControl
             height = QuestionCard.ActualHeight;
             viewport = scroll.ViewportHeight;
         }
-        QuestionWaiting.Visibility = Ui.Some(QuestionBar.Shows(asked, layout?.ViewingConversation == true, top, height, viewport) ? this : null);
+        // Its desired height has its margin, and is there from the measure that took its row from the conversation.
+        var barSpace = QuestionWaiting.Visibility == Visibility.Visible ? QuestionWaiting.DesiredSize.Height : 0;
+        QuestionWaiting.Visibility = Ui.Some(QuestionBar.Shows(asked, layout?.ViewingConversation == true, top, height, viewport, barSpace) ? this : null);
     }
 
     void OnQuestionBar(object sender, RoutedEventArgs e)
