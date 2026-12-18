@@ -71,7 +71,8 @@ public sealed class MergeRuleFreezeCommandTests
     public void The_heartbeat_is_the_newest_successful_judge_not_a_green_run(double quiet, int expected)
     {
         var f = new Fake();
-        f.Lists[Success] = [WorkflowRun(2, "completed"), WorkflowRun(1, "completed")];
+        f.Lists[Success] = [WorkflowRun(3, "completed"), WorkflowRun(2, "completed"), WorkflowRun(1, "completed")];
+        f.Jobs[3] = [Job("merge-rule-sweep-v1", "completed", 200, "success", 150)];
         f.Jobs[2] = [Job("backstop", "completed", 5, "success", 4), Job("merge-rule-sweep-v1", "completed", 5, "skipped", 4)];
         f.Jobs[1] = [Job("merge-rule-scoped-v1", "completed", 95, "success", quiet)];
         var (code, text) = f.Run();
@@ -106,10 +107,12 @@ public sealed class MergeRuleFreezeCommandTests
     }
 
     [Fact]
-    public void A_judge_queued_for_a_runner_past_the_limit_is_red()
+    public void A_judge_queued_for_a_runner_past_the_limit_is_red_even_in_a_rerun_of_an_old_run()
     {
         var f = new Fake();
-        f.Lists[Runs + "status=queued&per_page=100"] = [WorkflowRun(20, "queued", created: 34)];
+        var rerun = WorkflowRun(20, "queued", created: 2000);
+        rerun["run_started_at"] = Ago(34);
+        f.Lists[Runs + "status=queued&per_page=100"] = [rerun];
         f.Jobs[20] = [Job("backstop", "completed", 34, "success", 33), Job("merge-rule-sweep-v1", "queued", 33)];
         var (code, text) = f.Run();
         Assert.Equal(1, code);

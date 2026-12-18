@@ -48,23 +48,21 @@ static class MergeRuleFreezeCommand
         if (options.TryGetValue("--now", out var stamp) &&
             !DateTimeOffset.TryParse(stamp, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out at))
             return Refuse(output);
-        var findings = new List<string>();
-        var unread = false;
-        try { Evaluate(repo, at, successMinutes, queuedMinutes, execute ?? GhCli.RunProcess, findings); }
+        List<string> findings = [], unknown = [];
+        try { Evaluate(repo, at, successMinutes, queuedMinutes, execute ?? GhCli.RunProcess, findings, unknown); }
         catch (Exception e) when (e is JsonException or InvalidOperationException or KeyNotFoundException or
             FormatException or IOException or System.ComponentModel.Win32Exception)
         {
             // An alarm that cannot read must never read as healthy; findings already confirmed are kept.
-            unread = true;
-            findings.Add($"merge-rule's runs could not be read ({e.Message}); failing closed");
+            unknown.Add($"merge-rule's runs could not be read ({e.Message}); failing closed");
         }
-        if (findings.Count == 0)
+        if (findings.Count + unknown.Count == 0)
             return Emit(output, summaryPath, 0, "ok", [$"merge-rule is flowing: a judge succeeded within {successMinutes} min and nothing waited {queuedMinutes} min"]);
-        return Emit(output, summaryPath, 1, unread && findings.Count == 1 ? "**UNKNOWN**" : "**FROZEN**", findings);
+        return Emit(output, summaryPath, 1, findings.Count == 0 ? "**UNKNOWN**" : "**FROZEN**", [.. findings, .. unknown]);
     }
 
     static void Evaluate(string repo, DateTimeOffset now, int successMinutes, int queuedMinutes,
-        Func<IReadOnlyList<string>, string?, (int Exit, string Out, string Err)> execute, List<string> findings)
+        Func<IReadOnlyList<string>, string?, (int Exit, string Out, string Err)> execute, List<string> findings, List<string> unknown)
     {
         JsonElement[] Read(string path, string key)
         {
@@ -84,11 +82,13 @@ static class MergeRuleFreezeCommand
                 throw new InvalidOperationException($"a run or job has no {name}");
             return (now - time).TotalMinutes;
         }
+        // A re-run keeps created_at; its current attempt's start is what may be fresh.
+        double Attempt(JsonElement run) => Text(run, "run_started_at") == "" ? Age(run, "created_at") : Age(run, "run_started_at");
 
-        // A green run is no heartbeat: a cron run whose backstop yields skips the judge and still succeeds.
-        var judge = Read(Runs("status=success&per_page=10"), "workflow_runs")
-            .Select(run => Read(Jobs(run), "jobs").FirstOrDefault(j => Judges.Contains(Text(j, "name")) && Text(j, "conclusion") == "success"))
-            .FirstOrDefault(j => j.ValueKind == JsonValueKind.Object);
+        // A green run is no heartbeat: a cron run whose backstop yields skips the judge and still succeeds. Runs finish out of order,
+        // so the newest judge completion across all ten counts (one whose run still waits downstream is a known residual).
+        var judge = Read(Runs("status=success&per_page=10"), "workflow_runs").SelectMany(run => Read(Jobs(run), "jobs"))
+            .Where(j => Judges.Contains(Text(j, "name")) && Text(j, "conclusion") == "success").MinBy(j => Age(j, "completed_at"));
         if (judge.ValueKind != JsonValueKind.Object)
             findings.Add("no merge-rule judge (merge-rule-sweep-v1 or merge-rule-scoped-v1) succeeded in the last 10 successful runs");
         else if (Age(judge, "completed_at") is var quiet && quiet > successMinutes)
@@ -100,18 +100,17 @@ static class MergeRuleFreezeCommand
 
         var pages = Active.Select(s => Read(Runs($"status={s}&per_page=100"), "workflow_runs")).ToList();
         if (pages.Any(page => page.Length == 100))
-            findings.Add("100 or more merge-rule runs share one active status; only the newest 100 were read");
+            unknown.Add("100 or more merge-rule runs share one active status; only the newest 100 were read");
         var stale = pages.SelectMany(page => page).DistinctBy(Id)
-            .Where(r => Age(r, "created_at") is var age && age > queuedMinutes && age <= GhostMinutes)
-            .OrderByDescending(r => Age(r, "created_at")).ToList();
+            .Where(r => Attempt(r) is var age && age > queuedMinutes && age <= GhostMinutes).OrderByDescending(Attempt).ToList();
         if (stale.Count > MaxRunsRead)
-            findings.Add($"{stale.Count} merge-rule runs have been active for more than {queuedMinutes} min; the oldest {MaxRunsRead} were read");
+            unknown.Add($"{stale.Count} merge-rule runs have been active for more than {queuedMinutes} min; the oldest {MaxRunsRead} were read");
         foreach (var run in stale.Take(MaxRunsRead))
         {
             var jobs = Read(Jobs(run), "jobs");
             if (jobs.Length == 0)
             {
-                findings.Add($"run {Id(run)} ({Text(run, "event")}) has been {Text(run, "status")} for {Whole(Age(run, "created_at"))} min with zero jobs: admission is held");
+                findings.Add($"run {Id(run)} ({Text(run, "event")}) has been {Text(run, "status")} for {Whole(Attempt(run))} min with zero jobs: admission is held");
                 continue;
             }
             // merge-step-v1 and merge-carry-v1 wait on their own locks once the judge is done.
