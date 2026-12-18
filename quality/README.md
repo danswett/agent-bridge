@@ -457,7 +457,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    Thus green CI that skipped publishing cannot erase unpaid app changes: the next main
    head builds, tests and publishes them through the existing serialized, ordered publish path.
    Missing, unreadable or non-ancestor release evidence runs the whole ring with packaging.
-   Pull requests keep cancelling a superseded run. A run by hand that is a release of main (`critical-release`, or
+   Pull requests keep cancelling a superseded run. With the repository variable `AB_CI_PR_RERUN_WAITS` set to `true`, only a first attempt does: a re-run joins its pull request's group without cancelling, so re-running an older head's run waits behind the newest head's run in progress instead of cancelling it (before, that left the newest head with a cancelled CI until it was run again), and a later push still cancels the re-run. Unset is the old behaviour. CodeQL, Dependencies, Workflow lint and HA contract drift have the same one-line gap and are not changed here. A run by hand that is a release of main (`critical-release`, or
    `release` `dev` or `train`) shares the one group `CI-release`, never cancelled in progress: a second release waits for
    the first, and a third replaces the one waiting (docs/design/validation-rings-and-release-train.md §3.10, "One release
    at a time"). Any other run by hand keeps its own group, and `plan` refuses it.
@@ -2452,25 +2452,26 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   `revert-culprit.yml` builds main's native source and invokes the command directly;
   the legacy script, fixture and CI fixture caller are retired. Workflow tests pin
   main-only checkout, history, permissions, concurrency and failure propagation.
-- **Red minutes on main** (owner target, 2026-11-09): `pwsh quality/red-minutes.ps1` prints how long
+- **Red minutes on main** (owner target, 2026-11-09): `agent-bridge-quality red-minutes --repository danswett/agent-bridge --text` prints how long
   main's CI was red over the last 24 h, the same way the main guardian counts it (a spell runs from a
   failed push run of `ci.yml` to the next success; cancelled and running runs say nothing). Target:
   p90 of red minutes per hour at most 10 over any rolling 24 h, mean at most 3, no single spell over
-  30 minutes, and every spell gets a named cause. It reads with a cached ETag, so a poll that finds
-  nothing new costs no rate limit. The Quality Lead puts its one-line result in the 08:00 digest and
+  30 minutes, and every spell gets a named cause. Stable historical ranges reuse cached ETags. The Quality Lead puts its one-line result in the 08:00 digest and
   in the weekly report. A failure that went green on a re-run is invisible to it, so it undercounts.
   For an acquired run snapshot, the native offline command is
   `agent-bridge-quality red-minutes --runs-file runs.json --now 2026-11-09T08:00:00Z --hours 24`.
-  It emits JSON without GitHub reads, cache updates or the Pacific-time spell formatter.
+  Offline JSON needs no GitHub/cache writes; `--text` adds Pacific details. Repository defaults: now, 24 hours, temp `red-minutes-cache.json`.
+  Acquisition reads all retained main/push history, including old reruns, before a fixed `--now` creation cutoff; `--hours` does not limit reads.
+  Stable creation ranges reuse ETags (including split pages); the 1,000-result cap splits ranges, never truncates. Override defaults with `--now`, `--hours`, `--cache-file`.
+  Pages get at most 30 seconds within 10 minutes overall; incomplete history, low quota or failures yield no report/cache update or stale replay. Only six run fields are retained; atomic delete-sharing cache replacement prunes stale keys and preserves the previous snapshot on failure.
   The catalog's `red-minutes` suite and CI run `RedMinutesCommandTests`, replacing
   `quality/test-red-minutes.ps1`. The [pinned runs](../tests/fixtures/red-minutes/runs.json)
   at that clock and window reproduce every field in the
   [legacy JSON report](../tests/fixtures/red-minutes/expected.json): 170 red minutes,
   p90 30, mean 7.1, longest spell 120 and three spells. Hourly totals clip the
   pre-window spell while its listed duration remains 90 minutes.
-  The production `quality/red-minutes.ps1` remains for online acquisition/text reports
-  and `quality/revert-culprit.ps1`; those callers are not retired by this test cutover.
-  Main's CI runs finish in any order, so the native command drops a run that finished after a newer one (by `id`), as `revert-culprit` does; `quality/red-minutes.ps1` does not yet, and an older run finishing green can end its spell early.
+  `quality/red-minutes.ps1` is retired; native revert shares `RedMinutesCommand`'s spell calculator.
+  Main's CI runs finish in any order, so the native command drops a run that finished after a newer one (by `id`), as `revert-culprit` does.
 - **CI speed on main** (#4104): `agent-bridge-quality ci-speed --repo OWNER/REPO [--runs 100] [--format summary] [--csv runs.csv]
   [--days-csv days.csv]` (or `--runs-file FILE --jobs-file FILE` offline; see [ci-speed.md](ci-speed.md)) measures, for the last N
   `ci.yml` push runs on main, the merge gate's wall time **from the run's created_at** (what a merger waits, queue included) and

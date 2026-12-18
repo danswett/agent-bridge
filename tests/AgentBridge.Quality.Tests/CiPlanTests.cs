@@ -6,7 +6,7 @@ public class CiPlanTests
     const string Wired = """
         concurrency:
           group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.run_id) }}
-          cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+          cancel-in-progress: ${{ github.event_name == 'pull_request' && (vars.AB_CI_PR_RERUN_WAITS != 'true' || github.run_attempt == '1') }}
         jobs:
           plan:
             outputs:
@@ -66,8 +66,8 @@ public class CiPlanTests
     [InlineData("|| github.run_id)", "|| 'ci-main')", false)]
     [InlineData("|| github.run_id)", "|| github.sha)", false)]
     [InlineData("format('{0}-{1}', github.workflow,", "github.event_name == 'push' && 'ci-main' || format('{0}-{1}', github.workflow,", false)]
-    [InlineData("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", "cancel-in-progress: true", false)]
-    [InlineData("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", "cancel-in-progress: false", false)]
+    [InlineData("cancel-in-progress: ${{ github.event_name == 'pull_request' && (vars.AB_CI_PR_RERUN_WAITS != 'true' || github.run_attempt == '1') }}", "cancel-in-progress: true", false)]
+    [InlineData("cancel-in-progress: ${{ github.event_name == 'pull_request' && (vars.AB_CI_PR_RERUN_WAITS != 'true' || github.run_attempt == '1') }}", "cancel-in-progress: false", false)]
     [InlineData("concurrency:", "x-concurrency:", false)]
     [InlineData("format('{0}-{1}', github.workflow,", "format('{0}-{1}',   github.workflow,", true)]
     public void Ci_concurrency_gives_every_main_push_its_own_run_and_never_cancels_it(string from, string to, bool fine)
@@ -76,7 +76,7 @@ public class CiPlanTests
         var problems = Check(Wired.Replace(from, to, StringComparison.Ordinal));
         string[] expected = fine ? [] : [
             "ci.yml's concurrency isn't group ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.run_id) }}"
-            + " with cancel-in-progress ${{ github.event_name == 'pull_request' }}"];
+            + " with cancel-in-progress ${{ github.event_name == 'pull_request' && (vars.AB_CI_PR_RERUN_WAITS != 'true' || github.run_attempt == '1') }}"];
 
         Assert.Equal(expected, problems);
     }
@@ -353,7 +353,7 @@ public class CiPlanTests
     const string Queued = Wired + "\n  publish:\n    needs: [publish-gate, sign]\n    if: " + PublishAfterSignIfLine + "\n" + PublishQueued + "\n";
     const string QueueProblem = "ci.yml publish's concurrency isn't exactly group publish-prerelease, cancel-in-progress false and queue max, so publishes could run at once or a re-run's could replace a newer run's waiting one";
     const string HaIf = "if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.ha-integration == 'true'";
-    const string RootCancel = "cancel-in-progress: ${{ github.event_name == 'pull_request' }}";
+    const string RootCancel = "cancel-in-progress: ${{ github.event_name == 'pull_request' && (vars.AB_CI_PR_RERUN_WAITS != 'true' || github.run_attempt == '1') }}";
 
     // By default the next publish to arrive replaces the one waiting, so a re-run of an old run
     // could leave a newer run's app unpublished (#938's review): publish keeps every waiting one.

@@ -76,7 +76,7 @@ public class ReleaseOneAtATimeTests
         var concurrency = (YamlMappingNode)Ci()["concurrency"];
         // The text: the old expression with one clause added before its last alternative, and the old cancel-in-progress.
         Assert.Equal("${{ " + Before.Replace("|| github.run_id)", "|| " + ReleaseClause + "github.run_id)", StringComparison.Ordinal) + " }}", concurrency["group"].ToString());
-        Assert.Equal("${{ github.event_name == 'pull_request' }}", concurrency["cancel-in-progress"].ToString());
+        Assert.Equal("${{ github.event_name == 'pull_request' && (vars.AB_CI_PR_RERUN_WAITS != 'true' || github.run_attempt == '1') }}", concurrency["cancel-in-progress"].ToString());
         // The value: the same string as before, even if such a run could carry a release's inputs.
         foreach (var (critical, release) in new[] { (false, (string?)null), (true, "train") })
         {
