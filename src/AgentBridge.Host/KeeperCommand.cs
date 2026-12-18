@@ -47,7 +47,7 @@ public static class KeeperCommand
         object Registration() => new { request = launch.RequestId.ToString("D"), nonce = launch.Nonce.ToString("D"), version = KeeperRegisterOp.Version };
         object Naming(string session) => new { request = launch.RequestId.ToString("D"), session };
         object Turn(KeeperTurn? t) => new { request = launch.RequestId.ToString("D"), turn = t?.Turn,
-            since = t?.Since.ToString("O", CultureInfo.InvariantCulture), held = t?.Held ?? 0, urgent = t?.Urgent ?? 0 };
+            since = t?.Since.ToString("O", CultureInfo.InvariantCulture), held = t?.Held ?? 0, urgent = t?.Urgent ?? 0, epoch = t?.Epoch?.ToString("D") };
         // One link to the host, reconnected after a host restart (KeeperLink): registered again, its session named again.
         var link = new KeeperLink(async c =>
             {
@@ -82,6 +82,7 @@ public static class KeeperCommand
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
+                    _ = KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, linked.Token), error.WriteLine, linked.Token);
                     _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token);
                     // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent.
                     _ = KeeperWatch.RunAsync(() => adapter.Running, () => DateTimeOffset.UtcNow, error.WriteLine, KeeperWatch.Every, KeeperWatch.After, linked.Token);

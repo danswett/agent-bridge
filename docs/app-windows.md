@@ -225,12 +225,14 @@ the latest exchange's first frame and pauses during active navigation or scrolli
 Sent person-message bubbles recognise host-staged attachment references, including earlier
 turns. Images available on a local disk show thumbnails that open a named image viewer;
 missing, oversized and non-image attachments keep filename chips without exposing paths.
-No remote paths are probed and no bytes are fetched. Chips for what is not an image on a local
-disk now are drawn with the message's words. Image boxes, sized from their headers, are added after
-the bubble is loaded, never in `Loaded` itself, and so is the chip for an image found oversized or
-unreadable only then (a known late change of height, removed by the fixed boxes of
-the sent-image thumbnails design, #8052). A bubble unloaded and loaded again keeps
-its drawing. Rebuilding it in `Loaded` changed rows' heights inside the layout tick, the likely
+No remote paths are probed and no bytes are fetched. An image this app sent shows its kept copy
+when the file is on another machine: on a delivered reply the app saves each bound image (the
+result's `attachments[{id, ref}]`) as a PNG at most 240 px on its longer side, re-encoded without
+metadata, under the app data folder's `sent-thumbnails`, named by a hash of the reference; at most
+200 are kept, for 30 days. Opening one says it is a smaller copy. Chips for what is not an image
+here, and a fixed box for each image (240x160 alone, 114x114 in a grid), are drawn with the
+message's words; pictures fill those boxes after the bubble is loaded, never in `Loaded` itself,
+an image that cannot be read keeps its box, and a bubble unloaded and loaded again keeps its drawing. Rebuilding it in `Loaded` changed rows' heights inside the layout tick, the likely
 reason a virtualised history never settled (`0x802B0014`, #7529). Preview reads are limited to 32 MiB
 and 16 million pixels.
 
@@ -901,7 +903,7 @@ controls consume that same contract; this extraction does not disable or remove 
   sessions" (per installation, person-only; `HostManager.ActivateSlotsAsync` and
   `DeactivateSlotsAsync`, docs/design/update-coordinator.md) installs into a new slot so running
   hosts and headless sessions keep running and move at their next start (from a terminal:
-  `& <install root>\agent-bridge-hostw.exe slots on|off|status | Out-Host`). Then **When an update is ready**, a two-choice
+  `& <install root>\agent-bridge-hostw.exe slots on|off|status | Out-Host`); older slots are deleted at a later start, keeping the active one and the previous one recovery can return to. Then **When an update is ready**, a two-choice
   picker kept per machine and profile (`whenUpdateReady`, unset meaning the default,
   `AppPreferences.DefaultWhenReady`), says what happens:
   * **Restart to update** (*For a machine you use*), the default for a new install and any
@@ -1251,8 +1253,8 @@ controls consume that same contract; this extraction does not disable or remove 
     command-line profile, never a cached host PID alone: this
     profile's host/launcher pair is not another profile, even without a connected host PID.
     Session consoles and headless keepers run from a runtime copy outside the installation
-    ([host-launch.md](host-launch.md)), so they are not in the package and do not block an update;
-    they run the old version until their next start.
+    ([host-launch.md](host-launch.md)), so their images do not hold the package; they run the old
+    version until their next start. The host's update stop still waits for busy headless keepers.
     Leftover profile markers alone never block; unreadable process identity still refuses,
     unless the host's own profile pipe (user-checked) proves it (#6497): this profile's host, or
     another profile's signed in to the same account (or both signed out), whose launcher then goes
