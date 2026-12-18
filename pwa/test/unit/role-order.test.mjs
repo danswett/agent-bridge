@@ -87,6 +87,27 @@ test('a role that already has a row keeps it; the holder\'s own row and group go
   assert.deepEqual(kept.order, ['a', roleKey(ROLE)].map((k) => (k.includes('\n') ? k : orderKey('h1', k))));
 });
 
+test('a group a role\'s row joins by Alt+Down or a drag is the role\'s, so its successor keeps it', () => {
+  for (const how of ['alt', 'drag']) {
+    const o = new SessionOrder({ storage: new MemoryStorage() });
+    const g = o.createGroup('Builders');
+    o.setHolders(holdersFrom([seat(PRED)]));
+    const list = [entry('a', 3), entry(PRED, 2), entry('b', 1)];
+    o.arrange(list);
+    o.setGroup(orderKey('h1', 'a'), g);
+    o.arrange(list);
+    if (how === 'alt') {
+      assert.equal(o.moveAcrossGroups(orderKey('h1', PRED), -1), true);
+    } else {
+      assert.equal(o.place(orderKey('h1', PRED), orderKey('h1', 'a'), true), true);
+    }
+    assert.equal(o.groupFor(orderKey('h1', PRED)), g, how);
+    o.setHolders(holdersFrom([seat(SUCC)]));
+    o.arrange([entry('a', 3), entry('b', 1), entry(SUCC, 9, 'h2')]);
+    assert.equal(o.groupFor(orderKey('h2', SUCC)), g, how);
+  }
+});
+
 test('a role\'s pin is told to no machine while nobody holding it is shown', () => {
   const o = new SessionOrder({ storage: new MemoryStorage() });
   o.setHolders(holdersFrom([seat(PRED)]));

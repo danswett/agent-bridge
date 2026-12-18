@@ -13,7 +13,8 @@ namespace AgentBridge.Inbox.Keeper;
 //   dies, so a second or replacement keeper for the same session cannot deliver while this one lives (Eng condition 1, with the runtimeEpoch fence
 //   InboxHost already checks before every handoff).
 // - Admission stays host-side and append-only (condition 4): the drain only dispatches what the store already holds for its session, in admission
-//   order; it never accepts or routes new work. Another session's operations are never touched (InboxHost's session scope).
+//   order; it never accepts or routes new work. Another session's operations are never delivered (InboxHost's session scope); only the timer's
+//   §4 GC, store maintenance under the host gate, deletes any session's acknowledged, retention-expired results.
 // - Wakes are hints: a wake during a pass makes that pass run again, and the timer drains anyway, so a lost wake loses nothing.
 public sealed class KeeperDrain : IDisposable
 {
@@ -21,10 +22,12 @@ public sealed class KeeperDrain : IDisposable
     readonly InboxStore store;
     readonly string session;
     readonly FileStream held;
+    readonly Func<DateTimeOffset> clock;
     readonly SemaphoreSlim pass = new(1, 1), reconciling = new(1, 1), answering = new(1, 1);
     int again, answersAgain;
 
-    KeeperDrain(InboxHost host, InboxStore store, string session, FileStream held) => (this.host, this.store, this.session, this.held) = (host, store, session, held);
+    KeeperDrain(InboxHost host, InboxStore store, string session, FileStream held, Func<DateTimeOffset> clock) =>
+        (this.host, this.store, this.session, this.held, this.clock) = (host, store, session, held, clock);
 
     // Null when another keeper already drains this session; the caller then keeps the store. Otherwise the drain owns and disposes it.
     public static KeeperDrain? TryOpen(string lockDirectory, InboxStore store, string account, string session, IInboxAdapter runtime, Func<DateTimeOffset> clock)
@@ -34,7 +37,7 @@ public sealed class KeeperDrain : IDisposable
         FileStream held;
         try { held = new FileStream(Path.Combine(lockDirectory, $"drain-{name}.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
         catch (IOException) { return null; }
-        return new(new InboxHost(store, account, new KeeperJournal(store, runtime), clock, session), store, session, held);
+        return new(new InboxHost(store, account, new KeeperJournal(store, runtime), clock, session), store, session, held, clock);
     }
 
     public HostPhase Phase => host.Phase;
@@ -74,7 +77,7 @@ public sealed class KeeperDrain : IDisposable
                 var reconciled = await ReconcileAsync(ct);
                 await AnswersAsync(ct);
                 if (!reconciled) { continue; }
-                foreach (var id in Queued(answers: false))
+                foreach (var id in Queued(controls: false))
                 {
                     ct.ThrowIfCancellationRequested();
                     if (Waiting((await host.DispatchAsync(id, ct)).Receipt)) { break; }
@@ -102,7 +105,7 @@ public sealed class KeeperDrain : IDisposable
             try
             {
                 Volatile.Write(ref answersAgain, 0);
-                foreach (var id in Queued(answers: true))
+                foreach (var id in Queued(controls: true))
                 {
                     ct.ThrowIfCancellationRequested();
                     await host.DispatchAsync(id, ct);
@@ -138,11 +141,25 @@ public sealed class KeeperDrain : IDisposable
 
     async Task Tick(CancellationToken ct, Action<Exception>? failed)
     {
-        try { await DrainAsync(ct); }
+        try { await DrainAsync(ct); Collect(); }
         catch (Exception error) when (error is not OutOfMemoryException && !ct.IsCancellationRequested) { failed?.Invoke(error); }
     }
 
-    IEnumerable<Guid> Queued(bool answers)
+    // §4 GC rides the timer, at most once an hour per drain. It is store maintenance, not delivery: it sweeps every session's acknowledged,
+    // retention-expired results (an ended session has no keeper left to sweep its own), under the host gate, never touching live work.
+    internal static readonly TimeSpan CollectEvery = TimeSpan.FromHours(1);
+    long nextCollect;
+
+    void Collect()
+    {
+        var now = clock().UtcTicks;
+        var due = Interlocked.Read(ref nextCollect);
+        if (now < due || Interlocked.CompareExchange(ref nextCollect, now + CollectEvery.Ticks, due) != due) { return; }
+        store.Collect();
+    }
+
+    // Controls are answers at queued and turn cancels at cancel-requested (FABLE step 7): both must reach a turn the ordered pass waits behind.
+    IEnumerable<Guid> Queued(bool controls)
     {
         var latest = new Dictionary<Guid, ReceiptState>();
         var order = new List<Guid>();
@@ -151,8 +168,9 @@ public sealed class KeeperDrain : IDisposable
             if (!latest.ContainsKey(op)) { order.Add(op); }
             latest[op] = state;
         }
-        return order.Where(op => latest[op] == ReceiptState.Queued && store.Load(op) is { } env && env.Fields.Destination.LogicalSessionId == session
-            && (env.Fields.Verb == Verb.Answer) == answers).ToList();
+        return order.Where(op => (latest[op] == ReceiptState.Queued || controls && latest[op] == ReceiptState.CancelRequested)
+            && store.Load(op) is { } env && env.Fields.Destination.LogicalSessionId == session
+            && (controls ? env.Fields.Verb == (latest[op] == ReceiptState.Queued ? Verb.Answer : Verb.CancelTurn) : env.Fields.Verb != Verb.Answer)).ToList();
     }
 
     public void Dispose()
