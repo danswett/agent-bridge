@@ -49,8 +49,11 @@ jobs:
     environment: merge-step
     permissions:
       contents: read # check out main; every read and write after the build uses the App's token
+    # With the merge step on, every run shares one group, so its merges never race each other on main: the step's last read of
+    # main and the merge are the only ones running. A newer waiting run replaces an older one, and the sweep after each Merge
+    # rule run (and the cron) judges every pull request again.
     concurrency:
-      group: auto-arm-${{ github.event.pull_request.number || inputs.pr || 'sweep' }}
+      group: ${{ vars.MERGE_STEP == 'on' && 'merge-step' || format('auto-arm-{0}', github.event.pull_request.number || inputs.pr || 'sweep') }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
