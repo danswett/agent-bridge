@@ -264,7 +264,14 @@ static class ArmCheckCommand
         // a failed receipt beneath it (merge-rule reads the REST history then), so it refuses here.
         if (MergeRuleCommand.ReceiptsHidden(config, pr))
             no.Add("incomplete a receipt context's newest status isn't an allowed poster's, so it may hide a failed receipt");
-        foreach (var receipt in receipts.OfType<StatusFact>().Where(r => !config.AutoArm.Clean(r)))
+        // ParseFacts leaves the files to the caller: here they are the snapshot's, a rename's old path too.
+        var snapshotFiles = files.GetProperty("nodes").EnumerateArray().SelectMany(f => new[] { f.GetProperty("path").GetString() ?? "",
+            f.TryGetProperty("previousPath", out var was) && was.ValueKind == JsonValueKind.String ? was.GetString() ?? "" : "" })
+            .Where(p => p.Length > 0).Distinct(StringComparer.Ordinal).ToList();
+        var sonnetOnly = MergeRule.SonnetOnly(config, pr with { Files = snapshotFiles, FilesComplete = Complete(files) }, receipts[0], receipts[1]);
+        // On docs GPT can't read, a GPT reader's pending note isn't a receipt to judge; its failure still is.
+        foreach (var receipt in receipts.OfType<StatusFact>().Where(r => !config.AutoArm.Clean(r)
+            && !(sonnetOnly && r == receipts[0] && r.State is not ("failure" or "error"))))
             no.Add($"receipt-not-clean {receipt.Context} is {receipt.State} on {head}: {receipt.Description}");
         if (threads.GetProperty("nodes").EnumerateArray().Any(t => !t.GetProperty("isResolved").GetBoolean()
             && t.GetProperty("comments").GetProperty("nodes").EnumerateArray().FirstOrDefault() is { ValueKind: JsonValueKind.Object } first
@@ -310,8 +317,9 @@ static class ArmCheckCommand
         else if (whole > soft)
             warning = $"sensitive WHOLE={whole} is over the soft {soft}";
 
-        // Guard 7: a sensitive change needs both receipts clean, each with its context's model prefix.
-        if (sensitive && !receipts.All(config.AutoArm.Clean))
+        // Guard 7: a sensitive change needs both receipts clean, each with its context's model prefix; one whose every
+        // path is GPT-excluded docs needs the Sonnet one alone (MergeRule.SonnetOnly).
+        if (sensitive && (sonnetOnly ? !config.AutoArm.Clean(receipts[1]) : !receipts.All(config.AutoArm.Clean)))
             no.Add($"families a sensitive change needs both receipts clean on {head}: "
                 + string.Join(", ", config.AutoArm.ReceiptPrefixes.Select(p => $"{p.Key} {p.Value}*")));
         return no;

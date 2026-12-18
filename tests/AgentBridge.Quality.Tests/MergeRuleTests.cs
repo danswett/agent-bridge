@@ -944,6 +944,60 @@ public partial class MergeRuleTests
         Assert.Equal("failure", withCi.State);
     }
 
+    static readonly MergeRuleConfig Excluded = MergeRuleConfig.Parse(ConfigYaml + """
+
+          - docs/protocol/**
+        gpt_excluded_paths: [docs/protocol/inbox-contract.md, docs/protocol/v1-sessions.md]
+        """);
+
+    static StatusFact Blocked => new("independent-review", "pending", "gpt-6.1-sol BLOCKED: sole changed document content-excluded",
+        "danswett", new DateTimeOffset(2026, 11, 3, 12, 0, 0, TimeSpan.Zero));
+
+    static StatusFact Sonnet(string model = "claude-sonnet-5.5", string state = "success") =>
+        new("independent-review-2", state, $"{model} CLEAN FULL exact head", "danswett", new DateTimeOffset(2026, 11, 3, 12, 1, 0, TimeSpan.Zero));
+
+    [Fact]
+    public void Docs_GPT_cannot_read_land_on_one_Sonnet_read()
+    {
+        var both = MergeRule.Evaluate(Excluded, MainGreen, Pr(["docs/protocol/inbox-contract.md", "docs/protocol/v1-sessions.md"], reviews: [], statuses: [Blocked, Sonnet()]))!;
+        var noGpt = MergeRule.Evaluate(Excluded, MainGreen, Pr(["docs/protocol/inbox-contract.md"], reviews: [], statuses: [Sonnet()]))!;
+
+        Assert.Equal(("success", "One Sonnet review on file (every path GPT-excluded); every check passed"), (both.State, both.Description));
+        Assert.Equal("success", noGpt.State);
+    }
+
+    [Theory]
+    [InlineData("other-file")]
+    [InlineData("security")]
+    [InlineData("opus")]
+    [InlineData("gpt-failed")]
+    [InlineData("sonnet-failed")]
+    [InlineData("incomplete")]
+    public void One_Sonnet_read_never_stands_in_beyond_GPT_excluded_docs(string kind)
+    {
+        string[] files = kind == "other-file" ? ["docs/protocol/inbox-contract.md", "docs/protocol/relay.md"] : ["docs/protocol/inbox-contract.md"];
+        var first = kind == "gpt-failed" ? Blocked with { State = "failure" } : Blocked;
+        var second = kind switch { "opus" => Sonnet("claude-opus-5.5"), "sonnet-failed" => Sonnet(state: "failure"), _ => Sonnet() };
+        var pr = Pr(files, reviews: [], statuses: [first, second], labels: kind == "security" ? ["security"] : null, filesComplete: kind != "incomplete");
+
+        var verdict = MergeRule.Evaluate(Excluded, MainGreen, pr)!;
+
+        Assert.Equal("failure", verdict.State);
+        Assert.False(MergeRule.SonnetOnly(Excluded, pr, first, second));
+    }
+
+    [Theory]
+    [InlineData("src/AgentBridge.Host/Program.cs")]
+    [InlineData("docs/**")]
+    [InlineData("docs/protocol/notes.txt")]
+    [InlineData("docs/../src/a.md")]
+    public void A_gpt_excluded_path_outside_docs_markdown_refuses_to_load(string glob)
+    {
+        var error = Assert.Throws<FormatException>(() => MergeRuleConfig.Parse(ConfigYaml + $"\ngpt_excluded_paths: [\"{glob}\"]\n"));
+
+        Assert.Contains("gpt_excluded_paths", error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void A_config_with_no_second_review_context_refuses_to_load()
     {

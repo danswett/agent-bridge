@@ -1068,7 +1068,11 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      `gpt-6.1-sol`; a single read uses `gpt-6.1-sol`. Retained in-flight reviewers keep
      their model. These owner rules supersede older fallback model lists below. A sensitive
      file in `copilot_waiver.one_review_paths` (`docs/status.md`, whose row the receipt checks
-     against its decision) doesn't call for the second. Copilot is optional and NEVER
+     against its decision) doesn't call for the second. A change whose every current and previous
+     path matches `gpt_excluded_paths` (only `docs/**.md`: documents content exclusion keeps GPT
+     from reading), with no security mark and a complete file list, lands on one success
+     `independent-review-2` receipt from `claude-sonnet-` while the GPT receipt is absent or
+     pending; a failed or errored GPT receipt still blocks (Chief S54, Dec 18). Copilot is optional and NEVER
      counts as a reader family; optional bots never substitute for required independent,
      model-verified exact-head receipts. A failed
      receipt from a poster blocks. The `copilot-waived` label is still accepted and changes
@@ -2212,13 +2216,13 @@ commit of `history`), each lowered to merge-rule's `size_cap` hard limit for the
 both receipts are clean. Clean is matched positively (fail closed): state success, a description
 starting with the context's `auto_arm.receipt_prefixes` entry (only ever `gpt-` and `claude-sonnet-`),
 any version, then ` CLEAN FULL exact head`, and no `NOT CLEAN` or Opus in any case; Copilot never counts.
-A sensitive change over 400 still arms, with a warning. The
+When every current and previous path matches merge-rule's `gpt_excluded_paths` (docs GPT can't read)
+and nothing is security-marked, the clean Sonnet receipt alone is enough, as in merge-rule; a failed
+GPT receipt still refuses. A sensitive change over 400 still arms, with a warning. The
 native-clients lint red is merge-rule's checks' concern, not this command's. It arms nothing itself.
 
 `.github/workflows/auto-arm.yml` ("Auto arm") arms on that verdict. On a pull request's event
-(opened, reopened, ready, pushed, labelled, unlabelled, back to draft) it judges that pull request
-only if it is armed, to disarm it promptly (CI congestion P0, Dec 18: an unarmed one starts no job, since it
-can arm only on merge-rule green and each of those events starts a Merge rule run, which sweeps here);
+(opened, reopened, ready, pushed, labelled, unlabelled, back to draft) it judges that pull request;
 after each Merge rule run, every 30 minutes and on a dispatch without a number it sweeps the open
 same-repository pull requests into main (every page) that are armed or ready with merge-rule green. Per pull
 request it reads one GraphQL snapshot (`quality/auto-arm-snapshot.graphql`, plus REST's

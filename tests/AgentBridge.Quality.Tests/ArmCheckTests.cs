@@ -387,6 +387,23 @@ public sealed class ArmCheckTests : IDisposable
         }));
 
     [Theory]
+    [InlineData("docs/protocol/inbox-contract.md", "PENDING", 0, null)]
+    [InlineData("docs/protocol/inbox-contract.md", "FAILURE", 1, "receipt-not-clean")]
+    [InlineData("docs/protocol/relay.md", "PENDING", 1, "receipt-not-clean")]
+    [InlineData("docs/protocol/inbox-contract.md", "PENDING", 1, "receipt-not-clean", "AGENTS.md")]
+    public void Guard7_docs_GPT_cannot_read_arm_on_the_Sonnet_receipt_alone(string path, string gpt, int exit, string? reason, string? renamedFrom = null)
+    {
+        var result = Run(pr =>
+        {
+            SetFile(pr, path, 10, 0, renamedFrom is null ? "MODIFIED" : "RENAMED", renamedFrom);
+            Status(pr, "independent-review")["state"] = gpt;
+            Status(pr, "independent-review")["description"] = "gpt-6.1-sol BLOCKED: sole changed document content-excluded";
+        });
+        if (exit == 1) No(reason!, result);
+        else Clear(result);
+    }
+
+    [Theory]
     [InlineData("independent-review-2: claude-sonnet-", "independent-review-2: gpt-")]
     [InlineData("independent-review-2: claude-sonnet-", "independent-review-2: claude-opus-")]
     [InlineData("independent-review-2: claude-sonnet-", "independent-review-3: claude-sonnet-")]
