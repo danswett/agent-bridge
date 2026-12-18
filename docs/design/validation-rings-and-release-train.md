@@ -372,6 +372,28 @@ timing for now, not its design. With the variable unset, nothing changes.
   The train sets `use_ab_ci`, so its plan, Windows product shards, product-complete and light jobs run on the dedicated
   release pool (`ab-ci-release`, docs/design/ci-runners.md) instead of queueing behind PR and main CI; packing, signing and
   publishing stay on fresh hosted runners.
+- **One release at a time** (Dec 17; on Dec 16 run 49925559263's re-run ran beside run 49935890097, a newer commit's
+  release, and published nothing, 109 minutes in all; on Dec 17 run 50029815534 was a second dispatch of one commit).
+  Every release dispatch of main
+  (the runs named `Release dev`, `Release train` or `Release critical`: what `publish-pending` and the release hold
+  already call a release going) is in one concurrency group, `CI-release`, and nothing in it is cancelled while it
+  runs. A dispatch made while a release runs **waits its turn**, holding no runner, and starts when that run ends;
+  GitHub keeps one waiting run, so a third dispatch replaces the one waiting (it is of a later head, which holds the
+  earlier commits). A re-run of a release run waits in the same group and replaces the one waiting too, so an old
+  release isn't re-run while another waits (`queue: max` would keep them all, but can't share a group expression with a
+  pull request's `cancel-in-progress`). Waiting, not refusing: a refused critical fix would need a person to come back and dispatch
+  again, and `plan` could say so only after queueing for the pool the running release holds (12 minutes on Dec 17).
+  Nothing cancels a running release for a newer one: it may be in `publish`, between the draft and its exposure, and
+  only a person can see that. **To let a waiting critical fix go first, cancel the running release** (its commit is in
+  the waiting one). When its turn comes, `plan` stops a run that would publish nothing new before the checkout: its
+  commit was released after it was dispatched (the duplicate), or a later version is out (a re-run of every job of an
+  overtaken run; a re-run of its failed jobs alone doesn't run `plan` again, and `publish` refuses it as before); a
+  failed read stops nothing. A pull request, a main push and the daily run keep the groups they had. The
+  wait has no timer of its own. **The cost:** a hung release now holds every release by hand as well (before, only the
+  train waited for it) until a person cancels it, which frees the group at once, or its jobs time out. Four jobs have
+  no `timeout-minutes`, so GitHub's 6 hours apply to each: `ha-integration`, `app-pack`, `app` and `publish-gate`.
+  Giving them timeouts is a separate slice, since pull requests and main pushes run them too. A release replaced
+  while it waited shows as **cancelled with no jobs run**; nothing else says so: dispatch it again.
 - **The release ring's x64 evidence** (part E; Quality, Dec 15: option (i) strict, critical releases keep the whole
   ring). A main push's plan records `plan-ring` (`whole-ring=true|false`) beside `plan-base`. A `dev` or `train` dispatch's
   plan runs `release-evidence`: an x64 family (product's ubuntu and windows shards, light-node, light-dotnet, light-pwa,

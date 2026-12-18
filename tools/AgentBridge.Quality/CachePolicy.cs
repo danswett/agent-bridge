@@ -40,15 +40,16 @@ static partial class CachePolicy
     // Pin shell + complete script, not a shell parser: an executable can come from a variable or environment.
     // ci.yml plan and quality-gate changes must deliberately re-review this no-build-server contract before updating a fingerprint.
     static readonly HashSet<string> PlanningScripts = [
-        "FEB16E24B6125FB814C793300F18C49D237947727DEEFE1059D5F0E920334632", // Git's bash (a release dispatch on ab-ci-release)
+        "FEB16E24B6125FB814C793300F18C49D237947727DEEFE1059D5F0E920334632", // Git's bash (a release dispatch on ab-ci-release, a pull request on ab-ci-pr-light)
         "8838E78E6BCE872FA4EA9D0EC6AD2F0B8B007A214891BD12116DE5B15C14DF6A", // Manual admission (bash)
-        "107DA710AB2FA8AF98E6C24BB2849F8C344CE6DF6548AAB48C66DCFB82F67766", // PR tree equality
+        "6425924A4A446D86B183F99EE9811BDA9A06ACA7B96D2A8C34563E19D2742035", // One release at a time: a waited dispatch that is already out (gh reads only)
+        "35EE2A0922839EBE43651863B657B19F1BF5F4702393FDC8C1F9370CB3D0D423", // PR tree equality (bash)
         "04CAAA104AA3E38D1B94033C76BFF204C5E06D39EED3850B156183FF8C9F0498", // Isolation
         "D707CE4D2557A4C8F8B6211A6B3CA3B33323E6E2CFBBA63C93984F7A4F41EBA1", // Mirror bootstrap
         "0994F7EA9E54B7E10DF73DDDB6940B69F0DF7E70420505F06F8EE37ECDAD2C14", // Whole-ring selection (records plan-ring; coalescing relies only on a started parent)
         "4841A1E2281A537EE0748105880D658F98B69ECC969A1CD6B40365EB194F78FC", // Selector build
         "7DD4EB9BFEC302F86DE8079E6496BBA4056615A9114605C48BA9DE2EF307FDA1", // Catalog
-        "7C156C9BEE737B51AF3D012135DEDBFC3FA4A517FCE291C8448FA085C80F585F", // Merge rule's static rules (pwsh)
+        "4B406AE2CCCACC3C0FEB3E7C5C3DBE44043C88884D1ADB85BE0C38474903AB18", // Merge rule's static rules (pwsh)
         "622874310AAFC6019142C58492C2979D3EF3C92FAB3C65454FF6A71AE8B08928", // Repository guards (runs the built tool only)
         "BBE3DAD9AF4EDE0C7F6174DB063201403C0B9AC89E6E114B43E16030C4728FD7", // Machine-name scan (runs the built tool only)
         "F56C534842E641C3B50DF26D47F3AB7FB1828F608825DC284AB14ACD58FC2D56", // Known flakes
@@ -65,9 +66,10 @@ static partial class CachePolicy
         "10C508449893FF86EA544720A1AACD017EA7DF792BB338D5A7C8E4D356B52B88", // Gate: win-arm64 waiver
         "56F68AE88620DEBCCEAA6B6A655D15A277D3CE424947F9A8BC6C7411A6E3331D", // Gate: app result
         "5F98A7578DFF50A017EBAC96B4675B5F902FD261630D2C77BF98D7896A5B6E85", // Gate: selected jobs passed
-        "5999FD256411498BB97758C54BEBAE3B9849D7208F7C7F1154F47F0E2A81798F", // Gate: fast-ring notice
+        "83364AE2F983FD28FF133FDC21C55B070C5703615D8982C5250FED0917D6B595", // Gate: fast-ring notice (pwsh)
         "82005C0A99157940EF8E61BB98A306C2BF1AC7B844FE191944DBF7367112C1A6", // Review receipts on the head
         "9511E85E3D14DEC5F51D8FE64FA5276928541520C233F90EBD71EEC14C5BDE9A", // Fast ring until both review receipts land
+        "6F80945B09CDF75951E6FB474036B13B1FAD3AA35929925F410CF351C457CDD8", // Light lane wait (AB_CI_PR_LIGHT)
     ];
 
     public static IReadOnlyList<string> Violations(string yaml, Func<string, string?>? readAction = null)
