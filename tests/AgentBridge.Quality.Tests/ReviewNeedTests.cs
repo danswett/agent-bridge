@@ -259,10 +259,50 @@ public sealed class ReviewNeedTests : IDisposable
         Assert.All(File.ReadAllLines(Path.Combine(root, "shadow", "compared.tsv")), l => Assert.StartsWith("danswett/agent-bridge|7205|", l, StringComparison.Ordinal));
     }
 
+    // As review-need's folder source reads it: a claim exactly a life old has expired, and a claim renamed aside (-HHMM) is not
+    // claims/repo-pr-head8-family.claim, so neither holds a later launch. A launch for a head no verdict names yet waits.
+    [Fact]
+    public void An_expired_or_renamed_earlier_claim_does_not_hold_a_relaunch_and_an_unnamed_head_waits()
+    {
+        var start = DateTime.UtcNow - TimeSpan.FromHours(3);
+        void At(string path, DateTime when) { File.WriteAllText(path, ""); File.SetLastWriteTimeUtc(path, when); }
+        var claims = Directory.CreateDirectory(Path.Combine(root, "claims")).FullName;
+        At(Path.Combine(claims, $"agent-bridge-7205-{Head[..8]}-gpt.claim"), start);
+        At(Path.Combine(claims, $"agent-bridge-7205-{Head[..8]}-gpt-2.claim"), start.AddMinutes(120));
+        At(Path.Combine(claims, $"agent-bridge-7205-{Head[..8]}-sonnet-0915.claim"), start);
+        At(Path.Combine(claims, $"agent-bridge-7205-{Head[..8]}-sonnet.claim"), start.AddMinutes(30));
+        At(Path.Combine(claims, $"agent-bridge-7206-{Older[..8]}-gpt.claim"), start);
+        Age(Write("processed", Head[..8], "gpt", $"VERDICT agent-bridge#7205 {Head} gpt-6.1-sol FULL CLEAN"), TimeSpan.FromMinutes(30));
+        Age(Write("processed", Head[..8], "sonnet", $"VERDICT agent-bridge#7205 {Head} claude-sonnet-5.5 FULL CLEAN"), TimeSpan.FromMinutes(30));
+        var text = Shadow().Text;
+        Assert.Contains("compared now: 4 decisions (0 disagree)", text, StringComparison.Ordinal);
+        Assert.Contains("waiting for a verdict naming the head: 1 decisions", text, StringComparison.Ordinal);
+    }
+
+    // A family never launched for a head is judged as the records stood a claim's life after the head's first launch: a
+    // verdict that turned up only later does not excuse the miss.
+    [Fact]
+    public void A_never_launched_family_is_judged_as_of_a_claim_life_after_the_first_launch()
+    {
+        ClaimAt("sonnet", TimeSpan.FromHours(3));
+        Age(Write("processed", Head[..8], "sonnet", $"VERDICT agent-bridge#7205 {Head} claude-sonnet-5.5 FULL CLEAN"), TimeSpan.FromHours(2));
+        Age(Write("processed", Head[..8], "gpt", $"VERDICT agent-bridge#7205 {Head} gpt-6.1-sol FULL CLEAN"), TimeSpan.FromMinutes(30));
+        Assert.Contains("review-need needs it; the watcher never launched it", Shadow().Text, StringComparison.Ordinal);
+        Assert.Contains("--families needs one value", Assert.Throws<ArgumentException>(() => Program.Run(
+            ["review-shadow", "--repo", "danswett/agent-bridge", "--verdicts", root, "--families", "gpt", "--families", "sonnet"], TextWriter.Null)).Message, StringComparison.Ordinal);
+    }
+
     string ShadowRelay(FakeRelay relay)
     {
         using var output = new StringWriter();
         ReviewNeed.RunShadow(["--repo", "danswett/agent-bridge", "--verdicts", root, "--relay"], output, _ => relay);
+        return output.ToString();
+    }
+
+    string ShadowRelayFor(FakeRelay relay, string families)
+    {
+        using var output = new StringWriter();
+        ReviewNeed.RunShadow(["--repo", "danswett/agent-bridge", "--verdicts", root, "--relay", "--families", families], output, _ => relay);
         return output.ToString();
     }
 
@@ -305,6 +345,9 @@ public sealed class ReviewNeedTests : IDisposable
         Assert.Equal(2, relay.Reads);
         Assert.Contains("relay: compared now: 1 heads (0 disagree); all: 1 heads (0 disagree); agreeing heads in a row: 1", text, StringComparison.Ordinal);
         Assert.Equal(2, File.ReadAllLines(Path.Combine(root, "shadow", "relay.tsv")).Length);
+        // A streak counts a head only once it is read for every family required now.
+        Assert.Contains("all: 0 heads (0 disagree); agreeing heads in a row: 0; not yet read for every family: 1 heads",
+            ShadowRelayFor(relay, "gpt,sonnet,gemini"), StringComparison.Ordinal);
         Assert.Contains("only read with --relay", Assert.Throws<ArgumentException>(() => Program.Run(["review-shadow", "--repo", "danswett/agent-bridge", "--verdicts", root, "--host", "x"], TextWriter.Null)).Message, StringComparison.Ordinal);
     }
 

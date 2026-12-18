@@ -20,10 +20,12 @@ static partial class ReviewNeed
               Compares each reader the watcher's loop launched (a claim in DIR/claims) with whether review-need would have
               launched that family just before, from DIR's verdicts and claims as they stood then. Appends every comparison to
               DIR/shadow/YYYY-MM-DD.txt, remembers it in DIR/shadow/compared.tsv, and prints the counts and the streak of
-              agreeing heads. With --relay, each such head whose required families all have a final verdict in DIR is also
-              read once from the relay's review records through this session's host (agent-bridge-host review read), and
-              each family's state must match: logged to DIR/shadow/relay-YYYY-MM-DD.txt and DIR/shadow/relay.tsv (per family),
-              with its own streak; a relay that cannot answer stops the pass, and the heads not yet read are read next run.
+              agreeing heads; a decision for a head no verdict names yet waits for a later run. With --relay, each such head
+              whose required families all have a final verdict in DIR is also read once from the relay's review records
+              through this session's host (agent-bridge-host review read), and each family's state must match: logged to
+              DIR/shadow/relay-YYYY-MM-DD.txt and DIR/shadow/relay.tsv (per family), with its own streak over the heads read
+              for every family now required; a relay that cannot answer stops the pass, and the heads not yet read are read
+              next run.
               Read-only on verdicts, claims and records; never launches, claims, posts or arms.
 
         """;
@@ -42,7 +44,8 @@ static partial class ReviewNeed
         {
             if (args[i] == "--relay" && options.TryAdd("relay", "")) continue;
             if (args[i] is not ("--repo" or "--verdicts" or "--families" or "--since-hours" or "--claim-minutes" or "--host")) throw new ArgumentException($"Unexpected argument '{args[i]}'.");
-            if (i + 1 == args.Count || !options.TryAdd(args[i][2..], args[++i])) throw new ArgumentException($"{args[i]} needs one value.");
+            var flag = args[i];
+            if (i + 1 == args.Count || !options.TryAdd(flag[2..], args[++i])) throw new ArgumentException($"{flag} needs one value.");
         }
         var repo = options.GetValueOrDefault("repo") ?? throw new ArgumentException("review-shadow needs --repo.");
         var directory = options.GetValueOrDefault("verdicts") ?? throw new ArgumentException("review-shadow needs --verdicts.");
@@ -67,11 +70,14 @@ static partial class ReviewNeed
             never ? "never" : d.At.UtcTicks.ToString(CultureInfo.InvariantCulture));
         var now = DateTimeOffset.UtcNow;
         var decisions = Decisions(directory, name, families);
-        var results = decisions.Where(d => d.At >= since && !seen.Contains(Key(d)))
-            .Select(d => (Key: Key(d), Result: Compare(repo, d, families, directory, claimLife, decisions))).Where(r => r.Result.Head is not null).ToList();
+        var judged = decisions.Where(d => d.At >= since && !seen.Contains(Key(d)))
+            .Select(d => (Key: Key(d), Result: Compare(repo, d, families, directory, claimLife, decisions))).ToList();
+        // A decision whose head no verdict names yet cannot be judged; it is counted as waiting and judged on a later run.
+        var waiting = judged.Count(r => r.Result.Head is null);
+        var results = judged.Where(r => r.Result.Head is not null).ToList();
         // The other direction: a required family the watcher never launched for a head it did launch for, which review-need
-        // still says needs a read once that head's first launch is a claim's life old (launches may be staggered), unless the
-        // watcher has since launched for a newer head of the same pull request (a push superseded it).
+        // said needed a read once that head's first launch was a claim's life old (launches may be staggered), judged as the
+        // records stood then, unless the watcher has since launched for a newer head of the same pull request (a push superseded it).
         foreach (var head in decisions.GroupBy(d => (d.Pr, d.Head8)).Where(g => g.Any(d => d.At >= since) && now - g.Min(d => d.At) >= claimLife
             && !decisions.Any(d => d.Pr == g.Key.Pr && d.Head8 != g.Key.Head8 && d.At > g.Max(x => x.At))))
         {
@@ -79,7 +85,7 @@ static partial class ReviewNeed
             {
                 var never = new Decision(head.Key.Pr, head.Key.Head8, family, head.Min(d => d.At), "");
                 if (seen.Contains(Key(never, never: true))
-                    || Compare(repo, never with { At = now.AddSeconds(1) }, families, directory, claimLife, decisions) is not { Head: not null, Agree: true } missed) continue;
+                    || Compare(repo, never with { At = never.At + claimLife }, families, directory, claimLife, decisions) is not { Head: not null, Agree: true } missed) continue;
                 results.Add((Key(never, never: true), new(never, missed.Head, false, "needs it; the watcher never launched it")));
             }
         }
@@ -93,7 +99,7 @@ static partial class ReviewNeed
         var heads = state.Where(p => p[0].StartsWith(repo + "|", StringComparison.Ordinal)).GroupBy(p => string.Join('|', p[0].Split('|')[..3]))
             .Select(g => (Last: g.Select(p => p[1]).Max(StringComparer.Ordinal)!, Agree: g.All(p => p[2] == "agree"), Count: g.Count())).OrderBy(h => h.Last, StringComparer.Ordinal).ToList();
         var streak = heads.AsEnumerable().Reverse().TakeWhile(h => h.Agree).Count();
-        output.WriteLine($"compared now: {results.Count} decisions ({results.Count(r => !r.Result.Agree)} disagree); all: {heads.Sum(h => h.Count)} decisions, {heads.Count} heads ({heads.Count(h => !h.Agree)} disagree); agreeing heads in a row: {streak}");
+        output.WriteLine($"compared now: {results.Count} decisions ({results.Count(r => !r.Result.Agree)} disagree); all: {heads.Sum(h => h.Count)} decisions, {heads.Count} heads ({heads.Count(h => !h.Agree)} disagree); agreeing heads in a row: {streak}{(waiting == 0 ? "" : $"; waiting for a verdict naming the head: {waiting} decisions")}");
         foreach (var r in results.Select(r => r.Result).Where(r => !r.Agree)) output.WriteLine($"DISAGREE {repo}#{r.Decision.Pr}@{r.Head}/{r.Decision.Family} at {r.Decision.At.UtcDateTime:O}: review-need {r.Detail}");
         if (options.ContainsKey("relay")) CompareRelay(repo, directory, shadow, families, claimLife, since, now, decisions, relayAt(options.GetValueOrDefault("host") ?? "agent-bridge-host"), output);
         return 0;
@@ -129,10 +135,14 @@ static partial class ReviewNeed
         if (lines.Count > 0) File.AppendAllLines(Path.Combine(shadow, $"relay-{now.UtcDateTime:yyyy-MM-dd}.txt"), lines);
         File.AppendAllLines(statePath, added.Select(a => string.Join('\t', a)));
         state.AddRange(added);
-        // A head (repo|pr|head8) agrees when every recorded family does; heads are ordered by their latest comparison.
-        var mine = state.Where(p => p[0].StartsWith(repo + "|", StringComparison.Ordinal)).GroupBy(p => string.Join('|', p[0].Split('|')[..3]))
+        // A head (repo|pr|head8) counts once every family required now is recorded for it, and agrees when each of those does; a
+        // head recorded for fewer families (an earlier, narrower run) waits. Heads are ordered by their latest comparison.
+        var recorded = state.Where(p => p[0].StartsWith(repo + "|", StringComparison.Ordinal) && families.Contains(p[0].Split('|')[3]))
+            .GroupBy(p => string.Join('|', p[0].Split('|')[..3])).ToList();
+        var partial = recorded.Count(g => g.Select(p => p[0].Split('|')[3]).Distinct().Count() < families.Count);
+        var mine = recorded.Where(g => g.Select(p => p[0].Split('|')[3]).Distinct().Count() == families.Count)
             .Select(g => (Last: g.Select(p => p[1]).Max(StringComparer.Ordinal)!, Agree: g.All(p => p[2] == "agree"))).OrderBy(h => h.Last, StringComparer.Ordinal).ToList();
-        output.WriteLine($"relay: compared now: {lines.Count} heads ({lines.Count(l => l.Contains("RELAY DISAGREE", StringComparison.Ordinal))} disagree){(unavailable is null ? "" : $"; stopped, the relay could not answer: {unavailable}")}; all: {mine.Count} heads ({mine.Count(h => !h.Agree)} disagree); agreeing heads in a row: {mine.AsEnumerable().Reverse().TakeWhile(h => h.Agree).Count()}");
+        output.WriteLine($"relay: compared now: {lines.Count} heads ({lines.Count(l => l.Contains("RELAY DISAGREE", StringComparison.Ordinal))} disagree){(unavailable is null ? "" : $"; stopped, the relay could not answer: {unavailable}")}; all: {mine.Count} heads ({mine.Count(h => !h.Agree)} disagree); agreeing heads in a row: {mine.AsEnumerable().Reverse().TakeWhile(h => h.Agree).Count()}{(partial == 0 ? "" : $"; not yet read for every family: {partial} heads")}");
         foreach (var line in lines.Where(l => l.Contains("RELAY DISAGREE", StringComparison.Ordinal))) output.WriteLine(line);
     }
 
@@ -166,19 +176,21 @@ static partial class ReviewNeed
         var records = new AsOf(new FolderRecords(directory), decision.At, launches);
         var head = FullHead(directory, name, decision.Pr, decision.Head8);
         if (head is null) return new(decision, null, false, "");
-        var need = Evaluate(repo, decision.Pr, head, [decision.Family], records, decision.At.AddSeconds(-1), claimLife)[0];
+        var need = Evaluate(repo, decision.Pr, head, [decision.Family], records, decision.At, claimLife)[0];
         return new(decision, head, need.Launch, need.Launch ? "" : $"says {Name(need.State)} where the watcher launched it:{(need.Record is null ? "" : " " + Path.GetFileName(need.Record))}{(need.Why is null ? "" : " (" + need.Why + ")")}");
     }
 
     /// <summary>The records as they stood at a moment: only files last written before it. Claims are the launches written before
-    /// it whose claim is still in claims/ itself, under any name; one moved aside (claims/stale-*) was declared dead, and the
-    /// watcher's relaunch follows that move, so it is not a live claim. review-need's claim life decides whether one still held.</summary>
+    /// it whose claim is still claims/repo-pr-head8-family.claim, the one name review-need's folder source reads; one moved aside
+    /// (claims/stale-*) or renamed (-HHMM) was declared dead, and the watcher's relaunch follows that, so it is not a live claim.
+    /// review-need's claim life decides whether one still held.</summary>
     sealed class AsOf(IRecords inner, DateTimeOffset at, IReadOnlyList<Decision> launches) : IRecords
     {
         static bool Before(string path, DateTimeOffset at) => new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero) < at;
         public IReadOnlyList<VerdictFile> Verdicts(string repoName, int pr, string family) => [.. inner.Verdicts(repoName, pr, family).Where(v => Before(v.Path, at))];
         public IReadOnlyList<ClaimFile> Claims(string repoName, int pr, string head8, string family) =>
             [.. launches.Where(d => d.Pr == pr && d.Head8 == head8 && d.Family == family && d.At < at
-                && Path.GetFileName(Path.GetDirectoryName(d.Path)) == "claims").Select(d => new ClaimFile(d.Path, d.At))];
+                && Path.GetFileName(Path.GetDirectoryName(d.Path)) == "claims"
+                && Path.GetFileName(d.Path) == $"{repoName}-{pr.ToString(CultureInfo.InvariantCulture)}-{head8}-{family}.claim").Select(d => new ClaimFile(d.Path, d.At))];
     }
 }
