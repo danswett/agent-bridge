@@ -126,8 +126,9 @@ public class CatalogTests
         var catalog = Catalog.Load(Path.Combine(root, "quality", "catalog.yml"));
         var owners = File.ReadAllLines(Path.Combine(root, ".github", "CODEOWNERS"));
         var sensitive = MergeRuleConfig.Load(Path.Combine(root, "quality", "merge-rule.yml")).SensitivePaths.Select(path => new Glob(path, ignoreCase: true)).ToArray();
-        var evaluatorKey = Assert.Single(File.ReadLines(Path.Combine(root, ".github", "workflows", "merge-rule.yml")),
-            line => line.TrimStart().StartsWith("key: merge-rule-evaluator-", StringComparison.Ordinal));
+        // One key, whichever job reads it: evaluate, and the merge job, which restores the same entry.
+        var evaluatorKey = Assert.Single(File.ReadLines(Path.Combine(root, ".github", "workflows", "merge-rule.yml")).Select(line => line.Trim())
+            .Where(line => line.StartsWith("key: merge-rule-evaluator-", StringComparison.Ordinal)).Distinct());
         foreach (var include in XDocument.Load(Path.Combine(project, "AgentBridge.Quality.csproj")).Descendants("Compile").Attributes("Include"))
         {
             var file = Path.GetRelativePath(root, Path.GetFullPath(include.Value.Replace('\\', '/'), project)).Replace('\\', '/');

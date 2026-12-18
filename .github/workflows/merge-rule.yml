@@ -332,3 +332,90 @@ jobs:
           echo "Judging: ${scope[*]}"
           "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" merge-rule "${scope[@]}" \
             "${coalescing[@]}" --slug "$GITHUB_REPOSITORY" --post --target-url "$TARGET_URL" --summary "$GITHUB_STEP_SUMMARY"
+  # The merge step (publication barrier slice 4), moved here from auto-arm.yml: after a judgement, merge what the rule
+  # passes. Engineering's ruling: "the merge App's key lives only in the merge-rule environment, restricted to main with
+  # required reviewers or a branch policy. The evaluate job never holds it, and the merge job runs no repo code (no
+  # checkout of PR content)." Met by a separate environment for merging, merge-step, so the judge's environment
+  # (merge-rule, which evaluate uses) never contains the merge key: an environment's secrets reach every job that names it.
+  # OWNER PRECONDITION, before this lands: create the environment merge-step, deploying from main only as merge-rule
+  # does, then put the automation App's key there (never in merge-rule). GitHub creates a missing environment
+  # unprotected when a job first names it, so the first step refuses unless it deploys from main alone.
+  # So it is a second job on its own fresh machine: main's quality/ only, main's built evaluator
+  # (evaluate's cache entry for main's exact commit and rules, read and never written here; a miss builds main), and pull
+  # requests read only through the API, as data. The automation App (6005029) merges; the merge-rule App keeps statuses
+  # write and no more. One group, so merges never race each other: a newer waiting run replaces an older one, and every
+  # run judges every candidate (agent-bridge-quality merge-step). Off unless MERGE_STEP is on (and AUTO_ARM_ENABLED).
+  merge:
+    needs: evaluate
+    name: merge-step-v1
+    # After each judgement, passed or failed: its statuses stand either way and each candidate is read afresh. Never after
+    # a skipped one. !cancelled(), not always(): cancelling is safe (GitHub's merge is atomic; the next run reads again).
+    if: >-
+      !cancelled() && (needs.evaluate.result == 'success' || needs.evaluate.result == 'failure')
+      && vars.MERGE_STEP == 'on' && vars.AUTO_ARM_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    # Under a minute of work. A wait for a runner is not timed by this: merge-rule-sweep's bound on it is the next slice.
+    timeout-minutes: 5
+    environment: merge-step
+    # As evaluate: a Dependabot-triggered run gets no environment secret, so it can't mint; that mustn't turn the run red.
+    continue-on-error: ${{ github.actor == 'dependabot[bot]' }}
+    permissions:
+      contents: read # check out main's quality/; every other read and the merge use the App's token
+    concurrency:
+      group: merge-step
+      cancel-in-progress: false
+    steps:
+      # Fails closed on an environment GitHub created unprotected, or one not yet given the key.
+      - name: The merge environment deploys from main only and holds the key
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_KEY: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          branches=$(gh api "repos/$GITHUB_REPOSITORY/environments/merge-step/deployment-branch-policies" --jq '[.branch_policies[].name] | join(",")')
+          [ "$branches" = main ] && [ "$HAS_KEY" = true ] || { echo "::error::the merge-step environment must deploy from main only (now: ${branches:-none}) and hold the merge key (${HAS_KEY})"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: quality
+      - name: Main's commit, which the evaluator and its rules are pinned to
+        id: main
+        run: |
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Restore main's built evaluator
+        id: evaluator
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/merge-rule-evaluator
+          key: merge-rule-evaluator-sc-${{ runner.os }}-${{ steps.main.outputs.sha }}-${{ hashFiles('quality/merge-rule.yml', 'quality/catalog.yml') }}
+      - name: Main's whole tree, to build its evaluator
+        if: steps.evaluator.outputs.cache-hit != 'true'
+        run: git sparse-checkout disable
+      - name: The .NET SDK, to build main's evaluator
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: steps.evaluator.outputs.cache-hit != 'true'
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build main's evaluator
+        if: steps.evaluator.outputs.cache-hit != 'true'
+        run: dotnet publish tools/AgentBridge.Quality -c Release -r linux-x64 --self-contained --nologo -v q -o "$RUNNER_TEMP/merge-rule-evaluator"
+      # Minted after the build, so nothing the build runs holds it. The key is the merge-step environment's.
+      - name: Mint the automation App's token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: '6005029'
+          private-key: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      # Its merged output (pr, head, main, generation, commit per merge) is what carrying the generation checkpoint to the
+      # merge commit will read, in a step after this one with the merge-rule App's statuses token (not in this slice).
+      - name: Merge what the rule passes
+        id: merge
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: >-
+          "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" merge-step --repository "$GITHUB_REPOSITORY" --repo .
+          --summary "$GITHUB_STEP_SUMMARY" --output "$GITHUB_OUTPUT"
