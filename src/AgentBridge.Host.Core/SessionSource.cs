@@ -127,6 +127,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public string Json = "";
         public DateTimeOffset? LastEmit;
         public ITimer? Timer;
+        // What hears its process end (WatchExit), and for which process it was asked; null when unheard.
+        public IDisposable? ExitWatch;
+        public (int Pid, DateTimeOffset? Started)? Watched;
         public bool Dirty;
         // The revision of the commit that made ListForm what it is, and of the first commit not yet
         // emitted (null when none waits): what a resumed subscription and its watermark go by.
@@ -457,10 +460,54 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     TimeSpan DiscoveryDelay(long now)
     {
         if (_lastDiscovery is not { } last) { return TimeSpan.Zero; }
-        var active = _entries.Count > 0 || _held is not null ||
+        var active = _held is not null || _entries.Values.Any(e => !Settled(e)) ||
             (_lastActivity is { } activity && _time.GetElapsedTime(activity, now) < ActiveAfterEvent);
         var remaining = (active ? _options.PollInterval : IdleRecovery) - _time.GetElapsedTime(last, now);
         return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+    }
+
+    // Under _gate. A session nothing changes without a file event or its process's exit, both of
+    // which wake the loop: one working (Not responding comes from the clock) or with background
+    // work (a shell ages out), or one whose files or exit go unheard, is polled as before.
+    bool Settled(Entry e) =>
+        _watchers.Count > 0 && e.ExitWatch is not null && !_ending.ContainsKey(e.ListForm.Id) && !_recovery.ContainsKey(e.ListForm.Id) &&
+        e.ListForm is { Status: SessionStatus.Idle or SessionStatus.Waiting, Activity.Background: null };
+
+    // On the pass, after discovery: each session's process watched for its exit, once per process.
+    void WatchExits()
+    {
+        if (_options.WatchExit is not { } watch) { return; }
+        List<(Entry Entry, int Pid, DateTimeOffset? Started)> wanted;
+        lock (_gate)
+        {
+            wanted = [.. _entries.Values
+                .Where(e => e.Tracker.Discovered is { ProcessId: { } pid } d && e.Watched != (pid, d.ProcessStartedAt))
+                .Select(e => (e, e.Tracker.Discovered.ProcessId!.Value, e.Tracker.Discovered.ProcessStartedAt))];
+        }
+        foreach (var (entry, pid, started) in wanted)
+        {
+            IDisposable? handle = null;
+            try { handle = watch(pid, started, OnProcessExit); }
+            catch (Exception e) when (e is not OutOfMemoryException) { }
+            IDisposable? old;
+            lock (_gate)
+            {
+                // Removed, or the source disposed, while it was asked: nothing keeps it.
+                if (_stop.IsCancellationRequested || !_entries.TryGetValue(entry.ListForm.Id, out var current) || current != entry) { old = handle; }
+                else
+                {
+                    old = entry.ExitWatch;
+                    (entry.ExitWatch, entry.Watched) = (handle, (pid, started));
+                }
+            }
+            old?.Dispose();
+        }
+    }
+
+    void OnProcessExit()
+    {
+        _discoverRequested = true;
+        Wake(activity: false);
     }
 
     internal bool DiscoveryDue(bool woke)
@@ -594,7 +641,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
         if (unread.Count > 0) { (held, release) = (WithUnread(held, unread), true); }
         if (release) { SetHeld(held); }
-        if (discover) { Save(); }
+        if (discover) { WatchExits(); Save(); }
     }
 
     SessionTracker NewTracker(DiscoveredSession discovered)
@@ -1263,6 +1310,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 entry.Touched = now;
             }
             Commit(entry, entry.Full);
+            // Polled again at once if it was settled (Settled): the loop may be in its longer wait.
+            Wake(activity: false);
         }
         finally { _pass.Release(); }
     }
@@ -1288,6 +1337,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 entry.Touched = _time.GetUtcNow();
             }
             Commit(entry, entry.Full);
+            // Polled again at once if it was settled (Settled): the loop may be in its longer wait.
+            Wake(activity: false);
         }
         finally { _pass.Release(); }
     }
@@ -1654,6 +1705,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             _drivers?.Forget(id);
             entry.Timer?.Dispose();
             entry.Timer = null;
+            entry.ExitWatch?.Dispose();
+            (entry.ExitWatch, entry.Watched) = (null, null);
             if (keepRow) { return; }
             _revision++;
             var mark = Watermark();
@@ -1742,7 +1795,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         {
             foreach (var w in _watchers) { w.Dispose(); }
             _watchers.Clear();
-            foreach (var e in _entries.Values) { e.Timer?.Dispose(); e.Timer = null; }
+            foreach (var e in _entries.Values) { e.Timer?.Dispose(); e.Timer = null; e.ExitWatch?.Dispose(); e.ExitWatch = null; }
             subscribers = [.. _subscribers];
         }
         foreach (var s in subscribers) { s.Dispose(); }

@@ -8,7 +8,7 @@ const key = 'agent-bridge.app.replies:"a":["h1","s1",""]';
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 beforeEach((t) => t.mock.timers.enable({ apis: ['setTimeout'] }));
 function fixture() {
-  const values = new Map(), copies = new Map(), calls = [];
+  const values = new Map(), copies = new Map(), calls = [], script = [];
   const storage = {
     get length() { return values.size; },
     key: (i) => [...values.keys()][i],
@@ -22,9 +22,10 @@ function fixture() {
   const client = {
     closed: false,
     async reply(data) {
-      assert.equal(JSON.parse(storage.getItem(key)).request, data.request, 'persist before sending');
+      assert.equal(JSON.parse(storage.getItem(key.replace('"s1"', JSON.stringify(data.id)))).request, data.request, 'persist before sending');
       calls.push(data);
       if (!copies.has(data.request)) { copies.set(data.request, data); }
+      if (script.length) { return script.shift(); }
       if (lose) { client.closed = true; throw new Error('lost final response'); }
       return { outcome: 'delivered' };
     },
@@ -35,7 +36,7 @@ function fixture() {
     persistence: { storage, account: 'a', locks },
   });
   return {
-    storage, copies, calls, make,
+    storage, copies, calls, script, make,
     pending: () => JSON.parse(storage.getItem(key)),
     reconnect() { client.closed = false; lose = false; },
     offline() { online = false; },
@@ -168,3 +169,115 @@ for (const failure of ['quota', 'storage', 'locks']) {
     service.clear();
   });
 }
+
+// #7843 G20: one unreadable saved reply holds only its session, until the host's memory of it has lapsed.
+test('an unreadable saved reply holds only its own session, and only until the first has lapsed', async () => {
+  const f = fixture();
+  f.reconnect();
+  f.storage.setItem(key, '{not json');
+  const service = f.make();
+  assert.deepEqual(JSON.parse(f.storage.getItem(key)), { unreadable: true, since: 1000 });
+  await assert.rejects(async () => service.submit({ ...slot, text: 'held' }), /can't be read.*Nothing was sent/);
+  await service.submit({ hostId: 'h1', sessionId: 's2', text: 'other session' });
+  await flush();
+  assert.deepEqual(f.calls.map((c) => c.text), ['other session']);
+  f.elapse();
+  await service.submit({ ...slot, text: 'after' });
+  await flush();
+  assert.equal(f.calls.at(-1).text, 'after');
+  service.clear();
+});
+
+test('a saved reply dated ahead of the clock is kept, counted from now, and resent as it was', async () => {
+  const f = fixture();
+  f.storage.setItem(key, JSON.stringify({ ...slot, questionId: '', request: 'old', text: 'once', attachments: [], firstSentAt: 999999 }));
+  f.reconnect();
+  const service = f.make();
+  assert.equal(f.pending().firstSentAt, 1000);
+  await service.ready();
+  await flush();
+  assert.deepEqual(f.calls.map((c) => [c.request, c.text]), [['old', 'once']]);
+  service.clear();
+});
+
+test('a queued reply keeps its identity, and the same UUID asked again settles it', async () => {
+  const f = fixture(), replies = f.make();
+  f.script.push({ outcome: 'queued' });
+  await replies.submit({ ...slot, text: 'later' });
+  await flush();
+  assert.equal(replies.get('h1', 's1').outcome, 'queued');
+  assert.equal(f.pending().request, 'request-1');
+  f.script.push({ outcome: 'queued' }, { outcome: 'delivered' });
+  replies.recheck('h1', 's1', '');
+  await flush();
+  assert.equal(replies.get('h1', 's1').outcome, 'queued');
+  replies.recheck('h1', 's1', '');
+  await flush();
+  assert.equal(replies.get('h1', 's1').outcome, 'delivered');
+  assert.deepEqual(f.calls.map((c) => c.request), ['request-1', 'request-1', 'request-1']);
+  assert.equal(f.pending(), null);
+});
+
+test('a queued reply is asked about when its session first updates and when its turn moves, not on other activity', async () => {
+  const f = fixture(), replies = f.make();
+  f.script.push({ outcome: 'queued' }, { outcome: 'queued' }, { outcome: 'refused', reason: 'session ended' });
+  await replies.submit({ ...slot, text: 'later' });
+  await flush();
+  const seen = (turnCount, detail) => replies.sessionSeen('h1', { id: 's1', status: 'working', activity: { turnCount, detail } });
+  seen(3, 'a'); await flush();
+  assert.equal(f.calls.length, 2);
+  seen(3, 'b'); await flush();
+  assert.equal(f.calls.length, 2);
+  seen(4, 'b'); await flush();
+  assert.equal(f.calls.length, 3);
+  assert.equal(replies.get('h1', 's1').outcome, 'refused');
+  assert.equal(f.pending(), null);
+  seen(5, 'b'); await flush();
+  assert.equal(f.calls.length, 3);
+});
+
+test('a queued reply past the reply memory lets its identity go and still reads queued', async (t) => {
+  const f = fixture(), replies = f.make();
+  f.script.push({ outcome: 'queued' });
+  await replies.submit({ ...slot, text: 'later' });
+  await flush();
+  t.mock.timers.tick(8 * 60 * 1000 + 2);
+  await flush();
+  assert.equal(replies.get('h1', 's1').outcome, 'queued');
+  assert.equal(f.pending(), null);
+});
+
+test('a new send after a queued reply goes with its own text and a new request', async () => {
+  const f = fixture(), replies = f.make();
+  f.script.push({ outcome: 'queued' }, { outcome: 'delivered' });
+  await replies.submit({ ...slot, text: 'A' });
+  await flush();
+  assert.equal(f.pending().queued, true);
+  await replies.submit({ ...slot, text: 'B' });
+  await flush();
+  assert.deepEqual(f.calls.map((c) => [c.text, c.request]), [['A', 'request-1'], ['B', 'request-2']]);
+  assert.equal(replies.get('h1', 's1').outcome, 'delivered');
+  assert.equal(f.pending(), null);
+});
+
+test('a late answer about a replaced queued reply changes nothing of the new one', async (t) => {
+  const f = fixture(), replies = f.make(), seen = [];
+  let late;
+  f.script.push({ outcome: 'queued' }, new Promise((resolve) => { late = resolve; }), { outcome: 'queued' });
+  await replies.submit({ ...slot, text: 'A' });
+  await flush();
+  replies.recheck('h1', 's1', '');
+  await flush();
+  await replies.submit({ ...slot, text: 'B' });
+  await flush();
+  replies.watch('h1', 's1', (e) => seen.push(e.request));
+  late({ outcome: 'refused', reason: 'session ended' });
+  await flush();
+  assert.deepEqual(seen, []);
+  assert.equal(replies.get('h1', 's1').request, 'request-2');
+  assert.equal(replies.get('h1', 's1').outcome, 'queued');
+  assert.equal(f.pending().request, 'request-2');
+  t.mock.timers.tick(8 * 60 * 1000 + 2);
+  await flush();
+  assert.equal(f.pending(), null);
+});

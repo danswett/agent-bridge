@@ -538,11 +538,12 @@ suites:
     # listed open-PR workflows finishing only (#6326), CI's push run on main finishing only, statuses on any
     # failure, error or pending and on success only for the contexts read by name; one run per key
     # (MergeRuleTests: the event table, the status table, the cancel proof). auto-arm.yml arms on
-    # main's arm-check, dormant until AUTO_ARM_ENABLED (AutoArmWorkflowTests).
+    # main's arm-check, dormant until AUTO_ARM_ENABLED (AutoArmWorkflowTests); with MERGE_STEP on, merge-rule.yml's merge job
+    # merges instead (agent-bridge-quality merge-step; MergeStepTests, MergeJobWorkflowTests).
     platforms: [linux-x64]
     runner: hosted
     command: see merge-rule.yml (a dry run of the same verdict, posting nothing - dotnet run --project tools/AgentBridge.Quality -c Release -- merge-rule --pr N)
-    where: merge-rule.yml backstop, evaluate; merge-rule-review.yml relay; auto-arm.yml arm
+    where: merge-rule.yml backstop, evaluate, merge, carry; merge-rule-review.yml relay; auto-arm.yml arm
     status: exists
 
   - id: mac-host
@@ -665,7 +666,7 @@ suites:
     # the cancelled-run rule, on a fixed run list. Nothing reaches GitHub.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [tools/AgentBridge.Quality/RedMinutesCommand.cs, tests/AgentBridge.Quality.Tests/RedMinutesCommandTests.cs, tests/fixtures/red-minutes/**, quality/red-minutes.ps1]
+    triggers: [tools/AgentBridge.Quality/RedMinutesCommand.cs, tests/AgentBridge.Quality.Tests/RedMinutesCommandTests.cs, tests/fixtures/red-minutes/**]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~RedMinutesCommandTests"
     where: ci.yml light-dotnet
     status: exists
@@ -1172,7 +1173,7 @@ suites:
     platforms: [linux-x64]
     runner: hosted
     triggers: [infra/**, ops/alerts.md, ops/queries/**, tools/AgentBridge.Quality/LogcapAlerts.cs]
-    command: az bicep build -f infra/main.bicep; bash infra/test-rollback-target.sh; bash infra/test-appinsights-wiring.sh; dotnet run --project tools/AgentBridge.Quality -c Release -- logcap-alerts
+    command: az bicep build -f infra/main.bicep; bash infra/test-rollback-target.sh; bash infra/test-ci-apply.sh; bash infra/test-appinsights-wiring.sh; dotnet run --project tools/AgentBridge.Quality -c Release -- logcap-alerts
     where: relay.yml infra
     status: exists
 
@@ -1269,6 +1270,20 @@ suites:
     runner: staging
     command: see release-feed-deploy.yml deploy and purge-check
     where: release-feed-deploy.yml deploy, purge-check
+    status: exists
+
+  - id: infra-deploy
+    validation_plan: native
+    kind: e2e
+    ring: 4
+    select: always
+    # Applies infra/ to the relay stamp (owner ruling Dec 13): staging on merge, production by hand after the owner's
+    # approval, each behind infra/ci-apply.sh's what-if gate (the target's own resources only, no deletes). Its logic is
+    # tested by infra-bicep (infra/test-ci-apply.sh).
+    platforms: [linux-x64]
+    runner: staging
+    command: see infra-deploy.yml staging, production-preview and production
+    where: infra-deploy.yml staging, production-preview, production
     status: exists
 
   - id: epic-dashboard-unit

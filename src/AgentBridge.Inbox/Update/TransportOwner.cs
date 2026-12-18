@@ -24,7 +24,13 @@ public interface ITransportLeases
 // - owner and successor ids are what the supervisors' authenticated local transport proved, never what a request body claims;
 // - an offered lease has no deadline: if the holder dies after offering and the successor never accepts, nobody may connect until the
 //   holder (the same id, at its epoch) withdraws; recovery of an abandoned offer is a later cut, as is what senders are told during the gap.
-public sealed class TransportOwner(ITransportLeases leases, IUpdateGenerations generations)
+// The epoch the relay has acknowledged from the host's signed epoch notice (docs/design/inbox-supervisor-delegation.md §4).
+public interface IRelayEpochAcks
+{
+    long Acknowledged { get; }
+}
+
+public sealed class TransportOwner(ITransportLeases leases, IUpdateGenerations generations, IRelayEpochAcks relay)
 {
     // A first owner takes an unowned lease at epoch 1; a held or offered lease is never taken any other way than Accept.
     public TransportLease? Claim(string owner)
@@ -33,7 +39,10 @@ public sealed class TransportOwner(ITransportLeases leases, IUpdateGenerations g
         return leases.Current is null && Named(owner) && leases.Commit(null, first) ? first : null;
     }
 
-    public bool MayConnect(string owner, long epoch) => leases.Current is { State: LeaseState.Held } l && l.Owner == owner && l.Epoch == epoch;
+    // Only once the relay has acknowledged exactly this epoch: before that an earlier owner's delegation may still verify there, and
+    // past it the host has revoked this one. Until then the transport stays down (fail closed).
+    public bool MayConnect(string owner, long epoch) =>
+        leases.Current is { State: LeaseState.Held } l && l.Owner == owner && l.Epoch == epoch && relay.Acknowledged == epoch;
 
     public bool Offer(string owner, long epoch, string successor) =>
         Named(successor) && successor != owner && NoUpdate()
