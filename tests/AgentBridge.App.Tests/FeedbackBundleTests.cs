@@ -1010,6 +1010,21 @@ public class FeedbackBundleTests
     }
 
     [Fact]
+    public async Task Windows_error_reports_read_only_in_part_say_so_in_the_summary_and_the_bundle()
+    {
+        var partial = Ready(await Gather(new Fake { Wer = [WerText(), FeedbackBundleSource.WerUnreadable] }, new FeedbackRequest { IncludeAdditional = true }));
+        var records = JsonDocument.Parse(partial.Text).RootElement.GetProperty("werRecords").EnumerateArray().Select(r => r.GetString()).ToList();
+        Assert.Equal(2, records.Count);
+        Assert.StartsWith("2025-12-13T17:00:00Z APPCRASH AgentBridge.exe", records[0]);
+        Assert.Equal(FeedbackBundleSource.WerUnreadable, records[1]);
+        Assert.Matches(@"^1 recent .*Partial: some reports could not be read$", partial.Items.Single(i => i.Id == "werRecords").Summary);
+
+        var whole = Ready(await Gather(new Fake { Wer = [WerText()] }, new FeedbackRequest { IncludeAdditional = true }));
+        Assert.DoesNotContain("Partial", whole.Items.Single(i => i.Id == "werRecords").Summary);
+        Assert.DoesNotContain(FeedbackBundleSource.WerUnreadable, whole.Text);
+    }
+
+    [Fact]
     public async Task Additional_diagnostic_data_that_cannot_be_masked_refuses_the_report()
     {
         var calls = 0;

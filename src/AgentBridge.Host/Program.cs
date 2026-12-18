@@ -786,8 +786,11 @@ async Task<int> ServeAsync(HostHandover handover)
         // #7509 gpt P1: a headless session's credential is rooted at its keeper; its replies are claimed against its discovered Copilot runtime.
         Incarnation = caller => AgentBridge.Host.Lite.ReplyMarkers.ProvenIncarnation(caller, source.ProcessOf, ProcessChain.Read),
     };
+    // The doorbell names its senders from the fleet roster, which is built later; until then it reads the count.
+    AgentBridge.Host.Fleet.RelayFleetRoster? mailboxNames = null;
     var liteDeliver = AgentBridge.Host.Lite.LiteComposition.Create(source, replies, Fenced(OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens()), () => HostSettings.CurrentAgentMessaging(identity.Folder), () => liteMode.On, () => identity.Account?.AccountId, launcher, identity.Folder, identity.Key, Log, drivers, deliveryGate, ServeReadOnly,
-        options.CopilotHome, OperatingSystem.IsWindows() ? new TargetGuard() : null, processes, inputOwnership, inboxDelivery.ReplyAsync, diagnosticsJournal);
+        options.CopilotHome, OperatingSystem.IsWindows() ? new TargetGuard() : null, processes, inputOwnership, inboxDelivery.ReplyAsync, diagnosticsJournal,
+        senderNames: (sender, session) => mailboxNames?.PublishedName(sender, session));
     // S6: the lane pump stops draining once a stop holds the delivery fence (or a restart commits), never before: a refused stop
     // leaves the host running and the pump must go on. It and its composition end with the host run, the pump first.
     plannedStops.StopHeld = () => liteDeliver.Pump?.BeginStop();
@@ -1117,6 +1120,12 @@ async Task<int> ServeAsync(HostHandover handover)
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         { Log($"Owned Copilot MCP registration could not be refreshed: {e.Message}"); }
     }
+    // Slot pruning keeps every slot an agent's MCP entry still runs; Claude's and Codex's are refreshed only at setup.
+    if (AgentBridge.Host.Core.Updates.SlotPins.RootFor(AppContext.BaseDirectory) is { } slotRoot)
+    {
+        AgentBridge.Host.Core.Updates.SlotPins.Pin(slotRoot, identity.Folder, [Path.Combine(agentHomes.Copilot, "mcp-config.json"),
+            UsageOptions.ClaudeAccountFor(agentHomes.Claude, agentHomes.ClaudeConfigDirExplicit), Path.Combine(agentHomes.Codex, "config.toml")], Log);
+    }
     if (agentSetup is not null) { manage.Hooks = new AgentSetupHookRepair(agentSetup, agentHomes, identity.Folder); }
     var agentProbes = new VersionCommandRunner(() => AgentEnvironment.For(agentHomes.Copilot,
         agentHomes.Claude, agentHomes.Codex, agentHomes.ClaudeConfigDirExplicit, agentLocator.ChildPath()));
@@ -1272,6 +1281,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var fleetRoster = new AgentBridge.Host.Fleet.RelayFleetRoster(fleetTrust.Membership, accountGate: samePcPin.AccountGate, currentAccount: () => identity.Account?.AccountId) { ReadMetrics = rosterReads };
     var liteRegistry = new AgentBridge.Host.Fleet.RelayFleetRoster(accountGate: samePcPin.AccountGate, currentAccount: () => identity.Account?.AccountId,
         verifiedHealth: fleetTrust.VerifiedRoster, checkpointPath: Path.Combine(identity.Folder, "fleet-reader-checkpoint.json")) { ReadMetrics = rosterReads };
+    mailboxNames = liteRegistry;
     rosterStatsView = () => rosterStats.Read(rosterReads, liteRegistry.PublishedMachines);
     rosterBand = now => new(AgentBridge.Host.Fleet.RosterStats.Band(rosterStats.Read(rosterReads, liteRegistry.PublishedMachines)), now);
     diagnostics.BindRoster(() => AgentBridge.Host.Fleet.RosterStats.Diagnostics(rosterStats.Read(rosterReads, liteRegistry.PublishedMachines)));
@@ -1333,7 +1343,9 @@ async Task<int> ServeAsync(HostHandover handover)
             : grantPipe.LaunchGrantedAsync(caller, JsonSerializer.SerializeToElement(input, ProtocolJson.Options)), log: Log, stopping: stop.Token)
             { BuildRoster = liteFleetRoster };
         // Serve fleet.launch from another host of this account: ONE receiver per host (shared replay cache and warm-up), gated by the same lite kill.
+        grantPipe.Log = Log;
         FleetRemoteLaunch.Wire(service, grantPipe, new AgentBridge.Host.Fleet.Grants.GrantStore(identity.Folder, identity.Key, new(identity.Folder), new([], [], [], [], [], [], [], [])), liteMode);
+        service.FleetRemoteLaunch!.Log = Log;
         if (homeAssistant is not null && !ReferenceEquals(grantPipe.Requests, homeAssistant.LaunchRequests))
         { throw new InvalidOperationException("HA and grant launches must share one request-store writer."); }
         if (stops is StopService fleetStopper)
@@ -1392,7 +1404,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
                 committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))),
-            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels)), Log); }
+            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel))), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);
@@ -1675,7 +1687,7 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
 {
     foreach (var problem in settings.LaunchProblems) { Log($"config.json: {problem}"); }
     IAgentStarter starter = OperatingSystem.IsWindows()
-        ? new WindowsAgentStarter(settings.Launch.HiddenConsole, settings.Launch.SessionCaps)
+        ? new WindowsAgentStarter(settings.Launch.HiddenConsole, settings.Launch.SessionCaps, Log)
         : new UnsupportedPlatformStarter();
     IAgentHaBridgeProbe probe = new ReadOnlyGate(g5, ReadOnlyReason());
     IConsoleInjector injector = fenced(OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens());
@@ -1863,7 +1875,9 @@ static string OsName() =>
         attachments,
         new StopService(gate, source, processes, probe, injector, new WindowsProcessControl(), new StopOptions { CopilotHome = options.CopilotHome,
             // L4: an inbox-owned (headless) session is ended by its keeper, then waited for and terminated past the grace as after /exit.
-            InputOwnership = owners, InboxEnd = headless.Channels.EndAsync }, Log));
+            InputOwnership = owners, InboxEnd = headless.Channels.EndAsync,
+            // Chief (Dec 15): a draft an end leaves untyped is kept beside the staged attachments, in the profile's own folder.
+            DraftsFolder = Path.Combine(Path.GetDirectoryName(staging)!, "ended-drafts") }, Log));
 }
 
 // Why this host takes nothing from other devices whatever agent-ha-bridge does, or null: made

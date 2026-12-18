@@ -69,6 +69,9 @@ internal sealed partial class DeliveryLaneScheduler
             foreach (var (id, saved) in unrecovered)
             {
                 if (routed.Contains(id) && !journal.Spent(id, saved.Target, saved.Sender, saved.Body, before)) { continue; }
+                // S8: a body never routed (a crash before its append) is the only proof of the original while its sender can
+                // still offer it again, so a colliding offer cannot take the UUID first. It goes after the same 7 days.
+                if (!routed.Contains(id) && saved.At > before) { continue; }
                 // Missing history is never proof of an orphan, even without a mailbox marker.
                 if (!journal.ScratchHistoryAvailable)
                 {
