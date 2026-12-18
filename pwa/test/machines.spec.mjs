@@ -274,275 +274,6 @@ const launchHere = async (page) => {
   expect(await machine(page, 'demo', 'launchLog')).toEqual([]);
 };
 
-test.describe('live load wiring', () => {
-  const sample = { state: 'fresh', ageMs: 2000, staleAfterMs: 15000,
-    cpu: { percent: 37.5 }, memory: { totalBytes: 16000, availableBytes: 10000 } };
-  const tile = (page, id = LAPTOP) => page.locator(`#machine-list [data-device-id="${id}"]`);
-  const ops = (page) => page.evaluate(() => window.loadOps);
-  const attach = (page, refuse = null) => page.evaluate(async ({ sample, refuse, id }) => {
-    const { hosts, machines } = window.agentBridgeDemo, host = machines[id];
-    const receive = host.receive.bind(host);
-    window.loadOps = [];
-    window.loadRecord = sample;
-    host.receive = (t, m) => {
-      if (!m.op.startsWith('load.')) { return receive(t, m); }
-      window.loadOps.push(m.op);
-      if (m.op === refuse) { return t.deliver({ re: m.id, ok: false, error: 'unknown op' }); }
-      if (m.op === 'load.subscribe') { t.loadSubscribed = true; }
-      if (m.op === 'load.unsubscribe') { t.loadSubscribed = false; }
-      t.deliver({ re: m.id, ok: true, result: window.loadRecord });
-    };
-    host.capabilities.push('load');
-    await hosts.refresh(id);
-  }, { sample, refuse, id: LAPTOP });
-
-  test('hello attaches one feed and host-declared stale updates remove exact figures', async ({ page }) => {
-    await openDemo(page);
-    await go(page, 'machines');
-    await attach(page);
-    await expect.poll(() => ops(page)).toEqual(['load.get', 'load.subscribe']);
-    await expect(tile(page).getByRole('meter', { name: 'CPU' })).toHaveAttribute('aria-valuenow', '37.5');
-    await expect(tile(page).getByRole('meter', { name: 'Memory' })).toHaveAttribute('aria-valuenow', '37.5');
-    await expect(tile(page, SHADOW).locator('.machine-load-value')).toHaveText(['No figure', 'No figure']);
-    await page.evaluate(({ sample, id }) => {
-      for (const t of window.agentBridgeDemo.machines[id].transports) {
-        if (t.loadSubscribed) { t.deliver({ ev: 'load.update', seq: ++t.seq, data: { ...sample, ageMs: 15001 } }); }
-      }
-    }, { sample, id: LAPTOP });
-    await expect(tile(page).getByRole('meter')).toHaveCount(0);
-    await expect(tile(page).locator('.machine-load-value')).toHaveText(['No figure', 'No figure']);
-    await page.evaluate(() => window.agentBridgeDemo.page.refresh());
-    expect(await ops(page)).toEqual(['load.get', 'load.subscribe']);
-  });
-
-  test('disconnect clears figures, reconnect resubscribes and page cleanup unsubscribes', async ({ page }) => {
-    await openDemo(page);
-    await go(page, 'machines');
-    await attach(page);
-    await expect(tile(page).getByRole('meter')).toHaveCount(2);
-    await page.evaluate((id) => {
-      const { hosts, machines } = window.agentBridgeDemo;
-      hosts.reopenMs = 100;
-      hosts.retryMs = 100;
-      machines[id].failOpen = true;
-      machines[id].disconnect();
-    }, LAPTOP);
-    await expect(tile(page).getByRole('meter')).toHaveCount(0);
-    await page.evaluate((id) => { window.agentBridgeDemo.machines[id].failOpen = false; }, LAPTOP);
-    await expect.poll(() => ops(page)).toEqual(['load.get', 'load.subscribe', 'load.get', 'load.subscribe']);
-    await expect(tile(page).getByRole('meter')).toHaveCount(2);
-    await page.evaluate(async (id) => {
-      const { hosts, machines } = window.agentBridgeDemo;
-      machines[id].capabilities = machines[id].capabilities.filter((c) => c !== 'load');
-      await hosts.refresh(id);
-    }, LAPTOP);
-    await expect.poll(() => ops(page)).toEqual(['load.get', 'load.subscribe', 'load.get', 'load.subscribe', 'load.unsubscribe']);
-    await expect(tile(page).getByRole('meter')).toHaveCount(0);
-    await page.evaluate(async (id) => {
-      const { hosts, machines } = window.agentBridgeDemo;
-      machines[id].capabilities.push('load');
-      await hosts.refresh(id);
-    }, LAPTOP);
-    await expect(tile(page).getByRole('meter')).toHaveCount(2);
-    await page.evaluate(() => window.agentBridgeDemo.page.clear());
-    await expect.poll(async () => (await ops(page)).filter((op) => op === 'load.unsubscribe').length).toBe(2);
-    await page.evaluate(() => window.agentBridgeDemo.page.refresh());
-    expect((await ops(page)).filter((op) => op === 'load.subscribe')).toHaveLength(3);
-  });
-
-  test('a channel event gap recovers load figures with the confirmed session snapshot', async ({ page }) => {
-    await openDemo(page);
-    await go(page, 'machines');
-    await attach(page);
-    await expect(tile(page).getByRole('meter')).toHaveCount(2);
-    await expect.poll(() => ops(page)).toEqual(['load.get', 'load.subscribe']);
-    await page.evaluate((id) => {
-      window.loadRecord = { ...window.loadRecord, cpu: { percent: 81 } };
-      for (const t of window.agentBridgeDemo.machines[id].transports) {
-        if (t.loadSubscribed) { t.deliver({ ev: 'load.update', seq: t.seq += 2, data: window.loadRecord }); }
-      }
-    }, LAPTOP);
-    await expect.poll(() => ops(page)).toEqual(['load.get', 'load.subscribe', 'load.unsubscribe', 'load.get', 'load.subscribe']);
-    await expect(tile(page).getByRole('meter', { name: 'CPU' })).toHaveAttribute('aria-valuenow', '81');
-  });
-
-  for (const target of [LAPTOP, SHADOW]) {
-    test(`a press on ${target} survives another load reading before pointer release`, async ({ page }) => {
-      await page.setViewportSize({ width: 1440, height: 1000 });
-      await openDemo(page);
-      await go(page, 'machines');
-      await attach(page);
-      await expect(tile(page).getByRole('meter', { includeHidden: true })).toHaveCount(2);
-      const action = tile(page, target).locator('.machine-view');
-      await action.scrollIntoViewIfNeeded();
-      const held = await action.elementHandle(), box = await action.boundingBox();
-      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-      await page.mouse.down();
-      await page.evaluate((id) => {
-        for (const t of window.agentBridgeDemo.machines[id].transports) {
-          if (t.loadSubscribed) { t.deliver({ ev: 'load.update', seq: ++t.seq, data: { ...window.loadRecord, cpu: { percent: 81 } } }); }
-        }
-      }, LAPTOP);
-      await expect(tile(page).getByRole('meter', { name: 'CPU', includeHidden: true })).toHaveAttribute('aria-valuenow', '81');
-      expect(await held.evaluate((el) => el.isConnected)).toBe(true);
-      await page.mouse.up();
-      await expect(page).toHaveURL(/#\/sessions$/);
-      expect(await page.evaluate(() => window.agentBridgeDemo.hosts.selection)).toBe(target);
-    });
-  }
-
-  for (const refuse of ['load.get', 'load.subscribe']) {
-    test(`a host answering unknown op to ${refuse} keeps No figure without retrying or breaking sessions`, async ({ page }) => {
-      const errors = [];
-      page.on('console', (m) => { if (m.type() === 'error') { errors.push(m.text()); } });
-      await openDemo(page);
-      await go(page, 'machines');
-      await attach(page, refuse);
-      await expect.poll(() => errors.some((e) => e.includes('unknown op'))).toBe(true);
-      await expect(tile(page).getByRole('meter')).toHaveCount(0);
-      await expect(tile(page).locator('.machine-load-value')).toHaveText(['No figure', 'No figure']);
-      await page.evaluate(() => window.agentBridgeDemo.page.refresh());
-      expect(await ops(page)).toEqual(refuse === 'load.get' ? ['load.get'] : ['load.get', 'load.subscribe']);
-      await go(page, 'sessions');
-      await expect(card(page, LAPTOP, 'laptop-ask-1')).toBeVisible();
-    });
-  }
-});
-
-test.describe('load bars', () => {
-  const full = { state: 'fresh', ageMs: 2000, staleAfterMs: 15000, cpu: { percent: 37.543 }, memory: { totalBytes: 16000, availableBytes: 10000, committedPercent: 91 } };
-  const draw = (page, load, online = true, available = null) => page.evaluate(async ({ load, online, available }) => {
-    const { renderMachines } = await import('/js/ui/views.js');
-    let list = document.getElementById('load-fixture-list');
-    if (!list) {
-      list = document.createElement('ul');
-      list.id = 'load-fixture-list'; list.className = 'machines';
-      document.getElementById('machines').replaceChildren(list);
-    }
-    renderMachines(list, {
-      presence: online ? [{ id: 'fixture', name: 'Measured machine', kind: 'host' }] : [],
-      known: online ? [] : [{ id: 'fixture', name: 'Measured machine', kind: 'host' }],
-      me: 'phone', current: 'fixture', onSelect() {},
-      facts: () => ({ sessions: '2 sessions' }), load: () => load,
-      updates: available ? {
-        state: () => ({ installer: true, phase: 'idle', current: '0.1.1', available }),
-        stateOf: () => ({}),
-      } : null,
-    });
-  }, { load, online, available });
-
-  for (const [word, load, online, glyph] of [
-    ['Fresh', full, true, '\u25cf'],
-    ['Partial', { ...full, state: 'partial', cpu: undefined }, true, '\u25d0'],
-    ['Stale', { ...full, state: 'stale' }, true, '\u25cc'],
-    ['Unavailable', { ...full, state: 'unavailable' }, true, '\u25cb'],
-    ['Offline', full, false, '\u2298'],
-    ['Not measured', null, true, '\u25cb'],
-  ]) {
-    test(`a ${word} reading never invents a health band or figures`, async ({ page }) => {
-      await openDemo(page);
-      await go(page, 'machines');
-      await draw(page, load, online);
-      const health = page.locator('#load-fixture-list .tile-health');
-      await expect(health.locator('.tile-health-word')).toHaveText(online ? 'Not measured yet' : 'Offline');
-      await expect(health.locator('.tile-health-icon')).toHaveText(online ? '\u25cb' : glyph);
-      await expect(health.locator('.tile-health-icon')).toHaveAttribute('aria-hidden', 'true');
-      expect(await health.locator('.tile-health-icon').evaluate((e) => getComputedStyle(e).color))
-        .toBe(await health.evaluate((e) => getComputedStyle(e).color));
-      await expect(health).not.toHaveAttribute('role', 'alert');
-      if (!['Fresh', 'Partial'].includes(word)) {
-        await expect(page.locator('#load-fixture-list [role="meter"]')).toHaveCount(0);
-        await expect(page.locator('#load-fixture-list')).not.toContainText('0%');
-      }
-      if (!online) {
-        await expect(page.locator('#load-fixture-list .machine-tile, #load-fixture-list .machine-launch')).toHaveCount(0);
-      }
-    });
-  }
-
-  test('state-only changes redraw but sample age and update availability do not change health', async ({ page }) => {
-    await openDemo(page);
-    await go(page, 'machines');
-    const word = page.locator('#load-fixture-list .tile-health-word');
-    for (const [load, expected] of [
-      [full, 'Fresh'], [{ ...full, state: 'partial' }, 'Partial'],
-      [{ ...full, ageMs: 15001 }, 'Stale'], [{ ...full, state: 'future' }, 'Unavailable'],
-      [null, 'Not measured'],
-    ]) {
-      await draw(page, load);
-      await expect(word).toHaveText('Not measured yet');
-      await expect(page.locator('#load-fixture-list .machine-load-state').first()).toContainText(expected === 'Not measured' ? 'Unavailable' : expected);
-    }
-    await draw(page, full);
-    await word.evaluate((e) => { e.dataset.kept = 'true'; });
-    await draw(page, { ...full, ageMs: 2001 });
-    await expect(word).toHaveAttribute('data-kept', 'true');
-    await draw(page, full, true, '0.1.2');
-    await expect(page.locator('#load-fixture-list .machine-update-line')).toContainText('Update available · 0.1.2');
-    await expect(word).toHaveText('Not measured yet');
-  });
-
-  test('the live page has no invented load figures before a feed exists', async ({ page }) => {
-    await openDemo(page);
-    await go(page, 'machines');
-    const tile = page.locator(`#machine-list [data-device-id="${LAPTOP}"] .machine-tile`);
-    await expect(tile.getByRole('meter')).toHaveCount(0);
-    await expect(tile.locator('.machine-load-value')).toHaveText(['No figure', 'No figure']);
-  });
-
-  for (const width of [390, 1024, 1440]) {
-    for (const mode of ['dark', 'light', 'contrast']) {
-      test(`exact readings, missing figures and load-only redraw at ${width}px in ${mode}`, async ({ page, browserName }) => {
-        test.skip(mode === 'contrast' && browserName === 'webkit', 'WebKit has no forced-colors emulation');
-        await page.setViewportSize({ width, height: 900 });
-        await page.emulateMedia({ colorScheme: mode === 'dark' ? 'dark' : 'light', forcedColors: mode === 'contrast' ? 'active' : 'none' });
-        await openDemo(page);
-        await go(page, 'machines');
-        await draw(page, full);
-        const tile = page.locator('#load-fixture-list .machine-tile');
-        await expect(tile.locator('.tile-health-word')).toHaveText('Not measured yet');
-        await expect(tile.locator('.tile-health-icon')).toBeVisible();
-        const cpu = tile.getByRole('meter', { name: 'CPU', exact: true });
-        const memory = tile.getByRole('meter', { name: 'Memory', exact: true });
-        await expect(cpu).toHaveAttribute('aria-valuenow', '37.543');
-        await expect(memory).toHaveAttribute('aria-valuenow', '37.5');
-        await expect(tile.locator('.machine-load-value')).toHaveText(['38%', '38%']);
-        await cpu.evaluate((e) => { e.dataset.kept = 'true'; });
-        await draw(page, { ...full, ageMs: 2001 });
-        await expect(cpu).toHaveAttribute('data-kept', 'true');
-        for (const meter of [cpu, memory]) {
-          const ratio = await meter.evaluate((e) => e.firstElementChild.getBoundingClientRect().width / e.getBoundingClientRect().width);
-          expect(ratio).toBeCloseTo(0.375, 2);
-          expect(await meter.evaluate((e) => getComputedStyle(e.firstElementChild).backgroundColor))
-            .not.toBe(await meter.evaluate((e) => getComputedStyle(e).backgroundColor));
-        }
-        await draw(page, { ...full, cpu: { percent: 0 }, memory: { totalBytes: 16000, availableBytes: 16000 } });
-        await expect(cpu).toHaveAttribute('aria-valuenow', '0');
-        await expect(memory).toHaveAttribute('aria-valuenow', '0');
-        await expect(tile.locator('.machine-load-value')).toHaveText(['0%', '0%']);
-        await draw(page, { ...full, state: 'partial', cpu: undefined });
-        await expect(tile.locator('.tile-health-word')).toHaveText('Not measured yet');
-        await expect(cpu).toHaveCount(0);
-        await expect(memory).toHaveAttribute('aria-valuenow', '37.5');
-        await expect(tile.locator('.machine-load-value')).toHaveText(['No figure', '38%']);
-        await expect(tile.locator('.machine-load-track').first()).toHaveCSS('border-top-style', 'dashed');
-        for (const [load, word] of [[null, 'Not measured'], [{ ...full, state: 'stale' }, 'Stale'], [{ ...full, ageMs: 15001 }, 'Stale'], [{ ...full, state: 'unavailable' }, 'Unavailable']]) {
-          await draw(page, load);
-          await expect(tile.locator('.tile-health-word')).toHaveText('Not measured yet');
-          await expect(tile.locator('.machine-load-state').first()).toContainText(word === 'Not measured' ? 'Unavailable' : word);
-          await expect(tile.getByRole('meter')).toHaveCount(0);
-          await expect(tile.locator('.machine-load-value')).toHaveText(['No figure', 'No figure']);
-        }
-        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-        await draw(page, full, false);
-        await expect(page.locator('#load-fixture-list .tile-health-word')).toHaveText('Offline');
-        await expect(page.locator('#load-fixture-list')).toContainText('Offline');
-        await expect(page.locator('#load-fixture-list [role="meter"]')).toHaveCount(0);
-      });
-    }
-  }
-});
-
 test.describe('held update clocks', () => {
   test.use({ timezoneId: 'Asia/Tokyo' });
   test('a legacy hold shows a quiet age and checking again soon in another time zone', async ({ page }) => {
@@ -604,7 +335,7 @@ test.describe('approved Fleet card structure', () => {
     });
   }
   for (const [width, scale] of [[390, 100], [390, 200], [768, 100], [1024, 100]]) {
-    test(`cards keep their hierarchy, disclosures and aligned bars at ${width}px and ${scale}% text`, async ({ page }) => {
+    test(`cards keep their hierarchy, disclosures and health at ${width}px and ${scale}% text`, async ({ page }) => {
       await page.setViewportSize({ width, height: 1000 });
       await page.addInitScript(() => { Object.defineProperty(navigator, 'standalone', { value: true }); });
       await openDemo(page);
@@ -619,12 +350,10 @@ test.describe('approved Fleet card structure', () => {
         document.getElementById('machines').append(list);
         const hosts = ['Small', 'Large'].map((name, i) => ({ id: `structure-${i}`, name, kind: 'host' }));
         window.structureCalls = [];
-        window.drawStructure = (version = '0.1.1', state = 'fresh') => renderMachines(list, {
+        window.drawStructure = (version = '0.1.1', state = 'fresh', now = Date.now()) => renderMachines(list, {
           presence: hosts, current: hosts[1].id, me: 'phone',
           facts: () => ({ sessions: '2 sessions', version }),
-          load: (id) => ({ state, ageMs: state === 'fresh' ? 12000 : 240000, staleAfterMs: 15000,
-            cpu: { percent: id === hosts[0].id ? 7.2 : 97.6 },
-            memory: { totalBytes: 32e9, availableBytes: id === hosts[0].id ? 20e9 : 1e9 } }),
+          now, health: (id) => ({ word: id === hosts[0].id ? 'healthy' : 'full', state, measuredAt: now - (state === 'fresh' ? 12000 : 240000) }),
           onSelect: (id) => window.structureCalls.push(id), onLaunch() {},
         });
         window.drawStructure();
@@ -636,11 +365,9 @@ test.describe('approved Fleet card structure', () => {
       await expect(disclosures.nth(1)).toHaveAccessibleName('Running, 2 sessions on Large');
       expect(await cards.first().locator('.machine-name').evaluate((el) => parseFloat(getComputedStyle(el).fontSize))).toBeCloseTo(baseNameSize * scale / 100);
       for (const card of await cards.all()) {
-        await expect(card.locator('.tile-health-word')).toHaveText('Not measured yet');
         await expect(card.locator('.tile-health-icon')).toBeVisible();
         await expect(card.getByText('Updated 12 s ago', { exact: true })).toBeVisible();
-        await expect(card.locator('.machine-load-label')).toHaveText(['CPU', 'Memory']);
-        await expect(card.locator('.machine-load-state')).toHaveText(['\u25cf Fresh', '\u25cf Fresh']);
+        await expect(card.getByRole('meter')).toHaveCount(0);
         const running = card.getByRole('button', { name: /^Running, 2/ });
         await expect(running).toHaveAttribute('aria-expanded', 'false');
         await expect(card.getByText('Running: 2 sessions', { exact: true })).toHaveCount(0);
@@ -652,18 +379,7 @@ test.describe('approved Fleet card structure', () => {
         expect(Math.abs(boxes[0].y - boxes[1].y)).toBeLessThanOrEqual(0.5);
         for (const a of actions) { expect((await a.boundingBox()).height).toBeGreaterThanOrEqual(44); }
       }
-      await expect(cards.first().locator('.machine-load-value')).toHaveText(['7%', '38%']);
-      await expect(cards.last().locator('.machine-load-value')).toHaveText(['98%', '97%']);
-      await expect(cards.first().getByText('20 GB free', { exact: true })).toBeVisible();
-      await expect(cards.last().getByText('1 GB free', { exact: true })).toBeVisible();
-      const bars = await page.locator('#structure-fixture .machine-load-track').evaluateAll((els) => els.map((el) => {
-        const r = el.getBoundingClientRect(), card = el.closest('.machine').getBoundingClientRect();
-        return { left: r.left - card.left, right: card.right - r.right };
-      }));
-      for (const bar of bars) {
-        expect(Math.abs(bar.left - bars[0].left)).toBeLessThanOrEqual(0.5);
-        expect(Math.abs(bar.right - bars[0].right)).toBeLessThanOrEqual(0.5);
-      }
+      await expect(cards.locator('.tile-health-word')).toHaveText(['Healthy', 'Full']);
       const presentation = await cards.evaluateAll((els) => els.map((card) => ({
         bold: [...card.querySelectorAll('*')].filter((el) => el.childNodes.length && [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim()) && Number(getComputedStyle(el).fontWeight) >= 600).map((el) => el.className),
         band: getComputedStyle(card.querySelector('.machine-block')).backgroundColor,
@@ -694,8 +410,6 @@ test.describe('approved Fleet card structure', () => {
       for (const card of await cards.all()) {
         await expect(card.getByText('Last measured 4 min ago', { exact: true })).toBeVisible();
         await expect(card.getByRole('meter')).toHaveCount(0);
-        await expect(card.getByText(/GB free/)).toHaveCount(0);
-        await expect(card.locator('.machine-load-value')).toHaveText(['No figure', 'No figure']);
         expect(await card.evaluate((el) => [...el.querySelectorAll('*')].some((e) => e.clientWidth && e.scrollWidth > e.clientWidth + 1))).toBe(false);
       }
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -714,18 +428,44 @@ test.describe('one truthful update line', () => {
     await page.clock.runFor(1);
     return read();
   });
+  // The page's clock is pinned (#7217): Date always reads `now`, and once the page is up its
+  // timers run only as the test advances them, so no wall-clock timer (a probe, a refresh, a
+  // demo step) can land between a seeded state and the check age it shows.
+  const shown = new WeakMap();
+  // Delivers what the demo transport has queued (its setTimeout(0) hops), and redraws.
+  const flush = (page) => page.clock.runFor(100);
+  // A page call that waits on the demo transport, its timers advanced until it settles.
+  async function settle(page, call) {
+    let done = false;
+    const result = call.finally(() => { done = true; });
+    while (!done) { await page.clock.runFor(1); }
+    return result;
+  }
+  const press = async (page, target) => {
+    await target.click();
+    await flush(page);
+  };
+  const set = async (page, change) => {
+    await page.evaluate((c) => window.agentBridgeDemo.setUpdate({ ...window.agentBridgeDemo.host.update, ...c }), change);
+    await flush(page);
+  };
   async function show(page, change) {
+    const n = (shown.get(page) ?? 0) + 1;
+    shown.set(page, n);
+    if (n === 1) { await page.clock.install({ time: now }); } else { await page.clock.resume(); }
     await page.clock.setFixedTime(now);
     await page.goto('?demo=1&static=1&updates=1&updateNow=1#/machines');
     await page.waitForSelector('html[data-demo-ready]');
     await expect.poll(() => page.evaluate(() => [...window.agentBridgeDemo.host.transports]
       .some((t) => t.updateSubscribed))).toBe(true);
+    // The subscription's reply must land while the timers still run: pausing first jumps the
+    // clock past its request timeout on a loaded runner, and the block is never drawn.
+    await expect(update(page).getByRole('button').first()).toBeVisible({ timeout: 15_000 });
+    // Each page's timers stop short of its first fleet look (REFRESH_EVERY_MS after it opened).
+    await page.clock.pauseAt(new Date(now.getTime() + 30_000));
     // Drain the subscription's initial reply before seeding a newer event on the same channel.
-    await page.evaluate(() => window.agentBridgeDemo.client.request('update.get'));
-    await page.evaluate((c) => window.agentBridgeDemo.setUpdate({
-      ...window.agentBridgeDemo.host.update, current: '0.1.4415', available: null,
-      checkedAt: '2026-11-10T17:12:00Z', last: null, ...c,
-    }), change);
+    await settle(page, page.evaluate(() => window.agentBridgeDemo.client.request('update.get')));
+    await set(page, { current: '0.1.4415', available: null, checkedAt: '2026-11-10T17:12:00Z', last: null, ...change });
   }
 
   for (const [kind, waiting] of [
@@ -740,7 +480,7 @@ test.describe('one truthful update line', () => {
 
   test('a failed-check event delivered with the subscription snapshot keeps the truthful update line', async ({ page }) => {
     await show(page, {});
-    await page.evaluate(async ({ reason, at }) => {
+    await settle(page, page.evaluate(async ({ reason, at }) => {
       const { host, hosts } = window.agentBridgeDemo;
       host.capabilities = host.capabilities.filter((c) => c !== 'update');
       await hosts.refresh('demo');
@@ -759,8 +499,10 @@ test.describe('one truthful update line', () => {
       };
       host.capabilities.push('update');
       await hosts.refresh('demo');
-    }, { reason: refused, at: now.toISOString() });
+    }, { reason: refused, at: now.toISOString() }));
     const block = update(page);
+    // The resubscribe redraws over several hops; advance the clock until the primary action lands.
+    await clockPoll(page, () => block.locator('.machine-update-now.primary').count()).toBe(1);
     await expect(block.locator('.machine-update-line')).toHaveText('Update available \u00b7 0.1.4448 (running 0.1.4415)');
     await expect(block.locator('.machine-update-detail')).toHaveText([heldDetail]);
     await expect(block.locator('p')).toHaveCount(2);
@@ -775,11 +517,9 @@ test.describe('one truthful update line', () => {
     const check = update(page).locator('.machine-update-check');
     const note = 'This check was refused.';
     await page.evaluate((note) => window.agentBridgeDemo.host.scriptUpdates([note]), note);
-    await check.click();
+    await press(page, check);
     await expect(machine.locator('.machine-error')).toHaveText(note);
-    await page.evaluate((reason) => window.agentBridgeDemo.setUpdate({
-      ...window.agentBridgeDemo.host.update, last: { outcome: 'failed', reason, at: '2026-11-10T17:40:00Z' },
-    }), refused);
+    await set(page, { last: { outcome: 'failed', reason: refused, at: '2026-11-10T17:40:00Z' } });
     await expect(check).toBeEnabled();
     await expect(check).toHaveAccessibleDescription(`${heldDetail} ${note}`);
   });
@@ -791,17 +531,17 @@ test.describe('one truthful update line', () => {
       const check = update(page).locator('.machine-update-check');
       await expect(update(page).locator('.machine-update-detail')).toHaveText([heldDetail]);
       await page.clock.setFixedTime(new Date('2026-11-10T17:47:00Z'));
-      await page.evaluate(() => window.agentBridgeDemo.setUpdate({ ...window.agentBridgeDemo.host.update }));
+      await set(page, {});
       await expect(check).toBeEnabled();
       if (refusal) { await page.evaluate((note) => window.agentBridgeDemo.host.scriptUpdates([note]), refusal); }
-      await check.click();
+      await press(page, check);
       const requests = () => page.evaluate(() => window.agentBridgeDemo.updateLog.map(({ op }) => op));
-      await expect.poll(requests).toEqual(['update.check']);
+      await clockPoll(page, requests).toEqual(['update.check']);
       if (refusal) {
         await expect(page.locator('#machine-list > [data-device-id="demo"] .machine-error')).toHaveText(refusal);
         await expect(check).toBeEnabled();
-        await check.click();
-        await expect.poll(requests).toEqual(['update.check', 'update.check']);
+        await press(page, check);
+        await clockPoll(page, requests).toEqual(['update.check', 'update.check']);
       }
     });
   }
@@ -880,7 +620,7 @@ test.describe('one truthful update line', () => {
       await expect(list.locator('[data-device-id="Workshop"] .machine-update-all-outcome')).toHaveText('In Update all machines: Under way.');
     }
     await page.evaluate(() => window.releaseFirst());
-    await expect.poll(() => page.evaluate(() => window.sentTo)).toEqual(interrupted ? ['Workshop'] : ['Workshop', 'Laptop']);
+    await clockPoll(page, () => page.evaluate(() => window.sentTo)).toEqual(interrupted ? ['Workshop'] : ['Workshop', 'Laptop']);
     const summary = interrupted ? 'Update all machines: 1 not sent, 1 no answer.' : 'Update all machines: 2 under way.';
     await expect(list.locator('.machine-update-all-summary')).toHaveText(summary);
     await expect(announcement).toHaveText(summary);
@@ -922,8 +662,8 @@ test.describe('one truthful update line', () => {
         await expect(block.locator('.machine-update-check')).toBeEnabled();
         await expect(block).not.toContainText(/9:46|limited|refused|failed|quota/i);
       }
-      await action.click();
-      await expect.poll(() => page.evaluate(() => window.agentBridgeDemo.updateLog.map((e) => e.op))).toEqual(['update.install']);
+      await press(page, action);
+      await clockPoll(page, () => page.evaluate(() => window.agentBridgeDemo.updateLog.map((e) => e.op))).toEqual(['update.install']);
     });
   }
 
@@ -939,11 +679,10 @@ test.describe('one truthful update line', () => {
     const block = update(page), check = block.locator('.machine-update-check');
     await expect(block.locator('.machine-update-line')).toHaveText('Up to date · 0.1.4415');
     await check.focus();
-    const set = (change) => page.evaluate((c) => window.agentBridgeDemo.setUpdate({ ...window.agentBridgeDemo.host.update, ...c }), change);
-    await set({ phase: 'checking' });
+    await set(page, { phase: 'checking' });
     await expect(block.locator('.machine-update-line')).toHaveText('Checking…');
     await expect(check).toBeFocused();
-    await set({ phase: 'idle', checkedAt: now.toISOString(), last: { outcome: 'current', at: now.toISOString() } });
+    await set(page, { phase: 'idle', checkedAt: now.toISOString(), last: { outcome: 'current', at: now.toISOString() } });
     await expect(block.locator('p')).toHaveText(['Up to date · 0.1.4415', 'Checked under a minute ago']);
     await expect(block.getByRole('button', { name: 'Check now on Demo machine', exact: true })).toBeFocused();
     await expect(check).toBeEnabled();
@@ -951,7 +690,6 @@ test.describe('one truthful update line', () => {
   });
 
   test('a successful Check now moves keyboard focus to Update now', async ({ page }) => {
-    await page.clock.install({ time: now });
     await show(page, { busy: { working: 0, waiting: 0 } });
     const block = update(page), check = block.locator('.machine-update-check');
     await expect(block.locator('.machine-update-line')).toHaveText('Up to date · 0.1.4415');
@@ -996,8 +734,8 @@ test.describe('one truthful update line', () => {
     await expect(block.getByRole('link')).toHaveCount(0);
     await expect(block.locator('.machine-update-check')).toHaveCount(0);
     await expect(page.locator('#machine-list [data-device-id="demo"] .tile-health-word')).toHaveText('Not measured yet');
-    await block.locator('.machine-update-now').click();
-    await expect.poll(() => page.evaluate(() => window.agentBridgeDemo.updateLog.map(({ op, now }) => ({ op, now }))))
+    await press(page, block.locator('.machine-update-now'));
+    await clockPoll(page, () => page.evaluate(() => window.agentBridgeDemo.updateLog.map(({ op, now }) => ({ op, now }))))
       .toEqual([{ op: 'update.install', now: true }]);
   });
 
@@ -1031,20 +769,19 @@ test.describe('one truthful update line', () => {
     });
     const block = update(page);
     const details = block.locator('.machine-update-detail');
-    const set = (change) => page.evaluate((c) => window.agentBridgeDemo.setUpdate({ ...window.agentBridgeDemo.host.update, ...c }), change);
     await expect(details).toHaveText(['Checked 12 min ago']);
     await expect(block.getByRole('button', { name: 'Check now' })).toBeEnabled();
-    await set({ gitHubRemaining: 0 });
+    await set(page, { gitHubRemaining: 0 });
     await expect(block.getByRole('button', { name: 'Check now' })).toBeEnabled();
-    await set({ checkSource: 'github', checkedAt: '2026-11-10T17:41:00Z' });
+    await set(page, { checkSource: 'github', checkedAt: '2026-11-10T17:41:00Z' });
     await expect(details).toHaveText(['Checked under a minute ago']);
-    await set({ checkSource: 'unknown', gitHubQuotaAt: now.toISOString() });
+    await set(page, { checkSource: 'unknown', gitHubQuotaAt: now.toISOString() });
     await expect(details).toHaveText(['Checked under a minute ago']);
-    await set({ checkSource: 'cdn', checkedAt: 'not a time' });
+    await set(page, { checkSource: 'cdn', checkedAt: 'not a time' });
     await expect(details).toHaveCount(0);
-    await set({ checkedAt: '2026-11-10T17:28:00Z', gitHubQuotaAt: 'not a time' });
+    await set(page, { checkedAt: '2026-11-10T17:28:00Z', gitHubQuotaAt: 'not a time' });
     await expect(details).toHaveText(['Checked 12 min ago']);
-    await set({ checkSource: null, gitHubRemaining: null, gitHubQuotaAt: null });
+    await set(page, { checkSource: null, gitHubRemaining: null, gitHubQuotaAt: null });
     await expect(details).toHaveText(['Checked 12 min ago']);
     await expect(block).not.toContainText(/release feed|GitHub|more checks/);
     await show(page, {});
@@ -1054,7 +791,6 @@ test.describe('one truthful update line', () => {
   for (const width of [390, 820, 1180]) {
     test(`the update block has a 44px secondary Check now and wraps within its card at ${width}px`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 });
-      await page.clock.install({ time: now });
       await show(page, {});
       const block = update(page), check = block.getByRole('button', { name: 'Check now on Demo machine', exact: true });
       await expect(check).toHaveClass(/\bsecondary\b/);
@@ -1157,7 +893,7 @@ test.describe('expanded Fleet grid', () => {
         await expect(card.locator('.machine-name')).toHaveText(`Machine ${i + 1}`);
         if (i < 6) {
           await expect(card.getByRole('region', { name: `Machine ${i + 1}`, exact: true })).toBeVisible();
-          await expect(card.locator('.machine-load-value')).toHaveText(['No figure', 'No figure']);
+          await expect(card.locator('.tile-health-word')).toHaveText('Not measured yet');
           await expect(card.getByRole('button', { name: 'Running, 2 sessions' })).toHaveAttribute('aria-expanded', 'false');
           await expect(card.locator('.machine-status')).toContainText('0.1.1');
         } else {
@@ -1467,23 +1203,32 @@ test.describe('a machine back from offline', () => {
     await expect(page.locator(`#needs-you .needs-entry[data-host-id="${LAPTOP}"]`)).toHaveCount(1);
   });
 
-  test('with every machine shown, a machine away stays in the launch picker, held, though another was picked since', async ({ page }) => {
+  test('with every machine shown, a machine away stays in the launch picker, disabled with why, and stays chosen if it was', async ({ page }) => {
     await openDemo(page, { machines: 2 });
     await go(page, 'launch');
     const which = page.locator('#launch select[name="machine"]');
-    await which.selectOption('demo');
+    await which.selectOption(LAPTOP);
     await expect(page.locator('#launch [name="agent"]')).toBeVisible();
     await setOnline(page, false);
     await expect(card(page, LAPTOP, IDLE)).toHaveAttribute('data-stale', 'offline');
     await page.evaluate(() => window.agentBridgeDemo.retarget());
-    await expect(which.locator(`option[value="${LAPTOP}"]`)).toHaveCount(1);
-    await which.selectOption(LAPTOP);
+    const away = which.locator(`option[value="${LAPTOP}"]`);
+    await expect(away).toHaveText(/^Laptop — Offline · last seen /);
+    await expect(away).toHaveJSProperty('disabled', true);
+    await expect(which).toHaveValue(LAPTOP);
     await expect(page.locator('#launch .launch-title')).toHaveText('Start a session on Laptop');
-    await expect(page.locator('#launch .launch-note')).toHaveText('Laptop is offline. Sessions can be started on it once it is back.');
-    await expect(page.locator('#launch').getByRole('button', { name: 'Launch' })).toBeHidden();
+    await expect(page.locator('#launch .launch-busy')).toHaveText('Laptop is offline. Sessions can be started on it once it is back.');
+    await expect(page.locator('#launch').getByRole('button', { name: 'Launch' })).toBeDisabled();
+    // Another can still be picked, and then the one away cannot be picked back while away.
+    await which.selectOption('demo');
+    await expect(page.locator('#launch .launch-title')).toHaveText('Start a session on Demo machine');
+    await expect(away).toHaveJSProperty('disabled', true);
+    await expect(which.locator('option')).toHaveCount(2);
 
-    // Back, and its list whole: its choices are asked for, and it launches again.
+    // Back, and its list whole: it can be picked, its choices are asked for, and it launches again.
     await setOnline(page, true);
+    await expect(away).toHaveJSProperty('disabled', false);
+    await which.selectOption(LAPTOP);
     await expect(page.locator('#launch [name="agent"]')).toBeVisible();
     await expect(page.locator('#launch').getByRole('button', { name: 'Launch' })).toBeEnabled();
   });
@@ -1551,8 +1296,10 @@ test('with every machine shown, the launch panel asks which machine to launch on
   await go(page, 'launch');
   const which = panel.locator('select[name="machine"]');
   await expect(which).toBeVisible();
-  // The shadow machine takes no launches, so it is not offered.
-  await expect(which.locator('option')).toHaveText(['Demo machine', 'Laptop']);
+  // Every machine is listed: the shadow machine takes no launches, so it comes last, saying why,
+  // and can still be picked for a folder-trust question waiting there.
+  await expect(which.locator('option')).toHaveText(['Demo machine', 'Laptop', 'DEV-VM1 (shadow) — View only']);
+  await expect(which.locator('option').last()).toHaveJSProperty('disabled', false);
   await expect(which).toHaveValue('demo');
   await which.selectOption(LAPTOP);
   await expect(panel.locator('.launch-title')).toHaveText('Start a session on Laptop');
@@ -1572,12 +1319,35 @@ test('with every machine shown, the launch panel asks which machine to launch on
   await go(page, 'launch');
   await expect(page.locator('#launch select[name="machine"]')).toHaveValue(LAPTOP);
 
-  // One machine chosen: its panel asks nothing.
+  // One machine chosen: its panel still names it, the one entry, and asks nothing.
   await go(page, 'sessions');
   await tab(page, 'demo').click();
   await go(page, 'launch');
-  await expect(page.locator('#launch select[name="machine"]')).toBeHidden();
+  await expect(page.locator('#launch select[name="machine"] option')).toHaveText(['Demo machine']);
+  await expect(page.locator('#launch select[name="machine"]')).toHaveValue('demo');
   await expect(page.locator('#launch .launch-title')).toHaveText('Start a session on Demo machine');
+});
+
+test('with every machine shown, a machine only the roster keeps offline is listed last, disabled, saying when it was last seen', async ({ page }) => {
+  await page.goto('?demo=1&static=1&machines=2&offline=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  await go(page, 'launch');
+  const which = page.locator('#launch select[name="machine"]');
+  await expect(which.locator('option')).toHaveText(['Demo machine', 'Laptop', 'Travel laptop — Offline · last seen 3d ago']);
+  await expect(which.locator('option').last()).toHaveJSProperty('disabled', true);
+  await expect(which).toHaveValue('demo');
+});
+
+test('with no machine able to launch, Launch still lists every machine with its reason, and has no form to send from (#7949)', async ({ page }) => {
+  await page.goto('?demo=1&static=1&offline=1&launch=0');
+  await page.waitForSelector('html[data-demo-ready]');
+  await go(page, 'launch');
+  const which = page.locator('#launch select[name="machine"]');
+  await expect(which).toBeVisible();
+  await expect(which.locator('option')).toHaveText(["Demo machine — Can't take launches", 'Travel laptop — Offline · last seen 3d ago']);
+  await expect(which.locator('option:not([disabled])')).toHaveCount(0);
+  await expect(page.locator('#launch .launch-note')).toHaveText('None of your machines can start a session now.');
+  await expect(page.locator('#launch .launch-form')).toBeHidden();
 });
 
 test('a session chosen is named by its machine and session, so a session of the same id elsewhere is not chosen with it', async ({ page }) => {
