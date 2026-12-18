@@ -171,6 +171,20 @@ admission counts every `ab-ci-main` runner. `AB_CI_MAIN_PUSH_SHARDS` unset or em
 runs and admits from inventory as above, and the Linux list is ignored. A value that names no shard admits no Windows
 shard, so they run hosted; `quality-gate` accepts the skipped `runner-pool`, whole ring or not.
 
+**Static pull-request admission (`AB_CI_PR_STATIC_SHARDS`, Dec 17).** A same-repository pull request's `runner-pool` check
+also runs hosted, so when the hosted queue is full no pull-request shard reaches an idle `ab-ci-pr` runner until a hosted
+runner frees up for that 20-second job, and the job holds the automation App key, which must never move to a machine that
+runs pull-request code. With the repository variable `AB_CI_PR_STATIC_SHARDS` set to a comma-separated Windows shard list
+without spaces (for example `5,6,7,8,9`), every pull request skips `runner-pool`, and a same-repository pull request without
+`fixes-main` sends exactly the listed Windows shards to `ab-ci-pr` (while `AB_CI_SELF_HOSTED` and `AB_CI_PR_SHARDS` are
+`true`); its other Windows shards and all its Ubuntu shards (`AB_CI_LINUX_PRODUCT`'s admission included) run hosted, whatever
+`AB_CI_RUNNER_POOLS` says. Fork pull requests stay hosted, and a `fixes-main` pull request still runs every shard hosted. Pushes,
+releases and dispatches are unchanged. The cost is the idle snapshot: a listed shard queues for `ab-ci-pr` when the pool is busy
+instead of going hosted. Size the list from the online `ab-ci-pr` runners and `AB_CI_PR_MAX_PARALLEL` (3): with seven runners,
+two or three concurrent pull requests fill the pool, so list the shards that gain most from the warm cache and leave the rest
+hosted. Unset or empty is the kill switch: `runner-pool` runs and admits from inventory as above. `quality-gate` accepts the
+skipped `runner-pool`, as on a static main push.
+
 **Burst spill (`AB_CI_MAIN_SPILL_AHEAD`, Dec 15).** A main push puts `plan`, its listed shards and `product-complete` on
 `ab-ci-main`, and GitHub hands a pool's queued jobs out in no promised order. In a merge burst every run's jobs
 interleave and none finishes: on Dec 15, 17 merges in two minutes put about 85 jobs on six runners, and the oldest
@@ -297,6 +311,7 @@ claimed here.
    `AB_CI_PR_SHARDS` value: only `true` admits same-repository, non-draft PR
    Windows shards to the PR pool (the admitted ones, or 8-9 with this switch off). Forks, draft PRs and the other hosted jobs stay
    hosted. A missing prerequisite stops activation pending owner/SRE action.
+   `AB_CI_BUILD_ONCE` is separate and touches no pool: only `true` lets a pull request's hosted shards share one solution build per system (quality/README.md); unset is the rollback.
 
 5. **Verify routing on ordinary qualifying runs.** The CI owner checks a new
    main product push and, if PR shards are enabled, a same-repository,
