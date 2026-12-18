@@ -11,6 +11,8 @@ public class ReleaseOneAtATimeTests
     // The workflow's concurrency as it was before release dispatches shared a group: what a pull request and a main push must still get.
     const string Before = "format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id)";
     const string ReleaseClause = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || ";
+    // Main's lanes (AB_CI_MAIN_LANES, Dec 18), added after the release clause; off unless that variable is 2 or 3.
+    const string LaneClause = "github.ref == 'refs/heads/main' && github.event_name == 'push' && github.run_attempt == '1' && (vars.AB_CI_MAIN_LANES == '2' && ((endsWith(github.run_number, '1') || endsWith(github.run_number, '3') || endsWith(github.run_number, '5') || endsWith(github.run_number, '7') || endsWith(github.run_number, '9')) && 'main-b' || 'main-a') || vars.AB_CI_MAIN_LANES == '3' && ((endsWith(github.run_number, '0') || endsWith(github.run_number, '1') || endsWith(github.run_number, '2') || endsWith(github.run_number, '3')) && 'main-a' || (endsWith(github.run_number, '4') || endsWith(github.run_number, '5') || endsWith(github.run_number, '6')) && 'main-b' || 'main-c')) || ";
 
     static YamlMappingNode Ci()
     {
@@ -75,8 +77,8 @@ public class ReleaseOneAtATimeTests
     {
         var concurrency = (YamlMappingNode)Ci()["concurrency"];
         // The text: the old expression with one clause added before its last alternative, and the old cancel-in-progress.
-        Assert.Equal("${{ " + Before.Replace("|| github.run_id)", "|| " + ReleaseClause + "github.run_id)", StringComparison.Ordinal) + " }}", concurrency["group"].ToString());
-        Assert.Equal("${{ github.event_name == 'pull_request' }}", concurrency["cancel-in-progress"].ToString());
+        Assert.Equal("${{ " + Before.Replace("|| github.run_id)", "|| " + ReleaseClause + LaneClause + "github.run_id)", StringComparison.Ordinal) + " }}", concurrency["group"].ToString());
+        Assert.Equal("${{ github.event_name == 'pull_request' && (vars.AB_CI_PR_RERUN_WAITS != 'true' || github.run_attempt == '1') }}", concurrency["cancel-in-progress"].ToString());
         // The value: the same string as before, even if such a run could carry a release's inputs.
         foreach (var (critical, release) in new[] { (false, (string?)null), (true, "train") })
         {
