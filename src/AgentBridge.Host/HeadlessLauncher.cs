@@ -480,13 +480,18 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         try
         {
+            // Whatever an earlier stop kept is this stop's to replace: with no keeper now, none is left for the next host to say.
+            UpdateTurns.Write(root, [], log);
             if (Existing() is not { } current) { return new([], true); }
             var named = Channels.Connected().Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: { } s } ? (r, k, s) : default)
                 .Where(k => k.k is not null).ToList();
             if (named.Count == 0) { return new([], true); }
             var now = clock();
-            var open = named.Select(k => Channels.TurnOf(k.s, now) is { } t ? new UpdateTurn(k.r, k.s, t.Turn.Turn, t.Turn.Since) : null).OfType<UpdateTurn>().ToList();
-            UpdateTurns.Write(root, open, log);
+            // Every keeper is kept, with the process it is (its identity on the launch row): the next host says a turn went on only for
+            // that same process, and says of any keeper that does not come back that its session is not running.
+            var kept = named.Select(k => new UpdateTurn(k.r, k.s, Channels.TurnOf(k.s, now)?.Turn.Turn, k.k)).ToList();
+            var open = kept.Where(t => t.Turn is not null).ToList();
+            UpdateTurns.Write(root, kept, log);
             // Not known to run outside the installation is taken as inside: ended and resumed, its session is kept for certain.
             var keepers = named.Where(k => InPackage is { } inside && (Process(k.k) is not { } p || inside(p))).ToDictionary(k => k.r, k => k.k);
             log($"leaving {named.Count - keepers.Count} headless keeper(s) running across the update, {open.Count} session(s) in a turn"
@@ -512,13 +517,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
     }
 
-    // Whether a keeper runs from the installation, which an update replaces (Program: its image is under the host's own folder). Null:
-    // none is looked at, and every keeper is left running.
+    // Whether a keeper runs from the installation, which an update replaces (Program: KeeperImage.Replaceable). Null: none is looked
+    // at, and every keeper is left running.
     public Func<KeeperProcess, bool>? InPackage { get; set; }
     // How long the new host gives the keepers that were in a turn to register again before it says which did.
     public TimeSpan CameBackWithin { get; init; } = TimeSpan.FromMinutes(2);
-    // After an update's restart: the sessions that had a turn running across it, and whether each one's keeper is connected again.
-    public Action<IReadOnlyList<(UpdateTurn Turn, bool Back)>>? TurnsAcrossUpdate { get; set; }
+    // After an update's restart: the sessions that had a turn running across it, or whose keeper is gone, and what became of each keeper.
+    public Action<IReadOnlyList<(UpdateTurn Turn, KeeperFate Fate)>>? TurnsAcrossUpdate { get; set; }
 
     // An update's stop given back: the host keeps running, so there is nothing for a next host to say.
     public void UpdateAbandoned() => UpdateTurns.Take(root, log);
@@ -530,13 +535,24 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         if (UpdateTurns.Take(root, log) is not { Count: > 0 } turns) { return; }
         var until = clock() + CameBackWithin;
-        bool Back(UpdateTurn t) => Channels.Connected().Contains(t.Request);
-        while (!turns.All(Back) && clock() < until) { await Task.Delay(KeeperCheck, ct); }
-        var said = turns.Select(t => (t, Back(t))).ToList();
-        foreach (var (t, back) in said)
+        // Review of #8396: a connection for the launch was taken for the turn going on, though a keeper ended and resumed for the update
+        // registers under the same launch. The turn went on only in the very process that held it; a suspended or newly registered row
+        // is a resumed session, whose turn did not carry over. Gone: ended with the host (a keeper the host's job held) or by the update.
+        KeeperFate Fate(UpdateTurn t) => Existing()?.Launch(t.Request) is not { } row ? KeeperFate.Gone : row.Suspended ? KeeperFate.Resumed
+            : !Channels.Connected().Contains(t.Request) ? KeeperFate.Gone : row.Keeper == t.Keeper ? KeeperFate.Same : KeeperFate.Resumed;
+        while (turns.Any(t => Fate(t) == KeeperFate.Gone) && clock() < until) { await Task.Delay(KeeperCheck, ct); }
+        var said = turns.Select(t => (t, Fate(t))).Where(t => t.t.Turn is not null || t.Item2 == KeeperFate.Gone).ToList();
+        if (said.Count == 0) { return; }
+        foreach (var (t, fate) in said)
         {
-            log($"[keeper-update-turn] session {t.Session[..Math.Min(8, t.Session.Length)]} had turn {t.Turn} running when the host restarted for the update: "
-                + (back ? "its keeper is connected again, and the turn went on" : $"its keeper has not connected again in {CameBackWithin.TotalSeconds:0} s; the turn's outcome is unknown"));
+            log($"[keeper-update-turn] session {t.Session[..Math.Min(8, t.Session.Length)]} " + (t.Turn is null ? "had no turn running" : $"had turn {t.Turn} running")
+                + " when the host restarted for the update: " + fate switch
+                {
+                    KeeperFate.Same => "its keeper is connected again, and the turn went on",
+                    KeeperFate.Resumed => "the session was resumed under a new keeper; the turn that was running did not carry over, and its outcome is unknown",
+                    _ => $"its keeper has not connected again in {CameBackWithin.TotalSeconds:0} s (it ended with the host or by the update); the session is not running"
+                        + (t.Turn is null ? "" : ", the turn's outcome is unknown") + "; resume it from Launch",
+                });
         }
         try { TurnsAcrossUpdate?.Invoke(said); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"the turns running across the update could not be said: {e.GetType().Name}"); }
@@ -608,9 +624,27 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 // HeadlessLauncher.SuspendForUpdateAsync: the suspended keepers' processes, and whether every one of them was asked to end.
 public sealed record KeeperSuspension(IReadOnlyList<KeeperProcess> Ended, bool Complete);
 
-// Where a keeper's program is: under a folder (the installation the host runs from), elsewhere (the runtime copy), or not readable.
+// What became of a keeper across an update's restart: the same process connected again, another one resumed the session, or none.
+public enum KeeperFate { Same, Resumed, Gone }
+
+// Where a keeper's program is: in a folder an update replaces, elsewhere (the runtime copy), or not readable.
 public static class KeeperImage
 {
+    // Review of #8396: only the host's own payload folder was looked at, so a keeper running from another payload of the same
+    // installation (an older slot, or current beside a slot) was left to be ended by the update. What an update removes or replaces is
+    // the payloads: <root>\current and everything under <root>\slots, where <root> is the folder above the host's own payload. Not the
+    // whole root: the runtime copy keepers are meant to run from may itself be beside them under it. No such layout: the host's folder.
+    public static IReadOnlyList<string> Payloads(string own)
+    {
+        own = Path.TrimEndingDirectorySeparator(Path.GetFullPath(own));
+        var parent = Path.GetDirectoryName(own);
+        var installation = string.Equals(Path.GetFileName(own), "current", StringComparison.OrdinalIgnoreCase) ? parent
+            : string.Equals(Path.GetFileName(parent), "slots", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(parent) : null;
+        return installation is null ? [own] : [Path.Combine(installation, "current"), Path.Combine(installation, "slots")];
+    }
+
+    public static bool Replaceable(string image, string own) => Payloads(own).Any(folder => Under(image, folder));
+
     public static bool? InFolder(KeeperProcess keeper, string folder)
     {
         try
@@ -618,7 +652,7 @@ public static class KeeperImage
             using var process = System.Diagnostics.Process.GetProcessById(keeper.Pid);
             // The pid may be another process's by now: only the one that started when the keeper did is read.
             if ((process.StartTime.ToUniversalTime() - keeper.StartedAt.UtcDateTime).Duration() > TimeSpan.FromSeconds(1) || process.MainModule?.FileName is not { } image) { return null; }
-            return Under(image, folder);
+            return Replaceable(image, folder);
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return null; }
     }
@@ -627,14 +661,20 @@ public static class KeeperImage
         Path.GetFullPath(image).StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
 }
 
-// A headless session's turn that was running when the host stopped for an update: its launch, session, turn and when the turn began.
-public sealed record UpdateTurn(Guid Request, string Session, string Turn, DateTimeOffset Since);
+// A headless session's keeper when the host stopped for an update: its launch, session, the turn it had running (null: none), and the
+// keeper process itself, as its launch row named it (pid and start time), which a keeper resumed for the session never shares.
+public sealed record UpdateTurn(Guid Request, string Session, string? Turn, string? Keeper = null);
 
 // What a host stopping for an update keeps of those turns, for the host that starts after it: one small file in the inbox folder, written
 // before the stop is accepted and read once (then deleted). Not kept, the next host says nothing; nothing else depends on it.
 public static class UpdateTurns
 {
     public const string FileName = "update-turns.json";
+    public const int MaxBytes = 256 * 1024;
+
+    // Letters, digits, and - . _ : only, 64 at most; null when nothing is left.
+    public static string? Plain(string? text) =>
+        text is null ? null : new string([.. text.Where(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.' or '_' or ':').Take(64)]) is { Length: > 0 } plain ? plain : null;
 
     public static void Write(string folder, IReadOnlyList<UpdateTurn> turns, Action<string> log)
     {
@@ -655,9 +695,14 @@ public static class UpdateTurns
         try
         {
             if (!File.Exists(path)) { return null; }
-            var text = File.ReadAllText(path);
+            // It only ever makes a notice, so one too large to be this host's own writing is no record; and what it holds is said in a
+            // log and a notice, so only plain id characters of it are kept.
+            var size = new FileInfo(path).Length;
+            var text = size <= MaxBytes ? File.ReadAllText(path) : null;
             File.Delete(path);
-            return JsonSerializer.Deserialize<List<UpdateTurn>>(text)?.Where(t => t is { Session.Length: > 0, Turn.Length: > 0 } && t.Request != Guid.Empty).Take(256).ToList();
+            if (text is null) { log($"the turns running across the update were not read: the record is {size} bytes"); return null; }
+            return JsonSerializer.Deserialize<List<UpdateTurn>>(text)?.Where(t => t is not null && t.Request != Guid.Empty).Take(256)
+                .Select(t => t with { Session = Plain(t.Session) ?? "", Turn = Plain(t.Turn) }).Where(t => t.Session.Length > 0).ToList();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
         {

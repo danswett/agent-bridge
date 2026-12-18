@@ -1467,9 +1467,10 @@ async Task<int> ServeAsync(HostHandover handover)
     headless.TurnsAcrossUpdate = turns =>
     {
         string Named(UpdateTurn t) => fleetNames.Get(t.Session) ?? $"session {t.Session[..Math.Min(8, t.Session.Length)]}";
-        var lost = turns.Where(t => !t.Back).Select(t => Named(t.Turn)).ToList();
-        _ = push?.NotifyMachine("", machine.Name, $"The host restarted for an update while {turns.Count} headless session(s) had a turn running: {string.Join(", ", turns.Select(t => Named(t.Turn)))}. "
-            + (lost.Count == 0 ? "Each is connected again and its turn went on." : $"Not connected again: {string.Join(", ", lost)}; the outcome of that turn is unknown."), silent: lost.Count == 0);
+        string Those(KeeperFate fate, string what) => turns.Where(t => t.Fate == fate).Select(t => Named(t.Turn)).ToList() is { Count: > 0 } these ? $" {string.Join(", ", these)}: {what}." : "";
+        _ = push?.NotifyMachine("", machine.Name, "The host restarted for an update." + Those(KeeperFate.Same, "the turn that was running went on")
+            + Those(KeeperFate.Resumed, "resumed; the turn that was running did not carry over, and its outcome is unknown")
+            + Those(KeeperFate.Gone, "not running (ended with the host or by the update); resume it from Launch"), silent: turns.All(t => t.Fate == KeeperFate.Same));
     };
     if (local is not null) { _ = Task.Run(async () => { try { await headless.ReportUpdateTurnsAsync(stop.Token); } catch (OperationCanceledException) { } }); }
     headless.InPackage = keeper => KeeperImage.InFolder(keeper, AppContext.BaseDirectory) != false;

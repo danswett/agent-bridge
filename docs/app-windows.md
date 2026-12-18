@@ -1259,7 +1259,8 @@ controls consume that same contract; this extraction does not disable or remove 
     new host, which says which sessions had a turn running across the restart and which keepers came
     back ([inbox-contract.md](protocol/inbox-contract.md) §7.6). Only a keeper that runs from the
     installation itself is suspended and ended, in a turn or not, and its session resumed; the app
-    still waits up to 30 s for such a keeper to exit before installing.
+    waits up to 30 s for such a keeper to exit and then installs over one that has not (it no longer
+    refuses the install): the host after the update resumes its session, or says to resume it from Launch.
     Leftover profile markers alone never block; unreadable process identity still refuses,
     unless the host's own profile pipe (user-checked) proves it (#6497): this profile's host, or
     another profile's signed in to the same account (or both signed out), whose launcher then goes
