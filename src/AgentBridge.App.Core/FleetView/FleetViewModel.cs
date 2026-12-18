@@ -27,8 +27,9 @@ public sealed record FleetRunning(string Line, IReadOnlyList<FleetSessionRow> Ro
     public string? ShowAll => Rows.Count > Preview ? $"Show all {Rows.Count}" : null;
 }
 
-// A §5.1 row: title and state; line 2 "model · effort · context", only what the roster has.
-public sealed record FleetSessionRow(string Node, string Title, string State, string? Line2);
+// A §5.1 row: title and state; line 2 "model · effort · context", only what the roster has. SessionId: the roster's verified
+// full id, kept for opening that session (#8288 row 16); null when the roster has none.
+public sealed record FleetSessionRow(string Node, string Title, string State, string? Line2, string? SessionId = null);
 
 public static class FleetViewModel
 {
@@ -91,7 +92,7 @@ public static class FleetViewModel
     {
         var rows = sessions
             .OrderBy(s => Rank(s.State)).ThenBy(s => s.Name ?? "", StringComparer.CurrentCultureIgnoreCase).ThenBy(s => s.Node, StringComparer.Ordinal)
-            .Select(s => new FleetSessionRow(s.Node, s.Name ?? "Untitled session", StateWord(s.State), Join(s.Model, s.Effort, s.ContextTier)))
+            .Select(s => new FleetSessionRow(s.Node, s.Name ?? "Untitled session", StateWord(s.State), Join(s.Model, s.Effort, s.ContextTier), s.SessionId))
             .ToList();
         if (rows.Count == 0) { return new(NoSessions, rows); }
         // Counts by state from the roster's own decision counts; without them, the count from line 2 only (§6.6.1 rule 5).

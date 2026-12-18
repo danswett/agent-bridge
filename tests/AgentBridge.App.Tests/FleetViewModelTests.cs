@@ -42,6 +42,26 @@ public sealed class FleetViewModelTests
         Assert.Null(FleetRoster.Read(JsonDocument.Parse("[]").RootElement));
     }
 
+    // #8288 row 16: a Running row keeps the roster's session id for opening that session, only when it binds to the row's node.
+    [Fact]
+    public void A_running_row_keeps_the_session_id_only_when_it_binds_to_its_node()
+    {
+        const string Id = "0123abcd-4567-89ef-0123-456789abcdef", Other = "fedcba98-7654-3210-fedc-ba9876543210";
+        using var doc = JsonDocument.Parse($$"""
+        {
+          "machines": [ { "machine": "{{A}}", "state": "online", "complete": true } ],
+          "sessions": [
+            { "machine": "{{A}}", "node": "agent_bridge_0123abcd456789ef", "state": "idle", "name": "a", "sessionId": "{{Id}}" },
+            { "machine": "{{A}}", "node": "agent_bridge_0000000000000002", "state": "idle", "name": "b", "sessionId": "{{Other}}" },
+            { "machine": "{{A}}", "node": "agent_bridge_0123abcd456789ef", "state": "idle", "name": "c", "sessionId": "{{Id.ToUpperInvariant()}}" },
+            { "machine": "{{A}}", "node": "agent_bridge_0000000000000004", "state": "idle", "name": "d" }
+          ]
+        }
+        """);
+        var rows = FleetViewModel.Build(FleetRoster.Read(doc.RootElement)!, Now).Cards[0].Running!.Rows;
+        Assert.Equal([Id, null, null, null], rows.Select(r => r.SessionId));
+    }
+
     // A paged read is used only whole: every page of one snapshot, in order, with every row (agent-operations.md "Paging").
     [Fact]
     public void A_paged_read_is_the_roster_only_with_every_page_of_one_snapshot()
