@@ -268,7 +268,8 @@ static partial class CiPlan
             {
                 var shards = matrix is null ? null : Child(matrix, "shard") as YamlSequenceNode;
                 var excluded = matrix is null ? null : Child(matrix, "exclude") as YamlSequenceNode;
-                if (matrix?.Children.Count != 3 || shards is null || !shards.Children.Select(n => n.ToString()).SequenceEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"])
+                if (matrix?.Children.Count != 3 || shards is null || !shards.Children.Select(n => n.ToString()).SequenceEqual(["5", "6", "7", "8", "9", "1", "2", "3", "4"])
+                    || matrix.Children.Keys.First().ToString() != "shard"
                     || Normalize(Scalar(product, "name") ?? "") != ProductShardName || excluded?.Children.Count != 13
                     || !excluded.Children.OfType<YamlMappingNode>().All(e => e.Children.Count == 2)
                     || !excluded.Children.OfType<YamlMappingNode>().Select(e => $"{Scalar(e, "os")}/{Scalar(e, "shard")}").SequenceEqual(["windows-11-arm/2", "windows-11-arm/3", "windows-11-arm/4", "windows-11-arm/5", "windows-11-arm/6", "windows-11-arm/7", "windows-11-arm/8", "windows-11-arm/9", "ubuntu-latest/5", "ubuntu-latest/6", "ubuntu-latest/7", "ubuntu-latest/8", "ubuntu-latest/9"]))
