@@ -144,11 +144,11 @@ private func device(_ order: SessionOrder, account: String? = account, keys: any
 
 /// A device switched on and connected to its account's relay.
 @MainActor
-private func peer(_ relay: Relay) async -> (order: SessionOrder, roam: OrderRoaming, timers: Timers) {
+private func peer(_ relay: Relay) async throws -> (order: SessionOrder, roam: OrderRoaming, timers: Timers) {
     let order = SessionOrder()
     let timers = Timers()
     let roam = device(order, prefs: freshPrefs(), timers: timers)
-    await roam.setEnabled(true)
+    try await roam.setEnabled(true)
     await roam.connected(records: relay, relayAccount: account)
     return (order, roam, timers)
 }
@@ -167,7 +167,7 @@ private func peer(_ relay: Relay) async -> (order: SessionOrder, roam: OrderRoam
 
 @MainActor @Test func anEditIsPushedOnceAfterAPauseAndARoamedOneDrawsOnlyWhenTheListIsQuiet() async throws {
     let relay = Relay()
-    let one = await peer(relay), two = await peer(relay)
+    let one = try await peer(relay), two = try await peer(relay)
     await one.roam.tick()
     await two.roam.tick()
     #expect(one.roam.state == .synced && two.roam.state == .synced)
@@ -196,13 +196,13 @@ private func peer(_ relay: Relay) async -> (order: SessionOrder, roam: OrderRoam
     #expect(!two.roam.release(), "nothing staged, nothing drawn")
 }
 
-@MainActor @Test func withNoOtherDeviceHoldingTheKeyTheLineWaitsAndALaterPullStarts() async {
+@MainActor @Test func withNoOtherDeviceHoldingTheKeyTheLineWaitsAndALaterPullStarts() async throws {
     let relay = Relay()
-    let one = await peer(relay)
+    let one = try await peer(relay)
     let two = device(SessionOrder(), prefs: freshPrefs(), timers: Timers())
     var lines: [String] = []
     two.onStatus = { lines.append($0) }
-    await two.setEnabled(true)
+    try await two.setEnabled(true)
     await two.connected(records: relay, relayAccount: account)
     #expect(two.line == "Waiting for another of your devices")
     await one.roam.tick()
@@ -224,31 +224,34 @@ private func peer(_ relay: Relay) async -> (order: SessionOrder, roam: OrderRoam
     #expect(await relay.traffic == 0)
 }
 
-@MainActor @Test func turningItOffOrSigningOutForgetsThisAccountsKeyAndFloorsAndStopsPushing() async {
+@MainActor @Test func turningItOffOrSigningOutForgetsThisAccountsKeyKeepsItsFloorsAndStopsPushing() async throws {
     let relay = Relay(), keys = MemoryAccountKeyStore(), prefs = freshPrefs(), timers = Timers(), order = SessionOrder()
     let roam = device(order, keys: keys, prefs: prefs, timers: timers)
-    await roam.setEnabled(true)
+    try await roam.setEnabled(true)
     await roam.connected(records: relay, relayAccount: account)
     #expect(roam.state == .synced && prefs.string(forKey: "agent-bridge.order-roam:\"12345\"") == "on")
     let kept = await keys.values
-    #expect(Set(kept.keys) == ["order-roam.keyring.12345", "order-roam.floors.12345"])
-    let floors = kept["order-roam.floors.12345"].map { String(decoding: $0, as: UTF8.self) } ?? ""
+    let epoch = RelayWire.hex(Data((kept["order-roam.keyring.12345"] ?? Data()).prefix(16)))
+    let floorsName = "order-roam.floors.12345." + epoch
+    #expect(OrderRoaming.floorsName(account, epoch: epoch) == floorsName)
+    #expect(Set(kept.keys) == ["order-roam.keyring.12345", floorsName])
+    let floors = kept[floorsName].map { String(decoding: $0, as: UTF8.self) } ?? ""
     #expect(floors.contains("\"next\":\""), "the PWA's floors, counters as text")
     #expect(device(SessionOrder(), keys: keys, prefs: prefs, timers: Timers()).enabled, "kept for the next start")
 
-    await roam.setEnabled(false)
+    try await roam.setEnabled(false)
     #expect(roam.state == .off && prefs.string(forKey: OrderRoaming.switchKey(account)) == "off")
-    #expect(await keys.values.isEmpty)
+    #expect(await Set(keys.values.keys) == [floorsName], "floors never decrease, so forgetting keeps them")
     #expect(order.place(key("c"), near: key("a")))
     #expect(timers.queue.isEmpty)
     let before = await relay.traffic
     await roam.tick()
     #expect(await relay.traffic == before)
 
-    await roam.setEnabled(true)
+    try await roam.setEnabled(true)
     #expect(roam.state == .synced, "switched back on while connected, it starts again")
-    await roam.signedOut()
-    #expect(await keys.values.isEmpty)
+    try await roam.signedOut()
+    #expect(await Set(keys.values.keys) == [floorsName])
     #expect(order.place(key("a"), near: key("c")))
     #expect(timers.queue.isEmpty)
 }
@@ -257,16 +260,16 @@ private func peer(_ relay: Relay) async -> (order: SessionOrder, roam: OrderRoam
     let prefs = freshPrefs(), keys = MemoryAccountKeyStore(), relayA = Relay(), relayB = Relay()
     let aOrder = SessionOrder()
     let a = device(aOrder, keys: keys, prefs: prefs, timers: Timers())
-    await a.setEnabled(true)
+    try await a.setEnabled(true)
     await a.connected(records: relayA, relayAccount: account)
     try aOrder.setGroup(key("b"), aOrder.createGroup("Private"))
-    await a.signedOut()
+    try await a.signedOut()
     let uploaded = await relayA.traffic
 
     let bOrder = SessionOrder(), bTimers = Timers()
     let b = device(bOrder, account: "67890", keys: keys, prefs: prefs, timers: bTimers)
     #expect(!b.enabled, "the first account's switch is its own")
-    await b.setEnabled(true)
+    try await b.setEnabled(true)
     await b.connected(records: relayA, relayAccount: account)
     #expect(await relayA.traffic == uploaded, "another account's relay never carries this order")
     await b.connected(records: relayB, relayAccount: "67890")
@@ -278,25 +281,25 @@ private func peer(_ relay: Relay) async -> (order: SessionOrder, roam: OrderRoam
     #expect(device(SessionOrder(), keys: keys, prefs: prefs, timers: Timers()).enabled, "its own switch, still on")
 }
 
-@MainActor @Test func anOrderKeptUnderNoAccountNeverRoams() async {
+@MainActor @Test func anOrderKeptUnderNoAccountNeverRoams() async throws {
     let relay = Relay()
     let roam = device(SessionOrder(), account: nil, prefs: freshPrefs(), timers: Timers())
-    await roam.setEnabled(true)
+    try await roam.setEnabled(true)
     await roam.connected(records: relay, relayAccount: account)
     #expect(!roam.enabled && roam.state == .off)
     #expect(await relay.traffic == 0)
 }
 
-@MainActor @Test func aReadyDevicesPeriodicPullAlsoServesKeywrapsToDevicesThatAskedSince() async {
+@MainActor @Test func aReadyDevicesPeriodicPullAlsoServesKeywrapsToDevicesThatAskedSince() async throws {
     let relay = Relay()
-    let one = await peer(relay), two = await peer(relay)
+    let one = try await peer(relay), two = try await peer(relay)
     #expect(two.roam.state == .waiting)
     let wraps = await relay.count("keywrap")
     await one.roam.tick()
     #expect(await relay.count("keywrap") == wraps + 1)
 }
 
-@MainActor @Test func turnedOffDuringItsFirstManifestReadAStartPublishesNothingAndKeepsNoKey() async {
+@MainActor @Test func turnedOffDuringItsFirstManifestReadAStartPublishesNothingAndKeepsNoKey() async throws {
     let relay = Relay(), keys = MemoryAccountKeyStore(), prefs = freshPrefs()
     prefs.set("on", forKey: OrderRoaming.switchKey(account))
     let roam = device(SessionOrder(), keys: keys, prefs: prefs, timers: Timers())
@@ -305,7 +308,7 @@ private func peer(_ relay: Relay) async -> (order: SessionOrder, roam: OrderRoam
     while await !relay.isHolding() {
         await Task.yield()
     }
-    await roam.setEnabled(false)
+    try await roam.setEnabled(false)
     await relay.answer()
     await started.value
     #expect(await relay.puts == 0)
@@ -314,10 +317,10 @@ private func peer(_ relay: Relay) async -> (order: SessionOrder, roam: OrderRoam
 
 @MainActor @Test func keptFloorsRefuseAReplayedOlderRecordAfterARestart() async throws {
     let relay = Relay()
-    let one = await peer(relay)
+    let one = try await peer(relay)
     let keys = MemoryAccountKeyStore(), prefs = freshPrefs(), identity = NoiseKeyPair(), order = SessionOrder()
     let two = device(order, keys: keys, prefs: prefs, timers: Timers(), identity: identity)
-    await two.setEnabled(true)
+    try await two.setEnabled(true)
     await two.connected(records: relay, relayAccount: account)
     await one.roam.tick()
     await two.tick()
@@ -334,11 +337,11 @@ private func peer(_ relay: Relay) async -> (order: SessionOrder, roam: OrderRoam
     #expect(again.state == .notFullySynced, "the floors outlived the restart")
 }
 
-@MainActor @Test func aRelayAskingForDeviceApprovalWaitsWritesNothingKeepsTheSwitchOnAndTheNextTickAsksAgain() async {
+@MainActor @Test func aRelayAskingForDeviceApprovalWaitsWritesNothingKeepsTheSwitchOnAndTheNextTickAsksAgain() async throws {
     let relay = Relay(), keys = MemoryAccountKeyStore(), prefs = freshPrefs(), timers = Timers(), order = SessionOrder()
     await relay.refuse(gets: "needs-device-approval", puts: "needs-device-approval")
     let roam = device(order, keys: keys, prefs: prefs, timers: timers)
-    await roam.setEnabled(true)
+    try await roam.setEnabled(true)
     await roam.connected(records: relay, relayAccount: account)
     #expect(roam.state == .waiting && roam.line == "Waiting for another of your devices")
     #expect(await relay.puts == 0, "never writes after the reply")
@@ -363,12 +366,12 @@ private func peer(_ relay: Relay) async -> (order: SessionOrder, roam: OrderRoam
     #expect(await relay.orderVersion() == version)
 }
 
-@MainActor @Test func anUnavailableOrTimedOutRelayIsNotFullySyncedAndTheSwitchStaysOn() async {
+@MainActor @Test func anUnavailableOrTimedOutRelayIsNotFullySyncedAndTheSwitchStaysOn() async throws {
     for timesOut in [false, true] {
         let relay = Relay(), keys = MemoryAccountKeyStore(), prefs = freshPrefs()
         if timesOut { await relay.timeOut() } else { await relay.refuse(gets: "unavailable", puts: "unavailable") }
         let roam = device(SessionOrder(), keys: keys, prefs: prefs, timers: Timers())
-        await roam.setEnabled(true)
+        try await roam.setEnabled(true)
         await roam.connected(records: relay, relayAccount: account)
         #expect(roam.state == .unavailable && roam.line == "Not fully synced")
         #expect(roam.enabled && prefs.string(forKey: OrderRoaming.switchKey(account)) == "on")
@@ -377,4 +380,77 @@ private func peer(_ relay: Relay) async -> (order: SessionOrder, roam: OrderRoam
         await roam.tick()
         #expect(await relay.traffic > before, "the next pull tries again")
     }
+}
+
+/// A key store in memory whose floors reads, or whose deletes, fail on request.
+private actor FailingKeys: AccountKeyStore {
+    let inner = MemoryAccountKeyStore()
+    private var failingFloors = false
+    private var failingDeletes = false
+
+    struct Locked: Error {}
+
+    func fail(floors: Bool, deletes: Bool) {
+        (failingFloors, failingDeletes) = (floors, deletes)
+    }
+
+    func get(_ name: String) async throws -> Data? {
+        if failingFloors, name.hasPrefix("order-roam.floors.") { throw Locked() }
+        return await inner.get(name)
+    }
+
+    func put(_ value: Data, name: String) async throws {
+        await inner.put(value, name: name)
+    }
+
+    func delete(_ name: String) async throws {
+        if failingDeletes { throw Locked() }
+        await inner.delete(name)
+    }
+}
+
+/// account-key.md §3.1: uncertain counter state fences the writer; it never restarts its floors at zero.
+@MainActor @Test func unreadableOrCorruptKeptFloorsFenceTheWriterRatherThanStartingFresh() async throws {
+    let relay = Relay(), keys = FailingKeys()
+    let roam = device(SessionOrder(), keys: keys, prefs: freshPrefs(), timers: Timers())
+    try await roam.setEnabled(true)
+    await roam.connected(records: relay, relayAccount: account)
+    #expect(roam.state == .synced)
+    roam.disconnected()
+
+    await keys.fail(floors: true, deletes: false)
+    await roam.connected(records: relay, relayAccount: account)
+    #expect(roam.state == .unavailable, "a floors read that fails starts no writer")
+    roam.disconnected()
+
+    await keys.fail(floors: false, deletes: false)
+    let names = await keys.inner.values.keys
+    let name = try #require(names.first(where: { $0.hasPrefix("order-roam.floors.") }))
+    await keys.inner.put(Data("{}".utf8), name: name)
+    await roam.connected(records: relay, relayAccount: account)
+    #expect(roam.state == .unavailable, "nor does floors that do not parse")
+    #expect(await keys.inner.values[name] == Data("{}".utf8), "and they are not reset")
+}
+
+@MainActor @Test func aKeyThatCannotBeForgottenFailsTurningOffAndSigningOut() async throws {
+    let relay = Relay(), keys = FailingKeys()
+    let roam = device(SessionOrder(), keys: keys, prefs: freshPrefs(), timers: Timers())
+    try await roam.setEnabled(true)
+    await roam.connected(records: relay, relayAccount: account)
+    await keys.fail(floors: false, deletes: true)
+    var offFailed = false
+    do {
+        try await roam.setEnabled(false)
+    } catch {
+        offFailed = true
+    }
+    #expect(offFailed && roam.state == .off)
+    var signOutFailed = false
+    do {
+        try await roam.signedOut()
+    } catch {
+        signOutFailed = true
+    }
+    #expect(signOutFailed)
+    #expect(await keys.inner.values["order-roam.keyring.12345"] != nil)
 }
