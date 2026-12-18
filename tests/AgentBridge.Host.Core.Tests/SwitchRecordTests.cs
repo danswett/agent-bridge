@@ -45,6 +45,8 @@ public sealed class SwitchRecordTests : IDisposable
         await LeftAsync();
         After(1.9);
         var back = Host("new");
+        var told = 0;
+        back.Changed = () => told++;
         Assert.Null(back.Last);
         After(2.1);
         back.Mark(SwitchRecord.Pipe);
@@ -57,9 +59,11 @@ public sealed class SwitchRecordTests : IDisposable
         back.Keeper(first);
         back.Keeper(first);
         Assert.DoesNotContain(logged, l => l.StartsWith("switch: host away", StringComparison.Ordinal));
+        Assert.False(back.Done);
         After(1.1);
         back.Keeper(second);
         await back.Flushed;
+        Assert.Equal((true, 3), (back.Done, told));   // whoever shows the status is told behind the write: back, relay, final
 
         var line = $"switch: host away 7.4 s (ask->stop 0.2; stop->exit 0.8, exit->start 1.9, start->pipe 2.1, pipe->stores 2.6; relay +3.0; keepers 2/2 by +4.1; sessions 5/5) 0.1.1 -> 0.1.2 cause=update by=app layout=slot arch={Arch}";
         Assert.Equal(line, Assert.Single(logged, l => l.StartsWith("switch: host away", StringComparison.Ordinal)));

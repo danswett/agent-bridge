@@ -52,6 +52,10 @@ public sealed class HostSwitch
 
     // The last switch as far as it has got, once this host can receive again; null before, and for a host that never did.
     public SwitchEntry? Last { get { lock (gate) { return arrival.Has(Stores) ? arrival : null; } } }
+    // The line is written: nothing more is added to the switch.
+    public bool Done { get { lock (gate) { return complete && arrival.Has(Stores); } } }
+    // Told, behind the write, when Last reads differently for whoever shows it: back, the relay connected, done.
+    public Action? Changed { get; set; }
     // Every write asked for so far has been tried.
     public Task Flushed { get { lock (gate) { return tail; } } }
 
@@ -63,6 +67,7 @@ public sealed class HostSwitch
         Say(phase, arrival.Marks[phase]);
         if (phase == Stores) { _ = CloseWindowAsync(); }
         Save(arrival);
+        if (arrival.Has(Stores)) { Queue(() => Changed?.Invoke()); }
         CompleteIfBack();
     });
 
@@ -97,6 +102,7 @@ public sealed class HostSwitch
         var done = arrival = arrival with { Keepers = keepers.Count };
         log(Summarize(done).Line);
         Queue(() => { Write(path, done); Append(path, done); });
+        Queue(() => Changed?.Invoke());
     }
 
     // Someone asked this host to leave: an update, a restart, a heal, a stop. Asked again, the last one counts.
