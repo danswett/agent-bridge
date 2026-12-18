@@ -2167,7 +2167,7 @@ A native GitHub stack lands by its top only (owner, Dec 17, 2026: "by top only, 
 - **Cost.** One stacks read before and one after, and for each layer one light and one full read plus a compare, per
   judgement of a top; a layer read at a head is not read again in the same run. A scoped run about a pull request into `main`
   makes one stacks read, to learn whether it is a stack's lowest layer.
-- **The sweep.** It reads `stacks?per_page=100&page=K` (to the first short page, at most 10; a page that repeats the one
+- **The sweep.** It reads `stacks?per_page=100&page=K`, closed stacks included (50 listed, 19 open on Dec 18; only open ones on `main` count), to the first EMPTY page (a short page may be the server's cap), at most 10; a page that repeats the one
   before means the listing can't be trusted, a stack fault) and judges every top. It also lists every open pull
   request not into `main` (one light query per hundred) and judges each one the status poster left a success on: a former
   top, or any of them when the stacks can't be read, fails in place of that success (`Stack: #N is now the top...`,

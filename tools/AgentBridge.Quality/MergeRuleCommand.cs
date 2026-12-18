@@ -2090,7 +2090,7 @@ static partial class MergeRuleCommand
                         foreach (var (member, _, _) in read.Layers) session.Stacks.TryAdd(member, read);
                         tops[top] = read.Layers[^1].Sha;
                     }
-                if (doc.RootElement.GetArrayLength() < 100) break;
+                if (doc.RootElement.GetArrayLength() == 0) break;
             }
         }
         catch (Exception e) when (e is not OperationCanceledException)

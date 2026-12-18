@@ -13,7 +13,6 @@ public partial class MergeRuleTests
     static string Standing(string head = Head, int number = 43, string @base = "layer-2") =>
         Into(GraphQLPullRequest(head, number: number, mergeRule: ("success", $"Stack {Chain}: Independent review on file; every check passed")), @base);
     static string Grown() => Stacks().Replace("]}]", ",{\"number\":44,\"state\":\"open\",\"merged_at\":null,\"head\":{\"ref\":\"layer-4\",\"sha\":\"" + Above + "\"}}]}]", StringComparison.Ordinal);
-    // The listing's first page, and a pull request's own stack; every later page is empty.
     static string? Paged(string path, string stacks) => !path.Contains("/stacks", StringComparison.Ordinal) ? null
         : path.Contains("pull_request=", StringComparison.Ordinal) || path.EndsWith("&page=1", StringComparison.Ordinal) ? stacks : "[]";
 
@@ -30,7 +29,7 @@ public partial class MergeRuleTests
         Assert.Equal(on, posted.Any(p => p.StartsWith($"{Head} success merge-rule Stack {Chain}: ", StringComparison.Ordinal)));
         Assert.Contains(posted, p => p.StartsWith($"{Older} success merge-rule ", StringComparison.Ordinal));
         Assert.DoesNotContain(posted, p => p.StartsWith(Mid, StringComparison.Ordinal));
-        Assert.Equal(on ? 1 : 0, github.RestPaths.Count(p => p.Contains("/stacks?per_page=100&page=", StringComparison.Ordinal))); // one short page is the whole listing
+        Assert.Equal(on ? 2 : 0, github.RestPaths.Count(p => p.Contains("/stacks?per_page=100&page=", StringComparison.Ordinal))); // only an empty page ends the listing: the server may cap a page under 100
     }
 
     [Theory]
@@ -68,15 +67,13 @@ public partial class MergeRuleTests
             var output = new StringWriter();
             Assert.Equal(0, MergeRuleCommand.Run(["--all", "--coalesce", "--force-sweep", "--config", config, "--post"], output, github, OnMain, variable: StackTopsOn));
             Assert.True(github.Checkpoints.Count > 0 && github.Checkpoints[^1].State == "success", output.ToString());
-            // The pull request into main keeps its verdict, exactly as with the rule off.
             Assert.Contains(github.Posted, p => p.StartsWith($"{Older} success merge-rule ", StringComparison.Ordinal));
             Assert.DoesNotContain("The open list stopped partway", output.ToString(), StringComparison.Ordinal);
             Assert.InRange(github.RestPaths.Count(p => p.Contains("/stacks?per_page", StringComparison.Ordinal)), 1, 10);
             if (failure == "a layer unreadable") { Assert.Contains(github.Posted, p => p.StartsWith($"{Head} error merge-rule Stack layer #42: Couldn't read #42", StringComparison.Ordinal)); return; }
             if (listing)
             {
-                // The tops the stacks name are still judged; a former top's success waits for a sweep that can list them.
-                Assert.Contains("::warning::merge-rule: couldn't list the pull requests off main", output.ToString(), StringComparison.Ordinal);
+                        Assert.Contains("::warning::merge-rule: couldn't list the pull requests off main", output.ToString(), StringComparison.Ordinal);
                 Assert.Contains(github.Posted, p => p.StartsWith($"{Head} success merge-rule Stack {Chain}: ", StringComparison.Ordinal));
                 return;
             }
@@ -214,7 +211,7 @@ public partial class MergeRuleTests
             var members = Enumerable.Range(0, depth).Select(k => (Number: next++, Ref: $"s{s}-l{k}")).ToList();
             foreach (var (m, k) in members.Select((m, k) => (m, k)))
                 prs[m.Number] = Into(GraphQLPullRequest(m.Number.ToString("x40"), number: m.Number), k == 0 ? "main" : members[k - 1].Ref);
-            stacks.Add(new { number = 9000 + s, @base = new { @ref = "main" }, open = true,
+            stacks.Add(new { id = 5400000 + s, number = 9000 + s, node_id = "PRS_x", url = "https://api.github.com/x", @base = new { @ref = "main" }, open = true, created_at = "2026-12-17T23:40:22Z",
                 pull_requests = members.Select(m => new { number = m.Number, state = "open", merged_at = (string?)null, head = new { @ref = m.Ref, sha = m.Number.ToString("x40") } }).ToArray() });
         }
         Assert.Equal(144, prs.Count);
@@ -228,6 +225,6 @@ public partial class MergeRuleTests
         // layer more often than that fails here.
         Assert.InRange(github.Queries.Count, 450, 570);
         Assert.InRange(github.RestPaths.Count, 280, 350);
-        Assert.Equal(1 + 3 * 19, github.RestPaths.Count(p => p.Contains("/stacks", StringComparison.Ordinal))); // the listing's one short page; each top's stack read again after each of its three judgements; none for a pull request into main
+        Assert.Equal(2 + 3 * 19, github.RestPaths.Count(p => p.Contains("/stacks", StringComparison.Ordinal))); // the listing's page and the empty one after it; each top's stack read again after each of its three judgements; none for a pull request into main
     }
 }
