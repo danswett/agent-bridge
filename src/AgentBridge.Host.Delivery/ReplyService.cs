@@ -1056,7 +1056,7 @@ public sealed partial class ReplyService : ISessionReplier
             try { screen = await injector.ReadScreenAsync(pid); }
             catch (Exception e) { return Done(Failed(AnswerOutcome.Refused, $"could not read the screen of {name} {Short(session.Id)} for a reply", e)); }
             if (screen.Rows is not { } rows) { return Done(Refused(DeliveryReasons.Of(screen.Problem ?? "the host could not read the session's screen; reply at the machine"))); }
-            var box = Find(agent, rows);
+            var box = Find(agent, rows, cursor: screen.Cursor);
             if (box is null)
             {
                 return Done(Refused($"{name}'s input box is not on its screen, so it may be asking something at the machine; answer it there, or reply at the machine") with { Refusal = ReplyRefusal.Asking });
@@ -1081,7 +1081,7 @@ public sealed partial class ReplyService : ISessionReplier
                 return Done(Refused($"{name}'s input box at the machine holds a command that a reply would run; send or clear it there first"));
             }
             // m125: words already in Claude's unlabeled box (a draft, or a delivery's leftover) go with the reply as one prompt.
-            before = agent == AgentKind.Claude && handoff is null && !box.Empty ? box.Content : null;
+            before = agent == AgentKind.Claude && handoff is null && !box.Empty && box.Content.Length > 0 ? box.Content : null;
             // The agent only appends, and a line still being written at this point is not a
             // prompt typed now: reading from here, it does not parse.
             from = Jsonl.Length(transcript);
@@ -1092,7 +1092,7 @@ public sealed partial class ReplyService : ISessionReplier
                 if (Fence() is { } changed) { return Done(Stale(changed)); }
                 // #5301 review: the screen is held to the handoff's checks before anything is reserved, so a turn or dialog still drawn leaves the items queued.
                 var pinned = box.ForHandoff(agent, rows, requireIdle);
-                if (pinned.Checks!.Any(c => !c.Passes(rows)))
+                if (pinned.Checks!.Any(c => !c.Passes(rows, screen.Cursor)))
                 { return Done(Refused($"{name}'s screen still shows a turn or a dialog, so nothing was reserved or typed") with { Refusal = ReplyRefusal.Busy }); }
                 // #6158: read geometry trims the batch and gates the summary; unlike Copilot's, a false never refuses the head.
                 limitHandoff?.Invoke(box.Fit(agent, rows));
@@ -1166,25 +1166,27 @@ public sealed partial class ReplyService : ISessionReplier
 
         if (handoff is null && !queueSubmit) { await SubmitAsync(session.Id, agent, pid, transcript, from, plan, timeline, stillCurrent is null ? null : Fence, before); }
         Seen? watched = null;
+        // A lane send (its words carry the lane's unique header) is also taken when Claude recorded it ahead of words typed after it.
+        var ahead = handoff is not null && agent == AgentKind.Claude;
         return Typing(agent, () =>
             {
                 var since = Prompts(agent, transcript, from);
                 // As for Copilot: anything the late watch sees past `from`, or cannot read, relinquishes the recovery Enter.
                 if (!since.Readable || since.ScannedTo > from || since.Prompts.Count > 0) { watched?.Advance(); }
                 watched?.Observe();
-                return FirstOf(since.Prompts, p => plan.Says(p) || before is not null && plan.SaysAfter(p, before), p => p.At);
+                return FirstOf(since.Prompts, p => plan.Says(p) || before is not null && plan.SaysAfter(p, before) || ahead && plan.SaysBefore(p), p => p.At);
             },
             async seen =>
             {
                 if (handoff is not null) { (watched, seen.Unchanged) = (seen, () => Unchanged(hook: false)); }
-                var confirmed = await ConfirmAgentAsync(agent, transcript, from, plan, timeline, seen, before);
+                var confirmed = await ConfirmAgentAsync(agent, transcript, from, plan, timeline, seen, before, ahead);
                 // MSGREL-4B: the whole handoff was typed and Enter went, but nothing was recorded since `from` (#5977 for Claude and Codex).
                 return handoff is null || stillCurrent is null || requestId is null || result.Status != InjectionStatus.Typed
                     || (result.SubmitWritten ?? result.EnterWritten) == false || confirmed.Outcome != AnswerOutcome.Unconfirmed
                     || seen.Ended || seen.Advanced
                     || source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle, Question: null } || !Unchanged(hook: true) ? confirmed
                     : confirmed with { ResumeHandoff = AgentResumeHandoff(session, requestId, plan.Composed, Fence, () => Unchanged(hook: true) && !seen.Advanced,
-                        () => ConfirmAgentAsync(agent, transcript, from, plan, timeline, new Seen(agent, () => default))) };
+                        () => ConfirmAgentAsync(agent, transcript, from, plan, timeline, new Seen(agent, () => default), ahead: ahead)) };
             });
 
         // Measured on the stream it validated, so an append between the two cannot pass; any read error fails closed.
@@ -1226,7 +1228,7 @@ public sealed partial class ReplyService : ISessionReplier
         }
     }
 
-    static Composer? Find(AgentKind agent, IReadOnlyList<string> rows, int? maxRows = null, string? reserved = null) => agent == AgentKind.Claude ? ClaudeComposer.Find(rows, maxRows, reserved) : CodexComposer.Find(rows, maxRows, reserved);
+    static Composer? Find(AgentKind agent, IReadOnlyList<string> rows, int? maxRows = null, string? reserved = null, ScreenCell? cursor = null) => agent == AgentKind.Claude ? ClaudeComposer.Find(rows, maxRows, reserved, cursor) : CodexComposer.Find(rows, maxRows, reserved);
 
     // Presses Enter again while the reply is still sitting in the input box unrecorded. A box
     // still empty, or showing only the start of the reply, may not have taken all of it in yet
@@ -1301,7 +1303,7 @@ public sealed partial class ReplyService : ISessionReplier
 
     // Watches the agent's record for the prompt that is this reply, and the files it took in.
     // Claude records a reply it queues at once, but reads its files only when it takes it.
-    async Task<ReplyResult> ConfirmAgentAsync(AgentKind agent, string transcript, long from, AgentReply plan, DeliveryTimeline timeline, Seen seen, string? before = null)
+    async Task<ReplyResult> ConfirmAgentAsync(AgentKind agent, string transcript, long from, AgentReply plan, DeliveryTimeline timeline, Seen seen, string? before = null, bool ahead = false)
     {
         var name = agent == AgentKind.Claude ? "Claude" : "Codex";
         var started = options.Time.GetTimestamp();
@@ -1320,10 +1322,13 @@ public sealed partial class ReplyService : ISessionReplier
                 if (mine is null)
                 {
                     var merged = !plan.Says(prompt);
-                    if (merged && (before is null || !plan.SaysAfter(prompt, before))) { other = true; continue; }
-                    if (!TakePrompt(transcript, prompt.Offset)) { continue; }
+                    // Ahead of words typed after it: the prompt is the later reply's to claim (m125), so this send does not take it.
+                    var first = merged && ahead && plan.SaysBefore(prompt) && (before is null || !plan.SaysAfter(prompt, before));
+                    if (merged && !first && (before is null || !plan.SaysAfter(prompt, before))) { other = true; continue; }
+                    if (!first && !TakePrompt(transcript, prompt.Offset)) { continue; }
                     mine = prompt.Offset;
-                    if (merged) { log($"{name} recorded a reply as one prompt with the words its input box already held before it"); }
+                    if (first) { log($"{name} recorded a reply as the start of one prompt with words typed after it"); }
+                    else if (merged) { log($"{name} recorded a reply as one prompt with the words its input box already held before it"); }
                     seen.At ??= timeline.Elapsed();
                     timeline.Recorded(prompt.At);
                 }
