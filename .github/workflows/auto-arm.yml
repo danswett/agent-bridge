@@ -13,7 +13,9 @@ name: Auto arm
 # Safe as a pull_request_target and workflow_run workflow for merge-rule.yml's reasons: it checks
 # out and builds main only, and reads the pull request only through the API, as data. It arms with
 # the App's token so the squash's push to main starts main's CI (GITHUB_TOKEN's events don't).
-#  - pull_request_target: the pull request changed; arm or disarm it.
+#  - pull_request_target: an armed pull request changed; disarm it if it no longer passes. An unarmed one starts no job
+#    (CI congestion P0, Dec 18): it can only arm on merge-rule green for its head, and every one of these events starts
+#    a Merge rule run whose completion sweeps here, so a per-pull-request build would only repeat that sweep.
 #  - workflow_run of Merge rule: a verdict may have turned green; sweep.
 #  - schedule, and workflow_dispatch without a number: sweep every open pull request into main.
 
@@ -42,6 +44,7 @@ jobs:
     if: >-
       vars.AUTO_ARM_ENABLED == 'true' && !(vars.MERGE_STEP == 'on')
       && (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository)
+      && (github.event_name != 'pull_request_target' || github.event.pull_request.auto_merge != null)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # The environment for the power to merge (merge-rule.yml's merge job names it too, and nothing else): the automation

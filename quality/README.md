@@ -897,7 +897,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      passed (success, skipped or neutral), since `apple.yml`, `codeql.yml`, `relay.yml`,
      `dependencies.yml`, `workflow-lint.yml` and `perf.yml` sit outside `quality-gate`, each
      workflow counting by its latest run on the head (a run that finished cancelled never hides an older run of it that
-     didn't, Dec 15; with every run cancelled, the newest counts); and, when a changed path is in
+     didn't, Dec 15; with every run cancelled, the newest counts; Copilot's own `copilot-pull-request-reviewer` run, a
+     `dynamic` run only GitHub starts, is not a check, owner ruling Dec 18, so its hosted queue never holds a verdict); and, when a changed path is in
      `sensitive_paths` (or is one GitHub couldn't decode, or holds a control character), or the
      title starts with `Security` or the `security` label is on, an `independent-review` status
      on the head whose latest from a listed poster is success. The files are those of the exact
@@ -2215,7 +2216,9 @@ A sensitive change over 400 still arms, with a warning. The
 native-clients lint red is merge-rule's checks' concern, not this command's. It arms nothing itself.
 
 `.github/workflows/auto-arm.yml` ("Auto arm") arms on that verdict. On a pull request's event
-(opened, reopened, ready, pushed, labelled, unlabelled, back to draft) it judges that pull request;
+(opened, reopened, ready, pushed, labelled, unlabelled, back to draft) it judges that pull request
+only if it is armed, to disarm it promptly (CI congestion P0, Dec 18: an unarmed one starts no job, since it
+can arm only on merge-rule green and each of those events starts a Merge rule run, which sweeps here);
 after each Merge rule run, every 30 minutes and on a dispatch without a number it sweeps the open
 same-repository pull requests into main (every page) that are armed or ready with merge-rule green. Per pull
 request it reads one GraphQL snapshot (`quality/auto-arm-snapshot.graphql`, plus REST's

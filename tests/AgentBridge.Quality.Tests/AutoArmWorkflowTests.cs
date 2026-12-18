@@ -140,6 +140,11 @@ public class AutoArmWorkflowTests
         Assert.Equal(["converted_to_draft", "labeled", "opened", "ready_for_review", "reopened", "synchronize", "unlabeled"],
             ((YamlSequenceNode)on["pull_request_target"]["types"]).Children.Select(t => t.ToString()).Order(StringComparer.Ordinal));
         Assert.Equal(["Merge rule"], ((YamlSequenceNode)on["workflow_run"]["workflows"]).Children.Select(t => t.ToString()));
+        // An unarmed pull request's event takes no runner: the Merge rule run the same event starts sweeps here on completion.
+        Assert.Contains("(github.event_name != 'pull_request_target' || github.event.pull_request.auto_merge != null)",
+            Scalar(Jobs["arm"], "if"), StringComparison.Ordinal);
+        var mergeRuleTypes = ((YamlSequenceNode)((YamlMappingNode)Load("merge-rule.yml")["on"])["pull_request_target"]["types"]).Children.Select(t => t.ToString());
+        Assert.All(((YamlSequenceNode)on["pull_request_target"]["types"]).Children, t => Assert.Contains(t.ToString(), mergeRuleTypes));
         Assert.Equal(["pull_request_target", "schedule", "workflow_dispatch", "workflow_run"], on.Children.Keys.Select(k => k.ToString()).Order(StringComparer.Ordinal));
         // Auto arm waits on merge-rule, so merge-rule leaves out its runs from main's copy, by file.
         Assert.Contains(".github/workflows/auto-arm.yml", MergeRuleConfig.Load(Path.Combine(Root, "quality", "merge-rule.yml")).IgnoreWorkflowPaths);
