@@ -112,7 +112,7 @@ public interface IAgentStarter
 // starts nothing (Unavailable) rather than putting an administrator's agent, or one nobody
 // can see, on the machine.
 [SupportedOSPlatform("windows")]
-public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? caps = null) : IAgentStarter
+public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? caps = null, Action<string>? log = null) : IAgentStarter
 {
     public string? Unavailable()
     {
@@ -127,14 +127,24 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
         return null;
     }
 
-    public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "AgentBridge.SessionConsole.00000000000000000000000000000000", hidden, out problem, caps)?.Console.CommandLine;
+    // Measured with the runtime copy's path, which a start uses; an uncapped one, the installation's when no copy can be described.
+    public string? CommandLine(StartSpec spec, out string? problem)
+    {
+        Func<string>? runtime = null;
+        if (caps is null)
+        {
+            try { var copy = ConsoleStartup.Runtime(() => SessionConsoleImage.Executable); runtime = () => copy; }
+            catch (SessionConsoleUnavailableException) { }
+        }
+        return ConsoleStartup.Command(spec, "AgentBridge.SessionConsole.00000000000000000000000000000000", hidden, out problem, caps, runtime)?.Console.CommandLine;
+    }
 
     public Started Start(StartSpec spec) => StartAsync(spec, _ => { }).GetAwaiter().GetResult();
 
     public async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
     {
         // Capped sessions refuse without the copy; others fall back to the installation, which then blocks app updates.
-        using var image = caps is null ? SessionConsoleImage.TryPrepare("session console", Console.Error.WriteLine)
+        using var image = caps is null ? SessionConsoleImage.TryPrepare("session console", log ?? Console.Error.WriteLine)
             : ConsoleStartup.Runtime(SessionConsoleImage.Prepare);
         using var pipe = SessionConsole.Server(out var name);
         var plan = ConsoleStartup.PreparedCommand(spec, name, hidden, out var problem, caps, image)
