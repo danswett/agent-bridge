@@ -174,4 +174,50 @@ public sealed class OrderRoamingTests
         Assert.Equal(OrderTransportStatus.Error, (await t.Put(8, [1])).Status);
         Assert.Equal(new RecordResult("transport", 0, null), await new RelayAccountRecords(() => null).GetAsync("order", "p1"));
     }
+
+    [Fact]
+    public async Task A_device_key_that_cannot_be_exported_still_opens_the_keyring()
+    {
+        var a = new Device(time);
+        Assert.Equal(AccountKeyringState.Ready, (await a.Keyring(records)).State);
+        // As DeviceKeys gives a TPM key: its public point and ECDH, never its private half.
+        using var held = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        var p = held.ExportParameters(false);
+        byte[] point = [4, .. p.Q.X!, .. p.Q.Y!];
+        using var key = AgentBridge.Transport.P256KeyPair.FromAgreement(point, peer => AccountKey.Agree(held, peer));
+        Assert.False(key.IsExportable);
+        var identity = OrderRoaming.IdentityOf(Codec.Hex(SHA256.HashData(point).AsSpan(0, 16)), key);
+        var b = new OrderRoaming(new SessionOrder(null), time, () => true, () => { }, kept: new MemoryKeyValueStore());
+        b.SetEnabled(true);
+        b.Connected(records, identity, Account);
+        await Until(() => b.State == OrderRoamState.Waiting);
+        await a.Keyring(records);
+        b.Tick();
+        await Until(() => b.State == OrderRoamState.Synced);
+    }
+
+    [Fact]
+    public async Task The_kept_key_survives_a_restart_encrypted_and_goes_when_deleted()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-keyring-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            byte[] value = [.. Enumerable.Range(0, 48).Select(i => (byte)(i + 1))];
+            await new FileKeyValueStore(folder).PutAsync("account-key-p1:12345", value);
+            var again = new FileKeyValueStore(folder);
+            Assert.Equal(value, await again.GetAsync("account-key-p1:12345"));
+            Assert.Null(await again.GetAsync("account-key-p1:other"));
+            if (OperatingSystem.IsWindows())
+            {
+                var file = Assert.Single(Directory.GetFiles(folder));
+                Assert.DoesNotContain(Codec.Hex(value), Codec.Hex(File.ReadAllBytes(file)));
+                File.WriteAllBytes(file, [1, 2, 3]);
+                Assert.Null(await new FileKeyValueStore(folder).GetAsync("account-key-p1:12345"));
+            }
+            await again.PutAsync("account-key-p1:12345", value);
+            await again.DeleteAsync("account-key-p1:12345");
+            Assert.Null(await new FileKeyValueStore(folder).GetAsync("account-key-p1:12345"));
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
 }

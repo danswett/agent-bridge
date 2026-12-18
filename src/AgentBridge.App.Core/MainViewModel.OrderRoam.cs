@@ -6,12 +6,15 @@ public sealed partial class MainViewModel
 {
     OrderRoaming? roaming;
 
+    // Where the keyring keeps the epoch key across restarts; set before Roaming is first read. Null keeps it in memory.
+    public IKeyValueStore? RoamingKept { get; set; }
+
     public OrderRoaming Roaming
     {
         get
         {
             if (roaming is not null) { return roaming; }
-            var made = roaming = new OrderRoaming(Order, Time, () => !Held, () => Rearrange(), then => AfterEvents(then));
+            var made = roaming = new OrderRoaming(Order, Time, () => !Held, () => Rearrange(), then => AfterEvents(then), RoamingKept);
             if (Settings is { } s)
             {
                 made.SetEnabled(s.SyncOrder);

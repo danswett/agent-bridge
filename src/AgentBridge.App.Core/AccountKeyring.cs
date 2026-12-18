@@ -22,7 +22,11 @@ public interface IKeyValueStore
     Task DeleteAsync(string key);
 }
 
-public sealed record AccountKeyringIdentity(string DeviceId, ECDiffieHellman Key);
+// The device key as its public point and raw ECDH (P256KeyPair.Dh), so a key the TPM keeps serves as well.
+public sealed record AccountKeyringIdentity(string DeviceId, byte[] Point, Func<byte[], byte[]> Agree)
+{
+    public AccountKeyringIdentity(string deviceId, ECDiffieHellman key) : this(deviceId, AccountKey.PublicPoint(key), peer => AccountKey.Agree(key, peer)) { }
+}
 public sealed record AccountEpochKey(byte[] EpochKey, string Epoch);
 public enum AccountKeyringState { Ready, Waiting, Unavailable }
 public sealed record AccountKeyringPull(AccountKeyringState State, AccountEpochKey? Key = null, string? Reason = null);
@@ -89,7 +93,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
             or System.Text.Json.JsonException or DecoderFallbackException) { return null; }
     }
 
-    byte[] Point => AccountKey.PublicPoint(identity.Key);
+    byte[] Point => identity.Point;
     string Me => identity.DeviceId;
     static AccountKeyringPull Unavailable(string reason) => new(AccountKeyringState.Unavailable, Reason: reason);
     AccountKeyWrapContext Context(P1Manifest m, string recipient, string add, string hash) =>
@@ -134,7 +138,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         if (wrap.Error is not null || wrap.Body?.Length != 163) return null;
         try
         {
-            var epochKey = AccountKey.UnwrapEpochKey(identity.Key, Context(m, Me, AddHash(Point), hash),
+            var epochKey = AccountKey.UnwrapEpochKey(Point, identity.Agree, Context(m, Me, AddHash(Point), hash),
                 wrap.Body, Codec.FromBase64Url(m.Commitment, 32, "commitment"));
             await Keep(m.Epoch, epochKey);
             return new(epochKey, m.Epoch);
