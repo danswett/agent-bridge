@@ -79,7 +79,8 @@ public class CriticalReleaseTests
 
     static Dictionary<string, string> Green() => new()
     {
-        ["ci.yml/runs?head_sha="] = "success", ["full.yml/runs"] = "success", ["event=schedule"] = "success",
+        ["ci.yml/runs?head_sha="] = "success", ["full.yml/runs"] = "success", ["event=schedule"] = "9 success",
+        ["runs/9/jobs"] = "product (ubuntu-latest, 2/4)",
         ["/releases?"] = "v0.1.100", ["/commits/v0.1.100"] = new string('b', 40),
         ["event=workflow_dispatch"] = "101 completed success\n102 in_progress null\n103 completed success",
     };
@@ -101,7 +102,7 @@ public class CriticalReleaseTests
     [InlineData("ci.yml/runs?head_sha=", "none", "train", "R0 (ci.yml's push run) for")]
     [InlineData("full.yml/runs", "none", "train", "R1 (full.yml, Full")]
     [InlineData("full.yml/runs", "failure", "dev", "R1 (full.yml, Full")]
-    [InlineData("event=schedule", "failure", "train", "the latest daily whole ring is failure")]
+    [InlineData("event=schedule", "9 failure", "train", "the latest daily whole ring is failure")]
     [InlineData("/commits/v0.1.100", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "train", "is already released as v0.1.100")]
     [InlineData("/commits/v0.1.100", "", "dev", "v0.1.100's commit is '', not a commit")]
     [InlineData("event=workflow_dispatch", "101 completed success\n102 queued null\n103 completed success\n104 in_progress null", "dev", "4 dev or critical releases in the last 24 hours")]
@@ -112,6 +113,22 @@ public class CriticalReleaseTests
         if (answer is null) api.Remove(read); else api[read] = answer;
         var (code, output) = RunGuard("false", "", "refs/heads/main", release: release, api: api);
         Assert.True(code != 0, output);
+        Assert.Contains(says, output, StringComparison.Ordinal);
+    }
+
+    // The permanent win-arm64 waiver (#2454): Dec 15, one app-installer (win-arm64) failure in the daily ring held the train 20 hours.
+    [Theory]
+    [InlineData("app-installer (win-arm64)\nproduct (windows-11-arm)", true, "daily ring waived")]
+    [InlineData("app-installer (win-arm64)\nproduct (ubuntu-latest, 2/4)", false, "the latest daily whole ring is failure")]
+    [InlineData("", false, "the latest daily whole ring is failure")]
+    [InlineData(null, false, "couldn't read the daily ring's jobs")]
+    public void A_daily_ring_red_only_on_the_waived_arm64_legs_does_not_hold_a_release(string? failedJobs, bool passes, string says)
+    {
+        var api = Green();
+        api["event=schedule"] = "9 failure";
+        if (failedJobs is null) api.Remove("runs/9/jobs"); else api["runs/9/jobs"] = failedJobs;
+        var (code, output) = RunGuard("false", "", "refs/heads/main", release: "train", api: api);
+        Assert.True(passes == (code == 0), output);
         Assert.Contains(says, output, StringComparison.Ordinal);
     }
 
@@ -137,6 +154,63 @@ public class CriticalReleaseTests
         Assert.True(passes == (code == 0), output);
         Assert.Contains("runs/104/jobs", output, StringComparison.Ordinal);
         Assert.DoesNotContain("runs/101/jobs", output, StringComparison.Ordinal);
+    }
+
+    // One release at a time: the step after the guard, run for real. This run waited for the release dispatched before it (the
+    // workflow's concurrency group, ReleaseOneAtATimeTests), which may have shipped this commit meanwhile.
+    static (int Code, string Output) RunTurn(Dictionary<string, string> api, string version = "0.1.120") =>
+        RunStep("plan", "A release that waited its turn", api, ("RUN_ID", "42"), ("APP_VERSION", version));
+
+    static Dictionary<string, string> Out(string tag, bool thisCommit, string published) => new()
+    {
+        ["/releases?"] = tag, [$"/commits/{tag}"] = thisCommit ? Sha : new string('b', 40),
+        [$"/releases/tags/{tag}"] = published, ["actions/runs/42"] = "2026-12-17T10:18:20Z",
+    };
+
+    [Theory]
+    // Dec 17, runs 50029613304 and 50029815534: one commit dispatched twice a minute apart; the first published while the second waited.
+    [InlineData("v0.1.119", true, "2026-12-17T11:02:00Z", "0.1.120", "a second dispatch of the same commit")]
+    [InlineData("v0.1.119", true, "2026-12-17T10:18:20Z", "0.1.120", "a second dispatch of the same commit")]
+    // Dec 16, run 49925559263's re-run: a later dispatch's release is out, so this run's version could never publish.
+    [InlineData("v0.1.553", false, "2026-12-17T00:42:00Z", "0.1.525", "v0.1.553 is out and this run's v0.1.525 is older")]
+    [InlineData("v0.1.1000", true, "2026-12-17T00:42:00Z", "0.1.999", "v0.1.1000 is out and this run's v0.1.999 is older")]
+    public void A_release_that_waited_its_turn_stops_before_the_build_when_it_would_publish_nothing_new(string tag, bool thisCommit, string published, string version, string says)
+    {
+        var (code, output) = RunTurn(Out(tag, thisCommit, published), version);
+        Assert.True(code != 0, output);
+        Assert.Contains("::error title=one release at a time::", output, StringComparison.Ordinal);
+        // Every refusal also says how the other lost release looks (replaced while waiting) and what to do about it.
+        Assert.Contains("shows as cancelled with no jobs run was replaced while it waited by a later dispatch or a re-run: dispatch it again", output, StringComparison.Ordinal);
+        Assert.Contains(says, output, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("v0.1.119", false, "2026-12-17T11:02:00Z")] // another commit is the latest release: this one is new
+    [InlineData("v0.1.99", false, "2026-12-17T11:02:00Z")]  // versions compare as numbers: 99 is below 120
+    [InlineData("v0.1.119", true, "2026-12-17T09:00:00Z")]  // released before this dispatch: releasing it again was asked for (a critical repair)
+    [InlineData("v0.1.120", true, "2026-12-17T11:02:00Z")]  // this run's own version: a re-run of the run that published it, as before
+    [InlineData("", false, "")]                             // nothing released yet
+    public void A_release_that_waited_its_turn_goes_on_when_it_has_something_to_publish(string tag, bool thisCommit, string published)
+    {
+        var (code, output) = RunTurn(Out(tag, thisCommit, published));
+        Assert.True(code == 0, output);
+        Assert.DoesNotContain("one release at a time", output, StringComparison.Ordinal);
+    }
+
+    // A critical release never waits on the API: a read that fails, or an answer that is no time, refuses nothing and says so.
+    [Theory]
+    [InlineData("/releases?", null, "couldn't read the releases")]
+    [InlineData("/commits/v0.1.119", null, "couldn't read v0.1.119's commit")]
+    [InlineData("/releases/tags/v0.1.119", null, "couldn't read when v0.1.119 was published")]
+    [InlineData("actions/runs/42", null, "couldn't read when this run was dispatched")]
+    [InlineData("actions/runs/42", "yesterday", "couldn't read the two times")]
+    public void A_read_that_fails_refuses_no_release(string read, string? answer, string says)
+    {
+        var api = Out("v0.1.119", true, "2026-12-17T11:02:00Z");
+        if (answer is null) api.Remove(read); else api[read] = answer;
+        var (code, output) = RunTurn(api);
+        Assert.True(code == 0, output);
+        Assert.Contains("::warning title=one release at a time::" + says, output, StringComparison.Ordinal);
     }
 
     static (int Code, string Output) RunFence(string mainHead, Dictionary<string, string> api) =>

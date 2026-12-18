@@ -38,7 +38,9 @@ public class CiMainPriorityTests
         Assert.Equal("ab-ci-main", Route(job, "push", "refs/heads/main"));
         Assert.Equal("ubuntu-latest", Route(job, "pull_request", "refs/pull/42/merge"));
         Assert.Equal("ubuntu-latest", Route(job, "workflow_dispatch", "refs/heads/main"));
-        Assert.Equal("ab-ci-release", Route(job, "workflow_dispatch", "refs/heads/main", useAbCi: "true"));
+        // A release dispatch (use_ab_ci) takes the release pool for plan (#7666); quality-gate stays hosted there (#7487: main's own
+        // pool only for a push to main), as the other gates do.
+        Assert.Equal(name == "plan" ? "ab-ci-release" : "ubuntu-latest", Route(job, "workflow_dispatch", "refs/heads/main", useAbCi: "true"));
         Assert.Equal("ubuntu-latest", Route(job, "pull_request", "refs/heads/main"));
         Assert.Equal("ubuntu-latest", Route(job, "push", "refs/heads/topic"));
         Assert.Equal("ubuntu-latest", Route(job, "push", "refs/heads/main", "false"));

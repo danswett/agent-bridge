@@ -65,6 +65,8 @@ internal sealed partial class DeliveryLaneScheduler
             string.IsNullOrWhiteSpace(sender.Id) || body is null)
         { return new(DeliveryOfferState.Refused, $"Target {target}: invalid offer.", "invalidOffer"); }
         var id = request.ToString("D");
+        bool MatchesDurableOffer() => durable is not null && durable.Request == request && durable.Target == target &&
+            durable.Sender == sender && durable.Body == DeliveryEnvelope.NormalizeBody(body);
         List<LaneNotice> notices = [];
         try { lock (sync)
         {
@@ -83,6 +85,18 @@ internal sealed partial class DeliveryLaneScheduler
                 return journal.MailboxBody(request, body) && (durable is null || durable.Request == request &&
                     journal.SameOffer(durable, MailboxSenderClass.Name(MailboxSenderClass.Of(sender)), evenHeld: true) == true) ? Query(request, target, sender)
                     : new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body.", "requestReused");
+            }
+            // A readable payload with no journal record is an admitted request whose host died before its Enqueued record.
+            // A colliding offer is refused unrecorded, as a journaled collision is, before any exit that records a refusal
+            // (authority, admission, size, priority, mailbox, save): a Refused record bound to the collision would answer the
+            // original's own reoffer as another offer, so it could never recover. An offer with no durable binding, or a payload
+            // unreadable for now, cannot be matched, so that offer is refused unrecorded too and the original can still recover.
+            if (QueueStore is { } payloads && payloads.Exists(request))
+            {
+                if (durable is null || !MatchesDurableOffer() || payloads.TryLoad(request) is not { } saved)
+                { return new(DeliveryOfferState.Refused, $"Target {target}: a saved offer with this UUID cannot be matched yet."); }
+                if (saved with { At = durable.At } != durable)
+                { return new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body."); }
             }
             // #5979 F5 and #5895: damage quarantine (a held UUID, or an agent or system offer to an unrepaired session) refuses here by
             // name, before any typed admission or refusal record: its own Refused record would be refused too. Owner words pass.
@@ -110,8 +124,7 @@ internal sealed partial class DeliveryLaneScheduler
             { return Refuse("no dispatcher or revoked authority", Dispatch is null ? "noDispatcher" : revokedProof.Seen ? "revokedAuthority" : "authorityChanged"); }
             if (admitting?.Invoke() == false)
             { return Refuse("not accepting new offers", Lite.LiteCodes.LaneStopped); }
-            if (durable is not null && (durable.Request != request || durable.Target != target ||
-                durable.Sender != sender || durable.Body != DeliveryEnvelope.NormalizeBody(body)))
+            if (durable is not null && !MatchesDurableOffer())
             { return Refuse("invalid durable binding", "invalidDurableBinding"); }
             // composerFit is the caller's fresh read of the composer for this offer, sized as the handoff sizes it; null is unreadable and never refuses.
             // Sized with the shortest priority tag, so a refusal here never precedes one the handoff would not also make.
@@ -300,6 +313,7 @@ internal sealed partial class DeliveryLaneScheduler
         var lanes = sessions[session];
         lanes.Urgent.RemoveAll(i => i.Header.Id == id);
         lanes.Queueable.RemoveAll(i => i.Header.Id == id);
+        oversize.Remove(id);
         if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); }
     }
 
@@ -334,12 +348,15 @@ internal sealed partial class DeliveryLaneScheduler
     {
         await ObserveAsync(session);
         if (MigrateMailbox(session, cancellation)) { return LaneResult.Waiting; }
+        // The doorbell below may take every pass while the mail it filed waits for its reminder: a held head's hold still ages toward
+        // its stuck flag (#7243 review).
+        lock (sync) { using var held = BeginFence?.Invoke(); if (HeldUnfiled(session)) { Unfiled(session); } }
         // Before the parked and doorbell paths, so a held lane's stale backlog still expires.
         List<LaneNotice> expired = [];
         try { lock (sync) { using var fence = BeginFence?.Invoke(); if (!uncertain) { DropRefused(session); Expire(session, expired); } } }
         finally { foreach (var n in expired) { notice(n); } }
         bool Live() => !cancellation.IsCancellationRequested && !uncertain && !journal.Uncertain && !gate.HasUncertainWorker &&
-            TargetFailure?.Invoke(session) is null && Adapter(session) == AgentKind.Copilot;
+            TargetFailure?.Invoke(session) is null && MailboxRouting.Rings(Adapter(session));
         // #5979: each call opens its own settings fence, as the typed path's Current() does.
         bool Fenced(Func<bool> check) { using var fence = BeginFence?.Invoke(); return Live() && check(); }
         // #5865: a pending ring settles or retires here, outside the lock, before its fence is judged; a recovery Enter holds the doorbell's fence.
@@ -425,7 +442,7 @@ internal sealed partial class DeliveryLaneScheduler
                     return LaneResult.Waiting;
                 }
                 // Mailbox-default PR2: agent and system mail waits for its probe (ProbeReady types it) and through the probe's window.
-                if (Probing(session) is not null) { return LaneResult.Waiting; }
+                if (Probing(session) is not null || Unfiled(session)) { return LaneResult.Waiting; }
                 var box = screen(session);
                 agent = Adapter(session);
                 var selected = QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");
@@ -538,20 +555,42 @@ internal sealed partial class DeliveryLaneScheduler
             List<DeliveryHeader> unconfirmed = [];
             // Audit item 3: keys may have gone and the agent did not take the send, so the host's own text may sit in the box.
             var typedUnconfirmed = result.Outcome != AnswerOutcome.Delivered && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent;
+            // #7798: the replier proves no key went (a fence or the injector stopped before typing), so nothing of ours is in the
+            // box. The journal keeps each reserved id unconfirmed (a handoff never returns to enqueued) and each member is offered
+            // again under a fresh id, as a cleared park is, a bounded number of times in a row.
+            List<(Authority Authority, DeliveryHeader Header, string Body, bool Durable)> redeliver = [];
+            var generation = 0;
             lock (sync)
             {
                 if (counted is not null && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent) { Retire(counted); }
                 foreach (var member in handedOff)
                 {
+                    if (Guid.TryParse(member.Header.Id, out var was) && reoffers.Remove(was, out var n)) { generation = Math.Max(generation, n); }
+                }
+                var again = result.Outcome != AnswerOutcome.Delivered && result.KeyDisposition == ReplyKeyDisposition.NoKeysSent &&
+                    result.ResumeHandoff is null && !uncertain && !journal.Uncertain && generation < MaxReoffers;
+                foreach (var member in handedOff)
+                {
                     var state = result.Outcome == AnswerOutcome.Delivered && result.Stage != ReplyStage.Queued && !journal.Uncertain ? DeliveryState.Delivered : DeliveryState.Unconfirmed;
-                    if (journal.Write(session, member.Header, member.Item.Body, state,
-                            reason: !typedUnconfirmed ? result.Reason : result.Reason is { Length: > 0 } why ? $"{TypedUnconfirmed}; {why}" : TypedUnconfirmed) != DeliveryState.Delivered)
-                    { unconfirmed.Add(member.Header); }
+                    var reason = again ? result.Reason is { Length: > 0 } nothing ? $"{NothingTyped}; {nothing}" : NothingTyped
+                        : !typedUnconfirmed ? result.Reason : result.Reason is { Length: > 0 } why ? $"{TypedUnconfirmed}; {why}" : TypedUnconfirmed;
+                    if (journal.Write(session, member.Header, member.Item.Body, state, reason: reason) != DeliveryState.Delivered)
+                    {
+                        unconfirmed.Add(member.Header);
+                        if (again && fences.TryGetValue((session, member.Header.Id), out var fence))
+                        { redeliver.Add((fence, member.Header, member.Item.Body, recoverable.Contains(Guid.Parse(member.Header.Id)))); }
+                    }
                     else { Collect(member.Header.Id); }
                 }
-                if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
+                if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); redeliver.Clear(); }
             }
             if (unconfirmed.Count == 0) { return LaneResult.HandedOff; }
+            if (redeliver.Count > 0)
+            {
+                var offered = Reoffer(session, redeliver, generation + 1);
+                unconfirmed.RemoveAll(header => offered.Contains(header.Id));
+                if (unconfirmed.Count == 0) { return LaneResult.HandedOff; }
+            }
             if ((result.ResumeHandoff ?? (typedUnconfirmed ? Settled(session, time.GetTimestamp(), result.Recorded) : null)) is { } resume && !journal.Uncertain)
                 lock (sync)
                 {
@@ -605,6 +644,9 @@ internal sealed partial class DeliveryLaneScheduler
             if (Head(session)?.Header.Id != item.Header.Id || !fences.TryGetValue((session, item.Header.Id), out var authority)) { return; }
             // A revocation since sizing keeps its own code: the next round drops it as revokedAuthority.
             if (authority.Revoked()) { return; }
+            // Owner P0: a proven reader's mailbox takes it instead, owner words too; the next pass files it (MigrateToMailbox) and
+            // the doorbell rings. Once only: if it is still typed and too large then, it is refused.
+            if (item.Receiver is null && Mailbox?.Files(session) == true && oversize.Add(item.Header.Id)) { return; }
             var head = Head(session)!;
             Record(session, head.Header, head.Body, DeliveryState.Refused, "tooLargeToVerify");
             RemoveItem(session, head.Header.Id); fences.Remove((session, head.Header.Id));

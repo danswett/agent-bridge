@@ -136,6 +136,41 @@ public sealed class UpdateTransactionTests : IDisposable
         }
     }
 
+    [Fact]
+    public void A_failed_recovery_returns_to_recovering_only_at_its_step_with_more_time()
+    {
+        var intent = Intent();
+        var txn = new UpdateTransaction(root, time);
+        var pending = Pending(intent);
+        var recovering = pending with { Phase = Phase.Recovering, RecoveryGeneration = 4 };
+        var stopped = recovering with { RecoverySteps = 1 };
+        var failed = stopped with { Phase = Phase.FailedRecovery, Reason = "recovery-deadline-passed" };
+        Locked(held => { txn.Publish(held, intent, pending); txn.Advance(held, pending, recovering); txn.Advance(held, recovering, stopped); txn.Advance(held, stopped, failed); });
+        var later = intent.UpdateDeadline + TimeSpan.FromSeconds(20);
+
+        foreach (var refused in new[]
+        {
+            stopped,
+            stopped with { RecoveryDeadline = intent.UpdateDeadline + TimeSpan.FromTicks(1), RecoverySteps = 0 },
+            stopped with { RecoveryDeadline = later, RecoveryGeneration = 5 },
+            stopped with { RecoveryDeadline = later, Interrupted = true },
+        })
+        {
+            Assert.Throws<InvalidOperationException>(() => Locked(held => txn.Advance(held, failed, refused)));
+        }
+        // A deadline not after the update deadline is not a recovery deadline at all.
+        Assert.Throws<InvalidDataException>(() => Locked(held => txn.Advance(held, failed, stopped with { RecoveryDeadline = intent.UpdateDeadline })));
+        Assert.Equal(failed, txn.Read());
+
+        var retried = stopped with { RecoveryDeadline = later };
+        Locked(held => txn.Advance(held, failed, retried));
+        Assert.Equal(retried, new UpdateTransaction(root, time).Read());
+        // Once set, a later failure cannot shorten it, and a pending record never carries one.
+        Assert.Throws<InvalidOperationException>(() => Locked(held => txn.Advance(held, retried,
+            retried with { Phase = Phase.FailedRecovery, Reason = "recovery-deadline-passed", RecoveryDeadline = later - TimeSpan.FromTicks(1) })));
+        Assert.Throws<InvalidDataException>(() => Locked(held => txn.Advance(held, pending, pending with { Phase = Phase.Aborting, RecoveryDeadline = later })));
+    }
+
     [Theory]
     [InlineData("release")]
     [InlineData("previous")]

@@ -87,6 +87,10 @@ static class Paths
 
 static class CrashLog
 {
+    // #7765: the app's own frames are named in a crash report only once the app has handed over its own assembly;
+    // without this they all read as external, here and in the app's journal alike.
+    static CrashLog() => AgentBridge.App.Core.Feedback.CrashFrames.Trust(typeof(CrashLog).Assembly);
+
     // The app's own diagnostics journal (#737) also records only exception type and frames; this profile's (AppJournal).
     // Set as the options are read: a Velopack hook or update helper, which has no profile, writes the default one.
     internal static string Profile { get; set; } = "default";
