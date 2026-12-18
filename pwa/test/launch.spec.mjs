@@ -428,9 +428,11 @@ test.describe('on a phone', () => {
     expect(await log(page)).toEqual([]);
   });
 
-  test('a machine that cannot launch shows no Launch at all', async ({ page }) => {
+  test('a machine that cannot launch is still named on Launch with why, with no form to send from (#7949)', async ({ page }) => {
     await openDemo(page, '&launch=0');
-    await expect(panel(page)).toHaveJSProperty('hidden', true);
+    await expect(panel(page)).toHaveJSProperty('hidden', false);
+    await expect(panel(page).locator('select[name="machine"] option')).toHaveText(["Demo machine — Can't take launches"]);
+    await expect(panel(page).locator('.launch-form')).toBeHidden();
     expect(await page.evaluate(() => window.agentBridgeDemo.calls)).not.toContain('launch.options');
   });
 });
@@ -1465,5 +1467,53 @@ test.describe('the cached choices', () => {
     });
     await expect(field(page, 'model')).toBeVisible();
     await expect(launchButton(page)).toBeDisabled();
+  });
+
+  // #7707: a host that announces changes is not asked each time the page opens.
+  test.describe('from a host that announces changes', () => {
+    const asks = (page) => page.evaluate(() => window.agentBridgeDemo.calls.filter((c) => c === 'launch.options').length);
+    const add = (page) => page.evaluate(() => {
+      const h = window.agentBridgeDemo.host;
+      h.changeLaunchOptions({ workspaces: [...h.launchOptions.workspaces, { label: 'fresh', path: 'C:\\fresh' }] });
+    });
+    const offered = (page) => field(page, 'workspace').locator('option', { hasText: 'fresh' });
+
+    test('opening Launch again asks nothing, and shows no age, until the machine says its choices changed', async ({ page }) => {
+      await openDemo(page, '&notice=1');
+      await settled(page);
+      const before = await asks(page);
+      await openPanel(page);
+      await go(page, 'settings');
+      await openPanel(page);
+      expect(await asks(page)).toBe(before);
+      await expect(age(page)).toBeHidden();
+
+      await go(page, 'settings');
+      await add(page);
+      await openPanel(page);
+      await expect(offered(page)).toHaveCount(1);
+      expect(await asks(page)).toBe(before + 1);
+    });
+
+    test('a change announced while Launch shows is asked for at once', async ({ page }) => {
+      await openDemo(page, '&notice=1');
+      await settled(page);
+      await openPanel(page);
+      const before = await asks(page);
+      await add(page);
+      await expect(offered(page)).toHaveCount(1);
+      expect(await asks(page)).toBe(before + 1);
+    });
+
+    test('a host without the notice is still asked each time the page opens', async ({ page }) => {
+      await openDemo(page);
+      await settled(page);
+      const before = await asks(page);
+      await openPanel(page);
+      await expect.poll(() => asks(page)).toBe(before + 1);
+      await go(page, 'settings');
+      await openPanel(page);
+      await expect.poll(() => asks(page)).toBe(before + 2);
+    });
   });
 });
