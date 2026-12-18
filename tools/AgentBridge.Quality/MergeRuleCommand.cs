@@ -433,7 +433,7 @@ static partial class MergeRuleCommand
             // With stack tops judged a sweep reads more, and a read that keeps failing leaves it undrained with no problem to
             // stop on: it would repeat until the job's timeout and never record its checkpoint (Dec 17: merge-rule silent for
             // seven hours; Dec 18: three test runs spun for twenty minutes on exactly this). So such a sweep is bounded.
-            var bounded = !scoped && (variable ?? Environment.GetEnvironmentVariable)("MERGE_RULE_STACK_TOPS")?.Trim().ToLowerInvariant() == "on";
+            var bounded = args.Contains("--all") && !scoped && (variable ?? Environment.GetEnvironmentVariable)("MERGE_RULE_STACK_TOPS")?.Trim().ToLowerInvariant() == "on";
             var passes = 0;
             do
             {
