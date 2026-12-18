@@ -120,6 +120,23 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
         catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { return new("unavailable", roleId, null, 0); }
     }
 
+    public async Task<SeatList> ReadAllAsync(CancellationToken ct = default)
+    {
+        var read = await RequestAsync(id => new { t = "seat-read", id }, ct);
+        if (Error(read) is { } refused) { return new(refused, []); }
+        try
+        {
+            return new(null, read!.Value.GetProperty("seats").EnumerateArray().Select(s =>
+            {
+                var binding = s.GetProperty("binding");
+                var state = binding.GetProperty("state").GetString()!;
+                return new SeatView(s.GetProperty("roleId").GetString()!, s.GetProperty("roleClass").GetString()!, s.GetProperty("state").GetString()!,
+                    state, state == "active" ? binding.GetProperty("holderSessionId").GetString() : null);
+            }).ToList());
+        }
+        catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or NullReferenceException) { return new("unavailable", []); }
+    }
+
     // The session ended: its binding is removed (seat-end), the stop proof a successor waits for (succession). The binding ended
     // is the relay's own record of this session's binding, active or pending after a lapse or quiesce, read afresh, never this
     // host's memory of it, which a lost reply or a lapse can leave behind. Until the relay confirms it, EndAsync can be called again.
