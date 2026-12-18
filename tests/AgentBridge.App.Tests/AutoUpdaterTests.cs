@@ -582,12 +582,15 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
     // #8338 (Dec 17): what a host cut before #8339 is to the app of a new slot. It answers hello as it would any local
     // caller, with no host capability (LocalApi's hello at v0.1.15178), so the link connects and reads sessions but holds
-    // no host status; and it refuses host.stop with CallerGuard's words. The installation is one with slots on, the app
+    // no host status; and it refuses what only its app may ask with CallerGuard's words: in a stop, the usage-probe hold
+    // first (before any marker or host.stop), or host.stop itself when a test says so. The installation is one with slots on, the app
     // in its active slot, the host in current, and its sign-in task the root launcher's.
     const string CallerRefusal = "refused: this connection is from AgentBridge.exe (pid 59084), which is not the Slipgates app beside this host; "
         + "only the Slipgates app beside this host may stop, restart, sign in, change settings or read the relay account";
 
-    async Task RefusingOldHostAsync(string hostRelease = OldHost, params Session[] sessions)
+    bool markedAtEnd;
+
+    async Task RefusingOldHostAsync(string hostRelease = OldHost, bool refusesHold = true, string refusal = CallerRefusal, params Session[] sessions)
     {
         var root = Path.Combine(app, "install");
         var slot = Path.Combine(root, "slots", AppRelease + "-" + new string('a', 64));
@@ -603,7 +606,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         updater.KeepsHostRunning = true;
         host.Capabilities.Remove(HostOps.Capability);
         await StartOldHostAsync(hostRelease: hostRelease, sessions: sessions);
-        host.On(HostOps.Stop, _ => throw new InvalidOperationException(CallerRefusal));
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(refusal));
+        if (refusesHold) { host.On(HostOps.ProbeHold, _ => throw new InvalidOperationException(refusal)); }
         var old = host.Status.ProcessId;
         manager.AppImage = () => Path.Combine(slot, "AgentBridge.exe");
         manager.ImageOf = pid => Path.Combine(pid == old ? Path.Combine(root, "current") : slot, "agent-bridge-host.exe");
@@ -611,7 +615,12 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         manager.Keepers = () => [7001, 7002];
         manager.SetStartAtSignIn(true);
         processes.Alive.Add(old);
-        tasks.OnStop = () => { processes.Alive.Remove(old); Task.Run(() => host.StopAsync()).GetAwaiter().GetResult(); };
+        tasks.OnStop = () =>
+        {
+            markedAtEnd = File.Exists(Path.Combine(host.Folder, "test", HostLauncherContract.StopMarker));
+            processes.Alive.Remove(old);
+            Task.Run(() => host.StopAsync()).GetAwaiter().GetResult();
+        };
         tasks.OnRun = () =>
         {
             host.Capabilities.Add(HostOps.Capability);
@@ -624,7 +633,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
     // The link is connected and the heal had nothing to go on (no status): now the manager reads the older host's release,
     // its refused stop is handed over through its sign-in task once its sessions are quiet, and the link comes back on the
-    // new host. A session mid-turn holds it, but not past HandoverQuietWithin; a list that cannot be read is not waited on.
+    // new host. A session mid-turn holds it, and so does a list that is not whole (a turn may be under way unseen), but
+    // neither past HandoverQuietWithin. The hold is what it refuses: host.stop is never sent, and no stop marker is left.
     [Theory]
     [InlineData("quiet")]
     [InlineData("busy")]
@@ -637,8 +647,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         if (sessions == "unread") { host.HoldSynced = new TaskCompletionSource(); }
         await RefusingOldHostAsync(sessions: sessions == "busy" ? [Make.Session("s1", SessionStatus.Working)] : []);
 
-        await QuietTicksAsync(sessions == "busy" ? 4 : 2);
-        if (sessions == "busy")
+        await QuietTicksAsync(sessions == "quiet" ? 2 : 4);
+        if (sessions != "quiet")
         {
             Assert.Empty(tasks.Ended);
             time.Advance(AutoUpdater.HandoverQuietWithin);
@@ -647,7 +657,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await Wait.UntilAsync(() => log.Any(l => l.Contains($"the host was moved onto {AppRelease}", StringComparison.Ordinal)), "the handover", TimeSpan.FromSeconds(30));
 
         Assert.Equal([manager.TaskName], tasks.Ended);
-        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.False(markedAtEnd);
         Assert.Empty(processes.Killed);
         Assert.Equal(sessions == "busy", log.Any(l => l.Contains("were not quiet for 10 min; moving it now", StringComparison.Ordinal)));
         Assert.Equal(sessions == "unread", log.Any(l => l.Contains("could not see the old host's sessions; moving it now", StringComparison.Ordinal)));
@@ -668,7 +679,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     public async Task A_host_that_is_not_older_is_never_asked_and_a_handover_it_cannot_make_is_said_once(string hostRelease, int stops)
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        await RefusingOldHostAsync(hostRelease);
+        await RefusingOldHostAsync(hostRelease, refusesHold: false);
         tasks.Registered[manager.TaskName] = tasks.Registered[manager.TaskName].Replace("agent-bridge-hostw.exe", "other.exe");
 
         for (var i = 0; i < 6; i++) { await QuietTicksAsync(); time.Advance(UpdateBackoff.Cap); }
@@ -677,6 +688,29 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Empty(tasks.Ended);
         Assert.Equal(stops, log.Count(l => l.Contains("To move it by hand, run: schtasks /End", StringComparison.Ordinal)));
         Assert.DoesNotContain(log, l => l.Contains("after it was restarted onto", StringComparison.Ordinal));
+    }
+
+    // An attempt that did not move the host (its stop refused for a delivery, here) leaves no old start of the wait behind:
+    // the next try waits for quiet again, to the bound, before it asks.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task The_wait_for_quiet_starts_over_after_an_attempt_that_did_not_move_the_host()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await RefusingOldHostAsync(refusesHold: false, refusal: "refused: a delivery is under way", sessions: Make.Session("s1", SessionStatus.Working));
+
+        await QuietTicksAsync(2);
+        time.Advance(AutoUpdater.HandoverQuietWithin);
+        await QuietTicksAsync(2);
+        await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count == 1, "the first try", TimeSpan.FromSeconds(30));
+
+        time.Advance(UpdateBackoff.Cap);
+        await QuietTicksAsync(3);
+        Assert.Single(host.Sent(HostOps.Stop));
+        time.Advance(AutoUpdater.HandoverQuietWithin);
+        await QuietTicksAsync(2);
+        await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count == 2, "the second try, after its own wait", TimeSpan.FromSeconds(30));
+        Assert.Empty(tasks.Ended);
     }
 
     // Its task ended and the host not starting: said as down, and its start is owed and tried again after the backoff.

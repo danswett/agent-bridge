@@ -1050,9 +1050,10 @@ public sealed class AutoUpdater
                 if (!refusing) { return; }
                 // The host cannot be asked whether a delivery is under way (its stop is refused), and ending its task ends it
                 // hard. Its sessions are read, though, so their quiet moment is waited for, but not for ever: an update that
-                // never came was the fault. A list that cannot be read is not waited on beyond the settle time.
+                // never came was the fault. A list not whole, or not sure of a session, is when a turn may be under way
+                // unseen: it is waited on as long, and only a whole, sure, idle list moves the host sooner.
                 var sees = host.Sessions.Complete && !host.Sessions.Unsure;
-                if (now - (handoverSince ??= now) < (sees ? HandoverQuietWithin : SettleFor)) { return; }
+                if (now - (handoverSince ??= now) < HandoverQuietWithin) { return; }
                 log(sees ? $"auto-update: the older host's sessions were not quiet for {HandoverQuietWithin.TotalMinutes:0} min; moving it now"
                     : "auto-update: could not see the old host's sessions; moving it now");
             }
@@ -1078,6 +1079,8 @@ public sealed class AutoUpdater
                         // Not asked again for this release either way (healSentFor, above): moved, or left to the person with
                         // what to run, which is the one thing said about it. A host left down is owed its start, tried again
                         // with the usual attempts and backoff (StartOwedAsync): the handover's record holds no start back.
+                        // The wait for quiet starts over for anything tried after this.
+                        handoverSince = null;
                         if (outcome != SlotHandover.Done) { healSaid = true; }
                         if (outcome == SlotHandover.HostDown) { (healStartOwed, healOwedStops, healLast, healFailures) = (app, manager.Stops, now, healFailures + 1); }
                         log($"auto-update: {detail}");
@@ -1093,7 +1096,7 @@ public sealed class AutoUpdater
             catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
             {
                 Journalled(UpdateStepCode.HostRestart, started, app, failure: e);
-                (healSentFor, healSentAt, healLast) = (null, null, now);
+                (healSentFor, healSentAt, healLast, handoverSince) = (null, null, now, null);
                 healFailures++;
                 log($"auto-update: the host did not restart onto {app} ({e.Message}); not trying again for a while");
                 // Owed only when the switch's stop was the one stop since: another's (a person's) is left as it is. Not decided by
