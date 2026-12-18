@@ -426,7 +426,9 @@ public sealed partial class LaunchViewModel : Observable
             picked[was.Key] = new Picks(resume, agent, workspace, profile, model, effort, context, permissions, permissionsSet, scope);
         }
         machine = next;
-        options = null;
+        // B2 (#7697): what this machine answered last is drawn at once, never a blank form; RefreshAsync says whether to ask again.
+        options = next?.Host.LaunchOptionsCache.Options is { } cached ? Known(cached) : null;
+        WatchOptions(next);
         StopBusy();
         localTrust = null;
         sources = [];
@@ -459,8 +461,19 @@ public sealed partial class LaunchViewModel : Observable
         Raise(nameof(Title));
         Draw();
         Show();
-        if (machine is not null && shown) { _ = RefreshAsync(); }
+        if (machine is not null && shown) { _ = RefreshAsync(force: false); }
     }
+
+    // The shown machine's notices (B2): while the page is shown, a change is asked for at once; otherwise it is asked for when it opens.
+    LaunchOptionsCache? watchedOptions;
+    void WatchOptions(Machine? next)
+    {
+        if (watchedOptions is { } was) { was.Changed -= OnOptionsChanged; }
+        watchedOptions = next?.Host.LaunchOptionsCache;
+        if (watchedOptions is { } now) { now.Changed += OnOptionsChanged; }
+    }
+
+    void OnOptionsChanged() => ui.Post(() => { if (shown && machine is not null) { _ = RefreshAsync(); } });
 
     // The page was opened: a workspace approved, an agent installed or a session ended since.
     public void Opened()
@@ -468,19 +481,20 @@ public sealed partial class LaunchViewModel : Observable
         shown = true;
         // How long ago an offline machine was seen, as of now.
         MachinesUpdated();
-        if (machine is not null && !loading) { _ = RefreshAsync(); }
+        if (machine is not null && !loading) { _ = RefreshAsync(force: false); }
     }
 
-    // launch.options again.
-    // Left for another page: the choices are fetched again when it is opened, not as machines come
-    // and go meanwhile. launch.options is costly at the host (profiles, resumable folders).
+    // Left for another page: the choices are asked for again when it is opened (a host that announces its changes only if one came),
+    // not as machines come and go meanwhile. launch.options is costly at the host (profiles, resumable folders).
     public void Closed()
     {
         shown = false;
         StopBusy();
     }
 
-    public async Task RefreshAsync()
+    // force: false (the page opened, or another machine picked) takes the held answer while it is fresh (LaunchOptionsCache); every
+    // other reason (a launch's outcome, a trust answer, a busy machine's wait) asks the machine again.
+    public async Task RefreshAsync(bool force = true)
     {
         var m = machine;
         if (m is null) { return; }
@@ -493,8 +507,19 @@ public sealed partial class LaunchViewModel : Observable
         _ = SourcesAsync(m, load);
         LaunchOptions? got = null;
         string? failed = null;
-        try { got = Known(await m.Host.ReadAsync<LaunchOptions>(LaunchProtocol.Options, timeout: OptionsTimeout)); }
-        catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or JsonException) { failed = e.Message; }
+        var cache = m.Host.LaunchOptionsCache;
+        if (!force && cache.Fresh(m.Host.Can(LaunchProtocol.Notice)) && cache.Options is { } held) { got = Known(held); }
+        else
+        {
+            try
+            {
+                var asked = cache.Generation;
+                var read = await m.Host.ReadAsync<LaunchOptions>(LaunchProtocol.Options, timeout: OptionsTimeout);
+                cache.Offer(read, asked);
+                got = Known(read);
+            }
+            catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or JsonException) { cache.Failed(); failed = e.Message; }
+        }
         // This machine's pipe lists its folder-trust questions read-only: whether this app may
         // answer one is its host's word through the relay.
         var trust = m.IsLocal ? await LocalTrustAsync(got) : null;
@@ -640,7 +665,7 @@ public sealed partial class LaunchViewModel : Observable
             }
             else
             {
-                if (fresh) { fresh = false; SeedMachine(machine); }
+                if (fresh && Prefs is not null) { fresh = false; SeedMachine(machine); }
                 var away = sources.SelectMany(s => s.Resumable.Select(r => new Choice($"@{s.HostId}/{r.Id}", $"{r.Title} · on {s.MachineName}"))).ToList();
                 // The options can answer before the other machines do: a session picked from one
                 // on an earlier visit stays picked until they have, rather than becoming "New

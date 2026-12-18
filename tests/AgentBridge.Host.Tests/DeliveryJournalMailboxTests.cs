@@ -237,4 +237,22 @@ public sealed class DeliveryJournalMailboxTests
             Assert.All(canaries, canary => Assert.DoesNotContain(canary, text, StringComparison.OrdinalIgnoreCase));
         }
     }
+
+    // Owner (via APPUI R2): the doorbell label's senders are the unread entries in the pointer's range, newest first, each named by
+    // its agent's "{machine}/{session}"; owner mail and an id that does not split have no name.
+    [Fact]
+    public void The_doorbell_senders_are_the_pointer_range_newest_first()
+    {
+        using var journal = Journal();
+        DeliveryQueueItem From(string id, bool owner = false) => Item(owner) with { Sender = new(id, Owner: owner) };
+        Accept(journal, From("m1/quality")); Accept(journal, From("m2/ci")); Accept(journal, From("you", owner: true), "owner");
+        Accept(journal, From("noslash")); Accept(journal, From("m1/later"));
+        var asked = new List<(string, string)>();
+        var senders = AgentBridge.Host.Lite.LiteComposition.Senders(journal, (m, s) => { asked.Add((m, s)); return s == "ci" ? null : $"{m}:{s}"; })!;
+        var m = journal.Mailbox("s1").Select(e => e.M).ToArray();
+        Assert.Equal(["m1:later", null, null, null, "m1:quality"], senders("s1", m[0], m[4]));
+        Assert.Equal([("m1", "later"), ("m2", "ci"), ("m1", "quality")], asked);
+        Assert.Equal([null, "m1:quality"], senders("s1", m[0], m[1]));
+        Assert.Null(AgentBridge.Host.Lite.LiteComposition.Senders(journal, null));
+    }
 }

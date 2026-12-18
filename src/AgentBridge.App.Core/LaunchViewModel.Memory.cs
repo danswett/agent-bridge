@@ -39,11 +39,14 @@ public sealed partial class LaunchViewModel
         return c;
     }
 
-    // A new machine shown: what was remembered there, else nothing (Draw puts each control's default).
+    // A new machine shown: what was remembered there, else nothing (Draw puts each control's default). The choices it held
+    // (B2) may have been drawn before Prefs was set, with defaults the person did not pick: those give way too.
     void SeedMachine(Machine? m)
     {
         seeded.Clear();
         gone.Clear();
+        resume = profile = model = effort = context = null;
+        scope = "";
         var mem = Memory(m);
         agent = Seed(nameof(Agent), mem?.Agent, mem?.AgentLabel);
         workspace = Seed(nameof(Workspace), mem?.Workspace);
