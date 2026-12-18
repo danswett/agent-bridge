@@ -82,7 +82,7 @@ public sealed class SlotMigration
         return target;
     }
 
-    static SlotPointer.Target Ledger(string ledger)
+    internal static SlotPointer.Target Ledger(string ledger)
     {
         using var file = new FileStream(ledger, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (file.Length is <= 0 or > 8192) { throw new InvalidDataException("Invalid bootstrap provenance size."); }

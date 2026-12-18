@@ -168,6 +168,16 @@ public sealed class SlotPointer(string root)
         return held?.State.Generation;
     }
 
+    // The slot folders the pointer names (current and previous), from its strict metadata only; null without a pointer.
+    internal HashSet<string>? Kept()
+    {
+        using var held = LoadState();
+        return held is null ? null
+            : new(new[] { held.State.Current, held.State.Previous }.OfType<Target>().Select(Folder), StringComparer.OrdinalIgnoreCase);
+    }
+
+    internal static string Folder(Target target) => target.Slot.RelativePath.Replace('\\', '/').Split('/')[1];
+
     // The generation high-water mark a legacy restoration left; null when none. Damaged is refused, never read as none.
     public long? HighWater()
     {
