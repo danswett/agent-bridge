@@ -14,6 +14,8 @@ namespace AgentBridge.Host.Delivery.AgentReplies;
 public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, bool Empty, bool Labeled = false)
 {
     public IReadOnlyList<ScreenRowCheck>? Checks { get; init; }
+    // The cursor cell that proved a Claude box empty (ClaudeComposer.Find); its keys are held to it.
+    public ScreenCell? Caret { get; init; }
     internal Composer ForHandoff(AgentKind agent, IReadOnlyList<string> rows, bool requireIdle)
     {
         var start = Rows[0].Row + (agent == AgentKind.Claude ? 1 : 0);
@@ -30,6 +32,7 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
         // a paragraph drawn in above the status pushes it down and stops Enter.
         if (agent == AgentKind.Codex && !Empty && last >= 1) { checks.Add(new(last - 1, ScreenCheck.WithAny, [" · "])); }
         checks.Add(new(agent == AgentKind.Codex && !Empty ? last + 1 : rows.Count, ScreenCheck.BlankFrom, []));
+        if (Caret is { } caret) { checks.Add(ScreenRowCheck.Cursor(caret)); }
         return this with { Rows = agent == AgentKind.Claude ? Rows : ClaudeComposer.Span(rows, start, Math.Min(end + 1, rows.Count - 1)), Checks = checks };
     }
 
@@ -121,7 +124,7 @@ public static class ClaudeComposer
     const string QueuedHint = "Press up to edit queued messages";
     internal static readonly string[] Dialog = ["Esc to cancel", "Enter to select", "Enter to confirm"];
 
-    public static Composer? Find(IReadOnlyList<string> rows, int? maxInputRows = null, string? reserved = null)
+    public static Composer? Find(IReadOnlyList<string> rows, int? maxInputRows = null, string? reserved = null, ScreenCell? cursor = null)
     {
         var bottom = rows.Count - 1;
         while (bottom >= 0 && !IsRule(rows[bottom])) { bottom--; }
@@ -136,6 +139,15 @@ public static class ClaudeComposer
         if (!(first.StartsWith('>') || first.StartsWith('❯'))) { return null; }
         var content = string.Join(' ', Enumerable.Range(top + 1, bottom - top - 1).Select(r => r == top + 1 ? rows[r][1..] : rows[r])).Trim();
         var box = new Composer(Span(rows, top, bottom), content, content.Length == 0 || content == QueuedHint, labeled);
+        // #8003: the caret is the console's cursor. Anywhere in the box but its first cell, something is typed, even a lone space
+        // the trim hides. On the first cell of a one-row box, the box is empty only when what it shows is proven to be Claude's
+        // own hint: a person's draft with the caret moved Home looks the same, and is never typed into (#8328 review).
+        if (cursor is { } at && at.Row > top && at.Row < bottom)
+        {
+            box = at != new ScreenCell(2, top + 1) || bottom - top != 2 ? box with { Empty = false }
+                : content.Length == 0 || content == QueuedHint || IsPlaceholder(content) ? box with { Content = "", Empty = true, Caret = at }
+                : box;
+        }
         var proven = reserved is not null && box.Holds(reserved);
         for (var r = top; r < rows.Count; r++)
         {
@@ -144,6 +156,10 @@ public static class ClaudeComposer
         }
         return box;
     }
+
+    // Claude's empty-box placeholder, exactly: Try "<an example prompt>" (Fable's measurements, Claude Code 2.1.340).
+    static bool IsPlaceholder(string content) =>
+        content.Length > 6 && content.StartsWith("Try \"", StringComparison.Ordinal) && content[^1] == '"' && content.IndexOf('"', 5) == content.Length - 1;
 
     static bool IsRule(string row)
     {

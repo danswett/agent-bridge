@@ -46,6 +46,8 @@ public interface ILogonTasks
     void Stop(string name);
     // Whether the task would run at sign-in: false when there is no such task or a person disabled it.
     bool IsEnabled(string name) => Exists(name);
+    // The task's definition as registered (its XML), or null when there is no such task or it cannot be read.
+    string? Xml(string name) => null;
 }
 
 // Starting and ending processes, behind an interface for the same reason.
@@ -456,6 +458,11 @@ public sealed partial class HostManager
     // asked for, so a Stop since then cancels it, checked under the same lock as one queued in time would be.
     public Task StartAsync(int stopsSeen, CancellationToken ct = default) => StartAsync(null, ct, stopsSeen);
 
+    // The app's own start of a host it found down (#7795): no one asked for it, so a Stop is never
+    // undone. Looked at in its turn, under the marker's lock: a Stop queued ahead of it, or an
+    // update that owns the installation, refuses it (StoppedWhileStarting) rather than clearing it.
+    internal Task StartUnlessStoppedAsync(CancellationToken ct = default) => StartOnceAsync(null, ct, unlessStopped: true);
+
     async Task StartAsync(UpdateRecovery? update, CancellationToken ct = default, int? stopsSeen = null)
     {
         while (true)
@@ -490,7 +497,7 @@ public sealed partial class HostManager
             && e is IOException or TimeoutException or COMException or System.ComponentModel.Win32Exception or InvalidOperationException;
     }
 
-    async Task StartOnceAsync(UpdateRecovery? update, CancellationToken ct, int? stopsSeen = null)
+    async Task StartOnceAsync(UpdateRecovery? update, CancellationToken ct, int? stopsSeen = null, bool unlessStopped = false)
     {
         CancellationToken stop;
         CancellationTokenSource both;
@@ -519,7 +526,7 @@ public sealed partial class HostManager
                     }
                     both.Token.ThrowIfCancellationRequested();
                 }
-                await StartNowAsync(both.Token, recoveryMarker, update?.Ownership);
+                await StartNowAsync(both.Token, recoveryMarker, update?.Ownership, unlessStopped);
                 Interlocked.Exchange(ref startFailures, 0);
             }
             catch (Exception e) when (e is TimeoutException or InvalidOperationException or IOException or COMException or System.ComponentModel.Win32Exception)
@@ -544,11 +551,19 @@ public sealed partial class HostManager
     // Cancelled by each Stop, and replaced, so Starts under way or waiting give way to it.
     CancellationTokenSource startsCancel = new();
 
-    async Task StartNowAsync(CancellationToken ct, string? recoveryMarker = null, InstallOwnership? ownership = null)
+    async Task StartNowAsync(CancellationToken ct, string? recoveryMarker = null, InstallOwnership? ownership = null, bool unlessStopped = false)
     {
-        // Whatever starts it now, a stop asked for earlier is over (#106).
+        // Whatever starts it now, a stop asked for earlier is over (#106), unless the app starts it
+        // by itself (StartUnlessStoppedAsync).
         string? restore = null, apps = null;
-        if (ownership is { Stopped: false } reserved)
+        if (unlessStopped)
+        {
+            WithStopMarkerLock(() =>
+            {
+                if (File.Exists(StopMarker) || File.Exists(InstallOwnershipPath)) { throw new OperationCanceledException(StoppedWhileStarting); }
+            });
+        }
+        else if (ownership is { Stopped: false } reserved)
         {
             WithStopMarkerLock(() =>
             {
@@ -678,6 +693,9 @@ public sealed partial class HostManager
     // The launcher's stop marker (HostLauncherContract.StopMarker): while it is there, a launcher
     // that is between crash restarts, or whose host has just ended, starts no host (#106).
     string StopMarker => Path.Combine(layout.ProfileFolder, HostLauncherContract.StopMarker);
+
+    // Someone stopped the host (or an update holds it): no launcher, and no start of the app's, runs it until that is cleared.
+    internal bool StopMarked => File.Exists(StopMarker);
 
     // Written under the marker's lock (HostLauncherContract.StopMarkerLock), which a launcher
     // clears an earlier marker under, so its delete never takes this one (#478 review, Copilot
@@ -1336,10 +1354,18 @@ public sealed partial class HostManager
         return null;
     }
 
-    // Restarting is stopping first, so a refused stop starts nothing either.
+    // Restarting is stopping first, so a refused stop starts nothing either. One refusal is not left at that (#8338): an
+    // older host that does not take this app for its own, after a slot switch, is moved through its sign-in task.
     public async Task RestartAsync(CancellationToken ct = default)
     {
-        await StopAsync(ct);
+        try { await StopAsync(ct); }
+        catch (HostRefusedException e) when (RefusedTheCaller(e.Message))
+        {
+            var (outcome, detail) = await HandOverAsync(e.Message, ct: ct);
+            if (outcome == SlotHandover.Done) { return; }
+            if (outcome is SlotHandover.NeedsYou or SlotHandover.HostDown) { throw new HostRefusedException(detail); }
+            throw;
+        }
         await StartAsync(ct);
     }
 
@@ -1676,6 +1702,16 @@ public sealed class WindowsLogonTasks : ILogonTasks
         try { task = Call(folder, "GetTask", name); }
         catch (Exception e) when (e is COMException or FileNotFoundException) { return false; }
         try { return Convert.ToBoolean(Invoke(task!, "Enabled", System.Reflection.BindingFlags.GetProperty, []), System.Globalization.CultureInfo.InvariantCulture); }
+        finally { Release(task); }
+    });
+
+    // IRegisteredTask.Xml: what the task runs, as Task Scheduler holds it now.
+    public string? Xml(string name) => Use(folder =>
+    {
+        object? task;
+        try { task = Call(folder, "GetTask", name); }
+        catch (Exception e) when (e is COMException or FileNotFoundException) { return null; }
+        try { return Invoke(task!, "Xml", System.Reflection.BindingFlags.GetProperty, []) as string; }
         finally { Release(task); }
     });
 
