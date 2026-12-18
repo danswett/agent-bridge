@@ -42,6 +42,10 @@ public partial class ClaudeAndCodexPlannerTests
     [InlineData(">  ", 2, 3, true, "")]
     [InlineData("> words", 2, 0, false, "words")]
     [InlineData(">", 5, 5, true, "")]
+    // #8328 review (P1): at Home, only Claude's own hint reads empty; a person's draft with the caret moved Home stays theirs.
+    [InlineData("> private draft", 2, 3, false, "private draft")]
+    [InlineData("> Try \"fix\" later", 2, 3, false, "Try \"fix\" later")]
+    [InlineData("> Press up to edit queued messages", 2, 3, true, "")]
     public void The_cursor_tells_Claudes_suggestion_from_typed_words(string input, int column, int row, bool empty, string content)
     {
         var box = ClaudeComposer.Find(Box(Plain, input), cursor: new ScreenCell(column, row))!;

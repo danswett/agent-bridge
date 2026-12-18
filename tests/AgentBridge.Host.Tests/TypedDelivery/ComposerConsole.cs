@@ -211,7 +211,11 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     public bool ReportsCursor { get; set; }
 
     ScreenCell? Cursor() => !ReportsCursor || agent != AgentKind.Claude || unreadable ? null
+        : CaretHome ? new ScreenCell(2, 5)
         : Box.Split('\n') is var lines ? new ScreenCell(2 + lines[^1].Length, 5 + lines.Length - 1) : null;
+
+    // The person moved the caret to the start of their draft (Home): the cursor alone then looks like an empty box's.
+    public bool CaretHome { get; set; }
 
     // Swallows the next Enter whatever the fault, for a fault that is not itself a swallowed Enter.
     public bool SwallowEnter { get; set; }

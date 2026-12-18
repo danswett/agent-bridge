@@ -195,6 +195,18 @@ public sealed class TypedDeliveryContractTests
         Assert.Equal(cursor, !space.Box.Contains("[ab:", StringComparison.Ordinal));
     }
 
+    // #8328 review (P1): a person's one-row draft with the caret moved Home puts the cursor where an empty box's sits. Words that
+    // are not Claude's own hint are still the person's: nothing is typed into them, and the draft is left as it was.
+    [Fact]
+    public async Task A_Claude_draft_with_the_caret_at_Home_is_never_typed_into()
+    {
+        var draft = await DeliverAsync(AgentKind.Claude, ComposerFault.None,
+            setup: c => { c.ReportsCursor = true; c.CaretHome = true; c.Draft("private draft"); });
+        draft.AssertFloor();
+        Assert.True(draft.NothingTyped);
+        Assert.Equal("private draft", draft.Box);
+    }
+
     // #5895: damaged mailbox history refuses a typed agent message by name before anything is typed, queued or latched,
     // and owner words still deliver. Main refused both as a journal failure that latched the lane uncertain.
     [Theory]

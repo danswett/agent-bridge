@@ -139,11 +139,14 @@ public static class ClaudeComposer
         if (!(first.StartsWith('>') || first.StartsWith('❯'))) { return null; }
         var content = string.Join(' ', Enumerable.Range(top + 1, bottom - top - 1).Select(r => r == top + 1 ? rows[r][1..] : rows[r])).Trim();
         var box = new Composer(Span(rows, top, bottom), content, content.Length == 0 || content == QueuedHint, labeled);
-        // #8003: the caret is the console's cursor. On the box's first cell, under a one-row box, the box is empty whatever it
-        // shows (Claude's hint or suggestion); anywhere else in the box, something is typed, even a lone space the trim hides.
+        // #8003: the caret is the console's cursor. Anywhere in the box but its first cell, something is typed, even a lone space
+        // the trim hides. On the first cell of a one-row box, the box is empty only when what it shows is proven to be Claude's
+        // own hint: a person's draft with the caret moved Home looks the same, and is never typed into (#8328 review).
         if (cursor is { } at && at.Row > top && at.Row < bottom)
         {
-            box = at == new ScreenCell(2, top + 1) && bottom - top == 2 ? box with { Content = "", Empty = true, Caret = at } : box with { Empty = false };
+            box = at != new ScreenCell(2, top + 1) || bottom - top != 2 ? box with { Empty = false }
+                : content.Length == 0 || content == QueuedHint || IsPlaceholder(content) ? box with { Content = "", Empty = true, Caret = at }
+                : box;
         }
         var proven = reserved is not null && box.Holds(reserved);
         for (var r = top; r < rows.Count; r++)
@@ -153,6 +156,10 @@ public static class ClaudeComposer
         }
         return box;
     }
+
+    // Claude's empty-box placeholder, exactly: Try "<an example prompt>" (Fable's measurements, Claude Code 2.1.340).
+    static bool IsPlaceholder(string content) =>
+        content.Length > 6 && content.StartsWith("Try \"", StringComparison.Ordinal) && content[^1] == '"' && content.IndexOf('"', 5) == content.Length - 1;
 
     static bool IsRule(string row)
     {
