@@ -123,7 +123,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             Adapter = _ => { onAdapter?.Invoke(); return agent; },
             TargetFailure = _ => failure,
             Mailbox = mail,
-            Flag = (session, text) => flags.Add((session, text)),
+            Flag = (session, hold) => flags.Add((session, DeliveryLaneScheduler.StuckText(session, hold.Reason, hold.Held, hold.Since))),
             QueueStore = queue,
             Dispatch = (request, _) => { if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
                 if (fit is { } fits && request.LimitHandoff?.Invoke(fits) == false) { return Task.FromResult(new ReplyResult(AnswerOutcome.Refused)); }
@@ -314,6 +314,28 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(3, composer.Typed.Count); Assert.Empty(typed);
         Assert.Null(rig.Lane.ReadStuck(S)); // a new hold, not stuck
+    }
+
+    // HOLD plan B1b: FlagEvery is a retry. While the hold stands, the first look at least FlagEvery after the last try flags it again,
+    // whatever that try did (the lane never learns), and never sooner; the stuck log line stays once per hold.
+    [Fact]
+    public async Task A_stuck_hold_is_flagged_again_after_FlagEvery_while_it_stands_and_not_before()
+    {
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        box = (true, true);
+        await rig.Lane.DeliverNextAsync(S);
+        async Task Look(TimeSpan after) { time.Advance(after); await rig.Lane.DeliverNextAsync(S); await rig.Lane.DeliverNextAsync(S); }
+        await Look(DeliveryLaneScheduler.StuckAfter);
+        Assert.Single(flags);
+        await Look(DeliveryLaneScheduler.FlagEvery - TimeSpan.FromSeconds(1));
+        Assert.Single(flags);
+        await Look(TimeSpan.FromSeconds(1));
+        Assert.Equal(2, flags.Count);
+        Assert.All(flags, f => Assert.Equal(S, f.Session));
+        Assert.Single(logged, l => l.StartsWith($"mailbox stuck: session={S} ", StringComparison.Ordinal));
+        Assert.Empty(typed);
     }
 
     [Fact]
