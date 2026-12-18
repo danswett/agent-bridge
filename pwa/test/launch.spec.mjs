@@ -127,6 +127,10 @@ test.describe('on a phone', () => {
     await go(page, 'launch');
     await expect(more).not.toHaveAttribute('open');
     await panel(page).locator('.launch-more > summary').tap();
+    // Open is kept on the details' toggle event, which comes as a task a few milliseconds after the tap's click: a reload sent at
+    // once got in first on a loaded runner, so nothing was kept and it came back closed. The tap opened it, and it was kept; then reload.
+    await expect(more).toHaveAttribute('open');
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('agent-bridge.app.launchMoreOpen'))).toBe('open');
     await page.reload();
     await page.waitForSelector('html[data-demo-ready]');
     await go(page, 'launch');
