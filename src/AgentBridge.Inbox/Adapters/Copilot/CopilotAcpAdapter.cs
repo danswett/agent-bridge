@@ -92,9 +92,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // #8288 row 9 (N9): background work the session still runs. `settling`: the main loop went idle (assistant.idle) but the session has not
     // (session.idle defers while background agents or attached shells are in flight, CLI 1.0.129); `agents`: subagents started and not yet
     // ended, by their parent tool call. session.idle clears both, so an end never seen is not waited on. It never holds a prompt.
-    bool settling;
+    // `overflow`: a start was dropped at `capacity`, so an empty set is not proof that no subagent runs; session.idle clears it too.
+    bool settling, overflow;
     readonly HashSet<string> agents = [];
-    int Background => Math.Max(agents.Count, settling ? 1 : 0);
+    int Background => Math.Max(agents.Count, settling || overflow ? 1 : 0);
     // How much background work is running: nonzero from the loop's idle until the session's, or while a subagent runs. A "background" event
     // says each change.
     public int BackgroundWork { get { lock (gate) { return Background; } } }
@@ -561,10 +562,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             var before = Background;
             switch (Text(p, "type"))
             {
-                case "subagent.started" when Text(data, "toolCallId") is { } call && agents.Count < capacity: agents.Add(call); break;
+                case "subagent.started" when Text(data, "toolCallId") is { } call:
+                    if (agents.Count < capacity || agents.Contains(call)) { agents.Add(call); } else { overflow = true; }
+                    break;
                 case "subagent.completed" or "subagent.failed" when Text(data, "toolCallId") is { } call: agents.Remove(call); break;
                 case "assistant.idle" when !sub: settling = true; break;
-                case "session.idle" when !sub: settling = false; agents.Clear(); break;
+                case "session.idle" when !sub: settling = false; overflow = false; agents.Clear(); break;
             }
             if (Background != before) { Emit("background", null, null); }
         }
@@ -702,7 +705,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             foreach (var op in held.Where(o => o.Admission.Task.IsCompleted)) { op.Now.Reconciling = true; }
             Emit("unknown", current, null, turnId: runtime?.Id); // a runtime turn's end can no longer be seen either
             runtime = null;
-            settling = false; agents.Clear(); // nor can the end of its background work
+            settling = false; overflow = false; agents.Clear(); // nor can the end of its background work
             foreach (var q in questions.Values) { Retire(q.Question.Id, q.Turn); Emit("question-closed", null, null, q.Question.Id); } // no response can reach the agent any more
             questions.Clear();
             resolving.Clear(); // nor can its evidence: answered questions stay admitted, never resolved
