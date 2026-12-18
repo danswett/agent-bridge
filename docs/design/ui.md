@@ -1820,6 +1820,11 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   implemented or declared complete by C1; these rules supersede the older H3 wording for C2.
   It opens at the end, on the latest reply, and stays there as replies arrive until the person
   scrolls; once they scroll, a new reply never moves the view (#1635, #1646).
+  In the Windows app a new reply that arrives whole and does not fit the view, from its first
+  block to the end of the conversation, is shown from its start, and the end is let go there:
+  following it to its end showed it from somewhere inside (owner, Dec 16, #1756). The reader
+  reads down, and scrolling to the end follows again. A reply that fits, and one growing as it
+  streams, are followed to the end as before.
   Returning within 8 px of the Windows conversation's measured end re-engages following
   on the next reply or history update, including after a screen-reader retreat.
   This end-entry tolerance is separate from the 1 px movement tolerance; it does not
@@ -1829,6 +1834,11 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   in leaves the view a line short between corrections, and that notch asks for the end, not to
   leave it (#1756). A reader who had let go and wheels back down to the end as it was at their
   last notch is followed again, wherever the reply has got to since; one who stops short is not.
+  A reader back from the end is not taken to it when the conversation gets shorter under them:
+  a reply they were reading leaves the live list for a history row, and the list clamps the
+  view onto the new end. That is not the reader returning, so following does not re-engage
+  and the place is kept; going to the end themselves, or turning the wheel down there, follows
+  again (#1756).
   Windows tracks synchronous pane/list measure, arrange and forced measurement ownership
   separately from reader movement, so their offset coercion does not consume the end pin.
   Native last-item anchoring follows the pin and yields to reader custody and to a finger, pan
@@ -2388,10 +2398,10 @@ machine, online ones first, then the account's offline machines (#213):
          (the host's working-set sum, labelled "memory in use", not unique RAM). Fewer than three: show
          those; none: "No session to pause." and no Relieve (rule 7).
        - A change of the Health word is announced once, politely; refreshed figures are not announced.
-       - **PWA card structure (#2188):** the existing load feed reports freshness, not a health band,
-         so Health says "Not measured yet". CPU and Memory use fixed label/bar/value columns and
-         whole percentages; memory also shows free GB. Each bar has its freshness mark and word.
-         Age is "Updated 12 s ago" or "Last measured 4 min ago", from the record, never a new timer.
+       - **PWA card (#7658):** the owner's roster-only rule (Dec 15) overrides the load channel here:
+         the PWA shows the roster's word and its age, "Updated 12 s ago" or "Last measured 4 min ago",
+         from `measuredAt`, never a new timer, and no CPU or Memory figures, bars or heaviest sessions.
+         Until the roster publishes the band, Health says "Not measured yet"; offline says "Offline".
     4. **Can run.** Collapsed line "2 agents · 6 models". Open: each agent with its models, efforts and
        contexts exactly as the host lists them. Not reported: the section is hidden.
     5. **Running.** Collapsed line with counts by state, "3 working · 5 idle · 1 needs you", zero
