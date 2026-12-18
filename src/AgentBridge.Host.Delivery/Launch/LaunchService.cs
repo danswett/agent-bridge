@@ -576,7 +576,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Defaults = new LaunchDefaults { Agent = defaultAgent, Workspace = defaultWorkspace, Permissions = Config.Permissions },
             Busy = BusyReason(status: true),
             AgentLaunch = options.AgentLaunchOn?.Invoke() == true ? true : null,
-            Headless = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true ? true : null,
+            // Only while a launch would be admitted now: a full headless store hides the app's and phone's Headless box (#7634).
+            Headless = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true && options.Headless.Admits() is null ? true : null,
             Trust = TrustQuestions() is { Count: > 0 } trust ? trust : null,
             ResumableIncomplete = omitted is { Count: >= 1 } ? new ResumableIncomplete(omitted.Count, omitted.Reason) : null,
         };
@@ -1127,6 +1128,21 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             var (plan, problem) = Settle(request, resolved);
             if (plan is null) { return Refused(problem!); }
+            // Owner decision (Dec 15, headless by default): an agent's ungranted fleet launch that leaves headless unset is headless whenever this
+            // host would take it as one, and otherwise typed, said in the log, never refused for it. false (--typed) is typed; true is asked for,
+            // and refused when it cannot be. A person's, a script's and a granted launch are as before.
+            if (request.Headless is null && worker && !fleet && peer.StartsWith("agent:", StringComparison.Ordinal))
+            {
+                if (TypedByDefault(plan, request) is { } why) { log($"launch {Short(key)}: typed, not headless by default: {why}"); }
+                else
+                {
+                    // Owner ruling (Dec 15, full default): an effort or context only the host's own defaults give is not applied (the runtime
+                    // applies only the model); one asked for keeps the launch typed (TypedByDefault).
+                    if (plan.Effort.Length > 0 || plan.Context.Length > 0)
+                    { log($"launch {Short(key)}: headless by default; the host's default effort '{plan.Effort}' and context '{plan.Context}' are not applied"); }
+                    request = request with { Headless = true };
+                }
+            }
             // An agent's resume (owner, Dec 15) is still held to an approved workspace the person has not excluded, now and at dispatch.
             string? Excluded() => fleet || worker || peer.StartsWith("agent:", StringComparison.Ordinal) ? AgentResumeUnsettled(plan) : null;
             if (Excluded() is { } excluded) { return Refused(excluded); }
@@ -1198,6 +1214,24 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // is held to what a console launch is (MESSAGING's m144): the audit's intent and the launch's record before the keeper starts; once the
     // session the keeper named registers (Copilot's hooks register an ACP session as a console one), the record bound to its process, the
     // audit's terminal row and RequestRegistered. An agent's is the plain ungranted worker's only; its credential is named once its session is bound (H2).
+    // Why an agent's launch that leaves headless unset is typed on this host, or null when it is headless: HeadlessAsync's own conditions, and
+    // the headless side's own (its account and its launch store's room, IHeadlessLauncher.Admits), so a defaulted launch is never refused for
+    // being headless. All read before anything is persisted or started.
+    string? TypedByDefault(Plan plan, LaunchRequest request) =>
+        options.Headless is not { Composed: true } ? "this host's headless path is not composed"
+        : options.HeadlessOn?.Invoke() != true ? "agents.headless.copilot is off"
+        : plan.Launcher.Id != "copilot" ? "only Copilot runs headless"
+        : plan.Resume is not null || plan.Transfer is not null || plan.OneShot ? "only a new session runs headless"
+        : plan.Isolated is not null ? "a new worktree runs typed"
+        : request.Attachments is { Count: > 0 } ? "it has attachments"
+        : plan.Role is not null ? "a worker role runs typed (launch.workerMcp)"
+        : plan.AgentScope is not null ? "the agent launch scope runs typed"
+        // Asked for by the launcher; the host's own defaults alone do not keep it typed (they are not applied, logged in RunAsync).
+        : request.Effort is not null || request.Context is not null ? "an effort or context was asked for (the headless runtime applies only the model)"
+        : request.Profile is not null || request.McpProfiles is { Count: > 0 } ? "a launch profile or MCP profiles"
+        // Last: it may open the headless store, so a launch that is typed anyway never touches it.
+        : options.Headless.Admits();
+
     async Task<LaunchResult> HeadlessAsync(Plan plan, LaunchRequest request, Guid key, string peer, CancellationToken ct,
         Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)
     {
