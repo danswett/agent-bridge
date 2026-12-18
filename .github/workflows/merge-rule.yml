@@ -288,6 +288,8 @@ jobs:
           FAST: ${{ vars.FLEET_MERGERULE != 'off' }}
           CODEX_WAIVER: ${{ vars.CODEX_WAIVER }}
           AB_CI_RELEASE_TRAIN: ${{ vars.AB_CI_RELEASE_TRAIN }}
+          # Native stack tops (owner, Dec 17: stacks land by their top only): =on judges a stack's top with every layer under it (default off).
+          MERGE_RULE_STACK_TOPS: ${{ vars.MERGE_RULE_STACK_TOPS }}
           # Freshness shadow (#8304 D3): FRESHNESS_RULE=shadow logs it (default off); the age bound it reports against; never enforced.
           FRESHNESS_RULE: ${{ vars.FRESHNESS_RULE }}
           FRESHNESS_MAX_AGE_HOURS: ${{ vars.FRESHNESS_MAX_AGE_HOURS }}

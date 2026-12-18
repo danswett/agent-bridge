@@ -2060,6 +2060,32 @@ This is non-authoritative local lint, not placement, a grant, label authority or
 future PR size. It has no GitHub, live-store or PowerShell dependency and does not replace
 the existing Fleet dispatcher/feedback caller. Part of [the native form cut](https://github.com/danswett/agent-bridge/issues/5000).
 
+### Native stack tops (`MERGE_RULE_STACK_TOPS`)
+
+A native GitHub stack lands by its top only (owner, Dec 17, 2026: "by top only, no prefixes"), so with the repository variable
+`MERGE_RULE_STACK_TOPS` set to `on` (case and spaces don't matter; unset or anything else is off, and nothing here applies)
+`merge-rule` also judges the TOP of an open native stack whose base is `main`, and posts on the top's head alone:
+
+- **What is read.** `GET repos/{owner}/{repo}/stacks?pull_request=N` (the sweep reads `stacks?per_page=100&page=K`): the open
+  members, lowest first, each with the head the listing gives. The chain is whole when every member under the lowest open one
+  has merged and none above it is closed. A stack on another base, or a pull request off a branch that is in no stack, is not
+  judged, as before.
+- **The verdict.** The top is judged as a pull request into `main` is. If it doesn't fail, every layer under it is judged the
+  same way, lowest first, at the exact head the stack listed: receipts, checks, draft, labels, main. A layer's size is
+  measured on its own base (`<the layer under it>...head`), the lowest on `main`. The first layer that doesn't pass is the
+  top's verdict (`Stack layer #N: ...`). Then the stack is read again: a head that moved, a layer added, removed or put on
+  top, or a read that failed is a failure (`Stack: ...`). Success is never posted on a stack that can't be read whole.
+- **Layers get no status of their own.** A layer under the top is never judged by itself; an event about one (its review, its
+  checks) judges the top. The lowest layer is into `main` and keeps its own verdict, as today.
+- **Fail closed.** A head the status poster judged before, whose stack can no longer be read or no longer has it on top, gets
+  a failure in place of what it had. At most 40 open layers are judged; a deeper stack fails with that reason.
+- **Cost.** One stacks read before and one after, and for each layer one light and one full read plus a compare, per
+  judgement of a top. The sweep adds one read per hundred stacks and judges every top.
+- **Not yet.** `pull_request_target` still starts runs only for pull requests into `main` (it runs the base branch's copy of
+  the workflow, which for a layer is another pull request's branch): a label or draft change on a layer reaches the top at the
+  next status, check or sweep. Freshness (`FRESHNESS_RULE`) judges only pull requests into `main`. arm-check and Auto arm
+  still refuse a pull request that isn't into `main`, so a top is merged by hand with GitHub's asynchronous merge call, which
+  merges every open layer under the one named.
 ### Mechanical arming: arm-check, and the dormant Auto arm workflow
 
 `agent-bridge-quality arm-check --pr-json FILE --repo DIR` decides, offline, whether a pull

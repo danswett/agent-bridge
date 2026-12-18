@@ -280,6 +280,8 @@ static partial class MergeRuleCommand
         }
         """;
 
+    static readonly string LightAnyBaseQuery = LightQuery.Replace("$base: String!, ", "", StringComparison.Ordinal).Replace("baseRefName: $base, ", "", StringComparison.Ordinal);
+
     /// <summary>One run's reads: what it cost, and each head's files, which never change, read once.</summary>
     sealed class Session(IGitHub github, MergeRuleConfig config, string slug, bool arm64Waiver)
     {
@@ -291,6 +293,10 @@ static partial class MergeRuleCommand
         public double FreshnessMaxAgeHours { get; init; } = 24;
         /// <summary>The FRESHNESS_RULE variable is "shadow" (or "on"): log the freshness line. Unset, "off" or anything else: no line and no read of main's history.</summary>
         public bool FreshnessShadow { get; init; }
+        /// <summary>The MERGE_RULE_STACK_TOPS variable is "on": the top of a native stack on the base is judged, with every layer under it (StackVerdict). Off: only pull requests into the base, as before.</summary>
+        public bool StackTops { get; init; }
+        /// <summary>Each stack member's stack as first read in this evaluation (StackOf): what the judgement started from.</summary>
+        public System.Collections.Concurrent.ConcurrentDictionary<int, StackRead> Stacks { get; } = new();
         /// <summary>The time, for how long a main run has been unreadable.</summary>
         public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.UtcNow;
         /// <summary>Starts one run's job-list read. A test passes one that has finished before the walk looks at it (#4704).</summary>
@@ -501,6 +507,7 @@ static partial class MergeRuleCommand
             ReleaseTrain = string.Equals((variable ?? Environment.GetEnvironmentVariable)("AB_CI_RELEASE_TRAIN"), "true", StringComparison.OrdinalIgnoreCase),
             FreshnessMaxAgeHours = FreshnessMaxAge((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_MAX_AGE_HOURS")),
             FreshnessShadow = FreshnessOn((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_RULE")),
+            StackTops = (variable ?? Environment.GetEnvironmentVariable)("MERGE_RULE_STACK_TOPS")?.Trim().ToLowerInvariant() == "on",
         };
         var problems = 0;
 
@@ -662,7 +669,13 @@ static partial class MergeRuleCommand
             if (!int.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out var n))
                 throw new ArgumentException($"--pr {number} is not a pull request number.");
             var one = FetchOne(session, n, checks: false, history: true, out var oneLight);
-            if (MergeRule.Evaluate(config, session.Main, one) is null)
+            // A layer under a stack's top is never judged by itself: what happened to it is judged on the top.
+            if (one.StackLayer && StackOf(session, one)?.Top is { } top)
+            {
+                output.WriteLine($"#{n} is a layer of the native stack whose top is #{top}: judging #{top}.");
+                one = FetchOne(session, top, checks: false, history: true, out oneLight);
+            }
+            if (one.StackLayer || MergeRule.Evaluate(config, session.Main, one) is null)
             {
                 output.WriteLine($"#{one.Number}: not judged ({one.State.ToLowerInvariant()}, into {one.BaseRef}).");
                 prs = [];
@@ -935,6 +948,12 @@ static partial class MergeRuleCommand
     /// doesn't keep an earlier success.
     /// </summary>
     static (PullRequestFacts Pr, MergeVerdict? Verdict) Assess(Session session, PullRequestFacts light)
+    {
+        var (pr, verdict) = AssessOne(session, light);
+        return light.StackTop && verdict is not null ? (pr, StackVerdict(session, pr, verdict)) : (pr, verdict);
+    }
+
+    static (PullRequestFacts Pr, MergeVerdict? Verdict) AssessOne(Session session, PullRequestFacts light)
     {
         var verdict = MergeRule.Evaluate(session.Config, session.Main, light);
         if (verdict is null || (verdict.State is ("failure" or "error") && !ReceiptsHidden(session.Config, light)))
@@ -1847,6 +1866,12 @@ static partial class MergeRuleCommand
             throw new InvalidOperationException($"{session.Slug} has no pull request #{number}.");
         light = ParseFacts(node, session.Config);
         var facts = ParseFacts(node, session.Config, session.Arm64Waiver, session.PostMerge) with { CodexWaiverOn = session.CodexWaiver };
+        if (session.StackTops && light.State == "OPEN" && light.BaseRef != session.Config.Base)
+        {
+            var (top, layer, problem) = StackRole(session, light);
+            light = light with { StackTop = top, StackLayer = layer, StackProblem = problem };
+            facts = facts with { StackTop = top, StackLayer = layer, StackProblem = problem };
+        }
         return history ? WithReceiptHistory(session, facts) : facts;
     }
 
@@ -1858,7 +1883,7 @@ static partial class MergeRuleCommand
     static PullRequestFacts FetchFull(Session session, int number)
     {
         var facts = FetchOne(session, number, checks: true, history: true);
-        var (files, complete, whole) = FilesOf(session, facts.HeadSha);
+        var (files, complete, whole) = FilesOf(session, facts.StackTop || facts.StackLayer ? facts.BaseRef : session.Config.Base, facts.HeadSha);
         return facts with { Files = files, FilesComplete = complete, Whole = whole };
     }
 
@@ -1867,12 +1892,14 @@ static partial class MergeRuleCommand
     /// request's own diff does. GitHub lists at most 300 files there, so 300 means "maybe more",
     /// which counts as incomplete, as a missing list does. Renamed files' old paths count too.
     /// </summary>
-    static (List<string> Files, bool Complete, long? Whole) FilesOf(Session session, string sha)
+    static (List<string> Files, bool Complete, long? Whole) FilesOf(Session session, string @base, string sha)
     {
-        if (session.FilesBySha.TryGetValue(sha, out var known))
+        // A stack's layer is measured on its own base branch (the layer under it), so the key names the base too.
+        var key = @base == session.Config.Base ? sha : $"{@base}...{sha}";
+        if (session.FilesBySha.TryGetValue(key, out var known))
             return known;
-        using var doc = session.Rest(ComparePath(session.Slug, session.Config.Base, sha));
-        return session.FilesBySha[sha] = CompareFiles(doc.RootElement);
+        using var doc = session.Rest(ComparePath(session.Slug, @base, sha));
+        return session.FilesBySha[key] = CompareFiles(doc.RootElement);
     }
 
     internal static string ComparePath(string slug, string @base, string sha) => $"repos/{slug}/compare/{Uri.EscapeDataString(@base)}...{sha}";
@@ -1934,7 +1961,130 @@ static partial class MergeRuleCommand
             }
         }
         while (cursor is not null);
-        return (prs, null);
+        if (!session.StackTops)
+            return (prs, null);
+        // The sweep judges every native stack's top too. A stacks page or a top that can't be read cuts the list, as a failed page does.
+        try
+        {
+            for (var page = 1; page <= StackPages; page++)
+            {
+                using var doc = session.Rest($"repos/{session.Slug}/stacks?per_page=100&page={page}");
+                foreach (var stack in doc.RootElement.EnumerateArray())
+                    if (ReadStack(session, stack) is { Top: { } top } read && read.Layers.Count > 1 && prs.All(p => p.Number != top))
+                    {
+                        foreach (var (member, _) in read.Layers) session.Stacks.TryAdd(member, read);
+                        FetchOne(session, top, checks: false, history: false, out var light);
+                        prs.Add(light);
+                    }
+                if (doc.RootElement.GetArrayLength() < 100) return (prs, null);
+            }
+            return (prs, $"more than {StackPages * 100} native stacks");
+        }
+        catch (Exception e) when (IsReadFailure(e))
+        {
+            return (prs, $"native stacks: {e.Message}");
+        }
+    }
+
+    internal const int MaxStackLayers = 40, StackPages = 10;
+
+    /// <summary>A pull request's native stack on the base: its top and its open layers, lowest first, each with the head the listing gave; Top is null when it is in none. Error: the read failed, or the chain doesn't reach the base whole.</summary>
+    internal sealed record StackRead(int? Top, IReadOnlyList<(int Number, string Sha)> Layers, string? Error);
+
+    /// <summary>One stack of GitHub's stacks answer, if it is open and on the base: null otherwise. The chain is whole when every member under the lowest open one has merged and none above it is closed.</summary>
+    static StackRead? ReadStack(Session session, JsonElement stack)
+    {
+        if (!stack.GetProperty("open").GetBoolean() || stack.GetProperty("base").GetProperty("ref").GetString() != session.Config.Base)
+            return null;
+        var members = stack.GetProperty("pull_requests").EnumerateArray().ToList();
+        static bool Open(JsonElement m) => m.GetProperty("state").GetString() == "open";
+        var layers = members.Where(Open).Select(m => (m.GetProperty("number").GetInt32(), m.GetProperty("head").GetProperty("sha").GetString() ?? "")).ToList();
+        if (layers.Count == 0)
+            return null;
+        var first = members.FindIndex(Open);
+        var whole = members.Take(first).All(m => m.TryGetProperty("merged_at", out var merged) && merged.ValueKind == JsonValueKind.String) && members.Skip(first).All(Open);
+        return new(layers[^1].Item1, layers, !whole ? "a layer of its native stack was closed without merging"
+            : layers.Count > MaxStackLayers ? $"its native stack has {layers.Count} open layers (at most {MaxStackLayers} are judged)" : null);
+    }
+
+    /// <summary>The stack a pull request is in, read now (not from the evaluation's memory): a failed read is an Error with no top.</summary>
+    static StackRead ReadStack(Session session, int number)
+    {
+        try
+        {
+            using var doc = session.Rest($"repos/{session.Slug}/stacks?pull_request={number}");
+            foreach (var stack in doc.RootElement.EnumerateArray())
+                if (ReadStack(session, stack) is { } read && read.Layers.Any(l => l.Number == number))
+                    return read;
+            return new(null, [], null);
+        }
+        catch (Exception e) when (IsReadFailure(e))
+        {
+            return new(null, [], $"couldn't read #{number}'s native stack: {e.Message}");
+        }
+    }
+
+    /// <summary>A pull request's stack as this evaluation first read it, every member remembered from the one read; null with the rule off.</summary>
+    static StackRead? StackOf(Session session, PullRequestFacts pr)
+    {
+        if (!session.StackTops || pr.State != "OPEN")
+            return null;
+        if (session.Stacks.TryGetValue(pr.Number, out var known))
+            return known;
+        var read = ReadStack(session, pr.Number);
+        foreach (var (member, _) in read.Layers) session.Stacks.TryAdd(member, read);
+        return session.Stacks.GetOrAdd(pr.Number, read);
+    }
+
+    /// <summary>
+    /// What a pull request not into the base is: a stack's top (judged), a layer under one (judged only on its top), or neither.
+    /// Fail closed: one the status poster already judged, whose stack can no longer be read or no longer has it on top, is still
+    /// judged, to a failure that replaces what it had.
+    /// </summary>
+    static (bool Top, bool Layer, string? Problem) StackRole(Session session, PullRequestFacts pr)
+    {
+        var stack = StackOf(session, pr)!;
+        if (stack.Top == pr.Number)
+            return (true, false, stack.Error);
+        var problem = stack.Error ?? (stack.Top is { } top ? $"#{top} is now the top of its native stack" : "it is no longer in a native stack");
+        return Previous(session.Config, pr) is not null ? (true, false, problem) : (false, stack.Top is not null, null);
+    }
+
+    /// <summary>
+    /// The verdict on a stack's top: its own, unless a layer under it doesn't pass at the exact head the stack listed, lowest
+    /// first, each judged as a pull request into the base is but sized on its own base. The stack is read again afterwards:
+    /// a head, a layer or the top that changed meanwhile fails it, as anything unreadable does. Never success on a guess.
+    /// </summary>
+    static MergeVerdict StackVerdict(Session session, PullRequestFacts top, MergeVerdict own)
+    {
+        MergeVerdict Fail(string why) => new("failure", MergeRule.Truncate(MergeRule.Printable($"Stack: {why}")), [why], []);
+        if (top.StackProblem is { } problem)
+            return Fail(problem);
+        if (own.State is "failure" or "error")
+            return own;
+        var before = StackOf(session, top)!;
+        foreach (var (number, sha) in before.Layers.SkipLast(1))
+        {
+            MergeVerdict? verdict;
+            PullRequestFacts layer;
+            try
+            {
+                FetchOne(session, number, checks: false, history: false, out var light);
+                (layer, verdict) = AssessOne(session, light.BaseRef == session.Config.Base ? light : light with { StackLayer = true, StackTop = false, StackProblem = null });
+            }
+            catch (Exception e) when (IsReadFailure(e))
+            {
+                return MergeRule.ReadError(top with { Number = number, HeadSha = sha }, e.Message);
+            }
+            if (verdict is null || !SameSha(layer.HeadSha, sha))
+                return Fail($"layer #{number} moved or closed while it was judged");
+            if (verdict.State != "success")
+                return verdict with { Description = MergeRule.Truncate($"Stack layer #{number}: {verdict.Description}") };
+        }
+        var after = ReadStack(session, top.Number);
+        if (after.Error is not null || after.Top != top.Number || !after.Layers.SequenceEqual(before.Layers) || !SameSha(before.Layers[^1].Sha, top.HeadSha))
+            return Fail(after.Error ?? "it moved while it was judged");
+        return own with { Reasons = [.. own.Reasons, $"native stack: {before.Layers.Count} layers judged at their heads ({string.Join(", ", before.Layers.Select(l => $"#{l.Number} {MergeRule.Short(l.Sha)}"))})"] };
     }
 
     /// <summary>
@@ -1953,12 +2103,15 @@ static partial class MergeRuleCommand
         var read = 0;
         do
         {
-            var variables = new Dictionary<string, object> { ["owner"] = owner, ["name"] = name, ["base"] = session.Config.Base };
+            var variables = new Dictionary<string, object> { ["owner"] = owner, ["name"] = name };
+            if (!session.StackTops)
+                variables["base"] = session.Config.Base;
             if (cursor is not null)
                 variables["cursor"] = cursor;
             try
             {
-                using var doc = session.GraphQL(LightQuery, variables);
+                // With stack tops judged, a head may be a layer's: every base is listed, and StackJudged keeps what is judged.
+                using var doc = session.GraphQL(session.StackTops ? LightAnyBaseQuery : LightQuery, variables);
                 var page = doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequests");
                 foreach (var node in page.GetProperty("nodes").EnumerateArray())
                 {
@@ -1996,7 +2149,29 @@ static partial class MergeRuleCommand
         }
         if (known is not null && prs.All(p => p.Number != known.Number))
             prs.Add(known);
-        return (prs, error);
+        return session.StackTops ? StackJudged(session, prs, error) : (prs, error);
+    }
+
+    /// <summary>
+    /// What is judged for the pull requests on one head: one into the base or a stack's top, itself; and for any member of a
+    /// native stack, its top, since a layer's review, checks or push change the top's verdict. A layer by itself, or a pull
+    /// request into another branch that is in no stack, is not judged.
+    /// </summary>
+    static (List<PullRequestFacts> Prs, string? Error) StackJudged(Session session, List<PullRequestFacts> prs, string? error)
+    {
+        var judged = prs.Where(p => p.BaseRef == session.Config.Base || p.StackTop).ToList();
+        foreach (var pr in prs)
+            if (StackOf(session, pr) is { Top: { } top } && judged.All(j => j.Number != top))
+                try
+                {
+                    FetchOne(session, top, checks: false, history: false, out var light);
+                    judged.Add(light);
+                }
+                catch (Exception e) when (IsReadFailure(e))
+                {
+                    error ??= e.Message;
+                }
+        return (judged, error);
     }
 
     /// <summary>
