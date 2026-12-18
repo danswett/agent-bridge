@@ -1288,6 +1288,66 @@ public partial class MergeRuleTests
         Assert.Null(facts.CodeQlRun);
     }
 
+    // Freshness shadow (#8304 D3): every judgement logs the CI run's age in hours and in main commits since; it enforces nothing.
+    [Fact]
+    public void The_freshness_shadow_logs_hours_and_commits_behind_and_never_changes_the_verdict()
+    {
+        var tested = DateTimeOffset.UtcNow.AddHours(-30);
+        var ci = Suite("github-actions", new { databaseId = 11, @event = "pull_request", createdAt = tested.ToString("o"), workflow = new { name = "CI" } }, "COMPLETED", "SUCCESS");
+        var dated = JsonSerializer.Serialize(new[] { 1, 2, 40 }.Select(h => new { sha = Sha(h), commit = new { committer = new { date = tested.AddHours(h == 40 ? -10 : h).ToString("o") } } }));
+        var config = WriteConfig();
+        try
+        {
+            string Judge(FakeGitHub github, string? rule = "shadow", string? maxAge = null)
+            {
+                RecordMain(github, config);
+                var output = new StringWriter();
+                Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config], output, github, OnMain,
+                    variable: name => name switch { "FRESHNESS_RULE" => rule, "FRESHNESS_MAX_AGE_HOURS" => maxAge, _ => null }));
+                return output.ToString();
+            }
+            var read = Judge(new FakeGitHub(GraphQLPullRequest(Head, extraSuites: [ci]), mainCommits: dated));
+            var unreadable = Judge(new FakeGitHub(GraphQLPullRequest(Head, extraSuites: [ci])));
+            var none = Judge(new FakeGitHub(GraphQLPullRequest(Head)));
+
+            Assert.Matches($@"    freshness \(shadow\): pr=42 head={Head} verdict=\w+ run=11 tested_at=\S+Z hours=30\.0 commits_behind=2 would_refuse=yes \(over 24h\)", read);
+            Assert.Contains("hours=30.0 commits_behind=unreadable would_refuse=yes", unreadable, StringComparison.Ordinal);
+            Assert.Matches($@"freshness \(shadow\): pr=42 head={Head} verdict=\w+ run=none unreadable", none);
+            static string Verdict(string output) => output.Split('\n').First(line => line.StartsWith("#42 ", StringComparison.Ordinal));
+            Assert.Equal(Verdict(none), Verdict(read));
+            Assert.Equal(Verdict(none), Verdict(unreadable));
+
+            // Off by default: absent or "off" logs no line and never reads main's history; the verdict is the same.
+            foreach (var rule in new string?[] { null, "off" })
+            {
+                var github = new FakeGitHub(GraphQLPullRequest(Head, extraSuites: [ci]), mainCommits: dated);
+                var off = Judge(github, rule);
+                Assert.DoesNotContain("freshness", off, StringComparison.Ordinal);
+                Assert.DoesNotContain(github.RestPaths, p => p.Contains("commits?sha=main", StringComparison.Ordinal));
+                Assert.Equal(Verdict(read), Verdict(off));
+            }
+            // A bound that is not a finite number falls back to 24.
+            Assert.Contains("would_refuse=yes (over 24h)", Judge(new FakeGitHub(GraphQLPullRequest(Head, extraSuites: [ci]), mainCommits: dated), maxAge: "Infinity"), StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.Delete(config);
+        }
+    }
+
+    [Theory]
+    [InlineData(100, 100, ">=100")]
+    [InlineData(100, 99, "99")]
+    [InlineData(3, 3, "3")]
+    public void The_freshness_shadow_says_when_main_moved_past_its_lookback(int read, int newer, string expected)
+    {
+        var tested = new DateTimeOffset(2026, 12, 16, 0, 0, 0, TimeSpan.Zero);
+        var facts = new PullRequestFacts(42, "OPEN", false, "main", Head, [], [], true, [], [], null, null) { TestedRunId = 7, TestedAt = tested };
+        var times = Enumerable.Range(0, read).Select(i => i < newer ? tested.AddMinutes(1 + i) : tested.AddMinutes(-1 - i)).ToList();
+        Assert.Equal($"freshness (shadow): pr=42 head={Head} verdict=success run=7 tested_at=2026-12-16T00:00:00Z hours=6.0 commits_behind={expected} would_refuse=no (over 8h)",
+            MergeRuleCommand.FreshnessLine(facts, "verdict=success", tested.AddHours(6), 8, () => times));
+    }
+
     [Fact]
     public void A_dry_run_posts_nothing_a_post_skips_a_status_that_already_says_the_same_and_a_renamed_files_old_path_counts()
     {
@@ -2019,7 +2079,7 @@ public partial class MergeRuleTests
         // Off, every writer, scoped or not, takes the one global group again.
         var group = Scalar(concurrency, "group").Trim();
         Assert.Contains("format('merge-rule-head-{0}'", group, StringComparison.Ordinal);
-        Assert.Equal("merge-rule", IfExpression.Value(group[3..^2], new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+        Assert.Equal("merge-rule-writer-v2", IfExpression.Value(group[3..^2], new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
         {
             ["vars.FLEET_MERGERULE"] = "off", ["github.event_name"] = "pull_request_target", ["github.event.pull_request.head.sha"] = Head,
             ["github.repository"] = "danswett/agent-bridge",
@@ -4137,7 +4197,7 @@ public partial class MergeRuleTests
         var writer = (YamlMappingNode)job.Children[new YamlScalarNode("concurrency")];
         string Scalar(YamlMappingNode node, string key) => node.Children[new YamlScalarNode(key)].ToString();
         var group = Scalar(admission, "group");
-        Assert.StartsWith("merge-rule-admit-${{", group, StringComparison.Ordinal);
+        Assert.StartsWith("merge-rule-admit-v2-${{", group, StringComparison.Ordinal);
         var cancel = Scalar(admission, "cancel-in-progress").Replace("${{", "").Replace("}}", "");
         var writerGroup = Scalar(writer, "group").Trim();
         var judgeStep = ((YamlSequenceNode)job.Children[new YamlScalarNode("steps")]).Cast<YamlMappingNode>()
@@ -4145,6 +4205,8 @@ public partial class MergeRuleTests
         var lockedHead = ((YamlMappingNode)judgeStep.Children[new YamlScalarNode("env")]).Children[new YamlScalarNode("LOCKED_HEAD")].ToString().Trim();
         Assert.Equal("false", Scalar(writer, "cancel-in-progress"));
         Assert.Equal("max", Scalar(writer, "queue"));
+        // Head locks only with the merge step on (barrier slice 4).
+        github["vars.MERGE_STEP"] = "on";
         foreach (var head in new[] { "head-a", "head-b" })
         {
             github["github.run_id"] = "run-" + head;
@@ -4174,19 +4236,20 @@ public partial class MergeRuleTests
                     IfExpression.Value(name[3..^2], github));
                 // A scoped writer holds only its head's lock, and judges exactly that head; a sweep holds the global one.
                 // Labels (holds) and the MERGE_RULE_HEAD_LOCK switch keep the global lock too. Two heads, two locks.
-                Assert.Equal(sweep is null ? "merge-rule-head-" + head : "merge-rule", IfExpression.Value(writerGroup[3..^2], github));
+                Assert.Equal(sweep is null ? "merge-rule-head-" + head : "merge-rule-writer-v2", IfExpression.Value(writerGroup[3..^2], github));
                 Assert.Equal(sweep is null ? head : "", IfExpression.Value(lockedHead[3..^2], github));
-                foreach (var (key, value) in new[] { ("vars.FLEET_MERGERULE", "off"), ("vars.MERGE_RULE_HEAD_LOCK", "off") })
+                foreach (var (key, value, restore) in new (string, string?, string?)[] { ("vars.FLEET_MERGERULE", "off", null),
+                    ("vars.MERGE_RULE_HEAD_LOCK", "off", null), ("vars.MERGE_STEP", null, "on"), ("vars.MERGE_STEP", "off", "on") })
                 {
                     github[key] = value;
-                    Assert.Equal("merge-rule", IfExpression.Value(writerGroup[3..^2], github));
+                    Assert.Equal("merge-rule-writer-v2", IfExpression.Value(writerGroup[3..^2], github));
                     Assert.Equal("", IfExpression.Value(lockedHead[3..^2], github));
-                    github[key] = null;
+                    github[key] = restore;
                 }
                 if (eventName == "pull_request_target")
                 {
                     github["github.event.action"] = "labeled";
-                    Assert.Equal("merge-rule", IfExpression.Value(writerGroup[3..^2], github));
+                    Assert.Equal("merge-rule-writer-v2", IfExpression.Value(writerGroup[3..^2], github));
                     Assert.Equal("", IfExpression.Value(lockedHead[3..^2], github));
                     github["github.event.action"] = action;
                 }
@@ -4289,8 +4352,8 @@ public partial class MergeRuleTests
         var cron = Run("schedule", "run-cron");
         var dispatch = Run("workflow_dispatch", "run-dispatch");
 
-        Assert.Equal(["merge-rule-admit-sweep", "merge-rule-admit-backstop", "merge-rule-admit-dispatch"],
-            new[] { main, cron, dispatch }.Select(r => "merge-rule-admit-" + Slot(r)));
+        Assert.Equal(["merge-rule-admit-v2-sweep", "merge-rule-admit-v2-backstop", "merge-rule-admit-v2-dispatch"],
+            new[] { main, cron, dispatch }.Select(r => "merge-rule-admit-v2-" + Slot(r)));
         Assert.All(new[] { main, cron, dispatch }, run => Assert.False(IfExpression.Evaluate(cancel, run)));
         Assert.Equal(Slot(main), Slot(Run("workflow_run", "run-main-2")));
     }
@@ -4424,7 +4487,7 @@ public partial class MergeRuleTests
 
         public static object? Value(string condition, IReadOnlyDictionary<string, string?> context)
         {
-            var tokens = System.Text.RegularExpressions.Regex.Matches(condition, @"\s*(\(|\)|,|&&|\|\||==|!=|!|'(?:[^']|'')*'|[0-9]+|[A-Za-z_][A-Za-z0-9_.\-]*)\s*")
+            var tokens = System.Text.RegularExpressions.Regex.Matches(condition, @"\s*(\(|\)|,|&&|\|\||==|!=|!|'(?:[^']|'')*'|[0-9]+|[A-Za-z_][A-Za-z0-9_.*\-]*)\s*")
                 .Select(m => m.Groups[1].Value).ToList();
             Assert.Equal(System.Text.RegularExpressions.Regex.Replace(condition, @"\s", ""), string.Concat(tokens).Replace(" ", "", StringComparison.Ordinal));
             var position = 0;

@@ -109,7 +109,7 @@ internal sealed partial class DeliveryLaneScheduler
                 // Owner HOLD: mail the mailbox could not file does not keep the doorbell from announcing what it did file, so a read makes room.
                 if (!admitted || uncertain || gate.HasUncertainWorker || dispatching.Contains(session) || Head(session) is not null && !HeldUnfiled(session) ||
                     parked.ContainsKey(session) ||
-                    mail.Owed(session) is not { } target || TargetFailure?.Invoke(session) is not null || Adapter(session) != AgentKind.Copilot ||
+                    mail.Owed(session) is not { } target || TargetFailure?.Invoke(session) is not null || !MailboxRouting.Rings(Adapter(session)) ||
                     screen(session) is not { Idle: true, Empty: true } || !mail.Authorized(session)) { return null; }
                 dispatching.Add(session);
                 return target;

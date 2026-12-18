@@ -265,3 +265,128 @@ for (const width of [1440, 390]) {
     });
   });
 }
+
+const DELEGATING = '8c4e1f20-5a7b-4d3c-9e61-0b2f7d9a1c35';
+const groupState = (page) => page.locator('#session-list > *').evaluateAll((els) => {
+  const state = { pinned: [], groups: [], sessions: [] };
+  let target = state.sessions;
+  for (const el of els) {
+    if (el.matches('.session-group-toggle')) {
+      const group = { name: el.querySelector('.group-name').textContent, ids: [] };
+      state.groups.push(group);
+      target = group.ids;
+    } else if (el.dataset.group === 'pinned') { target = state.pinned; }
+    else if (el.dataset.group === 'sessions') { target = state.sessions; }
+    else if (el.matches('.session')) { target.push(el.dataset.id); }
+  }
+  return state;
+});
+
+for (const { name, id, key, expected } of [
+  { name: 'Alt+ArrowDown on the last row of a group moves it to the top of the next group', id: COPILOT, key: 'Alt+ArrowDown', expected: [[], [COPILOT, CLAUDE], [DELEGATING]] },
+  { name: 'Alt+ArrowUp on the first row of a group moves it to the foot of the previous group', id: CLAUDE, key: 'Alt+ArrowUp', expected: [[COPILOT, CLAUDE], [], [DELEGATING]] },
+  { name: 'Alt+ArrowDown on the last group enters the top of Sessions', id: CLAUDE, key: 'Alt+ArrowDown', expected: [[COPILOT], [], [CLAUDE, DELEGATING]] },
+  { name: 'Alt+ArrowUp on the first Sessions row enters the foot of the last group', id: DELEGATING, key: 'Alt+ArrowUp', expected: [[COPILOT], [CLAUDE, DELEGATING], []] },
+]) {
+  test(`${name} and keeps membership and order after reload`, async ({ page }) => {
+    await setup(page);
+    await page.evaluate((id) => {
+      const d = window.agentBridgeDemo;
+      d.page.order.setGroup(`demo\n${id}`, d.page.order.createGroup('Personal'));
+      d.page.view.render();
+    }, CLAUDE);
+    const button = row(page, id).locator('.row-main');
+    await button.press(key);
+    await expect(button).toBeFocused();
+    const expectedState = { pinned: [CODEX], groups: [{ name: 'Team', ids: expected[0] }, { name: 'Personal', ids: expected[1] }], sessions: expected[2] };
+    await expect.poll(() => groupState(page)).toEqual(expectedState);
+    await page.reload();
+    await page.waitForSelector('html[data-demo-ready]');
+    await expect.poll(() => groupState(page)).toEqual(expectedState);
+  });
+}
+
+test('Alt keys skip a collapsed group, preserve focus and stop at Pinned and Sessions edges', async ({ page }) => {
+  await setup(page);
+  await page.evaluate((id) => {
+    const d = window.agentBridgeDemo, o = d.page.order;
+    const personal = o.createGroup('Personal');
+    o.setGroup(`demo\n${id}`, personal);
+    o.setGroupCollapsed(personal, true);
+    d.page.view.render();
+  }, CLAUDE);
+  const moving = row(page, COPILOT).locator('.row-main');
+  await moving.press('Alt+ArrowDown');
+  await expect(moving).toBeFocused();
+  await expect.poll(async () => (await groupState(page)).sessions).toEqual([COPILOT, DELEGATING]);
+  await moving.press('Alt+ArrowUp');
+  await expect(moving).toBeFocused();
+  const before = await groupState(page);
+  for (const [id, key] of [[COPILOT, 'Alt+ArrowUp'], [DELEGATING, 'Alt+ArrowDown'], [CODEX, 'Alt+ArrowUp'], [CODEX, 'Alt+ArrowDown']]) {
+    const button = row(page, id).locator('.row-main');
+    await button.press(key);
+    await expect(button).toBeFocused();
+    expect(await groupState(page)).toEqual(before);
+  }
+  await page.reload();
+  await page.waitForSelector('html[data-demo-ready]');
+  expect(await groupState(page)).toEqual(before);
+});
+
+test.describe('dragging onto a group header (#1860)', () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+
+  test('a row dragged onto another group header joins that group; its own header and Escape do nothing', async ({ page }) => {
+    await setup(page);
+    await page.evaluate((id) => {
+      const o = window.agentBridgeDemo.page.view.order;
+      o.setGroup(`demo\n${id}`, o.createGroup('Personal'));
+      window.agentBridgeDemo.page.view.render();
+    }, COPILOT);
+    const personal = page.getByRole('button', { name: /^Personal, 1 session/ });
+    const team = page.getByRole('button', { name: /^Team, / });
+    const grab = async () => {
+      await row(page, CLAUDE).hover();
+      const handle = await row(page, CLAUDE).locator('.drag-handle').boundingBox();
+      await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
+      await page.mouse.down();
+    };
+    const over = async (target) => {
+      const box = await target.boundingBox();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 6 });
+    };
+
+    await grab();
+    await over(team);
+    await expect(team).not.toHaveClass(/\bdrop-into\b/);
+    await over(personal);
+    await expect(personal).toHaveClass(/\bdrop-into\b/);
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    await expect(page.locator('.drop-into, .dragging')).toHaveCount(0);
+    expect(await page.evaluate((id) => window.agentBridgeDemo.page.view.order.groups.find((g) => g.id === window.agentBridgeDemo.page.view.order.groupFor(`demo\n${id}`)).name, CLAUDE)).toBe('Team');
+
+    await grab();
+    await over(personal);
+    await page.mouse.up();
+    await expect(page.locator('.drop-into, .dragging')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /^Personal, 2 sessions/ })).toBeVisible();
+    await expect(row(page, CLAUDE).locator('.row-main')).toBeFocused();
+    await page.reload();
+    await page.waitForSelector('html[data-demo-ready]');
+    await expect(page.getByRole('button', { name: /^Personal, 2 sessions/ })).toBeVisible();
+  });
+
+  test('a long press on touch offers Move to group', async ({ page, browserName }) => {
+    test.skip(browserName !== 'chromium', 'touch long press is emulated in Chromium only');
+    await setup(page);
+    const main = row(page, CLAUDE).locator('.row-main');
+    const box = await main.boundingBox();
+    const cdp = await page.context().newCDPSession(page);
+    const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+    await page.waitForTimeout(800);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect(page.getByRole('menuitem', { name: 'Move to group', exact: true })).toBeVisible();
+  });
+});
