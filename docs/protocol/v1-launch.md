@@ -277,7 +277,7 @@ A pending folder-trust question, in `launch.options`' `trust` and a launch resul
 | `warning` | The agent's own words, from its window (paragraphs separated by `\n`), at most 2 KiB. Absent when its window could not be read in full |
 | `askedAt` | When it was first seen |
 | `wasAskingAt` | Only on a launch [left waiting](#left-waiting-at-a-question): when the host last read the question in its window |
-| `answerable` | Whether `launch.trust.answer` from **this** device can answer it now. When not, `atMachine` says why, and how to change that where a person can: the machine's setting is off (the default), no device or not this one is approved there, this device is not a person's (`host`), the machine is read-only or agent-ha-bridge runs there, an answer was already typed or one is being typed, or its window could not be read in full. Always false on a host's own pipe |
+| `answerable` | Whether `launch.trust.answer` from **this** caller can answer it now. When not, `atMachine` says why, and how to change that where a person can: the machine's setting is off (the default), no device or not this one is approved there, this device is not a person's (`host`), the machine is read-only or agent-ha-bridge runs there, an answer was already typed or one is being typed, or its window could not be read in full. On a host's own pipe, only the authenticated local App can answer; always false for any other pipe caller |
 
 A client that does not know these fields ignores them, as it ignores any; old hosts send none.
 
@@ -303,7 +303,7 @@ its process still runs and no session has registered, it stays in `launch.option
 
 ### `launch.trust.answer`
 
-Only with `launch.trust`, on a channel through the relay. Request `data`:
+Only with `launch.trust`. Through the relay, request `data`:
 
 ```json
 {
@@ -320,7 +320,14 @@ other), `principal` the device itself, `target.machine` this machine, `target.se
 question's `id`, and `to` this machine. Its `request` is the press: a repeat gets the first
 outcome and types nothing.
 
-A host acts on it only if all of these hold, and otherwise answers `refused` and types nothing:
+The local App on this machine answers at the machine: it does not need relay, pairing, `launch.remoteFolderTrust` or an approved device, and no device gains authority from it. Its pipe request is
+`{ "request": UUID, "question": id, "choice": "trust" | "quit" }`, without a signed command.
+Fresh App process ancestry, no agent/script credential, and an open local channel are required;
+CLI, agent, script and untraceable callers are refused. This authority is checked again before
+every key, including under the injector's typing slot. The same window, highlight, idempotency
+and read-only checks apply. Other pipe callers are never offered `launch.trust`.
+
+Through the relay, a host acts on it only if all of these hold, and otherwise answers `refused` and types nothing:
 
 * the machine allows it: `launch.remoteFolderTrust` is on in its `config.json`, which only a
   person at the machine changes (its terminal, or the Windows app's Settings, a trusted local

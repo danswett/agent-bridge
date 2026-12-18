@@ -2,6 +2,7 @@ using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using Xunit;
@@ -118,6 +119,74 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         var data = JsonSerializer.SerializeToNode(settings, ProtocolJson.Options)!.AsObject();
         data["request"] = Guid.NewGuid().ToString();
         return await RequestAsync(ch, LaunchProtocol.Launch, data);
+    }
+
+    [Theory]
+    [InlineData(CallerKind.App), InlineData(CallerKind.Agent), InlineData(CallerKind.HostCli), InlineData(CallerKind.Other)]
+    public async Task Only_the_local_app_can_answer_without_relay_or_remote_trust_settings(CallerKind kind)
+    {
+        screens.Rows = CopilotAsks();
+        var launcher = Launcher(Config(c => c with { RemoteFolderTrust = false }));
+        var service = new SessionService(source, new MachineInfo("host-id", "Test", "windows", "0.1.0"), launcher: launcher);
+        var handler = LocalApi.Handler(service, null!, new FixedCallerGuard(new Caller(kind, "fixture")));
+        using var profile = new SocketProfile();
+        await using var server = LocalServer.Start(profile.Endpoint, handler);
+        await using var ch = await LocalClient.ConnectAsync(profile.Endpoint, Patience);
+        // Start through the service, so non-app callers can exercise the answer boundary too.
+        await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Workspace = "App", Prompt = "go" }, "fixture");
+        var choices = kind == CallerKind.App ? await ch.CallAsync<LaunchOptions>(LaunchProtocol.Options)
+            : Assert.IsType<LaunchOptions>(await service.HandleAsync(new PipeChannel(), LaunchProtocol.Options, JsonSerializer.SerializeToElement(new { })));
+        var q = Assert.Single(choices.Trust!);
+        Assert.Equal(kind == CallerKind.App, q.Answerable);
+        screens.OnTyped = _ => screens.Rows = ["╻", "┃"];
+        var data = new { request = Guid.NewGuid().ToString(), question = q.Id, choice = "trust" };
+        if (kind == CallerKind.App)
+        {
+            Assert.Equal(TrustAnswerOutcome.Started, (await ch.CallAsync<TrustAnswerResult>(TrustProtocol.Answer, data)).Outcome);
+            Assert.Single(screens.Typed);
+        }
+        else
+        {
+            Assert.Equal(TrustAnswerOutcome.Refused, (await ch.CallAsync<TrustAnswerResult>(TrustProtocol.Answer, data)).Outcome);
+            Assert.Empty(screens.Typed);
+        }
+    }
+
+    [Theory]
+    [InlineData(true), InlineData(false)]
+    public async Task Person_authority_is_rechecked_after_moving_the_highlight_before_Enter(bool local)
+    {
+        using var profile = new SocketProfile();
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        screens.Rows = ClaudeAsks();
+        var answers = ServeTrust(Trusting());
+        var kind = CallerKind.App;
+        var handler = LocalApi.Handler(new SessionService(source, new MachineInfo("host-id", "Test", "windows", "0.1.0"), launcher: trustLauncher),
+            null!, new ChangingCaller(() => kind));
+        await using var server = LocalServer.Start(profile.Endpoint, handler);
+        await using var pipe = await LocalClient.ConnectAsync(profile.Endpoint, Patience);
+        var ch = await OpenAsync();
+        var q = (await LaunchTrustAsync(ch, new { agent = "claude", workspace = "App", prompt = "go" })).GetProperty("trust").GetProperty("id").GetString()!;
+        screens.OnTyped = _ => { screens.Rows = ClaudeAsks(onYes: true); kind = CallerKind.Agent; trustLauncher.TrustDevices = []; };
+        var answer = local
+            ? await pipe.CallAsync<TrustAnswerResult>(TrustProtocol.Answer, new { request = Guid.NewGuid().ToString(), question = q, choice = "trust" })
+            : await answers.AnswerAsync(client.Id, JsonSerializer.SerializeToElement(Answer(ch, q, "trust", client.Key), ProtocolJson.Options));
+        Assert.Equal(TrustAnswerOutcome.Unconfirmed, answer.Outcome);
+        Assert.Contains("Enter was not pressed", answer.Reason);
+        Assert.False(Assert.Single(Assert.Single(screens.Plans).Sends).Enter);
+    }
+
+    sealed class ChangingCaller(Func<CallerKind> kind) : ICallerGuard
+    {
+        public Caller Classify(IProtocolChannel channel, bool fresh = false) => new(kind(), "fixture");
+    }
+
+    sealed class SocketProfile : IDisposable
+    {
+        public LocalEndpoint Endpoint { get; } = LocalEndpoint.For(Path.Combine(Path.GetTempPath(), "ablt-" + Guid.NewGuid().ToString("N")[..8]));
+        public SocketProfile() { Assert.InRange(Endpoint.Address.Length, 1, 103); Directory.CreateDirectory(Endpoint.Folder); }
+        public void Dispose() { if (Directory.Exists(Endpoint.Folder)) { Directory.Delete(Endpoint.Folder, true); } }
     }
 
     [Fact]
