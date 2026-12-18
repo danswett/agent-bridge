@@ -46,6 +46,26 @@ public class AutoArmWorkflowTests
         }
     }
 
+    // Engineering, Dec 17: this job may name the merge-step environment (the automation App's key) only because it never
+    // checks out, fetches or runs a pull request's code. Its three actions are pinned, its one checkout is main's, no git or
+    // gh command brings a pull request's tree in, and no expression is written into a script (pull-request data arrives as
+    // environment text and through the API), so nothing a pull request controls runs beside the key.
+    [Fact]
+    public void Nothing_of_a_pull_requests_is_checked_out_fetched_or_written_into_a_script()
+    {
+        var steps = Steps(Jobs).Select(s => s.Step).ToList();
+
+        Assert.All(steps.Where(s => s.Children.ContainsKey("uses")), s => Assert.Matches(@"\Aactions/(checkout|setup-dotnet|create-github-app-token)@[0-9a-f]{40}\z", Scalar(s, "uses")));
+        var checkout = (YamlMappingNode)Assert.Single(steps, s => Uses(s, "actions/checkout"))["with"];
+        Assert.Equal(["persist-credentials", "ref"], checkout.Children.Keys.Select(k => k.ToString()).Order(StringComparer.Ordinal));
+        Assert.Equal("${{ github.event.repository.default_branch }}", Scalar(checkout, "ref"));
+        Assert.DoesNotMatch(@"github\.head_ref|pull_request\.head\.(sha|ref|label)|refs/pull|\bgh pr (checkout|diff)|\bgit (fetch|checkout|clone|pull|switch|worktree|apply)\b|\b(curl|wget)\b", Raw);
+        var scripts = steps.Where(s => s.Children.ContainsKey("run")).Select(s => Scalar(s, "run")).ToList();
+        Assert.Equal(2, scripts.Count);
+        Assert.All(scripts, script => Assert.DoesNotContain("${{", script, StringComparison.Ordinal));
+        Assert.All(steps, s => Assert.False(s.Children.ContainsKey("working-directory") || s.Children.ContainsKey("shell")));
+    }
+
     [Fact]
     public void It_checks_out_main_only_and_never_a_pull_requests_ref()
     {
@@ -384,17 +404,18 @@ public class AutoArmWorkflowTests
     public void Every_spelling_of_MERGE_STEP_turns_the_merge_step_and_the_head_lock_on_together_or_neither(string? spelling, bool on)
     {
         var mergeRule = (YamlMappingNode)Load("merge-rule.yml")["jobs"]["evaluate"];
-        foreach (var text in new[] { Raw, File.ReadAllText(Path.Combine(Root, ".github", "workflows", "merge-rule.yml")) })
-            Assert.Equal((2, 2), (Regex.Matches(text, @"vars\.MERGE_STEP == 'on'").Count, Regex.Matches(text, @"vars\.MERGE_STEP\b").Count));
-        var github = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
-            { ["vars.MERGE_STEP"] = spelling, ["github.event_name"] = "status", ["github.event.sha"] = "head-a", ["github.event.pull_request.number"] = "7" };
+        // Read twice here (this job's own switch, and what its script is handed) and three times there (the head lock's two, the merge job).
+        foreach (var (text, reads) in new[] { (Raw, 2), (File.ReadAllText(Path.Combine(Root, ".github", "workflows", "merge-rule.yml")), 3) })
+            Assert.Equal((reads, reads), (Regex.Matches(text, @"vars\.MERGE_STEP == 'on'").Count, Regex.Matches(text, @"vars\.MERGE_STEP\b").Count));
+        var github = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { ["vars.MERGE_STEP"] = spelling, ["vars.AUTO_ARM_ENABLED"] = "true",
+            ["github.event_name"] = "status", ["github.event.sha"] = "head-a", ["github.event.pull_request.number"] = "7" };
         string Value(YamlNode node, string key) => (string)MergeRuleTests.IfExpression.Value(Scalar(node, key).Trim()[3..^2], github)!;
         var steps = Steps((YamlMappingNode)Load("merge-rule.yml")["jobs"]).Concat(Steps(Jobs)).Where(s => s.Step.Children.ContainsKey("env")).Select(s => s.Step["env"]).ToList();
 
         var handed = Value(steps.Single(e => ((YamlMappingNode)e).Children.ContainsKey("MERGE_STEP")), "MERGE_STEP");
         Assert.Equal(on ? "on" : "off", handed);
         Assert.Equal(on ? "ref merge" : "merge", Act(handed, "false", "CLEAN", $"arm: yes head={Oid}").Calls);
-        Assert.Equal(on ? "merge-step" : "auto-arm-7", Value(Jobs["arm"]["concurrency"], "group"));
+        Assert.Equal(!on, MergeRuleTests.IfExpression.Evaluate(Scalar(Jobs["arm"], "if"), github));
         Assert.Equal(on ? "merge-rule-head-head-a" : "merge-rule-writer-v2", Value(mergeRule["concurrency"], "group"));
         Assert.Equal(on ? "head-a" : "", Value(steps.Single(e => ((YamlMappingNode)e).Children.ContainsKey("LOCKED_HEAD")), "LOCKED_HEAD"));
     }
@@ -470,24 +491,24 @@ public class AutoArmWorkflowTests
         Assert.Contains($"#7 disarmed at {Oid}\n", refused.Output, StringComparison.Ordinal);
     }
 
-    // A second run for a pull request (its own event, a sweep after Merge rule, the cron, a dispatch) while one is merging
-    // waits in the one merge-step group and is never cancelled mid-merge; without the step each keeps its own group, as before.
+    // The one merge-step group is merge-rule.yml's merge job's now (MergeStepTests), and this job never runs while the step is on:
+    // whatever the variable says, each pull request and the sweep keep their own group here, never merge-step, never cancelled.
     [Theory]
-    [InlineData("on", "7", null, "merge-step")]
-    [InlineData("on", null, "9", "merge-step")]
-    [InlineData("on", null, null, "merge-step")]
+    [InlineData("on", "7", null, "auto-arm-7")]
+    [InlineData("on", null, "9", "auto-arm-9")]
+    [InlineData("on", null, null, "auto-arm-sweep")]
     [InlineData(null, "7", null, "auto-arm-7")]
     [InlineData("off", "7", null, "auto-arm-7")]
     [InlineData(null, null, "9", "auto-arm-9")]
     [InlineData("off", null, null, "auto-arm-sweep")]
-    public void With_the_merge_step_on_every_run_waits_in_one_group(string? mergeStep, string? number, string? input, string group)
+    public void Each_pull_request_and_the_sweep_keep_their_own_group_whatever_the_merge_step_is(string? mergeStep, string? number, string? input, string group)
     {
         var concurrency = Assert.Single(Jobs.Children.Values.Cast<YamlMappingNode>())["concurrency"];
         var expression = Scalar(concurrency, "group").Trim();
         var github = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
             { ["vars.MERGE_STEP"] = mergeStep, ["github.event.pull_request.number"] = number, ["inputs.pr"] = input };
 
-        Assert.Equal(group, MergeRuleTests.IfExpression.Value(expression[3..^2], github));
+        Assert.Equal(group, "auto-arm-" + MergeRuleTests.IfExpression.Value(expression["auto-arm-${{".Length..^2], github));
         Assert.Equal("false", Scalar(concurrency, "cancel-in-progress"));
         // The workflow, and so main's merges, has no second job or group that could merge beside this one.
         Assert.False(((YamlMappingNode)Load("auto-arm.yml")).Children.ContainsKey("concurrency"));

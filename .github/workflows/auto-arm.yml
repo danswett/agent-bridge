@@ -4,7 +4,8 @@ name: Auto arm
 # `agent-bridge-quality arm-check` passes its exact head, and disarms it once that stops being
 # so (a hold label, a new head, back to draft, a receipt that isn't clean). A pull request already
 # CLEAN or UNSTABLE on that head is merged at once, pinned to it (owner ruling (A)).
-# quality/README.md, "Mechanical arming", has the rule and the owner's steps to switch it on.
+# quality/README.md, "Mechanical arming", has the rule and the owner's steps to switch it on. With the repository
+# variable MERGE_STEP on, nothing here runs: merge-rule.yml's merge job merges, and nothing arms.
 #
 # Dormant: every job needs the repository variable AUTO_ARM_ENABLED set to true (unset by
 # default) until the automation App (6005029) holds contents and pull requests write.
@@ -37,18 +38,19 @@ permissions: {}
 jobs:
   arm:
     # A fork's pull request is refused here, before anything mints a token.
+    # With the merge step on this job never runs: merge-rule.yml's merge job owns merging and disarming, and nothing arms.
     if: >-
-      vars.AUTO_ARM_ENABLED == 'true'
+      vars.AUTO_ARM_ENABLED == 'true' && !(vars.MERGE_STEP == 'on')
       && (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # The environment for the power to merge (merge-rule.yml's merge job names it too, and nothing else): the automation
+    # App's key lives there, never in merge-rule, the judge's. Only main deploys to it, and every trigger here runs main.
+    environment: merge-step
     permissions:
       contents: read # check out main; every read and write after the build uses the App's token
-    # With the merge step on, every run shares one group, so its merges never race each other on main: the step's last read of
-    # main and the merge are the only ones running. A newer waiting run replaces an older one, and the sweep after each Merge
-    # rule run (and the cron) judges every pull request again.
     concurrency:
-      group: ${{ vars.MERGE_STEP == 'on' && 'merge-step' || format('auto-arm-{0}', github.event.pull_request.number || inputs.pr || 'sweep') }}
+      group: auto-arm-${{ github.event.pull_request.number || inputs.pr || 'sweep' }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
