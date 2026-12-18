@@ -43,6 +43,9 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
             MessageClass.Normal, Schedule.NextTurn, null, null, null, attached == 0 ? "text/plain" : InboxPrompt.ContentType, bytes.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)),
             bytes, now, null, key.ToString("D"), null, null), origin);
         if (Envelope.Validate(envelope, account, now) is { } invalid) { return Refused(invalid); }
+        // §4, as for answers: this host is the append's sender and its custody is this store, so a session's settled appends are acknowledged
+        // before the next is admitted, and a long-lived session's replies never fill its live/unacknowledged record slots.
+        inbox.AckSettled(request.Id, Verb.Append);
         var (receipt, refused) = inbox.Admit(envelope);
         // The store's own refusals (backpressure, its gate) take no custody and are retried.
         if (receipt is null) { return new(AnswerOutcome.Busy, refused ?? "inbox:refused"); }
@@ -125,6 +128,31 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
     {
         if (value.ValueKind == JsonValueKind.Object && value.TryGetProperty("other", out var other) && other.ValueKind == JsonValueKind.String) { json.WriteStringValue(other.GetString()); }
         else { value.WriteTo(json); }
+    }
+
+    // FABLE-TURNS-REVIEW step 7 (STEERING-CONTRACT §7): a cancel of the session's open turn, by the owner or a lead. It is a metadata-only
+    // CancelTurn fenced on the exact runtime epoch and turn the keeper last reported, so a turn that ended, or a relaunched runtime, rejects it
+    // stale rather than cancelling something newer; the keeper dispatches it through CancelAsync. A retry of the request key reports the first.
+    public ReplyResult Cancel(string session, Guid key, string turn, Guid epoch, Origin origin)
+    {
+        if (store() is not { } inbox) { return new(AnswerOutcome.Busy, "inbox:unavailable"); }
+        var now = clock();
+        var envelope = Envelope.Create(new(1, key, account, new(session, AddressMode.Exact, epoch), key, 1, 1, Verb.CancelTurn, MessageClass.Normal,
+            Schedule.NextTurn, turn, 0, null, "text/plain", 0, Convert.ToHexStringLower(SHA256.HashData([])), ReadOnlyMemory<byte>.Empty, now, null,
+            key.ToString("D"), null, null), origin);
+        if (Envelope.Validate(envelope, account, now) is { } invalid) { return Refused(invalid); }
+        var (receipt, refused) = inbox.Admit(envelope);
+        if (receipt is null) { return new(AnswerOutcome.Busy, refused ?? "inbox:refused"); }
+        if (receipt.State == IdentityConflict && !IsRetry(inbox, envelope)) { return Refused("identity-conflict"); }
+        wake(session);
+        return (inbox.Outcome(key)?.Receipt ?? receipt) switch
+        {
+            { Reconciling: true } or { State: CancelUnknown } => new(AnswerOutcome.Unconfirmed, "cancel-unknown"),
+            { State: Cancelled } => new(AnswerOutcome.Delivered),
+            { State: CancelRequested } => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + "cancel-requested"),
+            { State: AlreadyCompleted or TargetEnded or RejectedStale } r => new(AnswerOutcome.Stale, r.Reason ?? r.State.ToString()),
+            var r => Refused(r.Reason ?? r.State.ToString()),
+        };
     }
 
     // Everything its sender set matches but when it was made, which a later envelope always changes. Another sender, destination or text is not.

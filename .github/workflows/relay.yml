@@ -6,7 +6,8 @@ name: Relay deploy
 # Manual rollback remains a workflow_dispatch to a digest production ran before (infra/rollback-target.sh).
 # No long-lived Azure secret is stored anywhere: every job that touches Azure signs in with GitHub
 # OIDC, and each environment has its own principal with rights over its own app only.
-# Infra itself (infra/) is applied by a person with infra/deploy.ps1; see docs/relay-deploy.md.
+# Infra itself (infra/) is applied by infra-deploy.yml (staging on merge, production by hand with approval), and by a person
+# with infra/deploy.ps1 for what that doesn't cover; see docs/relay-deploy.md.
 on:
   push:
     branches: [main]
@@ -71,6 +72,8 @@ jobs:
           persist-credentials: false
       - name: A rollback goes only to an image production ran before
         run: bash infra/test-rollback-target.sh
+      - name: infra-deploy.yml applies only the target's own resources, behind its what-if
+        run: bash infra/test-ci-apply.sh
       - name: Production's relay gets its Application Insights connection string from infra
         run: |
           az bicep install

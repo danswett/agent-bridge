@@ -89,21 +89,68 @@ public sealed partial class InboxStoreTests
     }
 
     [Fact]
-    public void The_session_ceiling_counts_progress_and_retained_progress_evidence_and_cancels_carry_no_body()
+    // §4: the session's 2 MiB holds live work only. Acknowledged answers leave it without using up its protected reserve: after many
+    // sequential questions, ordinary work still cannot take the two maximum answers' room, and questions keep cycling on a full session.
+    public void The_session_ceiling_counts_live_work_and_protects_answers_after_acked_ones_and_cancels_carry_no_body()
     {
         using var s = Open();
         var seq = 1L;
         Assert.Equal(["cancel-body", "ok"], new[] { R(s, E(seq, "x", Verb.CancelTurn)), R(s, E(seq++, "", Verb.CancelTurn)) });
-        while (R(s, E(seq, Big(256))) == "ok") { seq++; }
-        var (cycles, refused) = (0, "ok");
-        for (; cycles < 100; cycles++, seq++)
+        for (var i = 0; i < 12; i++, seq++)
         {
-            var answer = E(seq, Big(200), Verb.Answer);
-            if ((refused = R(s, answer)) != "ok") { break; }
+            var answer = E(seq, Big(256), Verb.Answer);
+            Assert.Equal("ok", R(s, answer));
             Settle(s, answer);
         }
+        while (R(s, E(seq, Big(256))) == "ok") { seq++; }
+        while (R(s, E(seq, "x")) == "ok") { seq++; }
+        Assert.Equal("backpressure: session", R(s, E(seq, "x")));
+        var (first, second) = (E(seq, Big(256), Verb.Answer), E(seq + 1, Big(256), Verb.Answer));
+        Assert.Equal(["ok", "ok", "backpressure: protected"], new[] { R(s, first), R(s, second), R(s, E(seq + 2, Big(256), Verb.Answer)) });
+        Settle(s, first);
+        Settle(s, second);
+        seq += 2;
+        for (var i = 0; i < 12; i++, seq++)
+        {
+            var answer = E(seq, Big(256), Verb.Answer);
+            Assert.Equal("ok", R(s, answer));
+            Settle(s, answer);
+        }
+        Assert.Equal("backpressure: session", R(s, E(seq, "x")));
+    }
+    [Fact]
+    public void Settled_ordinary_mail_no_one_acks_never_wedges_its_session_but_live_mail_still_backpressures()
+    {
+        using var s = Open();
+        var seq = 1L;
+        for (; seq <= 100; seq++)
+        {
+            var e = E(seq);
+            Assert.Equal("ok", R(s, e));
+            Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+            Assert.Null(s.Transition(e.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted).Move(S.Processed)));
+        }
+        var (live, refused) = (0, "ok");
+        for (; (refused = R(s, E(seq))) == "ok"; seq++) { live++; }
         Assert.Equal("backpressure: session", refused);
-        Assert.InRange(cycles, 2, 99);
+        Assert.InRange(live, 2, 99);
+    }
+
+    [Fact]
+    public void Settled_mail_growing_host_metadata_raises_one_alarm_before_the_cap_backpressures()
+    {
+        using var s = Open(limits: StoreLimits.Default with { Metadata = 40 * InboxStore.MetaPerOp });
+        var alarms = new List<string>();
+        s.Alarm = alarms.Add;
+        var (seq, refused) = (1L, "ok");
+        for (var e = E(seq); (refused = R(s, e)) == "ok"; e = E(++seq))
+        {
+            Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+            Assert.Null(s.Transition(e.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted).Move(S.Processed)));
+        }
+        Assert.Equal("backpressure: metadata", refused);
+        Assert.Single(alarms);
+        Assert.Contains("of its cap", alarms[0]);
     }
 
     [Fact]
