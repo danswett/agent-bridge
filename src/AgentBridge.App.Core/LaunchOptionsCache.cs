@@ -38,6 +38,9 @@ public sealed class LaunchOptionsCache
         }
     }
 
+    // A read failed: what is held may be what the host no longer offers, so the page opened again asks rather than drawing it.
+    public void Failed() { lock (gate) { stale = true; } }
+
     public void Notice(int version)
     {
         bool changed;

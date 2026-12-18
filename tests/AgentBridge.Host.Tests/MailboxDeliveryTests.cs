@@ -240,17 +240,17 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.False(held.Item2());
     }
 
-    public static TheoryData<string> Fallbacks => new() { "unproven", "claude", "fleet-only", "other-incarnation" };
+    public static TheoryData<string> Fallbacks => new() { "unproven", "codex", "fleet-only", "other-incarnation" };
 
     [Theory]
     [MemberData(nameof(Fallbacks))]
-    public async Task Anything_but_a_covered_proven_Copilot_reader_stays_on_the_typed_route(string why)
+    public async Task Anything_but_a_covered_proven_reader_stays_on_the_typed_route(string why)
     {
         var pid = 42;
         switch (why)
         {
             case "unproven": doors.Close(target); break;
-            case "claude": agent = AgentKind.Claude; break;
+            case "codex": agent = AgentKind.Codex; break;
             case "fleet-only": mode = MessageDeliverySettings.Fleet; break;
             default: pid = 43; break;
         }

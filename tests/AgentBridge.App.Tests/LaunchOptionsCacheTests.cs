@@ -86,6 +86,30 @@ public sealed class LaunchOptionsCacheTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_failed_reload_is_asked_again_when_the_page_opens_never_drawn_from_the_older_answer()
+    {
+        await StartAsync(announces: true);
+        Assert.Equal(1, asked);
+        var failing = true;
+        host.On(LaunchProtocol.Options, _ =>
+        {
+            Interlocked.Increment(ref asked);
+            return failing ? throw new InvalidOperationException("launch.options could not be read") : Options();
+        });
+        ui.Post(() => _ = launch.RefreshAsync());
+        await Wait.UntilAsync(() => asked == 2 && !launch.ShowForm && launch.ShowReload, "the failed reload, said so");
+
+        // Opened again: asked again rather than restoring the older choices as fresh; while it still fails, the failure stays.
+        await Reopen();
+        await Wait.UntilAsync(() => asked == 3, "asked again on opening");
+        await Task.Delay(200);
+        Assert.False(launch.CanLaunch);
+        failing = false;
+        await Reopen();
+        await Wait.UntilAsync(() => asked == 4 && launch.ShowForm, "the choices, once it answers");
+    }
+
+    [Fact]
     public async Task A_host_that_does_not_announce_its_changes_is_asked_each_time_the_page_opens_and_drawn_from_its_last_answer_meanwhile()
     {
         await StartAsync(announces: false);
