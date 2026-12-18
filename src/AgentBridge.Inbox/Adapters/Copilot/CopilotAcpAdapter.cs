@@ -22,7 +22,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public const int FaultAfter = 3;
     public static readonly TimeSpan StallAfter = TimeSpan.FromMinutes(2);
     // How long after our prompt's top-level assistant.idle its response may still come before the idle alone settles the turn (SettleAsync).
-    public static readonly TimeSpan IdleSettleAfter = TimeSpan.FromSeconds(5);
+    public static readonly TimeSpan IdleSettleAfter = TimeSpan.FromSeconds(60);
+    // A turn its own idle settled without the prompt response (#8353): settled, never proof the input was processed.
+    const string IdleUnanswered = "idle-unanswered";
     // 2 s, doubling, at most 5 min between attempts.
     internal static TimeSpan Backoff(int failures) => TimeSpan.FromSeconds(Math.Min(300, 2 << Math.Min(failures - 1, 8)));
     readonly Func<TimeSpan, CancellationToken, Task> after = wait ?? Task.Delay;
@@ -394,15 +396,15 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         Asked[] orphaned;
         lock (gate)
         {
-            // The prompt response is correlated turn evidence; "cancelled" ends the turn without proving the input was processed, and an
-            // error proves nothing beyond what was seen.
+            // The prompt response is correlated turn evidence; "cancelled" (and an idle that settled the turn without it) ends the turn without
+            // proving the input was processed, and an error proves nothing beyond what was seen.
             if (stop is "error") { turn.Op.Now.Settled = true; }
-            else if (stop is not null) { turn.Op.Now = turn.Op.Now with { State = stop == "cancelled" ? RuntimeIngested : Processed, Settled = true }; }
+            else if (stop is not null) { turn.Op.Now = turn.Op.Now with { State = stop is "cancelled" or IdleUnanswered ? RuntimeIngested : Processed, Settled = true }; }
             if (stop is not null) { ended[turn.Id] = stop; }
             current = null;
             turn.Stall.Cancel();
             orphaned = EndUnderGate(turn.Id);
-            Emit(stop is null ? "prompt-error" : "turn-end:" + stop, turn, stop is null or "cancelled" or "error" ? null : Processed);
+            Emit(stop is null ? "prompt-error" : "turn-end:" + stop, turn, stop is null or "cancelled" or "error" or IdleUnanswered ? null : Processed);
             if (stop is not (null or "error")) { Recovered(); }
         }
         await CloseOrphansAsync(orphaned);
@@ -493,7 +495,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     // §3: an aborted end proves cancelled only with ownership proof through the effect. ACP observes no ownership, so it stays cancel-unknown.
     // An error answer proves neither.
-    static AdapterResult CancelResult(string turn, string? stop) => stop is null or "cancelled" or "error"
+    static AdapterResult CancelResult(string turn, string? stop) => stop is null or "cancelled" or "error" or IdleUnanswered
         ? new(Outcome.CancelUnknown, turn, stop switch { null => "outcome-unknown:turn-end", "error" => "outcome-unknown:prompt-error", _ => "cancel-unknown-only:no-ownership-proof" }, State: CancelUnknown)
         : new(Outcome.AlreadyCompleted, turn, stop, State: AlreadyCompleted);
     public async IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, [EnumeratorCancellation] CancellationToken ct)
@@ -591,7 +593,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (current != turn || turn.Idles != idle || turn.Claimed) { return; }
             turn.Claimed = true;
         }
-        await End(turn, aborted ? "cancelled" : "idle");
+        await End(turn, aborted ? "cancelled" : IdleUnanswered);
         _ = PumpAsync();
     }
     // Takes the turn's end for its prompt response, unless its idle already settled it.

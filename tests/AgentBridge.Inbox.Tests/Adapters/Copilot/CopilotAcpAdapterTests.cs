@@ -732,23 +732,24 @@ public sealed class CopilotAcpAdapterTests
 
     // #8353 keeper-turn-never-ends (CLI 1.0.129 probe): with background work left running, the CLI holds the prompt's response until session.idle,
     // which may never come; the prompt's own top-level assistant.idle ends its turn after IdleSettleAfter, and the late response is ignored.
-    async Task<JsonElement> Idled(string text)
+    async Task<(JsonElement Prompt, Guid Op)> Idled(string text)
     {
         Clocked();
         await Ready();
-        await adapter.SendAsync(Env(text), default);
+        var env = Env(text);
+        await adapter.SendAsync(env, default);
         var prompt = await Prompted(text);
         agent.Update("agent_message_chunk");
         await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "ingested").AsTask().WaitAsync(HangGuard);
         Runtime("assistant.turn_start", """{"turnId":"0"}""");
         Runtime("assistant.idle");
-        return prompt;
+        return (prompt, env.Fields.OperationId);
     }
 
     [Fact]
     public async Task Our_prompts_idle_ends_its_turn_when_its_response_is_held_for_background_work()
     {
-        var first = await Idled("first");
+        var (first, op) = await Idled("first");
         var held = adapter.SendAsync(Env("second"), default);
         var settle = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter);
         Assert.True(await agent.Silent() && !held.IsCompleted);
@@ -757,14 +758,16 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
         agent.Reply(first, """{"stopReason":"cancelled"}"""); // what the CLI answers the held prompt when the next one goes
         agent.Reply(second, """{"stopReason":"end_turn"}""");
-        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:idle", "turn-start", "turn-end:end_turn"], await Events(6));
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:idle-unanswered", "turn-start", "turn-end:end_turn"], await Events(6));
         Assert.Null(adapter.Running);
+        // Settled without its response: nothing proves the input was processed.
+        Assert.Equal((Outcome.Evidence, S.RuntimeIngested), await adapter.QueryOutcomeAsync(op, default) is var q ? (q.Outcome, q.State) : default);
     }
 
     [Fact]
     public async Task Another_model_turn_after_our_prompts_idle_keeps_its_turn_open()
     {
-        var first = await Idled("first");
+        var (first, op) = await Idled("first");
         var held = adapter.SendAsync(Env("second"), default);
         var settle = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter);
         Runtime("assistant.turn_start", """{"turnId":"1"}""");
@@ -781,7 +784,7 @@ public sealed class CopilotAcpAdapterTests
     [Fact]
     public async Task Our_prompts_response_within_the_grace_ends_its_turn_once()
     {
-        var first = await Idled("first");
+        var (first, op) = await Idled("first");
         var settle = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter);
         agent.Reply(first, """{"stopReason":"end_turn"}""");
         await settle.Task.ContinueWith(_ => { }).WaitAsync(HangGuard); // cancelled by the turn's end
