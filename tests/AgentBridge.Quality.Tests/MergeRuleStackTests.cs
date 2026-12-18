@@ -62,8 +62,8 @@ public partial class MergeRuleTests
         Assert.DoesNotContain(posted, p => p.StartsWith(Mid, StringComparison.Ordinal));
         Assert.Equal(value == Older ? 2 : 1, posted.Count);
         Assert.Contains($"native stack: 3 layers judged at their heads (#41 0000000, #42 1111111, #43 abcdef0)", output, StringComparison.Ordinal);
-        // Each layer is measured on its own base, the lowest on main.
-        foreach (var compare in new[] { $"compare/main...{Older}", $"compare/layer-1...{Mid}", $"compare/layer-2...{Head}" })
+        // Each layer is measured from the head the stack listed for the layer under it (the commit, not its branch), the lowest from main.
+        foreach (var compare in new[] { $"compare/main...{Older}", $"compare/{Older}...{Mid}", $"compare/{Mid}...{Head}" })
             Assert.Contains(github.RestPaths, p => p.EndsWith(compare, StringComparison.Ordinal));
         Assert.DoesNotContain(github.RestPaths, p => p.EndsWith($"compare/main...{Head}", StringComparison.Ordinal));
     }
@@ -82,9 +82,32 @@ public partial class MergeRuleTests
             "draft" => GraphQLPullRequest(Mid, number: 42).Replace("\"isDraft\":false", "\"isDraft\":true", StringComparison.Ordinal),
             _ => GraphQLPullRequest(Mid, number: 42),
         };
-        var (posted, _, _) = JudgeStack(Stacked(_ => Stacks(), middle: Into(middle, "layer-1"), unreadable: what == "unreadable" ? "/compare/layer-1..." : null), ["--pr", "43"]);
+        var (posted, _, _) = JudgeStack(Stacked(_ => Stacks(), middle: Into(middle, "layer-1"), unreadable: what == "unreadable" ? $"/compare/{Older}..." : null), ["--pr", "43"]);
 
         Assert.StartsWith($"{Head} {state} merge-rule {says}", Assert.Single(posted));
+    }
+
+    [Theory]
+    [InlineData("middle", "Stack: chain does not link: #42 is into elsewhere, not layer-1")]
+    [InlineData("top", "Stack: chain does not link: #43 is into elsewhere, not layer-2")]
+    [InlineData("41 layers", "Stack: its native stack has 41 open layers (at most 40 are judged)")]
+    public void A_stack_whose_layers_do_not_link_or_that_is_too_deep_fails(string what, string says)
+    {
+        var deep = Stacks().Replace("]}]", string.Concat(Enumerable.Range(44, 38).Select(n => ",{\"number\":" + n + ",\"state\":\"open\",\"merged_at\":null,\"head\":{\"ref\":\"l" + n + "\",\"sha\":\"" + Older + "\"}}")) + "]}]", StringComparison.Ordinal);
+        var github = Stacked(_ => what == "41 layers" ? deep.Replace("\"number\":43,", "\"number\":99,", StringComparison.Ordinal).Replace("\"number\":81,", "\"number\":43,", StringComparison.Ordinal) : Stacks(),
+            middle: what == "middle" ? Into(GraphQLPullRequest(Mid, number: 42), "elsewhere") : null, top: what == "top" ? Into(GraphQLPullRequest(Head, number: 43), "elsewhere") : null);
+        var (posted, _, _) = JudgeStack(github, ["--pr", "43"]);
+
+        Assert.StartsWith($"{Head} failure merge-rule {says}", Assert.Single(posted));
+    }
+
+    [Fact]
+    public void A_run_holding_one_heads_lock_posts_on_no_other_head()
+    {
+        // --head-lock holds only the layer head's lock: the top, another head, is left to the sweep (and to its own events).
+        var (posted, _, _) = JudgeStack(Stacked(_ => Stacks()), ["--sha", Mid, "--coalesce", "--head-lock"]);
+
+        Assert.Empty(posted);
     }
 
     [Fact]
@@ -162,30 +185,5 @@ public partial class MergeRuleTests
 
         Assert.StartsWith($"{Head} success merge-rule ", Assert.Single(posted));
         Assert.Contains("native stack: 2 layers judged at their heads (#42 1111111, #43 abcdef0)", output, StringComparison.Ordinal);
-    }
-
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void The_sweep_judges_every_stacks_top_when_the_rule_is_on(bool on)
-    {
-        var bottom = GraphQLPullRequest(Older, number: 41);
-        var github = Stacked(path => path.Contains("pull_request=", StringComparison.Ordinal) || path.Contains("page=1", StringComparison.Ordinal) ? Stacks() : "[]", bottom: bottom, listed: [bottom]);
-        var (posted, _, _) = JudgeStack(github, ["--all"], on ? null : _ => null);
-
-        Assert.Equal(on, posted.Any(p => p.StartsWith($"{Head} success merge-rule ", StringComparison.Ordinal)));
-        Assert.Contains(posted, p => p.StartsWith($"{Older} success merge-rule ", StringComparison.Ordinal));
-        Assert.DoesNotContain(posted, p => p.StartsWith(Mid, StringComparison.Ordinal));
-        Assert.Equal(on, github.RestPaths.Any(p => p.Contains("/stacks?per_page=100&page=1", StringComparison.Ordinal)));
-    }
-
-    [Fact]
-    public void A_sweep_that_cannot_list_the_stacks_gives_no_head_success()
-    {
-        var bottom = GraphQLPullRequest(Older, number: 41);
-        var (posted, output, _) = JudgeStack(Stacked(_ => throw new InvalidOperationException("gh: HTTP 502"), bottom: bottom, listed: [bottom]), ["--all"]);
-
-        Assert.DoesNotContain(posted, p => p.Contains(" success merge-rule ", StringComparison.Ordinal));
-        Assert.Contains("The open list stopped partway (native stacks: gh: HTTP 502)", output, StringComparison.Ordinal);
     }
 }
