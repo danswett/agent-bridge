@@ -12,6 +12,8 @@ public sealed class RemoteAuthorization : IDisposable
         // read_machine_load (owner, m232): a host of this account reads this machine's load once for its own agents, as the person's
         // devices do; never subscribes.
         "load.get", TransferProtocol.Op, Lite.LiteReceiver.Op, Lite.LiteKill.Op, Lite.FleetFlags.PeerOp,
+        // HOLD plan B1a: a host of this account flagging its own stuck session to this host's Chief; the receiver judges the channel rule.
+        Lite.MailboxFlagReceiver.Op,
         // #5551 S3 row 2: a target host revalidating, at its start slot, a launch this host forwarded; the same channel rule as the kill.
         Lite.LaunchSlotResponder.Op,
         // G9: a host of this account launching under a grant; the receiver judges the same channel rule and its own grant.
