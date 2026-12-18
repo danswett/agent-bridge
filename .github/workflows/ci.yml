@@ -53,6 +53,12 @@ permissions:
 # judges main's newest finished run by run id (or a newer one still going once its own jobs make it green) and ignores cancelled or unfinished product evidence (quality/README.md §4.9),
 # and publish's checks keep releases in version and commit order (publish-gate). A re-run (attempt 2 on) has a group of
 # its own too, its run id, never cancelled.
+# Main's lanes (AB_CI_MAIN_LANES 2 or 3; docs/design/ci-runners.md, "Main's lanes"): a first-attempt main push then shares one of that many groups, by the last digit
+# of its run number, so GitHub keeps one run going and the newest waiting in each and replaces a superseded waiting run with no runner needed
+# (Dec 17-18: 36 main runs open at once while the coalesce job waited in the hosted queue). One lane isn't offered: Dec 12, above.
+# A pull request's re-run (AB_CI_PR_RERUN_WAITS true): only a first attempt cancels what is running in its pull request's group. A re-run joins
+# the same group, so re-running an OLDER head's run used to cancel the newest head's run in progress; it now waits behind it instead, and a
+# later push still cancels it.
 # One release at a time: every release dispatch of main (critical-release, or release dev or train: the runs named Release
 # critical, dev or train, which publish-pending's train and the release hold count as a release going) shares one group, and
 # nothing in it is cancelled while it runs. A second one waits its turn, holding no runner, and a third replaces the one waiting
@@ -68,8 +74,8 @@ permissions:
 # cancels it or its jobs time out, and ha-integration, app-pack, app and publish-gate have no timeout-minutes (GitHub's six hours
 # each). Giving those four a timeout is a slice of its own: pull requests and main pushes run them too.
 concurrency:
-  group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.ref == 'refs/heads/main' && github.event_name == 'push' && github.run_attempt == '1' && (vars.AB_CI_MAIN_LANES == '2' && ((endsWith(github.run_number, '1') || endsWith(github.run_number, '3') || endsWith(github.run_number, '5') || endsWith(github.run_number, '7') || endsWith(github.run_number, '9')) && 'main-b' || 'main-a') || vars.AB_CI_MAIN_LANES == '3' && ((endsWith(github.run_number, '0') || endsWith(github.run_number, '1') || endsWith(github.run_number, '2') || endsWith(github.run_number, '3')) && 'main-a' || (endsWith(github.run_number, '4') || endsWith(github.run_number, '5') || endsWith(github.run_number, '6')) && 'main-b' || 'main-c')) || github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && (vars.AB_CI_PR_RERUN_WAITS != 'true' || github.run_attempt == '1') }}
 
 env:
   # The app's version. The run number only grows, for pull requests and main alike, and a re-run
@@ -102,7 +108,7 @@ jobs:
     # First, the catalog must be complete, or the selection could be silently wrong.
     # Keep the canonical fork guard for routing lint; the additional push/main checks narrow it. A release dispatch with use_ab_ci
     # (the guard's one alternative) takes the release pool (ab-ci-release) instead, while AB_CI_SELF_HOSTED is on.
-    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && fromJSON(github.event_name == 'workflow_dispatch' && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
+    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && vars.AB_CI_PR_LIGHT == 'true') && fromJSON(github.event_name == 'pull_request' && '["self-hosted","windows","x64","ab-ci-pr-light"]' || github.event_name == 'workflow_dispatch' && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -141,11 +147,28 @@ jobs:
       # while none is (release-in-flight step); empty elsewhere or when the read failed.
       release: ${{ steps.release-in-flight.outputs.release }}
     steps:
-      # On the release pool's Windows runners, bash must be Git's, not WSL's launcher in System32 (as in product-complete).
+      # On the release pool's and the pull-request light lane's Windows runners, bash must be Git's, not WSL's launcher in System32
+      # (as in product-complete): the release check, reuse-head and the silent-revert guard run bash.
       - name: Git's bash for the release check
-        if: github.event_name == 'workflow_dispatch' && runner.os == 'Windows'
+        if: github.event_name != 'push' && runner.os == 'Windows'
         shell: pwsh
         run: Join-Path $env:ProgramFiles 'Git\bin' | Add-Content $env:GITHUB_PATH
+      # The light lane's kill rule (AB_CI_PR_LIGHT, docs/design/ci-runners.md): a pull request's plan that waited over 10 minutes
+      # for ab-ci-pr-light says so, and the CI lane or the Chief turns the variable off; every run names the lane and the wait.
+      - name: Light lane wait
+        if: github.event_name == 'pull_request' && runner.environment == 'self-hosted'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          $at = gh api "repos/$env:REPO/actions/runs/$env:RUN_ID/attempts/$env:ATTEMPT" --jq .run_started_at
+          if ($LASTEXITCODE -or -not $at) { "### Light lane: plan ran on ab-ci-pr-light ($env:RUNNER_NAME); wait unknown" >> $env:GITHUB_STEP_SUMMARY; exit 0 }
+          $wait = [int][Math]::Floor(([DateTimeOffset]::UtcNow - [DateTimeOffset]::Parse($at)).TotalMinutes)
+          "### Light lane: plan ran on ab-ci-pr-light ($env:RUNNER_NAME) after waiting $wait min" >> $env:GITHUB_STEP_SUMMARY
+          if ($wait -gt 10) { "::warning title=light lane::plan waited $wait min for ab-ci-pr-light (over 10): kill rule, set AB_CI_PR_LIGHT=false" }
       # A run by hand is a release of main's head and nothing else (the apt fallback proof is full.yml's), checked here, before
       # checkout, so a run that asks for anything else, or for another branch, fails and every job after the plan is skipped.
       # Quality's critical fix needs a reason and reads nothing. The release dispatch (dev or train, §3.10) publishes only a
@@ -261,6 +284,7 @@ jobs:
         if: github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
         env:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        shell: bash
         run: |
           if [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$PR_HEAD^{tree}")" ]; then
             echo "ref=$PR_HEAD" >> "$GITHUB_OUTPUT"
@@ -498,7 +522,7 @@ jobs:
       # dispatch takes ab-ci-release, not this pool, so it never spills.
       - name: Spill to hosted when main's pool is backed up
         id: main-spill
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_SPILL_AHEAD != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_SPILL_AHEAD != '' && vars.AB_CI_MAIN_LANES != '2' && vars.AB_CI_MAIN_LANES != '3'
         continue-on-error: true
         timeout-minutes: 1
         env:
@@ -669,7 +693,9 @@ jobs:
     # A main push with AB_CI_MAIN_PUSH_SHARDS set skips it: product takes that static list instead (docs/design/ci-runners.md),
     # so it never waits for a hosted runner here (Dec 14: 17 minutes queued for this 20-second check). So does a release dispatch
     # with use_ab_ci: its Windows shards queue for ab-ci-release unadmitted, and its Linux shards stay hosted (AB_CI_RELEASE_LINUX_SHARDS aside).
-    if: "!(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '') && !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci)"
+    # So does every pull request while AB_CI_PR_STATIC_SHARDS is set: its listed Windows shards queue for ab-ci-pr unadmitted, the rest
+    # (and AB_CI_LINUX_PRODUCT's Linux shards) stay hosted, and no pull-request run waits on a hosted pickup or needs the App key here.
+    if: "!(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '') && !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && !(github.event_name == 'pull_request' && vars.AB_CI_PR_STATIC_SHARDS != '')"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -901,7 +927,7 @@ jobs:
     # A main push also takes the shards listed in AB_CI_MAIN_PUSH_SHARDS (Windows) and AB_CI_MAIN_PUSH_LINUX_SHARDS (Linux); a spilled one (plan's main-spill) takes no self-hosted Windows slot at all.
     # With AB_CI_MAIN_SHARD_LABEL true and that Windows list set, those shards also need the ab-ci-main-shard label: an ab-ci-main runner
     # without it is left to plan, product-complete and quality-gate (Dec 16: 6 of 6 ran shards while 7 plans queued 8-33 min).
-    runs-on: ${{ ((matrix.os == 'ubuntu-latest' && github.event_name != 'workflow_dispatch' && matrix.shard != '1' && (vars.AB_CI_LINUX_PRODUCT == 'true' && contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || (vars.AB_CI_LINUX_PRODUCT == 'true' || vars.AB_CI_MAIN_LINUX == 'true') && contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_PUSH_LINUX_SHARDS || ''), format(',{0},', matrix.shard)))) || (matrix.os == 'ubuntu-latest' && matrix.shard != '1' && contains(format(',{0},', github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' && vars.AB_CI_RELEASE_LINUX_SHARDS || ''), format(',{0},', matrix.shard))) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' || github.event_name != 'workflow_dispatch' && (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9'))) && (needs.plan.outputs.main-spill != 'true' && (vars.AB_CI_RUNNER_POOLS != 'true' || github.event_name == 'workflow_dispatch' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS || ''), format(',{0},', matrix.shard)))))) && ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && fromJSON(matrix.os == 'ubuntu-latest' && (github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || github.event_name == 'push' && (vars.AB_CI_MAIN_SHARD_LABEL == 'true' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && '["self-hosted","windows","x64","ab-ci","ab-ci-main","ab-ci-main-shard"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || github.event_name == 'workflow_dispatch' && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
+    runs-on: ${{ ((matrix.os == 'ubuntu-latest' && github.event_name != 'workflow_dispatch' && matrix.shard != '1' && (vars.AB_CI_LINUX_PRODUCT == 'true' && contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || (vars.AB_CI_LINUX_PRODUCT == 'true' || vars.AB_CI_MAIN_LINUX == 'true') && contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_PUSH_LINUX_SHARDS || ''), format(',{0},', matrix.shard)))) || (matrix.os == 'ubuntu-latest' && matrix.shard != '1' && contains(format(',{0},', github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' && vars.AB_CI_RELEASE_LINUX_SHARDS || ''), format(',{0},', matrix.shard))) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' || github.event_name != 'workflow_dispatch' && (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || vars.AB_CI_PR_STATIC_SHARDS != '' || matrix.shard == '8' || matrix.shard == '9'))) && (needs.plan.outputs.main-spill != 'true' && (contains(format(',{0},', github.event_name == 'pull_request' && vars.AB_CI_PR_STATIC_SHARDS != '' && !contains(github.event.pull_request.labels.*.name, 'fixes-main') && vars.AB_CI_PR_STATIC_SHARDS || ''), format(',{0},', matrix.shard)) || !(github.event_name == 'pull_request' && vars.AB_CI_PR_STATIC_SHARDS != '' && !contains(github.event.pull_request.labels.*.name, 'fixes-main')) && (vars.AB_CI_RUNNER_POOLS != 'true' || github.event_name == 'workflow_dispatch' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS || ''), format(',{0},', matrix.shard))))))) && ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && fromJSON(matrix.os == 'ubuntu-latest' && (github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || github.event_name == 'push' && (vars.AB_CI_MAIN_SHARD_LABEL == 'true' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && '["self-hosted","windows","x64","ab-ci","ab-ci-main","ab-ci-main-shard"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || github.event_name == 'workflow_dispatch' && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     # Keep Windows shard 9's (the remainder's) job cap from cancelling its longer test step.
@@ -921,6 +947,9 @@ jobs:
       PRODUCT_SHARD: ${{ matrix.shard }}
       # Ring 0's filter on a draft's fast ring, and nothing anywhere else, whatever the plan said.
       TEST_FILTER: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && needs.plan.outputs.test-filter || '' }}
+      # 'true' only on a pull request's x64 legs while the repository variable AB_CI_BUILD_ONCE is 'true' (quality/README.md, "One
+      # solution build per run and system"). Empty everywhere else, and then no step below looks for, takes or shares a build.
+      BUILD_ONCE: ${{ vars.AB_CI_BUILD_ONCE == 'true' && github.event_name == 'pull_request' && matrix.os != 'windows-11-arm' && 'true' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1003,8 +1032,110 @@ jobs:
       # and the compiler too. Always the whole solution, even when only some tests run: projects
       # no test references (the benchmarks, perf-hook's driver) are compiled nowhere else on a
       # pull request, and one broken there would first fail main's build.
+      # With BUILD_ONCE, a hosted shard that starts after another shard of this run shared its build of this commit takes that
+      # build instead of compiling the same tree again (13 builds a run, median 148 s on Windows, 141 s on Linux). Producer and
+      # taker are shards of one pull-request run: the same code, the same read-only token, no secrets, so no trust boundary is
+      # crossed, and CiPlan keeps every other job and event away from the artifact. The manifest check is against corruption
+      # and a stale copy, not tampering. Each step here tolerates its own failure: with no build taken the shard builds, as before.
+      - name: Look for a solution build another shard of this run shared
+        id: look-build
+        if: env.BUILD_ONCE == 'true' && runner.environment == 'github-hosted'
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # No answer (this token may not list artifacts) is not "none": the download below finds out.
+          found=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=product-build-$PRODUCT_OS" --jq .total_count) || found=unknown
+          echo "found=$found" >> "$GITHUB_OUTPUT"
+      - name: Download that build
+        id: shared-build
+        if: steps.look-build.outcome == 'success' && steps.look-build.outputs.found != '0'
+        continue-on-error: true
+        timeout-minutes: 4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: product-build-${{ matrix.os }}
+          path: ${{ runner.temp }}/product-build
+      - name: Unpack it only if it is this commit's build for this system, byte for byte
+        id: take-build
+        if: steps.shared-build.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'product-build'
+          try {
+            $made = Get-Content -Raw -LiteralPath (Join-Path $dir 'manifest.json') | ConvertFrom-Json
+            $tar = Join-Path $dir 'build.tar'
+            $head = git rev-parse HEAD
+            $got = (Get-FileHash -LiteralPath $tar -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($made.commit -cne $head -or $made.os -cne $env:PRODUCT_OS -or $got -cnotmatch '^[0-9a-f]{64}$' -or $made.sha256 -cne $got) { throw "it is commit $($made.commit) for $($made.os) with digest $($made.sha256); this is commit $head on $env:PRODUCT_OS and the tar's digest is $got" }
+            # From here the tree may hold part of a build. The marker outlives this step if it is killed (its timeout, a
+            # cancel) or tar fails, and the next step then removes what the tar holds before anything builds on it.
+            $null = New-Item -ItemType File (Join-Path $dir 'unpacking')
+            & ($IsWindows ? "$env:SystemRoot\System32\tar.exe" : 'tar') -xf $tar
+            if ($LASTEXITCODE) { throw "tar could not unpack it ($LASTEXITCODE)" }
+            "taken=true" >> $env:GITHUB_OUTPUT
+            Remove-Item -Recurse -Force -LiteralPath $dir
+          } catch { "::warning title=product-build::the shared build was not taken ($("$_" -replace '[\r\n%:]', ' ')), so this shard builds the solution itself" }
+          exit 0
+      # A half-unpacked tree is no starting point for the build below (a truncated output can look newer than its sources).
+      # Only the untracked files the tar names go: nothing an earlier step left is touched. Its own failure is a warning.
+      - name: Remove a build that was not taken whole
+        id: clean-build
+        if: steps.shared-build.outcome == 'success' && steps.take-build.outputs.taken != 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'product-build'
+          try {
+            if (Test-Path -LiteralPath (Join-Path $dir 'unpacking')) {
+              $held = [Collections.Generic.HashSet[string]]::new([string[]]@(& ($IsWindows ? "$env:SystemRoot\System32\tar.exe" : 'tar') -tf (Join-Path $dir 'build.tar')))
+              @(git -c core.quotepath=off ls-files --others) | Where-Object { $held.Contains($_) } | ForEach-Object { Remove-Item -Force -LiteralPath $_ }
+            }
+            Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction Ignore
+          } catch { "::warning title=product-build::a partly unpacked shared build could not be removed ($("$_" -replace '[\r\n%:]', ' ')); this shard builds over it" }
+          exit 0
       - run: dotnet build AgentBridge.slnx -c Release --nologo
+        if: steps.take-build.outputs.taken != 'true'
         timeout-minutes: 10
+      # One shard per system shares what it built, as soon as it is built: later shards of the run find it. Not Windows shard 1,
+      # the slowest leg (it sets the run's floor); a taker never shares. Everything the build wrote and nothing else (the
+      # workspace was clean, so git's untracked files are the build's output) as one tar under RUNNER_TEMP, which keeps a Linux
+      # executable's mode, beside a manifest of the commit, the system and the tar's SHA-256.
+      - name: Stage this shard's build for the shards of this run that start later
+        id: stage-build
+        if: env.BUILD_ONCE == 'true' && runner.environment == 'github-hosted' && steps.take-build.outputs.taken != 'true' && (matrix.os == 'windows-latest' && matrix.shard == '2' || matrix.os == 'ubuntu-latest' && matrix.shard == '1')
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'product-build'
+          Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction Ignore
+          $null = New-Item -ItemType Directory $dir
+          $list = Join-Path $env:RUNNER_TEMP 'product-build-files.txt'
+          git -c core.quotepath=off ls-files --others > $list
+          if ($LASTEXITCODE -or (Get-Item $list).Length -eq 0) { throw 'the build left no files to share' }
+          $tar = Join-Path $dir 'build.tar'
+          & ($IsWindows ? "$env:SystemRoot\System32\tar.exe" : 'tar') -cf $tar -T $list
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          @{ commit = "$(git rev-parse HEAD)"; os = $env:PRODUCT_OS; sha256 = (Get-FileHash -LiteralPath $tar -Algorithm SHA256).Hash.ToLowerInvariant() } | ConvertTo-Json | Set-Content (Join-Path $dir 'manifest.json')
+      # No overwrite: once shared, the build never changes under a shard that is downloading it, and a re-run's shards take the
+      # first attempt's (the same commit). A failed upload is this step's alone; the shard goes on to its tests.
+      - name: Share it
+        id: share-build
+        if: steps.stage-build.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: product-build-${{ matrix.os }}
+          path: ${{ runner.temp }}/product-build/
+          if-no-files-found: error
+          retention-days: 1
       # S4 (#4104, quality/README.md CI speed): the verify-only gate for the test shards. Reads every built test assembly's methods from metadata alone (no test code runs) and fails
       # unless each runs in exactly one shard of quality/test-shards.json, so a test that would run in two shards fails the pull request that adds it (a near-miss name that matches only one shard passes: it runs once). Unprivileged: this job has no secrets.
       # No DOTNET_TARGET condition: the whole solution was built above, so every test assembly is here whenever this leg runs.
@@ -1234,7 +1365,7 @@ jobs:
     # (AB_CI_COMPLETE_ON_RELEASE true), spilled or not (Dec 16: it queued 8-33 min behind ab-ci-main's shards while the release pool sat idle); otherwise on main's own pool, as
     # plan does, unless plan spilled the run (main-spill). A release dispatch of main with use_ab_ci takes the release pool while
     # AB_CI_SELF_HOSTED is on; everything else stays hosted.
-    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && (needs.plan.outputs.main-spill != 'true' || needs.plan.outputs.release == 'false') && fromJSON((github.event_name == 'workflow_dispatch' || needs.plan.outputs.release == 'false') && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
+    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && vars.AB_CI_PR_LIGHT == 'true') && (needs.plan.outputs.main-spill != 'true' || needs.plan.outputs.release == 'false') && fromJSON(github.event_name == 'pull_request' && '["self-hosted","windows","x64","ab-ci-pr-light"]' || (github.event_name == 'workflow_dispatch' || needs.plan.outputs.release == 'false') && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     env:
       PLAN_RESULT: ${{ needs.plan.result }}
@@ -2592,7 +2723,7 @@ jobs:
     # main_green waits on this seconds-long job, which queued behind every hosted job of a merge burst (Dec 14: the burst's
     # main pushes each held about 160 hosted job-minutes). A push to main runs it on main's own pool, as plan and
     # product-complete do; everything else, app-gate included, stays hosted.
-    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'push' && github.ref == 'refs/heads/main' && fromJSON('["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
+    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && vars.AB_CI_PR_LIGHT == 'true') && fromJSON(github.event_name == 'pull_request' && '["self-hosted","windows","x64","ab-ci-pr-light"]' || github.event_name == 'workflow_dispatch' && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       # Only the waiver step reads this run's jobs, which needs can't show: a matrix is one result.
@@ -2721,10 +2852,12 @@ jobs:
       # A green draft is a green fast ring, not a green PR gate; its check is named apart (above).
       - name: A draft's result is partial
         if: github.event_name == 'pull_request' && github.event.pull_request.draft
+        # pwsh, not bash: on the light lane's Windows runners (AB_CI_PR_LIGHT) bash may be WSL's launcher.
+        shell: pwsh
         run: |
-          msg="Draft: only the fast ring ran (ring 0 on Linux, in-process tests). Ready for review runs ring 1, everything it selects."
-          echo "::notice title=$GITHUB_JOB (partial)::$msg"
-          echo "### $GITHUB_JOB: partial. $msg" >> "$GITHUB_STEP_SUMMARY"
+          $msg = 'Draft: only the fast ring ran (ring 0 on Linux, in-process tests). Ready for review runs ring 1, everything it selects.'
+          "::notice title=$($env:GITHUB_JOB) (partial)::$msg"
+          "### $($env:GITHUB_JOB): partial. $msg" >> $env:GITHUB_STEP_SUMMARY
 
   app-gate:
     # Keep selected/skipped checks and the exact Arm64 waiver identical in both paths.
