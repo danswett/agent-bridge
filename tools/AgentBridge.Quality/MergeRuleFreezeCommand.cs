@@ -18,7 +18,7 @@ static class MergeRuleFreezeCommand
     static readonly string[] Active = ["queued", "pending", "waiting", "in_progress"];
     static readonly string[] Waiting = ["queued", "pending", "waiting"];
     static readonly string[] Judges = ["merge-rule-sweep-v1", "merge-rule-scoped-v1"];
-    static readonly string[] Downstream = ["merge-step-v1", "merge-carry-v1"];
+    static readonly string[] Downstream = ["merge-step-v1", "merge-carry-v1"]; // wait on their own locks after the judge
     const int MaxRunsRead = 20;
     // Dec 7 left about 30 runs 'queued' with zero jobs for good (GitHub refuses to cancel them), and the Dec 17 holder still sits
     // 'waiting'. Runs older than this are skipped as ghosts; a fresh holder trips at the queued limit, and a freeze that outlives
@@ -87,11 +87,11 @@ static class MergeRuleFreezeCommand
 
         // A green run is no heartbeat: a cron run whose backstop yields skips the judge and still succeeds. Runs finish out of order,
         // so the newest judge completion across all ten counts (one whose run still waits downstream is a known residual).
-        var judge = Read(Runs("status=success&per_page=10"), "workflow_runs").SelectMany(run => Read(Jobs(run), "jobs"))
-            .Where(j => Judges.Contains(Text(j, "name")) && Text(j, "conclusion") == "success").MinBy(j => Age(j, "completed_at"));
-        if (judge.ValueKind != JsonValueKind.Object)
+        var quiet = Read(Runs("status=success&per_page=10"), "workflow_runs").SelectMany(run => Read(Jobs(run), "jobs"))
+            .Where(j => Judges.Contains(Text(j, "name")) && Text(j, "conclusion") == "success").Select(j => Age(j, "completed_at")).DefaultIfEmpty(double.NaN).Min();
+        if (double.IsNaN(quiet))
             findings.Add("no merge-rule judge (merge-rule-sweep-v1 or merge-rule-scoped-v1) succeeded in the last 10 successful runs");
-        else if (Age(judge, "completed_at") is var quiet && quiet > successMinutes)
+        else if (quiet > successMinutes)
             findings.Add($"no merge-rule judge has succeeded for {Whole(quiet)} min; the limit is {successMinutes} min");
 
         foreach (var run in Read(Runs("status=startup_failure&per_page=10"), "workflow_runs"))
@@ -113,7 +113,6 @@ static class MergeRuleFreezeCommand
                 findings.Add($"run {Id(run)} ({Text(run, "event")}) has been {Text(run, "status")} for {Whole(Attempt(run))} min with zero jobs: admission is held");
                 continue;
             }
-            // merge-step-v1 and merge-carry-v1 wait on their own locks once the judge is done.
             foreach (var job in jobs.Where(j => Waiting.Contains(Text(j, "status")) && !Downstream.Contains(Text(j, "name"))))
                 if (Age(job, "created_at") is var wait && wait > queuedMinutes)
                     findings.Add($"job {Text(job, "name")} of run {Id(run)} has been {Text(job, "status")} for {Whole(wait)} min " +

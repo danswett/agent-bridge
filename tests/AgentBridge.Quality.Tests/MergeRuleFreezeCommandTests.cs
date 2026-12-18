@@ -43,8 +43,8 @@ public sealed class MergeRuleFreezeCommandTests
         }
     }
 
-    static JsonObject WorkflowRun(long id, string status, double created = 40) =>
-        new() { ["id"] = id, ["status"] = status, ["event"] = "status", ["created_at"] = Ago(created) };
+    static JsonObject WorkflowRun(long id, string status, double created = 40, double? started = null) => new() { ["id"] = id, ["status"] = status,
+        ["event"] = "status", ["created_at"] = Ago(created), ["run_started_at"] = started is { } s ? Ago(s) : null };
 
     static JsonObject Job(string name, string status, double created, string? conclusion = null, double completed = 0) => new()
     {
@@ -98,8 +98,10 @@ public sealed class MergeRuleFreezeCommandTests
         f.Lists[Runs + "status=pending&per_page=100"] = [WorkflowRun(10, "pending", created: 31), WorkflowRun(11, "pending", created: 29)];
         f.Lists[Runs + "status=waiting&per_page=100"] = [WorkflowRun(12, "waiting", created: 300), WorkflowRun(13, "waiting", created: 1868)];
         f.Jobs[12] = [Job("merge-rule-sweep-v1", "waiting", 299)];
+        f.Jobs[1] = [Job("merge-rule-sweep-v1", "completed", 12, "skipped", 10)];
         var (code, text) = f.Run();
         Assert.Equal(1, code);
+        Assert.Contains("no merge-rule judge (merge-rule-sweep-v1 or merge-rule-scoped-v1) succeeded in the last 10 successful runs", text);
         Assert.Contains("run 10 (status) has been pending for 31 min with zero jobs: admission is held", text);
         Assert.Contains("job merge-rule-sweep-v1 of run 12 has been waiting for 299 min behind a concurrency lock or environment", text);
         Assert.DoesNotContain("run 11", text);
@@ -110,9 +112,7 @@ public sealed class MergeRuleFreezeCommandTests
     public void A_judge_queued_for_a_runner_past_the_limit_is_red_even_in_a_rerun_of_an_old_run()
     {
         var f = new Fake();
-        var rerun = WorkflowRun(20, "queued", created: 2000);
-        rerun["run_started_at"] = Ago(34);
-        f.Lists[Runs + "status=queued&per_page=100"] = [rerun];
+        f.Lists[Runs + "status=queued&per_page=100"] = [WorkflowRun(20, "queued", created: 2000, started: 34)];
         f.Jobs[20] = [Job("backstop", "completed", 34, "success", 33), Job("merge-rule-sweep-v1", "queued", 33)];
         var (code, text) = f.Run();
         Assert.Equal(1, code);
