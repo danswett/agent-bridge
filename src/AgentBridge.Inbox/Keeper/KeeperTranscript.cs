@@ -12,7 +12,7 @@ namespace AgentBridge.Inbox.Keeper;
 // user_message_chunk is the prompt, agent_message_chunk a response, agent_thought_chunk reasoning, and a tool_call with its updates one tool
 // part (by toolCallId). The running turn is served as it goes, marked running; each completed turn is written whole, atomically, keeping the
 // newest Kept turns, each fitted to its budget as a typed session's are. A session/load replay builds a fresh transcript, merged in only once
-// the load succeeds, so a replay never appends to (or duplicates) what was kept, nor shrinks it. Plan parts are N16b. Callers serialize Begin/Apply/End/replay.
+// the load succeeds, so a replay never appends to (or duplicates) what was kept, nor shrinks it. A `plan` update is the turn's one Plan part, its latest entries, replaced and never appended (N16b). Callers serialize Begin/Apply/End/replay.
 public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>? clock = null)
 {
     public const string Folder = "transcripts";
@@ -139,6 +139,26 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
                 var part = new HistoryPart { Id = id, Kind = HistoryPartKind.Tool, At = old?.StartedAt ?? now, Tool = tool };
                 if (at >= 0) { turn.Parts[at] = part; } else { turn.Parts.Add(part); }
                 break;
+            case "plan" when update.TryGetProperty("entries", out var entries) && entries.ValueKind == JsonValueKind.Array:
+                var plan = new List<PlanEntry>();
+                var cut = entries.GetArrayLength() > HistoryLimits.PlanEntries;
+                foreach (var e in entries.EnumerateArray().Take(HistoryLimits.PlanEntries))
+                {
+                    var words = Text(e, "content") ?? "";
+                    var kept = Limits.KeepStart(words, HistoryLimits.PlanEntry)!;
+                    cut |= kept.Length != words.Length;
+                    plan.Add(new()
+                    {
+                        Content = kept,
+                        Priority = Text(e, "priority") switch { "high" => PlanEntryPriority.High, "medium" => PlanEntryPriority.Medium, "low" => PlanEntryPriority.Low, null => null, _ => PlanEntryPriority.Unknown },
+                        Status = Text(e, "status") switch { "pending" => PlanEntryStatus.Pending, "in_progress" => PlanEntryStatus.InProgress, "completed" => PlanEntryStatus.Completed, null => null, _ => PlanEntryStatus.Unknown },
+                    });
+                }
+                // The turn's one plan part, replaced in place by each update, never appended.
+                var was = turn.Parts.FindIndex(p => p.Kind == HistoryPartKind.Plan);
+                var planned = new HistoryPart { Id = "plan", Kind = HistoryPartKind.Plan, At = was >= 0 ? turn.Parts[was].At : clock(), Plan = plan, Truncated = cut ? true : null };
+                if (was >= 0) { turn.Parts[was] = planned; } else { turn.Parts.Add(planned); }
+                break;
         }
     }
     // Consecutive chunks of one kind are one part.
@@ -154,7 +174,7 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         foreach (var p in turn.Parts)
         {
             var max = p.Kind == HistoryPartKind.Response ? HistoryLimits.Response : HistoryLimits.Reasoning;
-            var (text, cut) = p.Kind == HistoryPartKind.Tool ? (p.Text, false) : Limits.KeepEnd(p.Text, max);
+            var (text, cut) = p.Kind is HistoryPartKind.Tool or HistoryPartKind.Plan ? (p.Text, false) : Limits.KeepEnd(p.Text, max);
             parts.Add(cut ? p with { Text = text, Truncated = true } : p);
         }
         var dropped = 0;

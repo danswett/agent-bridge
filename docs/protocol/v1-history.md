@@ -185,7 +185,7 @@ another agent sent **is** a prompt, with its `from`.
 | Field | Type | Notes |
 |---|---|---|
 | `id` | string | **Strict (identity).** Stable as a turn's id is, unique within its turn, at most 64 bytes. Made from the record a part starts at, and its place in that record. In a turn read only in part (`truncated`, past the bytes a host reads of one turn), the part of a reply written in several records takes the id of the first one still read, so it can change as the turn grows; clients replace a turn whole by its id (below), so this never duplicates a part |
-| `kind` | `"response"` \| `"reasoning"` \| `"tool"` \| `"delegate"` \| `"question"` | What it is. A client **skips a part whose kind it doesn't know** (it reads as `unknown`), and draws the rest |
+| `kind` | `"response"` \| `"reasoning"` \| `"tool"` \| `"delegate"` \| `"question"` \| `"plan"` | What it is. A client **skips a part whose kind it doesn't know** (it reads as `unknown`), and draws the rest |
 | `at` | time | When it happened: for a tool, a question and a delegate event, when it started or was asked |
 | `text` | string? (Markdown for `response`) | `response`: one message of the main agent's, at most **16 KiB**, the **end** kept, as `activity.response`. `reasoning`: one reasoning block of the main agent's, at most **4 KiB**, the end kept, as `activity.reasoning` |
 | `truncated` | bool? | `text` was cut, or a question's `answer` was (to its 2 KiB, or left out to fit the turn) |
@@ -195,11 +195,22 @@ another agent sent **is** a prompt, with its `from`.
 | `outcome` | `"answered"` \| `"approved"` \| `"denied"` \| `"cancelled"` \| `"unknown"`? | **Strict (security).** `question` only. `answered`: a form question got an answer. `approved` and `denied`: an approval's decision, as the agent recorded it. `cancelled`: the turn ended or was interrupted with the question unanswered. `unknown`: in the **latest turn only**, the transcript does not say yet, or it still waits (the question is also `session.question` then); in an earlier turn every question still without an outcome is `cancelled`, since another prompt has started. An unknown value reads as `unknown`, never as `approved` |
 | `answer` | string? | `question` with `outcome` `answered`: what the agent recorded as the answer, as plain text, at most **2 KiB**, the start kept. A form's fields are written one per line, `name: value`. Absent when the agent's record has none |
 | `answeredAt` | time? | When the outcome was recorded |
+| `plan` | [PlanEntry](#planentry)[]? | `plan`: the agent's latest plan in this turn, its entries in order (#8288 row 16). A turn has at most one: each plan update replaces it whole, never adds to it, and the part keeps its first `at`. Only a headless session has one today |
 
 Response and reasoning parts are **the main agent's own**, never a delegate's: a delegate's words
 are in its own inspector (`session.get { id, agent }`), and the history never repeats them as the
 main agent's. A delegate's tool calls are likewise not in the main agent's turn. A delegate's
 **question or approval** is, with `question.agent` naming it, as `session.question` does.
+
+#### PlanEntry
+
+| Field | Type | Notes |
+|---|---|---|
+| `content` | string | What the step is, at most **512 bytes**, the start kept (the part's `truncated` set) |
+| `priority` | `"high"` \| `"medium"` \| `"low"`? | As the agent gave it; a value a client doesn't know reads as `unknown` |
+| `status` | `"pending"` \| `"inProgress"` \| `"completed"`? | As the agent gave it (ACP's `in_progress` is `inProgress`); a value a client doesn't know reads as `unknown` |
+
+A client that doesn't draw plans skips the part by its kind, as any part it doesn't know.
 
 #### DelegateEvent
 
@@ -230,6 +241,7 @@ envelope, up to `limit`.
 | A `reasoning` part's `text` | 4 KiB | the end |
 | `tool` parts in a turn | the latest 50 | the rest counted in `partsMore` |
 | `delegate` parts in a turn | the latest 50 | |
+| A `plan` part's entries | the first 50 | `truncated` set |
 | `question` parts in a turn | the latest 20 | |
 | `response` and `reasoning` parts in a turn | the latest 50 of each | |
 | `answer` | 2 KiB | the start |
@@ -243,11 +255,12 @@ part left out in `partsMore` and setting `truncated`:
 2. `reasoning` parts, oldest first.
 3. `response` parts but the last, oldest first.
 4. `delegate` parts, oldest first.
-5. Each `question`'s `message` to its first 2 KiB (`question.truncated` set), then its `fields`,
+5. The `plan` part.
+6. Each `question`'s `message` to its first 2 KiB (`question.truncated` set), then its `fields`,
    as Session budget steps 10 and 11 do, then `answer`.
-6. The last `response` to its last 4 KiB.
-7. `prompt.text` to its first 2 KiB.
-8. Should a turn still not fit (only a pathological number of ids and flags could do that), parts
+7. The last `response` to its last 4 KiB.
+8. `prompt.text` to its first 2 KiB.
+9. Should a turn still not fit (only a pathological number of ids and flags could do that), parts
    from the oldest on.
 
 Never trimmed: ids, times, `from`, `label`, `outcome`, flags. A turn's budget is the session
@@ -431,7 +444,7 @@ turn was the latest, with the same `from`.
 | `delegate` `reported` | `subagent.completed` (`done`), `subagent.failed` (`failed`), or an `agent_idle` notification (`done`) | a task notification Claude marked as one | a `subagent_notification` that says it completed (`done`), errored or was interrupted (`failed`), or the session's own multi-agent call (a wait) returning that state |
 | The start | the first record's time | the first record's time | `session_meta`'s time |
 
-**A headless session** (one a keeper runs over ACP, inbox-contract §11.4a, #8288 row 16) is read from its keeper's transcript, `inbox/transcripts/<id>.json` beside the store, not the table above: `user_message_chunk` starts a turn (`scheduled` when the keeper itself started it), `agent_message_chunk` is `response`, `agent_thought_chunk` is `reasoning`, and a `tool_call` with its `tool_call_update`s is one `tool` part by `toolCallId`. The running turn is served as it goes, marked `running`; the keeper writes it whole at each turn's end, keeping the newest turns these limits allow. A turn's id comes from its position in the session and its prompt, so it is the same after a resume. A load's replay rebuilds the turns it covers rather than adding to them, and never drops saved turns older than its first (a compacted session replays less). A headless session with no transcript yet reads as above.
+**A headless session** (one a keeper runs over ACP, inbox-contract §11.4a, #8288 row 16) is read from its keeper's transcript, `inbox/transcripts/<id>.json` beside the store, not the table above: `user_message_chunk` starts a turn (`scheduled` when the keeper itself started it), `agent_message_chunk` is `response`, `agent_thought_chunk` is `reasoning`, and a `tool_call` with its `tool_call_update`s is one `tool` part by `toolCallId`, and a `plan` is the turn's one `plan` part, which each later `plan` replaces. The running turn is served as it goes, marked `running`; the keeper writes it whole at each turn's end, keeping the newest turns these limits allow. A turn's id comes from its position in the session and its prompt, so it is the same after a resume. A load's replay rebuilds the turns it covers rather than adding to them, and never drops saved turns older than its first (a compacted session replays less). A headless session with no transcript yet reads as above.
 
 A delegate is reported **once per run within a turn**, as the live list counts runs: a message to
 it (Copilot's stamped `user.message`, Codex's `send_input`, `resume_agent`, `send_message` or

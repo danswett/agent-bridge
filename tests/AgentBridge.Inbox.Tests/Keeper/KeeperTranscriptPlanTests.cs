@@ -1,0 +1,90 @@
+using System.Text.Json;
+using AgentBridge.Inbox.Keeper;
+using AgentBridge.Protocol;
+using Xunit;
+
+// #8288 row 16 (N16b, inbox-contract §11.4a): a headless turn's latest ACP plan is one Plan part, replaced by each update, never appended.
+public sealed class KeeperTranscriptPlanTests : IDisposable
+{
+    readonly string folder = Path.Combine(AppContext.BaseDirectory, "transcripts-" + Guid.NewGuid().ToString("N"));
+    DateTimeOffset now = DateTimeOffset.UnixEpoch.AddDays(20000);
+
+    public void Dispose() { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+
+    static JsonElement Plan(params (string Content, string Priority, string Status)[] entries) => JsonSerializer.SerializeToElement(new
+    {
+        sessionUpdate = "plan", entries = entries.Select(e => new { content = e.Content, priority = e.Priority, status = e.Status }),
+    });
+    static JsonElement Chunk(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+    static string Shown(HistoryPart p) => string.Join(",", p.Plan!.Select(e => $"{e.Content}:{e.Priority}:{e.Status}"));
+    IReadOnlyList<HistoryTurn> Read(KeeperTranscript kept)
+    {
+        kept.Flush();
+        return KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+    }
+
+    [Fact]
+    public void A_plan_update_is_recorded_with_each_entrys_content_priority_and_status()
+    {
+        var kept = new KeeperTranscript(folder, () => now);
+        kept.Begin(TurnKind.User, "plan it");
+        kept.Apply(Chunk("agent_message_chunk", "on it"));
+        kept.Apply(Plan(("Read the code", "high", "completed"), ("Write the tests", "medium", "in_progress"), ("Ship", "low", "pending"), ("Odd", "urgent", "blocked")));
+        kept.End("sess_1");
+        var part = Assert.Single(Assert.Single(Read(kept)).Parts, p => p.Kind == HistoryPartKind.Plan);
+        Assert.Equal("Read the code:High:Completed,Write the tests:Medium:InProgress,Ship:Low:Pending,Odd:Unknown:Unknown", Shown(part));
+        Assert.Null(part.Text);
+    }
+
+    [Fact]
+    public void A_later_plan_update_replaces_the_turns_plan_in_place_and_never_appends()
+    {
+        var kept = new KeeperTranscript(folder, () => now);
+        kept.Begin(TurnKind.User, "plan it");
+        kept.Apply(Plan(("One", "high", "pending"), ("Two", "low", "pending")));
+        var at = now;
+        now = now.AddMinutes(1);
+        kept.Apply(Chunk("agent_message_chunk", "working"));
+        kept.Apply(Plan(("One", "high", "completed")));
+        kept.End("sess_1");
+        var turn = Assert.Single(Read(kept));
+        Assert.Equal<string>(["Plan", "Response"], turn.Parts.Select(p => p.Kind.ToString()));
+        Assert.Equal(("One:High:Completed", at), (Shown(turn.Parts[0]), turn.Parts[0].At));
+    }
+
+    [Fact]
+    public void The_running_turns_latest_plan_is_served_while_it_runs()
+    {
+        var kept = new KeeperTranscript(folder, () => now);
+        kept.Begin(TurnKind.User, "plan it");
+        kept.Apply(Plan(("One", "high", "in_progress")), "sess_1");
+        var running = Assert.Single(Read(kept));
+        Assert.Equal((true, "One:High:InProgress"), (running.Running, Shown(Assert.Single(running.Parts))));
+        now = now.AddSeconds(2);
+        kept.Apply(Plan(("One", "high", "completed"), ("Two", "medium", "in_progress")), "sess_1");
+        running = Assert.Single(Read(kept));
+        Assert.Equal((true, "One:High:Completed,Two:Medium:InProgress"), (running.Running, Shown(Assert.Single(running.Parts))));
+    }
+
+    [Fact]
+    public void A_loads_replay_rebuilds_each_turns_latest_plan_without_duplicating_it()
+    {
+        for (var load = 0; load < 2; load++)
+        {
+            var resumed = new KeeperTranscript(folder, () => now);
+            resumed.BeginReplay();
+            foreach (var update in new[]
+            {
+                Chunk("user_message_chunk", "p0"), Plan(("A", "high", "pending")), Chunk("agent_message_chunk", "r0"), Plan(("A", "high", "completed")),
+                Chunk("user_message_chunk", "p1"), Plan(("B", "low", "in_progress")),
+            })
+            {
+                resumed.ApplyReplay(update);
+            }
+            resumed.CommitReplay("sess_1");
+            var turns = Read(resumed);
+            Assert.Equal<string>(["p0:Plan,Response", "p1:Plan"], turns.Select(t => t.Prompt!.Text + ":" + string.Join(",", t.Parts.Select(p => p.Kind))));
+            Assert.Equal<string>(["A:High:Completed", "B:Low:InProgress"], turns.Select(t => Shown(t.Parts[0])));
+        }
+    }
+}
