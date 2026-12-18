@@ -80,7 +80,7 @@ public sealed partial class FleetListTests
             Body($$"""{"sessionId":"{{Node}}"}"""), canceled.Token));
         Assert.Equal(1, reads);
         Assert.Equal(TimeSpan.FromSeconds(1), Assert.Single(lookupDelays));
-        Assert.Equal(["fleet.find outcome=unavailable"], lookupLines);
+        Assert.Equal(["fleet.find outcome=cancelled"], lookupLines);
     }
 
     sealed class WindowsTheoryAttribute : TheoryAttribute
