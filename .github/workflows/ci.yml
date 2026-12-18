@@ -941,6 +941,9 @@ jobs:
       PRODUCT_SHARD: ${{ matrix.shard }}
       # Ring 0's filter on a draft's fast ring, and nothing anywhere else, whatever the plan said.
       TEST_FILTER: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && needs.plan.outputs.test-filter || '' }}
+      # 'true' only on a pull request's x64 legs while the repository variable AB_CI_BUILD_ONCE is 'true' (quality/README.md, "One
+      # solution build per run and system"). Empty everywhere else, and then no step below looks for, takes or shares a build.
+      BUILD_ONCE: ${{ vars.AB_CI_BUILD_ONCE == 'true' && github.event_name == 'pull_request' && matrix.os != 'windows-11-arm' && 'true' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1023,8 +1026,110 @@ jobs:
       # and the compiler too. Always the whole solution, even when only some tests run: projects
       # no test references (the benchmarks, perf-hook's driver) are compiled nowhere else on a
       # pull request, and one broken there would first fail main's build.
+      # With BUILD_ONCE, a hosted shard that starts after another shard of this run shared its build of this commit takes that
+      # build instead of compiling the same tree again (13 builds a run, median 148 s on Windows, 141 s on Linux). Producer and
+      # taker are shards of one pull-request run: the same code, the same read-only token, no secrets, so no trust boundary is
+      # crossed, and CiPlan keeps every other job and event away from the artifact. The manifest check is against corruption
+      # and a stale copy, not tampering. Each step here tolerates its own failure: with no build taken the shard builds, as before.
+      - name: Look for a solution build another shard of this run shared
+        id: look-build
+        if: env.BUILD_ONCE == 'true' && runner.environment == 'github-hosted'
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # No answer (this token may not list artifacts) is not "none": the download below finds out.
+          found=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=product-build-$PRODUCT_OS" --jq .total_count) || found=unknown
+          echo "found=$found" >> "$GITHUB_OUTPUT"
+      - name: Download that build
+        id: shared-build
+        if: steps.look-build.outcome == 'success' && steps.look-build.outputs.found != '0'
+        continue-on-error: true
+        timeout-minutes: 4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: product-build-${{ matrix.os }}
+          path: ${{ runner.temp }}/product-build
+      - name: Unpack it only if it is this commit's build for this system, byte for byte
+        id: take-build
+        if: steps.shared-build.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'product-build'
+          try {
+            $made = Get-Content -Raw -LiteralPath (Join-Path $dir 'manifest.json') | ConvertFrom-Json
+            $tar = Join-Path $dir 'build.tar'
+            $head = git rev-parse HEAD
+            $got = (Get-FileHash -LiteralPath $tar -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($made.commit -cne $head -or $made.os -cne $env:PRODUCT_OS -or $got -cnotmatch '^[0-9a-f]{64}$' -or $made.sha256 -cne $got) { throw "it is commit $($made.commit) for $($made.os) with digest $($made.sha256); this is commit $head on $env:PRODUCT_OS and the tar's digest is $got" }
+            # From here the tree may hold part of a build. The marker outlives this step if it is killed (its timeout, a
+            # cancel) or tar fails, and the next step then removes what the tar holds before anything builds on it.
+            $null = New-Item -ItemType File (Join-Path $dir 'unpacking')
+            & ($IsWindows ? "$env:SystemRoot\System32\tar.exe" : 'tar') -xf $tar
+            if ($LASTEXITCODE) { throw "tar could not unpack it ($LASTEXITCODE)" }
+            "taken=true" >> $env:GITHUB_OUTPUT
+            Remove-Item -Recurse -Force -LiteralPath $dir
+          } catch { "::warning title=product-build::the shared build was not taken ($("$_" -replace '[\r\n%:]', ' ')), so this shard builds the solution itself" }
+          exit 0
+      # A half-unpacked tree is no starting point for the build below (a truncated output can look newer than its sources).
+      # Only the untracked files the tar names go: nothing an earlier step left is touched. Its own failure is a warning.
+      - name: Remove a build that was not taken whole
+        id: clean-build
+        if: steps.shared-build.outcome == 'success' && steps.take-build.outputs.taken != 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'product-build'
+          try {
+            if (Test-Path -LiteralPath (Join-Path $dir 'unpacking')) {
+              $held = [Collections.Generic.HashSet[string]]::new([string[]]@(& ($IsWindows ? "$env:SystemRoot\System32\tar.exe" : 'tar') -tf (Join-Path $dir 'build.tar')))
+              @(git -c core.quotepath=off ls-files --others) | Where-Object { $held.Contains($_) } | ForEach-Object { Remove-Item -Force -LiteralPath $_ }
+            }
+            Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction Ignore
+          } catch { "::warning title=product-build::a partly unpacked shared build could not be removed ($("$_" -replace '[\r\n%:]', ' ')); this shard builds over it" }
+          exit 0
       - run: dotnet build AgentBridge.slnx -c Release --nologo
+        if: steps.take-build.outputs.taken != 'true'
         timeout-minutes: 10
+      # One shard per system shares what it built, as soon as it is built: later shards of the run find it. Not Windows shard 1,
+      # the slowest leg (it sets the run's floor); a taker never shares. Everything the build wrote and nothing else (the
+      # workspace was clean, so git's untracked files are the build's output) as one tar under RUNNER_TEMP, which keeps a Linux
+      # executable's mode, beside a manifest of the commit, the system and the tar's SHA-256.
+      - name: Stage this shard's build for the shards of this run that start later
+        id: stage-build
+        if: env.BUILD_ONCE == 'true' && runner.environment == 'github-hosted' && steps.take-build.outputs.taken != 'true' && (matrix.os == 'windows-latest' && matrix.shard == '2' || matrix.os == 'ubuntu-latest' && matrix.shard == '1')
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'product-build'
+          Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction Ignore
+          $null = New-Item -ItemType Directory $dir
+          $list = Join-Path $env:RUNNER_TEMP 'product-build-files.txt'
+          git -c core.quotepath=off ls-files --others > $list
+          if ($LASTEXITCODE -or (Get-Item $list).Length -eq 0) { throw 'the build left no files to share' }
+          $tar = Join-Path $dir 'build.tar'
+          & ($IsWindows ? "$env:SystemRoot\System32\tar.exe" : 'tar') -cf $tar -T $list
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          @{ commit = "$(git rev-parse HEAD)"; os = $env:PRODUCT_OS; sha256 = (Get-FileHash -LiteralPath $tar -Algorithm SHA256).Hash.ToLowerInvariant() } | ConvertTo-Json | Set-Content (Join-Path $dir 'manifest.json')
+      # No overwrite: once shared, the build never changes under a shard that is downloading it, and a re-run's shards take the
+      # first attempt's (the same commit). A failed upload is this step's alone; the shard goes on to its tests.
+      - name: Share it
+        id: share-build
+        if: steps.stage-build.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: product-build-${{ matrix.os }}
+          path: ${{ runner.temp }}/product-build/
+          if-no-files-found: error
+          retention-days: 1
       # S4 (#4104, quality/README.md CI speed): the verify-only gate for the test shards. Reads every built test assembly's methods from metadata alone (no test code runs) and fails
       # unless each runs in exactly one shard of quality/test-shards.json, so a test that would run in two shards fails the pull request that adds it (a near-miss name that matches only one shard passes: it runs once). Unprivileged: this job has no secrets.
       # No DOTNET_TARGET condition: the whole solution was built above, so every test assembly is here whenever this leg runs.

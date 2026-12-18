@@ -1288,6 +1288,66 @@ public partial class MergeRuleTests
         Assert.Null(facts.CodeQlRun);
     }
 
+    // Freshness shadow (#8304 D3): every judgement logs the CI run's age in hours and in main commits since; it enforces nothing.
+    [Fact]
+    public void The_freshness_shadow_logs_hours_and_commits_behind_and_never_changes_the_verdict()
+    {
+        var tested = DateTimeOffset.UtcNow.AddHours(-30);
+        var ci = Suite("github-actions", new { databaseId = 11, @event = "pull_request", createdAt = tested.ToString("o"), workflow = new { name = "CI" } }, "COMPLETED", "SUCCESS");
+        var dated = JsonSerializer.Serialize(new[] { 1, 2, 40 }.Select(h => new { sha = Sha(h), commit = new { committer = new { date = tested.AddHours(h == 40 ? -10 : h).ToString("o") } } }));
+        var config = WriteConfig();
+        try
+        {
+            string Judge(FakeGitHub github, string? rule = "shadow", string? maxAge = null)
+            {
+                RecordMain(github, config);
+                var output = new StringWriter();
+                Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config], output, github, OnMain,
+                    variable: name => name switch { "FRESHNESS_RULE" => rule, "FRESHNESS_MAX_AGE_HOURS" => maxAge, _ => null }));
+                return output.ToString();
+            }
+            var read = Judge(new FakeGitHub(GraphQLPullRequest(Head, extraSuites: [ci]), mainCommits: dated));
+            var unreadable = Judge(new FakeGitHub(GraphQLPullRequest(Head, extraSuites: [ci])));
+            var none = Judge(new FakeGitHub(GraphQLPullRequest(Head)));
+
+            Assert.Matches($@"    freshness \(shadow\): pr=42 head={Head} verdict=\w+ run=11 tested_at=\S+Z hours=30\.0 commits_behind=2 would_refuse=yes \(over 24h\)", read);
+            Assert.Contains("hours=30.0 commits_behind=unreadable would_refuse=yes", unreadable, StringComparison.Ordinal);
+            Assert.Matches($@"freshness \(shadow\): pr=42 head={Head} verdict=\w+ run=none unreadable", none);
+            static string Verdict(string output) => output.Split('\n').First(line => line.StartsWith("#42 ", StringComparison.Ordinal));
+            Assert.Equal(Verdict(none), Verdict(read));
+            Assert.Equal(Verdict(none), Verdict(unreadable));
+
+            // Off by default: absent or "off" logs no line and never reads main's history; the verdict is the same.
+            foreach (var rule in new string?[] { null, "off" })
+            {
+                var github = new FakeGitHub(GraphQLPullRequest(Head, extraSuites: [ci]), mainCommits: dated);
+                var off = Judge(github, rule);
+                Assert.DoesNotContain("freshness", off, StringComparison.Ordinal);
+                Assert.DoesNotContain(github.RestPaths, p => p.Contains("commits?sha=main", StringComparison.Ordinal));
+                Assert.Equal(Verdict(read), Verdict(off));
+            }
+            // A bound that is not a finite number falls back to 24.
+            Assert.Contains("would_refuse=yes (over 24h)", Judge(new FakeGitHub(GraphQLPullRequest(Head, extraSuites: [ci]), mainCommits: dated), maxAge: "Infinity"), StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.Delete(config);
+        }
+    }
+
+    [Theory]
+    [InlineData(100, 100, ">=100")]
+    [InlineData(100, 99, "99")]
+    [InlineData(3, 3, "3")]
+    public void The_freshness_shadow_says_when_main_moved_past_its_lookback(int read, int newer, string expected)
+    {
+        var tested = new DateTimeOffset(2026, 12, 16, 0, 0, 0, TimeSpan.Zero);
+        var facts = new PullRequestFacts(42, "OPEN", false, "main", Head, [], [], true, [], [], null, null) { TestedRunId = 7, TestedAt = tested };
+        var times = Enumerable.Range(0, read).Select(i => i < newer ? tested.AddMinutes(1 + i) : tested.AddMinutes(-1 - i)).ToList();
+        Assert.Equal($"freshness (shadow): pr=42 head={Head} verdict=success run=7 tested_at=2026-12-16T00:00:00Z hours=6.0 commits_behind={expected} would_refuse=no (over 8h)",
+            MergeRuleCommand.FreshnessLine(facts, "verdict=success", tested.AddHours(6), 8, () => times));
+    }
+
     [Fact]
     public void A_dry_run_posts_nothing_a_post_skips_a_status_that_already_says_the_same_and_a_renamed_files_old_path_counts()
     {
