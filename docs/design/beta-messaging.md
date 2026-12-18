@@ -61,8 +61,11 @@ One person-held setting replaces owner-only AP5-lite as the thing a person sees 
   are unchanged and are not scopes: they decide which of the person's sessions accept text, not whose.
 - **Kill and re-enable.** `agents lite kill` writes `agentMessaging.remote: "off"` and a kill epoch (`lite-kill-epoch.json`), not `scope`.
   **The one rule: after a recorded kill, the only thing that turns messaging back on is a person setting `agentMessaging.remote` to
-  `own-account` at that machine.** `agentMessaging.scope` (even `"same-person"`), an absent key and `config unset agentMessaging.remote`
-  never do, in any order. Off from either key still wins. Before any kill, an explicit `scope: "same-person"` counts as the explicit on that
+  `own-account` at that machine.** That is `config set` by a person, or (owner ruling Dec 12, 2026, 17:0x PT) the person turning
+  "Let my agents message" on in the app, which writes `scope: "same-person"` and `remote: "own-account"` together, is logged
+  (`agent messaging remote set to own-account by the person in the app ...`) and is the local app's path only: an agent cannot.
+  `agentMessaging.scope` (even `"same-person"`) written any other way, an absent key and `config unset agentMessaging.remote`
+  never do, in any order. Off from either key still wins. A held kill record (its off the setting did not take) still keeps it off. Before any kill, an explicit `scope: "same-person"` counts as the explicit on that
   `allowAllTargets`, `allowAllTargetSessions`, `allowAllLaunchedTargets`, `laneDelivery` and `claudeBusyQueue` need.
   The commands that read the mode once, outside a running host (the `peers` commands and the kill's own post-check), ask the same question
   as the host (`LiteKill.IsOn`), never the setting alone: after a recorded kill an explicit scope, or the default, does not make them act as if
