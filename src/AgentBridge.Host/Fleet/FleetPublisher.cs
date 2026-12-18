@@ -12,7 +12,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     Func<JsonElement, JsonElement>? sign = null, Func<string, SessionProcess?, string?>? sessionRole = null,
     Func<FleetLaunchOffer>? launchOffers = null, Action<string>? log = null, Func<string, SessionProcess?, string?>? displayRole = null,
     Func<DateTimeOffset, MachineHealth>? health = null, Func<string, SessionProcess?, RosterScreenProof?>? screen = null,
-    FleetActivations? activations = null, DurableSessionErrors? errors = null, Func<string, SessionProcess?, string?>? cliVersion = null)
+    FleetActivations? activations = null, DurableSessionErrors? errors = null, Func<string, SessionProcess?, string?>? cliVersion = null,
+    Func<string, SessionProcess?, string?>? replaces = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
@@ -34,7 +35,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false, bool relaySupportsHostBuild = false, bool relaySupportsHostState = false, bool relaySupportsLoadBand = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false, bool relaySupportsHostBuild = false, bool relaySupportsHostState = false, bool relaySupportsLoadBand = false, bool relaySupportsRosterStats = false, bool relaySupportsReplaces = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -117,6 +118,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                             ? new { kind = RosterLaneHold.Draft, since = draft.Since } : null,
                         lastTool = relaySupportsLastTool ? RosterLastTool.From(LatestTool(s)) : null,
                         turn = relaySupportsTurn ? RosterTurn.From(s) : null,
+                        replaces = relaySupportsReplaces ? replaces?.Invoke(s.Id, fields.Process) : null,
                         activationId = durableRow?.Activation,
                         errorSupport = durableRow?.Support,
                         error = durable is not null ? durableRow?.Error
@@ -142,17 +144,19 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             if (observedHealth is not null && !relaySupportsDevBoxKeepAwake) { observedHealth = observedHealth with { DevBoxKeepAwake = null }; }
             if (observedHealth is not null && !relaySupportsHostBuild) { observedHealth = observedHealth with { HostChannel = null, HostArch = null }; }
             if (observedHealth is not null && !relaySupportsHostState) { observedHealth = observedHealth with { ViewOnly = null, DiscoveryHeld = null }; }
+            if (observedHealth is not null && !relaySupportsRosterStats) { observedHealth = observedHealth with { RosterStats = null }; }
             if (observedHealth is not null && !relaySupportsLoadBand) { observedHealth = observedHealth with { Load = null }; }
             var invalidHealth = observedHealth?.Fresh(clock.GetUtcNow()) is { } freshHealth && JsonSerializer.SerializeToElement(freshHealth, ProtocolJson.Options) is var sentHealth
                 && sentHealth.EnumerateObject().Any() && MachineHealth.Read(sentHealth) is null;
             if (invalidHealth) { observedHealth = null; }
             if (invalidHealth && !invalidHealthReported) { log?.Invoke("fleet machine health: invalid health omitted"); }
             invalidHealthReported = invalidHealth;
+            // rosterStats is a band word, so its change wakes a publication; its observation time does not.
             var healthContent = observedHealth is null ? null : new { hostVersion = observedHealth.HostVersion?.Value, updateState = observedHealth.UpdateState?.Value,
                 laneDelivery = observedHealth.LaneDelivery is { } stop ? stop.Attention : null, devBoxKeepAwake = observedHealth.DevBoxKeepAwake?.Value,
                 hostChannel = observedHealth.HostChannel?.Value, hostArch = observedHealth.HostArch?.Value, viewOnly = observedHealth.ViewOnly?.Value,
                 discoveryHeld = observedHealth.DiscoveryHeld?.Since,
-                load = observedHealth.Load is { } band ? new { band.Value, band.State } : null };
+                load = observedHealth.Load is { } band ? new { band.Value, band.State } : null, rosterStats = observedHealth.RosterStats?.Value };
             var truncated = held is not null;
             var content = JsonSerializer.Serialize(new { truncated, sessions, launch, health = healthContent }, ProtocolJson.Options);
             if (!force && content == lastContent && elapsed < TimeSpan.FromSeconds(20)) { return false; }

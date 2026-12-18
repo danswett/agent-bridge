@@ -195,7 +195,8 @@ public sealed class PackageProcessesTests
     [Theory]
     [InlineData("agent-bridge-host", "mcp", false, true)]
     [InlineData("agent-bridge-host", "mcp", true, false)]
-    [InlineData("agent-bridge-host", "keeper --profile work", true, true)]
+    [InlineData("agent-bridge-host", "keeper --profile work", false, true)]
+    [InlineData("agent-bridge-host", "keeper --profile work", true, false)]
     [InlineData("agent-bridge-host", "migrate", true, true)]
     [InlineData("agent-bridge-host", "rollback", true, true)]
     [InlineData("agent-bridge-host", "migration status", true, true)]
@@ -257,6 +258,19 @@ public sealed class PackageProcessesTests
     {
         Assert.Null(PackageProcesses.Others(Root, "default", 10, null, [Process(20, "agent-bridge-host", args)]));
         Assert.Empty(HostManager.HostsFromApp(Root, [new(20, Path.Combine(Root, "agent-bridge-host.exe"), $"\"agent-bridge-host.exe\" {args}", DateTimeOffset.UnixEpoch)]));
+    }
+
+    // A keeper goes with its host's update stop (inbox-contract §7.6), and the install waits for it to exit; it is not another profile's host.
+    [Theory]
+    [InlineData("keeper --profile work")]
+    [InlineData("keeper --profile work --directory \"C:\\a b\" --resume 0123")]
+    public void A_keeper_is_not_a_serving_profile_but_is_waited_for(string args)
+    {
+        NativeHostProcesses.Observed keeper = new(20, Path.Combine(Root, "agent-bridge-host.exe"), $"\"agent-bridge-host.exe\" {args}", DateTimeOffset.UnixEpoch);
+        Assert.Null(PackageProcesses.Others(Root, "default", 10, null, [Process(20, "agent-bridge-host", args)]));
+        Assert.Empty(HostManager.HostsFromApp(Root, [keeper]));
+        Assert.Equal([20], NativeHostProcesses.Keepers(Root, [keeper, keeper with { Pid = 21, Image = Path.Combine(Root + "-other", "agent-bridge-host.exe") },
+            keeper with { Pid = 22, CommandLine = "\"agent-bridge-host.exe\" serve --profile keeper" }]).Select(p => p.Pid));
     }
 
     [Fact]
