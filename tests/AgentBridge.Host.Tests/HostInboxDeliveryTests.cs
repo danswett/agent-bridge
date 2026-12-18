@@ -40,7 +40,7 @@ public sealed class HostInboxDeliveryTests : IDisposable
     public async Task A_launchs_first_prompt_is_appended_once_under_its_request_for_the_session_its_keeper_named()
     {
         using var inbox = new HostInbox(root, () => account, () => now);
-        var delivery = Open(inbox, "s1");
+        using var delivery = Open(inbox, "s1");
         var launch = Guid.NewGuid();
         delivery.Hold(launch, "start here é", "phone");
         delivery.Hold(launch, "a replay's prompt", "laptop");
@@ -72,12 +72,43 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal((kind, sender), (origin.Kind, origin.Session));
     }
 
+    // headless ask_user Q3: a form answer is admitted only for a form the session's keeper reported, addressed to its epoch and turn under the
+    // bridge question id the host derives from the ask_user call; one not reported (yet, or forgotten in a host restart) is busy, never typed.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_form_answer_is_admitted_only_for_a_form_its_keeper_reported_and_goes_to_that_keepers_epoch_and_turn()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        var delivery = Open(inbox, "s1");
+        var epoch = Guid.NewGuid();
+        var question = AgentBridge.Inbox.Adapters.Copilot.CopilotAcpAdapter.FormQuestionId("s1", "toolu_9");
+        var request = new AnswerRequest
+        {
+            Id = "s1", Question = "toolu_9", Request = Guid.NewGuid().ToString(),
+            Fields = new Dictionary<string, System.Text.Json.JsonElement> { ["drink"] = System.Text.Json.JsonSerializer.SerializeToElement("tea") },
+        };
+
+        Assert.Equal(new AnswerResult(AnswerOutcome.Busy, "inbox:question-not-open"), await delivery.AnswerAsync(request, "phone", default));
+        var questions = new KeeperQuestions();
+        delivery.OpenQuestion = questions.Find;
+        Assert.Equal(new AnswerResult(AnswerOutcome.Busy, "inbox:question-not-open"), await delivery.AnswerAsync(request, "phone", default));
+        Assert.Equal(new AnswerResult(AnswerOutcome.Busy, "inbox:not-owned"), await delivery.AnswerAsync(request with { Id = "s2" }, "phone", default));
+        questions.Open("s1", question, epoch, "acp-turn-2");
+
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.AnswerAsync(request, "phone", default)).Outcome);
+        var sent = inbox.OrCreate()!.Load(Guid.Parse(request.Request))!;
+        Assert.Equal((Verb.Answer, (Guid?)question, "acp-turn-2"), (sent.Fields.Verb, sent.Fields.QuestionId, sent.Fields.ExpectedTurnId));
+        Assert.Equal(new Destination("s1", AddressMode.Exact, epoch), sent.Fields.Destination);
+        Assert.Equal(["s1"], woken);
+        readOnly = "read-only";
+        Assert.Equal(AnswerOutcome.Refused, (await delivery.AnswerAsync(request, "phone", default)).Outcome);
+    }
+
     // The prompt belongs to the account it launched under: signed out or signed in as another, it waits (busy) and goes nowhere else.
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task A_first_prompt_waits_for_its_own_account_and_a_launch_with_none_held_appends_nothing()
     {
         using var inbox = new HostInbox(root, () => account, () => now);
-        var delivery = Open(inbox, "s1");
+        using var delivery = Open(inbox, "s1");
         var launch = Guid.NewGuid();
         delivery.Hold(launch, "hello", "phone");
 
@@ -99,12 +130,17 @@ public sealed class HostInboxDeliveryTests : IDisposable
     public async Task A_prompt_never_committed_is_let_go_and_no_more_than_the_store_keeps_are_held()
     {
         using var inbox = new HostInbox(root, () => account, () => now);
-        var delivery = Open(inbox, "s1");
+        using var delivery = Open(inbox, "s1");
         var refused = Guid.NewGuid();
         delivery.Hold(refused, "never started", "phone");
         now += HostInboxDelivery.HeldFor + TimeSpan.FromSeconds(1);
         var launches = Enumerable.Range(0, HostInboxDelivery.MaxHeld + 1).Select(_ => Guid.NewGuid()).ToList();
-        foreach (var launch in launches) { delivery.Hold(launch, "go", "phone"); }
+        // #7803: the launcher is told which launch was not held, so it refuses that one instead of starting it without its prompt.
+        Assert.Equal(launches.Select((_, i) => i < HostInboxDelivery.MaxHeld), launches.Select(launch => delivery.Hold(launch, "go", "phone")).ToList());
+        Assert.True(delivery.Hold(launches[0], "a replay's prompt", "phone"));
+        account = null;
+        Assert.False(delivery.Hold(Guid.NewGuid(), "go", "phone"));
+        account = "acct";
 
         Assert.Null(await delivery.DeliverFirstPromptAsync(refused, "s1", default));
         Assert.Null(await delivery.DeliverFirstPromptAsync(launches[^1], "s1", default));
@@ -116,7 +152,7 @@ public sealed class HostInboxDeliveryTests : IDisposable
     public async Task A_reply_is_appended_and_wakes_the_keeper_and_signed_out_read_only_or_not_inbox_owned_it_takes_no_custody()
     {
         using var inbox = new HostInbox(root, () => account, () => now);
-        var delivery = Open(inbox, "s1");
+        using var delivery = Open(inbox, "s1");
 
         Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(Reply(), "phone", default)).Outcome);
         Assert.Equal(["s1"], woken);
@@ -138,7 +174,7 @@ public sealed class HostInboxDeliveryTests : IDisposable
     public async Task A_reply_that_comes_before_the_first_prompt_is_appended_after_it()
     {
         using var inbox = new HostInbox(root, () => account, () => now);
-        var delivery = Open(inbox);
+        using var delivery = Open(inbox);
         var (launch, nonce, session) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D"));
         var store = inbox.OrCreate()!;
         Assert.Null(store.BeginLaunch(launch, nonce));
@@ -236,5 +272,39 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.False(files.Start(peer, start).Complete);
         Assert.True(files.Chunk(peer, new() { Attachment = start.Attachment, Offset = 0, Data = Convert.ToBase64String(bytes) }).Complete);
         return start.Attachment;
+    }
+
+    // A first prompt its keeper committed, still busy after the ack's few tries, is retried in the background: it is never purged as an
+    // uncommitted hold, it is appended once the store takes it without another ack or reply, and it is dropped only after RetryFor.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_committed_first_prompt_still_busy_is_retried_in_the_background_until_the_store_takes_it()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        Assert.Null(inbox.OrCreate()!.SetOwner("s1", InputOwner.Legacy, InputOwner.Inbox));
+        using var delivery = new HostInboxDelivery(inbox, () => account, () => readOnly, (session, _) => { lock (woken) { woken.Add(session); } return Task.FromResult(true); },
+            () => now, line => { lock (logged) { logged.Add(line); } })
+        { BusyRetry = TimeSpan.Zero, RetryAfter = TimeSpan.FromMilliseconds(1), MaxRetryAfter = TimeSpan.FromMilliseconds(5) };
+        var (launch, late) = (Guid.NewGuid(), Guid.NewGuid());
+        delivery.Hold(launch, "start here", "phone");
+
+        readOnly = "read-only for now";
+        Assert.Equal(AnswerOutcome.Busy, (await delivery.DeliverFirstPromptAsync(launch, "s1", default))!.Outcome);
+        var retry = delivery.RetryOf(launch)!;
+        now += HostInboxDelivery.HeldFor + TimeSpan.FromSeconds(1);
+        delivery.Hold(late, "later", "phone"); // purges holds never committed; the committed one stays
+        readOnly = null;
+        await retry.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal([launch], inbox.OrCreate()!.Outbox(0).Select(o => o.Op).Distinct());
+        Assert.Equal(["s1"], woken);
+
+        readOnly = "read-only for now";
+        Assert.Equal(AnswerOutcome.Busy, (await delivery.DeliverFirstPromptAsync(late, "s1", default))!.Outcome);
+        retry = delivery.RetryOf(late)!;
+        now += HostInboxDelivery.RetryFor + TimeSpan.FromSeconds(1);
+        await retry.WaitAsync(TimeSpan.FromSeconds(10)); // the background retries stop; launch instructions never expire
+        lock (logged) { Assert.Contains(logged, line => line.Contains("stays held", StringComparison.Ordinal)); }
+        readOnly = null;
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.DeliverFirstPromptAsync(late, "s1", default))!.Outcome);
+        Assert.Equal([launch, late], inbox.OrCreate()!.Outbox(0).Select(o => o.Op).Distinct());
     }
 }

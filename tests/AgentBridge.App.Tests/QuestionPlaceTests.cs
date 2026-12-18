@@ -46,4 +46,14 @@ public sealed class QuestionPlaceTests
     [InlineData(true, false, -500, 200, 600, false)] // another tab
     public void The_bar_shows_only_for_an_open_question_wholly_out_of_view(bool asked, bool viewing, double top, double height, double viewport, bool shows)
         => Assert.Equal(shows, QuestionBar.Shows(asked, viewing, top, height, viewport));
+
+    // #7529: at a window too short for both, the bar shown takes the last 19 of the viewport. Hidden again by that, it
+    // gave the 19 back and showed again, every layout pass, until XAML ended the layout.
+    [Fact]
+    public void A_bar_that_took_the_last_of_the_viewport_stays_shown()
+    {
+        Assert.True(QuestionBar.Shows(true, true, 40, 200, 19, barSpace: 0));
+        Assert.True(QuestionBar.Shows(true, true, 21, 200, 0, barSpace: 46));
+        Assert.False(QuestionBar.Shows(true, true, 21, 200, 0, barSpace: 0));  // not laid out yet: no viewport at all
+    }
 }

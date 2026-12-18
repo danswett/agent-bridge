@@ -22,7 +22,7 @@ import { LaunchService } from '../launch-service.js';
 import { LaunchOptionsCache } from '../launch-options-cache.js';
 import { VIEW_ONLY, launchWhy, machineChoices, rosterChoice } from '../launch-machines.js';
 import { awayWords } from '../details-rows.js';
-import { LAUNCH, TRUST } from '../launch.js';
+import { LAUNCH, TRUST, readLaunchOptionsChanged } from '../launch.js';
 import { TRANSFER } from '../transfer.js';
 import { Capabilities } from '../protocol.js';
 import { AttachmentLimits } from '../attachments.js';
@@ -42,7 +42,6 @@ import { UPDATING } from './hold.js';
 import { HistoryStore } from '../history-store.js';
 import { RowMenu } from './row-menu.js';
 import { phoneMedia } from '../phone-viewport.js';
-import { LoadFeed } from '../load-feed.js';
 import { INBOX } from '../inbox.js';
 import { glyph } from './glyph.js';
 import { whileVisible } from './ticker.js';
@@ -185,8 +184,6 @@ export class SessionsPage {
   #unwatchTimings = null;
   #sortEvents = null;
   #sortPopup = new RowMenu();
-  #loads = null;
-  #loadClients = new Map();
 
   // $: getElementById. hosts: a HostSession. connection: presence, known and ready.
   // blobs(): the relay's blob store, or null; relayMax(): the largest blob it takes.
@@ -199,7 +196,6 @@ export class SessionsPage {
   // machines online and a waiting folder-trust question are said.
   constructor({ $, hosts, connection, me = null, shell = null, blobs = () => null, relayMax = () => 0, retryMs = 0, transfers = () => null, trust = () => null, confirm = () => null, status = () => '', facts = null, forget = null, updates = null, signInDevices = null, diagnose = null, storage = globalThis.localStorage, badge = new AppBadge(), onRendered = () => {}, opened = () => {} }) {
     Object.assign(this, { $, hosts, connection, me, shell, relayMax, transfers, trust, confirm, status, facts, forget, updates, signInDevices, diagnose, storage, onRendered, opened });
-    this.#loads = new LoadFeed({ onChange: () => this.drawMachines() });
     const current = (hostId) => hosts.route(hostId);
     const timing = retryMs ? { retryMs } : {};
     // One gate for every send (#269): nothing new is given for a machine with no route now (its
@@ -356,6 +352,11 @@ export class SessionsPage {
       this.launchOptions.stale(id);
       this.refresh();
       this.launchPanel.reopened(id);
+    });
+    // A machine announcing a change to what it can launch (#7707): asked again at once while its
+    // choices show, otherwise when they next do. Never on a timer.
+    hosts.onEvent?.((id, m) => {
+      if (m?.ev === LAUNCH.changed && this.launchOptions.changed(id, readLaunchOptionsChanged(m.data).version)) { this.launchPanel.noticed(id); }
     });
     hosts.onChange(() => this.refresh());
     if (shell) {
@@ -844,13 +845,6 @@ export class SessionsPage {
     this.needsEmpty?.remove();
     for (const m of [this.wide, this.phone]) { m.removeEventListener?.('change', this.#onResize); }
     this.phone.destroy?.();
-    const loads = this.#loads;
-    this.#loads = null;
-    if (loads) {
-      loads.onChange = () => {};
-      for (const id of this.#loadClients.keys()) { void loads.detach(id).catch((e) => console.error(e)); }
-      this.#loadClients.clear();
-    }
     this.#sortPopup.close(false);
     this.#sortEvents?.abort();
     this.view.stopRecent();
@@ -925,7 +919,6 @@ export class SessionsPage {
   refresh() {
     const { hosts } = this;
     const links = hosts.links();
-    this.#syncLoads(links);
     for (const id of [...this.#shownCaps.keys()]) { if (!hosts.link(id)) { this.#shownCaps.delete(id); } }
     for (const link of links) {
       const caps = `${link.capabilities.join(' ')}:${link.machine?.readOnly ?? ''}:${hosts.staleOf(link.id)?.reason ?? ''}`;
@@ -1100,7 +1093,7 @@ export class SessionsPage {
       ?? choices.find((m) => !m.disabled && entry(m.hostId))?.hostId ?? can[0]?.id ?? null;
     // Every machine that launches and is open is asked in the background, so its form is ready before it is picked.
     // Raw ask, not launchTarget().load: that one goes through the cache, which would wait on itself.
-    this.launchOptions.sync(launches.filter((l) => l.phase === 'open').map((l) => ({ hostId: l.id, load: () => this.#askMachine(l.id) })));
+    this.launchOptions.sync(launches.filter((l) => l.phase === 'open').map((l) => ({ hostId: l.id, load: () => this.#askMachine(l.id), notice: l.capabilities.includes(LAUNCH.notice) })));
     panel.setMachines(choices, pick);
     panel.setTarget(pick ? this.launchTarget(pick) : null);
     // The others shown only for their questions: a question on one lights the Launch way too.
@@ -1152,6 +1145,8 @@ export class SessionsPage {
       // Through the cache: one ask at a time per machine, and its answer is kept for the next time the page shows.
       load: ({ fresh = false } = {}) => this.launchOptions.ask(id, () => this.#askMachine(id), { fresh }),
       cached: () => this.launchOptions.get(id),
+      // Whether that answer is what it offers now, by its own change notices (#7707).
+      current: () => !held && this.launchOptions.current(id),
     };
     if (link && !this.#launches(link) && this.#inspectOnly(link)) {
       return { ...base, transfers: null, trust: null, inspectOnly: true, readOnly: link.phase === 'open' ? link.machine?.readOnly ?? null : panel.readOnly };
@@ -1164,24 +1159,6 @@ export class SessionsPage {
       // A held machine's folder-trust questions are shown, not answered.
       trust: !held && link?.capabilities.includes(TRUST.capability) ? this.trust(id) : null,
     };
-  }
-
-  #syncLoads(links) {
-    if (!this.#loads) { return; }
-    const current = new Map(links.filter((l) => l.phase === 'open' && !l.stale && l.client && !l.client.closed
-      && l.client.capabilities.includes('load')).map((l) => [l.id, l.client]));
-    for (const id of this.#loadClients.keys()) {
-      if (!current.has(id)) {
-        this.#loadClients.delete(id);
-        void this.#loads.detach(id).catch((e) => console.error(e));
-      }
-    }
-    for (const [id, client] of current) {
-      if (this.#loadClients.get(id) === client) { continue; }
-      // Remember failed attempts too: an older host may advertise load but answer unknown op.
-      this.#loadClients.set(id, client);
-      void this.#loads.attach(id, client).catch((e) => console.error(e));
-    }
   }
 
   drawMachines() {
@@ -1204,7 +1181,6 @@ export class SessionsPage {
         const stale = hosts.staleOf(id);
         return stale && !stale.grace ? [] : hosts.link(id)?.store.list() ?? [];
       },
-      load: (id) => this.#loads?.load(id) ?? null,
       known: connection.known ?? null,
       forget: this.forget,
       updates: this.updates,
