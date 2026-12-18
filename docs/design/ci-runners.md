@@ -185,6 +185,19 @@ two or three concurrent pull requests fill the pool, so list the shards that gai
 hosted. Unset or empty is the kill switch: `runner-pool` runs and admits from inventory as above. `quality-gate` accepts the
 skipped `runner-pool`, as on a static main push.
 
+**Light lane for pull requests (`AB_CI_PR_LIGHT`, Dec 17).** Every pull request's `plan`, `product-complete` and
+`quality-gate` run hosted, so a full hosted queue holds the whole run while the self-hosted pools sit idle. With the repository
+variable `AB_CI_PR_LIGHT=true` (and `AB_CI_SELF_HOSTED=true`), a same-repository pull request runs those three jobs on
+`[self-hosted, windows, x64, ab-ci-pr-light]`, a lane reserved on the pull-request machines. They check out and build
+pull-request code, so they never go to `ab-ci-main`, `ab-ci-release` or `ab-ci-linux` (the pull-request arm comes first in each
+`runs-on`, whatever `plan` read about a release); fork pull requests stay hosted. The lane's runners carry only the label
+`ab-ci-pr-light` (no `ab-ci`, no `ab-ci-pr`), so no shard, smoke job or `runner-pool` inventory admission takes them, and they
+need what an `ab-ci-pr` runner has (Git for Windows, `gh`, .NET, PowerShell, `AGENT_BRIDGE_NUGET_SOURCE`). The three jobs hold
+read-only tokens and no secret (CiRunnerRoutingTests pins it, and that no job naming a secret can self-host); `runner-pool` and
+its App key stay hosted (see `AB_CI_PR_STATIC_SHARDS` above). Their steps follow the reused-machine rules above; their bash
+steps get Git's bash first. Kill rule: `plan`'s summary names the light runner and how long the run waited for it; over 10
+minutes it warns, and the CI lane or the Chief sets `AB_CI_PR_LIGHT` to anything but `true`. Unset is today's routing; set it
+only once the `ab-ci-pr-light` runners are online.
 **Burst spill (`AB_CI_MAIN_SPILL_AHEAD`, Dec 15).** A main push puts `plan`, its listed shards and `product-complete` on
 `ab-ci-main`, and GitHub hands a pool's queued jobs out in no promised order. In a merge burst every run's jobs
 interleave and none finishes: on Dec 15, 17 merges in two minutes put about 85 jobs on six runners, and the oldest
@@ -222,6 +235,27 @@ reads each listed run again and cancels it only if it is still a first-attempt m
 started. It is outside `quality-gate`'s needs and only warns on failure. A cancelled run is ignored by the merge rule,
 and `main-red`, `full-red` and `revert-culprit` act only on failures. Unset is the kill switch. Pull requests,
 releases and re-runs are unchanged.
+
+**Main's lanes (`AB_CI_MAIN_LANES`, Dec 18).** Coalescing needs runners to remove runs: the newer run's `plan` must
+finish, on the main pool, and the `coalesce` job must then get a hosted runner. On Dec 17-18 the hosted queue was full
+(40 running, up to 280 queued), so both waited behind the work they were meant to cancel: 36 main-push runs were open at
+once, and `main-coalesce` run by hand selected only 4 of 23, because by then the others had started or were relied on.
+With the repository variable `AB_CI_MAIN_LANES` set to `2` or `3`, a first-attempt push to main joins one of that many
+concurrency groups (`CI-main-a`, `-b`, `-c`), chosen by the last digit of its run number, with nothing cancelled while it
+runs. GitHub then keeps one run going and one waiting in each lane and replaces the waiting run when a later push
+arrives in that lane, with no runner involved: a replaced run shows as cancelled with no jobs. At most that many main
+runs are in progress and as many waiting, whatever the burst. A run waiting for its lane has not planned, so nothing
+relies on it (plan relies only on a parent whose run is in progress), and the run that replaces it plans from the last
+commit main's CI passed on and so covers its change, as a coalesced run's successor does. Re-runs, releases, dispatches,
+the schedule and pull requests keep their groups. While lanes are on, `main-spill` does not run: a waiting run has no
+`plan` job, which the spill count reads as holding the pool, and on Dec 18 spilled runs put 79 Windows jobs in the hosted
+queue while all five `ab-ci-main` runners sat idle. `coalesce` keeps working inside the lanes and has less to do.
+Costs, each to be watched after the switch: a lane is not work-conserving (a push can wait behind its lane's run while
+another lane is free; median main run 50 minutes on Dec 17, queueing included); GitHub admits a lane's waiting run by
+arrival, not commit order, so if an older commit's run arrives after a newer one's it replaces it and the newest commit
+waits for the next push or the daily run to be tested; and fewer commits get a run of their own, so a red run names a
+range (`revert-culprit` is unchanged; whether it names the right commit when one run covers several was not checked for this change, as with coalescing). One lane is deliberately not offered: one shared group
+made each merge wait for the whole previous run (owner P0, Dec 12). Unset, empty or any other value is the kill switch.
 
 GitHub lists at most 100 runners per page, so the check reads every page
 ([#5532](https://github.com/danswett/agent-bridge/issues/5532)). It counts the inventory only
