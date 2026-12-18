@@ -180,7 +180,8 @@ public interface IFeedbackSources
     // The diagnostics journal (#737), newest first: closed records only, no text. Null when there is none to read.
     Task<FeedbackDiagnostics?> DiagnosticsAsync(int max, CancellationToken cancellationToken) => Task.FromResult<FeedbackDiagnostics?>(null);
     // Report.wer texts of Slipgates' own programs (WerReport.OwnPrograms), newest first. Raw; the gatherer keeps closed fields
-    // (WerReport.Fields). Null when there is nowhere to read them.
+    // (WerReport.Fields). Null when there is nowhere to read them; ends with FeedbackBundleSource.WerUnreadable when some
+    // report of ours could not be read.
     Task<IReadOnlyList<string>?> WerRecordsAsync(int max, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<string>?>(null);
     // Application event-log entries (event XML) about Slipgates' own programs, newest first. Raw; the gatherer keeps closed
     // fields (EventLogReport.Fields). Null when the log cannot be read.
