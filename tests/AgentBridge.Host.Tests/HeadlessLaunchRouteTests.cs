@@ -17,6 +17,9 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     {
         public readonly List<HeadlessStart> Seen = [];
         public bool Composed { get; init; } = true;
+        // What the headless side would refuse a new launch for (its account, its launch store's room).
+        public string? Refuses { get; init; }
+        public string? Admits() => Refuses;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
         {
             Seen.Add(start);
@@ -54,6 +57,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Null((await Launcher(Config(), headless: new Taken(), headlessOn: () => false).OptionsAsync()).Headless);
         Assert.Null((await Launcher(Config(), headlessOn: () => true).OptionsAsync()).Headless);
         Assert.Null((await Launcher(Config(), headless: new Taken { Composed = false }, headlessOn: () => true).OptionsAsync()).Headless);
+        Assert.Null((await Launcher(Config(), headless: new Taken { Refuses = "the headless launch store has no room (backpressure: launches)" }, headlessOn: () => true).OptionsAsync()).Headless);
     }
 
     [Fact]
@@ -78,6 +82,60 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);
         Assert.Empty(taken.Seen);
         Assert.Empty(starter.Specs);
+    }
+
+    // Owner decision (Dec 15, headless by default): an agent's ungranted fleet launch that leaves headless unset is headless whenever this host
+    // takes it, and typed otherwise, the reason logged and never a refusal; false (--typed) is typed; a person's unset launch stays typed.
+    [Theory]
+    [InlineData("default", true, null)]
+    [InlineData("switch off", false, "agents.headless.copilot is off")]
+    [InlineData("worktree", false, "a new worktree runs typed")]
+    // #7634 P1 (both families): the launch store's 128 rows are never reclaimed; a full store is typed, never a refusal.
+    [InlineData("store full", false, "the headless launch store has no room (backpressure: launches)")]
+    [InlineData("typed", false, null)]
+    [InlineData("person", false, null)]
+    public async Task An_agents_launch_is_headless_by_default_where_this_host_takes_it_and_typed_otherwise(string which, bool headless, string? why)
+    {
+        var taken = new Taken { Refuses = which is "store full" or "worktree" ? "the headless launch store has no room (backpressure: launches)" : null };
+        var config = which switch
+        {
+            "worktree" => Config(c => c with { Workspaces = [c.Workspaces[0] with { Isolate = true }] }),
+            _ => Config(),
+        };
+        var request = Request() with { Headless = which == "typed" ? false : null };
+        var launcher = Launcher(config, headless: taken, headlessOn: () => which != "switch off", wait: TimeSpan.FromMilliseconds(200));
+
+        var result = which == "person" ? await launcher.LaunchAsync(request, "phone")
+            : await launcher.LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
+
+        // A worktree's typed agent launch needs the host's agent worktree check, which this fixture has not: refused for that, never for headless.
+        if (which == "worktree") { Assert.DoesNotContain("headless", result.Reason ?? ""); }
+        else { Assert.True(result.Outcome != LaunchOutcome.Refused, result.Reason + " | " + string.Join(" | ", logged)); }
+        Assert.Equal((headless ? 1 : 0, headless || which == "worktree" ? 0 : 1), (taken.Seen.Count, starter.Specs.Count));
+        Assert.Equal(why is not null, logged.Any(l => l.Contains("typed, not headless by default", StringComparison.Ordinal)));
+        if (why is not null) { Assert.Contains(logged, l => l.Contains(why, StringComparison.Ordinal)); }
+        // A launch that is typed anyway is typed for that reason, before the headless store is asked.
+        if (which == "worktree") { Assert.DoesNotContain(logged, l => l.Contains("no room", StringComparison.Ordinal)); }
+    }
+
+    // Chief ruling (Dec 15, the owner's full default): an effort the host's own defaults give is not applied and the launch is headless, said in
+    // one log line; an effort the launcher asked for keeps it typed.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_default_effort_is_dropped_for_headless_and_an_asked_for_one_keeps_the_launch_typed(bool asked)
+    {
+        var taken = new Taken();
+        var config = Config(c => c with { Agents = new Dictionary<string, AgentConfig> { ["copilot"] = new() { Effort = "high", Efforts = ["low", "high"] } } });
+        var request = Request() with { Headless = null, Effort = asked ? "low" : null };
+        var launcher = Launcher(config, headless: taken, headlessOn: () => true, wait: TimeSpan.FromMilliseconds(200));
+
+        var result = await launcher.LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
+
+        Assert.NotEqual(LaunchOutcome.Refused, result.Outcome);
+        Assert.Equal((asked ? 0 : 1, asked ? 1 : 0), (taken.Seen.Count, starter.Specs.Count));
+        Assert.Equal(!asked, logged.Any(l => l.Contains("headless by default; the host's default effort 'high' and context '' are not applied", StringComparison.Ordinal)));
+        Assert.Equal(asked, logged.Any(l => l.Contains("typed, not headless by default: an effort or context was asked for", StringComparison.Ordinal)));
     }
 
     [Fact]
@@ -150,6 +208,114 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             Assert.Equal("fake-pat-headless", start.Environment["COPILOT_GITHUB_TOKEN"]);
         }
         Assert.Empty(starter.Specs);
+    }
+
+    // Quality P1 on #7183: every headless path (launch, resume after an update, convert to headless) starts under copilot's configured
+    // launch.agents.copilot.account, as a console launch does, never silently under the user-level COPILOT_GITHUB_TOKEN.
+    sealed class AgentAccounts : ILaunchAccount
+    {
+        public readonly List<string> Asked = [];
+        public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken ct) { lock (Asked) { Asked.Add("user-level"); } return Task.FromResult(LaunchAccount.Allowed("fake-pat-user")); }
+        public Task<LaunchAccount> CheckTokenAsync(string name, string token, string? expectedLogin, CancellationToken ct) { lock (Asked) { Asked.Add(name); } return Task.FromResult(LaunchAccount.Allowed(token)); }
+    }
+
+    sealed class Tokens : AgentBridge.Host.Core.Usage.ICredentialStore { public string? Read(string target) => target == "AgentBridge/agent-token/work" ? "fake-work-pat" : null; }
+
+    sealed class Resuming(HeadlessSuspended suspended) : IHeadlessLauncher
+    {
+        public bool Composed => true;
+        public readonly List<HeadlessStart> Resumed = [];
+        public readonly List<string> GivenUp = [];
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
+        public IReadOnlyList<HeadlessSuspended> Suspended() => [suspended];
+        public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) { lock (Resumed) { Resumed.Add(start); } return Task.FromResult<string?>(null); }
+        public void GiveUpResume(Guid key, string session, string reason) { lock (GivenUp) { GivenUp.Add(reason); } }
+    }
+
+    LaunchConfig CopilotAccount(string source) => Config(c => c with
+    {
+        Tokens = [new AgentToken("work", "copilot", null)],
+        Agents = new Dictionary<string, AgentConfig>(c.Agents)
+        { ["copilot"] = c.Agent("copilot") with { Account = source == "login" ? AgentAccount.StoredLogin : new(false, source == "named" ? "work" : "nope") } },
+    });
+
+    // A named token hands the child its value, checked `checks` times; a `login` source clears every token override in the child.
+    static void AssertAccount(string source, IReadOnlyDictionary<string, string?> environment, AgentAccounts accounts, int checks = 1)
+    {
+        Assert.Equal(Enumerable.Repeat("work", source == "named" ? checks : 0), accounts.Asked);
+        if (source == "named") { Assert.Equal("fake-work-pat", environment["COPILOT_GITHUB_TOKEN"]); return; }
+        foreach (var name in new[] { "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" }) { Assert.True(environment.TryGetValue(name, out var v) && v is null, name); }
+    }
+
+    [Theory]
+    [InlineData("named")]
+    [InlineData("login")]
+    [InlineData("unlisted")]
+    public async Task A_headless_launch_starts_under_copilots_configured_account(string source)
+    {
+        var taken = new Taken();
+        var accounts = new AgentAccounts();
+        var result = await Launcher(CopilotAccount(source), headless: taken, account: accounts, tokenStore: new Tokens()).LaunchAsync(Request(), "phone");
+        if (source == "unlisted")
+        {
+            Assert.Contains("not a token listed for copilot", result.Reason);
+            Assert.Equal((LaunchOutcome.Refused, 0, 0), (result.Outcome, taken.Seen.Count, accounts.Asked.Count));
+            return;
+        }
+        AssertAccount(source, Assert.Single(taken.Seen).Environment, accounts);
+        Assert.Empty(starter.Specs);
+    }
+
+    [Theory]
+    [InlineData("named")]
+    [InlineData("login")]
+    [InlineData("unlisted")]
+    public void A_headless_session_resumed_after_an_update_starts_under_copilots_configured_account(string source)
+    {
+        var resuming = new Resuming(new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", false, 1));
+        var accounts = new AgentAccounts();
+        Launcher(CopilotAccount(source), headless: resuming, account: accounts, tokenStore: new Tokens()).ResumeSuspended(CancellationToken.None);
+        Assert.True(SpinWait.SpinUntil(() => { lock (resuming.Resumed) lock (resuming.GivenUp) { return resuming.Resumed.Count + resuming.GivenUp.Count > 0; } }, TimeSpan.FromSeconds(10)));
+        if (source == "unlisted")
+        {
+            Assert.Contains("not a token listed for copilot", Assert.Single(resuming.GivenUp));
+            Assert.Equal((0, 0), (resuming.Resumed.Count, accounts.Asked.Count));
+            return;
+        }
+        AssertAccount(source, Assert.Single(resuming.Resumed).Environment, accounts);
+    }
+
+    [Theory]
+    [InlineData("named")]
+    [InlineData("login")]
+    [InlineData("unlisted")]
+    public async Task A_typed_session_converted_to_headless_resumes_under_copilots_configured_account(string kind)
+    {
+        const string Typed = "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e";
+        var events = f.CopilotSession(Typed, 7200, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+        Resumable(Typed, app, "typed");
+        Fixture.Append(events, Copilot.Event("session.start", new { sessionId = Typed, selectedModel = "gpt-6.1-sol" }, 0));
+        f.Processes.Run(AgentKind.Copilot, 7200, "copilot", DateTimeOffset.UtcNow);
+        await source.RefreshAsync();
+        var converting = new Converting();
+        var accounts = new AgentAccounts();
+        var exits = 0;
+        var result = await Launcher(CopilotAccount(kind), headless: converting, headlessOn: () => true, account: accounts, tokenStore: new Tokens())
+            .ToHeadlessAsync(Typed, allowAll: false, (key, adopt) =>
+            {
+                exits++;
+                f.Processes.Exit(AgentKind.Copilot, 7200);
+                return Task.FromResult(new HeadlessExit(true, adopt()));
+            }, CancellationToken.None);
+        if (kind == "unlisted")
+        {
+            Assert.Contains("not a token listed for copilot", result);
+            Assert.Equal((0, 0), (exits, converting.Resumed.Count));
+            return;
+        }
+        Assert.Null(result);
+        // Checked before /exit and again at the resume, both under the configured source.
+        AssertAccount(kind, Assert.Single(converting.Resumed).Start.Environment, accounts, checks: 2);
     }
 
     // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
