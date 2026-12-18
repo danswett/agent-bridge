@@ -102,7 +102,7 @@ public sealed class WorkspaceAddOpTests : IAsyncLifetime
         void Edit()
         {
             var config = JsonNode.Parse(File.ReadAllText(ConfigPath))!;
-            config["launch"]!["permissions"] = "allowAll";
+            config["launch"]!["permissions"] = "ask";
             File.WriteAllText(ConfigPath, config.ToJsonString());
         }
         if (editBeforeApply)
