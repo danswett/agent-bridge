@@ -31,6 +31,27 @@ public class SourceTests
         Assert.Null(((Session)Assert.Single(Drain(subscription)).Data).QueueDeferral);
     }
 
+    // Chief S53, HOLD plan B2: a stuck mailbox hold is on the session itself, read on each commit, and goes with the hold.
+    [Fact]
+    public async Task A_stuck_mailbox_hold_is_published_on_the_session_and_cleared_when_it_ends()
+    {
+        using var f = new Fixture();
+        Fixture.Append(f.CopilotSession(Id, 100), Copilot.User("go", 1));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        using var subscription = source.Subscribe();
+        await source.RefreshAsync(); Drain(subscription);
+        MailboxStuck? stuck = new("reader-unproven", 2, f.Time.GetUtcNow());
+        source.MailboxStuck = _ => stuck;
+        f.Time.Advance(TimeSpan.FromSeconds(1)); await source.RefreshAsync();
+        Assert.Equal(stuck, source.Get(Id)!.MailboxStuck);
+        Assert.Equal(stuck, ((Session)Assert.Single(Drain(subscription)).Data).MailboxStuck);
+        stuck = null;
+        f.Time.Advance(TimeSpan.FromSeconds(1)); await source.RefreshAsync();
+        Assert.Null(source.Get(Id)!.MailboxStuck);
+        Assert.Null(((Session)Assert.Single(Drain(subscription)).Data).MailboxStuck);
+    }
+
     [Theory]
     [InlineData("composer-unverified")]
     [InlineData("foreign-draft")]

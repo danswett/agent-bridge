@@ -7,6 +7,7 @@
     { "row": "Message" },
     { "row": "Last activity" },
     { "row": "Not responding since" },
+    { "row": "Mail stuck" },
     { "row": "Driven by" },
     { "row": "Agent" },
     { "row": "Model" },
@@ -53,13 +54,15 @@
           "since": "2026-11-06T11:59:00Z",
           "lastEventAt": "2026-11-06T11:59:00Z",
           "message": "The agent has not answered for 21 minutes."
-        }
+        },
+        "mailboxStuck": { "reason": "reader-unproven", "held": 3, "since": "2026-11-06T12:02:00Z" }
       },
       "rows": [
         { "row": "Status", "value": "Not responding" },
         { "row": "In this state", "value": "for 12m" },
         { "row": "Message", "value": "The agent has not answered for 21 minutes." },
         { "row": "Not responding since", "match": "^\\d{1,2}[:.]\\d{2}" },
+        { "row": "Mail stuck", "match": "^3 held since \\d{1,2}[:.]\\d{2}.* \\(inbox not read\\)$" },
         { "row": "Driven by", "value": "homeassistant:demo" },
         { "row": "Agent", "value": "Copilot" },
         { "row": "Model", "value": "claude-opus-5.5" },
@@ -152,7 +155,7 @@
       ]
     },
     {
-      "name": "its machine away while it works: the machine's words for Status, and no In this state, Driven by or Not responding since",
+      "name": "its machine away while it works: the machine's words for Status, and no In this state, Driven by, Not responding since or Mail stuck",
       "machine": "Studio PC",
       "away": { "since": "2026-11-06T12:15:00Z" },
       "session": {
@@ -170,7 +173,8 @@
           "since": "2026-11-06T12:00:00Z",
           "lastEventAt": "2026-11-06T12:00:00Z",
           "message": "The agent has not answered for 20 minutes."
-        }
+        },
+        "mailboxStuck": { "reason": "probe-unfit", "held": 1, "since": "2026-11-06T12:01:00Z" }
       },
       "rows": [
         { "row": "Status", "value": "Offline \u00b7 last seen 5m ago" },

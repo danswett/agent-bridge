@@ -186,6 +186,7 @@ const READS = {
   // attention (#800) is read from the PWA's own slice of it on; until then the status beside it is shown.
   Session: { read: readSession, unread: ['attention', 'transcript_bytes', 'transcript_bytes_unavailable', 'transcript_observation'] },
   QueueDeferral: { read: (j) => readSession({ id: SESSION_ID, queueDeferral: j }).queueDeferral },
+  MailboxStuck: { read: (j) => readSession({ id: SESSION_ID, mailboxStuck: j }).mailboxStuck },
   DiscoveryHeld: { read: readDiscoveryHeld },
   // As listAll pages through it: the cursor it reads is the one it sends for the next page.
   SessionList: {

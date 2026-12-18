@@ -123,6 +123,12 @@ public sealed partial class SessionCardViewModel
         if (Line.Rule != StatusRules.Away && AuthState.Of(session) is { Kind: AuthState.Error, LastEventAt: { } last }) { rows.Add(new("Last activity", Words.Ago(last, now))); }
         // Not responding: the time it went silent, which the row's age counts from (ui.md §6.13).
         if (AuthState.Clock(SilentSince) is { } silent) { rows.Add(new("Not responding since", silent)); }
+        // A mailbox hold past its stuck time (v1-sessions.md mailboxStuck): agent and system mail held, never typed.
+        if (Line.Rule != StatusRules.Away && session.MailboxStuck is { Held: > 0 } stuck)
+        {
+            var why = stuck.Reason switch { "reader-unproven" => " (inbox not read)", "probe-unfit" => " (inbox prompt doesn't fit)", "mailbox-unfiled" => " (mailbox full)", _ => "" };
+            rows.Add(new("Mail stuck", $"{stuck.Held} held since {AuthState.Clock(stuck.Since)}{why}"));
+        }
         if (Driven) { rows.Add(new("Driven by", DriverPrincipal ?? "an agent")); }
         rows.Add(new("Agent", AgentName));
         if (session.Model is { Length: > 0 } model) { rows.Add(new("Model", model)); }

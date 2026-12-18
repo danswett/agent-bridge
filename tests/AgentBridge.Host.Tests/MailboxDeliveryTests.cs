@@ -289,6 +289,8 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Empty(rig.Journal.Rings(S));
         Assert.False(rig.Lane.HasPending(S));
         Assert.Equal(time.GetUtcNow() + DeliveryLaneScheduler.ProbeWindow, rig.Lane.WakeAt(S)); // the recovery window's look first
+        var since = time.GetUtcNow();
+        Assert.Null(rig.Lane.ReadStuck(S)); // held, not stuck yet: the session card shows nothing
         time.Advance(DeliveryLaneScheduler.Reprobe - TimeSpan.FromSeconds(1));
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Empty(typed);
@@ -302,6 +304,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Empty(typed); Assert.Empty(rig.Journal.Rings(S));
         Assert.Single(logged, l => l.StartsWith("mailbox stuck:", StringComparison.Ordinal)); // flagged once per hold
+        Assert.Equal(new MailboxStuck("reader-unproven", 2, since - TimeSpan.FromMinutes(5)), rig.Lane.ReadStuck(S)); // the card's mailboxStuck, its count now
         // ...and handed once to the Chief flag, outside the lane's lock, at the next pass; not again within the hour.
         var (flaggedSession, flagText) = Assert.Single(flags);
         Assert.Equal(S, flaggedSession);
@@ -310,6 +313,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Offer(rig, "words for the new process", pid: 43);
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(3, composer.Typed.Count); Assert.Empty(typed);
+        Assert.Null(rig.Lane.ReadStuck(S)); // a new hold, not stuck
     }
 
     [Fact]

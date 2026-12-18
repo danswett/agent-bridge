@@ -67,6 +67,9 @@ export function detailRows(s, { status = null, machine = null, away = false, now
   add('Message', s.attention?.message, 'attention');
   add('Last activity', !away && s.attention?.kind === 'error' ? ago(s.attention.lastEventAt, now) : null, 'last-activity');
   add('Not responding since', away ? null : clockTime(silentSince(s)), 'silent');
+  // A mailbox hold past its stuck time (v1-sessions.md mailboxStuck): agent and system mail held, never typed.
+  const why = new Map([['reader-unproven', ' (inbox not read)'], ['probe-unfit', ' (inbox prompt doesn\'t fit)'], ['mailbox-unfiled', ' (mailbox full)']]).get(s.mailboxStuck?.reason) ?? '';
+  add('Mail stuck', !away && s.mailboxStuck ? `${s.mailboxStuck.held} held since ${clockTime(s.mailboxStuck.since)}${why}` : null, 'mail-stuck');
   add('Driven by', state.driven && !away ? (s.driverPrincipal || 'an agent') : null, 'driver');
   add('Agent', { copilot: 'Copilot', claude: 'Claude', codex: 'Codex' }[s.agent] ?? 'Agent', 'agent');
   add('Model', s.model, 'model');
