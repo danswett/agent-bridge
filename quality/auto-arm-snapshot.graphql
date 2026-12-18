@@ -3,10 +3,12 @@
 # carries its totalCount, so one cut short refuses. GitHub's GraphQL has no previousPath; the
 # workflow adds it from REST for a renamed or copied file, and arm-check refuses one without it.
 # main's merge-rule-generation checkpoint names the generation a merge-rule success must be tagged with to arm.
+# main's last 100 commits let arm-check name the base a stale pull request's CI tested (FRESHNESS_RULE=on), when it is that recent.
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     main: ref(qualifiedName: "refs/heads/main") { target { ... on Commit { oid
-      status { context(name: "merge-rule-generation") { state description creator { login } } } } } }
+      status { context(name: "merge-rule-generation") { state description creator { login } } }
+      history(first: 100) { nodes { oid committedDate } } } } }
     pullRequest(number: $number) {
       id number title state isDraft isCrossRepository baseRefName headRefOid mergeStateStatus
       autoMergeRequest { enabledAt }
