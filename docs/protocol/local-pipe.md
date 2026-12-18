@@ -292,7 +292,8 @@ agent in it, may call `host.restart`, `session.rename`, `session.title`, `agent.
 but no other app-only op. It is the same rail as the
 app's: the same ancestry check refuses it inside an agent session, and the commands themselves
 refuse first, with exit 4, before reading anything. A copy of the program elsewhere, or one whose
-ancestry is read only in part, is anything else of the user's. An agent that starts the program
+ancestry is read only in part, is anything else of the user's; so is the runtime copy session consoles
+and headless keepers run from ([host-launch.md](../host-launch.md)), which gains no app-only op. An agent that starts the program
 detached from itself gets past this as it could past the app's check; restarting is the only
 host-management op it gains.
 
@@ -841,7 +842,7 @@ How a headless keeper ([inbox-contract.md](inbox-contract.md) §6 and §7.6, lau
 ```
 
 No credential is asked for: the keeper's identity is the pipe client's process id and start time, read by the host from the pipe, never
-anything in the request. The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
+anything in the request or its executable's path (a keeper usually runs from the runtime copy outside the installation, [host-launch.md](../host-launch.md)). The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
 from the process the launch row already holds. `version` is the keeper protocol version; any other than the host's is refused
 `version` (Engineering's L5 condition 3: refused, never half-served). The reply is
 `{ "result": "registered", "account", "store", "copilot" }` (the account id, the store root and the Copilot executable the keeper runs; nothing
@@ -896,9 +897,11 @@ named that session and whose session is still inbox-owned. The reply is `{ "resu
 question and epoch, a turn of 1 to 128 characters), `keeper-not-spawned` and `wrong-keeper`. The host keeps the latest report per session and
 question in memory only (at most 1024, the oldest evicted first; a report again replaces it) and never hears a question close. A failed
 report is tried again each second while the question is open, and a keeper that names its session again on a new connection (a host restart)
-reports every question still open there. This op only records: nothing on the host reads the reports yet, and no answer is routed to a
-headless session from them. The host's answer route for an inbox-owned session, which addresses a person's answer from the report (and whose
-late answers the keeper's fence settles stale), is the next step (Q3 2/2, [inbox-contract.md](inbox-contract.md)). Windows only.
+reports every question still open there. `session.answer` to an inbox-owned session reads the report: it appends one Answer fenced on the
+reported epoch and turn and wakes the keeper ([inbox-contract.md](inbox-contract.md), Copilot ACP adapter), and a form not reported is busy
+(`inbox:question-not-open`). An answer to a question the session no longer shows is stale before anything is appended; one that crosses the
+form closing on the runtime is still appended, since the entry outlives the form, and the keeper's fence settles it `stale:question`. Windows
+only.
 
 ### `inbox.register` (#6156)
 
@@ -1050,13 +1053,16 @@ cannot change it. Older hosts omit the view field; the app disables the toggle r
 sending an unsupported write.
 
 `host.settings` also accepts `agentMessagingScope: "same-person" | "off"`, writing the
-`agentMessaging.scope` key (docs/design/beta-messaging.md section 3). `HostSettingsView.agentMessagingScope`
+`agentMessaging.scope` key (docs/design/beta-messaging.md section 3). `"same-person"` also writes
+`agentMessaging.remote: "own-account"` (owner ruling Dec 12, 2026), which clears a recorded kill: the person's own turn-on,
+logged as `agent messaging remote set to own-account by the person in the app (was <value>)`. `HostSettingsView.agentMessagingScope`
 reports the effective scope in settings replies, `host.status` and subscription events: `off` also while a
-recorded kill (`lite-kill-epoch.json`) is in force without `agentMessaging.remote` set to `own-account`, with
-`agentMessagingOffBy: "kill"` saying so; `same-person` is refused then too. Unknown write values and an `agentMessaging` section that is not an object are
+recorded kill (`lite-kill-epoch.json`) is in force without `agentMessaging.remote` set to `own-account`. While messaging
+is off, `agentMessagingOffBy` says why the app's turn-on would be refused, by the same read-back the host makes before
+writing: `"kill"` when a held or unreadable kill record keeps it off, `"config"` when config.json has a problem that
+refuses the write. So the app's switch is disabled with the reason instead of flipping back. Unknown write values and an `agentMessaging` section that is not an object are
 refused before any part of the request is saved. The host checks that the proposed file reads back as
-requested, so `same-person` is refused while `agentMessaging.remote` is `"off"` (a kill keeps it off until
-a person turns that back on with `config set`). The scope is read afresh for each message, so no restart is
+requested. The scope is read afresh for each message, so no restart is
 needed or requested. Same local-App-only path: agents, the host CLI and relay callers cannot change it. Older
 hosts omit the view field; the app disables the control rather than sending an unsupported write. No value
 wider than `same-person` can be written.

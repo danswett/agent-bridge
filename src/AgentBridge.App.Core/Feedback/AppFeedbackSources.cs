@@ -90,7 +90,22 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
         }
         // A report of ours that could not be read is not "no reports": with nothing read, the item is unavailable.
         if (!readable || (found.Count == 0 && unreadable)) { return Task.FromResult<IReadOnlyList<string>?>(null); }
-        return Task.FromResult<IReadOnlyList<string>?>([.. found.OrderByDescending(r => r.At).Take(Math.Max(0, max)).Select(r => r.Text)]);
+        // With some read and some not, the list ends with the notice, so the item reads as partial rather than complete.
+        IEnumerable<string> records = found.OrderByDescending(r => r.At).Take(Math.Max(0, max)).Select(r => r.Text);
+        return Task.FromResult<IReadOnlyList<string>?>([.. unreadable ? records.Append(FeedbackBundleSource.WerUnreadable) : records]);
+    }
+
+    // Reads the Application event log with a query, newest first, as event XML, at most the given number of entries; null
+    // when the log cannot be read. Unset leaves the item unavailable.
+    public Func<string, int, CancellationToken, IReadOnlyList<string>?>? EventLog { get; init; }
+
+    // Candidate entries scanned for ones about our programs.
+    const int MaxEventScan = 200;
+
+    public Task<IReadOnlyList<string>?> EventLogRecordsAsync(int max, CancellationToken cancellationToken)
+    {
+        if (EventLog?.Invoke(EventLogReport.Query, MaxEventScan, cancellationToken) is not { } events) { return Task.FromResult<IReadOnlyList<string>?>(null); }
+        return Task.FromResult<IReadOnlyList<string>?>([.. events.Where(EventLogReport.IsOwn).Take(Math.Max(0, max))]);
     }
 
     // Report.wer is UTF-16 with a byte order mark. Read at most one byte past the bound, so a file still growing cannot pass it.
