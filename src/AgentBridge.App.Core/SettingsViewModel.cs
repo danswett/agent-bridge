@@ -1274,7 +1274,10 @@ public sealed partial class SettingsViewModel : Observable
         try { await act(); }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
-            Error = e is OperationCanceledException ? "it took too long; try again" : e.Message;
+            // A busy host's refusal to stop has one set of words whatever was busy; what the host said it was (HostStatus.StopRefused) is shown.
+            Error = e is OperationCanceledException ? "it took too long; try again"
+                : e is HostRefusedException { Stop: { } why } ? $"The host was not stopped: {why.Says()}. Nothing was interrupted; try again once that has finished."
+                : e.Message;
         }
         finally
         {

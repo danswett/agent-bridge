@@ -3009,6 +3009,30 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Empty(host.Sent(HostOps.Restart));
     }
 
+    // Dec 18: Settings' Restart and Stop answered a busy host's refusal with its own words ("a delivery or typing is still in
+    // progress; the host was not stopped, try again later"), whatever was busy. What the host says was busy is shown, in the
+    // words its log uses; a host that does not say keeps the refusal as it was.
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task A_stop_or_restart_a_busy_host_refuses_says_what_was_busy(bool hostSays, bool restart)
+    {
+        await Connected();
+        host.On(HostOps.Stop, _ =>
+        {
+            if (hostSays) { host.Status = host.Status with { StopRefused = new StopRefusal(StopRefusalKind.HeadlessTurn, Make.T0, "8a9ba650-0000-4000-8000-000000000001", "Harbor") }; }
+            throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
+        });
+
+        await (restart ? settings.RestartHostAsync() : settings.StopHostAsync());
+
+        Assert.Equal(hostSays ? "The host was not stopped: headless session Harbor (8a9ba650) is in a turn. Nothing was interrupted; try again once that has finished."
+            : HostStopRequest.DeliveryBusy, settings.Error);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Empty(tasks.Ran);
+    }
+
     [Fact]
     public async Task A_host_the_app_cannot_start_is_asked_to_restart_itself_as_a_persons_request()
     {
