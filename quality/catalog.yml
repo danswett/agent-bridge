@@ -719,8 +719,7 @@ suites:
     kind: unit
     ring: 0
     select: affected
-    # The merge-rule freeze alarm (the Dec 17 freeze, #8341 and #8345): red when no merge-rule run succeeded in 90 minutes, a run failed
-    # to start or sat with zero jobs, or a job waited 30 minutes for a runner; unreadable runs fail closed. Read-only; tested on a fake gh.
+    # The merge-rule freeze alarm (Dec 17, #8341/#8345): judge heartbeat, startup failure, zero jobs, stuck judge job; fake gh.
     platforms: [win-x64, linux-x64]
     runner: local
     project: tests/AgentBridge.Quality.Tests
