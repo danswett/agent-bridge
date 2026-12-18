@@ -67,6 +67,11 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     readonly List<(JsonElement Id, string Turn, CodexQuestion Question)> secrets = []; // secret-only requests read before turn/start was answered
     // X6: a file-change item's changes as the server last wrote them, by item id. Its approval request names the item and carries none.
     readonly Dictionary<string, (string Turn, JsonElement Changes)> fileChanges = [];
+    // X6: answers claimed for a request that showed an input and not yet written, by the item they answer. A claimed question has
+    // left the open ones, so Changed marks it here instead: an Allow that waited behind another write was written for a patch the
+    // person was never shown (review of #8233).
+    sealed class Claim(string item) { public readonly string Item = item; public bool Moved; }
+    readonly List<Claim> claimed = [];
     static readonly CodexOption[] AllowOrDeny = [new("Allow", "Let this one call run as asked."), new("Deny", "Refuse this call; the turn goes on.")];
     readonly Lock gate = new();
     readonly Dictionary<Guid, Op> ops = [];
@@ -170,6 +175,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             questions.Remove(q.Question.Id); retired.Add(q.Question.Id);
             Emit("question-closed", null, null, q.Question.Id);
         }
+        foreach (var c in claimed.Where(c => c.Item == item)) { c.Moved = true; }
         if (fileChanges.Count >= capacity) { fileChanges.Clear(); }
         fileChanges[item] = (turn, changes);
     }
@@ -337,7 +343,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope envelope, CancellationToken ct)
     {
         var op = envelope.Fields.OperationId;
-        Asked asked; string response; TaskCompletionSource<AdapterResult> attempt;
+        Asked asked; string response; TaskCompletionSource<AdapterResult> attempt; Claim? claim;
         lock (gate)
         {
             if (answers.TryGetValue(op, out var known)) { return known.Fingerprint == envelope.Fingerprint ? known.Result : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
@@ -354,6 +360,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             resolving[asked.NativeId.GetRawText()] = new(questionId, op);
             (response, attempt) = (built, new(TaskCreationOptions.RunContinuationsAsynchronously));
             answers[op] = (envelope.Fingerprint, attempt.Task);
+            claim = asked.Question.Input is null ? null : new(asked.Question.ItemId);
+            if (claim is not null) { claimed.Add(claim); }
         }
         return Written();
 
@@ -364,15 +372,18 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             // The server may settle the request (its turn interrupted, or answered elsewhere) while this answer waits behind another
             // write. Asked at the moment of writing: an answer to a request already settled is not written, and is not credited with a
             // resolution that was never its own (review of #8055).
-            bool Open() { lock (gate) { return !(resolving.TryGetValue(key, out var waiting) && waiting.Op == op && waiting.Seen); } }
+            // Nor is an answer to a file change written once its changes are no longer the ones it was given for (Changed): asked at
+            // the same moment, so a patch that moved while this waited is never approved, or declined, unseen.
+            bool Open() { lock (gate) { return claim?.Moved != true && !(resolving.TryGetValue(key, out var waiting) && waiting.Op == op && waiting.Seen); } }
             try
             {
                 result = await rpc.RespondAsync(asked.NativeId, response, CancellationToken.None, Open) ? new(Outcome.Answered, asked.Question.ItemId, State: ProviderAdmitted)
-                    : new(Outcome.Stale, asked.Question.ItemId, "stale:question-settled", ProvenNoEffect: true, State: RejectedStale);
+                    : new(Outcome.Stale, asked.Question.ItemId, Moved() ? "stale:question-changed" : "stale:question-settled", ProvenNoEffect: true, State: RejectedStale);
             }
             catch (Exception e) when (e is not OutOfMemoryException) { result = new(Outcome.Unknown, asked.Question.ItemId, "outcome-unknown:" + e.GetType().Name); }
             lock (gate)
             {
+                if (claim is not null) { claimed.Remove(claim); }
                 Emit(result.Outcome switch { Outcome.Answered => "question-answered", Outcome.Stale => "question-closed", _ => "question-unknown" }, null, result.State, questionId, op);
                 if (result.Outcome == Outcome.Answered && asked.Question.Questions.Any(q => q.Secret)) { Emit("question-secret-skipped", null, null, questionId, op); }
                 if (resolving.TryGetValue(key, out var r) && r.Op == op)
@@ -384,6 +395,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             }
             attempt.TrySetResult(result);
             return result;
+            bool Moved() { lock (gate) { return claim?.Moved == true; } }
         }
     }
     void Resolved(string key, Resolving r) { resolving.Remove(key); if (answers.ContainsKey(r.Op)) { answerResolved.Add(r.Op); } Emit("question-resolved", null, AnswerResolved, r.Question, r.Op); }

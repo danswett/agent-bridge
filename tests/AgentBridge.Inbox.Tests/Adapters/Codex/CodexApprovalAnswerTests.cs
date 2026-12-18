@@ -192,6 +192,61 @@ public sealed class CodexApprovalAnswerTests
         Assert.NotEqual(S.AnswerResolved, (await adapter.QueryOutcomeAsync(late.Fields.OperationId, default)).State);
     }
 
+    // Review of #8233 (P1): a claimed answer has left the open questions, so a patch that changed behind a held write was not seen
+    // and the Allow went out for changes the person was never shown. An answer to a file change is held to the changes it was given
+    // for until the moment it is written; neither decision is written for another patch.
+    [Theory]
+    [InlineData("Allow")]
+    [InlineData("Deny")]
+    public async Task An_answer_still_waiting_to_be_written_when_its_patch_changes_is_not_written_and_not_credited(string answer)
+    {
+        var question = await Asked(patch: true);
+        server.Say("""{"id":9,"method":"item/tool/requestUserInput","params":{"threadId":"thr_1","turnId":"turn_1","itemId":"item_9","questions":[""" + Size + "]}}");
+        var input = (await OpenWhen(2)).Single(q => q != question);
+        server.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = adapter.AnswerAsync(input, Env("""{"size":"Large"}""", input), default);      // holds the line
+        var late = Env(Said(Change, answer), question);
+        var waiting = adapter.AnswerAsync(question, late, default);                                // waits behind it
+
+        server.Say("""{"method":"item/fileChange/patchUpdated","params":{"threadId":"thr_1","turnId":"turn_1","itemId":"patch_1","changes":[{"path":"b.txt","kind":{"type":"delete"},"diff":"gone"}]}}""");
+        await Task.Delay(100);   // read by the adapter while the answer still waits
+        server.Hold.SetResult();
+
+        Assert.Equal(Outcome.Answered, (await held.WaitAsync(Within)).Outcome);
+        var result = await waiting.WaitAsync(Within);
+        Assert.Equal((Outcome.Stale, "stale:question-changed", true, S.RejectedStale), (result.Outcome, result.Reason, result.ProvenNoEffect, result.State));
+        Assert.Equal("""{"id":9,"result":{"answers":{"size":{"answers":["Large"]}}}}""", await server.NextLine());
+        Assert.True(await server.Silent());   // nothing for request 8: not the accept, not the decline
+        Assert.NotEqual(S.AnswerResolved, (await adapter.QueryOutcomeAsync(late.Fields.OperationId, default)).State);
+        // A retry of the same operation shares that outcome and still writes nothing.
+        Assert.Equal("stale:question-changed", (await adapter.AnswerAsync(question, late, default).WaitAsync(Within)).Reason);
+        Assert.True(await server.Silent());
+    }
+
+    // The same changes written again are not a change: the waiting Allow is for exactly what the person was shown, and goes out.
+    [Fact]
+    public async Task An_Allow_waiting_to_be_written_goes_out_when_the_same_patch_is_written_again()
+    {
+        var question = await Asked(patch: true);
+        server.Say("""{"id":9,"method":"item/tool/requestUserInput","params":{"threadId":"thr_1","turnId":"turn_1","itemId":"item_9","questions":[""" + Size + "]}}");
+        var input = (await OpenWhen(2)).Single(q => q != question);
+        server.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = adapter.AnswerAsync(input, Env("""{"size":"Large"}""", input), default);
+        var waiting = adapter.AnswerAsync(question, Env(Said(Change, "Allow"), question), default);
+
+        server.Say("""{"method":"item/fileChange/patchUpdated","params":{"threadId":"thr_1","turnId":"turn_1","itemId":"patch_1","changes":[{"path":"a.txt","kind":{"type":"add"},"diff":"new"}]}}""");
+        // Another item's patch is not this one's either.
+        server.Say("""{"method":"item/fileChange/patchUpdated","params":{"threadId":"thr_1","turnId":"turn_1","itemId":"patch_2","changes":[{"path":"c.txt","kind":{"type":"add"},"diff":"other"}]}}""");
+        await Task.Delay(100);
+        server.Hold.SetResult();
+
+        Assert.Equal(Outcome.Answered, (await held.WaitAsync(Within)).Outcome);
+        Assert.Equal(Outcome.Answered, (await waiting.WaitAsync(Within)).Outcome);
+        Assert.Equal("""{"id":9,"result":{"answers":{"size":{"answers":["Large"]}}}}""", await server.NextLine());
+        Assert.Equal("""{"id":8,"result":{"decision":"accept"}}""", await server.NextLine());
+        Assert.True(await server.Silent());
+    }
+
     [Fact]
     public async Task An_approval_and_a_user_input_question_open_together_are_each_answered_in_their_own_shape()
     {
