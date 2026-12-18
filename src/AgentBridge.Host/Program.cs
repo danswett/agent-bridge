@@ -664,7 +664,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
     headless.Recover();
     // L5 activation cut 2: replies, lane mail and the first prompt to an inbox-owned session are inbox appends, and its keeper is woken.
-    using var inboxDelivery = new HostInboxDelivery(hostInbox, () => identity.Account?.AccountId, ServeReadOnly, headless.Channels.WakeAsync, () => DateTimeOffset.UtcNow, Log);
+    using var inboxDelivery = new HostInboxDelivery(hostInbox, () => identity.Account?.AccountId, ServeReadOnly, headless.Channels.WakeAsync, () => DateTimeOffset.UtcNow, Log)
+        { OpenQuestion = headless.Questions.Find };
     headless.HoldFirstPrompt = inboxDelivery.Hold;
     headless.DeliverFirstPrompt = inboxDelivery.DeliverFirstPromptAsync;
     var (answers, replies, attachments, stops) = Typists(source, g5, processes, writes, Path.Combine(identity.Folder, "attachments"), attempts, replyClaims, relayBlobs, codexUnsettled, deliveryGate, Fenced, inputOwnership, headless, inboxDelivery);
@@ -973,7 +974,7 @@ async Task<int> ServeAsync(HostHandover handover)
         return new(band, state, state == "unavailable" ? null : record.SampledAt, now);
     }
     var fleetPublication = new AgentBridge.Host.Fleet.FleetPublication(source, machine.Id, share: settings.FleetShare,
-        name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf,
+        name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf, replaces: launcher.ReplacesOf,
         // Audit item 5: a lane that stopped delivering rides the signed health until it resumes (published at the next 20 s heartbeat).
         health: now => updates.RosterHealth(now) with
         {
@@ -1036,6 +1037,7 @@ async Task<int> ServeAsync(HostHandover handover)
         ClientOf = channel => PersonDevices.Client(personRoster, channel),
         FleetNames = fleetNames,
         SessionTitles = sessionTitles,
+        Paused = new PausedSessions(identity.Folder, source, Log),
         // Said in hello so a phone shows the machine read-only and why.
         ReadOnly = OfferedReadOnly,
         G5 = g5,
@@ -1056,6 +1058,7 @@ async Task<int> ServeAsync(HostHandover handover)
         LiteKill = liteKill,
         FleetFlags = fleetFlags,
     };
+    loadService.Pausable = service.Pausable;
     Log(settings.LoadStatus);
     // Who is on the other end of the pipe: the app beside this host, or something inside an
     // agent session, which may not manage it (§6.3 invariant 13).
@@ -1585,6 +1588,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 // Cut 14 (#5728): same reader floor as laneHold.
                 relaySupportsLastTool: relay.Capabilities.Contains(RosterLastTool.RelayCapability),
                 relaySupportsTurn: relay.Capabilities.Contains(RosterTurn.RelayCapability),
+                relaySupportsReplaces: relay.Capabilities.Contains(RosterReplaces.RelayCapability),
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),
@@ -1878,7 +1882,9 @@ static string OsName() =>
     var attachments = new AttachmentStore(new AttachmentOptions { StagingRoot = staging }, Log, blobs: blobs);
     inbox.Attachments = attachments;
     return (
-        new AnswerService(gate, source, processes, probe, guard, injector, new AnswerOptions { CopilotHome = options.CopilotHome, AttemptLedger = attempts, CopilotRemoteApproval = settings.RemoteApproval, CodexApprovalsUnsettled = codexUnsettled, Writes = writes, HostVersion = HostVersion() }, Log),
+        new AnswerService(gate, source, processes, probe, guard, injector, new AnswerOptions { CopilotHome = options.CopilotHome, AttemptLedger = attempts, CopilotRemoteApproval = settings.RemoteApproval, CodexApprovalsUnsettled = codexUnsettled, Writes = writes, HostVersion = HostVersion(),
+            // Headless ask_user Q3: an inbox-owned session's form is answered as an inbox Answer to its keeper, never typed.
+            InputOwnership = owners, InboxAnswer = inbox.AnswerAsync, InboxAnswered = inbox.Answered }, Log),
         new ReplyService(gate, source, processes, probe, guard, injector, new ReplyOptions { CopilotHome = options.CopilotHome, Writes = writes, LateWatch = TimeSpan.FromMinutes(5), History = new PersonReplyHistory(replyClaims), InputOwnership = owners, InboxReply = inbox.ReplyAsync }, Log, attachments),
         attachments,
         new StopService(gate, source, processes, probe, injector, new WindowsProcessControl(), new StopOptions { CopilotHome = options.CopilotHome,
