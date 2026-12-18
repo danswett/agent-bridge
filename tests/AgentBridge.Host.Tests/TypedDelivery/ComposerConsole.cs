@@ -20,6 +20,8 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     static readonly string Rule = new('─', 60);
 
     public string Box { get; private set; } = "";
+    // What Copilot's empty box draws in place of words (Dec 16: an idle box read as holding words).
+    public string Hint { get; init; } = "";
     public string HostTyped { get; private set; } = "";
     public List<string> Recorded { get; } = [];
     public List<SubmitKey> Submits { get; } = [];
@@ -58,7 +60,7 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
 
     string[] Draw(string? drawn)
     {
-        var lines = (drawn ?? Box).Split('\n');
+        var lines = (drawn ?? (Box.Length == 0 && agent == AgentKind.Copilot ? Hint : Box)).Split('\n');
         var frame = environment?.GetValueOrDefault("COPILOT_PROMPT_FRAME") != "0";
         if (agent == AgentKind.Claude)
         {
@@ -96,7 +98,7 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     // As the worker reports a window it cannot read: a screen with no rows and the reason, never an exception.
     public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken ct = default) =>
         Task.FromResult(unreadable ? new ConsoleScreen(null, WorkerInjector.Explain("output", 6))
-            : new ConsoleScreen([.. Rows(lagging-- > 0 ? Box[..^undrawn] : null).Select(Worker.Read)], null));
+            : new ConsoleScreen([.. Rows(lagging-- > 0 ? Box[..^undrawn] : null).Select(Worker.Read)], null) { Cursor = Cursor() });
 
     // As the worker: Proceed, then for each send the attached worker's Final ("ready", "go"; #5993) and its Expect and
     // Checks against the screen as it is at that send. A send held to
@@ -122,7 +124,7 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
                     : new InjectionResult(InjectionStatus.NothingTyped, WorkerInjector.Explain("output", 6)));
             }
             if ((send.Expect ?? []).Any(r => r.Row >= rows.Length || Worker.Read(rows[r.Row]) != Worker.Read(r.Text))
-                || (send.Checks ?? []).Any(c => !c.Passes(rows)))
+                || (send.Checks ?? []).Any(c => !c.Passes(rows, Cursor())))
             {
                 return Task.FromResult(!wrote ? new InjectionResult(InjectionStatus.NothingTyped, WorkerInjector.ScreenChanged)
                     : evidence.Apply(new(InjectionStatus.Interrupted, WorkerInjector.ScreenChangedPartway)));
@@ -180,6 +182,8 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
             return;
         }
         if (armed && fault == ComposerFault.EnterSwallowed) { armed = false; return; }
+        if (SwallowEnter) { SwallowEnter = false; return; }
+        if (Then is { } then) { Then = null; Box += then; }
         // A turn still running does not take the prompt, so the host's words stay in the box unrecorded.
         if (Box.Length == 0 || turn) { return; }
         var taken = Box;
@@ -198,6 +202,23 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     }
 
     public Action<Action>? LateRecord { get; set; }
+
+    // Words the person types after the host's and before the Enter is taken: the agent records both as one prompt.
+    public string? Then { get; set; }
+
+    // #8003: the worker reports the console cursor. Claude's sits on its box's first cell when the box is empty (whatever it
+    // shows there) and after the last character typed otherwise; Claude draws its first input row at row 5 here.
+    public bool ReportsCursor { get; set; }
+
+    ScreenCell? Cursor() => !ReportsCursor || agent != AgentKind.Claude || unreadable ? null
+        : CaretHome ? new ScreenCell(2, 5)
+        : Box.Split('\n') is var lines ? new ScreenCell(2 + lines[^1].Length, 5 + lines.Length - 1) : null;
+
+    // The person moved the caret to the start of their draft (Home): the cursor alone then looks like an empty box's.
+    public bool CaretHome { get; set; }
+
+    // Swallows the next Enter whatever the fault, for a fault that is not itself a swallowed Enter.
+    public bool SwallowEnter { get; set; }
 
     static string ClaudePrompt(string text, int s)
     {
