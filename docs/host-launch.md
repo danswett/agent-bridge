@@ -150,10 +150,14 @@ descendants. The existing guarded `session.stop` still targets the agent process
 The session-long bootstrap runs from a content-addressed runtime copy under the user's
 local `AgentBridge/session-console` cache, outside the installed package. The app updater
 neither holds nor ends this copy; existing package-process guards are not bypassed.
-Uncapped consoles and headless keepers (`agent-bridge-host keeper`) start from the same copy, so a
-live session does not block an app update; each keeps its version until its next start. When the
-copy cannot be prepared, a capped launch refuses, while an uncapped console or a keeper starts from
-the installation and logs one line, and then blocks app updates while it runs.
+Uncapped consoles and headless keepers (`agent-bridge-host keeper`) start from the same copy, so their
+running image does not hold the installation; each keeps its version until its next start. An update
+still waits for every headless keeper to be between turns, then suspends them and the new host resumes
+their sessions ([inbox-contract.md](protocol/inbox-contract.md) §7.6): a busy keeper delays it, never
+interrupted. A copy already in the cache is used only when every file is present at its source's length;
+a damaged one is moved aside and copied again. When the copy cannot be prepared, a capped launch refuses,
+while an uncapped console or a keeper starts from the installation and logs one line, and then blocks app
+updates while it runs.
 Runtime copies contain no launch prompts or credentials. On Windows, preparing a new copy prunes idle versions;
 loaded images and startup leases protect live versions, and abandoned staging ages out after an hour.
 The job and its accounting live only in that machine's bootstrap: a host restart leaves
