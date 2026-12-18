@@ -32,10 +32,33 @@ public sealed class HeadlessLauncherTests : IDisposable
     readonly System.Collections.Concurrent.ConcurrentQueue<(Guid Request, string Prompt, string Peer)> held = new();
     readonly System.Collections.Concurrent.ConcurrentQueue<(Guid Request, string Session)> delivered = new();
 
+    bool holds = true;
+
+    // #7803: the launch went on to start a keeper and answer Started though its first prompt was held nowhere.
+    [Fact]
+    public async Task A_launch_whose_first_prompt_could_not_be_held_is_refused_before_a_keeper_is_started_and_can_be_asked_again()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var key = Guid.NewGuid();
+        holds = false;
+
+        var refused = await headless.LaunchAsync(Start(key), CancellationToken.None);
+
+        Assert.Equal((LaunchOutcome.Refused, HeadlessLauncher.NotHeld), (refused.Outcome, refused.Reason));
+        Assert.Empty(spawned);
+
+        // The refusal leaves nothing behind: the same request starts normally once the prompt can be held.
+        holds = true;
+        var launching = headless.LaunchAsync(Start(key), CancellationToken.None);
+        Assert.Single(spawned);
+        Assert.False(launching.IsCompleted);
+    }
+
     HeadlessLauncher Watch(HeadlessLauncher headless, bool bind = true)
     {
         if (!bind) { return headless; }
-        headless.HoldFirstPrompt = (request, prompt, peer) => held.Enqueue((request, prompt, peer));
+        headless.HoldFirstPrompt = (request, prompt, peer) => { held.Enqueue((request, prompt, peer)); return holds; };
         headless.DeliverFirstPrompt = (request, session, _) => { delivered.Enqueue((request, session)); return Task.CompletedTask; };
         return headless;
     }
@@ -49,6 +72,31 @@ public sealed class HeadlessLauncherTests : IDisposable
         var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
         Assert.Null(await headless.Registration()!.RegisterAsync(key, nonce, Keeper));
         return (key, nonce, launching);
+    }
+
+    // #7634: the headless-by-default probe never throws; a store that cannot be opened is a reason, so the launch goes typed.
+    [Fact]
+    public void Admits_turns_a_store_that_cannot_be_opened_into_a_reason()
+    {
+        if (!OperatingSystem.IsWindows()) { return; } // the inbox store requires DPAPI
+        Assert.NotNull(Store());
+        var headless = Watch(new HeadlessLauncher(() => true, () => throw new StoreBackpressureException("db"), () => "acct", root,
+            () => @"C:\fake\copilot.exe", (_, _) => Keeper));
+        Assert.Equal("the headless launch store could not be read (StoreBackpressureException)", headless.Admits());
+        Assert.Null(Open().Admits());
+    }
+
+    // #7634: launch.options asks Admits, so it never creates the store; a store only a launch made is read for its room.
+    [Fact]
+    public void Admits_never_creates_the_store()
+    {
+        if (!OperatingSystem.IsWindows()) { return; } // the inbox store requires DPAPI
+        var headless = Open();
+        Assert.Null(headless.Admits());
+        Assert.False(File.Exists(InboxStore.FileOf(root, "acct")));
+        Assert.Null(store);
+        Assert.NotNull(Store());
+        Assert.Null(headless.Admits());
     }
 
     [Fact]
