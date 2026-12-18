@@ -210,6 +210,9 @@ static partial class MergeRuleCommand
               lock, not the global one: it judges that head alone, never drains, sweeps or checkpoints,
               and after posting a success reads main again, judging the head again if main changed
               meanwhile; after 3 such judgements it holds the head (pending) for a sweep instead.
+              --check-stack (with --pr N, never --post) judges nothing: it reads N's native stack now and prints
+              "stack-check: yes" only if N is its top and the status poster's success on N's head names this exact
+              chain of layer heads (the "Stack <fingerprint>:" its description starts with); otherwise "no" and why.
               --plan FILE (with --all, never --post) writes each open head's verdict for the main generation it
               read, and the publication manifest when that generation's checkpoint is identifiable; posts nothing.
         """;
@@ -301,6 +304,8 @@ static partial class MergeRuleCommand
         public System.Collections.Concurrent.ConcurrentDictionary<string, (PullRequestFacts Pr, MergeVerdict? Verdict)> LayerVerdicts { get; } = new();
         /// <summary>--head-lock: the run holds only one head's lock, so it posts on no other head (a stack's top is left to the sweep).</summary>
         public bool HeadLock { get; init; }
+        /// <summary>What the sweep couldn't do for stacks alone (their listing unread, a top unread): said as warnings and counted as problems, never a cut of the open list.</summary>
+        public System.Collections.Concurrent.ConcurrentQueue<(string? Sha, string Why)> StackFaults { get; } = new();
         /// <summary>The time, for how long a main run has been unreadable.</summary>
         public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.UtcNow;
         /// <summary>Starts one run's job-list read. A test passes one that has finished before the walk looks at it (#4704).</summary>
@@ -516,6 +521,8 @@ static partial class MergeRuleCommand
         };
         var problems = 0;
 
+        if (options.ContainsKey("check-stack"))
+            return CheckStack(session, options, post, output);
         session.Main = ReadMain(session, out var mainLog);
         output.WriteLine(mainLog);
         foreach (var fallback in session.MainPlanFallbacks) { output.WriteLine(fallback); }
@@ -698,6 +705,15 @@ static partial class MergeRuleCommand
             else
                 (prs, listCut) = FetchOpen(session);
             problems += Report(output, listCut);
+            foreach (var (faulted, why) in session.StackFaults)
+            {
+                problems++;
+                output.WriteLine($"::warning::merge-rule: {MergeRule.Printable(why)}");
+                // A top that couldn't be read fails alone, at the head the stacks listed for it.
+                if (post && faulted is not null)
+                    try { session.GitHub.PostStatus(session.Slug, faulted, "error", MergeRule.StatusContext, MergeRule.Truncate(MergeRule.Printable($"Stack: {why}")), postUrl); }
+                    catch (Exception e) when (e is InvalidOperationException or OperationCanceledException) { output.WriteLine($"::error::merge-rule: could not post on {MergeRule.Short(faulted)} ({e.Message})."); }
+            }
         }
         output.WriteLine($"Timing open-list elapsed_ms={clock.ElapsedMilliseconds} complete={listCut is null} prs={prs.Count}");
 
@@ -1976,8 +1992,132 @@ static partial class MergeRuleCommand
             }
         }
         while (cursor is not null);
+        if (session.StackTops)
+            AddStackTops(session, prs);
         return (prs, null);
     }
+
+    internal const int StackPages = 10;
+    static readonly string OffBaseQuery = """
+        query($owner: String!, $name: String!, $cursor: String) {
+          rateLimit { cost remaining }
+          repository(owner: $owner, name: $name) {
+            pullRequests(states: OPEN, first: 100, after: $cursor, orderBy: { field: CREATED_AT, direction: ASC }) {
+              pageInfo { hasNextPage endCursor }
+              nodes { number baseRefName headRefOid commits(last: 1) { nodes { commit { status { contexts { context state creator { login } } } } } } }
+            }
+          }
+        }
+        """;
+
+    /// <summary>
+    /// The sweep's stacks: every top the stacks listing names is judged; and every open pull request not into the base that
+    /// the status poster left a success on is judged too, so one that is no longer a top, or whose stack can't be read (the
+    /// listing failed), fails in place of that success. A failure here is the stacks' alone (StackFaults): pull requests into
+    /// the base are judged exactly as with the rule off.
+    /// </summary>
+    static void AddStackTops(Session session, List<PullRequestFacts> prs)
+    {
+        var tops = new Dictionary<int, string>();
+        string? unread = null;
+        try
+        {
+            for (var page = 1; ; page++)
+            {
+                if (page > StackPages)
+                    throw new InvalidOperationException($"more than {StackPages * 100} native stacks");
+                using var doc = session.Rest($"repos/{session.Slug}/stacks?per_page=100&page={page}");
+                foreach (var stack in doc.RootElement.EnumerateArray())
+                    if (ReadStack(session, stack) is { Top: { } top } read && read.Layers.Count > 1)
+                    {
+                        foreach (var (member, _, _) in read.Layers) session.Stacks.TryAdd(member, read);
+                        tops[top] = read.Layers[^1].Sha;
+                    }
+                if (doc.RootElement.GetArrayLength() < 100) break;
+            }
+        }
+        catch (Exception e) when (IsReadFailure(e))
+        {
+            unread = $"couldn't read the native stacks: {e.Message}";
+            session.StackFaults.Enqueue((null, unread));
+            tops.Clear();
+        }
+        var standing = new List<int>();
+        try
+        {
+            var (owner, name) = Split(session.Slug);
+            string? cursor = null;
+            do
+            {
+                var variables = new Dictionary<string, object> { ["owner"] = owner, ["name"] = name };
+                if (cursor is not null) variables["cursor"] = cursor;
+                using var doc = session.GraphQL(OffBaseQuery, variables);
+                var page = doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequests");
+                foreach (var node in page.GetProperty("nodes").EnumerateArray())
+                    if (node.GetProperty("baseRefName").GetString() != session.Config.Base
+                        && node.GetProperty("commits").GetProperty("nodes")[0].GetProperty("commit").GetProperty("status") is { ValueKind: JsonValueKind.Object } status
+                        && status.GetProperty("contexts").EnumerateArray().Any(s => s.GetProperty("context").GetString() == MergeRule.StatusContext
+                            && s.GetProperty("state").GetString() == "SUCCESS" && Login(s.GetProperty("creator")) == session.Config.StatusPoster))
+                        standing.Add(node.GetProperty("number").GetInt32());
+                var info = page.GetProperty("pageInfo");
+                cursor = info.GetProperty("hasNextPage").GetBoolean() ? info.GetProperty("endCursor").GetString() : null;
+            }
+            while (cursor is not null);
+        }
+        catch (Exception e) when (IsReadFailure(e))
+        {
+            session.StackFaults.Enqueue((null, $"couldn't list the pull requests off {session.Config.Base}, so a former top may keep a success: {e.Message}"));
+        }
+        foreach (var number in tops.Keys.Union(standing).Order())
+        {
+            // With the stacks unread nothing is known of this one's stack: it fails as unreadable, without another read.
+            if (unread is not null)
+                session.Stacks[number] = new(null, [], unread);
+            try
+            {
+                FetchOne(session, number, checks: false, history: false, out var light);
+                prs.RemoveAll(p => p.Number == number);
+                if (light.StackTop)
+                    prs.Add(light);
+            }
+            catch (Exception e) when (IsReadFailure(e))
+            {
+                session.StackFaults.Enqueue((tops.GetValueOrDefault(number), $"couldn't read #{number}: {e.Message}"));
+            }
+        }
+    }
+
+    /// <summary>The chain a verdict is about: the ordered layer heads, in twelve hex digits. The top's success says it; a merge by hand or by the merge step checks it again first (--check-stack).</summary>
+    internal static string StackFingerprint(IEnumerable<(int Number, string Sha, string Ref)> layers) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join(" ", layers.Select(l => $"{l.Number}@{l.Sha.ToLowerInvariant()}")))))[..12];
+
+    static int CheckStack(Session session, Dictionary<string, string> options, bool post, TextWriter output)
+    {
+        if (post || !options.TryGetValue("pr", out var asked) || !int.TryParse(asked, NumberStyles.None, CultureInfo.InvariantCulture, out var number))
+            throw new ArgumentException("--check-stack needs --pr N and never --post.");
+        int No(string why) { output.WriteLine($"stack-check: no #{number} reason={MergeRule.Printable(why)}"); return 1; }
+        if (!session.StackTops)
+            return No("MERGE_RULE_STACK_TOPS is not on");
+        try
+        {
+            var stack = ReadStack(session, number);
+            if (stack.Error is not null || stack.Top != number)
+                return No(stack.Error ?? (stack.Top is { } top ? $"#{top} is the top of its native stack" : "it is in no native stack"));
+            var pr = FetchOne(session, number, checks: false, history: false);
+            var print = StackFingerprint(stack.Layers);
+            if (!SameSha(pr.HeadSha, stack.Layers[^1].Sha))
+                return No("its head is not the one the stack lists");
+            if (Previous(session.Config, pr) is not { State: "success" } verdict || verdict.Description?.StartsWith($"Stack {print}: ", StringComparison.Ordinal) != true)
+                return No($"the status poster's merge-rule on {MergeRule.Short(pr.HeadSha)} is not a success for the chain {print}");
+            output.WriteLine($"stack-check: yes #{number} head={pr.HeadSha} stack={print} layers={string.Join(",", stack.Layers.Select(l => $"#{l.Number}@{MergeRule.Short(l.Sha)}"))}");
+            return 0;
+        }
+        catch (Exception e) when (IsReadFailure(e))
+        {
+            return No($"unreadable: {e.Message}");
+        }
+    }
+
 
     internal const int MaxStackLayers = 40;
 
@@ -2091,7 +2231,12 @@ static partial class MergeRuleCommand
         var after = ReadStack(session, top.Number);
         if (after.Top != top.Number || !after.Layers.SequenceEqual(before.Layers) || !SameSha(before.Layers[^1].Sha, top.HeadSha))
             return Fail(after.Error ?? "it moved while it was judged");
-        return own with { Reasons = [.. own.Reasons, $"native stack: {before.Layers.Count} layers judged at their heads ({string.Join(", ", before.Layers.Select(l => $"#{l.Number} {MergeRule.Short(l.Sha)}"))})"] };
+        // The verdict names the chain it is about: a merge is made only while the stack still reads to this fingerprint (--check-stack).
+        return own with
+        {
+            Description = own.State == "success" ? MergeRule.Truncate($"Stack {StackFingerprint(before.Layers)}: {own.Description}") : own.Description,
+            Reasons = [.. own.Reasons, $"native stack: {before.Layers.Count} layers judged at their heads ({string.Join(", ", before.Layers.Select(l => $"#{l.Number} {MergeRule.Short(l.Sha)}"))})"],
+        };
     }
 
     /// <summary>
@@ -2463,7 +2608,7 @@ static partial class MergeRuleCommand
         return (parts[0], parts[1]);
     }
 
-    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "post", "all", "allow-non-main", "coalesce", "force-sweep", "if-changed", "head-lock" };
+    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "post", "all", "allow-non-main", "coalesce", "force-sweep", "if-changed", "head-lock", "check-stack" };
     static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "pr", "sha", "slug", "config", "target-url", "summary", "plan" };
 
     static Dictionary<string, string> ParseOptions(IReadOnlyList<string> args)

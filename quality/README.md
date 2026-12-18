@@ -2083,6 +2083,22 @@ A native GitHub stack lands by its top only (owner, Dec 17, 2026: "by top only, 
 - **Cost.** One stacks read before and one after, and for each layer one light and one full read plus a compare, per
   judgement of a top; a layer read at a head is not read again in the same run. A scoped run about a pull request into `main`
   makes one stacks read, to learn whether it is a stack's lowest layer.
+- **The sweep.** It reads `stacks?per_page=100&page=K` (at most 10 pages) and judges every top. It also lists every open pull
+  request not into `main` (one light query per hundred) and judges each one the status poster left a success on: a former
+  top, or any of them when the stacks can't be read, fails in place of that success (`Stack: #N is now the top...`,
+  `Stack: couldn't read the native stacks...`). A stacks failure is the stacks' alone: it is a warning and a problem of the
+  run, and pull requests into `main` are judged and may pass exactly as with the rule off. A top that can't be read gets
+  `error` at the head the stacks listed for it. Measured on the shape of Dec 18 (22 stacks, 144 members, the deepest 27): 388
+  GraphQL queries and 316 REST reads a sweep (a test pins the range); the job has 10 minutes and reads 4 heads at once.
+- **The verdict names the chain.** A top's success reads `Stack <12 hex>: ...`: the fingerprint of the ordered layer heads it
+  judged. **Before merging a top**, run `merge-rule --pr <top> --check-stack` and merge only on `stack-check: yes`: it reads
+  the stack now and says yes only if this pull request is still the top and its success names exactly this chain. The merge
+  call pins the top's head alone, so without that check a layer pushed after the verdict would be merged unjudged.
+- **How soon a layer's push reaches the top.** Not at the push. `pull_request_target` runs only for pull requests into
+  `main`; the top is judged again when a workflow on the layer's new head COMPLETES (`workflow_run: completed` for the listed
+  workflows, of which Dependencies and Workflow lint finish within a minute or two; CI later), on a `check_suite: completed`
+  from another app, on a status on that head, or at the next sweep (every 30 minutes). Each of those also waits for a
+  runner. Until then the top keeps its earlier verdict, which is why the check above comes before every merge.
 - **One head's lock.** A run started with `--head-lock` (`MERGE_RULE_HEAD_LOCK`) posts only on the head it locked: an event
   about a layer then leaves the top to the sweep.
 - **Not yet.** `pull_request_target` still starts runs only for pull requests into `main` (it runs the base branch's copy of
