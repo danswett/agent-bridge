@@ -78,7 +78,7 @@ permissions: {}
 # the shared writer lock below never cancels either.
 concurrency:
   group: >-
-    merge-rule-admit-${{
+    merge-rule-admit-v2-${{
       ((github.event_name != 'workflow_run' || github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository
       || (github.event.workflow_run.name == 'CI' && github.event.workflow_run.event == 'push' && github.event.action == 'completed'))
       && (github.event_name != 'check_suite' || github.event.check_suite.head_branch != 'main' && github.event.check_suite.app.slug != 'github-actions')
@@ -211,7 +211,7 @@ jobs:
         || (github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository) && github.event.workflow_run.head_sha)
         && format('merge-rule-head-{0}', (github.event.pull_request.head.sha || github.event.sha
         || github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha
-        || github.event.workflow_run.head_sha)) || 'merge-rule' }}
+        || github.event.workflow_run.head_sha)) || 'merge-rule-writer-v2' }}
       cancel-in-progress: false
       queue: max
     steps:
@@ -288,6 +288,9 @@ jobs:
           FAST: ${{ vars.FLEET_MERGERULE != 'off' }}
           CODEX_WAIVER: ${{ vars.CODEX_WAIVER }}
           AB_CI_RELEASE_TRAIN: ${{ vars.AB_CI_RELEASE_TRAIN }}
+          # Freshness shadow (#8304 D3): FRESHNESS_RULE=shadow logs it (default off); the age bound it reports against; never enforced.
+          FRESHNESS_RULE: ${{ vars.FRESHNESS_RULE }}
+          FRESHNESS_MAX_AGE_HOURS: ${{ vars.FRESHNESS_MAX_AGE_HOURS }}
           EVENT: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           STATUS_SHA: ${{ github.event.sha }}
