@@ -126,4 +126,27 @@ public sealed class CopilotLaunchAccountTests
         Assert.DoesNotContain(results, r => r.Refusal?.Contains(Token) == true);
         Assert.Contains(log, l => l.Contains("octo-pat") && l.Contains($"{Token.Length} characters"));
     }
+
+    [Fact]
+    public async Task A_named_token_is_checked_as_given_and_its_refusals_name_it_never_the_value_nor_the_environment_variable()
+    {
+        const string Named = "fake-named-pat-not-a-secret";
+        var quota = """{"quota_snapshots":{"premium_interactions":{"remaining":5}}}""";
+        var http = Answers("dswett", quota);
+
+        var ok = await Account(http, token: null).CheckTokenAsync("work", Named, "dswett", CancellationToken.None);
+        var wrong = await Account(Answers("danswett", quota), token: null).CheckTokenAsync("work", Named, "dswett", CancellationToken.None);
+        var junk = await Account(http, token: null).CheckTokenAsync("work", "not a token", null, CancellationToken.None);
+
+        Assert.Equal(Named, ok.Token);
+        Assert.All(http.Calls, c => Assert.Equal($"token {Named}", c.Authorization));
+        Assert.Contains("token 'work' belongs to danswett", wrong.Refusal);
+        Assert.Contains("token 'work'", junk.Refusal);
+        Assert.Equal(2, http.Calls.Count);
+        foreach (var refusal in new[] { wrong.Refusal!, junk.Refusal! })
+        {
+            Assert.DoesNotContain(Named, refusal);
+            Assert.DoesNotContain("COPILOT_GITHUB_TOKEN", refusal);
+        }
+    }
 }

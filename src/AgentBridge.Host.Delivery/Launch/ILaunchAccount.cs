@@ -16,4 +16,9 @@ public interface ILaunchAccount
 {
     // expectedLogin is launch.copilotAccount; null asks only for a valid token with quota.
     Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken);
+
+    // A named token's value (launch.tokens), read from the credential store at launch: the same identity check, its reasons naming
+    // the token, never the value. A checker that cannot check one refuses.
+    Task<LaunchAccount> CheckTokenAsync(string name, string token, string? expectedLogin, CancellationToken cancellationToken) =>
+        Task.FromResult(LaunchAccount.Refuse($"this host cannot check the named token '{name}', so no Copilot session was started"));
 }

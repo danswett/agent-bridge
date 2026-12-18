@@ -1622,6 +1622,41 @@ public sealed class LaunchPieceTests : IDisposable
     }
 
     [Fact]
+    public void Named_tokens_and_agent_accounts_are_read_as_names_only_and_their_credential_targets_come_from_the_name()
+    {
+        var (config, problems) = Config("""
+            { "tokens": [ { "name": "work", "agent": "copilot", "expectedLogin": "dswett" }, { "name": "spare.1", "agent": "agency", "note": "work profile" } ],
+              "agents": { "copilot": { "account": { "source": "token", "name": "work" } }, "claude": { "account": { "source": "login" } } } }
+            """);
+        Assert.Empty(problems);
+        Assert.True(config.Enabled);
+        Assert.Equal([new AgentToken("work", "copilot", "dswett"), new AgentToken("spare.1", "agency", null) { Note = "work profile" }], config.Tokens);
+        Assert.Equal("AgentBridge/agent-token/work", config.Tokens[0].Target);
+        Assert.Equal(new AgentAccount(false, "work"), config.Agent("copilot").Account);
+        Assert.Equal(AgentAccount.StoredLogin, config.Agent("claude").Account);
+        Assert.Null(config.Agent("codex").Account);
+    }
+
+    [Theory]
+    [InlineData("""{"tokens":[{"name":"a/b","agent":"copilot"}]}""", "launch.tokens[0].name")]
+    [InlineData("""{"tokens":[{"name":"-lead","agent":"copilot"}]}""", "launch.tokens[0].name")]
+    [InlineData("""{"tokens":[{"name":"x","agent":"gemini"}]}""", "launch.tokens[0].agent")]
+    [InlineData("""{"tokens":[{"name":"x","agent":"copilot","value":"ghp_x"}]}""", "launch.tokens[0]")]
+    [InlineData("""{"tokens":[{"name":"x","agent":"copilot"},{"name":"x","agent":"claude"}]}""", "names 'x' twice")]
+    [InlineData("""{"tokens":[{"name":"work","agent":"copilot"},{"name":"Work","agent":"copilot"}]}""", "names 'Work' twice")]
+    [InlineData("""{"tokens":{"name":"x"}}""", "launch.tokens is not a list")]
+    [InlineData("""{"agents":{"copilot":{"account":{"source":"token"}}}}""", "account")]
+    [InlineData("""{"agents":{"copilot":{"account":{"source":"login","name":"x"}}}}""", "account")]
+    [InlineData("""{"agents":{"copilot":{"account":{"source":"env"}}}}""", "account")]
+    [InlineData("""{"agents":{"copilot":{"account":"work"}}}""", "account")]
+    public void A_token_list_or_account_that_is_not_exactly_names_turns_launching_off_and_says_where(string json, string where)
+    {
+        var (config, problems) = Config(json);
+        Assert.False(config.Enabled);
+        Assert.Contains(problems, p => p.Contains(where));
+        Assert.DoesNotContain(problems, p => p.Contains("ghp_x"));
+    }
+    [Fact]
     public void Worker_MCP_is_read_by_role_and_a_role_that_could_never_be_named_or_a_list_that_is_not_names_is_not_taken()
     {
         var (config, problems) = Config("""{"workerMcp":{"review":["github-mcp-server"," "],"bad role":["x"],"none":[]}}""");
