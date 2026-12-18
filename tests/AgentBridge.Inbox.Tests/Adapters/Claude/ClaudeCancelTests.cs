@@ -47,11 +47,14 @@ public sealed class ClaudeCancelTests
         Assert.Equal((turn, 1), await Snapshot());
         var cancel = Cancel(turn);
         Assert.Equal(Interrupt, await claude.Next());
+        // Recorded as the line was written, before the runtime has said anything: nothing it says in answer can come first (CI, Dec 18).
+        Assert.Equal("cancel-requested", (await Events(5, 1)).Single().Kind);
         // The turn's question closed as the interrupt was written: nothing may answer a request the runtime is withdrawing.
         Assert.Equal((turn, 0, false), (await Snapshot() is var s ? (s.Turn, s.Questions, cancel.IsCompleted) : default));
         claude.Say("""{"type":"control_cancel_request","request_id":"66666666-6666-4666-8666-666666666666"}""");
         Accept(Interrupt, $"""["{queued.Fields.OperationId:D}","99999999-9999-4999-8999-999999999999",7]""");
         await claude.Handled();
+        await Events(4, 3); // the answer's still-queued evidence is recorded off the read, so it is waited for before the turn is ended
         Assert.False(cancel.IsCompleted); // accepted is not ended: the turn's end decides
         Aborted(turn);
         // An aborted end of the expected turn, with no ownership proof (§3): cancel-unknown, never cancelled. It replays for the turn.

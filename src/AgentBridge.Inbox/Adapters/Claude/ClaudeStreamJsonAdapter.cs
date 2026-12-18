@@ -318,13 +318,14 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             var turn = opener.Uuid; AdapterResult result; Op[] dropped = [];
             // The fence, at the moment of writing. The turn's questions close with it: the runtime withdraws its own requests when
             // interrupted, and none may be answered after this line.
-            bool Still() { lock (gate) { if (open != opener || down is not null) { return false; } CloseQuestions(turn); return true; } }
+            // cancel-requested is recorded here, before the line is handed to the writer, so it precedes whatever the runtime says in
+            // answer (CI, Dec 18: recorded after the answer was awaited, off the read, the turn's end overtook it).
+            bool Still() { lock (gate) { if (open != opener || down is not null) { return false; } CloseQuestions(turn); Emit("cancel-requested", opener, CancelRequested); return true; } }
             async Task Accepted()
             {
                 var answer = await client.RequestAsync(new("interrupt"), ClaudeJson.Default.ClaudeInterrupt, ct, Still);
                 lock (gate)
                 {
-                    Emit("cancel-requested", opener, CancelRequested);
                     // Evidence only: the runtime keeps these and runs them after the turn. Nothing queued is ever dropped from here.
                     foreach (var left in Prop(answer, "still_queued") is { ValueKind: JsonValueKind.Array } list ? list.EnumerateArray().ToArray() : [])
                     {
