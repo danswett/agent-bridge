@@ -1,0 +1,177 @@
+using System.Security.Cryptography;
+using AgentBridge.App.Core;
+using AgentBridge.Roster;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+// Your order roams on Windows (#759 W4; pwa/js/order-roam-wire.js): the switch, the keyring wait, the
+// debounced push, and what arrives drawn only once the list is quiet.
+public sealed class OrderRoamingTests
+{
+    const string Account = "12345";
+    static readonly OrderEntry[] List = [E("a", 3), E("b", 2), E("c", 1)];
+    static OrderEntry E(string id, int minute) => new("h1", Make.Session(id, updated: Make.T0.AddMinutes(minute)));
+    static string K(string id) => SessionOrder.KeyOf("h1", id);
+
+    sealed class Records : IAccountRecords
+    {
+        public readonly Dictionary<string, (long Version, byte[] Body)> Rows = [];
+        public int Calls, OrderPuts;
+        public Func<RecordResult>? Answer;
+        public Task<RecordResult> GetAsync(string kind, string id)
+        {
+            Calls++;
+            return Task.FromResult(Answer?.Invoke() ?? (Rows.TryGetValue($"{kind}/{id}", out var r) ? new RecordResult(null, r.Version, r.Body) : new("not-found", 0, null)));
+        }
+        public Task<RecordResult> PutAsync(string kind, string id, long expected, byte[] body)
+        {
+            Calls++;
+            if (Answer is not null) { return Task.FromResult(Answer()); }
+            if (kind == "order") { OrderPuts++; }
+            var version = Rows.TryGetValue($"{kind}/{id}", out var r) ? r.Version : 0;
+            if (version != expected) { return Task.FromResult(new RecordResult("conflict", version, null)); }
+            Rows[$"{kind}/{id}"] = (version + 1, body);
+            return Task.FromResult(new RecordResult(null, version + 1, null));
+        }
+    }
+
+    sealed class Device
+    {
+        public readonly SessionOrder Order = new(null);
+        public readonly MemoryKeyValueStore Kept = new();
+        public readonly AccountKeyringIdentity Identity;
+        public readonly OrderRoaming Roaming;
+        public bool Quiet = true;
+        public int Redraws, Asked;
+
+        public Device(TimeProvider time)
+        {
+            var key = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+            var p = key.ExportParameters(false);
+            Identity = new(Codec.Hex(SHA256.HashData([4, .. p.Q.X!, .. p.Q.Y!]).AsSpan(0, 16)), key);
+            Order.Arrange(List);
+            Roaming = new(Order, time, () => { Asked++; return Quiet; }, () => Redraws++, kept: Kept);
+        }
+
+        public Task<AccountKeyringPull> Keyring(Records records) => new AccountKeyring(records, Identity, Account, Kept).PullAsync();
+        public void Connect(Records records) => Roaming.Connected(records, Identity, Account);
+        public bool HoldsKey => Kept.GetAsync(AccountKeyring.StoreKey(Account)).Result is not null;
+        public string View()
+        {
+            var r = Order.Arrange(List);
+            return string.Join(",", r.Pinned.Select(e => e.Session.Id)) + "|" + string.Join(",", r.Sessions.Select(e => e.Session.Id));
+        }
+    }
+
+    // OrderSync yields once per cycle, so what it settles lands a moment later.
+    static async Task Until(Func<bool> done)
+    {
+        for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(10); }
+        Assert.True(done());
+    }
+
+    readonly FakeTimeProvider time = new();
+    readonly Records records = new();
+
+    [Fact]
+    public void Off_does_nothing()
+    {
+        var a = new Device(time);
+        a.Connect(records);
+        a.Order.SetPinned(K("b"), true);
+        time.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal((0, OrderRoamState.Off, false), (records.Calls, a.Roaming.State, a.Roaming.Running));
+    }
+
+    [Fact]
+    public async Task A_device_no_holder_has_wrapped_to_waits_and_pushes_nothing()
+    {
+        var a = new Device(time);
+        Assert.Equal(AccountKeyringState.Ready, (await a.Keyring(records)).State);
+        var b = new Device(time);
+        b.Roaming.SetEnabled(true);
+        b.Connect(records);
+        Assert.Equal(OrderRoamState.Waiting, b.Roaming.State);
+        Assert.Equal("Waiting for another of your devices", b.Roaming.Line);
+        b.Order.SetPinned(K("b"), true);
+        time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, records.OrderPuts);
+    }
+
+    [Fact]
+    public async Task Own_edits_are_pushed_once_a_second_after_the_last()
+    {
+        var a = new Device(time);
+        a.Roaming.SetEnabled(true);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        var puts = records.OrderPuts;
+        a.Order.SetPinned(K("b"), true);
+        time.Advance(TimeSpan.FromMilliseconds(600));
+        Assert.True(a.Order.Place(K("c"), K("a"), false));
+        time.Advance(TimeSpan.FromMilliseconds(999));
+        Assert.Equal(puts, records.OrderPuts);
+        time.Advance(TimeSpan.FromMilliseconds(1));
+        await Until(() => records.OrderPuts == puts + 1);
+        await Task.Delay(50);
+        Assert.Equal(puts + 1, records.OrderPuts);
+    }
+
+    [Fact]
+    public async Task What_arrives_waits_while_the_list_is_held_and_is_drawn_at_release()
+    {
+        Device a = new(time), b = new(time);
+        await a.Keyring(records); await b.Keyring(records); await a.Keyring(records);
+        a.Roaming.SetEnabled(true); b.Roaming.SetEnabled(true);
+        a.Connect(records); b.Connect(records);
+        await Until(() => (a.Roaming.State, b.Roaming.State) == (OrderRoamState.Synced, OrderRoamState.Synced));
+        var puts = records.OrderPuts;
+        a.Order.SetPinned(K("b"), true);
+        time.Advance(OrderRoaming.PushDelay);
+        await Until(() => records.OrderPuts == puts + 1);
+        b.Quiet = false;
+        var asked = b.Asked;
+        time.Advance(OrderRoaming.PullEvery);
+        await Until(() => b.Asked > asked);
+        Assert.Equal(("|a,b,c", 0), (b.View(), b.Redraws));
+        b.Quiet = true;
+        b.Roaming.Release();
+        Assert.Equal(("b|a,c", 1), (b.View(), b.Redraws));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Turning_off_or_signing_out_forgets_the_key_and_stops_the_timers(bool signOut)
+    {
+        var a = new Device(time);
+        a.Roaming.SetEnabled(true);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        a.Order.SetPinned(K("b"), true);
+        Assert.True(a.HoldsKey && a.Roaming.Running);
+        if (signOut) { a.Roaming.SignedOut(); } else { a.Roaming.SetEnabled(false); }
+        var (calls, puts) = (records.Calls, records.OrderPuts);
+        time.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal((false, false, calls, puts), (a.HoldsKey, a.Roaming.Running, records.Calls, records.OrderPuts));
+    }
+
+    [Fact]
+    public async Task The_order_transport_maps_the_relays_errors_and_versions()
+    {
+        var t = new OrderTransport(records);
+        async Task<OrderGetResult> Get(RecordResult r) { records.Answer = () => r; return await t.Get(); }
+        Assert.Equal(new OrderGetResult(OrderTransportStatus.Ok), await Get(new("not-found", 3, null)));
+        Assert.Equal(OrderTransportStatus.Waiting, (await Get(new("needs-device-approval", 0, null))).Status);
+        Assert.Equal(OrderTransportStatus.Error, (await Get(new("rate-limited", 0, null))).Status);
+        var got = await Get(new(null, 7, [1, 2]));
+        Assert.Equal((OrderTransportStatus.Ok, 7L, "0102"), (got.Status, got.Version, Codec.Hex(got.Body!)));
+        records.Answer = () => new("conflict", 9, null);
+        Assert.Equal(new OrderPutResult(OrderTransportStatus.Conflict), await t.Put(8, [1]));
+        records.Answer = () => new(null, 9, null);
+        Assert.Equal(new OrderPutResult(OrderTransportStatus.Ok, 9), await t.Put(8, [1]));
+        records.Answer = () => throw new IOException();
+        Assert.Equal(OrderTransportStatus.Error, (await t.Put(8, [1])).Status);
+        Assert.Equal(new RecordResult("transport", 0, null), await new RelayAccountRecords(() => null).GetAsync("order", "p1"));
+    }
+}

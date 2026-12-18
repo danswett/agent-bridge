@@ -154,6 +154,8 @@ public sealed record AppPreferences
     public bool LaunchMoreOpen { get; init; }
     public bool Toasts { get; init; } = true;
     public bool FinishedToasts { get; init; } = true;
+    // Your order roams (#759): session order, pins and groups synced across the person's devices; off until they choose it.
+    public bool SyncOrder { get; init; }
     // Include pre-releases when checking for updates.
     public bool Prereleases { get; init; } = true;
     // Check for and download updates in the background (AutoUpdater).

@@ -294,6 +294,7 @@ public sealed partial class MainViewModel
         {
             releasing = false;
             if (Order.Sort == SessionSort.Recent && !Held) { Rearrange(); }
+            roaming?.Release();
         });
     }
 
