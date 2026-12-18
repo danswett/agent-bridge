@@ -43,6 +43,9 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
             MessageClass.Normal, Schedule.NextTurn, null, null, null, attached == 0 ? "text/plain" : InboxPrompt.ContentType, bytes.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)),
             bytes, now, null, key.ToString("D"), null, null), origin);
         if (Envelope.Validate(envelope, account, now) is { } invalid) { return Refused(invalid); }
+        // §4, as for answers: this host is the append's sender and its custody is this store, so a session's settled appends are acknowledged
+        // before the next is admitted, and a long-lived session's replies never fill its live/unacknowledged record slots.
+        inbox.AckSettled(request.Id, Verb.Append);
         var (receipt, refused) = inbox.Admit(envelope);
         // The store's own refusals (backpressure, its gate) take no custody and are retried.
         if (receipt is null) { return new(AnswerOutcome.Busy, refused ?? "inbox:refused"); }
