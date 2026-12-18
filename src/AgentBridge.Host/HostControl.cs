@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Lite;
 using AgentBridge.Local;
@@ -310,10 +311,45 @@ public sealed class HostControl
     // dead whatever the config says, so it is reported off with the reason, never as on (the folder is only unknown in the running copy at start).
     public static HostSettingsView Settings(HostSettings settings, string? name, string? folder = null)
     {
-        var killed = folder is not null && settings.AgentMessaging.RemoteEnabled && !LiteKill.IsOn(folder, settings.AgentMessaging);
+        // Off with the reason (the app's toggle disabled, so it never flips back) whenever the app's turn-on could not take: on but held
+        // off by a recorded kill, or off where writing scope "same-person" would be refused (WhyNotOn): see local-pipe.md host.settings.
+        var m = settings.AgentMessaging;
+        var on = m.RemoteEnabled && (folder is null || LiteKill.IsOn(folder, m));
+        var offBy = on || folder is null ? null : WhyNotOn(folder);
         return new(settings.RemoteApproval, name, settings.Launch.RemoteFolderTrust, settings.Launch.RemoteFolderTrustDevices is { Count: > 0 } d ? d : null, settings.DevBox.KeepAwake,
             settings.EscapedApproval, settings.EscapedApprovalDevices, settings.PhoneSignIn, settings.FleetShare, settings.FleetLaunchRule,
-            killed ? "off" : settings.AgentMessaging.Scope, killed ? "kill" : null);
+            on ? m.Scope : "off", offBy);
+    }
+
+    // What the app's turn-on (scope "same-person" and remote "own-account", nothing else) would meet, by the same read-back SettingsLocked
+    // checks before it writes: null when it would take; "config" when config.json has a problem that refuses the write; "kill" when
+    // messaging would still be off, which with remote own-account is only a held or unreadable kill record.
+    static string? WhyNotOn(string folder)
+    {
+        var path = Path.Combine(folder, HostSettings.FileName);
+        try
+        {
+            // Only "not found" is absent, as HostSettings.Load reads it: a config.json that is a folder or unreadable refuses the write.
+            string text;
+            try { text = File.ReadAllText(path); }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { text = "{}"; }
+            if (JsonNode.Parse(text, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }) is not JsonObject root
+                || root["version"] is JsonValue v && v.TryGetValue<int>(out var version) && version > HostSettings.Version) { return "config"; }
+            if (root["agentMessaging"] is not JsonObject messaging)
+            {
+                if (root.ContainsKey("agentMessaging")) { return "config"; }
+                root["agentMessaging"] = messaging = [];
+            }
+            messaging["scope"] = "same-person";
+            messaging["remote"] = "own-account";
+            var (saved, problem) = HostSettings.Parse(root.ToJsonString(), path);
+            if (problem is not null) { return "config"; }
+            if (saved.AgentMessaging.Scope == "same-person" && LiteKill.IsOn(folder, saved.AgentMessaging)) { return null; }
+            // Not read back as on: a section problem (an unknown key or value, a misspelt section) is "config"; otherwise it is held off.
+            return saved.AgentMessaging.Scope != "same-person" && saved.AgentMessagingProblems.Count > 0 ? "config" : "kill";
+        }
+        // ArgumentException: duplicate keys, which JsonNode refuses to materialize, as the write would.
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException) { return "config"; }
     }
 
     // The relay loop reports each change of its connection here.
@@ -500,10 +536,13 @@ public sealed class HostControl
             if (problem is not null) { throw new InvalidOperationException($"{setting} was not changed: {problem}; fix config.json first"); }
             if (request.DevBoxKeepAwake is { } want && saved.DevBox.KeepAwake != want) { throw new InvalidOperationException($"Dev Box keep-awake was not changed: {path} would not read back as {(want ? "on" : "off")}; fix its devBox section first"); }
             if (request.FleetLaunchRule is { } rule && saved.FleetLaunchRule != rule) { throw new InvalidOperationException($"Fleet launch name rule was not changed: {path} would not read back as {rule}"); }
-            if (request.AgentMessagingScope == "same-person" && saved.AgentMessaging.RemoteEnabled && !LiteKill.IsOn(options.Folder, saved.AgentMessaging)) { throw new InvalidOperationException("Agent messaging scope was not changed: a kill is recorded and agentMessaging.remote is not own-account, so messaging would stay off; only a person at the machine sets it"); }
+            if (request.AgentMessagingScope == "same-person" && saved.AgentMessaging.RemoteEnabled && !LiteKill.IsOn(options.Folder, saved.AgentMessaging)) { throw new InvalidOperationException($"Agent messaging scope was not changed: this machine's kill record ({LiteKill.FileName}) is held or unreadable, so messaging would stay off; a person at the machine fixes it first"); }
             if (request.AgentMessagingScope is { } scope && saved.AgentMessaging.Scope != scope) { throw new InvalidOperationException($"Agent messaging scope was not changed: {path} would not read back as {scope}; a turned-off agentMessaging.remote (a kill), or an unknown agentMessaging key or misspelt section, keeps it off until a person at the machine fixes that"); }
         } : null;
-        try { HostConfigFile.Patch(options.Folder, request.RemoteApproval, request.Name, request.RemoteFolderTrust, devices, request.DevBoxKeepAwake, check, request.PhoneSignIn, request.FleetLaunchRule, request.AgentMessagingScope); }
+        // Turning messaging on also sets remote own-account (owner ruling Dec 12): logged as soon as that write commits, before MCP setup,
+        // with what remote was under the config lease and whether a kill was recorded.
+        void RemoteSet(string? was) => log($"agent messaging remote set to own-account by the person in the app (was {was ?? "absent"}){(File.Exists(Path.Combine(options.Folder, LiteKill.FileName)) ? "; the recorded kill no longer holds messaging off" : "")}");
+        try { HostConfigFile.Patch(options.Folder, request.RemoteApproval, request.Name, request.RemoteFolderTrust, devices, request.DevBoxKeepAwake, check, request.PhoneSignIn, request.FleetLaunchRule, request.AgentMessagingScope, remoteSetOwnAccount: RemoteSet); }
         catch (Exception e) when (request.AgentMessagingScope is not null && e is InvalidOperationException or IOException or UnauthorizedAccessException)
         {
             log($"agent messaging scope not changed by the app: {e.Message}");
@@ -563,12 +602,13 @@ public sealed class HostControl
         if (options.LocalOnly) { throw new InvalidOperationException("this host was started with --local-only and does not use the relay"); }
         var relayUri = request.Relay is { Length: > 0 } r ? ParseRelay(r) : options.Relay() ?? throw new ArgumentException("which relay? give its URL");
         CancellationTokenSource stop;
+        int attempt;
         lock (gate)
         {
             // One at a time: a second press while the person is entering the code shows that code.
             if (signIn.State == SignInState.Pending && signInStop is not null) { return signIn; }
             signInStop = stop = new CancellationTokenSource(TimeSpan.FromMinutes(20));
-            signIn = new SignInStatus(SignInState.Pending);
+            signIn = new SignInStatus(SignInState.Pending, Attempt: attempt = signIn.Attempt + 1);
         }
         Changed();
         var shown = new TaskCompletionSource<SignInStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -579,7 +619,7 @@ public sealed class HostControl
                 var result = await options.SignIn(relayUri, (code, uri) =>
                 {
                     SignInStatus now;
-                    lock (gate) { now = signIn = new SignInStatus(SignInState.Pending, code, uri); }
+                    lock (gate) { now = signIn = new SignInStatus(SignInState.Pending, code, uri, Attempt: attempt); }
                     Changed();
                     shown.TrySetResult(now);
                 }, stop.Token);
@@ -587,15 +627,16 @@ public sealed class HostControl
                 log($"signed in as {result.Login} through {relayUri.Host}");
                 lock (gate)
                 {
-                    signIn = new SignInStatus(SignInState.Idle);
+                    signIn = new SignInStatus(SignInState.Idle, Attempt: attempt);
                     Volatile.Write(ref relay, new RelayStatus(RelayState.Connecting, relayUri.ToString(), null, options.Time.GetUtcNow()));
                 }
             }
             catch (Exception e)
             {
                 var why = stop.IsCancellationRequested ? "sign-in was cancelled or the code expired" : e.Message;
-                log($"sign-in failed: {why}");
-                lock (gate) { signIn = new SignInStatus(SignInState.Failed, Error: why); }
+                var (failure, status) = SignInFailureOf(e, stop.IsCancellationRequested);
+                log($"sign-in failed ({failure}{(status is { } code ? $" {code}" : "")}): {why}");
+                lock (gate) { signIn = new SignInStatus(SignInState.Failed, Error: why, Failure: failure, HttpStatus: status, Attempt: attempt); }
                 shown.TrySetResult(signIn);
             }
             finally
@@ -607,6 +648,19 @@ public sealed class HostControl
         });
         return await shown.Task.WaitAsync(TimeSpan.FromSeconds(30));
     }
+
+    // Why a device flow failed, as a closed reason: from the exception's type, the relay's status and the device flow's own OAuth
+    // error (SignInRefusedException: an expired code is Expired, any other refusal Denied), never any text.
+    internal static (SignInFailure Failure, int? HttpStatus) SignInFailureOf(Exception e, bool cancelled) => e switch
+    {
+        _ when cancelled => (SignInFailure.Cancelled, null),
+        TimeoutException => (SignInFailure.Expired, null),
+        HttpRequestException { StatusCode: { } code } => (SignInFailure.Refused, (int)code),
+        HttpRequestException or TaskCanceledException { InnerException: TimeoutException } => (SignInFailure.Unreachable, null),
+        SignInRefusedException { Error: "expired_token" } => (SignInFailure.Expired, null),
+        SignInRefusedException => (SignInFailure.Denied, null),
+        _ => (SignInFailure.Other, null),
+    };
 
     void CancelSignIn()
     {

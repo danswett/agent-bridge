@@ -126,6 +126,25 @@ public sealed class FleetTests : IAsyncLifetime
         return TestUi.Read(() => main.MachineUpdates.Single());
     }
 
+    // R9 (role-ids.md): once the link is up the app reads the account's role seats, and a session holding one is listed
+    // in the role's place: here a pin the role kept from a predecessor.
+    [Fact]
+    public async Task A_session_holding_a_roles_seat_takes_the_roles_place()
+    {
+        const string role = "0f9c2b0e-7d1a-4c55-9a3e-1b2c3d4e5f60";
+        var successor = Guid.NewGuid().ToString();
+        remoteHost.Sessions.Add(Make.Session(successor, updated: Make.T0));
+        TestUi.Read(() => { main.Order.SetPinned(SessionOrder.KeyOf(RoleSeats.RoleHost, role), true); return 0; });
+        link.Seats = JsonDocument.Parse($$"""[{ "roleId": "{{role}}", "binding": { "state": "active", "holderSessionId": "{{successor}}" } }]""").RootElement;
+        await BothMachinesAsync();
+        await Wait.UntilAsync(() =>
+        {
+            clock.Advance(Fleet.SeatsDelay);
+            return TestUi.Read(() => main.Order.IsPinned(SessionOrder.KeyOf("remote-id", successor)));
+        }, "the successor in its role's pin");
+        Assert.False(TestUi.Read(() => main.Order.IsPinned(SessionOrder.KeyOf("remote-id", "there"))));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1924,6 +1943,15 @@ public sealed class FleetTests : IAsyncLifetime
         public string? Refusal { get; set; }
         public Exception? Throw { get; set; }
         public List<string> Forgotten { get; } = [];
+        // The account's role seats, as seat-read's seats; null from a relay without them.
+        public JsonElement? Seats { get; set; }
+        int seatReads;
+        public int SeatReads => Volatile.Read(ref seatReads);
+        public Task<JsonElement?> SeatsAsync(CancellationToken ct)
+        {
+            Interlocked.Increment(ref seatReads);
+            return Task.FromResult(Seats);
+        }
 
         public Task<string?> ForgetAsync(string machineId, CancellationToken ct)
         {
