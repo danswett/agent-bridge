@@ -1934,6 +1934,36 @@ ALL PRs may be at most three commits behind main only with no file or same-proje
 overlap, a fail-closed comparison and the existing exclusions: never gate, wheel,
 scroll, input or reply-delivery PRs, or a missing-main window with `fixes-main`.
 There is NO Nov 20 expiry on freshness. Unknown comparison fails closed.
+
+**Superseded for freshness (owner, Dec 17, 2026, 09:40 PT):** the three-commit bound above was a process rule that no code
+enforced, and main now moves about every four minutes against a 37-minute CI run, so nearly every pull request is more than
+three commits behind when it is judged. Freshness is instead a TIME bound on the base the pull request's CI tested, enforced
+by the evaluator, with no exemptions (`fixes-main` included). The carry-over rules above are unchanged.
+
+#### Freshness of the tested base (`FRESHNESS_RULE`)
+
+On Dec 17 #6141 and #6602 merged with CI that last ran on Dec 10, about seven days earlier, and broke main (reverted by #8291).
+A green run says nothing about a main it never saw.
+
+- **The rule.** A pull request into main is refused while the base its CI tested is older than `FRESHNESS_MAX_AGE_HOURS` hours
+  (unset or not a finite positive number: 24). The tested base's time is the creation time of the head's CI `pull_request` run
+  (a re-run keeps it, as it keeps its merge commit). If that time can't be read (no such run, or an unreadable answer) the pull
+  request is refused too. Pull requests into other branches (stack layers) aren't judged by it.
+- **The switch.** Repository variable `FRESHNESS_RULE`: unset or `off` does nothing; `shadow` logs one `freshness (shadow): ...`
+  line per judgement in merge-rule and arm-check and changes no answer; `on` enforces, in both. To turn it off, set it to `off`
+  (or delete it); the next sweep judges every head again.
+- **merge-rule** adds the reason `stale: tested base <n.n> h old (max <N> h)` (or `stale: tested base age unreadable`). The age is
+  worded up to the hour, and past 72 h down to the day, because merge-rule posts a status again whenever its words change. A head
+  that passed while fresh turns stale at the next sweep after it crosses the bound, not at the minute it does.
+- **arm-check** refuses on its own reading, so it never arms (or merges) a head that has aged past the bound since merge-rule last
+  judged it. When staleness is the ONLY refusal (nothing else refused, or merge-rule's failure says the stale reason and nothing
+  more) it prints one line in place of its usual ones:
+  `arm: no reason=stale head=<40 hex> base=<40 hex|unknown> age-hours=<n.n> run=<id>`. `base` is the newest commit of main at or
+  before the run's creation, when it is among main's last 100. Beside any other refusal, and when the age is unreadable, the
+  ordinary `arm: no reason=...` lines are printed, with `freshness stale: ...` among them.
+- **Refreshing a stale pull request by hand**, until the automatic refresh lands: close and reopen it (one at a time, at most two
+  in flight) so CI runs on a new merge with current main, then re-arm with `gh pr merge --auto --squash --match-head-commit <head>`.
+  A re-run does not help: it tests the old merge commit again. Never close and reopen a pull request another open one is based on.
 Neither freshness nor CI/review carry-over releases a held phase or admits a PR.
 Changes to `merge-rule.yml` are themselves ENTIRE-review changes. The existing
 merge rule and its other gates remain in force; this table does not change the
