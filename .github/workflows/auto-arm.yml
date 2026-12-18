@@ -81,6 +81,8 @@ jobs:
           # The one definition of "on", the expression the group above and merge-rule.yml's head lock use, handed over as on or
           # off: expressions compare ignoring case and the script's test doesn't, so `ON` brought head locks back while this armed.
           MERGE_STEP: ${{ vars.MERGE_STEP == 'on' && 'on' || 'off' }}
+          FRESHNESS_RULE: ${{ vars.FRESHNESS_RULE }}
+          FRESHNESS_MAX_AGE_HOURS: ${{ vars.FRESHNESS_MAX_AGE_HOURS }}
         run: |
           set -euo pipefail
           owner=${GITHUB_REPOSITORY%/*} name=${GITHUB_REPOSITORY#*/}
