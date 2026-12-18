@@ -120,9 +120,18 @@ public sealed class FeedbackSender(IFeedbackUplink uplink, FeedbackRecipient? re
             using var doc = JsonDocument.Parse(text);
             // An S1 bundle is always an object; anything else could hide a screenshotPng the redactor skips.
             if (doc.RootElement.ValueKind != JsonValueKind.Object) { return true; }
-            if (doc.RootElement.EnumerateObject().Any(p => p.Name.Equals("recovery", StringComparison.OrdinalIgnoreCase))
-                && !RecoveryFeedback.IsAllowed(doc.RootElement)) { return true; }
+            var recovery = doc.RootElement.EnumerateObject().Any(p => p.Name.Equals("recovery", StringComparison.OrdinalIgnoreCase));
+            if (recovery && !RecoveryFeedback.IsAllowed(doc.RootElement)) { return true; }
             var scanned = WithoutStructuralIdAndRealScreenshot(doc.RootElement, text, bundleId);
+            // #5847: an allowed crash report's Frames are our own method names, held to an identifier grammar
+            // (CrashFrames.IsAllowed), so GetToken or ReadPassword is a name and not a field. Each is still checked for a
+            // credential-shaped value; everything else in the report goes through every scan below.
+            if (recovery)
+            {
+                if (doc.RootElement.GetProperty("recovery").TryGetProperty("Frames", out var frames)
+                    && frames.EnumerateArray().Any(f => FeedbackRedactor.NameHoldsSecret(f.GetString()!))) { return true; }
+                scanned = WithoutFrames(scanned);
+            }
             using var scannedDoc = JsonDocument.Parse(scanned);
             if (HasSensitiveJoinedClasses(scannedDoc.RootElement)) { return true; }
             if (HasSensitiveText(scannedDoc.RootElement)) { return true; }
@@ -162,6 +171,13 @@ public sealed class FeedbackSender(IFeedbackUplink uplink, FeedbackRecipient? re
             }
         }
         return false;
+    }
+
+    static string WithoutFrames(string bundle)
+    {
+        var node = System.Text.Json.Nodes.JsonNode.Parse(bundle)!.AsObject();
+        node["recovery"]!.AsObject().Remove("Frames");
+        return node.ToJsonString();
     }
 
     static bool HasSensitiveText(JsonElement element)
