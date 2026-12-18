@@ -30,7 +30,15 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     (string Exe, IReadOnlyList<ResumeEntry> Entries)? scanned;
     long nextScan, publishedScan;
     bool scanning, again;
+    Task scanTask = Task.CompletedTask;
+    string? scanningAgency;
+    readonly bool bounded = runner is SessionScanCommandRunner;
+    // After a failed scan: when the runner's backoff ends and the held list should be scanned again.
+    (string Exe, DateTimeOffset At)? retry;
     long? backgroundEnded;
+    // Ends a background scan's RescanGap wait early when a foreground ask joins it; while one waits there is no gap.
+    TaskCompletionSource? hurry;
+    int waiting;
     // An Agency from before --limit, which is then listed in full.
     string? unlimited;
     (string Exe, DateTimeOffset At, IReadOnlyList<string>? Names)? profiles;
@@ -68,16 +76,32 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     // worked, and then the next ask scans again. Which of these are running is the caller's to check.
     public async Task<IReadOnlyList<ResumeEntry>> SessionsAsync(string agency, CancellationToken ct = default)
     {
+        Task shared;
         await sessionsGate.WaitAsync(ct);
         try
         {
-            if (asked is { } a && a.Exe == agency && time.GetUtcNow() - a.At < TimeSpan.FromMinutes(1) && Held(agency) is { } kept) { return kept; }
-            await ScanAsync(agency, ct);
+            lock (scanLock) { if (asked is { } a && a.Exe == agency && time.GetUtcNow() - a.At < TimeSpan.FromMinutes(1) && Held(agency) is { } kept) { return kept; } }
+            // Only the bounded runner joins the shared scan; a plain runner scans in the foreground as before.
+            if (!bounded) { await ScanAsync(agency, ct); return Answer(agency); }
+            lock (scanLock) { waiting++; }
+            shared = StartScan(agency, refresh: false, foreground: true);
+        }
+        finally { sessionsGate.Release(); }
+        // The gate is not held while waiting, so each caller waits its own 4 s, not the queue's.
+        try { await shared.WaitAsync(TimeSpan.FromSeconds(4), time, ct); }
+        catch (TimeoutException) { log("launch.options: foreground sessions wait reached 4000 ms; scan continues in background"); }
+        finally { lock (scanLock) { waiting--; } }
+        return Answer(agency);
+    }
+
+    IReadOnlyList<ResumeEntry> Answer(string agency)
+    {
+        lock (scanLock)
+        {
             if (Held(agency) is not { } entries) { return []; }
             asked = (agency, time.GetUtcNow());
             return entries;
         }
-        finally { sessionsGate.Release(); }
     }
 
     // A list that is only Agency's newest SessionLimit (it printed a next cursor), with the ids that page listed as not
@@ -101,55 +125,83 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     {
         lock (scanLock)
         {
-            if (scanned is { } s && s.Exe == agency) { return (s.Entries, true); }
+            if (scanned is { } s && s.Exe == agency)
+            {
+                // A refresh skipped during a failure backoff is retried once the backoff ends.
+                if (scanning || retry is not { } r || r.Exe != agency || time.GetUtcNow() < r.At) { return (s.Entries, true); }
+                retry = null;
+            }
             // A scan already running is the answer to this ask; queuing another would double the work.
-            if (scanning) { return ([], false); }
+            else if (scanning) { return ([], false); }
         }
-        Refresh(agency);
-        return ([], false);
+        _ = StartScan(agency, refresh: false);
+        return Held(agency) is { } held ? (held, true) : ([], false);
     }
 
     // Scans again in the background, for a data event (the host starting, a session ending or
     // registering), not a clock. One scan at a time; an event during one asks for another after.
-    public void Refresh(string agency)
+    public void Refresh(string agency) => _ = StartScan(agency, refresh: true);
+
+    Task StartScan(string agency, bool refresh, bool foreground = false)
     {
         lock (scanLock)
         {
-            if (scanning) { again = true; return; }
+            if (scanning && scanningAgency != agency) { return AfterScanAsync(scanTask); }
+            if (scanning)
+            {
+                if (refresh) { again = true; }
+                // RescanGap spaces background scans only; an ask waiting on the list ends the gap.
+                if (foreground) { hurry?.TrySetResult(); }
+                return scanTask;
+            }
             scanning = true;
+            scanningAgency = agency;
+            return scanTask = Task.Run(Run);
         }
-        _ = Task.Run(async () =>
+        async Task AfterScanAsync(Task prior) { await prior; await StartScan(agency, refresh, foreground); }
+        async Task Run()
         {
             while (true)
             {
+                var ran = true;
                 try
                 {
-                    long? ended;
-                    lock (scanLock) { ended = backgroundEnded; }
-                    if (ended is { } at && RescanGap - time.GetElapsedTime(at) is var left && left > TimeSpan.Zero) { await Task.Delay(left, time); }
-                    await ScanAsync(agency, CancellationToken.None);
+                    Task? gap = null;
+                    lock (scanLock)
+                    {
+                        if (waiting == 0 && backgroundEnded is { } at && RescanGap - time.GetElapsedTime(at) is var left && left > TimeSpan.Zero)
+                        {
+                            hurry = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                            gap = Task.WhenAny(Task.Delay(left, time), hurry.Task);
+                        }
+                    }
+                    if (gap is not null) { await gap; lock (scanLock) { hurry = null; } }
+                    ran = await ScanAsync(agency, CancellationToken.None);
                 }
                 catch (Exception e) { log($"launch.options: sessions scan failed: {e.GetType().Name}"); }
                 lock (scanLock)
                 {
-                    backgroundEnded = time.GetTimestamp();
+                    // A scan the runner skipped (its backoff, another in flight) did not make Agency rebuild.
+                    if (ran) { backgroundEnded = time.GetTimestamp(); }
                     if (again) { again = false; continue; }
                     scanning = false;
                     return;
                 }
             }
-        });
+        }
     }
 
     // Both scan paths publish here: a slower earlier scan must not resurrect dropped sessions.
     // Failed scans keep the last good list. Counts and milliseconds only in the log.
-    async Task ScanAsync(string agency, CancellationToken ct)
+    // True when Agency was actually run.
+    async Task<bool> ScanAsync(string agency, CancellationToken ct)
     {
         var scan = Interlocked.Increment(ref nextScan);
         var started = time.GetTimestamp();
         bool limited;
         lock (scanLock) { limited = unlimited != agency; }
         var r = await runner.RunAsync(agency, limited ? Limited : Full, ScanTimeout, ct);
+        var ran = r.Ran;
         // A usage error (exit 2) is how an Agency that has no --limit refuses it. The full list gets only what is
         // left of the one 20 s budget, so a slow refusal cannot stretch a scan a resume waits for past the cap.
         if (limited && r.Ran && !r.TimedOut && r.ExitCode == 2)
@@ -179,6 +231,8 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
                 }
             }
         }
+        lock (scanLock) { var now = time.GetUtcNow(); retry = entries is not null ? null : retry is { } p && p.Exe == agency && now < p.At ? retry : (agency, now + SessionScanCommandRunner.Backoff); }
+        return ran;
     }
 
     // A "Profiles:" heading, then one indented name a line; anything with a colon is not a name
