@@ -885,10 +885,13 @@ static partial class MergeRuleCommand
     const int FreshnessLookback = 100;
 
     /// <summary>FRESHNESS_RULE: "shadow" logs the freshness line; "on" (enforcement, slice 2) logs it too. Default off.</summary>
-    internal static bool FreshnessOn(string? value) => value is "shadow" or "on";
+    internal static bool FreshnessOn(string? value) => FreshnessValue(value) is "shadow" or "on";
 
     /// <summary>FRESHNESS_RULE is "on": the tested base's age is judged, in merge-rule and in arm-check (owner, Dec 17).</summary>
-    internal static bool FreshnessEnforced(string? value) => value is "on";
+    internal static bool FreshnessEnforced(string? value) => FreshnessValue(value) is "on";
+
+    // Case and surrounding spaces don't matter: a repository variable typed "On" must not leave the rule off without a word.
+    static string? FreshnessValue(string? value) => value?.Trim().ToLowerInvariant();
 
     /// <summary>
     /// Enforced freshness: why this pull request's tested base is refused, or null. Older than the bound refuses; an age that can't be

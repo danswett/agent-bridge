@@ -1365,7 +1365,10 @@ public partial class MergeRuleTests
             Assert.Contains("stale: tested base 30.0 h old (max 24 h)", Judge(GraphQLPullRequest(Head, labels: ["fixes-main"], extraSuites: [Ci(29.5)])), StringComparison.Ordinal);
             Assert.Contains("    reason: stale: tested base age unreadable", Judge(GraphQLPullRequest(Head)), StringComparison.Ordinal);
             Assert.DoesNotContain("stale:", Judge(GraphQLPullRequest(Head, extraSuites: [Ci(29.5)]), maxAge: "48"), StringComparison.Ordinal);
-            foreach (var rule in new string?[] { null, "off", "shadow", "ON" })
+            // A mistyped switch must not turn the rule off without a word (review, Dec 18): case and spaces don't matter.
+            foreach (var rule in new[] { "ON", " on ", "On" })
+                Assert.Contains("stale: tested base 30.0 h old (max 24 h)", Judge(GraphQLPullRequest(Head, extraSuites: [Ci(29.5)]), rule), StringComparison.Ordinal);
+            foreach (var rule in new string?[] { null, "", "off", "OFF", "shadow", "Shadow ", "yes" })
                 Assert.Equal(Verdict(fresh), Verdict(Judge(GraphQLPullRequest(Head, extraSuites: [Ci(29.5)]), rule)));
         }
         finally
