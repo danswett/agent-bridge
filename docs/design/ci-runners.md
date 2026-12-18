@@ -185,6 +185,19 @@ two or three concurrent pull requests fill the pool, so list the shards that gai
 hosted. Unset or empty is the kill switch: `runner-pool` runs and admits from inventory as above. `quality-gate` accepts the
 skipped `runner-pool`, as on a static main push.
 
+**Light lane for pull requests (`AB_CI_PR_LIGHT`, Dec 17).** Every pull request's `plan`, `product-complete` and
+`quality-gate` run hosted, so a full hosted queue holds the whole run while the self-hosted pools sit idle. With the repository
+variable `AB_CI_PR_LIGHT=true` (and `AB_CI_SELF_HOSTED=true`), a same-repository pull request runs those three jobs on
+`[self-hosted, windows, x64, ab-ci-pr-light]`, a lane reserved on the pull-request machines. They check out and build
+pull-request code, so they never go to `ab-ci-main`, `ab-ci-release` or `ab-ci-linux` (the pull-request arm comes first in each
+`runs-on`, whatever `plan` read about a release); fork pull requests stay hosted. The lane's runners carry only the label
+`ab-ci-pr-light` (no `ab-ci`, no `ab-ci-pr`), so no shard, smoke job or `runner-pool` inventory admission takes them, and they
+need what an `ab-ci-pr` runner has (Git for Windows, `gh`, .NET, PowerShell, `AGENT_BRIDGE_NUGET_SOURCE`). The three jobs hold
+read-only tokens and no secret (CiRunnerRoutingTests pins it, and that no job naming a secret can self-host); `runner-pool` and
+its App key stay hosted (see `AB_CI_PR_STATIC_SHARDS` above). Their steps follow the reused-machine rules above; their bash
+steps get Git's bash first. Kill rule: `plan`'s summary names the light runner and how long the run waited for it; over 10
+minutes it warns, and the CI lane or the Chief sets `AB_CI_PR_LIGHT` to anything but `true`. Unset is today's routing; set it
+only once the `ab-ci-pr-light` runners are online.
 **Burst spill (`AB_CI_MAIN_SPILL_AHEAD`, Dec 15).** A main push puts `plan`, its listed shards and `product-complete` on
 `ab-ci-main`, and GitHub hands a pool's queued jobs out in no promised order. In a merge burst every run's jobs
 interleave and none finishes: on Dec 15, 17 merges in two minutes put about 85 jobs on six runners, and the oldest

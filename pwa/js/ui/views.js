@@ -979,7 +979,7 @@ export class SessionListView {
     const { key, from } = this.#grab;
     this.#grab = null;
     if (!drop && from) {
-      if (from.next) { this.order.place(key, from.next, false); } else if (from.prev) { this.order.place(key, from.prev, true); }
+      if (from.next) { this.order.place(key, from.next, false, { join: false }); } else if (from.prev) { this.order.place(key, from.prev, true, { join: false }); }
     }
     // The redraw the grab held off and this one are the same.
     this.#held = false;
