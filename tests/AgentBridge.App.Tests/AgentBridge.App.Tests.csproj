@@ -47,6 +47,7 @@
     <None Include="..\fixtures\order-merge.json" Link="fixtures\order-merge.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\docs\protocol\vectors\order-records.json" Link="fixtures\order-records.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\docs\protocol\vectors\account-key.json" Link="fixtures\account-key.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\fixtures\account-keyring-p1.json" Link="fixtures\account-keyring-p1.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>
