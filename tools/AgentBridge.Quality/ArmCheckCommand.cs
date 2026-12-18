@@ -105,6 +105,27 @@ static class ArmCheckCommand
             }
             if (warning.Length > 0)
                 output.WriteLine($"warning: {warning}");
+            // Freshness enforced (FRESHNESS_RULE=on; owner, Dec 17), as merge-rule judges it: a stale tested base never arms, and
+            // an unreadable age refuses like any other reason. Staleness ALONE (nothing else refused, or only merge-rule's own
+            // failure whose whole description is the stale reason) prints one line instead, the line a refresh acts on.
+            string? staleOnly = null;
+            if (MergeRuleCommand.FreshnessEnforced(variable("FRESHNESS_RULE")))
+            {
+                var unreadable = "freshness stale: tested base age unreadable";
+                try
+                {
+                    var facts = MergeRuleCommand.ParseFacts(root, config);
+                    var now = DateTimeOffset.UtcNow;
+                    if (facts.BaseRef != config.Base || MergeRuleCommand.Stale(facts, now, MergeRuleCommand.FreshnessMaxAge(variable("FRESHNESS_MAX_AGE_HOURS"))) is not { } stale) { }
+                    else if (facts.TestedAt is { } at && (no.Count == 0 || no.Count == 1 && StaleVerdict(config, facts, no[0])))
+                        staleOnly = string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                            $"arm: no reason=stale head={head} base={TestedBase(repository, at)} age-hours={(now - at).TotalHours:0.0} run={facts.TestedRunId}");
+                    else
+                        no.Add(facts.TestedAt is null ? unreadable : $"freshness {stale}");
+                }
+                catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or JsonException) { no.Add(unreadable); }
+            }
+            var yes = no.Count == 0 && staleOnly is null;
             // Freshness shadow (#8304 D3), only with FRESHNESS_RULE=shadow: logged beside the answer, never part of it; commits behind needs main's history, which arm-check doesn't read.
             if (MergeRuleCommand.FreshnessOn(variable("FRESHNESS_RULE")))
             {
@@ -112,17 +133,22 @@ static class ArmCheckCommand
                 {
                     var facts = MergeRuleCommand.ParseFacts(root, config);
                     var maxAge = MergeRuleCommand.FreshnessMaxAge(variable("FRESHNESS_MAX_AGE_HOURS"));
-                    output.WriteLine(MergeRuleCommand.FreshnessLine(facts, $"arm={(no.Count == 0 ? "yes" : "no")}", DateTimeOffset.UtcNow, maxAge, () => null));
+                    output.WriteLine(MergeRuleCommand.FreshnessLine(facts, $"arm={(yes ? "yes" : "no")}", DateTimeOffset.UtcNow, maxAge, () => null));
                 }
                 catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or JsonException)
                 {
-                    output.WriteLine($"freshness (shadow): head={(head.Length > 0 ? head : "unknown")} arm={(no.Count == 0 ? "yes" : "no")} unreadable");
+                    output.WriteLine($"freshness (shadow): head={(head.Length > 0 ? head : "unknown")} arm={(yes ? "yes" : "no")} unreadable");
                 }
             }
-            if (no.Count == 0)
+            if (yes)
             {
                 output.WriteLine($"arm: yes head={head}");
                 return 0;
+            }
+            if (staleOnly is not null)
+            {
+                output.WriteLine(staleOnly);
+                return 1;
             }
             foreach (var reason in no)
                 output.WriteLine($"arm: no reason={MergeRule.Printable(reason)}");
@@ -142,6 +168,24 @@ static class ArmCheckCommand
         && checkpoint.GetProperty("state").GetString() is "PENDING" or "SUCCESS"
         && checkpoint.GetProperty("description").GetString() is { } generation && Regex.IsMatch(generation, @"\A[0-9a-f]{64}\z")
             ? generation[..16] : null;
+
+    // Merge-rule's own refusal is the only one, and all it says is the stale reason (its description capitalised, nothing joined to it).
+    static bool StaleVerdict(MergeRuleConfig config, PullRequestFacts pr, string refusal) =>
+        refusal.StartsWith($"{MergeRule.StatusContext} {MergeRule.StatusContext} is not success", StringComparison.Ordinal)
+        && pr.Statuses.Where(s => s.Context == MergeRule.StatusContext && s.Creator == config.StatusPoster).OrderByDescending(s => s.CreatedAt).FirstOrDefault()
+            is { State: "failure", Description: { } said } && Regex.IsMatch(said, @"\AStale: tested base \d+\.\d h old \(max \d+(\.\d+)? h\)\z");
+
+    // The newest commit of main at or before the tested run's creation, if the snapshot's history of main reaches that far back.
+    static string TestedBase(JsonElement repository, DateTimeOffset testedAt)
+    {
+        try
+        {
+            return repository.GetProperty("main").GetProperty("target").GetProperty("history").GetProperty("nodes").EnumerateArray()
+                .Select(c => (Oid: c.GetProperty("oid").GetString() ?? "", At: c.GetProperty("committedDate").GetDateTimeOffset()))
+                .Where(c => c.At <= testedAt && Regex.IsMatch(c.Oid, @"\A[0-9a-f]{40}\z")).OrderByDescending(c => c.At).Select(c => c.Oid).FirstOrDefault() ?? "unknown";
+        }
+        catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { return "unknown"; }
+    }
 
     static List<string> Judge(MergeRuleConfig config, (string Context, long App)[] required, JsonElement json, string? generation, out string head, out string warning)
     {
