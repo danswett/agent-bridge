@@ -331,14 +331,16 @@ public actor RelayBridge {
         pending.timeout.cancel(); pending.continuation.resume(with: result)
     }
 
-    /// relay.js recordResult: a non-base64 body is `bad-response` (RelayClient.cs: no body); a wrong type or request is ignored.
+    /// relay.js recordResult: a non-base64 body, or one over 64 KiB decoded (devices.md), is `bad-response`
+    /// (RelayClient.cs: no body); a wrong type or request is ignored.
     private func receiveRecord(_ text: String) throws {
         var reader = JSONReader(units: Array(text.utf16))
         guard let json = try? reader.document(), let pairs = json.pairs, pairs.filter({ $0.0 == "t" }).count == 1,
               let type = json["t"]?.text, type == "records.get-result" || text.utf8.count <= 4096,
               let request = json["request"]?.whole else { throw RelayError.invalidMessage }
         guard recordRequests[request]?.type == type else { return }
-        let body = json["body"]?.text, data = body.flatMap { Data(base64Encoded: $0) }
+        let body = json["body"]?.text,
+            data = body.flatMap { Data(base64Encoded: $0) }.flatMap { $0.count <= Self.maximumRecordBody ? $0 : nil }
         endRecord(request, .success(body != nil && data == nil ? AccountRecordResult(error: "bad-response", version: 0, body: nil)
                 : AccountRecordResult(error: json["error"]?.text, version: json["version"]?.whole ?? 0, body: data)))
     }

@@ -15,7 +15,7 @@ private actor ControlRelay: RelaySocket {
     /// Record requests as sent, and the records a compare-and-swap keeps by kind/id.
     private(set) var texts: [String] = []
     private var records: [String: (version: Int64, body: Data)] = [:]
-    private var corruptBodies = false
+    private var bodyOverride: String?
     private(set) var closed = false
     private let ephemeral = NoiseKeyPair()
     private var clientPublicKey = Data()
@@ -87,14 +87,14 @@ private actor ControlRelay: RelaySocket {
         self.behavior = behavior
     }
 
-    func setCorruptBodies() { corruptBodies = true }
+    func setBodies(_ text: String) { bodyOverride = text }
 
     /// Written with `t` first, as the relay does, so a large get-result is read by its first bytes.
     private func pushRecord(_ control: JSONValue, type: String) throws {
         let key = control["kind"]!.string! + "/" + control["id"]!.string!, current = records[key]
         var fields = ""
         if control["t"] == .string("records.get") {
-            fields = current.map { ",\"version\":\($0.version),\"body\":\"\(corruptBodies ? "!" : $0.body.base64EncodedString())\"" } ?? ",\"error\":\"not-found\""
+            fields = current.map { ",\"version\":\($0.version),\"body\":\"\(bodyOverride ?? $0.body.base64EncodedString())\"" } ?? ",\"error\":\"not-found\""
         } else if Int64(control["expectedVersion"]!.number!) != current?.version ?? 0 {
             fields = ",\"error\":\"conflict\",\"version\":\(current?.version ?? 0)"
         } else {
@@ -304,8 +304,11 @@ private let fullSeats = JSONValue.array((0 ..< 64).map { (index: Int) -> JSONVal
     #expect(try await relay.recordGet(kind: "keywrap", id: "a").body == body)
     await #expect(throws: RelayError.invalidMessage) { try await relay.recordPut(kind: "keywrap", id: "a", expectedVersion: 1, body: body + Data([0])) }
     #expect(await socket.texts.count == 5)
-    await socket.setCorruptBodies()
-    #expect(try await relay.recordGet(kind: "keywrap", id: "a") == AccountRecordResult(error: "bad-response", version: 0, body: nil))
+    // A body that is not base64, or decodes past 64 KiB (devices.md), is bad-response, as no body.
+    for text in ["!", (body + Data([0])).base64EncodedString()] {
+        await socket.setBodies(text)
+        #expect(try await relay.recordGet(kind: "keywrap", id: "a") == AccountRecordResult(error: "bad-response", version: 0, body: nil))
+    }
     #expect(await socket.closed == false)
     withExtendedLifetime(events) {}
     await relay.disconnect()
