@@ -31,7 +31,9 @@ public sealed partial class HostManager
 
     // The host's answer to a caller it does not take for its app (CallerGuard: "<image> (pid N), which is not the <app>
     // beside this host"). The protocol has no code for it, and the hosts that say it are already released, so it is told
-    // by those words. A stop refused for anything else (a delivery under way, say) is never handed over.
+    // by those words. A stop refused for anything else (a delivery under way, say) is never handed over. The first op
+    // such a host refuses in a stop is the usage-probe hold (host.probes.hold), before any marker is written or host.stop
+    // is sent; host.stop is refused the same way when no hold is asked for.
     internal static bool RefusedTheCaller(string message) =>
         message.Contains("which is not the ", StringComparison.Ordinal) && message.Contains(" beside this host", StringComparison.Ordinal);
 
@@ -50,11 +52,6 @@ public sealed partial class HostManager
         }
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or HostBusyException) { return null; }
     }
-
-    // The release of the host that answers on this profile's pipe, when it is older than the app's; null otherwise,
-    // or when no host answers. Its status is a read any caller may make, so an old host gives it to the slot's app.
-    public async Task<string?> OlderHostAsync(string? app = null, CancellationToken ct = default) =>
-        OperatingSystem.IsWindows() && await AnsweringAsync(ct) is { } status && Older(status.Version, app ?? AppRelease()) ? status.Version : null;
 
     // What the program file of a running host says its release is; null when it cannot be read. A test says it.
     public Func<string, string?> FileRelease { get; set; } = path => File.Exists(path) ? FileVersionInfo.GetVersionInfo(path).ProductVersion : null;

@@ -17,7 +17,7 @@ public sealed partial class HostManagerTests
 
     // An installation with slots on whose app runs from the active slot (0.1.15178), and a host on 0.1.14857 still running from
     // current, started by this profile's sign-in task, that refuses the app's stop as an old host does.
-    HostManager SlotInstall(string? appImage = null, Func<int, string?>? imageOf = null, string hostVersion = "0.1.14857", string refusal = CallerRefusal, string? hostFile = "")
+    HostManager SlotInstall(string? appImage = null, Func<int, string?>? imageOf = null, string hostVersion = "0.1.14857", string refusal = CallerRefusal, string? hostFile = "", bool refusesHold = false)
     {
         var root = Path.Combine(app, "install");
         var slot = Path.Combine(root, "slots", "0.1.15178-" + new string('a', 64));
@@ -50,6 +50,8 @@ public sealed partial class HostManagerTests
         m.SetStartAtSignIn(true);
         host.Status = FakeHost.StatusOf() with { Version = hostVersion, ProcessId = OldHostPid };
         host.On(HostOps.Stop, _ => throw new InvalidOperationException(refusal));
+        // What a real old host refuses first in a stop: the usage-probe hold, with the same words, before host.stop is sent.
+        if (refusesHold) { host.On(HostOps.ProbeHold, _ => throw new InvalidOperationException(refusal)); }
         host.Start();
         processes.Alive.Add(OldHostPid);
         // Ending the task ends the launcher and the host in its job; running it starts the host from the active slot.
@@ -63,23 +65,29 @@ public sealed partial class HostManagerTests
         return m;
     }
 
-    [Fact]
+    // Whichever op the host refuses first: the probe hold, as a real one does (no marker written, host.stop never sent),
+    // or host.stop itself.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     [Trait("Category", "Network")]
-    public async Task An_older_host_that_refuses_the_new_slots_app_is_moved_through_its_sign_in_task_and_keepers_stay()
+    public async Task An_older_host_that_refuses_the_new_slots_app_is_moved_through_its_sign_in_task_and_keepers_stay(bool refusesHold)
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var m = SlotInstall();
+        var m = SlotInstall(refusesHold: refusesHold);
+        var marked = false;
+        tasks.OnStop += () => marked = File.Exists(Path.Combine(host.Folder, "test", HostLauncherContract.StopMarker));
 
-        Assert.Equal("0.1.14857", await m.OlderHostAsync());
         await m.RestartAsync();
 
         Assert.Equal([m.TaskName], tasks.Ended);
         Assert.Equal([m.TaskName], tasks.Ran);
-        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Equal(refusesHold ? 0 : 1, host.Sent(HostOps.Stop).Count);
+        Assert.Single(host.Sent(HostOps.ProbeHold));
+        Assert.False(marked);
         // Nothing is ended but the task, and nothing started but by it.
         Assert.Empty(processes.Killed);
         Assert.Empty(processes.Started);
-        Assert.Null(await m.OlderHostAsync());
         Assert.Contains(handoverLog, l => l.Contains("refused this app", StringComparison.Ordinal));
         Assert.Contains(handoverLog, l => l.Contains("the host is back on 0.1.15178 (pid 5000, from 0.1.15178-", StringComparison.Ordinal)
             && l.Contains("session keepers: 2 before, 2 after, 2 the same", StringComparison.Ordinal));
