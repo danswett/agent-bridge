@@ -253,4 +253,78 @@ Check 'command deadlines clean descendants even after the command root exits' {
     }
 }
 
+Check 'the update lab harness parses, bounds every wait and reports only fixed codes' {
+    $path = Join-Path $PSScriptRoot 'update-lab.ps1'
+    $errors = $null
+    $null = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
+    Assert (-not $errors) "update-lab.ps1 does not parse: $($errors | Select-Object -First 1)"
+    $harness = Get-Content $path -Raw
+    Assert ($harness -notmatch '\.WaitForExit\(\)|Start-Process[^\r\n]*-Wait\b|Wait-Process|while \(\$true\)') 'a wait with no bound'
+    Assert ($harness -notmatch "throw '(?!lab:[a-z0-9-]+'|acceptance relay was not empty and healthy')") 'a failure that is not a fixed code'
+    Assert ($harness -notmatch 'Copy-Item') 'the harness must not copy the product''s logs into what is uploaded'
+    Assert ($harness -notmatch '(?<!@)\(Get-LabProcess[^)]*\)\.Count') 'a count of what may be one process or none: strict mode refuses it'
+    Assert ($harness -match '\[ValidateRange\(1, 60\)\]\[int\]\$WaitMinutes = 20') 'the wait for an update is not bounded at 20 minutes by default'
+}
+
+Check 'the update lab harness looks where the product keeps its feed override, versions and logon task' {
+    $harness = Get-Content (Join-Path $PSScriptRoot 'update-lab.ps1') -Raw
+    $src = [IO.Path]::Combine($PSScriptRoot, '..', '..', 'src')
+    Assert ((Get-Content ([IO.Path]::Combine($src, 'AgentBridge.App', 'Platform.cs')) -Raw) -match 'Path\.Combine\(Paths\.AppData, "feed\.txt"\)') 'the app reads its feed override from somewhere else'
+    Assert ((Get-Content ([IO.Path]::Combine($src, 'AgentBridge.Host', 'HostUpdates.cs')) -Raw) -match 'Path\.Combine\(AppFolder, "feed\.txt"\)') 'the host reads its feed override from somewhere else'
+    Assert ($harness -match "Set-Content \(Join-Path \`$dataRoot 'app' 'feed\.txt'\)") 'the harness does not write the feed override beside the app''s data'
+    Assert ((Get-Content ([IO.Path]::Combine($src, 'AgentBridge.Transport', 'ProfileFolders.cs')) -Raw) -match 'SpecialFolder\.LocalApplicationData\), "AgentBridge"\)') 'the product keeps its data somewhere else'
+    Assert ($harness -match "\`$dataRoot = Join-Path \`$env:LOCALAPPDATA 'AgentBridge'") 'the harness looks for the product''s data somewhere else'
+    Assert ($harness -match "Get-ScheduledTask -TaskName 'AgentBridgeHost_\*' -ErrorAction Stop") 'uninstall does not look for the host task, failing closed'
+}
+
+Check 'an update lab stage records its phase, ends cleanly on failure and skips setup after a failed phase' {
+    $out = Join-Path ([IO.Path]::GetTempPath()) "update-lab-test-$([guid]::NewGuid().ToString('N'))"
+    try {
+        foreach ($attempt in 1, 2) {
+            pwsh -NoProfile -File (Join-Path $PSScriptRoot 'update-lab.ps1') -Stage pack -Arch arm64 -Out $out *> $null
+            Assert ($LASTEXITCODE -eq 0) 'a stage that failed must still end cleanly: only the run stage gives the verdict'
+        }
+        $run = Get-Content (Join-Path $out 'run.json') -Raw | ConvertFrom-Json
+        $said = @($run.setup | ForEach-Object { "$($_.name) $($_.outcome) $($_.detail)".Trim() }) -join '; '
+        Assert ($said -eq 'pack fail no-candidate; pack not-run') "unexpected run record: $said"
+        Assert ($run.arch -eq 'arm64' -and @($run.updates).Count -eq 0 -and @($run.after).Count -eq 0) 'the run record is not the one the judge reads'
+    }
+    finally { Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Check 'the update lab harness reads a version from the running process''s own folder, and never from one older than the offer' {
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'update-lab.ps1'), [ref]$null, [ref]$null)
+    foreach ($f in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-LabProcess', 'Read-LabVersion', 'Wait-Lab' }, $false)) {
+        . ([scriptblock]::Create($f.Extent.Text))
+    }
+    # A stand-in under its own name, so nothing here can be taken for the product.
+    $installDir = Join-Path ([IO.Path]::GetTempPath()) "update-lab-test-$([guid]::NewGuid().ToString('N'))"
+    $folder = Join-Path $installDir 'current'
+    $null = New-Item -ItemType Directory $folder
+    $image = Join-Path $folder $(if ($IsWindows) { 'lab-standin.exe' } else { 'lab-standin' })
+    Copy-Item $(if ($IsWindows) { Join-Path $env:SystemRoot 'System32\ping.exe' } else { (Get-Command sleep -CommandType Application | Select-Object -First 1).Source }) $image
+    Set-Content (Join-Path $folder 'sq.version') '<package><metadata><version>1.2.3</version></metadata></package>'
+    $before = (Get-Date).ToUniversalTime().AddSeconds(-1)
+    $process = if ($IsWindows) { Start-Process $image -ArgumentList '-n', '60', '127.0.0.1' -PassThru -WindowStyle Hidden } else { Start-Process $image -ArgumentList '60' -PassThru }
+    try {
+        Assert (Wait-Lab 20 { @(Get-LabProcess 'lab-standin').Count -eq 1 }) 'the stand-in was not found under the installation'
+        Assert ((Read-LabVersion 'lab-standin' $before '1.0.0') -eq '1.2.3') 'the version of the folder the process runs from was not read'
+        Assert ((Read-LabVersion 'lab-standin' (Get-Date).ToUniversalTime().AddMinutes(1) '1.0.0') -eq '1.0.0') 'a process older than the offer was taken to run what was offered'
+        Remove-Item (Join-Path $folder 'sq.version')
+        Assert ((Read-LabVersion 'lab-standin' $before '1.0.0') -eq '') 'a folder that names no version was given one'
+        Assert ((Read-LabVersion 'lab-standin-absent' $before '1.0.0') -eq '') 'a process that does not run was given a version'
+        $elsewhere = $installDir; $installDir = Join-Path $elsewhere 'other'
+        Assert (@(Get-LabProcess 'lab-standin').Count -eq 0) 'a process outside the installation was counted'
+        $installDir = $elsewhere
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        Assert (-not (Wait-Lab 1 { throw 'cannot look' } 6>$null)) 'a look that fails must be a no'
+        Assert ($clock.Elapsed.TotalSeconds -lt 10) 'a wait outlasted its bound'
+    }
+    finally {
+        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+        $null = $process.WaitForExit(10000)
+        Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 exit ($failures ? 1 : 0)
