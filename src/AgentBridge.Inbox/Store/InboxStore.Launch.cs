@@ -169,12 +169,14 @@ public sealed partial class InboxStore
     // An app update's stop: every given keeper still registered to its named session is suspended in one transaction, or none is. Busy: the
     // first of those sessions with a turn in flight (a live dispatch claim, or an operation admitted to its runtime and not yet processed);
     // the update then waits. Once suspended no claim is made for the session (Transition), so no turn starts before its keeper ends.
-    public (string? Busy, IReadOnlyList<Guid> Suspended) SuspendAll(IReadOnlyCollection<(Guid Request, string Keeper)> keepers) => Progress(() =>
+    // overTurns (owner, Dec 18: an update goes over a running turn): a turn in flight holds nothing back. Its receipt is left exactly as it
+    // is, for the resumed keeper to reconcile; it is never settled or sent again here.
+    public (string? Busy, IReadOnlyList<Guid> Suspended) SuspendAll(IReadOnlyCollection<(Guid Request, string Keeper)> keepers, bool overTurns = false) => Progress(() =>
     {
         using var t = Begin();
         var named = keepers.Select(k => Launch(k.Request) is { Registered: true, Session: { } session } row && row.Keeper == k.Keeper
             ? (k.Request, k.Keeper, session) : default).Where(k => k.session is not null).ToList();
-        if (named.FirstOrDefault(k => InFlight(k.session)) is { session: { } busy }) { return (busy, (IReadOnlyList<Guid>)[]); }
+        if (!overTurns && named.FirstOrDefault(k => InFlight(k.session)) is { session: { } busy }) { return (busy, (IReadOnlyList<Guid>)[]); }
         foreach (var (request, keeper, session) in named)
         {
             Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", request, $"{LaunchRow.SuspendedMark} {session}", Guid.NewGuid(),

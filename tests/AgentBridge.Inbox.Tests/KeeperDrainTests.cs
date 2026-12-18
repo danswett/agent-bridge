@@ -175,6 +175,13 @@ public sealed class KeeperDrainTests : IDisposable
         var o = store.Outcome(waiting)!.Value;
         Assert.Equal(LaunchRow.SuspendedCode, store.Transition(waiting, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
         Assert.Equal((S.Queued, false), (store.Outcome(waiting)!.Value.Receipt.State, store.Outcome(waiting)!.Value.Receipt.Reconciling));
+
+        // Owner, Dec 18: an update goes over a running turn. Asked to, the store suspends a session in a turn too, and leaves the turn's
+        // receipt exactly as its keeper left it: a claim, for the resumed keeper to reconcile, never settled or sent again by the suspension.
+        var over = store.SuspendAll([(b.Request, b.Keeper)], overTurns: true);
+        Assert.Equal((null, b.Request), (over.Busy, Assert.Single(over.Suspended)));
+        Assert.True(store.Launch(b.Request)!.Suspended);
+        Assert.Equal((S.Queued, true, InboxHost.Dispatching), (store.Outcome(turn)!.Value.Receipt.State, store.Outcome(turn)!.Value.Receipt.Reconciling, store.Outcome(turn)!.Value.Receipt.Reason));
     }
 
     [Fact]

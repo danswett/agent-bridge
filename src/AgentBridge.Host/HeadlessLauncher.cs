@@ -466,36 +466,80 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     public void GiveUpResume(Guid key, string session, string reason) => GiveUpResume(key, session, reason, null);
 
-    // An app update's stop, deliveries already held: the keepers connected now are suspended, all or none (InboxStore.SuspendAll), and asked to
-    // end, so the update can replace the files they run from; the new host resumes their sessions. False while a session is in a turn: the
-    // update waits for it (Chief, Dec 15: no turn is interrupted). A keeper not connected now is not suspended, and the update waits for it.
-    // The end is sent before the stop is accepted (the host's stop closes the pipes). A keeper it does not reach stays suspended (its link
-    // broken, it reconnects, is refused stale-nonce and exits) and the stop is refused (Complete false): all of them are then resumed as after
-    // an abandoned stop. Null if busy.
+    // An app update's stop, deliveries already held. Owner, Dec 18: an update restarts the host over a headless session's running turn; it
+    // never refuses for one (on Dec 18 a machine of working headless sessions could not update all day, since some session was always in a
+    // turn). A keeper is its own process, outside any job of the host's, running from a copy of the runtime outside the installation: it
+    // outlives the host, keeps its ACP session and its turn, drains on its own timer, and registers again with the new host (KeeperLink). So
+    // a keeper is left as it is, in a turn or not, and nothing is refused for it. What the sessions' turns were is kept (UpdateTurns) for the
+    // new host to say. Only a keeper that runs from the installation itself (the copy was not available when it started), which the update
+    // would end or be held by, is still suspended and asked to end, now whether or not it is in a turn: suspended, its session is resumed
+    // by the new host, where a keeper the update ended would leave a registered row nothing ever resumes. The end is sent before the stop
+    // is accepted (the host's stop closes the pipes). A keeper it does not reach stays suspended (its link broken, it reconnects, is refused
+    // stale-nonce and exits); its session is resumed all the same. Never null: no keeper refuses an update's stop.
     public async Task<KeeperSuspension?> SuspendForUpdateAsync()
     {
         try
         {
             if (Existing() is not { } current) { return new([], true); }
-            var keepers = Channels.Connected().Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: not null } ? (r, k) : default)
-                .Where(k => k.k is not null).ToDictionary(k => k.r, k => k.k);
+            var named = Channels.Connected().Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: { } s } ? (r, k, s) : default)
+                .Where(k => k.k is not null).ToList();
+            if (named.Count == 0) { return new([], true); }
+            var now = clock();
+            var open = named.Select(k => Channels.TurnOf(k.s, now) is { } t ? new UpdateTurn(k.r, k.s, t.Turn.Turn, t.Turn.Since) : null).OfType<UpdateTurn>().ToList();
+            UpdateTurns.Write(root, open, log);
+            // Not known to run outside the installation is taken as inside: ended and resumed, its session is kept for certain.
+            var keepers = named.Where(k => InPackage is { } inside && (Process(k.k) is not { } p || inside(p))).ToDictionary(k => k.r, k => k.k);
+            log($"leaving {named.Count - keepers.Count} headless keeper(s) running across the update, {open.Count} session(s) in a turn"
+                + (open.Count == 0 ? "" : $" ({string.Join(", ", open.Select(t => t.Session[..Math.Min(8, t.Session.Length)]))})") + "; they register again with the new host");
             if (keepers.Count == 0) { return new([], true); }
-            var (busy, suspended) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
-            if (busy is not null) { log($"not stopping for the update yet: headless session {busy[..Math.Min(8, busy.Length)]} is in a turn"); return null; }
+            var (_, suspended) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))], overTurns: true);
             using var bound = new CancellationTokenSource(EndSend);
             var sent = await Task.WhenAll(suspended.Select(request => Channels.EndAsync(request, bound.Token)
                 .ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default)));
             var missed = sent.Count(s => !s);
             var ended = suspended.Select(request => Process(keepers[request])).OfType<KeeperProcess>().ToList();
-            log(missed == 0 ? $"suspended {ended.Count} headless keeper(s) for the update; the new host resumes their sessions"
-                : $"not stopping for the update yet: {missed} suspended headless keeper(s) could not be asked to end; all are resumed once they have exited");
-            return new(ended, missed == 0);
+            // One the end did not reach stays suspended: it exits when it is refused stale-nonce or the update ends it, and the new host resumes
+            // its session either way, so the stop goes ahead.
+            log($"suspended {ended.Count} headless keeper(s) that run from the installation for the update; the new host resumes their sessions"
+                + (missed == 0 ? "" : $" ({missed} could not be asked to end and exit once refused or ended by the update)"));
+            return new(ended, true);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            log($"not stopping for the update yet: headless keepers could not be suspended ({e.GetType().Name})");
-            return null;
+            // Not a refusal either: the keepers are left as they are, and reconnect.
+            log($"headless keepers could not be looked at for the update ({e.GetType().Name}); they are left running and the stop goes ahead");
+            return new([], true);
         }
+    }
+
+    // Whether a keeper runs from the installation, which an update replaces (Program: its image is under the host's own folder). Null:
+    // none is looked at, and every keeper is left running.
+    public Func<KeeperProcess, bool>? InPackage { get; set; }
+    // How long the new host gives the keepers that were in a turn to register again before it says which did.
+    public TimeSpan CameBackWithin { get; init; } = TimeSpan.FromMinutes(2);
+    // After an update's restart: the sessions that had a turn running across it, and whether each one's keeper is connected again.
+    public Action<IReadOnlyList<(UpdateTurn Turn, bool Back)>>? TurnsAcrossUpdate { get; set; }
+
+    // An update's stop given back: the host keeps running, so there is nothing for a next host to say.
+    public void UpdateAbandoned() => UpdateTurns.Take(root, log);
+
+    // The new host, once its pipe serves: what the last one kept of the turns it restarted over is read once and said. A keeper still
+    // alive reconnects within its backoff (30 s at most); one that has not by CameBackWithin is said so, its turn's outcome unknown: its
+    // receipt stays as its keeper left it (reconciling), never called processed and never sent again from here.
+    public async Task ReportUpdateTurnsAsync(CancellationToken ct)
+    {
+        if (UpdateTurns.Take(root, log) is not { Count: > 0 } turns) { return; }
+        var until = clock() + CameBackWithin;
+        bool Back(UpdateTurn t) => Channels.Connected().Contains(t.Request);
+        while (!turns.All(Back) && clock() < until) { await Task.Delay(KeeperCheck, ct); }
+        var said = turns.Select(t => (t, Back(t))).ToList();
+        foreach (var (t, back) in said)
+        {
+            log($"[keeper-update-turn] session {t.Session[..Math.Min(8, t.Session.Length)]} had turn {t.Turn} running when the host restarted for the update: "
+                + (back ? "its keeper is connected again, and the turn went on" : $"its keeper has not connected again in {CameBackWithin.TotalSeconds:0} s; the turn's outcome is unknown"));
+        }
+        try { TurnsAcrossUpdate?.Invoke(said); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"the turns running across the update could not be said: {e.GetType().Name}"); }
     }
 
     // An update's stop given back: the suspended sessions are resumed only once their old keepers have exited (a keeper holds its session's
@@ -563,3 +607,62 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
 // HeadlessLauncher.SuspendForUpdateAsync: the suspended keepers' processes, and whether every one of them was asked to end.
 public sealed record KeeperSuspension(IReadOnlyList<KeeperProcess> Ended, bool Complete);
+
+// Where a keeper's program is: under a folder (the installation the host runs from), elsewhere (the runtime copy), or not readable.
+public static class KeeperImage
+{
+    public static bool? InFolder(KeeperProcess keeper, string folder)
+    {
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(keeper.Pid);
+            // The pid may be another process's by now: only the one that started when the keeper did is read.
+            if ((process.StartTime.ToUniversalTime() - keeper.StartedAt.UtcDateTime).Duration() > TimeSpan.FromSeconds(1) || process.MainModule?.FileName is not { } image) { return null; }
+            return Under(image, folder);
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return null; }
+    }
+
+    public static bool Under(string image, string folder) =>
+        Path.GetFullPath(image).StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+}
+
+// A headless session's turn that was running when the host stopped for an update: its launch, session, turn and when the turn began.
+public sealed record UpdateTurn(Guid Request, string Session, string Turn, DateTimeOffset Since);
+
+// What a host stopping for an update keeps of those turns, for the host that starts after it: one small file in the inbox folder, written
+// before the stop is accepted and read once (then deleted). Not kept, the next host says nothing; nothing else depends on it.
+public static class UpdateTurns
+{
+    public const string FileName = "update-turns.json";
+
+    public static void Write(string folder, IReadOnlyList<UpdateTurn> turns, Action<string> log)
+    {
+        try
+        {
+            var path = Path.Combine(folder, FileName);
+            if (turns.Count == 0) { File.Delete(path); return; }
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(path, JsonSerializer.Serialize(turns));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"the turns running across the update could not be kept ({e.GetType().Name}); the next host will not say them"); }
+    }
+
+    // Read and deleted: said once, by one host.
+    public static IReadOnlyList<UpdateTurn>? Take(string folder, Action<string> log)
+    {
+        var path = Path.Combine(folder, FileName);
+        try
+        {
+            if (!File.Exists(path)) { return null; }
+            var text = File.ReadAllText(path);
+            File.Delete(path);
+            return JsonSerializer.Deserialize<List<UpdateTurn>>(text)?.Where(t => t is { Session.Length: > 0, Turn.Length: > 0 } && t.Request != Guid.Empty).Take(256).ToList();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
+        {
+            log($"the turns running across the update could not be read ({e.GetType().Name})");
+            return null;
+        }
+    }
+}

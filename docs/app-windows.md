@@ -1254,7 +1254,12 @@ controls consume that same contract; this extraction does not disable or remove 
     profile's host/launcher pair is not another profile, even without a connected host PID.
     Session consoles and headless keepers run from a runtime copy outside the installation
     ([host-launch.md](host-launch.md)), so their images do not hold the package; they run the old
-    version until their next start. The host's update stop still waits for busy headless keepers.
+    version until their next start. The host's update stop no longer waits for busy headless keepers
+    (owner, Dec 18, 2026): a keeper is left running, in a turn or not, and registers again with the
+    new host, which says which sessions had a turn running across the restart and which keepers came
+    back ([inbox-contract.md](protocol/inbox-contract.md) §7.6). Only a keeper that runs from the
+    installation itself is suspended and ended, in a turn or not, and its session resumed; the app
+    still waits up to 30 s for such a keeper to exit before installing.
     Leftover profile markers alone never block; unreadable process identity still refuses,
     unless the host's own profile pipe (user-checked) proves it (#6497): this profile's host, or
     another profile's signed in to the same account (or both signed out), whose launcher then goes
