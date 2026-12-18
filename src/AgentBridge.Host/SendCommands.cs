@@ -13,7 +13,7 @@ namespace AgentBridge.Host;
 
 public static class SendCommands
 {
-    public const string Usage = "agent-bridge-host send ((--session-id <id> | --role <catalog role> | --role-id <seat ID> | --role-class <class> --subject <subject>) [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--reply-to <correlation>] [--request-id <id>] [(--urgent | --priority urgent) --reason <text> | --priority normal] [--topic <word>] [--profile <name>]";
+    public const string Usage = "agent-bridge-host send ((--session-id <id> | --role <catalog role> | --role-id <seat ID> | --role-class <class> --subject <subject>) [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--reply-to <correlation>] [--request-id <id>] [(--urgent | --priority urgent) --reason <text> | --priority normal] [--topic <word>] [--attach <path>]... [--profile <name>]";
 
     static readonly TimeSpan[] BusyRetryDelays = [TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(90), TimeSpan.FromSeconds(180)];
 
@@ -30,12 +30,16 @@ public static class SendCommands
             var values = new Dictionary<string, string>(StringComparer.Ordinal);
             var urgent = false;
             var expects = false;
+            var attach = new List<string>();
             if (args.Count == 0 || args[0] != "send") { throw new ArgumentException(); }
             for (var i = 1; i < args.Count; i++)
             {
                 var flag = args[i];
                 if (flag == "--urgent" && !urgent) { urgent = true; continue; }
                 if (flag == "--expects-reply" && !expects) { expects = true; continue; }
+                // Agent attachments (S1): a file on this machine, read by the host when it sends; repeatable.
+                if (flag == "--attach" && i + 1 < args.Count && args[i + 1].Length > 0 && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                { attach.Add(Path.GetFullPath(args[++i])); continue; }
                 if (flag.StartsWith("--text=", StringComparison.Ordinal) || flag.StartsWith("--reason=", StringComparison.Ordinal))
                 {
                     var equals = flag.IndexOf('=');
@@ -72,6 +76,7 @@ public static class SendCommands
                 (text is null) == (textFile is null)) { throw new ArgumentException(); }
             // S12b: --expects-reply needs the fleet.find row the by-id path reads, which names the addressee's full session id.
             if (expects && !byId) { throw new ArgumentException(); }
+            if (attach.Count > AttachmentLimits.PerReply) { throw new ArgumentException($"refused: badAttachments: at most {AttachmentLimits.PerReply} attachments go with one message"); }
             if (textFile is not null)
             {
                 using var file = textFile == "-" ? null : File.OpenText(textFile);
@@ -89,7 +94,7 @@ public static class SendCommands
                 text.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t'))) { throw new ArgumentException(); }
             if (string.IsNullOrWhiteSpace(token))
             { error.WriteLine("send: agent credential required"); return Finish(new("refused", "credentialMissing", "")); }
-            var result = await ExecuteAsync(new(machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo, role, roleId, roleClass, subject),
+            var result = await ExecuteAsync(new(machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo, role, roleId, roleClass, subject, attach.Count == 0 ? null : attach),
                 root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay, longMessages: Path.Combine(root, LongMessages.Folder));
             return Finish(result.Reply);
         }
@@ -124,7 +129,7 @@ public static class SendCommands
 
     internal sealed record Input(string? Machine, string? Session, string? SessionId, string Text,
         string Priority = "normal", string? Reason = null, bool ExpectsReply = false, string? RequestId = null, string? Topic = null, Guid? ReplyTo = null,
-        string? Role = null, string? RoleId = null, string? RoleClass = null, string? Subject = null);
+        string? Role = null, string? RoleId = null, string? RoleClass = null, string? Subject = null, IReadOnlyList<string>? Attachments = null);
 
     // A by-id send names exactly one of a session ID, a catalog role, a canonical seat ID or a role class with a subject (both together), whose seat holder fleet.find resolves (#6866, R2).
     static bool ById(string? sessionId, string? role, string? roleId, string? roleClass, string? subject) =>
@@ -143,7 +148,7 @@ public static class SendCommands
         Func<TimeSpan, Task>? lookupRetryDelay = null, Func<TimeSpan, Task>? busyRetryDelay = null, CancellationToken ct = default,
         bool retryBusy = true, string? longMessages = null)
     {
-        var (machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo, role, roleId, roleClass, subject) = input;
+        var (machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo, role, roleId, roleClass, subject, attachments) = input;
         var seated = role is not null || roleId is not null || roleClass is not null;
         var byId = sessionId is not null || seated;
         var sent = false;
@@ -156,7 +161,9 @@ public static class SendCommands
                     : machine is null || session is not { Length: 29 } || !FleetSessionMatch.IsId(session)) ||
                 expects && !byId || replyTo == Guid.Empty || requestId is not null && !AgentLiteSender.ValidRequest(requestId) ||
                 string.IsNullOrWhiteSpace(text) || text.Length > (longMessages is null ? LiteAgentSend.MaxText : LongMessages.MaxChars) ||
-                text.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t'))) { throw new ArgumentException(); }
+                text.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t')) ||
+                attachments is not null && (attachments.Count is 0 or > AttachmentLimits.PerReply || attachments.Any(a => string.IsNullOrEmpty(a) || !Path.IsPathFullyQualified(a))))
+            { throw new ArgumentException(); }
             var reply = await SendAsync();
             var exit = busyExhausted ? 8 : reply.Outcome switch
             {
@@ -382,7 +389,7 @@ public static class SendCommands
                 for (var attempt = 0; ; attempt++)
                 {
                     var sentAt = attempt == 0 ? (long?)null : firstSent;
-                    object body = expects ? new { machine, session, text, priority, reason, topic, sentAt, request = requestId, expectsReply = true, sessionId, replyTo, roleId = seatId, epoch = seatEpoch } : new { machine, session, text, priority, reason, topic, sentAt, request = requestId, replyTo, roleId = seatId, epoch = seatEpoch, sessionId = seatId is null ? checkedFull : sessionId };
+                    object body = expects ? new { machine, session, text, priority, reason, topic, sentAt, request = requestId, expectsReply = true, sessionId, replyTo, roleId = seatId, epoch = seatEpoch, attachments } : new { machine, session, text, priority, reason, topic, sentAt, request = requestId, replyTo, roleId = seatId, epoch = seatEpoch, sessionId = seatId is null ? checkedFull : sessionId, attachments };
                     sent = true;
                     var response = (await exchange(LiteAgentSend.Op, body)).Deserialize<LiteSendReply>(ProtocolJson.Options)
                         ?? throw new JsonException();

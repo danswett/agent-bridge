@@ -154,6 +154,46 @@ public sealed class PublicFeedbackCheckTests
     public void A_body_line_outside_the_fixed_fields_is_blocked(string line, string code) =>
         Assert.Equal(code, Check(Text(body: Body.Replace("Count: 3", line))));
 
+    // #7449: a trailing newline is not part of a one-line value ($ would match before it).
+    [Theory]
+    [InlineData("title", "character")]
+    [InlineData("label", "label")]
+    [InlineData("repro", "character")]
+    [InlineData("reportId", "report-id")]
+    public void A_trailing_newline_is_blocked(string where, string code) => Assert.Equal(code, Check(where switch
+    {
+        "title" => Text("App closes on start\n"),
+        "label" => Text(labels: ["bug", "area:updates\n"]),
+        "repro" => Text(repro: ["Open the app.\n"]),
+        _ => Text(reportId: "fb-1234\n"),
+    }));
+
+    // #7449: a known id is stripped before the word rules, so an entry that is not an id (a name, a word) is refused, not trusted.
+    [Fact]
+    public void A_known_id_that_is_not_an_id_is_refused()
+    {
+        Assert.Equal("known-id", PublicFeedbackCheck.Refusal(Text("Crash on start for evelyn"), Denied, ["evelyn"]));
+        Assert.Equal("known-id", PublicFeedbackCheck.Refusal(Text(), Denied, [KnownId, KnownId + "\n"]));
+        Assert.Null(PublicFeedbackCheck.Refusal(Text(), Denied, [KnownId, "fb-77", "3F2504E04F8911D39A0C0305E82C3301"]));
+    }
+
+    // #7449: an acronym part (IO) is one word, and the existing refusals inside identifiers still hold.
+    [Fact]
+    public void An_acronym_exception_name_is_allowed()
+    {
+        Assert.Null(Check(Text(body: Body.Replace("Count: 3", "Exception: System.IO.IOException"))));
+        Assert.Equal("unknown-word", Check(Text(body: Body.Replace("Count: 3", "Exception: AgentBridge.EVELYNException"))));
+        Assert.Equal("name", PublicFeedbackCheck.Refusal(Text(body: Body.Replace("Count: 3", "Exception: System.MAYException")), ["May"], []));
+    }
+
+    // #7449: a count is at most five digits; six is the shape of a one-time code.
+    [Fact]
+    public void A_count_is_at_most_five_digits()
+    {
+        Assert.Null(Check(Text(body: Body.Replace("Count: 3", "Count: 99999"))));
+        Assert.Equal("body-line", Check(Text(body: Body.Replace("Count: 3", "Count: 123456"))));
+    }
+
     [Theory]
     [InlineData("fb-1234", "Report: fb-9999")]
     [InlineData("dana-1234", "Report: dana-1234")]

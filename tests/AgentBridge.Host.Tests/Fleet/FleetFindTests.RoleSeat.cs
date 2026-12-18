@@ -7,12 +7,15 @@ using Xunit;
 // R2 (#6866): fleet.find { role } resolves a catalog role's seat holder through the relay's seat store, then finds it by its ID.
 public sealed partial class FleetFindTests
 {
-    sealed class Seats(SeatHolder holder, CustodyHolder? custody = null, ClassSeats? inClass = null) : IRoleSeatClient
+    sealed class Seats(SeatHolder holder, SeatList? all = null, CustodyHolder? custody = null, ClassSeats? inClass = null) : IRoleSeatClient
     {
         public readonly List<string> Classes = [];
         public Task<ClassSeats> ReadClassAsync(string roleClass, CancellationToken ct = default)
         { Classes.Add(roleClass); return Task.FromResult(inClass ?? new ClassSeats(null, [])); }
         public readonly List<string> Read = [];
+        public int ReadAll;
+        public Action? OnReadAll;
+        public Task<SeatList> ReadAllAsync(CancellationToken ct = default) { ReadAll++; OnReadAll?.Invoke(); return Task.FromResult(all ?? new("unavailable", [])); }
         public readonly List<(string RoleClass, string Subject)> Custody = [];
         public Task<CustodyHolder> ResolveCustodyAsync(string roleClass, JsonElement subject, CancellationToken ct = default)
         { Custody.Add((roleClass, subject.GetRawText())); return Task.FromResult(custody ?? new CustodyHolder("unavailable", "unknown", null, null, 0, 0)); }
@@ -140,7 +143,7 @@ public sealed partial class FleetFindTests
     public async Task A_subject_in_custody_finds_its_seat_holder_and_says_the_seat_and_revision()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var seats = new Seats(new(null, "", null, 0), new(null, "assigned", RoleSeatId.For("builder-1"), Uuid, 2, 7, "account-a", () => true));
+        var seats = new Seats(new(null, "", null, 0), custody: new(null, "assigned", RoleSeatId.For("builder-1"), Uuid, 2, 7, "account-a", () => true));
         var row = new FleetSession(Node, "Builder", "idle", Started, SessionId: Uuid);
 
         var result = await Find(WithSeats(seats, DiscoveryMachine("a", row) with { Verified = true }), new { roleClass = "builder", subject = Pr });
@@ -162,7 +165,7 @@ public sealed partial class FleetFindTests
     public async Task A_subjects_holder_is_found_only_in_the_account_and_connection_its_custody_was_read_on(string? account, bool current, string says)
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var seats = new Seats(new(null, "", null, 0), new(null, "assigned", RoleSeatId.For("builder-1"), Uuid, 2, 7, account, () => current));
+        var seats = new Seats(new(null, "", null, 0), custody: new(null, "assigned", RoleSeatId.For("builder-1"), Uuid, 2, 7, account, () => current));
         var row = new FleetSession(Node, "Builder", "idle", Started, SessionId: Uuid);
 
         var refused = await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -183,7 +186,7 @@ public sealed partial class FleetFindTests
     public async Task A_subject_whose_custody_names_no_holder_now_is_refused(string outcome, string? error, string? holder, string says)
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var seats = new Seats(new(null, "", null, 0), new(error, outcome, RoleSeatId.For("builder-1"), holder, holder is null ? 0 : 1, 3, "account-a", () => true));
+        var seats = new Seats(new(null, "", null, 0), custody: new(error, outcome, RoleSeatId.For("builder-1"), holder, holder is null ? 0 : 1, 3, "account-a", () => true));
 
         var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(WithSeats(seats, DiscoveryMachine("a") with { Verified = true }), new { roleClass = "builder", subject = Pr }));
 
@@ -199,7 +202,7 @@ public sealed partial class FleetFindTests
         if (!OperatingSystem.IsWindows()) { return; }
         const string other = "11111111-1111-4111-8111-111111111111";
         var ids = new[] { RoleSeatId.For("builder-1"), RoleSeatId.For("builder-2") }.Order(StringComparer.Ordinal).ToArray();
-        var seats = new Seats(new(null, "", null, 0), new(null, "noMatch", null, null, 0, 9, "account-a", () => true), new(null, [
+        var seats = new Seats(new(null, "", null, 0), custody: new(null, "noMatch", null, null, 0, 9, "account-a", () => true), inClass: new(null, [
             new(RoleSeatId.For("builder-3"), true, other, 1, 3, null), new(ids[1], true, other, 1, 1, null), new(ids[0], true, Uuid, 5, 1, null),
             new(RoleSeatId.For("builder-4"), false, other, 1, 0, null), new(RoleSeatId.For("builder-5"), true, null, 0, 0, null)]));
         var row = new FleetSession(Node, "Builder", "idle", Started, SessionId: Uuid);
@@ -219,7 +222,7 @@ public sealed partial class FleetFindTests
     public async Task A_subject_in_no_custody_whose_seats_or_load_cannot_be_read_is_refused(string? error, int? queued, string says)
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var seats = new Seats(new(null, "", null, 0), new(null, "noMatch", null, null, 0, 1, "account-a", () => true), new(error, error is not null ? [] : [
+        var seats = new Seats(new(null, "", null, 0), custody: new(null, "noMatch", null, null, 0, 1, "account-a", () => true), inClass: new(error, error is not null ? [] : [
             new(RoleSeatId.For("builder-1"), true, Uuid, 1, queued is null ? null : 0, queued), new(RoleSeatId.For("builder-2"), true, Uuid, 1, 4, null)]));
 
         var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(WithSeats(seats, DiscoveryMachine("a") with { Verified = true }), new { roleClass = "builder", subject = Pr }));
@@ -232,7 +235,7 @@ public sealed partial class FleetFindTests
     public async Task A_role_class_without_one_subject_object_or_mixed_with_another_selector_never_reads_custody()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var seats = new Seats(new(null, "", null, 0), new(null, "assigned", RoleSeatId.For("builder-1"), Uuid, 1, 1));
+        var seats = new Seats(new(null, "", null, 0), custody: new(null, "assigned", RoleSeatId.For("builder-1"), Uuid, 1, 1));
         var machine = DiscoveryMachine("a") with { Verified = true };
         foreach (var data in new object[] { new { roleClass = "builder" }, new { roleClass = "builder", subject = "pr:github:x:1" }, new { roleClass = "Not a class", subject = Pr },
             new { roleClass = "builder", subject = Pr, role = "chief" }, new { roleClass = "builder", subject = Pr, sessionId = Uuid },
