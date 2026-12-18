@@ -355,7 +355,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             throw;
         }
         keepers[request] = keeper;
-        if (waiting.Resume is null) { KeepSpawn(start.Key, start.Directory, start.Model, start.AllowAll, start.Depth); }
+        if (waiting.Resume is null) { KeepSpawn(start.Key, start.Directory, start.Model, start.AllowAll, start.Depth, start.Request.Account); }
         try { start.Spawned?.Invoke(keeper.Pid, keeper.StartedAt); }
         catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told the keeper started: {e.GetType().Name}"); }
         return waiting.Keeper = keeper;
@@ -365,12 +365,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // the account's token and the agent credential are made again then, never written). Best effort: one not kept is not resumed.
     string SpawnFile(Guid key) => Path.Combine(root, "launches", key.ToString("N") + ".json");
 
-    bool KeepSpawn(Guid key, string directory, string? model, bool allowAll, int depth)
+    bool KeepSpawn(Guid key, string directory, string? model, bool allowAll, int depth, string? account)
     {
         try
         {
             Directory.CreateDirectory(Path.Combine(root, "launches"));
-            var json = new JsonObject { ["cwd"] = directory, ["model"] = model, ["allowAll"] = allowAll, ["depth"] = depth };
+            var json = new JsonObject { ["cwd"] = directory, ["model"] = model, ["allowAll"] = allowAll, ["depth"] = depth, ["account"] = account };
             File.WriteAllText(SpawnFile(key), json.ToJsonString());
             return true;
         }
@@ -389,7 +389,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         try
         {
             if (Compose() is null || Existing() is not { } current) { return "no inbox store is open"; }
-            refused = KeepSpawn(s.Key, s.Directory, s.Model, s.AllowAll, s.Depth)
+            refused = KeepSpawn(s.Key, s.Directory, s.Model, s.AllowAll, s.Depth, s.Account)
                 ? current.Adopt(s.Key, Guid.NewGuid(), s.Session) : "its spawn settings could not be kept";
         }
         catch (Exception e) when (e is not OutOfMemoryException) { refused = $"the inbox store could not adopt it ({e.GetType().Name})"; }
@@ -407,7 +407,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             var json = JsonNode.Parse(File.ReadAllText(SpawnFile(key)));
             return json?["cwd"]?.GetValue<string>() is { } cwd && Path.IsPathFullyQualified(cwd) && json["allowAll"]?.GetValue<bool>() is { } allowAll
                 && json["depth"]?.GetValue<int>() is { } depth and (0 or 1)
-                ? new(key, session, cwd, json["model"]?.GetValue<string>() is { Length: > 0 } model ? model : null, allowAll, depth) : null;
+                ? new(key, session, cwd, json["model"]?.GetValue<string>() is { Length: > 0 } model ? model : null, allowAll, depth,
+                    json["account"]?.GetValue<string>() is { Length: > 0 } account ? account : null) : null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException) { return null; }
     }

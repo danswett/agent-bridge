@@ -1408,8 +1408,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     const string HeldPrefix = "held: ";
     async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null)
     {
-        // A headless session is always Copilot's (HeadlessAsync), so it resumes under copilot's configured account, as it launched.
-        var (copilot, source) = (Launchers.Find("copilot")!, Config.Agent("copilot").Account);
+        // A headless session is always Copilot's (HeadlessAsync), so it resumes under the account it launched with: its own choice, else copilot's configured one.
+        var copilot = Launchers.Find("copilot")!;
+        var source = s.Account switch { null => Config.Agent("copilot").Account, LoginAccount => AgentAccount.StoredLogin, var named => new AgentAccount(false, named) };
         var account = await ResolveAccountAsync(s.Key, copilot, source, ct);
         if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
