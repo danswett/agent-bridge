@@ -45,6 +45,7 @@ public partial class App : Application
         this.options = options;
         this.single = single;
         this.installed = installed;
+        SentThumbnails.Start();
         UnhandledException += (_, e) =>
         {
             CrashLog.Write(e.Exception);
@@ -144,12 +145,18 @@ public partial class App : Application
         IAppAtSignIn atSignIn = installed ? new RunKey(Paths.Exe) : new NoRunKey();
         var settings = new SettingsViewModel(connection, manager, updater, atSignIn, Prefs, SavePrefs, version, HostDefaults.Relay, relayEditable: !installed) { LogTo = AppLog.Write, OpenGuideAtFirstLaunch = installed && !options.Demo && options.SelfTest is null && !options.Background && !options.ToastActivated };
 
+        Action? setUp = null;
         if (installed)
         {
-            FirstRun(Prefs, SavePrefs, atSignIn);
-            // After a first commit, sign-in starts go through the root aliases (U3); before it, nothing changes.
-            try { StableEntryRoutes.Route(manager!, atSignIn, AppLog.Write); }
-            catch (Exception e) when (e is not OutOfMemoryException) { AppLog.Write($"stable-entry routes not changed: {e.Message}"); }
+            // Task Scheduler COM and slot reads, run off the UI thread once the window is under way (StartupChores).
+            var setUpBefore = prefs.SetUp;
+            setUp = () =>
+            {
+                FirstRun(setUpBefore, atSignIn, () => ui.Post(() => SavePrefs(prefs with { SetUp = true })));
+                // After a first commit, sign-in starts go through the root aliases (U3); before it, nothing changes.
+                try { StableEntryRoutes.Route(manager!, atSignIn, AppLog.Write); }
+                catch (Exception e) when (e is not OutOfMemoryException) { AppLog.Write($"stable-entry routes not changed: {e.Message}"); }
+            };
             try { ToastActivator.Register(Paths.Exe, Path.Combine(AppContext.BaseDirectory, AppAssets.Logo)); }
             catch (Exception e) when (e is UnauthorizedAccessException or IOException or System.Security.SecurityException) { AppLog.Write($"toasts not registered: {e.Message}"); }
         }
@@ -180,6 +187,7 @@ public partial class App : Application
                 Shrinker = shrinker,
                 Blobs = blobs,
                 BlobsFor = blobs is null ? null : key,
+                MachineKey = key,
                 FetchDetail = async id =>
                 {
                     try { return await conn.ReadAsync<Session>(Ops.SessionGet, new { id }, TimeSpan.FromSeconds(15)); }
@@ -233,7 +241,7 @@ public partial class App : Application
             fleet.Start();
         }
         else { _ = StartFleetAsync(connection, ui, Remote, l => link = l); }
-        var launch = this.launch = new LaunchViewModel(main, ui);
+        var launch = this.launch = new LaunchViewModel(main, ui) { Prefs = Prefs, SavePrefs = SavePrefs };
         // Where the window was left, kept beside the settings (#180).
         window = new MainWindow(main, launch, options.SelfTest is not null, Path.Combine(appData, $"{options.Profile}-window.json"));
         if (options.SelfTest is null) { UiCallbacks.LayoutCycled = () => window?.LayoutCycled(); }
@@ -269,9 +277,12 @@ public partial class App : Application
                     feedbackMain.AllMachines.Select(m => m.Host.Hello?.Machine.HostVersion).OfType<string>().ToArray()),
                 appData, prefsFile, _ => Task.FromResult(connection.Status?.Agents),
                 (id, limit, ct) => sessionHost is null ? Task.FromResult<HistoryResult?>(null)
-                    : ReadFeedbackHistoryAsync(sessionHost, id, limit, ct)) { Diagnostics = () => CrashLog.Journal.Value };
+                    : ReadFeedbackHistoryAsync(sessionHost, id, limit, ct)) { Diagnostics = () => CrashLog.Journal.Value, WerFolders = WerFolders(), EventLog = WindowsEventLog.Read };
             return new FeedbackDialog(new FeedbackBundleSource(sources), sender, selected?.Id, selected?.Title, PickFeedbackScreenshotAsync, recovery);
         }
+        // Where Windows Error Reporting keeps reports: the person's, then the machine's.
+        static string[] WerFolders() => [.. new[] { System.Environment.SpecialFolder.LocalApplicationData, System.Environment.SpecialFolder.CommonApplicationData }
+            .SelectMany(f => new[] { "ReportArchive", "ReportQueue" }.Select(k => Path.Combine(System.Environment.GetFolderPath(f), "Microsoft", "Windows", "WER", k)))];
         window.CreateFeedbackDialog = () => CreateFeedbackDialog();
         if (options.SelfTest is null && !options.Demo)
         {
@@ -320,6 +331,7 @@ public partial class App : Application
 
         if (options.SelfTest is not null)
         {
+            _ = StartupChores.RunAsync(setUp, null, AppLog.Write);
             window.Activate();
             Action<int> finished = code => { ExitCode = code; Quit(); };
             if (options.BadSelfTestShard is { } bad)
@@ -368,8 +380,16 @@ public partial class App : Application
         }
 
         if (!options.Background && !options.ToastActivated) { window.Activate(); }
-        if (!options.Demo) { _ = StartHostAsync(); }
+        // Asked for now, though it runs after the setup: a Stop pressed meanwhile cancels it (StartAsync(stopsSeen)).
+        var stopsSeen = manager.Stops;
+        _ = StartupChores.RunAsync(setUp, options.Demo ? null : () => StartHostAsync(stopsSeen), AppLog.Write);
 
+        // How a sign-in ended, in the journal a feedback report carries (#7608); not the demo's pretend host.
+        if (!options.Demo && options.SelfTest is null)
+        {
+            var signInJournal = new SignInJournal(CrashLog.Journal.Value);
+            connection.Changed += () => { if (connection.Status is { } status) { signInJournal.Observe(status.SignIn, status.StartedAt); } };
+        }
         // Updates without being asked (AutoUpdater): any installed copy of the real app, whatever
         // its profile, never the demo or a development copy. The first start after one says what
         // changed.
@@ -444,10 +464,10 @@ public partial class App : Application
     // The app starts the host when it is not running: at first run, after an update, or after
     // someone stopped it and opened the app again. Also while agent-ha-bridge runs: the host
     // then only watches, and says why.
-    async Task StartHostAsync()
+    async Task StartHostAsync(int stopsSeen)
     {
         if (manager is null || !manager.HostInstalled) { return; }
-        try { await manager.StartAsync(); }
+        try { await manager.StartAsync(stopsSeen); }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             AppLog.Write($"the host did not start: {e.Message}");
@@ -472,17 +492,18 @@ public partial class App : Application
 
     // The installed app's first run: start at sign-in, both the host and the app, which is what
     // makes it a background service at all. Once; turning either off afterwards sticks.
-    void FirstRun(Func<AppPreferences> prefs, Action<AppPreferences> save, IAppAtSignIn atSignIn)
+    // Off the UI thread: saved is posted back to it.
+    void FirstRun(bool setUp, IAppAtSignIn atSignIn, Action saved)
     {
-        if (prefs().SetUp) { return; }
+        if (setUp) { return; }
         try
         {
             if (manager!.HostInstalled && !manager.StartsAtSignIn) { manager.SetStartAtSignIn(true); }
             atSignIn.Set(true);
-            save(prefs() with { SetUp = true });
+            saved();
         }
-        // Any failure: COM maps HRESULTs onto many exception types, and this runs during launch,
-        // where an escape ends the app before its window opens.
+        // Any failure: COM maps HRESULTs onto many exception types, and an escape would skip the
+        // stable-entry routes after it.
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             AppLog.Write($"first run: start at sign-in not set up: {e.Message}");

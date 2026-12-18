@@ -199,6 +199,7 @@ public sealed class WorkerInjector : IConsoleInjector
             process.StandardInput.Close();
             var errors = process.StandardError.ReadToEndAsync();
             var rows = new List<string>();
+            ScreenCell? cursor = null;
             string? final = null;
             using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             try
@@ -210,6 +211,12 @@ public sealed class WorkerInjector : IConsoleInjector
                         try { rows.Add(Encoding.UTF8.GetString(Convert.FromBase64String(line[4..]))); }
                         catch (FormatException) { return new ConsoleScreen(null, "the injector's screen read was garbled"); }
                     }
+                    // "cursor <column> <row>": taken only when it is exactly that and names a row that was read; anything else is no cursor.
+                    else if (line.StartsWith("cursor ", StringComparison.Ordinal))
+                    {
+                        cursor = line.Split(' ') is [_, var column, var row] && int.TryParse(column, NumberStyles.None, CultureInfo.InvariantCulture, out var x)
+                            && int.TryParse(row, NumberStyles.None, CultureInfo.InvariantCulture, out var y) && y < rows.Count ? new ScreenCell(x, y) : null;
+                    }
                     else if (line == "ok" || line.StartsWith("fail ", StringComparison.Ordinal)) { final = line; }
                 }
                 await process.WaitForExitAsync(patience.Token);
@@ -220,7 +227,7 @@ public sealed class WorkerInjector : IConsoleInjector
                 return new ConsoleScreen(null, "the injector stopped responding while reading the screen");
             }
             await errors;
-            if (final == "ok") { return new ConsoleScreen(rows, null); }
+            if (final == "ok") { return new ConsoleScreen(rows, null) { Cursor = cursor }; }
             if (final is not null)
             {
                 var parts = final.Split(' ');
