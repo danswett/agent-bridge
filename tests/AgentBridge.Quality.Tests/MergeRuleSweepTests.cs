@@ -123,6 +123,48 @@ public sealed class MergeRuleSweepTests
     static string Pr(int number, string state, string oid, string branch, bool cross = false) =>
         $$"""{"number":{{number}},"state":"{{state}}","headRefOid":"{{oid}}","headRefName":"{{branch}}","isCrossRepository":{{(cross ? "true" : "false")}}}""";
 
+    // The merge job (after a finished judge) queued for a runner holds the one merge-step group, untimed until a runner takes
+    // it: seen so on sweeps ten minutes apart its run is force-cancelled, however young. One waiting in the group, or merging,
+    // is never cancelled and nothing is said of it; without the holder file the sweep stays the script's.
+    [Fact]
+    public void A_merge_job_queued_for_a_runner_across_sweeps_is_force_cancelled_and_one_waiting_or_merging_is_left_alone()
+    {
+        var holders = Path.GetTempFileName();
+        try
+        {
+            JsonObject Merging(long id, double age, string merger)
+            {
+                var run = Run(id, age);
+                jobs[id][1]!["status"] = "completed";
+                jobs[id].Add(new JsonObject { ["id"] = id * 10 + 2, ["name"] = MergeRuleSweepCommand.MergeJob, ["status"] = merger });
+                return run;
+            }
+            MergeRuleSweepCommand.Result At(double minutes) => MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now.AddMinutes(minutes), false, Gh, holderFile: holders, holderMax: 10);
+            Set("queued", Merging(70, 2, "queued"));
+            Assert.Equal(("", 0), (Writes(), At(0).Lines.Count));
+            Assert.Equal($"702 {Now.UtcDateTime:yyyy-MM-dd'T'HH:mm:ss'Z'} 70", Assert.Single(File.ReadAllLines(holders)));
+            Assert.Equal(("", 0), (Writes(), At(9).Lines.Count));
+            Assert.Equal((1, "f:70"), (Lines(At(10), @"^force-cancelled run 70 \(queued, merge job 702 holding the merge-step group queued for a runner since "), Writes()));
+
+            foreach (var (status, merger) in new[] { ("pending", "pending"), ("in_progress", "in_progress"), ("queued", "pending") })
+            {
+                Reset(); File.WriteAllText(holders, "");
+                Set(status, Merging(71, 40, merger));
+                At(0);
+                Assert.Equal((0, "", 0), (At(60).Lines.Count, Writes(), File.ReadAllLines(holders).Length));
+            }
+            // The carry job after a finished merge job waits in the global writer's group: queued for a runner, it is bounded the same way.
+            Reset(); File.WriteAllText(holders, "");
+            Set("queued", Merging(73, 2, "completed"));
+            jobs[73].Add(new JsonObject { ["id"] = 733, ["name"] = MergeRuleSweepCommand.CarryJob, ["status"] = "queued" });
+            At(0);
+            Assert.Equal((1, "f:73"), (Lines(At(10), @"^force-cancelled run 73 \(queued, carry job 733 holding the merge-rule group queued for a runner since "), Writes()));
+            Reset(); Set("queued", Merging(72, 40, "queued"));
+            Assert.Equal((1, ""), (Lines(Sweep(), @"^skipped run 72 \(queued\): its jobs gave no complete judge evidence; never cancelled blind$"), Writes()));
+        }
+        finally { File.Delete(holders); }
+    }
+
     // Dec 15: a judge held the global lock 2.7 h queued for a hosted runner, and every plain cancel left an always() judge
     // in the lock queue. With a holder file, a judge seen queued for a runner on sweeps holderMax apart is forced (the newest
     // too), and a run that hasn't started is forced, never plainly cancelled. Without one, the sweep stays the script's.
