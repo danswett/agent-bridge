@@ -1900,7 +1900,7 @@ public partial class MergeRuleTests
     // for that one case a start or finish no longer re-judges at once, and the verdict catches up at the head's next event
     // or the backstop (the named residual; each of these is an operations job, not a pull request check):
     //   Pages (schedule every 5 min, CI-on-main workflow_run, dispatch), Revert culprit (schedule every 5 min, dispatch),
-    //   Ops probe, Flake hunt (daily schedule, dispatch), Update gap, Beta acceptance, ARM64 self-test loop (dispatch only),
+    //   Ops probe, Flake hunt (daily schedule, dispatch), Update gap, Update lab, Beta acceptance, ARM64 self-test loop (dispatch only),
     //   Lab nightly and Lab release verification (dispatch / workflow_call; held),
     //   Merge rule sweep (schedule every 15 min, dispatch; it only cancels stuck Merge rule runs, so its runs change no
     //   verdict and a finished one needn't re-judge anything, #2454),
@@ -1913,7 +1913,7 @@ public partial class MergeRuleTests
     static readonly string[] OnlyOnTheDefaultBranchOrByHand =
     [
         "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Beta acceptance", "Flake hunt", "Lab nightly (held)", "Lab release verification (held)",
-        "FULL app preparation", "Merge rule sweep", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
+        "FULL app preparation", "Merge rule sweep", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap", "Update lab",
     ];
 
     static YamlMappingNode LoadWorkflow(string file)
