@@ -173,9 +173,12 @@ jobs:
       && (github.event_name != 'check_suite' || github.event.check_suite.head_branch != 'main' && github.event.check_suite.app.slug != 'github-actions')
       && (github.event_name != 'status' || github.event.context != 'merge-rule' && github.event.context != 'merge-rule-sweep' && github.event.context != 'merge-rule-generation' && (github.event.state != 'success' || github.event.context == 'independent-review'
       || github.event.context == 'independent-review-2' || startsWith(github.event.context, 'copilot') || startsWith(github.event.context, 'codeql')))
-    # Pool labels do not restrict PR workflow access to persistent runners. Keep the App key
-    # on a fresh hosted machine until trusted-workflow access or fresh-machine isolation is enforced.
-    runs-on: ubuntu-latest
+    # Pool labels do not restrict PR workflow access to persistent runners, so the App key stays on a fresh hosted
+    # machine unless AB_CI_CONTROL_RUNNER is `true`. Then the job takes the control runner (ab-ci-control), whose own
+    # start hook (quality/control-runner/job-started.sh) refuses every job but main's copy of this workflow, so no pull
+    # request's code has run there (Dec 17: a full hosted queue held each verdict 9-31 minutes for 4 minutes of work).
+    # Unset, or anything else, is the hosted runner as before: that is also the way back if the control runner is down.
+    runs-on: ${{ vars.AB_CI_CONTROL_RUNNER == 'true' && fromJSON('["self-hosted","linux","x64","ab-ci-control"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     # The merge-rule App's key lives in this environment, which only main may deploy from
     # (docs/merge-rule-app.md): a pull request's own workflow can't reach it, so it can't post a
@@ -234,6 +237,14 @@ jobs:
           ref: main
           persist-credentials: false
           sparse-checkout: quality
+      # The control runner is reused: NuGet's and .NET's folders for this job alone, and the tools a hosted image brings.
+      - name: This job's own NuGet and .NET state (control runner only)
+        if: always() && !failure() && runner.environment == 'self-hosted'
+        # Fixed settings and runner-owned temp paths only; no event or pull request input.
+        run: | # zizmor: ignore[github-env]
+          for tool in git gh tar; do command -v "$tool" >/dev/null || { echo "::error::the control runner has no $tool"; exit 1; }; done
+          t="$RUNNER_TEMP"
+          printf '%s\n' "NUGET_PACKAGES=$t/nuget-packages" "NUGET_HTTP_CACHE_PATH=$t/nuget-http" "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins" "DOTNET_CLI_HOME=$t/dotnet-home" "MSBUILDDISABLENODEREUSE=1" "DOTNET_NOLOGO=1" >> "$GITHUB_ENV"
       - name: Main's commit, which the evaluator and its rules are pinned to
         id: main
         if: always() && !failure()
@@ -260,7 +271,15 @@ jobs:
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         if: always() && !failure() && (vars.FLEET_MERGERULE == 'off' || steps.evaluator.outputs.cache-hit != 'true')
         with:
-          dotnet-version: '10.0.x'
+          # The self-hosted runners carry this exact SDK (as ci.yml's light jobs ask for it there).
+          dotnet-version: ${{ runner.environment == 'self-hosted' && '10.0.404' || '10.0.x' }}
+      # The self-hosted runners reach NuGet only through their mirror, as ci.yml's self-hosted jobs do. Main's code only.
+      - name: NuGet through the runner's mirror (control runner only)
+        if: always() && !failure() && runner.environment == 'self-hosted' && (vars.FLEET_MERGERULE == 'off' || steps.evaluator.outputs.cache-hit != 'true')
+        run: | # zizmor: ignore[github-env]
+          cfg="$RUNNER_TEMP/mirror-$(cat /proc/sys/kernel/random/uuid).nuget.config"
+          dotnet run --project tools/AgentBridge.QualityBootstrap -c Release --disable-build-servers -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out "$cfg"
+          printf '%s\n' "RestoreConfigFile=$cfg" "NUGET_MIRROR_CONFIG=$cfg" >> "$GITHUB_ENV"
       - name: Build main's evaluator
         if: always() && !failure() && (vars.FLEET_MERGERULE == 'off' || steps.evaluator.outputs.cache-hit != 'true')
         run: dotnet publish tools/AgentBridge.Quality -c Release -r linux-x64 --self-contained --nologo -v q -o "$RUNNER_TEMP/merge-rule-evaluator"

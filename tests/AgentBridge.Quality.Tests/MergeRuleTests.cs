@@ -4481,14 +4481,19 @@ public partial class MergeRuleTests
             ["vars.FLEET_MERGERULE"] = off ? "off" : null,
             ["steps.evaluator.outputs.cache-hit"] = "true",
         };
+        // The control runner's own steps (AB_CI_CONTROL_RUNNER) run only there, and under the same guards.
+        foreach (var control in new[] { false, true })
         foreach (var step in ((YamlSequenceNode)job["steps"]).Cast<YamlMappingNode>())
         {
+            context["runner.environment"] = control ? "self-hosted" : "github-hosted";
             var name = step.Children.TryGetValue("name", out var value) ? value.ToString() : "";
             var expected = !failed && (name switch
             {
                 "Let a burst of events settle" or "Build main's evaluator" or "Main's whole tree, to build its evaluator"
                     or "The .NET SDK, to build main's evaluator" => off,
                 "Restore main's built evaluator" => !off,
+                "This job's own NuGet and .NET state (control runner only)" => control,
+                "NuGet through the runner's mirror (control runner only)" => control && off,
                 _ => true,
             });
             Assert.True(step.Children.ContainsKey("if"), $"Cancellation must not skip {name} via implicit success().");
