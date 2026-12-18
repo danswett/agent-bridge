@@ -20,7 +20,7 @@ query($owner: String!, $name: String!, $number: Int!) {
         status { contexts { context state description createdAt targetUrl creator { login } } }
         checkSuites(last: 80) { totalCount nodes {
           app { slug databaseId }
-          workflowRun { databaseId event workflow { name } file { path } }
+          workflowRun { databaseId event createdAt workflow { name } file { path } }
           status conclusion
           checkRuns(last: 60) { totalCount nodes { databaseId name status conclusion } }
         } }

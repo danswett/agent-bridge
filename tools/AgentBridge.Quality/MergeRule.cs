@@ -240,6 +240,10 @@ sealed record PullRequestFacts(
     /// <summary>False when the pull request has more labels than were read: a hold could be among the rest.</summary>
     public bool LabelsComplete { get; init; } = true;
 
+    /// <summary>The CI pull_request run the verdict counts, and its creation time: freshness shadow (#8304 D3), logged, never judged.</summary>
+    public long? TestedRunId { get; init; }
+    public DateTimeOffset? TestedAt { get; init; }
+
     /// <summary>Whether the CODEX_WAIVER variable is "on" (codex_waiver): off unless set.</summary>
     public bool CodexWaiverOn { get; init; }
 }
