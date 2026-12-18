@@ -1926,21 +1926,34 @@ copy of a workflow and can name any label. So the control runner refuses for its
 the workflow's `on:` equal, and runs the hook against each case). A pull request's job arrives with its own workflow
 ref (`refs/pull/N/merge` or its branch) and is refused before any step runs; `pull_request_target`, `status`,
 `check_suite`, `workflow_run` and `schedule` always run main's file. The runner is registered fresh, used by nothing
-else, carries no other label, and is emptied after every job. `RunnerRouting` pins the job whole (the route, the
-`merge-rule` environment, one checkout of main with no credentials kept, no expression in a script) and fails any other
-job in any workflow that names `ab-ci-control`.
+else, carries no other label, and is emptied after every job. The hook empties only the job's own tree: the path must
+have no `..`, and once resolved must lie inside the folder a root-owned `work-root` file beside the hook names; a job
+with no work tree is refused. `RunnerRouting` pins the job whole (the route, the `merge-rule` environment, one checkout
+of main with no credentials kept, no expression in a script, no container or service, only the four actions it uses
+today, no script that fetches a pull request) and fails any other job in any workflow that names `ab-ci-control`.
+
+The proof comes before the switch. A draft pull request, never merged, points jobs at the label (its own workflow,
+`env:` set to the values the hook wants, a container, a service, a local action) and each must be refused with the
+hook's log line before `AB_CI_CONTROL_RUNNER` is set. If any job ever gets past the hook, the runner is contaminated:
+delete the variable, then re-register and wipe it before it is used again.
+
+The installed hook is a copy. A new trigger in `merge-rule.yml`, or any change to the hook, needs the hook reinstalled
+on the runner BEFORE the workflow change merges, or the runner refuses the new event. The runner batch records the
+installed hook's sha256, so it can be compared with main's file.
 
 On that runner the job keeps NuGet's and .NET's folders under the job's temp folder, asks for the SDK the self-hosted
 runners carry, and restores through the runner's mirror, as `ci.yml`'s self-hosted jobs do; it checks that `git`,
 `gh` and `tar` are there before it starts.
 
-The way back is the variable: delete it (or set anything but `true`) and the next run is hosted. Do that at once if
-the control runner is offline, since a job queued for a runner that never comes holds the writer's lock. If a run does
-get stuck holding the locks and GitHub refuses to cancel it (Dec 17, run 50095311168, "waiting" on its environment for
-seven hours), rename BOTH groups in `merge-rule.yml` in one `fixes-main` pull request: the job-level writer group
+The way back is the variable: delete it (or set anything but `true`) and the next run is hosted. If the control runner
+is offline with a judge already queued for it, that job holds the writer's lock, so: (1) delete the variable; (2) cancel
+the queued run (it is a merge-rule run, not pull-request CI; the sweep's holder rule also force-cancels a judge queued
+for a runner). Only if GitHub refuses the cancel (Dec 17, run 50095311168, "waiting" on its environment for seven
+hours): (3) rename BOTH groups in `merge-rule.yml` in one `fixes-main` pull request, the job-level writer group
 (`merge-rule-writer-v2`, #8341) and the workflow-level admission prefix (`merge-rule-admit-v2-`, #8345). Renaming only
-the first leaves every new run waiting at admission with no job. A manual dispatch has its own admission key and gives
-one sweep in the meantime.
+the first leaves every new run waiting at admission with no job. The owner or the CI owner admin-merges that pull
+request, as #8341 and #8345 were, because the merge rule cannot judge its own fix. A manual dispatch has its own
+admission key and gives one sweep in the meantime.
 
 ### Independent review depth
 

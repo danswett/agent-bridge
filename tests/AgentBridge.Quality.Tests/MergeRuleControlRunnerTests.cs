@@ -69,6 +69,12 @@ public class MergeRuleControlRunnerTests
     [InlineData("          persist-credentials: false\n          sparse-checkout: quality", "          persist-credentials: true\n          sparse-checkout: quality")]
     [InlineData("          sparse-checkout: quality", "          sparse-checkout: quality\n          repository: other/repo")]
     [InlineData("        run: sleep 45", "        run: echo '${{ github.event.pull_request.title }}'")]
+    // Review, Dec 18: nothing of a pull request's, and nothing that runs before or beside the steps, on the key's machine.
+    [InlineData("        run: sleep 45", "        run: gh pr checkout 7")]
+    [InlineData("        run: sleep 45", "        run: git fetch origin refs/pull/7/merge")]
+    [InlineData("    environment: merge-rule\n", "    environment: merge-rule\n    container: ubuntu:24.04\n")]
+    [InlineData("    environment: merge-rule\n", "    environment: merge-rule\n    services:\n      db:\n        image: postgres\n")]
+    [InlineData("uses: actions/setup-dotnet@", "uses: other/setup-dotnet@")]
     public void The_control_runner_exception_admits_only_the_pinned_judge(string before, string after)
     {
         var yaml = MergeRule;
@@ -116,18 +122,43 @@ public class MergeRuleControlRunnerTests
         Assert.Equal(!allowed, kept);
     }
 
+    // Review, Dec 18: the reset is an rm -rf, so the tree must be the runner's own: no "..", resolved, under the folder
+    // the root-owned work-root file names, and never absent (a real job always has one).
     [Theory]
-    [InlineData(false, true, "repository file unreadable")]
-    [InlineData(true, false, "work tree is outside _work")]
-    public void The_hook_fails_closed_without_its_repository_file_or_with_a_tree_outside_the_work_folder(bool repositoryFile, bool underWork, string says)
+    [InlineData(null, "under", true, "repository file unreadable")]
+    [InlineData("\n", "under", true, "repository file names no repository")]
+    [InlineData("owner/repo\n", "elsewhere", true, "work tree is outside the runner's work folder")]
+    [InlineData("owner/repo\n", "dotdot", true, "work tree path has a .. segment")]
+    [InlineData("owner/repo\n", "unset", true, "work tree unreadable")]
+    [InlineData("owner/repo\n", "under", false, "work-root file unreadable")]
+    public void The_hook_fails_closed_without_its_files_or_with_a_tree_that_is_not_the_runners_own(string? repositoryText, string tree, bool workRoot, string says)
     {
-        var (exit, output, kept) = RunHook("status", Main, "owner/repo", repositoryFile, underWork);
+        var (exit, output, kept) = RunHook("status", Main, "owner/repo", repositoryText, tree, workRoot);
         Assert.Equal(1, exit);
         Assert.Contains(says, output, StringComparison.Ordinal);
+        Assert.DoesNotContain("allowed", output, StringComparison.Ordinal);
         Assert.True(kept);
     }
 
-    static (int Exit, string Output, bool Kept) RunHook(string eventName, string workflow, string repository, bool repositoryFile = true, bool underWork = true)
+    // A file an operator typed: a carriage return, a trailing space or another case still names the repository.
+    [Theory]
+    [InlineData("owner/repo\r\n", "under")]
+    [InlineData("owner/repo  \n", "under")]
+    [InlineData("Owner/Repo\n", "under")]
+    [InlineData("owner/repo\n", "dot")]
+    public void The_hook_reads_its_repository_file_forgivingly_and_resolves_the_tree_before_it_resets_it(string repositoryText, string tree)
+    {
+        var (exit, output, kept) = RunHook("status", Main, "owner/repo", repositoryText, tree);
+        Assert.Equal(0, exit);
+        Assert.Contains("ab-ci-control gate: allowed status", output, StringComparison.Ordinal);
+        Assert.False(kept);
+    }
+
+    [Fact]
+    public void The_hook_holds_the_branch_to_its_exact_case()
+        => Assert.Equal(1, RunHook("status", "owner/repo/.github/workflows/merge-rule.yml@refs/heads/Main", "owner/repo").Exit);
+
+    static (int Exit, string Output, bool Kept) RunHook(string eventName, string workflow, string repository, string? repositoryText = "owner/repo\n", string where = "under", bool workRoot = true)
     {
         var scratch = Directory.CreateTempSubdirectory("control-hook-").FullName;
         try
@@ -135,16 +166,20 @@ public class MergeRuleControlRunnerTests
             var hook = Path.Combine(scratch, "hook", "job-started.sh");
             Directory.CreateDirectory(Path.GetDirectoryName(hook)!);
             File.WriteAllText(hook, Hook);
-            if (repositoryFile) File.WriteAllText(Path.Combine(scratch, "hook", "repository"), "owner/repo\n");
-            var tree = Directory.CreateDirectory(Path.Combine(scratch, underWork ? "_work" : "elsewhere", "repo", "repo")).FullName;
+            if (repositoryText is not null) File.WriteAllText(Path.Combine(scratch, "hook", "repository"), repositoryText);
+            var work = Directory.CreateDirectory(Path.Combine(scratch, "_work")).FullName;
+            if (workRoot) File.WriteAllText(Path.Combine(scratch, "hook", "work-root"), work.Replace('\\', '/') + "\n");
+            var tree = Directory.CreateDirectory(Path.Combine(scratch, where == "elsewhere" ? "elsewhere/_work" : "_work", "repo", "repo")).FullName;
             var left = Path.Combine(tree, "left-by-the-last-job.txt");
             File.WriteAllText(left, "x");
+            var named = where switch { "dotdot" => Path.Combine(work, "other", "..", "repo", "repo"), "dot" => Path.Combine(work, ".", "repo", "repo"), _ => tree };
             var start = new ProcessStartInfo(OperatingSystem.IsWindows()
                 ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true, RedirectStandardError = true };
             start.ArgumentList.Add(hook.Replace('\\', '/'));
             foreach (var (key, value) in new Dictionary<string, string> { ["GITHUB_EVENT_NAME"] = eventName, ["GITHUB_WORKFLOW_REF"] = workflow,
-                ["GITHUB_REPOSITORY"] = repository, ["GITHUB_WORKSPACE"] = tree, ["GITHUB_RUN_ID"] = "1" })
+                ["GITHUB_REPOSITORY"] = repository, ["GITHUB_WORKSPACE"] = named, ["GITHUB_RUN_ID"] = "1" })
                 start.Environment[key] = value;
+            if (where == "unset") start.Environment.Remove("GITHUB_WORKSPACE");
             using var process = Process.Start(start)!;
             var output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
             process.WaitForExit();
