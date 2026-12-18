@@ -59,6 +59,8 @@ public sealed class ClaudeReviewFixTests
         claude.Answer(await claude.Next());
         await negotiate.WaitAsync(Within);
         claude.Say(Ask(Colour, request: "outside")); // no turn of ours is open
+        claude.Say(Ask(Colour, request: "outside")); // said once
+        Assert.Single(await Events(), x => x.Kind == "request-unopened:no-turn");
         Assert.Equal(("request-unopened:no-turn", null, 0), ((await Events()).Last() is var e ? (e.Kind, e.Turn, (await Now()).Unshown) : default));
         var turn = await InATurn(adapter, claude);
         claude.Say(Ask(Colour, request: "blank", tool: "  "));
@@ -67,15 +69,16 @@ public sealed class ClaudeReviewFixTests
         claude.Say(CanUseWrite.Replace("""{"file_path":"C:\\work\\note.txt","content":"hi"}""", "\"note.txt\"").Replace("66666666-6666-4666-8666-666666666666", "no-input"));
         claude.Say(Ask("""[{"question":"Which colour?","options":"Red"}]""", request: "malformed"));
         claude.Say(Ask("""[{"question":"Bad \ud800 text","options":[]}]""", request: "not-text"));
+        claude.Say(Ask(Colour, request: "bad-name").Replace("\"input\":{", "\"input\":{\"\\ud800\":1,")); // a member name the answer could not copy
         var waiting = await Now();
-        Assert.Equal((turn, 0, 5), (waiting.TurnId, waiting.OpenQuestions.Count, waiting.Unshown));
+        Assert.Equal((turn, 0, 6), (waiting.TurnId, waiting.OpenQuestions.Count, waiting.Unshown));
         var said = (await Events()).Where(x => x.Kind.StartsWith("request-", StringComparison.Ordinal)).Skip(1).ToList();
-        Assert.Equal(["request-unopened:no-tool-use-id", "request-unopened:not-shown-whole", "request-unopened:not-shown-whole", "request-unopened:not-shown-whole", "request-unopened:not-shown-whole"], said.Select(x => x.Kind));
+        Assert.Equal(["request-unopened:no-tool-use-id", "request-unopened:not-shown-whole", "request-unopened:not-shown-whole", "request-unopened:not-shown-whole", "request-unopened:not-shown-whole", "request-unopened:not-shown-whole"], said.Select(x => x.Kind));
         // Each names its turn and an id of its own, and no operation: nothing of what was asked is in the event.
         Assert.All(said, x => Assert.Equal((turn, null, true), (x.Turn, x.Op, x.Question is { } q && adapter.Question(q) is null && ((IQuestionSource)adapter).Asked(q) is null)));
-        Assert.Equal(5, said.Select(x => x.Question).Distinct().Count());
+        Assert.Equal(6, said.Select(x => x.Question).Distinct().Count());
         claude.Say("""{"type":"control_cancel_request","request_id":"malformed"}""");
-        Assert.Equal((4, ("request-closed", (string?)turn)), ((await Now()).Unshown, (await Events()).Select(x => (x.Kind, x.Turn)).Last()));
+        Assert.Equal((5, ("request-closed", (string?)turn)), ((await Now()).Unshown, (await Events()).Select(x => (x.Kind, x.Turn)).Last()));
         claude.Result("success", [turn]);
         Assert.Equal(0, (await Now()).Unshown);
         Assert.True(await claude.Silent() && claude.Written.Count == 2); // initialize and the one message: nothing was answered

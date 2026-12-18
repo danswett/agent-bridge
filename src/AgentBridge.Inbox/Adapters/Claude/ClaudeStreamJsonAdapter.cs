@@ -91,6 +91,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     // Requests of the open turn that opened nothing, by request id: each raised one request-unopened event, and the snapshot counts
     // them, so a turn waiting on a request nobody can answer is seen and can be cancelled. Forgotten with the turn.
     readonly Dictionary<string, Guid> unopened = [];
+    readonly HashSet<string> outside = []; // request ids already said as arriving with no turn of ours open
     // Turns that ended, by id, with how: "completed" (a success result) or the result's subtype, "cancelled" or "error".
     readonly Dictionary<string, string> ended = [];
     readonly Queue<string> endedOrder = [];
@@ -524,7 +525,8 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         {
             if (down is not null) { return; }
             var qid = new Guid(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes($"{RuntimeEpoch:N}|{sessionId}|{open?.Uuid}|{r.RequestId}")).AsSpan(0, 16));
-            if (open is null) { Emit("request-unopened:" + NoTurn, null, null, qid); return; }
+            // Said once a request id, for as many ids as are remembered; past that a repeat is said again.
+            if (open is null) { if (outside.Count < capacity ? outside.Add(r.RequestId) : !outside.Contains(r.RequestId)) { Emit("request-unopened:" + NoTurn, null, null, qid); } return; }
             if (questions.ContainsKey(qid)) { return; } // already open
             why ??= retired.Contains(qid) ? Repeat : questions.Count + retired.Count >= capacity ? AtCapacity : null;
             if (why is not null)
@@ -553,6 +555,9 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
                 asked.Add(new(Text(p, "description") is { Length: > 0 } what ? $"{shown}: {what}" : shown, "Permission", AllowOrDeny, false));
                 return asked[0].Text.Length > MaxTextChars ? NotShownWhole : null;
             }
+            // The answer copies the input's members by name: a name that is not valid text throws here, so the request is never opened
+            // only to be unanswerable.
+            foreach (var member in given.EnumerateObject()) { _ = member.Name; }
             if (Prop(given, "questions") is not { ValueKind: JsonValueKind.Array } list || list.GetArrayLength() is 0 or > MaxQuestions) { return NotShownWhole; }
             foreach (var q in list.EnumerateArray())
             {
