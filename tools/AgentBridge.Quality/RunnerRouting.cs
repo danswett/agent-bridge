@@ -163,7 +163,7 @@ static partial class RunnerRouting
         if (file != "merge-rule.yml" || name != "evaluate" || HasMergeKey(job)
             || Regex.Replace(Text(route), @"\s+", " ").Trim() != TrustedControl
             || !job.Children.TryGetValue("environment", out var environment) || Text(environment) != "merge-rule"
-            || job.Children.ContainsKey("container") || job.Children.ContainsKey("services")
+            || job.Children.ContainsKey("container") || job.Children.ContainsKey("services") || job.Children.ContainsKey("uses")
             || !job.Children.TryGetValue("steps", out var node) || node is not YamlSequenceNode steps) return false;
         var commands = steps.Children.OfType<YamlMappingNode>().ToList();
         var checkouts = commands.Where(s => s.Children.TryGetValue("uses", out var uses)

@@ -75,6 +75,10 @@ public class MergeRuleControlRunnerTests
     [InlineData("    environment: merge-rule\n", "    environment: merge-rule\n    container: ubuntu:24.04\n")]
     [InlineData("    environment: merge-rule\n", "    environment: merge-rule\n    services:\n      db:\n        image: postgres\n")]
     [InlineData("uses: actions/setup-dotnet@", "uses: other/setup-dotnet@")]
+    [InlineData("uses: actions/setup-dotnet@", "uses: docker://alpine@")]
+    [InlineData("uses: actions/setup-dotnet@", "uses: actions/checkout/../evil@")]
+    [InlineData("uses: actions/setup-dotnet@", "uses: ./local@")]
+    [InlineData("    environment: merge-rule\n", "    environment: merge-rule\n    uses: ./.github/workflows/other.yml\n")]
     public void The_control_runner_exception_admits_only_the_pinned_judge(string before, string after)
     {
         var yaml = MergeRule;
@@ -125,13 +129,18 @@ public class MergeRuleControlRunnerTests
     // Review, Dec 18: the reset is an rm -rf, so the tree must be the runner's own: no "..", resolved, under the folder
     // the root-owned work-root file names, and never absent (a real job always has one).
     [Theory]
-    [InlineData(null, "under", true, "repository file unreadable")]
-    [InlineData("\n", "under", true, "repository file names no repository")]
-    [InlineData("owner/repo\n", "elsewhere", true, "work tree is outside the runner's work folder")]
-    [InlineData("owner/repo\n", "dotdot", true, "work tree path has a .. segment")]
-    [InlineData("owner/repo\n", "unset", true, "work tree unreadable")]
-    [InlineData("owner/repo\n", "under", false, "work-root file unreadable")]
-    public void The_hook_fails_closed_without_its_files_or_with_a_tree_that_is_not_the_runners_own(string? repositoryText, string tree, bool workRoot, string says)
+    [InlineData(null, "under", "ok", "repository file unreadable")]
+    [InlineData("\n", "under", "ok", "repository file names no repository")]
+    [InlineData("owner/repo\n", "elsewhere", "ok", "work tree is outside the runner's work folder")]
+    [InlineData("owner/repo\n", "dotdot", "ok", "work tree path has a .. segment")]
+    [InlineData("owner/repo\n", "unset", "ok", "work tree unreadable")]
+    [InlineData("owner/repo\n", "relative", "ok", "work tree is not an absolute path")]
+    // The folder beside it whose name only begins the same is not inside it.
+    [InlineData("owner/repo\n", "evil", "ok", "work tree is outside the runner's work folder")]
+    [InlineData("owner/repo\n", "under", "none", "work-root file unreadable")]
+    [InlineData("owner/repo\n", "under", "empty", "work-root file must hold one line")]
+    [InlineData("owner/repo\n", "under", "two", "work-root file must hold one line")]
+    public void The_hook_fails_closed_without_its_files_or_with_a_tree_that_is_not_the_runners_own(string? repositoryText, string tree, string workRoot, string says)
     {
         var (exit, output, kept) = RunHook("status", Main, "owner/repo", repositoryText, tree, workRoot);
         Assert.Equal(1, exit);
@@ -146,19 +155,25 @@ public class MergeRuleControlRunnerTests
     [InlineData("owner/repo  \n", "under")]
     [InlineData("Owner/Repo\n", "under")]
     [InlineData("owner/repo\n", "dot")]
-    public void The_hook_reads_its_repository_file_forgivingly_and_resolves_the_tree_before_it_resets_it(string repositoryText, string tree)
+    [InlineData("owner/repo\n", "slash")]
+    [InlineData("owner/repo\n", "under", "slash")]
+    public void The_hook_reads_its_repository_file_forgivingly_and_resolves_the_tree_before_it_resets_it(string repositoryText, string tree, string workRoot = "ok")
     {
-        var (exit, output, kept) = RunHook("status", Main, "owner/repo", repositoryText, tree);
+        var (exit, output, kept) = RunHook("status", Main, "owner/repo", repositoryText, tree, workRoot);
         Assert.Equal(0, exit);
         Assert.Contains("ab-ci-control gate: allowed status", output, StringComparison.Ordinal);
         Assert.False(kept);
     }
 
-    [Fact]
-    public void The_hook_holds_the_branch_to_its_exact_case()
-        => Assert.Equal(1, RunHook("status", "owner/repo/.github/workflows/merge-rule.yml@refs/heads/Main", "owner/repo").Exit);
+    // GitHub's owner and repository names ignore case; a file name and a branch do not.
+    [Theory]
+    [InlineData("Owner/Repo/.github/workflows/merge-rule.yml@refs/heads/main", "Owner/Repo", 0)]
+    [InlineData("owner/repo/.github/workflows/merge-rule.yml@refs/heads/Main", "owner/repo", 1)]
+    [InlineData("owner/repo/.github/workflows/Merge-Rule.yml@refs/heads/main", "owner/repo", 1)]
+    public void The_hook_ignores_case_in_the_repository_name_only(string workflow, string repository, int exit)
+        => Assert.Equal(exit, RunHook("status", workflow, repository).Exit);
 
-    static (int Exit, string Output, bool Kept) RunHook(string eventName, string workflow, string repository, string? repositoryText = "owner/repo\n", string where = "under", bool workRoot = true)
+    static (int Exit, string Output, bool Kept) RunHook(string eventName, string workflow, string repository, string? repositoryText = "owner/repo\n", string where = "under", string workRoot = "ok")
     {
         var scratch = Directory.CreateTempSubdirectory("control-hook-").FullName;
         try
@@ -168,11 +183,13 @@ public class MergeRuleControlRunnerTests
             File.WriteAllText(hook, Hook);
             if (repositoryText is not null) File.WriteAllText(Path.Combine(scratch, "hook", "repository"), repositoryText);
             var work = Directory.CreateDirectory(Path.Combine(scratch, "_work")).FullName;
-            if (workRoot) File.WriteAllText(Path.Combine(scratch, "hook", "work-root"), work.Replace('\\', '/') + "\n");
-            var tree = Directory.CreateDirectory(Path.Combine(scratch, where == "elsewhere" ? "elsewhere/_work" : "_work", "repo", "repo")).FullName;
+            var root = work.Replace('\\', '/');
+            if (workRoot != "none") File.WriteAllText(Path.Combine(scratch, "hook", "work-root"), workRoot switch { "empty" => "\n", "two" => root + "\n" + root + "\n", "slash" => root + "/\n", _ => root + "\n" });
+            var tree = Directory.CreateDirectory(Path.Combine(scratch, where switch { "elsewhere" => "elsewhere/_work", "evil" => "_work-evil", _ => "_work" }, "repo", "repo")).FullName;
             var left = Path.Combine(tree, "left-by-the-last-job.txt");
             File.WriteAllText(left, "x");
-            var named = where switch { "dotdot" => Path.Combine(work, "other", "..", "repo", "repo"), "dot" => Path.Combine(work, ".", "repo", "repo"), _ => tree };
+            var named = where switch { "dotdot" => Path.Combine(work, "other", "..", "repo", "repo"), "dot" => Path.Combine(work, ".", "repo", "repo"),
+                "slash" => tree + "/", "relative" => "_work/repo/repo", _ => tree };
             var start = new ProcessStartInfo(OperatingSystem.IsWindows()
                 ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true, RedirectStandardError = true };
             start.ArgumentList.Add(hook.Replace('\\', '/'));

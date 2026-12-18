@@ -27,10 +27,12 @@ case " $allowed_events " in *" $ev "*) ;; *) refuse "event $ev is not one merge-
 # The last job's tree never reaches this one (the runner empties its own temp folder for every job). The reset is an
 # rm -rf, so the tree must be the runner's own: named, with no ".." in it, and once resolved, inside work-root.
 [ -r "$here/work-root" ] || refuse "work-root file unreadable"
+[ "$(grep -c . "$here/work-root")" = 1 ] || refuse "work-root file must hold one line"
 root=$(line "$here/work-root"); d="${GITHUB_WORKSPACE:-}"
 [ -n "$root" ] && [ -n "$d" ] || refuse "work tree unreadable"
 case "/${d//\\//}/" in */../*) refuse "work tree path has a .. segment: $d";; esac
 if command -v cygpath >/dev/null 2>&1; then d=$(cygpath -u "$d"); root=$(cygpath -u "$root"); fi
+case "$d" in /*) ;; *) refuse "work tree is not an absolute path: $d";; esac
 d=$(realpath -m -- "$d") && root=$(realpath -m -- "$root") || refuse "work tree unresolvable"
 case "$d" in "$root"/?*) ;; *) refuse "work tree is outside the runner's work folder: $d";; esac
 if [ -d "$d" ]; then find "$d" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + || refuse "work tree reset failed"; fi
