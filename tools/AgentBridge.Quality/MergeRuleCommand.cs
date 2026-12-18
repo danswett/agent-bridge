@@ -720,9 +720,16 @@ static partial class MergeRuleCommand
             {
                 output.WriteLine($"::warning::merge-rule: {MergeRule.Printable(why)}");
                 // A top that couldn't be read fails alone, at the head the stacks listed for it.
-                if (post && faulted is not null)
-                    try { session.GitHub.PostStatus(session.Slug, faulted, "error", MergeRule.StatusContext, MergeRule.Truncate(MergeRule.Printable($"Stack: {why}")), postUrl); }
-                    catch (Exception e) when (e is InvalidOperationException or OperationCanceledException) { output.WriteLine($"::error::merge-rule: could not post on {MergeRule.Short(faulted)} ({e.Message})."); }
+                if (post && faulted is { Length: > 0 })
+                    try
+                    {
+                        var says = MergeRule.Truncate(MergeRule.Printable($"Stack: {why}"));
+                        using var statuses = session.Rest($"repos/{session.Slug}/commits/{faulted}/statuses?per_page=100");
+                        var newest = statuses.RootElement.EnumerateArray().FirstOrDefault(s => s.GetProperty("context").GetString() == MergeRule.StatusContext);
+                        if (newest.ValueKind != JsonValueKind.Object || newest.GetProperty("state").GetString() != "error" || newest.GetProperty("description").GetString() != says)
+                            session.GitHub.PostStatus(session.Slug, faulted, "error", MergeRule.StatusContext, says, postUrl);
+                    }
+                    catch (Exception e) { output.WriteLine($"::error::merge-rule: could not post on {MergeRule.Short(faulted)} ({e.Message})."); }
             }
         }
         output.WriteLine($"Timing open-list elapsed_ms={clock.ElapsedMilliseconds} complete={listCut is null} prs={prs.Count}");
@@ -2067,18 +2074,23 @@ static partial class MergeRuleCommand
         string? unread = null;
         try
         {
+            long? first = null;
             for (var page = 1; ; page++)
             {
                 if (page > StackPages)
                     throw new InvalidOperationException($"more than {StackPages * 100} native stacks");
                 using var doc = session.Rest($"repos/{session.Slug}/stacks?per_page=100&page={page}");
+                var leads = doc.RootElement.EnumerateArray().Select(s => (long?)s.GetProperty("number").GetInt64()).FirstOrDefault();
+                if (page > 1 && leads is not null && leads == first)
+                    throw new InvalidOperationException("the stacks listing repeats a page");
+                first = leads;
                 foreach (var stack in doc.RootElement.EnumerateArray())
                     if (ReadStack(session, stack) is { Top: { } top } read && read.Layers.Count > 1)
                     {
                         foreach (var (member, _, _) in read.Layers) session.Stacks.TryAdd(member, read);
                         tops[top] = read.Layers[^1].Sha;
                     }
-                if (doc.RootElement.GetArrayLength() == 0) break;
+                if (doc.RootElement.GetArrayLength() < 100) break;
             }
         }
         catch (Exception e) when (e is not OperationCanceledException)
@@ -2088,7 +2100,7 @@ static partial class MergeRuleCommand
             tops.Clear();
         }
         session.Unlisted = new(null, [], unread);
-        var standing = new List<int>();
+        var standing = new Dictionary<int, string>();
         try
         {
             var (owner, name) = Split(session.Slug);
@@ -2101,7 +2113,7 @@ static partial class MergeRuleCommand
                 var page = doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequests");
                 foreach (var node in page.GetProperty("nodes").EnumerateArray())
                     if (StandingSuccess(node, session.Config))
-                        standing.Add(node.GetProperty("number").GetInt32());
+                        standing[node.GetProperty("number").GetInt32()] = node.GetProperty("headRefOid").GetString() ?? "";
                 var info = page.GetProperty("pageInfo");
                 cursor = info.GetProperty("hasNextPage").GetBoolean() ? info.GetProperty("endCursor").GetString() : null;
             }
@@ -2111,12 +2123,11 @@ static partial class MergeRuleCommand
         {
             session.StackFaults.Enqueue((null, $"couldn't list the pull requests off {session.Config.Base}, so a former top may keep a success: {e.Message}"));
         }
-        foreach (var number in tops.Keys.Union(standing).Order())
+        foreach (var number in tops.Keys.Union(standing.Keys).Order())
         {
             try
             {
                 FetchOne(session, number, checks: false, history: false, out var light);
-                // One the listing calls a top but that is into the base keeps its place in the ordinary list.
                 if (light.StackTop)
                 {
                     prs.RemoveAll(p => p.Number == number);
@@ -2125,7 +2136,7 @@ static partial class MergeRuleCommand
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
-                session.StackFaults.Enqueue((tops.GetValueOrDefault(number), $"couldn't read #{number}: {e.Message}"));
+                session.StackFaults.Enqueue((tops.GetValueOrDefault(number) ?? standing.GetValueOrDefault(number), $"couldn't read #{number}: {e.Message}"));
             }
         }
     }
@@ -2134,7 +2145,8 @@ static partial class MergeRuleCommand
     internal static bool StandingSuccess(JsonElement node, MergeRuleConfig config) =>
         node.GetProperty("baseRefName").GetString() != config.Base
         && node.GetProperty("commits").GetProperty("nodes").EnumerateArray().FirstOrDefault() is { ValueKind: JsonValueKind.Object } last
-        && last.GetProperty("commit").GetProperty("status") is { ValueKind: JsonValueKind.Object } status
+        && last.TryGetProperty("commit", out var commit) && commit.ValueKind == JsonValueKind.Object
+        && commit.GetProperty("status") is { ValueKind: JsonValueKind.Object } status
         && status.GetProperty("contexts").EnumerateArray().Any(s => s.GetProperty("context").GetString() == MergeRule.StatusContext
             && s.GetProperty("state").GetString() == "SUCCESS" && Login(s.GetProperty("creator")) == config.StatusPoster);
 
