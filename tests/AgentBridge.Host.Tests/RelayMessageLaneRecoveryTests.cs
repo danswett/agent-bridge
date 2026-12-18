@@ -106,7 +106,7 @@ public sealed class RelayMessageLaneRecoveryTests : IDisposable
         Assert.Equal(acks, relay.Acks.Count);
         Assert.Equal(journal, disk.Count);
         Assert.Equal(1, Payloads());
-        Assert.Equal(2, log.Count(l => l.Contains($"relay message {message.Request:D}: lane answered Refused;", StringComparison.Ordinal)));
+        Assert.Equal(2, log.Count(l => l.Contains($"relay message {message.Request:D}: lane answered Refused (requestReused);", StringComparison.Ordinal)));
         Assert.Equal(message.Request.ToString("D"), Assert.Single(host.ReadQueue("t").Messages).Request);
         var scheduler = host.Resolve().Scheduler!;
         await host.Screens.RefreshAsync("t");
