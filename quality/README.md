@@ -233,7 +233,12 @@ progress pushes often. So a push to a draft PR runs, in CI:
 - once the PR is ready (never on a draft or a main push), the merge rule's static rules in that job
   (`merge-rule-static`): `size_cap` on merge-rule's own facts (main's current `quality/merge-rule.yml`
   and GitHub's compare of main...head), which fails the job with merge-rule's own text, and
-  `outcome_guard`, a warning only, since the description can satisfy it (a failed read warns too);
+  `outcome_guard`, a warning only, since the description can satisfy it (a failed read warns too).
+  A stack layer, a pull request into another pull request's branch, is sized on that branch...head, its own change:
+  sized on main...head the whole stack under it counted, the plan failed and none of a layer's shards ran (Dec 18:
+  a 294-line layer read as WHOLE=714; 142 layers open). Each layer obeys the caps by itself, and because merge-rule
+  posts on no layer, a layer whose compare can't be read fails here. A layer's run tests it merged into its base
+  branch, not main, so a stack is validated by its top once main is merged into its lowest layer and carried up;
 - the repository guards (`repo-guards`, below), native checks of the tracked files that fail that job in seconds, on every pull request and main push;
 - the machine-name scan (`machine-name-scan`, Chief rule Dec 15), a step of that job on every pull request and main
   push: a line the change adds that names a fleet machine (MachineNameScanTests' and NeutralMachineNameTests' rules)
