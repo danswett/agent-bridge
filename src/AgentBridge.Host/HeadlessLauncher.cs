@@ -523,7 +523,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // How long the new host gives the keepers that were in a turn to register again before it says which did.
     public TimeSpan CameBackWithin { get; init; } = TimeSpan.FromMinutes(2);
     // After an update's restart: the sessions that had a turn running across it, or whose keeper is gone, and what became of each keeper.
-    public Action<IReadOnlyList<(UpdateTurn Turn, KeeperFate Fate)>>? TurnsAcrossUpdate { get; set; }
+    public Action<IReadOnlyList<(UpdateTurn Turn, KeeperFate Fate, string What)>>? TurnsAcrossUpdate { get; set; }
 
     // An update's stop given back: the host keeps running, so there is nothing for a next host to say.
     public void UpdateAbandoned() => UpdateTurns.Take(root, log);
@@ -540,19 +540,24 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         // is a resumed session, whose turn did not carry over. Gone: ended with the host (a keeper the host's job held) or by the update.
         KeeperFate Fate(UpdateTurn t) => Existing()?.Launch(t.Request) is not { } row ? KeeperFate.Gone : row.Suspended ? KeeperFate.Resumed
             : !Channels.Connected().Contains(t.Request) ? KeeperFate.Gone : row.Keeper == t.Keeper ? KeeperFate.Same : KeeperFate.Resumed;
-        while (turns.Any(t => Fate(t) == KeeperFate.Gone) && clock() < until) { await Task.Delay(KeeperCheck, ct); }
-        var said = turns.Select(t => (t, Fate(t))).Where(t => t.t.Turn is not null || t.Item2 == KeeperFate.Gone).ToList();
+        // A capture showed the notice over-claiming: "the turn went on" was said from the reconnect alone, though a keeper that comes back
+        // may hold a turn that never ends (the adapter closes a turn only on the prompt's response). Only what its keeper reports over the
+        // new connection is said: that turn still open, no longer open, or nothing reported yet. Its report is waited for like its return.
+        bool Unsaid(UpdateTurn t) => Fate(t) == KeeperFate.Gone || (Fate(t) == KeeperFate.Same && t.Turn is not null && !Channels.Heard(t.Request));
+        while (turns.Any(Unsaid) && clock() < until) { await Task.Delay(KeeperCheck, ct); }
+        var said = turns.Select(t => (t, Fate(t))).Where(t => t.t.Turn is not null || t.Item2 == KeeperFate.Gone).Select(t => (t.t, t.Item2, t.Item2 switch
+        {
+            KeeperFate.Same => "its keeper is connected again; " + (!Channels.Heard(t.t.Request) ? "it has not yet reported whether the turn that was running is still open"
+                : Channels.TurnOf(t.t.Session, clock())?.Turn.Turn == t.t.Turn ? "the turn that was running is still open" : "the turn that was running has since ended"),
+            KeeperFate.Resumed => "the session was resumed under a new keeper; the turn that was running did not carry over, and its outcome is unknown",
+            _ => $"its keeper has not connected again in {CameBackWithin.TotalSeconds:0} s (it ended with the host or by the update); the session is not running"
+                + (t.t.Turn is null ? "" : ", the turn's outcome is unknown") + "; resume it from Launch",
+        })).ToList();
         if (said.Count == 0) { return; }
-        foreach (var (t, fate) in said)
+        foreach (var (t, _, what) in said)
         {
             log($"[keeper-update-turn] session {t.Session[..Math.Min(8, t.Session.Length)]} " + (t.Turn is null ? "had no turn running" : $"had turn {t.Turn} running")
-                + " when the host restarted for the update: " + fate switch
-                {
-                    KeeperFate.Same => "its keeper is connected again, and the turn went on",
-                    KeeperFate.Resumed => "the session was resumed under a new keeper; the turn that was running did not carry over, and its outcome is unknown",
-                    _ => $"its keeper has not connected again in {CameBackWithin.TotalSeconds:0} s (it ended with the host or by the update); the session is not running"
-                        + (t.Turn is null ? "" : ", the turn's outcome is unknown") + "; resume it from Launch",
-                });
+                + $" when the host restarted for the update: {what}");
         }
         try { TurnsAcrossUpdate?.Invoke(said); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"the turns running across the update could not be said: {e.GetType().Name}"); }

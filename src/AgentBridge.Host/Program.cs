@@ -1467,10 +1467,8 @@ async Task<int> ServeAsync(HostHandover handover)
     headless.TurnsAcrossUpdate = turns =>
     {
         string Named(UpdateTurn t) => fleetNames.Get(t.Session) ?? $"session {t.Session[..Math.Min(8, t.Session.Length)]}";
-        string Those(KeeperFate fate, string what) => turns.Where(t => t.Fate == fate).Select(t => Named(t.Turn)).ToList() is { Count: > 0 } these ? $" {string.Join(", ", these)}: {what}." : "";
-        _ = push?.NotifyMachine("", machine.Name, "The host restarted for an update." + Those(KeeperFate.Same, "the turn that was running went on")
-            + Those(KeeperFate.Resumed, "resumed; the turn that was running did not carry over, and its outcome is unknown")
-            + Those(KeeperFate.Gone, "not running (ended with the host or by the update); resume it from Launch"), silent: turns.All(t => t.Fate == KeeperFate.Same));
+        _ = push?.NotifyMachine("", machine.Name, "The host restarted for an update." + string.Concat(turns.Select(t => $" {Named(t.Turn)}: {t.What}.")),
+            silent: turns.All(t => t.Fate == KeeperFate.Same));
     };
     if (local is not null) { _ = Task.Run(async () => { try { await headless.ReportUpdateTurnsAsync(stop.Token); } catch (OperationCanceledException) { } }); }
     headless.InPackage = keeper => KeeperImage.InFolder(keeper, AppContext.BaseDirectory) != false;

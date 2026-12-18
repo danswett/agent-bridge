@@ -105,6 +105,9 @@ public sealed partial class HeadlessLauncherTests
         var before = Open();
         var (back, gone, other, paused) = (await Connected(before, "t7"), await Connected(before, "t9"), await Connected(before, "t3"), await Connected(before, "t5"));
         var (idleGone, idleBack) = (await Connected(before, null), await Connected(before, null));
+        // A capture showed "the turn went on" said from the reconnect alone. Of a keeper that is back, only what it then reports is said:
+        // `back` reports its turn still open, `ended` reports none, `quiet` reports nothing before the notice.
+        var (ended, quiet) = (await Connected(before, "t2"), await Connected(before, "t4"));
         Assert.NotNull(await before.SuspendForUpdateAsync());
         var started = spawned.Count;
         // `other` is recorded as another process than the one that registers below; `paused` was suspended for the update.
@@ -112,23 +115,32 @@ public sealed partial class HeadlessLauncherTests
         Assert.Equal(paused.Key, Assert.Single(Store()!.SuspendAll([(paused.Key, Store()!.Launch(paused.Key)!.Keeper!)], overTurns: true).Suspended));
 
         var lines = new List<string>();
-        var said = new List<(UpdateTurn Turn, KeeperFate Fate)>();
+        var said = new List<(UpdateTurn Turn, KeeperFate Fate, string What)>();
         var after = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
             (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Add)
         { KeeperCheck = TimeSpan.FromMilliseconds(10), CameBackWithin = TimeSpan.FromMilliseconds(200) });
         after.TurnsAcrossUpdate = said.AddRange;
-        foreach (var again in new[] { back, other, idleBack })
+        foreach (var again in new[] { back, other, idleBack, ended, quiet })
         {
             Assert.Null(await after.Registration()!.RegisterAsync(again.Key, again.Nonce, Keeper));
             Assert.Null(after.Launch()!.CommitSession(again.Key, Keeper.Identity, again.Session));
-            after.Channels.Registered(again.Key, new KeeperChannelsTests.Chan());
+            var over = new KeeperChannelsTests.Chan();
+            after.Channels.Registered(again.Key, over);
+            if (again.Key == quiet.Key) { continue; }
+            var turn = again.Key == back.Key ? "t7" : again.Key == other.Key ? "t3" : null;
+            after.Channels.Report(over, JsonSerializer.SerializeToElement(new { request = again.Key.ToString("D"), turn, since = turn is null ? null : DateTimeOffset.UtcNow.ToString("O"), held = 0, urgent = 0 }), DateTimeOffset.UtcNow);
         }
 
         await after.ReportUpdateTurnsAsync(CancellationToken.None);
 
-        Assert.Equal(new[] { (back.Session, KeeperFate.Same), (gone.Session, KeeperFate.Gone), (other.Session, KeeperFate.Resumed), (paused.Session, KeeperFate.Resumed), (idleGone.Session, KeeperFate.Gone) }.Order(),
-            said.Select(t => (t.Turn.Session, t.Fate)).Order());
-        Assert.Contains(lines, l => l.Contains($"session {back.Session[..8]} had turn t7 running when the host restarted for the update: its keeper is connected again, and the turn went on", StringComparison.Ordinal));
+        Assert.Equal(new[] { (back.Session, KeeperFate.Same), (ended.Session, KeeperFate.Same), (quiet.Session, KeeperFate.Same), (gone.Session, KeeperFate.Gone), (other.Session, KeeperFate.Resumed),
+            (paused.Session, KeeperFate.Resumed), (idleGone.Session, KeeperFate.Gone) }.Order(), said.Select(t => (t.Turn.Session, t.Fate)).Order());
+        string Line(string session, string turn) => Assert.Single(lines, l => l.StartsWith($"[keeper-update-turn] session {session[..8]} had turn {turn} running when the host restarted for the update: ", StringComparison.Ordinal));
+        Assert.EndsWith(": its keeper is connected again; the turn that was running is still open", Line(back.Session, "t7"), StringComparison.Ordinal);
+        Assert.EndsWith(": its keeper is connected again; the turn that was running has since ended", Line(ended.Session, "t2"), StringComparison.Ordinal);
+        Assert.EndsWith(": its keeper is connected again; it has not yet reported whether the turn that was running is still open", Line(quiet.Session, "t4"), StringComparison.Ordinal);
+        Assert.DoesNotContain(lines, l => l.Contains("went on", StringComparison.Ordinal));
+        Assert.Equal(said.Single(t => t.Turn.Session == back.Session).What, Line(back.Session, "t7")[(Line(back.Session, "t7").IndexOf("update: ", StringComparison.Ordinal) + 8)..]);
         Assert.Contains(lines, l => l.Contains($"session {other.Session[..8]} had turn t3 running", StringComparison.Ordinal) && l.Contains("was resumed under a new keeper; the turn that was running did not carry over, and its outcome is unknown", StringComparison.Ordinal));
         Assert.Contains(lines, l => l.Contains($"session {gone.Session[..8]} had turn t9 running", StringComparison.Ordinal) && l.Contains("the session is not running, the turn's outcome is unknown; resume it from Launch", StringComparison.Ordinal));
         Assert.Contains(lines, l => l.Contains($"session {idleGone.Session[..8]} had no turn running", StringComparison.Ordinal) && l.Contains("the session is not running; resume it from Launch", StringComparison.Ordinal));
@@ -136,6 +148,11 @@ public sealed partial class HeadlessLauncherTests
         StillTheKeepersClaim(back.Op!.Value);
         StillTheKeepersClaim(gone.Op!.Value);
         Assert.True(Store()!.Launch(gone.Key)!.Registered);
+
+        // What a keeper reported counts for the connection it reported over: on a new one, nothing is known until it reports again.
+        Assert.True(after.Channels.Heard(back.Key));
+        after.Channels.Registered(back.Key, new KeeperChannelsTests.Chan());
+        Assert.False(after.Channels.Heard(back.Key));
 
         said.Clear();
         await after.ReportUpdateTurnsAsync(CancellationToken.None);
