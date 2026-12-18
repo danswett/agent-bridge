@@ -2167,6 +2167,10 @@ A native GitHub stack lands by its top only (owner, Dec 17, 2026: "by top only, 
 - **Cost.** One stacks read before and one after, and for each layer one light and one full read plus a compare, per
   judgement of a top; a layer read at a head is not read again in the same run. A scoped run about a pull request into `main`
   makes one stacks read, to learn whether it is a stack's lowest layer.
+- **A sweep that never drains.** While stack tops are judged a sweep makes at most 3 passes. One still not drained then (a
+  re-read that keeps failing, with no problem to stop on) ends incomplete: a warning in the log and the summary, no
+  checkpoint, a non-zero exit, as a sweep with a problem ends; the next event or the cron sweeps again. With the rule off a
+  sweep repeats while main keeps changing under it, as before. The re-read before a post reads only that head's pull requests.
 - **One head's lock.** A run started with `--head-lock` (`MERGE_RULE_HEAD_LOCK`) posts only on the head it locked: an event
   about a layer then leaves the top to the sweep.
 - **Not yet.** `pull_request_target` still starts runs only for pull requests into `main` (it runs the base branch's copy of

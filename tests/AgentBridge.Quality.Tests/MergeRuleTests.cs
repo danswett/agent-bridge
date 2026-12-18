@@ -6365,6 +6365,8 @@ public partial class MergeRuleTests
         public Func<string, string>? CommitHistoryFor { get; init; }
         /// <summary>Answers any REST path it returns JSON for (or throws for) before the defaults.</summary>
         public Func<string, string?>? RestFor { get; init; }
+        /// <summary>Fails any GraphQL query it returns an exception for.</summary>
+        public Func<string, Exception?>? GraphQLFails { get; init; }
         /// <summary>quality/merge-rule.yml at a commit (the ref asked for); null, or unset, fails the read; "!base64 " sends the rest as the content.</summary>
         public Func<string, string?>? MergeRuleAt { get; init; }
         public bool RespectLightQueries { get; init; } = true;
@@ -6451,6 +6453,7 @@ public partial class MergeRuleTests
         JsonDocument GraphQLCore(string query, IReadOnlyDictionary<string, object> variables)
         {
             queries.Add(query);
+            if (GraphQLFails?.Invoke(query) is { } boom) throw boom;
             if (failChecks && query.Contains("checkSuites", StringComparison.Ordinal))
                 throw new InvalidOperationException("gh: HTTP 502");
             if (variables.TryGetValue("number", out var number))
