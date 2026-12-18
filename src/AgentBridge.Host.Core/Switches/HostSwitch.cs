@@ -22,7 +22,7 @@ public sealed class HostSwitch
     SwitchEntry arrival;
     SwitchEntry? departure;
     (string Cause, string By, SwitchMark At)? asked;
-    (SwitchMark At, int? Keepers, int? Sessions)? held;
+    (SwitchMark At, (int Keepers, int Sessions)? Had)? held;
     bool complete, left, said;
     Task tail = Task.CompletedTask;
 
@@ -105,17 +105,27 @@ public sealed class HostSwitch
         Queue(() => Changed?.Invoke());
     }
 
-    // Someone asked this host to leave: an update, a restart, a heal, a stop. Asked again, the last one counts.
+    // Someone asked this host to leave: an update, a restart, a heal, a stop. Asked again, the last one counts, and a
+    // fence held for the ask before (a stop that was not carried out after all) is forgotten.
     public void Asked(string cause, string by) => Safe(() =>
     {
+        held = null;
         asked = (cause, by, Now(time, run));
         log($"switch: phase {SwitchRecord.Asked} at {Stamp(asked.Value.At)} cause={cause} by={by}");
     });
 
-    // The stop fence is held (no new delivery starts), with the keepers and sessions there are to come back; and given
-    // back, when the stop is not carried out after all.
-    public void Held(Func<int>? keepers = null, Func<int>? sessions = null) => Safe(() => held ??= (Now(time, run), keepers?.Invoke(), sessions?.Invoke()));
-    public void Released() => Safe(() => held = null);
+    // The keepers connected and the live sessions now: what there is to come back, read as this host stops accepting work.
+    public Func<(int Keepers, int Sessions)>? Counts { get; set; }
+
+    // The stop fence is held (no new delivery starts) with the commit still to come: an update's stop suspends the
+    // keepers in between, so both the time and the counts are taken here. Other stops commit at once (Closed).
+    public void Held() => Safe(() => held ??= (Now(time, run), Had()));
+
+    (int Keepers, int Sessions)? Had()
+    {
+        try { return Counts?.Invoke(); }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return null; }
+    }
 
     // The departure is committed: this host has stopped accepting work. A host that never served leaves the departure it
     // found as it was (the machine has been without a host since then), and none where there was none.
@@ -126,11 +136,15 @@ public sealed class HostSwitch
         if (!arrival.Has(Stores)) { complete = true; departure = arrival.Unfinished(); }
         else
         {
+            Changed = null;   // leaving: nobody is told of what this start came to any more
             Complete();
             var now = Now(time, run);
             var why = asked is { } a && now.At - a.At.At <= AskedFor ? a : ((string Cause, string By, SwitchMark At)?)null;
-            var leaving = new SwitchEntry { Cause = why?.Cause ?? "unknown", By = why?.By, From = version, KeepersBefore = held?.Keepers, SessionsBefore = held?.Sessions }
-                .With(SwitchRecord.Closed, held?.At ?? now);
+            // A fence as old as a stale ask was given back long ago: this leaving is not that stop.
+            var fence = held is { } h && now.At - h.At.At <= AskedFor ? h : ((SwitchMark At, (int Keepers, int Sessions)? Had)?)null;
+            var had = fence is { } taken ? taken.Had : Had();
+            var leaving = new SwitchEntry { Cause = why?.Cause ?? "unknown", By = why?.By, From = version, KeepersBefore = had?.Keepers, SessionsBefore = had?.Sessions }
+                .With(SwitchRecord.Closed, fence?.At ?? now);
             departure = why is { } known ? leaving.With(SwitchRecord.Asked, known.At) : leaving;
             Say(SwitchRecord.Closed, departure.Marks[SwitchRecord.Closed]);
         }

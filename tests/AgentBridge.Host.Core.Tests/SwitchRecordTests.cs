@@ -27,9 +27,11 @@ public sealed class SwitchRecordTests : IDisposable
         old.Mark(SwitchRecord.Pipe);
         old.Mark(SwitchRecord.Stores, 5);
         After(30);
+        old.Counts = () => (2, 5);
         old.Asked(cause, "app");
         After(0.2);
-        old.Held(() => 2, () => 5);
+        old.Held();
+        old.Counts = () => (0, 5);   // suspended behind the fence: what there was is what was read as it was taken
         After(0.3);   // an update's stop suspends the keepers behind the fence before it commits
         old.Closed();
         After(0.5);
@@ -84,9 +86,8 @@ public sealed class SwitchRecordTests : IDisposable
         old.Mark(SwitchRecord.Pipe);
         old.Mark(SwitchRecord.Stores, 1);
         old.Asked("stop", "app");   // refused busy, say: the host went on
+        old.Held();
         After(16 * 60);
-        old.Held(() => 2, () => 1);
-        old.Released();
         old.Exited();
         await old.Flushed;
         logged.Clear();
