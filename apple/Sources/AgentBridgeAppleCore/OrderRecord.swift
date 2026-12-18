@@ -121,7 +121,9 @@ enum OrderRecord {
     }
 
     /// A group name: 1-40 code points, no controls, nothing trim would remove (Zs, tab, line terminators).
+    /// JavaScript trim's set: Foundation's also holds U+0085 (NEL), which JS keeps, so a NEL is refused, not trimmed.
     static let space = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))
+        .subtracting(CharacterSet(charactersIn: "\u{85}"))
     private static func name(_ text: String?) -> Bool {
         guard let text, (1 ... 40).contains(text.unicodeScalars.count), !badText(text) else { return false }
         return text.unicodeScalars.elementsEqual(text.trimmingCharacters(in: space).unicodeScalars)

@@ -54,6 +54,16 @@ private final class GroupStore: SessionOrderStorage {
     #expect(order.groups == [SessionGroup(id: work, name: "Work")])
 }
 
+// The S6v entry cases from pwa/test/unit/groups.test.mjs (#8270); a lone surrogate can't be a Swift String.
+@Test func groupNamesRefuseControlsAtEitherEndLikeThePWA() throws {
+    let order = SessionOrder()
+    for name in ["a\nb", "tab\there", "x\u{0}", "nel\u{85}", "\u{85}nel", "del\u{7F}", "a\u{7}b", "b\u{9F}c"] {
+        #expect(throws: SessionGroupError.nameCharacters) { try order.createGroup(name) }
+    }
+    #expect(order.groups.isEmpty)
+    #expect(try order.validateGroupName("\u{FEFF}\u{A0}Ops\u{3000}") == "Ops")
+}
+
 @Test func groupNamesAreTrimmedUniqueAndCapped() throws {
     let order = SessionOrder()
     let work = try order.createGroup(" Work ")
