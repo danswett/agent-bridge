@@ -183,6 +183,14 @@ public sealed class SlotPointer(string root)
         return held is null ? [] : [.. new[] { held.State.Current, held.State.Previous }.OfType<Target>()];
     }
 
+    // A package the pointer names that is there but can't be opened to read just now.
+    internal bool Busy() => Targets().Any(target =>
+    {
+        var package = Path.Combine(root, target.Package.Replace('/', Path.DirectorySeparatorChar));
+        try { using var file = new FileStream(package, FileMode.Open, FileAccess.Read, FileShare.Read); return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return e is not (FileNotFoundException or DirectoryNotFoundException); }
+    });
+
     internal static string Folder(Target target) => target.Slot.RelativePath.Replace('\\', '/').Split('/')[1];
 
     // The generation high-water mark a legacy restoration left; null when none. Damaged is refused, never read as none.

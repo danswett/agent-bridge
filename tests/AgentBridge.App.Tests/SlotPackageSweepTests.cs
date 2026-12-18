@@ -55,7 +55,7 @@ public sealed partial class SlotPreparationTests
         AsAnOlderReleaseLeftIt();
         var generation = new SlotPointer(Root).Generation();
         var logs = new List<string>();
-        Assert.True(SlotMigration.Relocate(Root, logs.Add));
+        Assert.Null(SlotMigration.Relocate(Root, logs.Add));
         Assert.Equal("slot packages: moved out of the downloader's reach", Assert.Single(logs));
         Assert.DoesNotContain(".nupkg", Named(), StringComparison.Ordinal);
         Assert.Equal(generation, new SlotPointer(Root).Generation());
@@ -63,7 +63,7 @@ public sealed partial class SlotPreparationTests
         Assert.Equal(first, SlotMigration.Ledger(Path.Combine(Root, "stable-entry.json")));
         var named = Named();
         Sweep();
-        Assert.True(SlotMigration.Relocate(Root, logs.Add));
+        Assert.Null(SlotMigration.Relocate(Root, logs.Add));
         Assert.Equal(named, Named());
         Assert.Single(logs);
         using (var launch = SlotEntry.Resolve(Root, "AgentBridge.exe", logs.Add)) { Assert.Equal(second, launch.Target); }
@@ -92,36 +92,95 @@ public sealed partial class SlotPreparationTests
         }
         // The copy an interrupted run made is taken up, even once the sweep has had the old file.
         else { Sweep(); }
-        Assert.True(SlotMigration.Relocate(Root));
+        Assert.Null(SlotMigration.Relocate(Root));
         Assert.DoesNotContain(".nupkg", Named(), StringComparison.Ordinal);
         using var read = new SlotPointer(Root).Read();
         Assert.Equal(target, read!.Target);
     }
 
     [Theory]
-    [InlineData("migration")]
-    [InlineData("update")]
+    [InlineData("migration"), InlineData("install"), InlineData("update")]
     public void Nothing_is_moved_and_no_download_is_allowed_while_a_migration_or_an_update_is_under_way(string busy)
     {
         Activated("first");
         AsAnOlderReleaseLeftIt();
         var before = Named();
-        using (var held = busy == "migration" ? new FileStream(Path.Combine(Root, ".migration.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None) : null)
+        using (var held = busy == "update" ? null : new FileStream(Path.Combine(Root, busy == "install" ? Path.Combine("packages", ".velopack_lock") : ".migration.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
         {
             if (held is null) { File.WriteAllText(Path.Combine(Root, "update-txn.json"), "{"); }
             var logs = new List<string>();
-            Assert.False(SlotMigration.Relocate(Root, logs.Add));
-            Assert.StartsWith("slot packages: not moved out of the downloader's reach yet (", Assert.Single(logs));
+            var why = SlotMigration.Relocate(Root, logs.Add);
+            // A recorded update says what it is and that only a reinstall clears it; a held lock says to wait.
+            Assert.Equal(held is null, why == SlotMigration.Unfinished);
+            Assert.Equal($"slot packages: not moved out of the downloader's reach yet ({why})", Assert.Single(logs));
         }
         Assert.Equal(before, Named());
         File.Delete(Path.Combine(Root, "update-txn.json"));
-        Assert.True(SlotMigration.Relocate(Root));
+        Assert.Null(SlotMigration.Relocate(Root));
         // Nothing left that a sweep could take: a package already gone, or a pointer that can't be read, holds up no download.
         Sweep();
         File.WriteAllText(PointerFile, "{");
-        Assert.True(SlotMigration.Relocate(Root));
+        Assert.Null(SlotMigration.Relocate(Root));
     }
 
+    // #8385: a scanner or a backup holding the old file is not "gone already": nothing is downloaded until it is moved.
+    [Theory]
+    [InlineData("package"), InlineData("relocator")]
+    public void A_package_that_is_held_or_a_second_relocation_downloads_nothing_and_changes_nothing(string held)
+    {
+        var target = Activated("first");
+        AsAnOlderReleaseLeftIt();
+        var before = Named();
+        var old = Path.ChangeExtension(Path.Combine(Root, target.Package), ".nupkg");
+        if (held == "package") { using (new FileStream(old, FileMode.Open, FileAccess.Read, FileShare.None)) { Assert.NotNull(SlotMigration.Relocate(Root)); } }
+        // The second of two at once is refused by the first one's locks, and the first still finishes.
+        else { Assert.Null(SlotMigration.Relocate(Root, checkpoint: step => { if (step == "copied") { Assert.NotNull(SlotMigration.Relocate(Root)); Assert.Equal(before, Named()); } })); }
+        Assert.Equal(held == "package", before == Named());
+        Assert.True(File.Exists(old));
+        Assert.Null(SlotMigration.Relocate(Root));
+        Sweep();
+        using var read = new SlotPointer(Root).Read();
+        Assert.Equal(target, read!.Target);
+    }
+
+    [Fact]
+    public void A_previous_slot_alone_is_moved_and_a_kept_name_is_one_a_deployed_launcher_accepts()
+    {
+        var first = Activated("first");
+        AsAnOlderReleaseLeftIt();
+        var second = Activated("second");
+        Assert.Null(SlotMigration.Relocate(Root));
+        Sweep();
+        Assert.Equal(new[] { second, first }, new SlotPointer(Root).Targets());
+        using (var rollback = new SlotPointer(Root).Pin(first)) { }
+        // The whole rule a root launcher applies to a pointer's package (CheckReference, SafeRelative). The launchers
+        // deployed at v0.1.14857 and v0.1.15178 apply this same rule, which has no say on the extension but refuses
+        // any other folder: why the kept name stays in packages\.
+        SlotPointer.CheckReference(second);
+        Assert.True(SlotPayloadRules.SafeRelative(second.Package) && second.Package.Split('/') is ["packages", _] && second.Package.EndsWith(SlotMigration.Kept));
+        Assert.Throws<InvalidDataException>(() => SlotPointer.CheckReference(second with { Package = "slot-" + second.Package }));
+        // A package whose bytes have changed is not worth keeping: said, not copied, and no download waits for it.
+        AsAnOlderReleaseLeftIt();
+        File.AppendAllText(Path.ChangeExtension(Path.Combine(Root, second.Package), ".nupkg"), "changed");
+        var logs = new List<string>();
+        Assert.Null(SlotMigration.Relocate(Root, logs.Add));
+        Assert.Contains(logs, line => line.EndsWith("is no longer its slot's bytes, so it is not kept", StringComparison.Ordinal));
+        Assert.Contains(".nupkg", File.ReadAllText(PointerFile), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_package_another_program_holds_is_busy_not_missing_and_is_tried_again()
+    {
+        var target = Activated("first");
+        var package = Path.Combine(Root, target.Package);
+        var hold = new FileStream(package, FileMode.Open, FileAccess.Read, FileShare.None);
+        var release = Task.Delay(700).ContinueWith(_ => hold.Dispose());
+        using (var launch = SlotEntry.Resolve(Root, "AgentBridge.exe")) { Assert.Equal(target, launch.Target); }
+        await release;
+        using (new FileStream(package, FileMode.Open, FileAccess.Read, FileShare.None))
+        { Assert.StartsWith("Slot package busy: ", Assert.Throws<PackageMismatchException>(() => SlotEntry.Resolve(Root, "AgentBridge.exe")).Message); }
+        Assert.True(Directory.Exists(Path.Combine(Root, target.Slot.RelativePath)));
+    }
     [Fact]
     public void A_slot_whose_package_is_gone_starts_from_its_kept_verification_and_still_updates()
     {

@@ -59,10 +59,18 @@ public static class SlotEntry
 
     static Launch Current(string root, SlotPointer pointer, string entry, Action<string>? log)
     {
-        SlotPointer.Snapshot? snapshot;
-        try { snapshot = pointer.Read(log); }
-        catch (Exception e) when (SlotPointer.Damaged(e) || e is System.Text.Json.JsonException) { return LegacyFallback(root, entry, e, log); }
-        return snapshot is null ? Legacy(root, entry) : Pinned(snapshot, entry);
+        // A package that is there but held by another program (a scanner, a backup) is busy, not missing: tried again
+        // for a couple of seconds, then refused as busy, never as a slot to repair (#8385).
+        for (var attempt = 1; ; attempt++)
+        {
+            try { return pointer.Read(log) is { } snapshot ? Pinned(snapshot, entry) : Legacy(root, entry); }
+            catch (PackageMismatchException e) when (pointer.Busy())
+            {
+                if (attempt < 5) { Thread.Sleep(500); continue; }
+                throw new PackageMismatchException($"Slot package busy: another program holds it open, so the slot could not be verified ({e.Message}) Close what holds it, or try again in a moment.");
+            }
+            catch (Exception e) when (SlotPointer.Damaged(e) || e is System.Text.Json.JsonException) { return LegacyFallback(root, entry, e, log); }
+        }
     }
 
     static Launch LastHealthy(string root, SlotPointer pointer, SlotPointer.Target previous, string entry, Action<string>? log)
