@@ -172,6 +172,7 @@ pulls newer revisions; only `releaseBatch()` calls the store's visual batch call
 Call `pull()` on reconnect or after the write-budget window to drain coalesced edits.
 Wire/union overflow and conflicting tombstone-day metadata fail closed without dropping
 local edits. This adds no adapter, title schema, trust decision or sync activation.
+The Windows port is `src/AgentBridge.App.Core/OrderSync.cs` with the `SessionOrder` sync store.
 
 A remote change never moves a row under the pointer, during a drag, or with a row menu open, and
 never while a row is grabbed (#1209). It applies as one batch when the pointer leaves the list or on
