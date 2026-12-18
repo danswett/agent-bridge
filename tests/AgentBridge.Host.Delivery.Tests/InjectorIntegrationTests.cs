@@ -666,6 +666,42 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
         }
     }
 
+    // The real worker on a real console: the screen read says where the cursor is, in the rows' own coordinates, and a send
+    // held to that cell is typed there and nowhere else. An input box's caret is the cursor, and its cell is the only thing that
+    // tells an empty box showing a hint from the same words typed (#7947, and Claude's hint read as a draft; seen live Dec 16).
+    [WindowsTheory]
+    [InlineData(0, 0, true)]
+    [InlineData(1, 0, false)]
+    [InlineData(0, -1, false)]
+    public async Task The_screen_read_says_where_the_cursor_is_and_a_send_held_to_that_cell_is_typed_only_there(int columnOff, int rowOff, bool types)
+    {
+        string[] shown = ["● Done.", "", "> Try \"refactor <filepath>\""];
+        var echo = StartEcho(show: shown);
+        var injector = new WorkerInjector(Worker);
+
+        var screen = await ReadScreen(injector, echo.Pid);
+
+        Assert.Null(screen.Problem);
+        Assert.Equal(shown, screen.Rows!.Take(shown.Length));
+        // The echo leaves the cursor after the last character it showed: column 27 of that row, where a caret stands after those
+        // words typed, and not column 2, where it stands in an empty box that only shows them as a hint.
+        Assert.Equal(new ScreenCell(shown[^1].Length, shown.Length - 1), screen.Cursor);
+
+        var at = new ScreenCell(screen.Cursor!.Value.Column + columnOff, screen.Cursor.Value.Row + rowOff);
+        var result = await injector.InjectAsync(echo.Pid, new KeyPlan([new KeySend("x", false, 0, 0, null, [ScreenRowCheck.Cursor(at)])]));
+
+        if (types)
+        {
+            Assert.Equal(InjectionStatus.Typed, result.Status);
+            Assert.NotEmpty(Keys(WaitFor(echo.Log, lines => Keys(lines).Count > 0 ? lines : null)));
+        }
+        else
+        {
+            Assert.Equal((InjectionStatus.NothingTyped, WorkerInjector.ScreenChanged), (result.Status, result.Detail));
+            Assert.Empty(Keys(WaitFor(echo.Log, lines => lines)));
+        }
+    }
+
     // A person's draft in Copilot's input box on a real console, read by the real worker: the
     // reply is refused with the draft shown, and not one key reaches the console (#825).
     [WindowsFact]
@@ -691,9 +727,10 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
     }
 
     [WindowsFact]
-    public async Task A_reply_into_a_box_read_as_its_hint_sends_no_Enter_while_the_hint_is_still_drawn()
+    public async Task A_reply_into_a_box_read_as_its_hint_is_typed_but_sends_no_Enter_while_the_box_never_reads_back_its_words()
     {
-        // Under the idle footer the words are the CLI's hint; were they someone's, typing would not replace them, and no Enter goes.
+        // Under the idle footer the words are the CLI's hint, so the reply is typed (a draft types nothing, above); were they someone's,
+        // typing would not replace them, the box never reads back just the reply, and no Enter goes.
         string[] hint = [.. CopilotIdle.Take(3), "\u2503 half a thought", .. CopilotIdle.Skip(4)];
         var echo = StartEcho(show: hint);
         using var f = new Fixture();
@@ -708,8 +745,9 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
 
         var result = await replies.ReplyAsync(new AgentBridge.Protocol.ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = "go on", IntentSource = () => AgentBridge.Protocol.ReplyIntent.Steer });
 
-        Assert.NotEqual(AgentBridge.Protocol.AnswerOutcome.Delivered, result.Outcome);
-        Assert.DoesNotContain(Keys(WaitFor(echo.Log, lines => Keys(lines) is { Count: > 0 } ? lines : null)), k => k.Split(' ')[^1] == "13");
+        Assert.Equal(AgentBridge.Protocol.AnswerOutcome.Unconfirmed, result.Outcome);
+        var keys = Keys(WaitFor(echo.Log, lines => Keys(lines).Any(k => k.Split(' ')[^1] == "103") ? lines : null));
+        Assert.DoesNotContain(keys, k => k.Split(' ')[^1] == "13");
     }
 
     static ReplyService AttachmentReplies(Fixture f, AgentBridge.Host.Core.SessionSource source, IConsoleInjector injector,
