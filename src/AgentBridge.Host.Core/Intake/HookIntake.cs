@@ -470,9 +470,27 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
         if (expired) { _log("dropped an expired hook failure note"); }
         else if (failure is { } f)
         {
-            journal.Record(JournalContract.Draft(JournalKind.HookFailed, JournalOutcome.Failed, version: f.Version,
-                exception: new JournalException(f.Type, [])));
+            var draft = JournalContract.Draft(JournalKind.HookFailed, JournalOutcome.Failed, version: f.Version,
+                exception: new JournalException(f.Type, []));
+            if (FirstHookFailure(JournalContract.Fit(draft) ?? draft)) { journal.Record(draft); }
         }
+    }
+
+    // #7449: a hook that fails on every event would fill the journal with the same HookFailed. Each
+    // failure, by the release and type the journal keeps, is journaled once a window; its repeats
+    // are dropped (the entry has no count to carry them in). Kept in memory, for a few at most.
+    internal static readonly TimeSpan HookFailureWindow = TimeSpan.FromMinutes(10);
+    internal const int MaxHookFailureKeys = 64;
+    readonly Dictionary<string, DateTimeOffset> _hookFailures = new(StringComparer.Ordinal);
+
+    bool FirstHookFailure(JournalEntry fit)
+    {
+        var now = _time.GetUtcNow();
+        var key = $"{fit.Version}|{fit.Exception?.Type}";
+        if (_hookFailures.TryGetValue(key, out var since) && now - since < HookFailureWindow && now >= since) { return false; }
+        _hookFailures[key] = now;
+        if (_hookFailures.Count > MaxHookFailureKeys) { _hookFailures.Remove(_hookFailures.MinBy(p => p.Value).Key); }
+        return true;
     }
 
     void StandBack(string why, bool daemon = true)

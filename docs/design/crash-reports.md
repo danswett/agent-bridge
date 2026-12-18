@@ -185,7 +185,8 @@ frees its slot for a new one and is never journaled; a failure that finds every 
 twice, is counted in the hook log as `failure note dropped`. The host's hook intake renames a note to its `.claimed`
 name and removes it before journaling it, so a pass stopped midway never journals a note twice. The host's hook intake reads
 each note (strictly, at most 1 KiB, never through a link or a linked folder), removes it, fit or not, and journals it as `HookFailed`,
-whose release and type the journal keeps only from its closed sets. `host.crashes` carries it like a host crash, and
+whose release and type the journal keeps only from its closed sets. The same release and type is journaled once in ten minutes;
+repeats inside that window are removed unjournaled, so a hook failing on every event cannot fill the journal (#7449). `host.crashes` carries it like a host crash, and
 the app offers it the same way, as "The Slipgates agent hook failed" with `Component: "hook"`. No hook uploads.
 
 ## Opt-in and automatic send
