@@ -30,6 +30,7 @@ goes to stderr. `launches status|list` are unchanged and keep their own output
 | `grants list [--json] [--machine <node id>]` | Person, or the agent for its own subject | Receiver-side counters and state; read only, never acts |
 | `fleet launch --grant <id> [--target <node id>] --request <uuid> ...` | Agent subject | Launch under a grant, local or remote |
 | `fleet launch --request <uuid> --agent <id> --resume <session id> [--target <node id>] ...` | Agent subject | Reopen a stored session in its own folder, local or remote (no grant, no `--workspace`; owner, Dec 15) |
+| `fleet launch ... --replaces <session id>` | Agent subject | Record on the roster the exact session (canonical id, never a name) this new launch replaces; refused with `--resume` ([roster.md](../protocol/roster.md), Replaced session) |
 | `fleet end [--grant <id>] --session <session-id> [--target <node id>] --request <uuid> [--force] [--chief-override]` | Agent subject | Stop any session on this or another host of the account (no `--grant`; `--force` for a working one), or under a grant |
 | `launches status --request <uuid> --json` | Same user | Existing read of an outcome ([host-launch.md](../host-launch.md), #3533); wrappers always pass `--json` |
 
@@ -139,19 +140,30 @@ safety gates still apply; see [native-launcher.md section 4.2](native-launcher.m
 
 `--end-when-idle` (`"endWhenIdle": true` in `--json`) takes no value and is
 stored on the host's request record. The target host ends the session at its first
-quiet idle after work, plus 30 s, only while its `agents.endWhenIdle.enabled` is
-`true` ([host-config.md](../host-config.md); off by default), while its launch
+quiet idle after work, plus 30 s, unless its `agents.endWhenIdle.enabled` is stated
+`false` ([host-config.md](../host-config.md); on by default, and then its log says
+`end when idle: off (...)` once), while its launch
 record is kept (24 hours), and only within the `fleet end` gates: an approved launch
 workspace and no unpushed or uncommitted work; otherwise its log says
 `end when idle: <id> kept (<reason>)`. With display role
 `lead` it refuses `bad-argument` (exit 2) before contacting the host; given twice it
 also exits 2.
 
+Headless is the default (owner, Dec 15): a grantless launch that names neither `--headless` nor `--typed` is
+started headless by the host whenever it can take it (Copilot, a new session in a plain workspace, no worker role,
+agent scope, attachments, asked-for effort or context, or launch profile, the headless path composed,
+`agents.headless.copilot` on, the host signed in and its headless launch store with room), and typed otherwise, with the
+reason in the host's log. All of it is checked before anything is persisted or started, so it is not refused for being
+headless (only a store filled by another launch in between still refuses). An effort or context only the host's own
+defaults for the agent give is not applied (the headless runtime applies only the model), said in one log line (owner,
+Dec 15). The headless launch store holds 128 launch rows; at the cap it prunes its oldest finished one (a session ended or
+moved back to the console, or a start given up) to make room, so only a host with 128 live headless launches starts these launches typed. `--typed` (`"headless": false` in `--json`) starts a typed session, on any route. An older host refuses `--typed`
+`bad-argument`; it launches typed anyway, so leave the flag off there.
 `--headless` (`"headless": true` in `--json`) takes no value and asks for a headless
 Copilot session: it runs under a keeper over ACP and its input is inbox-owned
 ([session-adoption.md section 4](session-adoption.md)). It needs the all-zero grant,
-`--agent copilot` and no `--isolated`; otherwise, or as `"headless": false` or given
-twice, it refuses `bad-argument` (exit 2) before contacting the host. The host still
+`--agent copilot` and no `--isolated`; otherwise, or given with `--typed` or twice, it refuses `bad-argument` (exit 2)
+before contacting the host. The host still
 refuses it unless `agents.headless.copilot` is on and its headless path is composed,
 the workspace is a plain approved one, and no worker `role` (launch.workerMcp) or
 agent scope is asked for. A remote (`--target`) headless launch runs its source's
