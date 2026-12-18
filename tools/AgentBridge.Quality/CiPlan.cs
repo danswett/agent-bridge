@@ -66,7 +66,7 @@ static partial class CiPlan
     // merely mentions the expression is not it (YAML comments never reach the parsed scalar).
     const string AppStepRun = "\"result=$((ConvertFrom-Json $env:NEEDS -AsHashtable).app.result ?? 'null')\" | Add-Content $env:GITHUB_OUTPUT";
     const string ConcurrencyGroup =
-        "${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}";
+        "${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.run_id) }}";
     const string CancelInProgress = "${{ github.event_name == 'pull_request' }}";
     // publish's own group, keeping every waiting publish (queue: max) where the default lets the
     // next to arrive replace the one waiting: a re-run of an old run could otherwise replace a

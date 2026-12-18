@@ -37,10 +37,12 @@ internal sealed record FleetLaunchContext(FleetLaunchInput Input, GrantSubject S
     // Phase 1 (#6382): no grant named; admitted only while agents.restrictions is off, with no grant counters.
     public bool Ungranted => Input.Grant == Guid.Empty;
 }
+// The message is the fixed wire code; Detail, when set, is a fixed host-side cause for this host's log only, never sent or audited.
 // Field names the offending launch field or flag of a bad-argument refusal when one is known. It can come from remote JSON, so only a short
 // ASCII alphanumeric name (after any leading dashes) is kept.
-internal sealed class FleetLaunchDenied(string reason, string? field = null) : InvalidOperationException(reason)
+internal sealed class FleetLaunchDenied(string reason, string? detail = null, string? field = null) : InvalidOperationException(reason)
 {
+    public string? Detail { get; } = detail;
     public string? Field { get; } = field is { Length: > 0 and <= 40 } && field.TrimStart('-') is { Length: > 0 } bare
         && bare.All(char.IsAsciiLetterOrDigit) ? field : null;
 }
@@ -89,7 +91,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     // A bad launch is refused bad-argument naming its first offending field (FleetLaunchDenied.Field), never with a serializer's own text.
     internal static FleetLaunchInput Parse(JsonElement data)
     {
-        static FleetLaunchDenied Bad(string field) => new("bad-argument", field);
+        static FleetLaunchDenied Bad(string field) => new("bad-argument", field: field);
         if (data.ValueKind != JsonValueKind.Object || ProtocolJson.ByteCount(data) > LaunchProtocol.MaxRequest) { throw Bad("launch"); }
         if (data.EnumerateObject().GroupBy(p => p.Name).FirstOrDefault(g => g.Count() != 1) is { } twice) { throw Bad(twice.Key); }
         if (Required.FirstOrDefault(name => !data.TryGetProperty(name, out _)) is { } absent) { throw Bad(absent); }
@@ -120,7 +122,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         if (input.LaunchProfile is not null && !Identity.IsValidProfile(input.LaunchProfile)) { return "launchProfile"; }
         if (input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null) { return "displayRole"; }
         if (input.SeatRole is not null && (!LaunchProtocol.IsRole(input.SeatRole) || input.DisplayRole is null)) { return "seatRole"; }
-        if (input.Headless is not null && (input.Headless != true || input.Grant != Guid.Empty || input.Agent != "copilot" || input.Isolated
+        // true asks for headless (unset: the host decides, headless by default for this route); false is typed (--typed).
+        if (input.Headless == true && (input.Grant != Guid.Empty || input.Agent != "copilot" || input.Isolated
             || input.Effort is not null || input.Context is not null)) { return "headless"; }
         if (LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"), Claim = input.Claim, DisplayRole = input.DisplayRole }) is not null)
         { return "claim"; }
@@ -228,12 +231,14 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     {
         var input = context.Input;
         var (settings, problem) = HostSettings.Load(folder);
-        if (problem is not null || settings.SectionProblems.Any()) { throw new FleetLaunchDenied("policy"); }
+        if (problem is not null || settings.SectionProblems.Any())
+        { throw new FleetLaunchDenied("policy", problem is not null ? "config.json cannot be read" : "config.json has a setting problem (agent-bridge-host config show)"); }
         if (settings.ReadOnly || !settings.Launch.Enabled || !settings.Agents.Enabled || !settings.Agents.LaunchEnabled)
         { throw new FleetLaunchDenied("kill-switch"); }
         if (context.Ungranted && settings.Agents.Restrictions) { throw new FleetLaunchDenied("grant-missing"); }
         // With no grant the own-account boundary is the remaining fence: the host must still be signed in to the account it prepared under.
-        if (context.Ungranted && (account() is not { Length: > 0 } current || current != context.Subject.Account)) { throw new FleetLaunchDenied("policy"); }
+        if (context.Ungranted && (account() is not { Length: > 0 } current || current != context.Subject.Account))
+        { throw new FleetLaunchDenied("policy", "this host is not signed in to the launch's account"); }
         // Under 1 GiB free on the profile's disk (agent-launch-scope.md section 11); free space that cannot be read allows the launch.
         if ((disk ?? credentials.FleetGrant.Disk).Refusal() is not null) { throw new FleetLaunchDenied("diskLow"); }
         var inbound = settings.Agents.InboundLocal.Launch;
@@ -374,7 +379,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     internal GrantSubject RemoteSubject(GrantSubject s) => account() is { Length: > 0 } mine && s.Account == mine && s.SourceHost != device
         && s.SourceHost.Length == 32 && s.SourceHost.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')
         && !string.IsNullOrWhiteSpace(s.Session) && !string.IsNullOrWhiteSpace(s.Credential) && s.ProcessInstance.Pid > 0
-        ? s : throw new FleetLaunchDenied("policy");
+        ? s : throw new FleetLaunchDenied("policy", "the stated subject is not a session on another host of this host's account");
     // A local subject keeps the credential-store principal; a remote one is keyed by its own source host.
     string Principal(GrantSubject s) => s.SourceHost == device ? credentials.SessionPrincipal(s.Session)
         : AgentProtocol.Principal(s.SourceHost, s.Session);

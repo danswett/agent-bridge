@@ -12,6 +12,11 @@ public static partial class LaunchProtocol
 {
     public const string Capability = "sessions.launch";
     public const string Options = "launch.options";
+    // B2/B3 (#7697, #7698): a host that says this announces each change to what launch.options answers, as OptionsChanged, on the
+    // channel that serves it and only to one whose hello asked for changes (as hello.changed). A client then asks again only when a
+    // notice's version differs from the answer it holds; without it, it asks when the Launch page opens, as before. Never polled.
+    public const string Notice = "launch.options.notice";
+    public const string OptionsChanged = "launch.options.changed";
     public const string Launch = "session.launch";
 
     // The opening prompt. One request carries it whole, so it is bounded well inside a
@@ -288,6 +293,14 @@ public sealed record LaunchOptions
     // Set when the host admits a headless Copilot launch now (its headless path is composed and agents.headless.copilot is on): a client may
     // then offer the Headless tick (headless on the launch).
     public bool? Headless { get; init; }
+    // B3 (#7698): increases with each change within one host run (a restart may start it again, so any other value is a change).
+    public int? Version { get; init; }
+}
+
+// launch.options.changed: what launch.options answers changed; Version is the answer's version now.
+public sealed record LaunchOptionsChanged
+{
+    public required int Version { get; init; }
 }
 
 // Resumable sessions the host did not check in time. Reason is "deadline", the only value v1

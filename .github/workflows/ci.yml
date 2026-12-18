@@ -53,8 +53,22 @@ permissions:
 # judges main's newest finished run by run id (or a newer one still going once its own jobs make it green) and ignores cancelled or unfinished product evidence (quality/README.md §4.9),
 # and publish's checks keep releases in version and commit order (publish-gate). A re-run (attempt 2 on) has a group of
 # its own too, its run id, never cancelled.
+# One release at a time: every release dispatch of main (critical-release, or release dev or train: the runs named Release
+# critical, dev or train, which publish-pending's train and the release hold count as a release going) shares one group, and
+# nothing in it is cancelled while it runs. A second one waits its turn, holding no runner, and a third replaces the one waiting
+# (GitHub keeps one; a later dispatch is of a later head, which holds the earlier one's commits). A re-run of a release run is in
+# the group as well, and arrives like a dispatch: it waits, and it too replaces the one waiting, so an old release isn't re-run
+# while another waits. Dec 16: run 49925559263's re-run ran beside run 49935890097, a newer commit's release, queued 24 minutes
+# for the pool that one was using and published nothing ("older than the published"; 109 minutes in all); Dec 17: run
+# 50029815534, a second dispatch of one commit, had to be cancelled by hand. To let the waiting release go first, cancel the
+# one running. Any other run by hand keeps its run id (plan refuses it), so it can neither wait behind a release nor replace
+# one waiting. Keeping every waiting run (publish's queue) can't be combined with a pull request's cancel-in-progress.
+# A release replaced while it waited shows as cancelled with no jobs run: dispatch it again.
+# The cost: the wait has no timer, so a hung release now holds every release by hand too (before, only the train) until someone
+# cancels it or its jobs time out, and ha-integration, app-pack, app and publish-gate have no timeout-minutes (GitHub's six hours
+# each). Giving those four a timeout is a slice of its own: pull requests and main pushes run them too.
 concurrency:
-  group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
+  group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -200,6 +214,37 @@ jobs:
             [ "$used" -lt 4 ] || fail "$used dev or critical releases in the last 24 hours, at most 4; the train publishes next"
           fi
           echo "::notice title=run by hand::release=$mode of $SHA: R0 and R1 green, daily ring $daily, latest release ${latest:-none}"
+      # One release at a time (the workflow's concurrency): this run waited for the release dispatched before it, which may by now
+      # have shipped this very commit (Dec 17: run 50029815534, dispatched a minute after 50029613304), and a re-run of every job
+      # may find a later release out (Dec 16: run 49925559263, whose publish then said "older than the published"; a re-run of
+      # the failed jobs alone keeps this job's first result, so publish's own check is still what stops that one).
+      # Either would run the whole ring to publish nothing, or the same commit twice, so it stops here, before the checkout. A
+      # commit released before this dispatch may be released again (critical: a repair; the guard above refuses dev and train),
+      # and so may a re-run of the run that published this version. A failed read refuses nothing: a critical release never
+      # waits on the API, and publish's own checks hold either way.
+      - name: A release that waited its turn isn't one already out
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Said with every refusal, since the person reading one is looking for a release that didn't happen: the other way to lose
+          # one is to be replaced while waiting (a later dispatch, or a re-run of an older release run, took the one waiting place).
+          fail() { echo "::error title=one release at a time::$1. (A release that instead shows as cancelled with no jobs run was replaced while it waited by a later dispatch or a re-run: dispatch it again.)"; exit 1; }
+          unread() { echo "::warning title=one release at a time::couldn't read $1, so this isn't checked here; publish's own checks hold"; exit 0; }
+          latest=$(gh api "repos/$REPO/releases?per_page=100" --jq '[.[] | select(.draft == false) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))] | sort_by(ltrimstr("v") | split(".") | map(tonumber)) | last // ""') || unread "the releases"
+          if [ -z "$latest" ] || [ "$latest" = "v$APP_VERSION" ]; then exit 0; fi
+          [ "$(printf '%s\n' "${latest#v}" "$APP_VERSION" | sort -V | tail -n 1)" = "$APP_VERSION" ] || fail "$latest is out and this run's v$APP_VERSION is older (a re-run of a release another overtook), so it would publish nothing; dispatch a release of main's head instead"
+          released=$(gh api "repos/$REPO/commits/$latest" --jq '.sha') || unread "$latest's commit"
+          [ "$released" = "$SHA" ] || exit 0
+          published=$(gh api "repos/$REPO/releases/tags/$latest" --jq '.published_at') || unread "when $latest was published"
+          created=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '.created_at') || unread "when this run was dispatched"
+          stamp='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+          [[ "$published" =~ $stamp && "$created" =~ $stamp ]] || unread "the two times ('$published', '$created')"
+          [[ "$published" < "$created" ]] || fail "$SHA was released as $latest at $published, after this release was dispatched ($created): a second dispatch of the same commit, with nothing more to publish"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -861,6 +906,12 @@ jobs:
     # (#129); this caps what a hang can cost.
     # Keep Windows shard 9's (the remainder's) job cap from cancelling its longer test step.
     timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || 30 }}
+    # A release dispatch's windows-11-arm leg may fail without failing the run: both gates already waive that failure (#2454),
+    # so it never stopped a release, yet it painted one that shipped red (Dec 16: the train's run 49833308434 published
+    # v0.1.14443 and is red on this leg alone), and a red run that shipped teaches everyone to ignore red. The job itself stays
+    # red and says so (the step before the last). Only this leg and only on a dispatch: the daily ring's leg, every x64 shard
+    # and every other job fail their run as before, and a pull request or a main push has no such leg (plan's product-os).
+    continue-on-error: ${{ matrix.os == 'windows-11-arm' && github.event_name == 'workflow_dispatch' }}
     env:
       SUITES: ${{ needs.plan.outputs.suites }}
       WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
@@ -1145,6 +1196,15 @@ jobs:
           path: ${{ runner.temp }}/relay-image.sarif
           if-no-files-found: ignore
           retention-days: 14
+      # The same condition as the job's continue-on-error, plus failure(): the leg that no longer turns the release red is named
+      # in the run's annotations and summary instead. The result recorded below is still this leg's real one.
+      - name: The waived Arm64 leg failed (reported; not fatal to a release dispatch)
+        if: failure() && matrix.os == 'windows-11-arm' && github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $said = "product (windows-11-arm) failed in run $env:GITHUB_RUN_ID (attempt $env:GITHUB_RUN_ATTEMPT). It is a waived leg (the permanent win-arm64 waiver, #2454), so it does not fail this release dispatch; this job stays red, and nothing else is waived."
+          "::warning title=waived leg failed::$said"
+          "### Waived leg failed`n$said" | Add-Content $env:GITHUB_STEP_SUMMARY
       - name: Stop build servers and record this product leg
         if: always()
         shell: pwsh
@@ -1179,6 +1239,9 @@ jobs:
     env:
       PLAN_RESULT: ${{ needs.plan.result }}
       PRODUCT_RESULT: ${{ needs.product.result }}
+      # 'true' exactly when product's windows-11-arm leg is continue-on-error (a release dispatch): GitHub may then give product's
+      # result as success though that leg failed, and the shard gate takes either reading of that one waived failure.
+      PRODUCT_ARM_NONFATAL: ${{ github.event_name == 'workflow_dispatch' }}
       PRODUCT_SELECTED: ${{ needs.plan.outputs.product }}
       PRODUCT_OS: ${{ needs.plan.outputs.product-os }}
       WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
