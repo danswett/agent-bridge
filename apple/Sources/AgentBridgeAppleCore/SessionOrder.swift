@@ -324,6 +324,11 @@ public final class SessionOrder {
         for entry in entries {
             observe(entry, snapshot: !settled(entry.machine))
         }
+        if activity.count > Self.maxKeys {
+            // Sessions that vanished without a complete list from their machine are forgotten here.
+            let live = Set((knownLive ?? entries).map(\.key))
+            activity = activity.filter { live.contains($0.key) }
+        }
         var adopted = false
         for entry in entries where settled(entry.machine) && kept(entry.key) != entry.key {
             adopted = adopt(entry.key, as: kept(entry.key)) || adopted

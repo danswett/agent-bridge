@@ -197,6 +197,15 @@ func mostRecentUsesTheSameMeaningfulEventsAsThePWA(change: String, moves: Bool) 
     #expect(ids(order.arrange(list).sessions) == ["b", "a"])
 }
 
+@Test func activityPastTheKeyBoundForgetsSessionsNoLongerListed() {
+    let order = SessionOrder()
+    order.sort = .recent
+    _ = order.arrange([entry("a", 1), entry("b", 2)])
+    _ = order.arrange([entry("b", 2)] + (0 ..< SessionOrder.maxKeys).map { entry("f\($0)", 0) })
+    // a's earlier time was forgotten, so its return reads as new rather than as no news.
+    #expect(ids(order.arrange([entry("a", 10), entry("b", 2)]).sessions) == ["a", "b"])
+}
+
 @Test func aMachinesCompleteListForgetsRowsOfItsSessionsThatEndedUnseen() {
     let order = SessionOrder()
     _ = order.arrange([entry("a", 1), entry("b", 2), entry("x", 0, "m2")])
